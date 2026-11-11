@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Terminal-Bench wave on the escape side, detached from the session that starts it.
-#   setsid nohup harness/tbench/wave.sh <job> [task pattern…] > <log> 2>&1 &
+#   setsid nohup tbench/wave.sh <job> [task pattern…] > <log> 2>&1 &
 # Without a pattern: the 63 tasks without GPUs from poc-testing-tmp/tbench/tasks (dataset downloaded by Harbor).
 set -euo pipefail
-root=$(cd "$(dirname "$0")/../.." && pwd)
+root=$(cd "$(dirname "$0")/.." && pwd)
 job=$1; shift
 cd "$root"
-export PYTHONPATH=harness/tbench
+export PYTHONPATH=tbench
 filters=()
 if [ $# -eq 0 ]; then
   for t in poc-testing-tmp/tbench/tasks/terminal-bench/*/; do

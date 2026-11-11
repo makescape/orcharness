@@ -4,7 +4,7 @@ The task container is the sandbox (ESCAPE_SANDBOX=container) and the harness
 works in the task directory itself (`run --in-place`), so the verifier sees
 what the agent changed. The model only acts through `run_code` cells.
 
-    PYTHONPATH=harness/tbench harbor run -d terminal-bench/terminal-bench@4.0.0 \\
+    PYTHONPATH=tbench harbor run -d terminal-bench/terminal-bench@4.0.0 \\
         -a escape_agent:EscapeAgent -m openai/gpt-6.1-sol \\
         --ak bin_dir=poc-testing-tmp/tbench/bin
 
@@ -19,7 +19,7 @@ pinned by escape (`codex-x86_64-unknown-linux-musl` and
 `codex-code-mode-host-x86_64-unknown-linux-musl`). The ChatGPT login is a
 copy of an `auth.json` (CODEX_AUTH_JSON_PATH, default ~/.codex/auth.json),
 uploaded with mode 600 and deleted after the run; it is never logged. This
-copy is a bench-only exception (see harness/BENCH.md).
+copy is a bench-only exception (see BENCH.md).
 
 Task skills (Harbor `skills_dir`, `capabilities.skills`): their name,
 description and SKILL.md path are listed in the instruction, as Codex lists
@@ -97,7 +97,7 @@ class EscapeAgent(BaseInstalledAgent):
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
-        default = Path(__file__).resolve().parents[2] / "poc-testing-tmp" / "tbench" / "bin"
+        default = Path(__file__).resolve().parents[1] / "poc-testing-tmp" / "tbench" / "bin"
         self.bin_dir = Path(bin_dir).expanduser().resolve() if bin_dir else default
         self.cell_timeout = int(cell_timeout)
         self.max_tool_calls = int(max_tool_calls)

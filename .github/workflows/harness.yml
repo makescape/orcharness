@@ -5,10 +5,6 @@ name: harness
 on:
   push:
     branches: [main]
-    paths:
-      - **
-      - packages/**
-      - .github/workflows/harness.yml
   workflow_dispatch:
 
 permissions:

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Native Codex control (Harbor's `codex` agent) on tasks, detached.
-#   K=2 N=2 setsid nohup harness/tbench/temoin.sh <job> <task…> > <log> 2>&1 &
+#   K=2 N=2 setsid nohup tbench/temoin.sh <job> <task…> > <log> 2>&1 &
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."
 job=$1; shift
 filters=()
 for name in "$@"; do filters+=(-i "terminal-bench/$name"); done

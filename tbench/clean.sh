@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Remove what the Terminal-Bench bench added to this machine to reclaim disk space.
 #
-#   harness/tbench/clean.sh          list what would be deleted, with sizes (nothing is deleted)
-#   harness/tbench/clean.sh --yes    delete
+#   tbench/clean.sh          list what would be deleted, with sizes (nothing is deleted)
+#   tbench/clean.sh --yes    delete
 #
 # Delete: the bench's Docker containers, networks, and images (harborframework/terminal-bench, harbor-prebuilt),
 # the Docker build cache (all projects: it can be rebuilt, but future builds will be slower),
@@ -11,7 +11,7 @@
 # Keep: AUDIT.md, rapport.html, other Docker images and volumes, ~/.codex.
 set -euo pipefail
 
-root=$(cd "$(dirname "$0")/../.." && pwd)
+root=$(cd "$(dirname "$0")/.." && pwd)
 bench=$root/poc-testing-tmp/tbench
 apply=0
 [ "${1:-}" = "--yes" ] && apply=1
@@ -49,7 +49,7 @@ docker system df --format '{{.Type}} {{.Size}}' | awk '$1=="Build" {print "   " 
 run docker builder prune -af >/dev/null
 
 step "Fichiers"
-for path in "$root/harness/target" "$HOME/.cache/harbor" /tmp/escape-*; do
+for path in "$root/target" "$HOME/.cache/harbor" /tmp/escape-*; do
   [ -e "$path" ] || continue
   echo "   $(size "$path")  $path"
   run rm -rf "$path"

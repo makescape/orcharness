@@ -18,7 +18,7 @@ if os.environ.get("FAKE_PID"):
     Path(os.environ["FAKE_PID"]).write_text(str(os.getpid()))
 os.environ.setdefault("FAKE_LOG", os.devnull)
 os.environ["FAKE_SIGNED_IN"] = "1"
-source = Path(__file__).resolve().parents[5] / "harness/crates/escape-engine-codex/tests/fake_app_server.py"
+source = Path(__file__).resolve().parents[4] / "crates/escape-engine-codex/tests/fake_app_server.py"
 spec = importlib.util.spec_from_file_location("scripted_codex", source)
 agent = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(agent)
