@@ -1,0 +1,232 @@
+//! Caller-owned review policy, persisted independently of the model conversation.
+use super::super::{Harness, HarnessError, Task};
+use super::VerificationCheck;
+use crate::engine::{Engine, EngineError, ModelChoice};
+use escape_store::journal::Event;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewTrigger {
+    #[default]
+    Always,
+    OnFailure,
+    Manual,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Reviewer {
+    #[default]
+    Inherit,
+    Engine {
+        engine: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+    },
+    Agent {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewConfig {
+    pub trigger: ReviewTrigger,
+    pub reviewer: Reviewer,
+    pub instructions: String,
+    pub max_corrections: u8,
+    pub max_cells: u8,
+    /// None preserves separately declared checks; Some([]) explicitly clears them.
+    pub checks: Option<Vec<VerificationCheck>>,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            trigger: ReviewTrigger::Always,
+            reviewer: Reviewer::Inherit,
+            instructions: String::new(),
+            max_corrections: 2,
+            max_cells: 8,
+            checks: None,
+        }
+    }
+}
+
+impl ReviewConfig {
+    pub fn validate(&self) -> Result<(), EngineError> {
+        let text = |s: &str| !s.trim().is_empty() && s.len() <= 256;
+        let reviewer_valid = match &self.reviewer {
+            Reviewer::Inherit => true,
+            Reviewer::Agent { name } => text(name),
+            Reviewer::Engine {
+                engine,
+                model,
+                effort,
+            } => {
+                text(engine)
+                    && model.as_deref().is_none_or(text)
+                    && effort.as_deref().is_none_or(text)
+            }
+        };
+        if !reviewer_valid
+            || self.instructions.len() > 16_000
+            || self.max_corrections > 2
+            || self.max_cells > 32
+        {
+            return Err(EngineError(
+                "configuration de revue invalide (2 corrections et 32 cellules au plus)".into(),
+            ));
+        }
+        if let Some(checks) = &self.checks {
+            super::verification::validate_checks(checks)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn configured(
+    events: &[Event],
+) -> Result<(ReviewConfig, Vec<VerificationCheck>), EngineError> {
+    let event = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "verification.configured");
+    let config: ReviewConfig = event
+        .map(|e| serde_json::from_value(e.payload.clone()))
+        .transpose()
+        .map_err(|e| EngineError(format!("configuration de revue illisible : {e}")))?
+        .unwrap_or_default();
+    config.validate()?;
+    let criteria = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "verification.criteria");
+    let checks = if let Some(criteria) =
+        criteria.filter(|c| event.is_none_or(|e| c.seq > e.seq) || config.checks.is_none())
+    {
+        serde_json::from_value(criteria.payload["checks"].clone())
+            .map_err(|e| EngineError(format!("critères illisibles : {e}")))?
+    } else {
+        config.checks.clone().unwrap_or_default()
+    };
+    super::verification::validate_checks(&checks)?;
+    Ok((config, checks))
+}
+
+pub(super) fn request(events: &[Event]) -> Option<i64> {
+    let consumed = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "verification.request_consumed")
+        .and_then(|e| e.payload["requestSeq"].as_i64())
+        .unwrap_or(0);
+    events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "verification.requested" && e.seq > consumed)
+        .map(|e| e.seq)
+}
+
+impl Harness {
+    /// No kernel tool can change the review policy.
+    pub fn configure_review(&self, task: &Task, config: &ReviewConfig) -> Result<(), HarnessError> {
+        config.validate()?;
+        let payload = serde_json::to_value(config).expect("review configuration serializes");
+        let events = self.journal.task_events(&task.id)?;
+        if events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "verification.configured")
+            .is_none_or(|e| e.payload != payload)
+        {
+            self.record(&task.id, None, "verification.configured", payload)?;
+        }
+        Ok(())
+    }
+
+    /// Consumed at most once at the next review boundary, including after a restart.
+    pub fn request_review(&self, task: &Task) -> Result<(), HarnessError> {
+        if !task.runtime.verify {
+            return Err(
+                EngineError("activer runtime.verify avant de demander une revue".into()).into(),
+            );
+        }
+        self.record(
+            &task.id,
+            None,
+            "verification.requested",
+            json!({"afterTurn":task.turn}),
+        )?;
+        Ok(())
+    }
+}
+
+pub(super) fn connect(
+    task: &Task,
+    parent: &dyn Engine,
+    config: &ReviewConfig,
+    instructions: &str,
+) -> Result<(Box<dyn Engine>, Value), EngineError> {
+    if matches!(config.reviewer, Reviewer::Inherit) {
+        return Ok((
+            parent.auxiliary(instructions)?,
+            json!({"kind":"inherit","engine":parent.id()}),
+        ));
+    }
+    let source = task
+        .agents
+        .as_deref()
+        .ok_or_else(|| EngineError("aucune source de moteurs pour le relecteur demandé".into()))?;
+    let (engine_id, choice, notes, context, profile) = match &config.reviewer {
+        Reviewer::Agent { name } => {
+            let agent = task
+                .declared_agents
+                .find(name)
+                .ok_or_else(|| EngineError(format!("relecteur déclaré introuvable : {name}")))?;
+            let skills = agent
+                .skills
+                .as_ref()
+                .map_or_else(|| task.skills.clone(), |names| task.skills.subset(names));
+            (
+                agent.runs_on.engine.clone(),
+                ModelChoice {
+                    model: agent.runs_on.model.clone(),
+                    effort: agent.runs_on.effort.clone(),
+                    fast: None,
+                },
+                format!("{}\n\n{instructions}", agent.instructions),
+                task.agent_context(&skills),
+                json!({"kind":"agent","name":name,"sha256":agent.sha256,"engine":agent.runs_on.engine}),
+            )
+        }
+        Reviewer::Engine {
+            engine,
+            model,
+            effort,
+        } => (
+            engine.clone(),
+            ModelChoice {
+                model: model.clone(),
+                effort: effort.clone(),
+                fast: None,
+            },
+            instructions.to_owned(),
+            task.agent_context(&task.skills),
+            json!({"kind":"engine","engine":engine}),
+        ),
+        Reviewer::Inherit => unreachable!(),
+    };
+    let mut engine = source
+        .connect(&engine_id, &task.worktree.path, &notes, context.as_deref())
+        .map_err(EngineError)?;
+    engine.set_model(&choice)?;
+    let mut profile = profile;
+    profile["model"] = json!(choice.model);
+    profile["effort"] = json!(choice.effort);
+    Ok((engine, profile))
+}

@@ -1,0 +1,15 @@
+{
+  "downloadedAtMs": 1794220431573,
+  "sources": [
+    {
+      "file": "models-dev.json",
+      "url": "https://models.dev/api.json?type=all",
+      "sha256": "52443fe0772065d369912feed04cc436666bdae4a9d7fd60a224ee36cf824efc"
+    },
+    {
+      "file": "openrouter.json",
+      "url": "https://openrouter.ai/api/v1/models",
+      "sha256": "fed0b221ca33f8b433ac152bfa31569b7577cbc4586891455d84b49743938c43"
+    }
+  ]
+}

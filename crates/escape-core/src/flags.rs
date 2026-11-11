@@ -1,0 +1,383 @@
+//! Feature flags: new work ships switched off, is turned on per machine or per
+//! run, and every task records the values it ran with (`task.created`).
+//!
+//! A flag never weakens the security floor (sandbox, policy, tool checks):
+//! those have no switch. Sources, the last one wins:
+//! default < `<data>/flags.json` < `ESCAPE_FLAGS` < `--flag`. An unknown name
+//! or a malformed value is an error, never ignored.
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub const FLAGS_FILE: &str = "flags.json";
+pub const FLAGS_ENV: &str = "ESCAPE_FLAGS";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum Flag {
+    ClaudeSdk,
+    RuntimeContext,
+    RuntimeVerify,
+    /// Engine processes (codex app-server, Claude Code) under their own sandbox profile.
+    EngineSandbox,
+    /// `escape.grep` in the kernel: the harness searches the worktree (phase 1).
+    SearchGrep,
+    /// `escape.grep` answered from a trigram index of the base commit (phase 2).
+    SearchIndex,
+    /// The kernel runs in escape's own Python environment, once prepared (DEV-ESC-83).
+    PythonEnv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Being built: off by default, may change without notice.
+    Experimental,
+    /// Complete, being validated with real accounts before becoming the default.
+    Beta,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FlagSpec {
+    pub flag: Flag,
+    pub name: &'static str,
+    pub default: bool,
+    pub stage: Stage,
+    /// Block of the reference schema the flag belongs to.
+    pub block: &'static str,
+    pub summary: &'static str,
+}
+
+pub const FLAGS: &[FlagSpec] = &[
+    FlagSpec { flag: Flag::ClaudeSdk, name: "claude.sdk", default: false, stage: Stage::Experimental,
+        block: "Boucle de tâche", summary: "Claude utilise le SDK public avec le binaire officiel et son propre login." },
+    FlagSpec { flag: Flag::RuntimeContext, name: "runtime.context", default: false, stage: Stage::Experimental,
+        block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
+    FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
+        block: "Boucle de tâche", summary: "Vérification indépendante et au plus deux corrections par tour." },
+    FlagSpec {
+        flag: Flag::EngineSandbox,
+        name: "engine.sandbox",
+        // On wherever a backend confines (DEV-ESC-85, 08/11/2026): the engine keeps to
+        // escape's tools by its configuration, and the sandbox holds it there too. Off
+        // only by choice (`flags.json`, `ESCAPE_FLAGS`, `--flag`), journaled with its source.
+        default: true,
+        stage: Stage::Beta,
+        block: "Autres processus enfants · escape-sandbox",
+        summary: "En mode escape, les moteurs (codex app-server, Claude Code, agents ACP) tournent sous \
+                  le sandbox de la plateforme (Seatbelt, AppContainer, Landlock) : HTTPS sortant, DNS, \
+                  trousseau sur macOS, leur dossier de compte et les worktrees en lecture ; le reste du \
+                  disque utilisateur est illisible. Actif par défaut ; sans effet sur une machine SSH \
+                  (escape-server) ni dans un conteneur de banc, qui n'ont pas de sandbox.",
+    },
+    FlagSpec {
+        flag: Flag::SearchGrep,
+        name: "search.grep",
+        default: false,
+        stage: Stage::Beta,
+        block: "Fichiers et outils sous contrôle du harness · escape-search (écart validé)",
+        summary: "escape.grep(motif, …) dans le kernel : le harness cherche dans le worktree (fichiers \
+                  que git voit), lecture seule, résultats bornés, journalisés en résumé ; annoncé \
+                  au modèle dans ses consignes.",
+    },
+    FlagSpec {
+        flag: Flag::SearchIndex,
+        name: "search.index",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Fichiers et outils sous contrôle du harness · escape-search (écart validé)",
+        summary: "escape.grep répond depuis un index trigrammes du commit de base (construit en \
+                  arrière-plan, partagé par dépôt), plus les fichiers modifiés suivis par FSEvents ; \
+                  inclut search.grep.",
+    },
+    FlagSpec {
+        flag: Flag::PythonEnv,
+        name: "kernel.python_env",
+        default: true,
+        stage: Stage::Beta,
+        block: "Kernel Python · escape-kernel",
+        summary: "Le kernel tourne dans l'environnement Python d'escape (venv du Python de la machine, \
+                  pandas, numpy, matplotlib, pillow, python-dotenv épinglés par sha256), préparé hors \
+                  tour à l'ouverture de l'app ou par escape-harness python-env prepare ; sinon le \
+                  Python de la machine, comme avant. Coupé : ni préparation ni usage.",
+    },
+];
+
+impl Flag {
+    pub fn spec(self) -> &'static FlagSpec {
+        FLAGS
+            .iter()
+            .find(|s| s.flag == self)
+            .expect("every flag has a spec")
+    }
+
+    pub fn name(self) -> &'static str {
+        self.spec().name
+    }
+
+    pub fn parse(name: &str) -> Result<Self, FlagError> {
+        FLAGS
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.flag)
+            .ok_or_else(|| FlagError::Unknown(name.into()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Default,
+    File,
+    Env,
+    Cli,
+    Session,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FlagError {
+    #[error("flag inconnu : {0} (escape-harness flags pour la liste)")]
+    Unknown(String),
+    #[error("flag {name} : valeur {value} invalide (on, off, true, false, 1, 0)")]
+    Value { name: String, value: String },
+    #[error("{} : {}", .0.display(), .1)]
+    File(PathBuf, String),
+    #[error("{FLAGS_ENV} : {0}")]
+    Env(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flags(BTreeMap<Flag, (bool, Source)>);
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self(
+            FLAGS
+                .iter()
+                .map(|s| (s.flag, (s.default, Source::Default)))
+                .collect(),
+        )
+    }
+}
+
+impl Flags {
+    pub fn with_runtime(&self, options: &crate::harness::RuntimeOptions) -> Self {
+        let mut flags = self.clone();
+        for (flag, on) in [
+            (Flag::ClaudeSdk, options.claude_sdk),
+            (Flag::RuntimeContext, options.context),
+            (Flag::RuntimeVerify, options.verify),
+        ] {
+            flags.0.insert(flag, (on, Source::Session));
+        }
+        flags
+    }
+}
+
+fn parse_value(name: &str, value: &str) -> Result<bool, FlagError> {
+    match value {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(FlagError::Value {
+            name: name.into(),
+            value: value.into(),
+        }),
+    }
+}
+
+/// `name=on`, `name=off`; a bare `name` means on.
+fn parse_assignment(text: &str) -> Result<(Flag, bool), FlagError> {
+    let (name, value) = text.split_once('=').unwrap_or((text, "on"));
+    let (name, value) = (name.trim(), value.trim());
+    Ok((Flag::parse(name)?, parse_value(name, value)?))
+}
+
+impl Flags {
+    /// File of `data_dir`, then the `ESCAPE_FLAGS` value, then `--flag` assignments.
+    pub fn load(data_dir: &Path, env: Option<&str>, cli: &[String]) -> Result<Self, FlagError> {
+        let mut flags = Self::default();
+        for (flag, on) in read_file(&data_dir.join(FLAGS_FILE))? {
+            flags.0.insert(flag, (on, Source::File));
+        }
+        for item in env
+            .unwrap_or("")
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+        {
+            let (flag, on) = parse_assignment(item).map_err(|e| FlagError::Env(e.to_string()))?;
+            flags.0.insert(flag, (on, Source::Env));
+        }
+        for item in cli {
+            let (flag, on) = parse_assignment(item)?;
+            flags.0.insert(flag, (on, Source::Cli));
+        }
+        Ok(flags)
+    }
+
+    pub fn on(&self, flag: Flag) -> bool {
+        self.0.get(&flag).is_some_and(|(on, _)| *on)
+    }
+
+    pub fn source(&self, flag: Flag) -> Source {
+        self.0.get(&flag).map_or(Source::Default, |(_, s)| *s)
+    }
+
+    /// What `task.created` records: `{ name: { on, source } }`.
+    pub fn snapshot(&self) -> Value {
+        let map: Map<String, Value> = self
+            .0
+            .iter()
+            .map(|(flag, (on, source))| {
+                (
+                    flag.name().to_owned(),
+                    json!({ "on": on, "source": source }),
+                )
+            })
+            .collect();
+        Value::Object(map)
+    }
+}
+
+fn read_file(path: &Path) -> Result<Vec<(Flag, bool)>, FlagError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(FlagError::File(path.into(), e.to_string())),
+    };
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| FlagError::File(path.into(), e.to_string()))?;
+    let object = value.as_object().ok_or_else(|| {
+        FlagError::File(path.into(), "objet JSON { \"nom\": true } attendu".into())
+    })?;
+    object
+        .iter()
+        .map(|(name, on)| {
+            let flag =
+                Flag::parse(name).map_err(|e| FlagError::File(path.into(), e.to_string()))?;
+            let on = on
+                .as_bool()
+                .ok_or_else(|| FlagError::File(path.into(), format!("{name} : booléen attendu")))?;
+            Ok((flag, on))
+        })
+        .collect()
+}
+
+/// Sets (`Some`) or removes (`None`) a flag in `<data>/flags.json`, atomically.
+pub fn write_file(data_dir: &Path, flag: Flag, on: Option<bool>) -> Result<(), FlagError> {
+    let path = data_dir.join(FLAGS_FILE);
+    let mut values: BTreeMap<&'static str, bool> = read_file(&path)?
+        .into_iter()
+        .map(|(f, on)| (f.name(), on))
+        .collect();
+    match on {
+        Some(on) => values.insert(flag.name(), on),
+        None => values.remove(flag.name()),
+    };
+    let io = |e: std::io::Error| FlagError::File(path.clone(), e.to_string());
+    std::fs::create_dir_all(data_dir).map_err(io)?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = escape_platform::private_file(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true),
+    )
+    .open(&tmp)
+    .map_err(io)?;
+    let text = serde_json::to_string_pretty(&values).expect("map of bools serializes");
+    file.write_all(format!("{text}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            io(e)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_apply_in_order_and_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        // On by default on every platform (DEV-ESC-85).
+        let flags = Flags::load(dir.path(), None, &[]).unwrap();
+        assert!(flags.on(Flag::EngineSandbox));
+        assert_eq!(flags.source(Flag::EngineSandbox), Source::Default);
+
+        // Turned off by the file, as « Réglages → Sandbox » says.
+        write_file(dir.path(), Flag::EngineSandbox, Some(false)).unwrap();
+        let flags = Flags::load(dir.path(), None, &[]).unwrap();
+        assert!(!flags.on(Flag::EngineSandbox));
+        assert_eq!(flags.source(Flag::EngineSandbox), Source::File);
+
+        let flags = Flags::load(dir.path(), Some("engine.sandbox=off"), &[]).unwrap();
+        assert!(!flags.on(Flag::EngineSandbox));
+        assert_eq!(flags.source(Flag::EngineSandbox), Source::Env);
+
+        let flags = Flags::load(
+            dir.path(),
+            Some("engine.sandbox=off"),
+            &["engine.sandbox".into()],
+        )
+        .unwrap();
+        assert!(flags.on(Flag::EngineSandbox));
+        assert_eq!(
+            flags.snapshot(),
+            json!({
+                "engine.sandbox": { "on": true, "source": "cli" },
+                "search.grep": { "on": false, "source": "default" },
+                "search.index": { "on": false, "source": "default" },
+                "kernel.python_env": { "on": true, "source": "default" },
+                "claude.sdk": { "on": false, "source": "default" },
+                "runtime.context": { "on": false, "source": "default" },
+                "runtime.verify": { "on": false, "source": "default" },
+            })
+        );
+
+        write_file(dir.path(), Flag::EngineSandbox, None).unwrap();
+        let flags = Flags::load(dir.path(), None, &[]).unwrap();
+        assert_eq!(flags.source(Flag::EngineSandbox), Source::Default);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(dir.path().join(FLAGS_FILE))
+                .unwrap()
+                .permissions();
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_names_and_bad_values_are_errors_from_every_source() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Flags::load(dir.path(), None, &["nope=on".into()]),
+            Err(FlagError::Unknown(_))
+        ));
+        assert!(matches!(
+            Flags::load(dir.path(), None, &["engine.sandbox=maybe".into()]),
+            Err(FlagError::Value { .. })
+        ));
+        assert!(matches!(
+            Flags::load(dir.path(), Some("nope"), &[]),
+            Err(FlagError::Env(_))
+        ));
+        std::fs::write(dir.path().join(FLAGS_FILE), r#"{ "nope": true }"#).unwrap();
+        assert!(matches!(
+            Flags::load(dir.path(), None, &[]),
+            Err(FlagError::File(..))
+        ));
+        std::fs::write(dir.path().join(FLAGS_FILE), r#"{ "engine.sandbox": "on" }"#).unwrap();
+        assert!(matches!(
+            Flags::load(dir.path(), None, &[]),
+            Err(FlagError::File(..))
+        ));
+        std::fs::write(dir.path().join(FLAGS_FILE), "not json").unwrap();
+        assert!(Flags::load(dir.path(), None, &[]).is_err());
+    }
+}

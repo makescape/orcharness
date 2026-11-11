@@ -1,0 +1,228 @@
+"""Fake Claude Code CLI for tests: `auth status --json` and `-p` in stream-json
+with the control protocol of 2.1.312 (SDK MCP server on stdio, can_use_tool).
+Every client message is logged to FAKE_LOG.
+
+FAKE_SIGNED_IN=1   auth status reports a Claude subscription
+FAKE_TOOLS=a,b     tools listed in system/init (default: mcp__kernel__run_code)
+FAKE_TURN=tool     turn: a permission request, one run_code call, a reply
+FAKE_TURN=native   turn: Claude's own Bash tool and its result, a reply
+FAKE_TURN=auth     turn fails as signed out
+FAKE_TURN=hang     turn never completes (timeout test)
+interrupt          like Claude Code: answered with `still_queued`, and a running turn
+                   ends at once with an `error_during_execution` result
+FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
+FAKE_CLAUDE_VERSION=x  version announced in system/init
+FAKE_CODE=...      code of the run_code call (default: an addition)
+"""
+import json
+import os
+import sys
+import threading
+import uuid
+
+LOG = os.environ["FAKE_LOG"]
+lock = threading.Lock()
+waiting = {}
+# A turn runs from the user message to its result; `interrupt` ends it.
+turn_lock = threading.Lock()
+running = threading.Event()
+interrupted = threading.Event()
+
+
+class Interrupted(Exception):
+    """The turn was interrupted while it waited for the host."""
+
+
+def log(entry):
+    with lock, open(LOG, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def send(message):
+    with lock:
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+
+def ask(request):
+    """CLI → host control request; blocks until the host answers."""
+    request_id = str(uuid.uuid4())
+    event = threading.Event()
+    waiting[request_id] = [event, None]
+    send({"type": "control_request", "request_id": request_id, "request": request})
+    for _ in range(600):
+        if event.wait(0.05):
+            return waiting.pop(request_id)[1]
+        if interrupted.is_set():
+            waiting.pop(request_id, None)
+            raise Interrupted
+    raise SystemExit(f"no answer to {request['subtype']}")
+
+
+def mcp(message):
+    return ask({"subtype": "mcp_message", "server_name": "kernel", "message": message})
+
+
+requests = [0]
+
+
+def request(read, write):
+    # One API request: Claude Code repeats its id and usage on every content block.
+    requests[0] += 1
+    return {"id": f"msg{requests[0]}", "usage": {"input_tokens": 2, "cache_creation_input_tokens": write,
+                                                  "cache_read_input_tokens": read, "output_tokens": 3}}
+
+
+def assistant(content, error=None, api=None):
+    if interrupted.is_set():
+        raise Interrupted
+    message = {"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
+               "message": {"role": "assistant", "content": content, **(api or {})}}
+    if error:
+        message["error"] = error
+    send(message)
+
+
+session_cost = [0.0]
+
+
+def result(is_error=False, text="done"):
+    with turn_lock:
+        if not running.is_set():
+            return  # interrupted: its result is already out
+        running.clear()
+    # Like Claude Code: total_cost_usd is the running total of the session, 0.01 per turn here.
+    session_cost[0] = round(session_cost[0] + 0.01, 6)
+    send({"type": "result", "subtype": "success", "is_error": is_error, "result": text, "session_id": "S1",
+          "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0],
+          "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 1000,
+                    "output_tokens": 5}})
+
+
+def interrupt():
+    """Claude Code's answer to `interrupt`: the receipt (`interrupt_receipt_v1`), then the
+    running turn aborted, its tools ended, and its result as `error_during_execution`."""
+    with turn_lock:
+        stopped = running.is_set()
+        running.clear()
+        if stopped:
+            interrupted.set()
+    log({"interrupt": "stopped" if stopped else "idle"})
+    return {"still_queued": []}, stopped
+
+
+def interrupted_result():
+    send({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": "S1",
+          "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0], "errors": [],
+          "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                    "output_tokens": 0}})
+
+
+def start_turn(prompt):
+    with turn_lock:
+        interrupted.clear()
+        running.set()
+    try:
+        run_turn(prompt)
+    except Interrupted:
+        pass
+
+
+def run_turn(prompt):
+    tools = os.environ.get("FAKE_TOOLS", "mcp__kernel__run_code").split(",")
+    send({"type": "system", "subtype": "init", "session_id": "S1", "tools": tools, "model": "claude-fake",
+          "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": "default",
+          "capabilities": ["interrupt_receipt_v1"],
+          "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
+    mode = os.environ.get("FAKE_TURN", "tool")
+    if mode == "hang":
+        return
+    if mode == "crash":
+        sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")
+        sys.stderr.flush()
+        os._exit(3)
+    if mode == "auth":
+        assistant([{"type": "text", "text": "Not logged in · Please run /login"}], error="authentication_failed")
+        result(is_error=True, text="Not logged in · Please run /login")
+        return
+    if mode == "native":
+        send({"type": "system", "subtype": "model_refusal_no_fallback", "original_model": "claude-fake",
+              "api_refusal_category": "cyber", "api_refusal_explanation": None, "session_id": "S1",
+              "content": "refused", "uuid": "u1"})
+        assistant([{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}}])
+        send({"type": "user", "parent_tool_use_id": None, "session_id": "S1", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu1", "is_error": False, "content": "a.txt"}]}})
+        assistant([{"type": "text", "text": f"Consigne « {prompt} » : a.txt"}])
+        result()
+        return
+    permission = ask({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf /"},
+                      "tool_use_id": "tu0"})
+    log({"permission_answer": permission})
+    assistant([{"type": "tool_use", "id": "tu1", "name": "mcp__kernel__run_code", "input": {"code": "..."}}],
+              api=request(0, 500))
+    tool = mcp({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+        "name": "run_code", "arguments": {"code": os.environ.get(
+            "FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")},
+        "_meta": {"claudecode/toolUseId": "tu1"}}})
+    log({"tool_answer": tool})
+    text = tool["response"]["mcp_response"]["result"]["content"][0]["text"]
+    answer = request(500, 40)
+    assistant([{"type": "thinking", "thinking": "the kernel answered"}], api=answer)
+    assistant([{"type": "text", "text": f"Consigne « {prompt} ». J'ai obtenu :\n{text}"}], api=answer)
+    result()
+
+
+def stream():
+    for line in sys.stdin:
+        message = json.loads(line)
+        log({"received": message})
+        kind = message.get("type")
+        if kind == "control_response":
+            slot = waiting.get(message["response"]["request_id"])
+            if slot:
+                slot[1] = message["response"]
+                slot[0].set()
+        elif kind == "control_request":
+            request = message["request"]
+
+            def answer(request_id=message["request_id"], request=request):
+                if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
+                    log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                                "params": {"protocolVersion": "2025-11-25"}})})
+                reply, stopped = {}, False
+                if request["subtype"] == "interrupt":
+                    reply, stopped = interrupt()
+                if request["subtype"] == "get_context_usage":
+                    reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": 5, "kind": "used"}],
+                             "gridRows": [[{}]], "totalTokens": 5, "maxTokens": 100}
+                send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
+                                                               "response": reply}})
+                if stopped:
+                    interrupted_result()
+                if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
+                    mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                    log({"tools_list": mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})})
+
+            threading.Thread(target=answer, daemon=True).start()
+        elif kind == "user":
+            threading.Thread(target=start_turn, args=(message["message"]["content"],), daemon=True).start()
+
+
+def main():
+    args = sys.argv[1:]
+    log({"argv": args, "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"), "cwd": os.getcwd(),
+         "inherited": sorted(k for k in os.environ if k.startswith(("CLAUDE", "ANTHROPIC", "CMUX"))),
+         "refusal_fallback_disabled": os.environ.get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK")})
+    if args[:2] == ["auth", "status"]:
+        signed_in = os.environ.get("FAKE_SIGNED_IN") == "1"
+        print(json.dumps({"loggedIn": signed_in, "authMethod": "claude.ai" if signed_in else "none",
+                          "email": "kevin@example.test" if signed_in else None,
+                          "subscriptionType": "max" if signed_in else None,
+                          "configDirectory": os.environ.get("CLAUDE_CONFIG_DIR")}))
+        return
+    if "-p" in args:
+        stream()
+
+
+if __name__ == "__main__":
+    main()

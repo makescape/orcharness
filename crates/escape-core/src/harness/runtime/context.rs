@@ -1,0 +1,361 @@
+//! Portable context is a projection of redacted events, never a native transcript.
+use escape_store::journal::Event;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) const MAX_CHECKPOINT_CHARS: usize = 96_000;
+static TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Saved {
+    pub version: u32,
+    pub identity: String,
+    pub session: String,
+    pub through: i64,
+    pub boundary: i64,
+    #[serde(default)]
+    pub caches: Vec<Cache>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Cache {
+    pub path: std::path::PathBuf,
+    pub session: String,
+}
+
+/// Remove only task-owned entries, beneath a canonical private provider root.
+pub(super) fn delete_cache(data: &Path, task_id: &str, cache: &Cache) -> std::io::Result<()> {
+    let path = &cache.path;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::other("chemin de cache natif invalide"));
+    }
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let resolved = escape_platform::canonicalize(path)?;
+    let roots = std::iter::once(data.to_owned()).chain(
+        escape_platform::home_dir()
+            .into_iter()
+            .flat_map(|h| [h.join(".claude/projects"), h.join(".codex/sessions")]),
+    );
+    let root_ok = roots
+        .filter_map(|r| escape_platform::canonicalize(r).ok())
+        .any(|r| resolved.starts_with(r));
+    if root_ok
+        && metadata.is_dir()
+        && !metadata.file_type().is_symlink()
+        && path.file_name().is_some_and(|n| n == "projects")
+    {
+        if cache.session.len() != 36
+            || !cache
+                .session
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return Err(std::io::Error::other(
+                "identifiant de cache Claude invalide",
+            ));
+        }
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            for (name, directory) in [
+                (format!("{}.jsonl", cache.session), false),
+                (cache.session.clone(), true),
+            ] {
+                let owned = entry.path().join(name);
+                let m = match std::fs::symlink_metadata(&owned) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if m.file_type().is_symlink() || directory != m.is_dir() {
+                    return Err(std::io::Error::other("cache Claude de type inattendu"));
+                }
+                if directory {
+                    std::fs::remove_dir_all(owned)?;
+                } else {
+                    std::fs::remove_file(owned)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let directory = metadata.is_dir()
+        && path
+            .file_name()
+            .is_some_and(|n| n == super::runtime_session_key(task_id).as_str());
+    let file = metadata.is_file()
+        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.starts_with("rollout-") && n.ends_with(&format!("-{}.jsonl", cache.session))
+        });
+    if metadata.file_type().is_symlink() || !root_ok || (!directory && !file) {
+        return Err(std::io::Error::other(
+            "cache natif non reconnu : suppression refusée",
+        ));
+    }
+    if directory {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+pub(super) fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+pub(super) fn boundary(events: &[Event]) -> i64 {
+    events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind.as_str(),
+                "checkpoint.restored"
+                    | "task.engine_changed"
+                    | "task.rules_changed"
+                    | "turn.failed"
+                    | "turn.interrupted"
+            )
+        })
+        .map(|e| e.seq)
+        .max()
+        .unwrap_or(0)
+}
+
+pub(super) fn save(path: &Path, state: &Saved) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("contexte sans dossier"))?;
+    escape_platform::private_dir(parent)?;
+    let tmp = path.with_extension(format!(
+        "part-{}-{}",
+        std::process::id(),
+        TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file =
+            escape_platform::private_file(std::fs::OpenOptions::new().write(true).create_new(true))
+                .open(&tmp)?;
+        file.write_all(&serde_json::to_vec(state)?)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(super) fn load(path: &Path) -> std::io::Result<Option<Saved>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let state: Saved = serde_json::from_slice(&bytes)?;
+            if state.version != 1
+                || state.session.is_empty()
+                || state.session.len() > 256
+                || !state
+                    .session
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+            {
+                return Err(std::io::Error::other("état de session native invalide"));
+            }
+            Ok(Some(state))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A committed portable checkpoint supersedes older events, including earlier summaries.
+pub(super) fn checkpoint(events: &[Event]) -> String {
+    match events.iter().rev().find(|e| e.kind == "runtime.compacted") {
+        Some(last) => format!(
+            "Summary: {}\nRecent exchanges: {}\nLater events: {}",
+            last.payload["summary"],
+            last.payload["recent"],
+            project(events, last.seq)
+        ),
+        None => project(events, 0),
+    }
+}
+
+/// Include completed tool pairs together; an unfinished action stays a notice.
+pub(super) fn project(events: &[Event], after: i64) -> String {
+    let mut rows = Vec::new();
+    for event in events.iter().filter(|e| e.seq > after) {
+        let p = &event.payload;
+        let row = match event.kind.as_str() {
+            "task.created" if p["forkedFrom"].is_object() => Some(
+                json!({"seq":event.seq,"kind":"inherited_checkpoint","detail":p["forkedFrom"]}),
+            ),
+            "turn.started" => Some(json!({"seq":event.seq,"role":"user","text":p["consigne"]})),
+            "engine.message" => Some(json!({"seq":event.seq,"role":"assistant","text":p["text"]})),
+            "tool.requested" => {
+                let matches = |r: &&Event| {
+                    r.seq > event.seq && r.turn == event.turn && r.payload["toolId"] == p["toolId"]
+                };
+                let result = events
+                    .iter()
+                    .filter(matches)
+                    .find(|r| r.kind == "tool.result")
+                    .or_else(|| {
+                        events
+                            .iter()
+                            .filter(matches)
+                            .find(|r| r.kind == "kernel.result" || r.kind == "tool.denied")
+                    });
+                Some(
+                    json!({"seq":event.seq,"tool":p,"result":result.map(|r|&r.payload),
+                    "outcome":if result.is_some(){"recorded; do not replay"}else{"unknown: inspect effects; do not replay"}}),
+                )
+            }
+            "checkpoint.restored"
+            | "task.engine_changed"
+            | "turn.failed"
+            | "turn.interrupted"
+            | "runtime.compacted"
+            | "verification.finished" => {
+                Some(json!({"seq":event.seq,"kind":event.kind,"detail":p}))
+            }
+            _ => None,
+        };
+        if let Some(row) = row {
+            rows.push(row);
+        }
+    }
+    serde_json::to_string(&json!({"version":1,"events":rows})).expect("JSON values serialize")
+}
+
+pub(super) fn context_usage(events: &[Event]) -> Option<(u64, u64)> {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| {
+            let p = &e.payload;
+            match e.kind.as_str() {
+                "engine.claude.context" => Some((
+                    p["usedTokens"]
+                        .as_u64()
+                        .or_else(|| p["totalTokens"].as_u64())?,
+                    p["maxTokens"].as_u64()?,
+                )),
+                "engine.codex.usage" => Some((
+                    p.pointer("/tokenUsage/last/totalTokens")?.as_u64()?,
+                    p.pointer("/tokenUsage/modelContextWindow")?.as_u64()?,
+                )),
+                _ => None,
+            }
+        })
+        .filter(|(_, max)| *max > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    fn e(seq: i64, kind: &str, payload: Value) -> Event {
+        Event {
+            seq,
+            ts_ms: 0,
+            task_id: "t".into(),
+            turn: Some(1),
+            kind: kind.into(),
+            payload,
+        }
+    }
+    #[test]
+    fn tool_pair_stays_whole_and_ambiguous_actions_are_not_replayable() {
+        let events = vec![
+            e(1, "tool.requested", json!({"toolId":"a","name":"run_code"})),
+            e(
+                2,
+                "kernel.result",
+                json!({"toolId":"a","outcome":{"status":"ok"}}),
+            ),
+            e(3, "tool.requested", json!({"toolId":"b"})),
+        ];
+        let text = project(&events, 0);
+        assert!(text.contains("recorded"));
+        assert!(text.contains("do not replay"));
+    }
+    #[test]
+    fn corrupt_or_unknown_state_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        assert!(load(&path).unwrap().is_none());
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(load(&path).is_err());
+        let state = Saved {
+            version: 1,
+            identity: "i".into(),
+            session: "thr_123".into(),
+            through: 4,
+            boundary: 0,
+            caches: vec![],
+        };
+        save(&path, &state).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().through, 4);
+    }
+    #[test]
+    fn deleting_a_cache_never_accepts_an_unrelated_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("unrelated");
+        std::fs::create_dir(&other).unwrap();
+        let cache = Cache {
+            path: other.clone(),
+            session: "session".into(),
+        };
+        assert!(delete_cache(dir.path(), "task", &cache).is_err());
+        assert!(other.exists());
+    }
+    #[test]
+    fn deleting_a_claude_session_keeps_other_sessions_in_the_same_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let project = projects.join("cwd-key");
+        std::fs::create_dir_all(&project).unwrap();
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let owned = project.join(format!("{id}.jsonl"));
+        let other = project.join("other-session.jsonl");
+        std::fs::write(&owned, b"owned").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::create_dir(project.join(id)).unwrap();
+        delete_cache(
+            dir.path(),
+            "task",
+            &Cache {
+                path: projects.clone(),
+                session: id.into(),
+            },
+        )
+        .unwrap();
+        assert!(!owned.exists());
+        assert!(!project.join(id).exists());
+        assert!(other.exists());
+        delete_cache(
+            dir.path(),
+            "task",
+            &Cache {
+                path: projects,
+                session: id.into(),
+            },
+        )
+        .unwrap();
+    }
+}

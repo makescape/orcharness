@@ -1,0 +1,285 @@
+//! Claude Code `-p` over stream-json: one JSON object per line on stdio,
+//! tagged by `type`. Control requests go both ways (`control_request` /
+//! `control_response`, matched by `request_id`).
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_LINE: usize = 64 * 1024 * 1024;
+const STDERR_TAIL: usize = 8 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StreamError {
+    #[error(
+        "claude introuvable ou non exécutable ({0}) : installer Claude Code ou définir ESCAPE_CLAUDE"
+    )]
+    Spawn(std::io::Error),
+    #[error("Claude Code arrêté : {0}")]
+    Closed(String),
+    #[error("{what} : délai de {seconds} s dépassé")]
+    Timeout { what: String, seconds: u64 },
+    #[error("{what} : {message}")]
+    Control { what: String, message: String },
+    #[error("écriture vers Claude Code : {0}")]
+    Write(std::io::Error),
+}
+
+enum Incoming {
+    Line(Value),
+    Closed(String),
+}
+
+pub struct ClaudeProcess {
+    tree: bool,
+    child: Child,
+    stdin: ChildStdin,
+    incoming: Receiver<Incoming>,
+    queued: VecDeque<Value>,
+    stderr: Arc<Mutex<String>>,
+    closed: Option<String>,
+    next_id: u64,
+}
+
+impl ClaudeProcess {
+    pub fn spawn(mut command: Command) -> Result<Self, StreamError> {
+        let tree = command
+            .get_envs()
+            .any(|(k, v)| k == "ESCAPE_SDK_BRIDGE" && v == Some(std::ffi::OsStr::new("1")));
+        #[cfg(unix)]
+        if tree {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(StreamError::Spawn)?;
+        let stdin = child.stdin.take().expect("stdin piped");
+        let stdout = child.stdout.take().expect("stdout piped");
+        let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let tail = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            while let Ok(n) = stderr_pipe.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut tail) = tail.lock() {
+                    tail.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                    if tail.len() > STDERR_TAIL {
+                        let cut = tail.len() - STDERR_TAIL;
+                        let cut = (cut..tail.len())
+                            .find(|i| tail.is_char_boundary(*i))
+                            .unwrap_or(0);
+                        tail.drain(..cut);
+                    }
+                }
+            }
+        });
+
+        let (sender, incoming) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let closed = match reader.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
+                    Ok(0) => Some("fin de flux".to_owned()),
+                    Ok(_) if !line.ends_with('\n') && line.len() >= MAX_LINE => {
+                        Some("ligne de plus de 64 Mio".to_owned())
+                    }
+                    Ok(_) if line.trim().is_empty() => None,
+                    Ok(_) => match serde_json::from_str::<Value>(line.trim_end()) {
+                        Ok(value) => {
+                            if sender.send(Incoming::Line(value)).is_err() {
+                                return;
+                            }
+                            None
+                        }
+                        Err(_) => Some(format!(
+                            "ligne JSON invalide : {}",
+                            line.chars().take(200).collect::<String>()
+                        )),
+                    },
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(reason) = closed {
+                    let _ = sender.send(Incoming::Closed(reason));
+                    return;
+                }
+            }
+        });
+        Ok(Self {
+            tree,
+            child,
+            stdin,
+            incoming,
+            queued: VecDeque::new(),
+            stderr,
+            closed: None,
+            next_id: 0,
+        })
+    }
+
+    pub fn stderr_tail(&self) -> String {
+        self.stderr
+            .lock()
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// How the process ended, `None` while it runs (DEV-ESC-100).
+    pub fn exit(&mut self) -> Option<escape_core::engine::EngineExit> {
+        let stderr = self.stderr_tail();
+        escape_core::engine::EngineExit::of_child(&mut self.child, self.closed.as_deref(), &stderr)
+    }
+
+    fn closed_error(&self, reason: &str) -> StreamError {
+        let tail = self.stderr_tail();
+        let lines: Vec<&str> = tail.lines().collect();
+        let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+        StreamError::Closed(if tail.is_empty() {
+            reason.to_owned()
+        } else {
+            format!("{reason}\n{tail}")
+        })
+    }
+
+    pub fn send(&mut self, message: &Value) -> Result<(), StreamError> {
+        if let Some(reason) = &self.closed {
+            return Err(self.closed_error(&reason.clone()));
+        }
+        let mut line = serde_json::to_vec(message).expect("JSON values serialize");
+        line.push(b'\n');
+        self.stdin
+            .write_all(&line)
+            .and_then(|_| self.stdin.flush())
+            .map_err(StreamError::Write)
+    }
+
+    pub fn respond(&mut self, request_id: &Value, response: Value) -> Result<(), StreamError> {
+        self.send(&json!({ "type": "control_response", "response": {
+            "subtype": "success", "request_id": request_id, "response": response,
+        } }))
+    }
+
+    pub fn respond_error(&mut self, request_id: &Value, error: &str) -> Result<(), StreamError> {
+        self.send(&json!({ "type": "control_response", "response": {
+            "subtype": "error", "request_id": request_id, "error": error,
+        } }))
+    }
+
+    /// Sends a control request and waits for its response; everything else
+    /// received meanwhile is queued for `next`. Control requests from Claude
+    /// that arrive meanwhile are queued too, so `on_request` answers them in
+    /// place: Claude may need them (MCP handshake) before it answers us.
+    pub fn control(
+        &mut self,
+        request: Value,
+        timeout: Duration,
+        on_request: &mut dyn FnMut(&mut Self, &Value) -> Result<bool, StreamError>,
+    ) -> Result<Value, StreamError> {
+        self.next_id += 1;
+        let id = format!("escape-{}", self.next_id);
+        let what = request["subtype"].as_str().unwrap_or("contrôle").to_owned();
+        self.send(&json!({ "type": "control_request", "request_id": id, "request": request }))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let message = match self.incoming.recv_timeout(wait) {
+                Ok(Incoming::Line(message)) => message,
+                Ok(Incoming::Closed(reason)) => {
+                    self.closed = Some(reason.clone());
+                    return Err(self.closed_error(&reason));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(StreamError::Timeout {
+                        what,
+                        seconds: timeout.as_secs(),
+                    })
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(self.closed_error("lecteur arrêté"))
+                }
+            };
+            if message["type"] == "control_response" && message["response"]["request_id"] == id {
+                let response = &message["response"];
+                if response["subtype"] == "success" {
+                    return Ok(response["response"].clone());
+                }
+                return Err(StreamError::Control {
+                    what,
+                    message: response["error"]
+                        .as_str()
+                        .unwrap_or("erreur sans message")
+                        .to_owned(),
+                });
+            }
+            if message["type"] == "control_request" && on_request(self, &message)? {
+                continue;
+            }
+            self.queued.push_back(message);
+        }
+    }
+
+    /// Next message; `Ok(None)` on timeout.
+    pub fn next(&mut self, timeout: Duration) -> Result<Option<Value>, StreamError> {
+        if let Some(message) = self.queued.pop_front() {
+            return Ok(Some(message));
+        }
+        if let Some(reason) = &self.closed {
+            return Err(self.closed_error(&reason.clone()));
+        }
+        match self.incoming.recv_timeout(timeout) {
+            Ok(Incoming::Line(message)) => Ok(Some(message)),
+            Ok(Incoming::Closed(reason)) => {
+                self.closed = Some(reason.clone());
+                Err(self.closed_error(&reason))
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(self.closed_error("lecteur arrêté")),
+        }
+    }
+}
+
+impl Drop for ClaudeProcess {
+    fn drop(&mut self) {
+        if self.tree {
+            let _ = self.send(&json!({"type":"shutdown"}));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if self.child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            #[cfg(unix)]
+            // The child is still live and leads a group created by this spawn.
+            unsafe {
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
+            #[cfg(windows)]
+            {
+                let executable = std::env::var_os("SystemRoot")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"))
+                    .join("System32/taskkill.exe");
+                let _ = Command::new(executable)
+                    .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
+                    .output();
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

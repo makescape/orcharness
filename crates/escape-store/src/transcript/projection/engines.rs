@@ -1,0 +1,329 @@
+//! Events reported by the engines themselves: reasoning, the tools they ran
+//! in native modes, refusals, model changes and limits. Stateless.
+//!
+//! An ACP agent journals under its own id (`engine.opencode.reasoning`), which this
+//! crate does not know: [`acp`] reads them by their last segment.
+use super::emit::{capped, flat_text, str_of, Emit};
+use crate::transcript::model::{Block, Entry, Executor, Role};
+use serde_json::{json, Value};
+
+pub(super) fn project(emit: &Emit) -> Vec<Entry> {
+    let p = &emit.event.payload;
+    match emit.event.kind.as_str() {
+        "engine.claude.reasoning" | "engine.codex.reasoning" => {
+            let text = match emit.event.kind.as_str() {
+                "engine.codex.reasoning" => flat_text(&p["summary"]),
+                _ => str_of(p, "text").to_owned(),
+            };
+            if text.trim().is_empty() {
+                return Vec::new();
+            }
+            vec![emit.entry(
+                Role::Assistant,
+                vec![Block::Reasoning {
+                    text: capped(&text),
+                }],
+            )]
+        }
+        "engine.claude.tool" => vec![tool_use(
+            emit,
+            str_of(p, "id"),
+            str_of(p, "name"),
+            p.get("input").cloned().unwrap_or(Value::Null),
+        )],
+        "engine.claude.tool_result" => {
+            let status = if p["isError"] == true { "error" } else { "ok" };
+            let output = flat_text(&p["content"]);
+            vec![emit.result(str_of(p, "toolUseId"), status, &output, None)]
+        }
+        "engine.opencode.native_tool" => {
+            let data = &p["data"];
+            match str_of(p, "event") {
+                "session.tool.input.started" => vec![tool_use(
+                    emit,
+                    str_of(data, "id"),
+                    str_of(data, "name"),
+                    Value::Null,
+                )],
+                "session.tool.called" => vec![tool_use(
+                    emit,
+                    str_of(data, "id"),
+                    str_of(data, "name"),
+                    data["input"].clone(),
+                )],
+                "session.tool.success" => {
+                    vec![emit.result(str_of(data, "id"), "ok", &flat_text(&data["content"]), None)]
+                }
+                "session.tool.failed" => vec![emit.result(
+                    str_of(data, "id"),
+                    "error",
+                    &flat_text(&data["content"]),
+                    Some(flat_text(&data["error"])),
+                )],
+                _ => Vec::new(),
+            }
+        }
+        "engine.opencode.error" => vec![emit.notice(flat_text(p))],
+        "engine.opencode.interrupted" => vec![emit.notice("Tour interrompu".into())],
+        "engine.opencode.form" => vec![emit.notice(str_of(p, "title").into())],
+        "engine.opencode.form_answered" => {
+            if p["answer"].is_null() {
+                vec![emit.notice("Question ignorée".into())]
+            } else {
+                vec![emit.entry(
+                    Role::User,
+                    vec![Block::Text {
+                        text: flat_text(&p["answer"]),
+                    }],
+                )]
+            }
+        }
+        "engine.codex.item" => codex_item(emit),
+        "engine.claude.declined" | "engine.codex.declined" => vec![emit.notice(
+            format!(
+                "engine asked for {} {}: declined, only run_code is allowed",
+                str_of(p, "subtype"),
+                p.get("tool")
+                    .or_else(|| p.get("method"))
+                    .map(flat_text)
+                    .unwrap_or_default()
+            )
+            .trim_end()
+            .to_owned(),
+        )],
+        "engine.claude.refusal" => vec![emit.notice(format!(
+            "model {} refused ({})",
+            str_of(p, "originalModel"),
+            p.get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("no category")
+        ))],
+        "engine.claude.model" => {
+            vec![emit.notice(format!("model is now {}", flat_text(&p["model"])))]
+        }
+        "engine.codex.error" => vec![emit.notice(flat_text(&p["error"]))],
+        "engine.codex.warning" => vec![emit.notice(capped(&flat_text(&p["message"])))],
+        // Only the limits that stopped or slowed the engine.
+        "engine.claude.rate_limit" if p["rate_limit_info"]["status"] != "allowed" => {
+            let info = &p["rate_limit_info"];
+            vec![emit.notice(format!(
+                "rate limit {}: {}",
+                str_of(info, "rateLimitType"),
+                str_of(info, "status")
+            ))]
+        }
+        kind => acp(emit, kind),
+    }
+}
+
+/// `engine.<agent>.<what>` of an ACP agent (DEV-ESC-69): its reasoning, a refusal and
+/// a permission escape declined. Its own tool calls stay out: the one that does the
+/// work is the `run_code` cell, already in the thread, and any other stops the session.
+fn acp(emit: &Emit, kind: &str) -> Vec<Entry> {
+    let Some(what) = kind
+        .strip_prefix("engine.")
+        .and_then(|rest| rest.split_once('.'))
+        .filter(|(agent, _)| !matches!(*agent, "codex" | "claude"))
+        .map(|(_, what)| what)
+    else {
+        return Vec::new();
+    };
+    let p = &emit.event.payload;
+    match what {
+        "reasoning" => {
+            let text = str_of(p, "text");
+            if text.trim().is_empty() {
+                return Vec::new();
+            }
+            vec![emit.entry(
+                Role::Assistant,
+                vec![Block::Reasoning { text: capped(text) }],
+            )]
+        }
+        "refusal" => vec![emit.notice(format!("model refused ({})", str_of(p, "stopReason")))],
+        // `allow_once` is the card of the cell that does the work: nothing to say.
+        "permission" if !str_of(p, "answer").starts_with("allow") => {
+            let what = [str_of(p, "kind"), str_of(p, "title")]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let what = if what.is_empty() {
+                "a tool".into()
+            } else {
+                what
+            };
+            vec![emit.notice(format!(
+                "engine asked for permission {what}: declined, only run_code is allowed"
+            ))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn tool_use(emit: &Emit, id: &str, name: &str, input: Value) -> Entry {
+    emit.entry(
+        Role::Assistant,
+        vec![Block::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input,
+            executor: Executor::Engine,
+        }],
+    )
+}
+
+/// A command or a patch run by Codex itself: its call and its result.
+fn codex_item(emit: &Emit) -> Vec<Entry> {
+    let p = &emit.event.payload;
+    let item = &p["item"];
+    let id = str_of(item, "id");
+    let (name, input, output) = match str_of(p, "type") {
+        "commandExecution" => (
+            "shell",
+            json!({ "command": item["command"] }),
+            flat_text(&item["aggregatedOutput"]),
+        ),
+        "fileChange" => (
+            "apply_patch",
+            json!({ "changes": item["changes"] }),
+            String::new(),
+        ),
+        other => {
+            let other = if other.is_empty() { "?" } else { other };
+            return vec![emit.notice(format!("Codex item {other}"))];
+        }
+    };
+    let status = match (item["exitCode"].as_i64(), str_of(item, "status")) {
+        (Some(0), _) | (None, "completed") | (None, "") => "ok",
+        _ => "error",
+    };
+    vec![
+        tool_use(emit, id, name, input),
+        emit.result(id, status, &output, None),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::journal::Journal;
+    use crate::transcript::model::{Block, Executor};
+    use crate::transcript::project;
+    use serde_json::json;
+    use std::path::Path;
+
+    fn journal(dir: &Path) -> Journal {
+        Journal::open(dir.join("journal.sqlite3")).unwrap()
+    }
+
+    #[test]
+    fn engine_tools_are_kept_with_their_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let add = |kind: &str, payload| {
+            journal.append("t", Some(1), kind, payload).unwrap();
+        };
+        add(
+            "engine.claude.tool",
+            json!({ "id": "u1", "name": "Bash", "input": { "command": "ls" } }),
+        );
+        add(
+            "engine.claude.tool_result",
+            json!({ "toolUseId": "u1", "isError": true, "content": [{ "type": "text", "text": "non" }] }),
+        );
+        add(
+            "engine.codex.item",
+            json!({ "type": "commandExecution", "item": { "id": "i1", "command": "ls", "exitCode": 2, "aggregatedOutput": "x" } }),
+        );
+        add(
+            "engine.claude.rate_limit",
+            json!({ "rate_limit_info": { "status": "allowed", "rateLimitType": "five_hour" } }),
+        );
+        add(
+            "engine.claude.rate_limit",
+            json!({ "rate_limit_info": { "status": "rejected", "rateLimitType": "five_hour" } }),
+        );
+        add(
+            "engine.codex.warning",
+            json!({ "message": "Code Mode is unavailable" }),
+        );
+        let entries = project(&journal.task_events("t").unwrap());
+        assert_eq!(entries.len(), 6);
+        assert_eq!(
+            entries[4].content[0],
+            Block::Notice {
+                kind: "engine.claude.rate_limit".into(),
+                text: "rate limit five_hour: rejected".into()
+            }
+        );
+        assert!(
+            matches!(&entries[5].content[0], Block::Notice { text, .. } if text == "Code Mode is unavailable")
+        );
+        assert!(matches!(
+            &entries[0].content[0],
+            Block::ToolUse { executor: Executor::Engine, name, .. } if name == "Bash"
+        ));
+        assert!(matches!(
+            &entries[1].content[0],
+            Block::ToolResult { status, output, .. } if status == "error" && output == "non"
+        ));
+        assert!(matches!(
+            &entries[3].content[0],
+            Block::ToolResult { status, tool_use_id, .. } if status == "error" && tool_use_id == "i1"
+        ));
+    }
+
+    #[test]
+    fn an_acp_agent_shows_its_reasoning_refusals_and_declined_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let add = |kind: &str, payload| {
+            journal.append("t", Some(1), kind, payload).unwrap();
+        };
+        add(
+            "engine.opencode.reasoning",
+            json!({ "text": "Je lis le CSV." }),
+        );
+        add("engine.opencode.reasoning", json!({ "text": "  " }));
+        add(
+            "engine.opencode.tool",
+            json!({ "toolCallId": "c1", "title": "kernel_run_code", "kind": "other" }),
+        );
+        add(
+            "engine.opencode.permission",
+            json!({ "toolCallId": "c1", "title": "kernel_run_code", "kind": "other", "answer": "allow_once" }),
+        );
+        add(
+            "engine.opencode.permission",
+            json!({ "toolCallId": "c2", "title": "https://example.com", "kind": "fetch", "answer": "reject_once" }),
+        );
+        add(
+            "engine.opencode.refusal",
+            json!({ "stopReason": "refusal" }),
+        );
+        add("engine.opencode.usage", json!({ "measured": false }));
+        add("engine.opencode.context", json!({ "measured": false }));
+        // Codex and Claude keep their own reading: no second entry for them.
+        add(
+            "engine.codex.permission",
+            json!({ "answer": "reject_once" }),
+        );
+        let entries = project(&journal.task_events("t").unwrap());
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(
+            entries[0].content[0],
+            Block::Reasoning {
+                text: "Je lis le CSV.".into()
+            }
+        );
+        assert!(matches!(
+            &entries[1].content[0],
+            Block::Notice { kind, text } if kind == "engine.opencode.permission"
+                && text == "engine asked for permission fetch https://example.com: declined, only run_code is allowed"
+        ));
+        assert!(matches!(
+            &entries[2].content[0],
+            Block::Notice { text, .. } if text == "model refused (refusal)"
+        ));
+    }
+}

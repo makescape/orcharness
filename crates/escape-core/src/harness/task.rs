@@ -1,0 +1,786 @@
+//! A task: its detached worktree, its scratch directory and its kernel, from
+//! creation (which fails closed without a sandbox) to closing.
+use super::agents::AgentSource;
+use super::declared_agents::DeclaredAgents;
+use super::python::KernelPython;
+use super::rules::{self, Rules, UserRules};
+use super::skills::Skills;
+use super::workers::WorkerSource;
+use super::{Harness, HarnessError};
+use crate::flags::Flag;
+use crate::permissions::{Confinement, PermissionMode};
+use escape_git::{self as git, Worktree};
+use escape_kernel::python_env::TaskEnv;
+use escape_kernel::{self as kernel, Interrupter, KernelConfig, KernelError, KernelSupervisor};
+use escape_sandbox as sandbox;
+use escape_search::{IndexConfig, IndexOptions, WorktreeSearch, DEFAULT_MAX_TEXT_BYTES};
+use serde_json::{json, Value};
+use std::ffi::OsStr;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Taken to open a folder's shared history or to remove it: a deletion must not
+/// remove the history of a task being created.
+/// Where escape keeps the history of the tasks that work in `dir` itself. It
+/// exists as long as one of them does.
+pub fn folder_history(data_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let mut hasher = DefaultHasher::new();
+    escape_platform::canonicalize(dir)?.hash(&mut hasher);
+    Ok(data_dir
+        .join("repos")
+        .join(format!("folder-{:016x}", hasher.finish())))
+}
+
+/// The mark of a folder a task worked in, named like its history. It outlives
+/// the history: a `.git` the task made stays in the folder once its sessions are
+/// deleted, and nothing about it says who made it.
+fn worked_mark(data_dir: &Path, history: &OsStr) -> PathBuf {
+    data_dir.join("worked-folders").join(history)
+}
+
+/// Remembers for good that a task worked in `folder`, whose history is named
+/// `history`. A session without a project goes with its folder: nothing to keep.
+pub(super) fn mark_worked(data_dir: &Path, folder: &Path, history: &OsStr) -> std::io::Result<()> {
+    let sessions = escape_platform::canonicalize(data_dir.join("sessions"));
+    if sessions.is_ok_and(|root| folder.starts_with(root)) {
+        return Ok(());
+    }
+    let mark = worked_mark(data_dir, history);
+    if let Some(marks) = mark.parent() {
+        std::fs::create_dir_all(marks)?;
+    }
+    std::fs::write(mark, [])
+}
+
+/// What a task could write, as far as escape knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    /// The worktree of a task.
+    Worktree,
+    /// A folder a task works or worked in: a session without a project, or a
+    /// folder of the user, for good.
+    Folder,
+}
+
+/// Whether a task could write `dir`, a resolved path: a repository found
+/// there may be of its making, so git is never asked about it. Every driver
+/// decides with this, never with a rule of its own.
+pub fn written_by_a_task(data_dir: &Path, dir: &Path) -> Option<Written> {
+    let under = |name: &str| {
+        escape_platform::canonicalize(data_dir.join(name)).is_ok_and(|root| dir.starts_with(root))
+    };
+    if under("worktrees") {
+        return Some(Written::Worktree);
+    }
+    let worked = dir.ancestors().any(|above| {
+        folder_history(data_dir, above).is_ok_and(|history| {
+            let marked = |name| worked_mark(data_dir, name).exists();
+            history.exists() || history.file_name().is_some_and(marked)
+        })
+    });
+    (worked || under("sessions")).then_some(Written::Folder)
+}
+
+pub(super) static FOLDER_HISTORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held from the check of where a task may work to its trace (the mark of a folder
+/// worked in place, `task.created`): two creations at once could each pass its
+/// check before the other leaves its trace. Taken before [`FOLDER_HISTORY`].
+pub(super) static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What `task.created` says of a new task beyond its folder.
+/// Longest wait for one MCP request (connection, answer).
+const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// A request never outlives the cell that made it.
+pub(super) fn mcp_timeout(config: &super::HarnessConfig) -> Duration {
+    config.exec_timeout.min(MCP_REQUEST_TIMEOUT)
+}
+
+/// Who a task runs as, journaled in `task.created`: the engine account, for an engine
+/// with several, and the provider instance (`docs/agents/provider-instances.md`). escape
+/// knows no engine here: the host names both, the instance as an opaque id. `None`
+/// journals nothing of it; a reader then resolves it from the engine and the account.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub account: Option<String>,
+    pub instance: Option<String>,
+}
+
+impl Identity {
+    /// An account and no instance: what a caller that knows no instances journals.
+    pub fn account(account: Option<&str>) -> Self {
+        Self {
+            account: account.map(str::to_owned),
+            instance: None,
+        }
+    }
+}
+
+/// How a task starts, as `task.created` journals it.
+pub(super) struct Start {
+    pub mode: PermissionMode,
+    pub identity: Identity,
+    /// For a fork: the task and checkpoint it starts from, and the recap it got.
+    pub forked_from: Option<Value>,
+    /// For a worker: its coordinator, title and engine.
+    pub worker: Option<Value>,
+}
+
+impl Start {
+    pub fn new(mode: PermissionMode, identity: Identity) -> Self {
+        Self {
+            mode,
+            identity,
+            forked_from: None,
+            worker: None,
+        }
+    }
+}
+
+pub struct Task {
+    pub(super) runtime: super::RuntimeOptions,
+    pub id: String,
+    pub worktree: Worktree,
+    pub(super) scratch: PathBuf,
+    pub(super) kernel: KernelSupervisor,
+    pub(super) turn: u32,
+    pub(super) mode: PermissionMode,
+    /// For the engine, with its next consigne: what changed since the last turn.
+    pub(super) note: Option<String>,
+    /// `escape.grep` of this worktree; `None` when the `search.*` flags are off.
+    pub(super) search: Option<WorktreeSearch>,
+    /// Tree of the worktree after the last cell, for `kernel.files`.
+    pub(super) last_tree: Option<String>,
+    /// MCP servers of the task, connected on first use; `None` without `--mcp`.
+    pub(super) mcp: Option<escape_mcp::Hub>,
+    /// Where sub-agents come from; `None` leaves the task without `delegate`.
+    pub(super) agents: Option<Arc<dyn AgentSource>>,
+    /// Asks the sub-agents running now to stop, and a `wait` for workers to end.
+    pub(super) agents_stop: Arc<AtomicBool>,
+    /// Where workers run (`spawn_task`); `None` leaves the task without the worker tools.
+    pub(super) workers: Option<Arc<dyn WorkerSource>>,
+    /// The task that started this one as a worker, from its `task.created`.
+    pub(super) coordinator: Option<String>,
+    /// The project rules as the engine last got them.
+    pub(super) rules: Rules,
+    /// Whether the user said « not now » to the project's declarations in this session.
+    pub(super) trust: super::trust::TaskTrust,
+    /// The skills as the engine last got them.
+    pub(super) skills: Skills,
+    /// The declared agents as the engine last got them.
+    pub(super) declared_agents: DeclaredAgents,
+    /// The declared MCP servers as last journaled (`mcp.servers`).
+    pub(super) mcp_journaled: Option<Value>,
+    /// What may have put a secret in the kernel or the model's context.
+    pub(super) taint: super::taint::Taint,
+    /// Images already sent to the model in the turn that runs.
+    pub(super) image_budget: super::images::ImageBudget,
+    /// Its budget and what it spent, over all its turns.
+    pub(super) spend: super::budget::Spend,
+    /// Its secret files and their values, masked in what the model and the journal get.
+    pub(super) secrets: super::secrets::SecretFiles,
+    /// What the engine is told of the kernel's Python (DEV-ESC-83), from the one chosen.
+    pub(super) python_note: Option<String>,
+}
+
+impl Task {
+    pub fn turn(&self) -> u32 {
+        self.turn
+    }
+
+    pub fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
+    /// The project rules, for the instructions of an engine in escape mode: every
+    /// engine gets this same block ([`crate::engine::compose_instructions`]).
+    pub fn rules(&self) -> &Rules {
+        &self.rules
+    }
+
+    /// The skills of the task: the user's, and the project's the user trusted.
+    pub fn skills(&self) -> &Skills {
+        &self.skills
+    }
+
+    /// Why the task may hold a secret, empty when nothing says so ([`crate::taint`]).
+    pub fn taint(&self) -> &[crate::taint::TaintSource] {
+        self.taint.sources()
+    }
+
+    /// Its budget and what it spent so far ([`super::budget`]).
+    pub fn spend(&self) -> &super::budget::Spend {
+        &self.spend
+    }
+
+    /// Whether the task has MCP servers to call (`escape.mcp`), for its engine's instructions.
+    pub fn has_mcp(&self) -> bool {
+        self.mcp.is_some()
+    }
+
+    /// The agents `delegate` may run by name: the user's, the project's the user trusted,
+    /// and escape's; none for a task that cannot delegate.
+    pub fn declared_agents(&self) -> &DeclaredAgents {
+        &self.declared_agents
+    }
+
+    /// What escape adds of the task to the instructions of an engine in escape mode: what
+    /// holds the kernel in the task's mode (DEV-ESC-101), the kernel's Python, the rules,
+    /// the list of skills, then the declared agents. Every engine gets this same text
+    /// ([`crate::engine::compose_instructions`]); `None` without any.
+    pub fn project_context(&self) -> Option<String> {
+        let agents = self.declared_agents.block();
+        let kernel = Confinement::current().map(|c| self.mode.kernel_note(c));
+        let python = self.python_note.as_deref();
+        Self::context(&[
+            kernel,
+            python,
+            self.rules.block(),
+            self.skills.block(),
+            agents,
+        ])
+    }
+
+    /// The same for a sub-agent, which cannot delegate and runs the same Python in a
+    /// read-only kernel whatever the task's mode: the rules and `skills`, those it may load.
+    pub(super) fn agent_context(&self, skills: &Skills) -> Option<String> {
+        let kernel = Confinement::current().map(|c| PermissionMode::Plan.kernel_note(c));
+        let python = self.python_note.as_deref();
+        Self::context(&[kernel, python, self.rules.block(), skills.block()])
+    }
+
+    fn context(parts: &[Option<&str>]) -> Option<String> {
+        let parts: Vec<&str> = parts.iter().copied().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// For the engine with its next message, after what is already to tell it.
+    pub fn runtime_options(&self) -> &super::RuntimeOptions {
+        &self.runtime
+    }
+
+    pub fn add_note(&mut self, note: String) {
+        self.note = Some(match self.note.take() {
+            Some(earlier) => format!("{earlier}\n\n{note}"),
+            None => note,
+        });
+    }
+
+    /// Interrupts the running cell from another thread (UI button).
+    pub fn interrupter(&self) -> Interrupter {
+        self.kernel.interrupter()
+    }
+
+    /// Same sandbox as the task kernel, for an independent kernel (checks).
+    pub fn kernel_config(&self) -> &KernelConfig {
+        &self.kernel.config
+    }
+
+    pub fn search(&self) -> Option<&WorktreeSearch> {
+        self.search.as_ref()
+    }
+
+    /// The task can delegate from now on. The engine must announce `delegate` too.
+    pub fn set_agents(&mut self, source: Arc<dyn AgentSource>) {
+        self.agents = Some(source);
+    }
+
+    /// Set from another thread (UI button): sub-agents stop at their next step.
+    pub fn agents_stop(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.agents_stop)
+    }
+
+    /// The coordinator of a worker; `None` for any other task.
+    pub fn coordinator(&self) -> Option<&str> {
+        self.coordinator.as_deref()
+    }
+
+    /// Whether workers may start from this task: it has a worktree to give them a
+    /// copy of, and is no worker itself (depth 1). Without git, a worker would need a
+    /// repository escape never creates.
+    pub fn can_run_workers(&self) -> bool {
+        self.coordinator.is_none() && self.worktree.repo != self.worktree.path
+    }
+
+    /// The task can start workers from now on, when [`Self::can_run_workers`]; the
+    /// engine must announce the worker tools too. Returns whether it can.
+    pub fn set_workers(&mut self, source: Arc<dyn WorkerSource>) -> bool {
+        let can = self.can_run_workers();
+        if can {
+            self.workers = Some(source);
+        }
+        can
+    }
+}
+
+impl Harness {
+    pub fn create_task(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        base: &str,
+    ) -> Result<Task, HarnessError> {
+        self.create_task_with(repo, task_id, base, PermissionMode::default(), None)
+    }
+
+    /// `account`: the engine account the task runs on, journaled in `task.created`
+    /// for an engine that has several (Claude); `None` for the default one.
+    pub fn create_task_with(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        base: &str,
+        mode: PermissionMode,
+        account: Option<&str>,
+    ) -> Result<Task, HarnessError> {
+        let identity = Identity::account(account);
+        self.create_in_worktree(repo, task_id, base, mode, identity, None)
+    }
+
+    /// [`Self::create_task_with`], with the provider instance journaled beside the account.
+    pub fn create_task_as(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        base: &str,
+        mode: PermissionMode,
+        identity: Identity,
+    ) -> Result<Task, HarnessError> {
+        self.create_in_worktree(repo, task_id, base, mode, identity, None)
+    }
+
+    /// `worker`: what `task.created` keeps of a worker (its coordinator, title, engine).
+    pub(super) fn create_in_worktree(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        base: &str,
+        mode: PermissionMode,
+        identity: Identity,
+        worker: Option<Value>,
+    ) -> Result<Task, HarnessError> {
+        let python = self.preflight(task_id)?;
+        let user = self.user_rules()?;
+        // Resolved once: what is checked here is what git is then run in.
+        let repo = &escape_platform::canonicalize(repo)?;
+        let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
+        let (worktree_path, scratch) = self.worktree_slot(repo, task_id)?;
+        let worktree = Worktree::create(repo, &worktree_path, task_id, base)?;
+        // The folder the session was opened on, inside the repository: its rules count too.
+        let dir = rules::relative_dir(&worktree.repo, repo);
+        let rules = (dir.as_str(), user);
+        let start = Start {
+            worker,
+            ..Start::new(mode, identity)
+        };
+        self.start_task(worktree, scratch, task_id, python, None, start, rules)
+    }
+
+    /// Where the worktree of `task_id` goes, and its scratch directory, once
+    /// `repo` (resolved) may have one. Called under [`PLACEMENT`].
+    pub(super) fn worktree_slot(
+        &self,
+        repo: &Path,
+        task_id: &str,
+    ) -> Result<(PathBuf, PathBuf), HarnessError> {
+        // A task wrote there, `.git` included: nothing in it says where its repository is.
+        match written_by_a_task(&self.config.data_dir, repo) {
+            Some(Written::Worktree) => return Err(HarnessError::TaskWorktree(repo.into())),
+            Some(Written::Folder) => return Err(HarnessError::WorkedInPlace(repo.into())),
+            None => {}
+        }
+        // Nor where git runs for it: a linked worktree keeps that git dir elsewhere.
+        let common = git::common_dir(repo)?;
+        if written_by_a_task(&self.config.data_dir, &common).is_some() {
+            return Err(HarnessError::WorkedInPlace(repo.into()));
+        }
+        let worktree_path = self.config.data_dir.join("worktrees").join(task_id);
+        if worktree_path.exists() {
+            return Err(HarnessError::TaskExists(task_id.into()));
+        }
+        std::fs::create_dir_all(self.config.data_dir.join("worktrees"))?;
+        Ok((worktree_path, self.scratch(task_id)?))
+    }
+
+    /// The task works in `dir` itself: a folder that is not a git repository has
+    /// no worktree. Nothing of git is written there; the history of the task
+    /// lives in escape's data, for its checkpoints and its diff. The tasks of a
+    /// folder share one repository, each with its base and its checkpoint ref:
+    /// escape's git commands find a repository from the folder they run in.
+    pub fn create_task_in_folder(&self, dir: &Path, task_id: &str) -> Result<Task, HarnessError> {
+        self.create_task_in_folder_with(dir, task_id, PermissionMode::default(), None)
+    }
+
+    pub fn create_task_in_folder_with(
+        &self,
+        dir: &Path,
+        task_id: &str,
+        mode: PermissionMode,
+        account: Option<&str>,
+    ) -> Result<Task, HarnessError> {
+        self.create_task_in_folder_as(dir, task_id, mode, Identity::account(account))
+    }
+
+    /// [`Self::create_task_in_folder_with`], with the provider instance journaled beside
+    /// the account.
+    pub fn create_task_in_folder_as(
+        &self,
+        dir: &Path,
+        task_id: &str,
+        mode: PermissionMode,
+        identity: Identity,
+    ) -> Result<Task, HarnessError> {
+        let python = self.preflight(task_id)?;
+        let user = self.user_rules()?;
+        if !self.journal.task_events(task_id)?.is_empty() {
+            return Err(HarnessError::TaskExists(task_id.into()));
+        }
+        self.start_in_folder(dir, task_id, python, user, Start::new(mode, identity))
+    }
+
+    /// [`Self::create_task_in_folder_with`] once the task id is free.
+    pub(super) fn start_in_folder(
+        &self,
+        dir: &Path,
+        task_id: &str,
+        python: KernelPython,
+        user: Option<UserRules>,
+        start: Start,
+    ) -> Result<Task, HarnessError> {
+        let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_folder(dir)?;
+        let scratch = self.scratch(task_id)?;
+        let git_dir = folder_history(&self.config.data_dir, dir)?;
+        // Journaled before the lock is released: a deletion sees this task as a user.
+        let _history = FOLDER_HISTORY.lock().unwrap_or_else(|p| p.into_inner());
+        let worktree = Worktree::in_place(dir, &git_dir, task_id)?;
+        if let Some(history) = git_dir.file_name() {
+            mark_worked(&self.config.data_dir, &worktree.path, history)?;
+        }
+        self.start_task(
+            worktree,
+            scratch,
+            task_id,
+            python,
+            Some(&git_dir),
+            start,
+            ("", user),
+        )
+    }
+
+    /// Refuses a folder that holds the repository of a worktree task. A session
+    /// working in place there could write that repository's `.git` (its
+    /// configuration, its objects), and escape's git commands on the worktree
+    /// would run what it put there, outside the sandbox: no list of git settings
+    /// could empty them all. The other way round needs no check: a repository
+    /// under a folder worked in place stays a folder ([`written_by_a_task`]).
+    pub fn check_folder(&self, dir: &Path) -> Result<(), HarnessError> {
+        let dir = escape_platform::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        for created in self.journal.kinds_since(0, &["task.created"])? {
+            let p = &created.payload;
+            // A worktree task: no private history, and not run in place.
+            let worktree = p["gitDir"].as_str().is_none_or(str::is_empty)
+                && p["inPlace"].as_bool() != Some(true);
+            let Some(repo) = p["repo"].as_str().filter(|_| worktree) else {
+                continue;
+            };
+            let repo = escape_platform::canonicalize(repo).unwrap_or_else(|_| repo.into());
+            // Journaled since the git dir is checked too; read again for an older task.
+            let common = match p["commonDir"].as_str() {
+                Some(common) => Some(PathBuf::from(common)),
+                None => git::common_dir(&repo).ok(),
+            };
+            let common = common.map(|c| escape_platform::canonicalize(&c).unwrap_or(c));
+            if repo.starts_with(&dir) || common.is_some_and(|c| c.starts_with(&dir)) {
+                return Err(HarnessError::HoldsTaskRepository(repo));
+            }
+        }
+        Ok(())
+    }
+
+    /// The task changes `repo` itself, without a worktree. Only in a container
+    /// made for the run (Terminal-Bench): elsewhere the user's checkout would
+    /// change with no review, so it is refused.
+    pub fn create_task_in_place(&self, repo: &Path, task_id: &str) -> Result<Task, HarnessError> {
+        let python = self.preflight(task_id)?;
+        if sandbox::backend() != Some(sandbox::CONTAINER) {
+            return Err(HarnessError::InPlace);
+        }
+        let user = self.user_rules()?;
+        let scratch = self.scratch(task_id)?;
+        // escape's repository for the task lives in its data, never in the task directory.
+        let git_dir = self.config.data_dir.join("repos").join(task_id);
+        if git_dir.exists() {
+            return Err(HarnessError::TaskExists(task_id.into()));
+        }
+        let worktree = Worktree::in_place(repo, &git_dir, task_id)?;
+        let start = Start::new(PermissionMode::default(), Identity::default());
+        self.start_task(worktree, scratch, task_id, python, None, start, ("", user))
+    }
+
+    /// Fails closed before creating anything: a task in full access still needs
+    /// the sandbox, for its engine.
+    pub(super) fn preflight(&self, task_id: &str) -> Result<KernelPython, HarnessError> {
+        git::validate_task_id(task_id)?;
+        let python = self.kernel_python()?;
+        if sandbox::backend().is_none() {
+            return Err(KernelError::Sandbox(sandbox::SandboxError::Unsupported(
+                sandbox::unsupported_reason(),
+            ))
+            .into());
+        }
+        Ok(python)
+    }
+
+    pub(super) fn scratch(&self, task_id: &str) -> Result<PathBuf, HarnessError> {
+        let scratch = self.config.data_dir.join("scratch").join(task_id);
+        std::fs::create_dir_all(&scratch)?;
+        escape_platform::restrict_dir(&scratch)?;
+        Ok(scratch)
+    }
+
+    // What `task.created` journals, one argument each.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_task(
+        &self,
+        worktree: Worktree,
+        scratch: PathBuf,
+        task_id: &str,
+        python: KernelPython,
+        // Set for a folder task: its reopening and its diff need it.
+        git_dir: Option<&Path>,
+        Start {
+            mode,
+            identity: Identity { account, instance },
+            forked_from,
+            worker,
+        }: Start,
+        // The folder of the session under the task's, and the user's rules read before.
+        (dir, user): (&str, Option<UserRules>),
+    ) -> Result<Task, HarnessError> {
+        let rules = Rules::read(&worktree.path, dir, user.as_ref());
+        // A worktree task: the git dir no session in place may reach (`check_folder`).
+        let in_place = worktree.repo == worktree.path;
+        let common_dir = (git_dir.is_none() && !in_place)
+            .then(|| worktree.common_dir())
+            .transpose()?;
+        let mut created = json!({
+                "escapeVersion": crate::VERSION, "commonDir": common_dir,
+                "repo": worktree.repo, "base": worktree.base, "worktree": worktree.path,
+                "checkpointRef": worktree.checkpoint_ref,
+                "sandbox": if mode.sandboxed() { sandbox::backend() } else { None },
+                "permissionMode": mode, "account": account, "instance": instance, "inPlace": in_place, "gitDir": git_dir, "execTimeoutSecs": self.config.exec_timeout.as_secs(),
+                "kernelLimits": self.kernel_limits().journal(),
+                "flags": self.config.flags.snapshot(), "toolchains": self.config.toolchains,
+                "mcpServers": self.config.mcp_servers.iter().map(escape_mcp::ServerSpec::journal).collect::<Vec<_>>(),
+                "rules": rules.journal(), "worker": worker, "python": python.journal(),
+        });
+        // A fork says where it comes from (`task.forked` on the other side).
+        if let Some(origin) = forked_from {
+            created["forkedFrom"] = origin;
+        }
+        self.record(task_id, None, "task.created", created)?;
+        let mut task = self.build_task(worktree, scratch, task_id, python, 0, mode)?;
+        task.coordinator = worker
+            .as_ref()
+            .and_then(super::workers::journaled_coordinator_of);
+        task.rules = rules;
+        if !self.config.budget.is_empty() {
+            self.set_budget(&mut task, self.config.budget.clone())?;
+        }
+        self.guard_skills(&mut task);
+        self.take_skills(&mut task, &serde_json::Value::Null, false)?;
+        Ok(task)
+    }
+
+    /// Between two turns. A kernel changing side of the sandbox restarts and loses
+    /// its Python state; earlier answers no longer hold, as with a new policy.
+    pub fn set_mode(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
+        if mode == task.mode {
+            return Ok(());
+        }
+        let restarted =
+            mode.sandboxed() != task.mode.sandboxed() || mode.read_only() != task.mode.read_only();
+        let mut note = mode.change_note(Confinement::current());
+        if restarted {
+            note.push_str(
+                " The kernel restarted: variables and imports of earlier cells are gone.",
+            );
+        }
+        self.record(
+            &task.id,
+            None,
+            "task.mode_changed",
+            json!({ "from": task.mode, "to": mode, "kernelRestarted": restarted, "note": note }),
+        )?;
+        if restarted {
+            task.kernel.shutdown();
+            task.kernel.config.sandboxed = mode.sandboxed();
+            task.kernel.config.read_only = mode.read_only();
+        }
+        self.grants().forget(&task.id);
+        task.mode = mode;
+        task.note = Some(note);
+        Ok(())
+    }
+
+    /// The caps of every kernel of this harness: tasks, workers and sub-agents alike.
+    pub fn kernel_limits(&self) -> kernel::KernelLimits {
+        kernel::KernelLimits::resolve(
+            self.config.kernel_memory,
+            self.config.cell_cpu,
+            self.config.exec_timeout,
+            sandbox::backend() == Some(sandbox::CONTAINER),
+        )
+    }
+
+    /// The task around its worktree: a kernel (started on first use), search and MCP.
+    /// `turn` is the last turn already run, 0 for a new task.
+    pub(super) fn build_task(
+        &self,
+        worktree: Worktree,
+        scratch: PathBuf,
+        task_id: &str,
+        python: KernelPython,
+        turn: u32,
+        mode: PermissionMode,
+    ) -> Result<Task, HarnessError> {
+        let denied_roots = kernel::default_denied_roots();
+        let common_dir = worktree.common_dir()?;
+        let readable_roots = vec![common_dir.clone()];
+        let python_note = python.note();
+        // Its own environment over escape's, for a kernel in full access, lives
+        // with the task's scratch files and goes with them.
+        let python_env = python.env.as_ref().map(|env| TaskEnv {
+            shared: env.dir.clone(),
+            own: scratch.join("python-env"),
+        });
+        let kernel = KernelSupervisor::new(KernelConfig {
+            python: python.path,
+            python_env,
+            task_id: task_id.into(),
+            worktree: worktree.path.clone(),
+            runtime_dir: self.config.data_dir.join("runtime"),
+            scratch_dir: scratch.join("home"),
+            denied_roots,
+            readable_roots,
+            write_denied: self.config.policy.write_protected(&worktree.path),
+            tool_dirs: self.config.toolchains.clone(),
+            sandboxed: mode.sandboxed(),
+            read_only: mode.read_only(),
+            exec_timeout: self.config.exec_timeout,
+            interrupt_grace: Duration::from_secs(2),
+            startup_timeout: Duration::from_secs(15),
+            limits: self.kernel_limits(),
+        });
+        let search = self.search_for(&worktree, common_dir, task_id);
+        let mut task = Task {
+            runtime: super::RuntimeOptions::from_flags(&self.config.flags),
+            id: task_id.into(),
+            worktree,
+            scratch,
+            kernel,
+            turn,
+            mode,
+            note: None,
+            search,
+            last_tree: None,
+            mcp: (!self.config.mcp_servers.is_empty())
+                .then(|| self.hub(self.config.mcp_servers.clone(), mcp_timeout(&self.config))),
+            agents: None,
+            agents_stop: Arc::default(),
+            workers: None,
+            coordinator: None,
+            rules: Rules::default(),
+            trust: Default::default(),
+            skills: Skills::default(),
+            declared_agents: DeclaredAgents::default(),
+            mcp_journaled: None,
+            taint: Default::default(),
+            image_budget: Default::default(),
+            spend: Default::default(),
+            secrets: Default::default(),
+            python_note,
+        };
+        self.refresh_secrets(&mut task, super::secrets::Look::Walk)?;
+        Ok(task)
+    }
+
+    /// Phase 2 starts building (or opening) the index of the base commit now,
+    /// so that it is often ready by the first search. The index directory and
+    /// the FSEvents cookies live in the data directory, out of the kernel's reach.
+    fn search_for(
+        &self,
+        worktree: &Worktree,
+        common_dir: PathBuf,
+        task_id: &str,
+    ) -> Option<WorktreeSearch> {
+        let index_dir = self.config.data_dir.join("index");
+        if self.config.flags.on(Flag::SearchIndex) {
+            return Some(WorktreeSearch::with_index(
+                &worktree.path,
+                IndexOptions {
+                    config: IndexConfig {
+                        store: index_dir.clone(),
+                        max_text_bytes: DEFAULT_MAX_TEXT_BYTES,
+                    },
+                    common_dir,
+                    base: worktree.base.clone(),
+                    cookies: Some(index_dir.join("cookies").join(task_id)),
+                },
+            ));
+        }
+        self.config
+            .flags
+            .on(Flag::SearchGrep)
+            .then(|| WorktreeSearch::new(&worktree.path))
+    }
+
+    pub fn close_task(&self, mut task: Task) -> Result<(), HarnessError> {
+        task.kernel.shutdown();
+        self.grants().forget(&task.id);
+        let closed = self.record(
+            &task.id,
+            None,
+            "task.closed",
+            json!({ "worktree": task.worktree.path }),
+        );
+        self.forget_secrets(&task.id);
+        closed.map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_a_task_could_write_is_known_whatever_it_holds() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let resolved = |path: &Path| {
+            std::fs::create_dir_all(path).unwrap();
+            escape_platform::canonicalize(path).unwrap()
+        };
+        let written = |path: &Path| written_by_a_task(data.path(), &resolved(path));
+
+        assert_eq!(written(elsewhere.path()), None);
+        let worktree = data.path().join("worktrees/desk-a");
+        assert_eq!(written(&worktree.join("src")), Some(Written::Worktree));
+        let session = data.path().join("sessions/desk-b");
+        assert_eq!(written(&session), Some(Written::Folder));
+
+        // A folder of the user, worked in place: itself and what it holds.
+        let folder = elsewhere.path().join("projet");
+        assert_eq!(written(&folder), None);
+        let history = folder_history(data.path(), &resolved(&folder)).unwrap();
+        std::fs::create_dir_all(&history).unwrap();
+        assert_eq!(written(&folder), Some(Written::Folder));
+        assert_eq!(written(&folder.join("a/b")), Some(Written::Folder));
+        assert_eq!(written(elsewhere.path()), None, "not what holds it");
+    }
+}

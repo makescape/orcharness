@@ -1,0 +1,418 @@
+//! What a task spent against its budget: pure accounting, from the engine's reports
+//! and the journal, without any I/O.
+use super::prices::cost;
+use crate::usage::TokenUsage;
+use escape_store::journal::Event;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Share of a limit at which `budget.warning` is journaled, once per limit.
+pub const WARNING_RATIO: f64 = 0.8;
+
+/// The limits of one task, each optional. Tokens count every kind (input, cache,
+/// output); dollars are the API-equivalent cost of [`super::prices`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Budget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd: Option<f64>,
+}
+
+impl Budget {
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_none() && self.usd.is_none()
+    }
+
+    /// A limit must be above zero: a budget of nothing would refuse every turn.
+    pub fn check(&self) -> Result<(), String> {
+        if self.tokens == Some(0) {
+            return Err("budget en jetons : un entier positif".into());
+        }
+        if self.usd.is_some_and(|usd| !usd.is_finite() || usd <= 0.0) {
+            return Err("budget en dollars : un montant positif".into());
+        }
+        Ok(())
+    }
+}
+
+/// Which limit of a budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Limit {
+    Tokens,
+    Usd,
+}
+
+/// A limit reached: the share warned at, or the whole of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crossing {
+    pub limit: Limit,
+    pub used: f64,
+    pub budget: f64,
+}
+
+impl Crossing {
+    pub fn journal(&self) -> Value {
+        json!({ "limit": self.limit, "used": self.used, "budget": self.budget })
+    }
+
+    /// For the user, in `turn.failed`.
+    pub fn describe(&self) -> String {
+        match self.limit {
+            Limit::Tokens => format!(
+                "{} jetons utilisés pour un budget de {}",
+                self.used as u64, self.budget as u64
+            ),
+            Limit::Usd => format!(
+                "{:.2} $ (coût API équivalent) pour un budget de {:.2} $",
+                self.used, self.budget
+            ),
+        }
+    }
+}
+
+/// What one report added, for `budget.usage`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Added {
+    pub tokens: u64,
+    /// `None` when part of it has no price.
+    pub usd: Option<f64>,
+    /// Models seen for the first time without a price ("?" for a model not named).
+    pub unpriced: Vec<String>,
+}
+
+/// The spending of a task, over all its turns.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Spend {
+    budget: Budget,
+    tokens: u64,
+    /// The cost of the tokens that have a price.
+    usd: f64,
+    /// Models without a price: while any, the budget in dollars does not apply.
+    unpriced: Vec<String>,
+    /// Limits already warned of under this budget.
+    warned: Vec<Limit>,
+    /// The engine's last report in the running turn, per model.
+    turn: Vec<TokenUsage>,
+    /// Whether the engine reported anything in the running turn.
+    measured: bool,
+}
+
+impl Spend {
+    pub fn new(budget: Budget) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+
+    pub fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.tokens
+    }
+
+    /// The cost so far, `None` once a model without a price was used.
+    pub fn usd(&self) -> Option<f64> {
+        self.unpriced.is_empty().then_some(self.usd)
+    }
+
+    pub fn unpriced(&self) -> &[String] {
+        &self.unpriced
+    }
+
+    /// A new budget, warned of afresh; what was spent stays.
+    pub fn set_budget(&mut self, budget: Budget) {
+        self.budget = budget;
+        self.warned.clear();
+    }
+
+    pub fn start_turn(&mut self) {
+        self.turn.clear();
+        self.measured = false;
+    }
+
+    /// Whether the engine reported tokens in the running turn.
+    pub fn measured(&self) -> bool {
+        self.measured
+    }
+
+    /// The engine's report of the turn so far: what it adds since its last one.
+    pub fn report(&mut self, report: &[TokenUsage]) -> Vec<TokenUsage> {
+        self.measured = true;
+        let added = report
+            .iter()
+            .map(|now| {
+                let before = self.turn.iter().find(|u| u.model == now.model);
+                before.map_or_else(|| now.clone(), |before| now.since(before))
+            })
+            .filter(|usage| usage.total() > 0)
+            .collect();
+        for now in report {
+            match self.turn.iter_mut().find(|u| u.model == now.model) {
+                Some(entry) => *entry = now.clone(),
+                None => self.turn.push(now.clone()),
+            }
+        }
+        added
+    }
+
+    /// Counts `usages` (of the engine or of sub-agents) in the task.
+    pub fn add(&mut self, usages: &[TokenUsage]) -> Added {
+        let mut added = Added {
+            tokens: 0,
+            usd: Some(0.0),
+            unpriced: Vec::new(),
+        };
+        for usage in usages {
+            added.tokens += usage.total();
+            match cost(usage) {
+                Some(usd) => {
+                    self.usd += usd;
+                    added.usd = added.usd.map(|sum| sum + usd);
+                }
+                None => {
+                    added.usd = None;
+                    let model = usage.model.clone().unwrap_or_else(|| "?".into());
+                    if !self.unpriced.contains(&model) {
+                        self.unpriced.push(model.clone());
+                        added.unpriced.push(model);
+                    }
+                }
+            }
+        }
+        self.tokens += added.tokens;
+        added
+    }
+
+    /// The limits crossed since the last call: each warning once, then the first
+    /// limit wholly spent, if any.
+    pub fn crossings(&mut self) -> (Vec<Crossing>, Option<Crossing>) {
+        let mut warnings = Vec::new();
+        for crossing in self.levels() {
+            if crossing.used >= crossing.budget * WARNING_RATIO
+                && !self.warned.contains(&crossing.limit)
+            {
+                self.warned.push(crossing.limit);
+                warnings.push(crossing);
+            }
+        }
+        (warnings, self.exceeded())
+    }
+
+    /// The first limit wholly spent: no turn starts, and a running one stops.
+    pub fn exceeded(&self) -> Option<Crossing> {
+        self.levels().into_iter().find(|c| c.used >= c.budget)
+    }
+
+    /// Each limit that applies, with what was used of it. The budget in dollars
+    /// does not apply while a model has no price.
+    fn levels(&self) -> Vec<Crossing> {
+        let tokens = self.budget.tokens.map(|budget| Crossing {
+            limit: Limit::Tokens,
+            used: self.tokens as f64,
+            budget: budget as f64,
+        });
+        let usd = self.budget.usd.filter(|_| self.unpriced.is_empty());
+        let usd = usd.map(|budget| Crossing {
+            limit: Limit::Usd,
+            used: self.usd,
+            budget,
+        });
+        tokens.into_iter().chain(usd).collect()
+    }
+
+    /// The payload of `budget.usage`, read back by [`Self::journaled`].
+    pub fn journal(&self, added: &Added) -> Value {
+        json!({
+            "tokens": self.tokens, "usd": self.usd, "priced": self.unpriced.is_empty(),
+            "unpriced": self.unpriced,
+            "added": { "tokens": added.tokens, "usd": added.usd },
+            "budget": self.budget,
+        })
+    }
+
+    /// The spending of a task as its journal tells it, for a reopened task: the last
+    /// budget set (`budget.set`), the totals of the last `budget.usage`, and the
+    /// warnings journaled since that budget.
+    pub fn journaled(events: &[Event]) -> Self {
+        let mut spend = Self::default();
+        for event in events {
+            let p = &event.payload;
+            match event.kind.as_str() {
+                "budget.set" => {
+                    spend.set_budget(serde_json::from_value(p.clone()).unwrap_or_default())
+                }
+                "budget.usage" => {
+                    spend.tokens = p["tokens"].as_u64().unwrap_or(spend.tokens);
+                    spend.usd = p["usd"].as_f64().unwrap_or(spend.usd);
+                    if let Some(models) = p["unpriced"].as_array() {
+                        spend.unpriced = models
+                            .iter()
+                            .filter_map(|m| m.as_str().map(str::to_owned))
+                            .collect();
+                    }
+                }
+                "budget.warning" => {
+                    if let Ok(limit) = serde_json::from_value(p["limit"].clone()) {
+                        spend.warned.push(limit);
+                    }
+                }
+                _ => {}
+            }
+        }
+        spend
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(model: Option<&str>, input: u64, output: u64) -> TokenUsage {
+        TokenUsage {
+            model: model.map(str::to_owned),
+            input,
+            output,
+            ..TokenUsage::default()
+        }
+    }
+
+    fn tokens(n: u64) -> Budget {
+        Budget {
+            tokens: Some(n),
+            usd: None,
+        }
+    }
+
+    #[test]
+    fn a_report_replaces_the_one_before_and_adds_only_what_is_new() {
+        let mut spend = Spend::new(Budget::default());
+        spend.start_turn();
+        let first = spend.report(&[usage(Some("a"), 100, 0)]);
+        spend.add(&first);
+        let second = spend.report(&[usage(Some("a"), 150, 20), usage(Some("b"), 5, 0)]);
+        assert_eq!(
+            second,
+            vec![usage(Some("a"), 50, 20), usage(Some("b"), 5, 0)]
+        );
+        spend.add(&second);
+        assert_eq!(spend.tokens(), 175);
+        // Same report again: nothing new.
+        assert!(spend
+            .report(&[usage(Some("a"), 150, 20), usage(Some("b"), 5, 0)])
+            .is_empty());
+        // A new turn starts from nothing: its report is all new, added to the total.
+        spend.start_turn();
+        assert!(!spend.measured());
+        let next = spend.report(&[usage(Some("a"), 10, 0)]);
+        spend.add(&next);
+        assert_eq!(spend.tokens(), 185);
+    }
+
+    #[test]
+    fn eighty_percent_warns_once_and_the_whole_budget_stops() {
+        let mut spend = Spend::new(tokens(1000));
+        spend.add(&[usage(None, 700, 0)]);
+        assert_eq!(spend.crossings(), (vec![], None));
+        spend.add(&[usage(None, 100, 0)]);
+        let (warnings, exceeded) = spend.crossings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].limit, Limit::Tokens);
+        assert_eq!(exceeded, None);
+        spend.add(&[usage(None, 150, 0)]);
+        assert_eq!(spend.crossings(), (vec![], None), "warned once");
+        spend.add(&[usage(None, 50, 0)]);
+        let (warnings, exceeded) = spend.crossings();
+        assert!(warnings.is_empty());
+        let exceeded = exceeded.unwrap();
+        assert_eq!((exceeded.used, exceeded.budget), (1000.0, 1000.0));
+        assert!(exceeded.describe().contains("1000 jetons"));
+    }
+
+    #[test]
+    fn a_jump_past_the_limit_warns_then_stops() {
+        let mut spend = Spend::new(tokens(100));
+        spend.add(&[usage(None, 500, 0)]);
+        let (warnings, exceeded) = spend.crossings();
+        assert_eq!(warnings.len(), 1);
+        assert!(exceeded.is_some());
+    }
+
+    #[test]
+    fn an_unknown_price_suspends_the_budget_in_dollars_not_the_tokens() {
+        let mut spend = Spend::new(Budget {
+            tokens: Some(10_000_000),
+            usd: Some(1.0),
+        });
+        // 1 M output tokens of Opus 5.5: 20 $.
+        let added = spend.add(&[usage(Some("claude-opus-5-5"), 0, 1_000_000)]);
+        assert_eq!(added.usd, Some(20.0));
+        assert_eq!(spend.exceeded().unwrap().limit, Limit::Usd);
+
+        let mut spend = Spend::new(Budget {
+            tokens: Some(100),
+            usd: Some(1.0),
+        });
+        let added = spend.add(&[usage(Some("local"), 10, 0), usage(None, 10, 0)]);
+        assert_eq!(added.usd, None);
+        assert_eq!(added.unpriced, vec!["local".to_owned(), "?".to_owned()]);
+        assert_eq!(spend.usd(), None);
+        spend.add(&[usage(Some("claude-opus-5-5"), 0, 1_000_000)]);
+        // 20 $ spent on a 1 $ budget, but not every token has a price: only tokens count.
+        assert_eq!(spend.exceeded().unwrap().limit, Limit::Tokens);
+        let unpriced = spend.add(&[usage(Some("local"), 1, 0)]).unpriced;
+        assert!(unpriced.is_empty(), "said once per model");
+    }
+
+    #[test]
+    fn a_reopened_task_reads_its_spending_from_the_journal() {
+        let mut spend = Spend::new(tokens(1000));
+        let added = spend.add(&[usage(Some("claude-opus-5-5"), 850, 0)]);
+        let (warnings, _) = spend.crossings();
+        let event = |kind: &str, payload: Value| Event {
+            seq: 0,
+            ts_ms: 0,
+            task_id: "t".into(),
+            turn: Some(1),
+            kind: kind.into(),
+            payload,
+        };
+        let events = vec![
+            event("budget.set", json!({ "tokens": 1000 })),
+            event("budget.usage", spend.journal(&added)),
+            event("budget.warning", warnings[0].journal()),
+        ];
+        let mut reopened = Spend::journaled(&events);
+        assert_eq!(reopened.tokens(), 850);
+        assert!((reopened.usd().unwrap() - 0.0034).abs() < 1e-12);
+        assert_eq!(reopened.budget(), &tokens(1000));
+        // Cumulated over turns: warned already, so the next report only stops.
+        reopened.start_turn();
+        let more = reopened.report(&[usage(Some("claude-opus-5-5"), 200, 0)]);
+        reopened.add(&more);
+        let (warnings, exceeded) = reopened.crossings();
+        assert!(warnings.is_empty());
+        assert_eq!(exceeded.unwrap().used, 1050.0);
+        // A new budget warns afresh.
+        let events = [events, vec![event("budget.set", json!({ "tokens": 5000 }))]].concat();
+        assert!(Spend::journaled(&events).warned.is_empty());
+    }
+
+    #[test]
+    fn a_budget_of_nothing_is_refused() {
+        assert!(tokens(0).check().is_err());
+        assert!(Budget {
+            tokens: None,
+            usd: Some(-1.0)
+        }
+        .check()
+        .is_err());
+        assert!(Budget::default().check().is_ok());
+        assert!(Budget::default().is_empty());
+    }
+}

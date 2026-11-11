@@ -1,0 +1,103 @@
+# Crates follow the blocks of the reference schema (docs/schema-escape-v2.png).
+# The root package is the harness driver: CLI, use cases and benchmark.
+[workspace]
+members = ["crates/*", "host/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Dependency versions belong to this workspace; consumers lock their own resolution.
+[workspace.dependencies]
+# Masking the secret values of a task's folder in every output (escape-core, secret_values).
+aho-corasick = "1"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+escape-api = { path = "crates/escape-api" }
+escape-bench = { path = "crates/escape-bench" }
+escape-core = { path = "crates/escape-core" }
+escape-engine-acp = { path = "crates/escape-engine-acp" }
+escape-engine-claude = { path = "crates/escape-engine-claude" }
+escape-engine-codex = { path = "crates/escape-engine-codex" }
+escape-git = { path = "crates/escape-git" }
+# A machine's harness without Tauri (bins escape-server and escaped); the app takes it by path.
+escape-host = { path = "host/escape-host" }
+escape-kernel = { path = "crates/escape-kernel" }
+escape-mcp = { path = "crates/escape-mcp" }
+escape-platform = { path = "crates/escape-platform" }
+escape-protocol = { path = "crates/escape-protocol" }
+# The contract between a client and the harness: serde and serde_json only (harness/host).
+escape-rpc = { path = "host/escape-rpc" }
+escape-search = { path = "crates/escape-search" }
+escape-sandbox = { path = "crates/escape-sandbox" }
+escape-store = { path = "crates/escape-store" }
+flate2 = "1"
+globset = "0.4.21"
+http-body-util = "0.1.5"
+ignore = "0.4"
+hyper = { version = "1.12", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+libc = "0.2.191"
+memmap2 = "0.9.12"
+notify = "8"
+rayon = "1.12"
+# Test certificates of the fake https MCP servers, never in a build for the user.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+regex = "1.13"
+regex-syntax = "0.8.11"
+# HTTPS of escape-host only (harness/host): never in harness/crates.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+# TLS of the MCP client, on ring: no aws-lc (cmake, nasm) in the musl build of escape-server.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2"
+tempfile = "3"
+# TypeScript of the wire contract (escape-rpc), in its tests only: never in a build.
+ts-rs = "12.0.1"
+tokio = { version = "1.54", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+# The macOS packages of an ACP agent (OpenCode) are zip files: read only, deflate only.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[package]
+name = "escape-harness"
+description = "escape v2 harness: CLI, use cases, and benchmark on top of the schema crates."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Bench binary only (Terminal-Bench, Linux musl): compiles in the `container` sandbox
+# mode (ESCAPE_SANDBOX=container, `run --in-place`). Never in a build for the user.
+tbench = ["escape-sandbox/container"]
+
+[dependencies]
+escape-api.workspace = true
+escape-bench.workspace = true
+escape-platform.workspace = true
+escape-core.workspace = true
+escape-engine-acp.workspace = true
+escape-engine-claude.workspace = true
+escape-engine-codex.workspace = true
+escape-git.workspace = true
+escape-kernel.workspace = true
+escape-mcp.workspace = true
+escape-protocol.workspace = true
+escape-sandbox.workspace = true
+escape-search.workspace = true
+escape-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tempfile.workspace = true

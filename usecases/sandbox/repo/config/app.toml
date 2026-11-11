@@ -1,0 +1,10 @@
+build_id = "2026.11.3"
+
+[service]
+name = "stock"
+log_level = "info"
+
+[warehouses]
+lyon = { capacity = 1200, alert_below = 150 }
+lille = { capacity = 800, alert_below = 100 }
+nantes = { capacity = 650, alert_below = 80 }

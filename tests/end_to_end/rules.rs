@@ -1,0 +1,214 @@
+//! The project rules: read once by escape, the same block for every engine,
+//! journaled with their digests, and given again when they change.
+use crate::support::{git, python, repo, tempdir, Collect};
+use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use escape_harness::permissions::{Decision, PermissionMode, StaticApprover};
+use escape_harness::{Harness, HarnessConfig};
+use serde_json::json;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Keeps the consigne of each turn as the engine got it, and answers nothing.
+/// `native`: it reads the project's files itself, as a native engine of the bench.
+#[derive(Default)]
+struct Heard(Vec<String>, bool);
+
+impl Engine for Heard {
+    fn name(&self) -> &str {
+        "heard"
+    }
+
+    fn takes_rules(&self) -> bool {
+        !self.1
+    }
+
+    fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.0.push(consigne.to_owned());
+        Ok(())
+    }
+
+    fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        Ok(EngineStep::Done)
+    }
+}
+
+/// Sub-agents of both engines: what each got for its instructions.
+#[derive(Default)]
+struct Agents(Mutex<Vec<(String, Option<String>)>>);
+
+impl escape_harness::harness::AgentSource for Agents {
+    fn connect(
+        &self,
+        engine: &str,
+        _worktree: &Path,
+        _notes: &str,
+        rules: Option<&str>,
+    ) -> Result<Box<dyn Engine>, String> {
+        let mut heard = self.0.lock().unwrap();
+        heard.push((engine.to_owned(), rules.map(str::to_owned)));
+        Ok(Box::new(ScriptedEngine::new(Vec::new())))
+    }
+
+    fn home_engine(&self) -> &str {
+        "codex"
+    }
+}
+
+fn open(dir: &Path, user: &Path) -> Harness {
+    let mut config = HarnessConfig::new(dir.join("data"));
+    config.user_rules = Some(user.to_path_buf());
+    let approver = Arc::new(StaticApprover(Decision::Allow));
+    Harness::open(config, approver, Arc::new(Collect::default())).unwrap()
+}
+
+#[test]
+fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() {
+    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    std::fs::write(repo.join("AGENTS.md"), "Use tabs. See @docs/style.md\n").unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    std::fs::write(repo.join("docs/style.md"), "Short names.\n").unwrap();
+    std::fs::create_dir_all(repo.join("app")).unwrap();
+    std::fs::write(repo.join("app/CLAUDE.md"), "App rule.\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "rules"]);
+    let user = dir.path().join("config/escape/AGENTS.md");
+    std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+    std::fs::write(&user, "Answer in French.\n").unwrap();
+
+    let harness = open(dir.path(), &user);
+    // Opened on `app`: the root's rules, then those of the folder of the session.
+    let mut task = harness
+        .create_task_with(
+            &repo.join("app"),
+            "rules-1",
+            "HEAD",
+            PermissionMode::Ask,
+            None,
+        )
+        .unwrap();
+    let files: Vec<&str> = task.rules().files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(&files[1..], ["AGENTS.md", "docs/style.md", "app/CLAUDE.md"]);
+    let block = task.rules().block().unwrap().to_owned();
+    for rule in [
+        "Answer in French.",
+        "Use tabs.",
+        "Short names.",
+        "App rule.",
+    ] {
+        assert!(block.contains(rule), "{rule} : {block}");
+    }
+    let events = harness.journal().task_events("rules-1").unwrap();
+    let created = &events
+        .iter()
+        .find(|e| e.kind == "task.created")
+        .unwrap()
+        .payload;
+    assert_eq!(created["rules"]["dir"], "app");
+    assert_eq!(created["rules"]["files"][1]["path"], "AGENTS.md");
+    assert_eq!(
+        created["rules"]["files"][1]["sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(created["rules"]["files"][0]["origin"], "user");
+    assert_eq!(created["rules"]["truncated"], false);
+
+    // A Codex and a Claude sub-agent get the very block of the task.
+    let agents = Arc::new(Agents::default());
+    task.set_agents(agents.clone());
+    let delegate = json!({ "agents": [
+        { "engine": "codex", "title": "A", "prompt": "Relis" },
+        { "engine": "claude", "title": "B", "prompt": "Relis" },
+    ] });
+    let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
+        id: "d1".into(),
+        name: "delegate".into(),
+        input: delegate,
+    }]);
+    harness.run_turn(&mut task, "Un", &mut engine).unwrap();
+    let mut heard = agents.0.lock().unwrap().clone();
+    heard.sort();
+    // After their read-only kernel (DEV-ESC-101) and what its Python is (DEV-ESC-83), as
+    // the task's engine reads them.
+    let python = harness.kernel_python().unwrap().note().unwrap();
+    let kernel = "The kernel is isolated and read-only: the network is off, the home directory \
+                  is unreadable and no file of the working directory can change.";
+    let context = format!("{kernel}\n\n{python}\n\n{block}");
+    assert_eq!(
+        heard,
+        [
+            ("claude".to_owned(), Some(context.clone())),
+            ("codex".to_owned(), Some(context)),
+        ]
+    );
+
+    // Unchanged: nothing ahead of the message. Changed in the worktree: the new
+    // rules come with the next message only, and the journal says so before it.
+    let mut engine = Heard::default();
+    harness.run_turn(&mut task, "Deux", &mut engine).unwrap();
+    std::fs::write(task.worktree.path.join("AGENTS.md"), "Use spaces.\n").unwrap();
+    harness.run_turn(&mut task, "Trois", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Quatre", &mut engine).unwrap();
+    assert_eq!(engine.0[0], "Deux");
+    assert!(engine.0[1].starts_with("Operator note: The project rules changed"));
+    assert!(engine.0[1].contains("Use spaces.") && !engine.0[1].contains("Use tabs."));
+    assert!(engine.0[1].ends_with("\n\nTrois"));
+    assert_eq!(engine.0[2], "Quatre");
+    let events = harness.journal().task_events("rules-1").unwrap();
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    let changed = kinds
+        .iter()
+        .position(|k| *k == "task.rules_changed")
+        .unwrap();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "task.rules_changed").count(),
+        1
+    );
+    let third = events
+        .iter()
+        .position(|e| e.kind == "turn.started" && e.turn == Some(3))
+        .unwrap();
+    assert!(changed < third);
+    assert_eq!(
+        events[changed].payload["files"][1]["path"], "AGENTS.md",
+        "docs/style.md is no longer included"
+    );
+    assert_eq!(
+        events[changed].payload["files"].as_array().unwrap().len(),
+        3
+    );
+
+    // A native engine is not told: its prompt stays as shipped. The journal still says it.
+    std::fs::write(task.worktree.path.join("AGENTS.md"), "Use both.\n").unwrap();
+    let mut native = Heard(Vec::new(), true);
+    harness.run_turn(&mut task, "Cinq", &mut native).unwrap();
+    assert_eq!(native.0, ["Cinq"]);
+
+    // Reopened: read again; only a change is journaled, and the engine starts over with them.
+    harness.close_task(task).unwrap();
+    let task = harness.reopen_task("rules-1").unwrap().task;
+    harness.close_task(task).unwrap();
+    std::fs::write(&user, "Answer in English.\n").unwrap();
+    let task = harness.reopen_task("rules-1").unwrap().task;
+    assert!(task.rules().block().unwrap().contains("Answer in English."));
+    let events = harness.journal().task_events("rules-1").unwrap();
+    let changes = events
+        .iter()
+        .filter(|e| e.kind == "task.rules_changed")
+        .count();
+    assert_eq!(changes, 3);
+    harness.close_task(task).unwrap();
+
+    // The user's file unreadable: the task stops there, before anything is made.
+    std::fs::remove_file(&user).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    let refused = harness.create_task_with(&repo, "rules-2", "HEAD", PermissionMode::Ask, None);
+    assert!(refused.is_err());
+    assert!(!dir.path().join("data/worktrees/rules-2").exists());
+}

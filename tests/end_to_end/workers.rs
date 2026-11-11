@@ -1,0 +1,609 @@
+//! Workers (DEV-ESC-71): a scripted coordinator starts workers that write, each a real
+//! task on its own worktree, run here by a scripted host ([`Workers`]).
+use crate::support::{git, python, repo, tempdir, Collect};
+use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use escape_harness::harness::{WorkerSource, WorkerStart, WorkerState};
+use escape_harness::kernel::Interrupter;
+use escape_harness::permissions::{Answer, Approver, Card, Decision, PermissionMode, Scope};
+use escape_harness::{Harness, HarnessConfig, Task};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+/// The human: holds every card until the test answers it.
+#[derive(Default)]
+pub(crate) struct Gate {
+    state: Mutex<(Vec<Card>, HashMap<String, Answer>)>,
+    answered: Condvar,
+}
+
+impl Gate {
+    pub(crate) fn cards(&self) -> Vec<Card> {
+        self.state.lock().unwrap().0.clone()
+    }
+
+    fn answer(&self, card_id: &str, answer: Answer) {
+        self.state
+            .lock()
+            .unwrap()
+            .1
+            .insert(card_id.to_owned(), answer);
+        self.answered.notify_all();
+    }
+
+    /// What the host does for a task it stops: its cards refused.
+    fn deny_task(&self, task_id: &str) {
+        let ids: Vec<String> = self
+            .cards()
+            .into_iter()
+            .filter(|c| c.task_id == task_id)
+            .map(|c| c.id)
+            .collect();
+        for id in ids {
+            self.answer(&id, deny("arrêté"));
+        }
+    }
+}
+
+fn deny(reason: &str) -> Answer {
+    Answer {
+        decision: Decision::Deny {
+            reason: reason.into(),
+        },
+        scope: Scope::Once,
+    }
+}
+
+impl Approver for Gate {
+    fn decide(&self, card: &Card) -> Answer {
+        let mut state = self.state.lock().unwrap();
+        state.0.push(card.clone());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(answer) = state.1.get(&card.id) {
+                return answer.clone();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return deny("pas de réponse");
+            }
+            state = self.answered.wait_timeout(state, left).unwrap().0;
+        }
+    }
+}
+
+/// One worker's session: a thread that runs its first turn, then waits to be closed.
+struct Run {
+    state: Arc<Mutex<WorkerState>>,
+    interrupter: Interrupter,
+    stop: Arc<AtomicBool>,
+}
+
+/// The host of the test: each worker runs the cells its prompt names, then reports;
+/// a worker told `hang` stays in its turn until `release` (a stop in the middle).
+pub(crate) struct Workers {
+    harness: Weak<Harness>,
+    gate: Arc<Gate>,
+    runs: Mutex<HashMap<String, Run>>,
+    /// The prompts each worker got, and its notes.
+    pub(crate) started: Mutex<Vec<WorkerStart>>,
+    pub(crate) release: Arc<AtomicBool>,
+}
+
+impl Workers {
+    pub(crate) fn new(harness: &Arc<Harness>, gate: &Arc<Gate>) -> Arc<Self> {
+        Arc::new(Self {
+            harness: Arc::downgrade(harness),
+            gate: Arc::clone(gate),
+            runs: Mutex::default(),
+            started: Mutex::default(),
+            release: Arc::default(),
+        })
+    }
+}
+
+/// A turn that never ends until released, then fails: an app that stopped mid-turn.
+struct Hang(Arc<AtomicBool>);
+
+impl Engine for Hang {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn start_turn(&mut self, _consigne: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn next(&mut self, _last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        while !self.0.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(EngineError("released".into()))
+    }
+}
+
+/// The cells of a worker: its prompt is them, one per `|`, up to a blank line (what a
+/// plan adds after it).
+fn worker_engine(prompt: &str) -> ScriptedEngine {
+    let cells = prompt
+        .split(
+            "
+
+",
+        )
+        .next()
+        .unwrap_or_default();
+    let mut steps: Vec<EngineStep> = cells
+        .split('|')
+        .enumerate()
+        .map(|(i, code)| EngineStep::UseTool {
+            id: format!("cell-{}", i + 1),
+            name: "run_code".into(),
+            input: json!({ "code": code }),
+        })
+        .collect();
+    steps.push(EngineStep::Say {
+        text: format!("Rapport : {} cellule(s) jouée(s).", steps.len()),
+    });
+    ScriptedEngine::new(steps)
+}
+
+impl WorkerSource for Workers {
+    fn home_engine(&self) -> String {
+        "scripted".into()
+    }
+
+    fn account(&self, _engine: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn start(&self, mut task: Task, start: WorkerStart) -> Result<(), String> {
+        let harness = self.harness.upgrade().ok_or("harness fermé")?;
+        let state = Arc::new(Mutex::new(WorkerState::Working));
+        let stop = Arc::new(AtomicBool::new(false));
+        let run = Run {
+            state: Arc::clone(&state),
+            interrupter: task.interrupter(),
+            stop: Arc::clone(&stop),
+        };
+        self.runs.lock().unwrap().insert(task.id.clone(), run);
+        let prompt = start.prompt.clone();
+        self.started.lock().unwrap().push(start);
+        let release = Arc::clone(&self.release);
+        std::thread::spawn(move || {
+            let mut engine: Box<dyn Engine> = match prompt.as_str() {
+                "hang" => Box::new(Hang(release)),
+                _ => Box::new(worker_engine(&prompt)),
+            };
+            let _ = harness.run_turn(&mut task, &prompt, engine.as_mut());
+            *state.lock().unwrap() = WorkerState::Idle;
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            harness.close_task(task).unwrap();
+            *state.lock().unwrap() = WorkerState::Closed;
+        });
+        Ok(())
+    }
+
+    fn state(&self, task_id: &str) -> WorkerState {
+        self.runs
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .map_or(WorkerState::Closed, |run| run.state.lock().unwrap().clone())
+    }
+
+    fn stop(&self, task_id: &str) {
+        self.gate.deny_task(task_id);
+        if let Some(run) = self.runs.lock().unwrap().get(task_id) {
+            run.interrupter.interrupt();
+            run.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(crate) struct Setup {
+    pub(crate) _dir: tempfile::TempDir,
+    pub(crate) repo: std::path::PathBuf,
+    pub(crate) data: std::path::PathBuf,
+    pub(crate) harness: Arc<Harness>,
+    pub(crate) gate: Arc<Gate>,
+    pub(crate) workers: Arc<Workers>,
+}
+
+pub(crate) fn setup() -> Option<Setup> {
+    setup_with(|_| {})
+}
+
+/// [`setup`] with a configuration of its own (budget, places).
+pub(crate) fn setup_with(adjust: impl FnOnce(&mut HarnessConfig)) -> Option<Setup> {
+    python()?;
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let data = dir.path().join("data");
+    let gate = Arc::new(Gate::default());
+    let mut config = HarnessConfig::new(&data);
+    adjust(&mut config);
+    let harness =
+        Arc::new(Harness::open(config, gate.clone(), Arc::new(Collect::default())).unwrap());
+    let workers = Workers::new(&harness, &gate);
+    Some(Setup {
+        _dir: dir,
+        repo,
+        data,
+        harness,
+        gate,
+        workers,
+    })
+}
+
+pub(crate) fn coordinator(at: &Setup, id: &str) -> Task {
+    let mut task = at
+        .harness
+        .create_task_with(&at.repo, id, "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    assert!(task.set_workers(at.workers.clone()));
+    task
+}
+
+pub(crate) fn tool(id: &str, name: &str, input: Value) -> EngineStep {
+    EngineStep::UseTool {
+        id: id.into(),
+        name: name.into(),
+        input,
+    }
+}
+
+/// What the coordinator's model read for its call `tool_id`.
+pub(crate) fn answer(harness: &Harness, task: &str, tool_id: &str) -> String {
+    harness
+        .journal()
+        .task_events(task)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "tool.result" && e.payload["toolId"] == tool_id)
+        .map(|e| e.payload["output"].as_str().unwrap_or_default().to_owned())
+        .unwrap_or_else(|| panic!("pas de tool.result pour {tool_id}"))
+}
+
+pub(crate) fn kinds(harness: &Harness, task: &str, kind: &str) -> Vec<Value> {
+    harness
+        .journal()
+        .task_events(task)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == kind)
+        .map(|e| e.payload)
+        .collect()
+}
+
+#[track_caller]
+pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "attendu : {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub(crate) fn write(path: &str, text: &str) -> String {
+    format!("escape.write_file({path:?}, {text:?})")
+}
+
+#[test]
+fn a_coordinator_starts_two_workers_waits_for_them_and_reads_their_diffs() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "coord-1");
+    let spawn = |n: u32, cells: &str| {
+        tool(
+            &format!("spawn-{n}"),
+            "spawn_task",
+            json!({ "title": format!("Partie {n}"), "prompt": cells }),
+        )
+    };
+    let mut engine = ScriptedEngine::new(vec![
+        // Written before the workers start: their base holds it.
+        tool(
+            "plan",
+            "run_code",
+            json!({ "code": write("plan.md", "plan\n") }),
+        ),
+        spawn(1, &write("w1.txt", "un\n")),
+        spawn(
+            2,
+            &format!(
+                "{}|{}",
+                write("w2.txt", "deux\n"),
+                write("w2b.txt", "bis\n")
+            ),
+        ),
+        tool("wait", "wait", json!({})),
+        tool("r1", "result", json!({ "task": "coord-1-w1" })),
+        tool("r2", "result", json!({ "task": "coord-1-w2" })),
+    ]);
+    let summary = at
+        .harness
+        .run_turn(&mut task, "Répartis", &mut engine)
+        .unwrap();
+    assert_eq!(summary.denied, 0, "{:?}", summary.messages);
+
+    // Two real tasks, each on its own worktree, journaled as workers of the coordinator.
+    let spawned = kinds(&at.harness, "coord-1", "worker.spawned");
+    assert_eq!(spawned.len(), 2);
+    for (n, worker) in ["coord-1-w1", "coord-1-w2"].iter().enumerate() {
+        assert_eq!(spawned[n]["task"], *worker);
+        let created = &kinds(&at.harness, worker, "task.created")[0];
+        assert_eq!(created["worker"]["coordinator"], "coord-1");
+        assert_eq!(created["permissionMode"], "auto", "the coordinator's mode");
+        let worktree = at.data.join("worktrees").join(worker);
+        assert!(
+            worktree.join("plan.md").exists(),
+            "its base is the coordinator now"
+        );
+        assert_eq!(kinds(&at.harness, worker, "checkpoint.created").len(), 1);
+    }
+    assert!(answer(&at.harness, "coord-1", "spawn-1").contains("Worker coord-1-w1 started"));
+    let waited = answer(&at.harness, "coord-1", "wait");
+    assert!(
+        waited.contains("coord-1-w1 · Partie 1 (turn 1): done"),
+        "{waited}"
+    );
+    assert!(
+        waited.contains("coord-1-w2 · Partie 2 (turn 1): done"),
+        "{waited}"
+    );
+
+    // The diffs come from the base, not from the project: plan.md is in both bases.
+    let first = answer(&at.harness, "coord-1", "r1");
+    assert!(first.contains("Rapport : 1 cellule(s)"), "{first}");
+    assert!(
+        first.contains("A\tw1.txt") && first.contains("+un"),
+        "{first}"
+    );
+    assert!(
+        !first.contains("plan.md") && !first.contains("w2.txt"),
+        "{first}"
+    );
+    let second = answer(&at.harness, "coord-1", "r2");
+    assert!(
+        second.contains("A\tw2.txt") && second.contains("A\tw2b.txt"),
+        "{second}"
+    );
+
+    // Each worker read the worker note, and nothing reached the project.
+    let started = at.workers.started.lock().unwrap();
+    assert!(started
+        .iter()
+        .all(|s| s.notes.starts_with("You are a worker")));
+    assert!(started
+        .iter()
+        .all(|s| s.coordinator == "coord-1" && s.engine == "scripted"));
+    drop(started);
+    assert_eq!(git(&at.repo, &["status", "--porcelain"]), "");
+    assert!(!at.repo.join("w1.txt").exists());
+    assert!(at.gate.cards().is_empty(), "Auto: no card");
+
+    // Depth 1: a worker never starts workers, reopened after a restart included.
+    for id in ["coord-1-w1", "coord-1-w2"] {
+        at.workers.stop(id);
+    }
+    eventually("workers closed", || {
+        at.workers.state("coord-1-w1") == WorkerState::Closed
+            && at.workers.state("coord-1-w2") == WorkerState::Closed
+    });
+    let mut reopened = at.harness.reopen_task("coord-1-w1").unwrap().task;
+    assert_eq!(reopened.coordinator(), Some("coord-1"));
+    assert!(!reopened.set_workers(at.workers.clone()));
+    at.harness.close_task(reopened).unwrap();
+    at.harness.close_task(task).unwrap();
+}
+
+#[test]
+fn a_worker_card_goes_to_the_human_and_the_coordinator_cannot_answer_it() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "coord-2");
+    // `.env` is protected: a card even in Auto, and naming it taints the worker.
+    let cells = format!("{}|{}", write("notes.txt", "x\n"), write(".env", "K=1\n"));
+    let mut engine = ScriptedEngine::new(vec![
+        tool(
+            "spawn",
+            "spawn_task",
+            json!({ "title": "Config", "prompt": cells }),
+        ),
+        tool("wait", "wait", json!({ "timeout": 60 })),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Lance", &mut engine)
+        .unwrap();
+    let waited = answer(&at.harness, "coord-2", "wait");
+    assert!(
+        waited.contains("waiting for the user's approval"),
+        "{waited}"
+    );
+    assert!(waited.contains("Only the user can answer it"), "{waited}");
+    let cards = at.gate.cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(
+        cards[0].task_id, "coord-2-w1",
+        "the worker's card, in its session"
+    );
+
+    // The coordinator has no way to answer it: no tool does, and its kernel's host calls
+    // are a closed list. Its turns end with the card still pending.
+    assert_eq!(at.workers.state("coord-2-w1"), WorkerState::Working);
+    let code = format!(
+        "try:\n    escape.call('card.answer', card={:?}, decision='allow')\nexcept Exception as e:\n    print('refusé', e)",
+        cards[0].id
+    );
+    let mut engine =
+        ScriptedEngine::new(vec![tool("approve", "run_code", json!({ "code": code }))]);
+    at.harness
+        .run_turn(&mut task, "Accorde", &mut engine)
+        .unwrap();
+    let decided = kinds(&at.harness, "coord-2", "permission.decided");
+    let refused = decided.last().unwrap();
+    assert_eq!(refused["key"], "host:card.answer");
+    assert_eq!(refused["decision"]["decision"], "deny");
+    assert_eq!(at.workers.state("coord-2-w1"), WorkerState::Working);
+    assert_eq!(
+        at.gate.cards().len(),
+        1,
+        "no card for the coordinator either"
+    );
+
+    // The human refuses: the worker ends its turn, and its result reaches the coordinator.
+    at.gate.answer(&cards[0].id, deny("non"));
+    eventually("worker idle", || {
+        at.workers.state("coord-2-w1") == WorkerState::Idle
+    });
+    let mut engine = ScriptedEngine::new(vec![
+        tool("wait", "wait", json!({})),
+        tool("read", "result", json!({ "task": "coord-2-w1" })),
+    ]);
+    at.harness.run_turn(&mut task, "Lis", &mut engine).unwrap();
+    let read = answer(&at.harness, "coord-2", "read");
+    assert!(
+        read.contains("A\tnotes.txt") && !read.contains(".env"),
+        "{read}"
+    );
+    // The worker named `.env`: its result taints the coordinator.
+    let tainted = kinds(&at.harness, "coord-2", "task.tainted");
+    assert_eq!(
+        tainted[0]["source"],
+        json!({ "kind": "worker", "task": "coord-2-w1" })
+    );
+    at.harness
+        .stop_workers("coord-2", at.workers.as_ref(), "test")
+        .unwrap();
+    at.harness.close_task(task).unwrap();
+}
+
+#[test]
+fn interrupting_the_coordinator_stops_its_workers_and_keeps_their_worktrees() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "coord-3");
+    let stop = task.agents_stop();
+    // Long enough to be stopped in the middle, interrupted at once by SIGINT.
+    let sleeper = format!(
+        "{}|import time\nfor _ in range(1200): time.sleep(0.05)",
+        write("avant.txt", "x\n")
+    );
+    let harness = Arc::clone(&at.harness);
+    let coordinating = std::thread::spawn(move || {
+        let mut engine = ScriptedEngine::new(vec![
+            tool(
+                "spawn",
+                "spawn_task",
+                json!({ "title": "Long", "prompt": sleeper }),
+            ),
+            tool("wait", "wait", json!({ "timeout": 120 })),
+        ]);
+        harness.run_turn(&mut task, "Lance", &mut engine).unwrap();
+        task
+    });
+    eventually("the worker's long cell", || {
+        kinds(&at.harness, "coord-3-w1", "kernel.exec").len() == 2
+    });
+    // The window's Interrompre: the wait ends, then the workers stop.
+    while !coordinating.is_finished() {
+        stop.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let task = coordinating.join().unwrap();
+    let waited = answer(&at.harness, "coord-3", "wait");
+    assert!(waited.contains("Interrupted by the user"), "{waited}");
+    let stopped = at
+        .harness
+        .stop_workers("coord-3", at.workers.as_ref(), "interrompu")
+        .unwrap();
+    assert_eq!(stopped, ["coord-3-w1"]);
+    eventually("worker closed", || {
+        at.workers.state("coord-3-w1") == WorkerState::Closed
+    });
+    let journaled = kinds(&at.harness, "coord-3", "worker.stopped");
+    assert_eq!(journaled[0]["task"], "coord-3-w1");
+    // Its worktree and what it wrote stay, for the user to read, apply or delete.
+    let worktree = at.data.join("worktrees/coord-3-w1");
+    assert!(worktree.join("avant.txt").exists());
+    assert_eq!(kinds(&at.harness, "coord-3-w1", "task.closed").len(), 1);
+    assert!(Path::new(&worktree).is_dir());
+    // Nothing more to stop.
+    let again = at.harness.stop_workers("coord-3", at.workers.as_ref(), "x");
+    assert!(again.unwrap().is_empty());
+    at.harness.close_task(task).unwrap();
+}
+
+/// Sub-agents of the coordinator: only there for its declared agents (`codex-review`).
+struct NoAgents;
+
+impl escape_harness::harness::AgentSource for NoAgents {
+    fn connect(
+        &self,
+        engine: &str,
+        _worktree: &Path,
+        _notes: &str,
+        _rules: Option<&str>,
+    ) -> Result<Box<dyn escape_harness::engine::Engine>, String> {
+        Err(format!("{engine} absent du test"))
+    }
+
+    fn home_engine(&self) -> &str {
+        "scripted"
+    }
+}
+
+#[test]
+fn a_worker_needs_a_repository_a_writing_agent_and_a_known_name() {
+    let Some(at) = setup() else { return };
+    // A folder worked in place has no worktree to copy: no worker tools at all.
+    let folder = at.data.parent().unwrap().join("dossier");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut plain = at
+        .harness
+        .create_task_in_folder(&folder, "plain-1")
+        .unwrap();
+    assert!(!plain.can_run_workers());
+    assert!(!plain.set_workers(at.workers.clone()));
+    at.harness.close_task(plain).unwrap();
+
+    let mut task = coordinator(&at, "coord-4");
+    task.set_agents(Arc::new(NoAgents));
+    at.harness.load_agents(&mut task).unwrap();
+    let spawn = |id: &str, input: Value| tool(id, "spawn_task", input);
+    let mut engine = ScriptedEngine::new(vec![
+        // Shipped read-only: it reviews through `delegate`, it never writes.
+        spawn(
+            "review",
+            json!({ "agent": "codex-review", "title": "R", "prompt": "p" }),
+        ),
+        spawn(
+            "ghost",
+            json!({ "agent": "fantome", "title": "R", "prompt": "p" }),
+        ),
+        spawn(
+            "option",
+            json!({ "title": "R", "prompt": "p", "base": "--output=/tmp/x" }),
+        ),
+        tool("nobody", "result", json!({ "task": "coord-4-w1" })),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Essaie", &mut engine)
+        .unwrap();
+    let said = |id| answer(&at.harness, "coord-4", id);
+    assert!(
+        said("review").contains("declared read-only"),
+        "{}",
+        said("review")
+    );
+    assert!(said("ghost").contains("no agent named `fantome`"));
+    assert!(said("option").contains("is not a commit"));
+    assert!(said("nobody").contains("no worker was started"));
+    assert!(kinds(&at.harness, "coord-4", "worker.spawned").is_empty());
+    assert!(!at.data.join("worktrees/coord-4-w1").exists());
+    at.harness.close_task(task).unwrap();
+}

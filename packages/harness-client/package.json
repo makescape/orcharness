@@ -1,0 +1,11 @@
+{
+  "name": "@escape/harness-client",
+  "private": true,
+  "version": "0.1.0",
+  "description": "TypeScript of the contract between a client and the escape harness, generated from harness/host/escape-rpc.",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "types": "./index.ts"
+}

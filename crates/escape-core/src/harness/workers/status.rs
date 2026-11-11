@@ -1,0 +1,289 @@
+//! Where a worker stands, from its journal and its session, and `wait`, which
+//! returns once none of the workers it waits for is working any more.
+use super::{Refusal, WorkerRecord, WorkerState};
+use crate::engine_tools::MAX_WAIT_SECS;
+use crate::harness::{Harness, Task};
+use crate::taint::TaintSource;
+use escape_store::journal::Event;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// Between two looks at the workers of a `wait`.
+const POLL: Duration = Duration::from_millis(250);
+
+/// What a worker is doing, in the words of the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum WorkerStep {
+    Working,
+    /// Its turn waits for a place of its engine (`HarnessConfig::max_agents`).
+    Queued {
+        engine: String,
+    },
+    /// A card waits for the user, in the worker's session: what it asks.
+    WaitingForUser {
+        request: String,
+    },
+    /// Its last turn ended.
+    Done,
+    /// Its last turn failed, or it never started.
+    Failed {
+        error: String,
+    },
+    /// Its session is closed (stopped, or by an earlier launch of the app), its
+    /// worktree kept. `finished`: whether its last turn ended before.
+    Closed {
+        finished: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkerStatus {
+    pub task: String,
+    pub title: String,
+    /// Its last turn, 0 before the first one.
+    pub turn: u32,
+    #[serde(flatten)]
+    pub step: WorkerStep,
+}
+
+impl WorkerStatus {
+    /// Still to wait for: neither done nor waiting for someone else.
+    pub fn working(&self) -> bool {
+        matches!(self.step, WorkerStep::Working | WorkerStep::Queued { .. })
+    }
+
+    /// One line for the model.
+    fn line(&self) -> String {
+        let head = format!("- {} · {} (turn {}): ", self.task, self.title, self.turn);
+        head + &match &self.step {
+            WorkerStep::Working => "working".into(),
+            WorkerStep::Queued { engine } => format!(
+                "queued: every place of the engine {engine} is taken; it starts when one frees"
+            ),
+            WorkerStep::WaitingForUser { request } => format!(
+                "waiting for the user's approval of « {request} ». Only the user can answer it, in the worker's \
+session: tell them, you cannot"
+            ),
+            WorkerStep::Done => "done: read it with `result`".into(),
+            WorkerStep::Failed { error } => format!("failed: {error}"),
+            WorkerStep::Closed { finished: true } => {
+                "closed after its turn: read it with `result`".into()
+            }
+            WorkerStep::Closed { finished: false } => {
+                "stopped before the end of its turn: `result` gives what it did".into()
+            }
+        }
+    }
+}
+
+/// Where the worker of `record` stands: `events` are its journal, `state` its session.
+pub fn worker_status(record: &WorkerRecord, events: &[Event], state: &WorkerState) -> WorkerStatus {
+    let turn = events.iter().filter_map(|e| e.turn).max().unwrap_or(0);
+    // The last end of a turn, `None` while one runs or before the first.
+    let ended = events.iter().rev().find_map(|e| match e.kind.as_str() {
+        "turn.started" => Some(None),
+        "turn.finished" => Some(Some(Ok(()))),
+        "turn.failed" => Some(Some(Err(e.payload["error"]
+            .as_str()
+            .unwrap_or("raison inconnue")
+            .to_owned()))),
+        _ => None,
+    });
+    let step = match state {
+        WorkerState::Working => match (pending_card(events), queued(events)) {
+            (Some(request), _) => WorkerStep::WaitingForUser { request },
+            (None, Some(engine)) => WorkerStep::Queued { engine },
+            (None, None) => WorkerStep::Working,
+        },
+        WorkerState::Idle => match ended.flatten() {
+            Some(Err(error)) => WorkerStep::Failed { error },
+            _ => WorkerStep::Done,
+        },
+        WorkerState::Failed(error) => WorkerStep::Failed {
+            error: error.clone(),
+        },
+        WorkerState::Closed => WorkerStep::Closed {
+            finished: matches!(ended, Some(Some(_))),
+        },
+    };
+    WorkerStatus {
+        task: record.task.clone(),
+        title: record.title.clone(),
+        turn,
+        step,
+    }
+}
+
+/// The engine whose place the running turn waits for, if it waits ([`crate::harness`],
+/// `places`): a `turn.queued` not followed by its `turn.placed` nor an end of turn.
+fn queued(events: &[Event]) -> Option<String> {
+    events.iter().rev().find_map(|e| match e.kind.as_str() {
+        "turn.queued" => Some(e.payload["engine"].as_str().map(str::to_owned)),
+        "turn.placed" | "turn.finished" | "turn.failed" => Some(None),
+        _ => None,
+    })?
+}
+
+/// The summary of a card not answered yet, if any: a permission card, or the
+/// question of trust in the project, asked before the engine starts.
+pub(in crate::harness) fn pending_card(events: &[Event]) -> Option<String> {
+    let answers = [
+        "permission.decided",
+        "project.trusted",
+        "project.trust_declined",
+    ];
+    let decided: Vec<&str> = events
+        .iter()
+        .filter(|e| answers.contains(&e.kind.as_str()))
+        .filter_map(|e| e.payload["cardId"].as_str())
+        .collect();
+    events
+        .iter()
+        .rev()
+        .filter(|e| e.kind == "permission.card" || e.kind == "project.trust_asked")
+        .find(|e| {
+            e.payload["id"]
+                .as_str()
+                .is_some_and(|id| !decided.contains(&id))
+        })
+        .map(|e| {
+            let summary = e.payload["summary"].as_str().unwrap_or_default();
+            match summary.is_empty() {
+                true => e.payload["name"].as_str().unwrap_or("?").to_owned(),
+                false => summary.to_owned(),
+            }
+        })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wait {
+    #[serde(default)]
+    tasks: Option<Vec<String>>,
+    #[serde(default)]
+    timeout: Option<u64>,
+}
+
+impl Harness {
+    /// The status of each worker of `records`, read now.
+    pub(super) fn worker_statuses(
+        &self,
+        records: &[WorkerRecord],
+        source: &dyn super::WorkerSource,
+    ) -> Result<Vec<WorkerStatus>, crate::harness::HarnessError> {
+        records
+            .iter()
+            .map(|record| {
+                let events = self.journal.task_events(&record.task)?;
+                Ok(worker_status(record, &events, &source.state(&record.task)))
+            })
+            .collect()
+    }
+
+    pub(super) fn wait_workers(
+        &self,
+        task: &Task,
+        turn: u32,
+        tool_id: &str,
+        input: &serde_json::Value,
+    ) -> Result<(String, Vec<TaintSource>), Refusal> {
+        let wait: Wait = serde_json::from_value(input.clone())
+            .map_err(|e| Refusal::Model(format!("wait: invalid input: {e}")))?;
+        // The plan moves on first: its next tasks may start now.
+        let mut plans = self.advance_plans(task, turn, tool_id)?;
+        let planned = !plans.is_empty();
+        let all = self.workers_of(&task.id)?;
+        if all.is_empty() && plans.is_empty() {
+            return Err(Refusal::Model(
+                "wait: no worker was started from this session".into(),
+            ));
+        }
+        let chosen: Option<Vec<WorkerRecord>> = match &wait.tasks {
+            None => None,
+            Some(names) => {
+                let mut chosen = Vec::new();
+                for name in names {
+                    match all.iter().find(|w| &w.task == name) {
+                        Some(record) => chosen.push(record.clone()),
+                        None => {
+                            let known: Vec<&str> = all.iter().map(|w| w.task.as_str()).collect();
+                            return Err(Refusal::Model(format!(
+                                "wait: {name} is not a worker of this session; they are: {}",
+                                known.join(", ")
+                            )));
+                        }
+                    }
+                }
+                Some(chosen)
+            }
+        };
+        let limit = Duration::from_secs(
+            wait.timeout
+                .unwrap_or(MAX_WAIT_SECS)
+                .clamp(1, MAX_WAIT_SECS),
+        );
+        let started = Instant::now();
+        // An interruption of the coordinator ends the wait, as it stops sub-agents.
+        task.agents_stop.store(false, Ordering::SeqCst);
+        // Its workers may need the place of its engine: lent while it waits.
+        let lent = self.lend_place(task);
+        let waited = self.wait_loop(
+            task, turn, tool_id, &chosen, planned, &mut plans, limit, started,
+        );
+        self.take_back_place(task, lent);
+        let (statuses, ending) = waited?;
+        let mut text: Vec<String> = statuses.iter().map(WorkerStatus::line).collect();
+        text.extend(plans.iter().map(crate::harness::PlanView::lines));
+        text.extend(ending.map(str::to_owned));
+        Ok((text.join("\n"), Vec::new()))
+    }
+
+    /// Looks at the workers until none works, the time is up or the user interrupts.
+    #[allow(clippy::too_many_arguments)]
+    fn wait_loop(
+        &self,
+        task: &Task,
+        turn: u32,
+        tool_id: &str,
+        chosen: &Option<Vec<WorkerRecord>>,
+        planned: bool,
+        plans: &mut Vec<crate::harness::PlanView>,
+        limit: Duration,
+        started: Instant,
+    ) -> Result<(Vec<WorkerStatus>, Option<&'static str>), Refusal> {
+        let source = task.workers.clone().expect("checked by the turn");
+        Ok(loop {
+            // All of them: those the plan just started too.
+            let records = match &chosen {
+                Some(chosen) => chosen.clone(),
+                None => self.workers_of(&task.id)?,
+            };
+            let statuses = self.worker_statuses(&records, source.as_ref())?;
+            if !statuses.iter().any(WorkerStatus::working) {
+                // A task of the plan may have become ready since it was last looked at.
+                if planned {
+                    *plans = self.advance_plans(task, turn, tool_id)?;
+                    if chosen.is_none() && self.workers_of(&task.id)?.len() > records.len() {
+                        continue;
+                    }
+                }
+                break (statuses, None);
+            }
+            if task.agents_stop.load(Ordering::SeqCst) {
+                break (statuses, Some("Interrupted by the user."));
+            }
+            if started.elapsed() >= limit {
+                break (
+                    statuses,
+                    Some("Time is up: some still work. Call `wait` again, or go on."),
+                );
+            }
+            std::thread::sleep(POLL);
+            if planned {
+                *plans = self.advance_plans(task, turn, tool_id)?;
+            }
+        })
+    }
+}

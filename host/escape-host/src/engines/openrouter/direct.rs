@@ -1,0 +1,389 @@
+use super::{
+    openrouter::Model,
+    response::Response,
+    transport::{Request, Wire},
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use escape_core::engine::{
+    compose_instructions, render_result, tool_input_schema, Capabilities, DeltaKind, Engine,
+    EngineError, EngineExit, EngineStep, ModelChoice, TokenUsage, ToolResult, TOOL_DESCRIPTION,
+};
+use escape_core::engine_env::SecretValue;
+use escape_core::image::ToolImage;
+use escape_core::permissions::PermissionMode;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::time::Duration;
+
+pub struct Direct {
+    key: SecretValue,
+    models: Vec<Model>,
+    selected: usize,
+    capabilities: Capabilities,
+    history: Vec<Value>,
+    tools: Vec<Value>,
+    request: Option<Request>,
+    response: Response,
+    ready: VecDeque<EngineStep>,
+    calls: VecDeque<EngineStep>,
+    awaiting: Option<String>,
+    images: Vec<ToolImage>,
+    usage: TokenUsage,
+    active: bool,
+    failed: Option<EngineExit>,
+    request_usage: TokenUsage,
+    mode: PermissionMode,
+}
+
+impl Direct {
+    pub fn new(
+        key: SecretValue,
+        models: Vec<Model>,
+        capabilities: Capabilities,
+        rules: Option<&str>,
+        notes: Option<&str>,
+    ) -> Result<Self, String> {
+        if models.is_empty() {
+            return Err("catalogue OpenRouter vide".into());
+        }
+        let mut tools = vec![
+            json!({"type":"function","function":{"name":"run_code","description":TOOL_DESCRIPTION,"parameters":tool_input_schema()}}),
+        ];
+        tools.extend(capabilities.tools().into_iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.input_schema}})));
+        let instructions = compose_instructions(&capabilities.instructions(), rules, notes);
+        Ok(Self {
+            key,
+            models,
+            selected: 0,
+            capabilities,
+            history: vec![json!({"role":"system","content":instructions})],
+            tools,
+            request: None,
+            response: Response::default(),
+            ready: VecDeque::new(),
+            calls: VecDeque::new(),
+            awaiting: None,
+            images: Vec::new(),
+            usage: TokenUsage::default(),
+            active: false,
+            failed: None,
+            request_usage: TokenUsage::default(),
+            mode: PermissionMode::Ask,
+        })
+    }
+
+    fn begin_request(&mut self) -> Result<(), EngineError> {
+        let model = &self.models[self.selected];
+        if !self.images.is_empty() {
+            if !model.images {
+                return Err(EngineError("ce modèle OpenRouter ne prend pas en charge les images ; choisis un modèle compatible".into()));
+            }
+            let images:Vec<Value>=self.images.drain(..).map(|img| json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",img.mime_type,STANDARD.encode(img.data.as_ref()))}})).collect();
+            self.history.push(json!({"role":"user","content":images}));
+        }
+        self.request_usage = TokenUsage::default();
+        let body = self.request_body();
+        self.request = Some(Request::start(self.key.clone(), body).map_err(EngineError)?);
+        Ok(())
+    }
+
+    fn request_body(&self) -> Value {
+        let model = &self.models[self.selected];
+        json!({"model":model.id,"messages":self.history,"tools":self.tools,"tool_choice":"auto","parallel_tool_calls":false,
+            "stream":true,"stream_options":{"include_usage":true},"max_tokens":model.output.min(32768)})
+    }
+
+    fn report_usage(&mut self, usage: TokenUsage) {
+        let delta = usage.since(&self.request_usage);
+        self.request_usage = usage;
+        if delta.total() == 0 {
+            return;
+        }
+        self.usage.model = delta.model.clone();
+        self.usage.add(&delta);
+        self.ready
+            .push_back(EngineStep::Usage(vec![self.usage.clone()]));
+        self.ready.push_back(EngineStep::Event {
+            kind: "openrouter.usage".into(),
+            payload: json!({"usage":{"totalTokens":delta.total()}}),
+        });
+    }
+
+    fn advance(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if let Some(result) = last {
+            let id = match &result {
+                ToolResult::Denied { id, .. } | ToolResult::Completed { id, .. } => id,
+            };
+            if self.awaiting.as_deref() != Some(id) {
+                return Err(EngineError("résultat d’outil OpenRouter inattendu".into()));
+            }
+            let (_, text) = render_result(&result);
+            self.history
+                .push(json!({"role":"tool","tool_call_id":id,"content":text}));
+            self.images.extend(result.images().iter().cloned());
+            self.awaiting = None;
+        } else if self.awaiting.is_some() {
+            return Err(EngineError("résultat d’outil OpenRouter manquant".into()));
+        }
+        if let Some(step) = self.ready.pop_front() {
+            return Ok(step);
+        }
+        if let Some(step) = self.calls.pop_front() {
+            if let EngineStep::UseTool { id, .. } = &step {
+                self.awaiting = Some(id.clone());
+            }
+            return Ok(step);
+        }
+        if !self.active {
+            return Ok(EngineStep::Done);
+        }
+        if self.request.is_none() {
+            self.begin_request()?;
+        }
+        loop {
+            let wire = self
+                .request
+                .as_ref()
+                .expect("request started")
+                .receiver
+                .recv_timeout(Duration::from_millis(200));
+            match wire {
+                Ok(Wire::Chunk(value)) => {
+                    self.ready.extend(self.response.chunk(value)?);
+                    if let Some(usage) = self.response.usage(&self.models[self.selected].id) {
+                        self.report_usage(usage);
+                    }
+                    if let Some(step) = self.ready.pop_front() {
+                        return Ok(step);
+                    }
+                }
+                Ok(Wire::Done) => {
+                    self.request.take();
+                    let response = std::mem::take(&mut self.response)
+                        .finish(self.capabilities, &self.models[self.selected].id)?;
+                    self.history.push(response.message);
+                    if let Some(usage) = response.usage {
+                        self.report_usage(usage);
+                    }
+                    if !response.reasoning.is_empty() {
+                        self.ready.push_back(EngineStep::Event {
+                            kind: "openrouter.reasoning".into(),
+                            payload: json!({"text":response.reasoning}),
+                        });
+                    }
+                    if !response.text.is_empty() {
+                        self.ready.push_back(EngineStep::Say {
+                            text: response.text,
+                        });
+                    }
+                    self.active = !response.pending.is_empty();
+                    self.calls = response.pending;
+                    return self.advance(None);
+                }
+                Ok(Wire::Error(error)) => return Err(EngineError(error)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Ok(EngineStep::Delta {
+                        kind: DeltaKind::Text,
+                        text: String::new(),
+                    })
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(EngineError(
+                        "connexion OpenRouter interrompue sans fin de réponse".into(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+impl Engine for Direct {
+    fn name(&self) -> &str {
+        "escape-openrouter"
+    }
+    fn id(&self) -> &str {
+        "openrouter"
+    }
+    fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
+        if self.active {
+            return Err(EngineError("modèle non modifiable pendant un tour".into()));
+        }
+        if choice.effort.is_some() || choice.fast.is_some() {
+            return Err(EngineError(
+                "effort et mode rapide non exposés par ce fournisseur".into(),
+            ));
+        }
+        self.selected = match choice.model.as_deref().filter(|id| *id != "default") {
+            Some(id) => self
+                .models
+                .iter()
+                .position(|m| m.info().id == id)
+                .ok_or_else(|| {
+                    EngineError("modèle absent du catalogue OpenRouter avec outils".into())
+                })?,
+            None => 0,
+        };
+        Ok(())
+    }
+    fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
+        self.mode = mode;
+        Ok(())
+    }
+    fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+        if self.failed.is_some() || self.active {
+            return Err(EngineError(
+                "session API interrompue : rouvre la session pour reprendre depuis son journal"
+                    .into(),
+            ));
+        }
+        self.usage = TokenUsage::default();
+        self.history.push(
+            json!({"role":"user","content":format!("{}\n\n{}",self.mode.engine_note(),prompt)}),
+        );
+        self.active = true;
+        Ok(())
+    }
+    fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        let result = self.advance(last);
+        if result.is_err() {
+            self.abandon_turn("erreur API");
+            self.failed = Some(EngineExit::stopped("conversation API interrompue", false));
+        }
+        result
+    }
+    fn exited(&mut self) -> Option<EngineExit> {
+        self.failed.clone()
+    }
+    fn abandon_turn(&mut self, reason: &str) {
+        self.request.take();
+        self.ready.clear();
+        self.calls.clear();
+        self.awaiting = None;
+        self.images.clear();
+        self.active = false;
+        self.failed = Some(EngineExit::stopped(reason, true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn engine() -> Direct {
+        Direct::new(
+            SecretValue::new("test-only".into()),
+            vec![Model {
+                id: "maker/model".into(),
+                name: "Model".into(),
+                context: 131072,
+                output: 8192,
+                images: false,
+            }],
+            Capabilities::from_flags(&Default::default()),
+            Some("Project rules"),
+            None,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn direct_tool_round_trip_keeps_history_and_reports_cumulative_usage() {
+        let mut engine = engine();
+        engine.set_mode(PermissionMode::Plan).unwrap();
+        engine
+            .set_model(&ModelChoice {
+                model: Some("openrouter/maker/model".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.start_turn("inspect").unwrap();
+        let body = engine.request_body();
+        assert_eq!(body["model"], "maker/model");
+        assert_eq!(body["tools"][0]["function"]["name"], "run_code");
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Project rules"));
+        assert!(body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("inspect"));
+        engine.request_usage = TokenUsage::default();
+        engine.request = Some(Request::scripted(vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call1","function":{"name":"run_code","arguments":"{\"code\":\"1+1\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}),
+        ]));
+        let mut usage = Vec::new();
+        loop {
+            match engine.next(None).unwrap() {
+                EngineStep::UseTool { id, name, .. } => {
+                    assert_eq!((id.as_str(), name.as_str()), ("call1", "run_code"));
+                    break;
+                }
+                EngineStep::Usage(values) => usage.push(values[0].total()),
+                _ => {}
+            }
+        }
+        engine.request_usage = TokenUsage::default();
+        engine.request = Some(Request::scripted(vec![
+            json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}}),
+        ]));
+        engine
+            .next(Some(ToolResult::Denied {
+                id: "call1".into(),
+                reason: "read only".into(),
+            }))
+            .unwrap();
+        assert_eq!(
+            engine.request_body()["messages"][3]["tool_call_id"],
+            "call1"
+        );
+        loop {
+            match engine.next(None).unwrap() {
+                EngineStep::Usage(values) => usage.push(values[0].total()),
+                EngineStep::Done => break,
+                _ => {}
+            }
+        }
+        assert_eq!(usage, vec![12, 35]);
+        engine.start_turn("continue").unwrap();
+        assert_eq!(engine.usage.total(), 0);
+        engine.abandon_turn("cancel");
+        assert!(engine.exited().is_some());
+        assert!(engine.start_turn("retry without recap").is_err());
+    }
+    #[test]
+    fn wrong_tool_result_fails_without_starting_another_request() {
+        let mut engine = engine();
+        engine.start_turn("test").unwrap();
+        assert!(engine
+            .next(Some(ToolResult::Denied {
+                id: "unexpected".into(),
+                reason: "no".into()
+            }))
+            .is_err());
+        assert!(engine.request.is_none());
+        assert!(engine.exited().is_some());
+    }
+    fn engine_for_budget() -> Direct {
+        engine()
+    }
+
+    #[test]
+    fn truncated_answer_keeps_reported_tokens_and_a_budget_stop_can_resume() {
+        let mut engine = engine();
+        engine.start_turn("test").unwrap();
+        engine.request = Some(Request::scripted(vec![
+            json!({"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}),
+        ]));
+        assert!(matches!(engine.next(None).unwrap(), EngineStep::Usage(_)));
+        assert_eq!(engine.usage.total(), 12);
+        assert!(matches!(
+            engine.next(None).unwrap(),
+            EngineStep::Event { .. }
+        ));
+        assert!(engine.next(None).is_err());
+        assert!(!engine.exited().unwrap().cap);
+        let mut engine = engine_for_budget();
+        engine.start_turn("test").unwrap();
+        engine.abandon_turn("budget");
+        assert!(engine.exited().unwrap().cap);
+    }
+}

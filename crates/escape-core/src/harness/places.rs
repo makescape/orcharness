@@ -1,0 +1,376 @@
+//! Places of the engines (DEV-ESC-32): at most `HarnessConfig::max_agents[engine]`
+//! turns of that engine run at once, whatever their task. A turn without a free
+//! place waits in line (`turn.queued`, then `turn.placed`), first come first served,
+//! instead of starting; an interruption takes it out of the line (`turn.failed`,
+//! `reason: interrupted`). Never a silent failure.
+//!
+//! A place is held for a turn, cards waiting for the human included, and given back
+//! at its end: an idle session holds none. A coordinator lends its place while it
+//! waits for its workers (`wait`), which may need it. Sub-agents take none: they run
+//! inside the turn of their task, which holds one.
+//!
+//! The limits may change while the harness runs ([`Harness::set_engine_limit`],
+//! DEV-ESC-45): a turn already running keeps its place, those in line take the new
+//! ones in their order.
+use super::{Harness, HarnessError, Task};
+use serde::Serialize;
+use serde_json::json;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// Between two looks at the interruption of a turn in line.
+const POLL: Duration = Duration::from_millis(200);
+
+/// One engine's places now, for the « Exécution et file » screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnginePlaces {
+    pub engine: String,
+    /// `None`: no limit.
+    pub limit: Option<usize>,
+    /// The tasks whose turn holds a place.
+    pub running: Vec<String>,
+    /// The turns waiting for one, first first.
+    pub queued: Vec<QueuedTurn>,
+}
+
+/// A turn in line: its task, and since when (milliseconds since the Unix epoch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedTurn {
+    pub task: String,
+    pub since_ms: i64,
+}
+
+#[derive(Default)]
+struct State {
+    limits: BTreeMap<String, usize>,
+    /// (engine, task) of each turn holding a place.
+    held: Vec<(String, String)>,
+    /// (engine, task) of each turn waiting, in order of arrival, with its arrival.
+    line: VecDeque<((String, String), i64)>,
+}
+
+impl State {
+    fn free(&self, engine: &str) -> bool {
+        let held = self.held.iter().filter(|(e, _)| e == engine).count();
+        self.limits.get(engine).is_none_or(|limit| held < *limit)
+    }
+
+    fn first_waiting(&self, engine: &str) -> Option<&(String, String)> {
+        self.line
+            .iter()
+            .map(|(entry, _)| entry)
+            .find(|(e, _)| e == engine)
+    }
+
+    fn leave(&mut self, me: &(String, String)) {
+        self.line.retain(|(entry, _)| entry != me);
+    }
+}
+
+pub(super) struct Places {
+    state: Mutex<State>,
+    freed: Condvar,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Places {
+    pub(super) fn new(limits: BTreeMap<String, usize>) -> Self {
+        Self {
+            state: Mutex::new(State {
+                limits,
+                ..State::default()
+            }),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A new limit for `engine`, `None` for none: the turns in line that now have a
+    /// place take it, in their order; a running turn keeps its place over a lower one.
+    pub(super) fn set_limit(&self, engine: &str, limit: Option<usize>) {
+        let mut state = self.lock();
+        match limit {
+            Some(limit) => state.limits.insert(engine.to_owned(), limit),
+            None => state.limits.remove(engine),
+        };
+        self.freed.notify_all();
+    }
+
+    /// A place for `task` now, unless the engine's are all taken or others wait
+    /// before it: then `(running, limit)`.
+    pub(super) fn try_take(&self, engine: &str, task: &str) -> Result<(), (usize, usize)> {
+        let mut state = self.lock();
+        if state.first_waiting(engine).is_none() && state.free(engine) {
+            state.held.push((engine.to_owned(), task.to_owned()));
+            return Ok(());
+        }
+        let running = state.held.iter().filter(|(e, _)| e == engine).count();
+        Err((running, state.limits.get(engine).copied().unwrap_or(0)))
+    }
+
+    /// Waits in line for a place; `false` when `stop` is set first, out of the line.
+    pub(super) fn wait_take(&self, engine: &str, task: &str, stop: &AtomicBool) -> bool {
+        let me = (engine.to_owned(), task.to_owned());
+        let mut state = self.lock();
+        state.line.push_back((me.clone(), now_ms()));
+        loop {
+            let first = state.first_waiting(engine) == Some(&me);
+            if first && state.free(engine) {
+                state.leave(&me);
+                state.held.push(me);
+                // The next in line may have a place too.
+                self.freed.notify_all();
+                return true;
+            }
+            if stop.load(Ordering::SeqCst) {
+                state.leave(&me);
+                self.freed.notify_all();
+                return false;
+            }
+            state = self
+                .freed
+                .wait_timeout(state, POLL)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// Takes a place over the limit: a coordinator back from `wait` after an
+    /// interruption ends its turn rather than wait again.
+    fn force_take(&self, engine: &str, task: &str) {
+        self.lock().held.push((engine.to_owned(), task.to_owned()));
+    }
+
+    /// Gives back the place of `task`, if it holds one; returns its engine.
+    pub(super) fn give_back(&self, task: &str) -> Option<String> {
+        let mut state = self.lock();
+        let at = state.held.iter().position(|(_, t)| t == task)?;
+        let (engine, _) = state.held.remove(at);
+        self.freed.notify_all();
+        Some(engine)
+    }
+
+    pub(super) fn view(&self) -> Vec<EnginePlaces> {
+        let state = self.lock();
+        let mut engines: Vec<&str> = state.limits.keys().map(String::as_str).collect();
+        let lined = state.line.iter().map(|(entry, _)| entry);
+        for (engine, _) in state.held.iter().chain(lined) {
+            if !engines.contains(&engine.as_str()) {
+                engines.push(engine);
+            }
+        }
+        engines
+            .into_iter()
+            .map(|engine| EnginePlaces {
+                engine: engine.to_owned(),
+                limit: state.limits.get(engine).copied(),
+                running: state
+                    .held
+                    .iter()
+                    .filter(|(e, _)| e == engine)
+                    .map(|(_, task)| task.clone())
+                    .collect(),
+                queued: state
+                    .line
+                    .iter()
+                    .filter(|((e, _), _)| e == engine)
+                    .map(|((_, task), since_ms)| QueuedTurn {
+                        task: task.clone(),
+                        since_ms: *since_ms,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+/// The place of a turn, given back when the turn ends, whichever way.
+pub(super) struct Place<'a> {
+    places: &'a Places,
+    task: String,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.places.give_back(&self.task);
+    }
+}
+
+impl Harness {
+    /// The places of each engine now: limits, running turns and turns in line.
+    pub fn engine_places(&self) -> Vec<EnginePlaces> {
+        self.places.view()
+    }
+
+    /// Changes the limit of `engine` (registry id) while the harness runs; `None`: no
+    /// limit. A turn in line that now has a place starts; a running turn is never
+    /// stopped by a lower one. Zero would leave a line that never moves: refused.
+    pub fn set_engine_limit(&self, engine: &str, limit: Option<usize>) -> Result<(), HarnessError> {
+        if limit == Some(0) {
+            return Err(HarnessError::InvalidBudget(format!(
+                "une limite de places pour {engine} est d'au moins 1"
+            )));
+        }
+        self.places.set_limit(engine, limit);
+        Ok(())
+    }
+
+    /// A place for the running turn of `task` on `engine` (registry id), journaled
+    /// when it had to wait. An interruption (`agents_stop`) while in line fails the turn.
+    pub(super) fn take_place(
+        &self,
+        task: &Task,
+        turn: u32,
+        engine: &str,
+    ) -> Result<Place<'_>, HarnessError> {
+        let place = || Place {
+            places: &self.places,
+            task: task.id.clone(),
+        };
+        let (running, limit) = match self.places.try_take(engine, &task.id) {
+            Ok(()) => return Ok(place()),
+            Err(full) => full,
+        };
+        // An interruption of an earlier turn does not count; one from now on does.
+        let stop = task.agents_stop();
+        stop.store(false, Ordering::SeqCst);
+        self.record(
+            &task.id,
+            Some(turn),
+            "turn.queued",
+            json!({ "engine": engine, "limit": limit, "running": running }),
+        )?;
+        if !self.places.wait_take(engine, &task.id, &stop) {
+            return Err(HarnessError::Queued(engine.to_owned()));
+        }
+        let taken = place();
+        self.record(
+            &task.id,
+            Some(turn),
+            "turn.placed",
+            json!({ "engine": engine, "limit": limit }),
+        )?;
+        Ok(taken)
+    }
+
+    /// Lends the place of `task`'s turn while it waits for its workers, which may need
+    /// it; `None` when it holds none. Taken back by [`Self::take_back_place`].
+    pub(super) fn lend_place(&self, task: &Task) -> Option<String> {
+        self.places.give_back(&task.id)
+    }
+
+    /// Back in line for the place lent; interrupted, it takes it over the limit
+    /// rather than wait: its turn then ends.
+    pub(super) fn take_back_place(&self, task: &Task, engine: Option<String>) {
+        let Some(engine) = engine else { return };
+        if !self.places.wait_take(&engine, &task.id, &task.agents_stop) {
+            self.places.force_take(&engine, &task.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn places(limit: usize) -> Arc<Places> {
+        Arc::new(Places::new(BTreeMap::from([("codex".into(), limit)])))
+    }
+
+    #[test]
+    fn an_engine_without_a_limit_always_has_a_place() {
+        let places = places(1);
+        for task in ["a", "b", "c"] {
+            assert_eq!(places.try_take("claude", task), Ok(()));
+        }
+        assert_eq!(places.view()[1].running.len(), 3);
+    }
+
+    #[test]
+    fn beyond_the_limit_a_turn_waits_in_line_first_come_first_served() {
+        let places = places(1);
+        assert_eq!(places.try_take("codex", "a"), Ok(()));
+        assert_eq!(places.try_take("codex", "b"), Err((1, 1)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiter = |task: &'static str| {
+            let (places, stop) = (Arc::clone(&places), Arc::clone(&stop));
+            std::thread::spawn(move || places.wait_take("codex", task, &stop))
+        };
+        let b = waiter("b");
+        while places.view()[0].queued.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let c = waiter("c");
+        while places.view()[0].queued.len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A newcomer does not pass those in line.
+        assert!(places.try_take("codex", "d").is_err());
+        assert_eq!(places.give_back("a").as_deref(), Some("codex"));
+        assert!(b.join().unwrap());
+        assert_eq!(places.view()[0].running, vec!["b".to_owned()]);
+        let view = places.view();
+        let queued: Vec<&str> = view[0].queued.iter().map(|q| q.task.as_str()).collect();
+        assert_eq!(queued, ["c"]);
+        assert!(view[0].queued[0].since_ms > 0);
+        places.give_back("b");
+        assert!(c.join().unwrap());
+    }
+
+    #[test]
+    fn an_interrupted_turn_leaves_the_line() {
+        let places = places(1);
+        places.try_take("codex", "a").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiting = {
+            let (places, stop) = (Arc::clone(&places), Arc::clone(&stop));
+            std::thread::spawn(move || places.wait_take("codex", "b", &stop))
+        };
+        while places.view()[0].queued.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::SeqCst);
+        assert!(!waiting.join().unwrap());
+        assert!(places.view()[0].queued.is_empty());
+        assert_eq!(places.view()[0].running, vec!["a".to_owned()]);
+    }
+
+    #[test]
+    fn a_new_limit_applies_to_the_line_at_once_and_never_stops_a_running_turn() {
+        let places = places(1);
+        places.try_take("codex", "a").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiting = {
+            let (places, stop) = (Arc::clone(&places), Arc::clone(&stop));
+            std::thread::spawn(move || places.wait_take("codex", "b", &stop))
+        };
+        while places.view()[0].queued.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Raised: b takes the new place, a keeps its own.
+        places.set_limit("codex", Some(2));
+        assert!(waiting.join().unwrap());
+        assert_eq!(places.view()[0].limit, Some(2));
+        assert_eq!(places.view()[0].running, ["a", "b"]);
+        // Lowered: both keep theirs, a newcomer waits.
+        places.set_limit("codex", Some(1));
+        assert_eq!(places.try_take("codex", "c"), Err((2, 1)));
+        // None: no limit any more.
+        places.set_limit("codex", None);
+        assert_eq!(places.try_take("codex", "c"), Ok(()));
+        assert_eq!(places.view()[0].limit, None);
+    }
+}

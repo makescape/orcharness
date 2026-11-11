@@ -1,0 +1,272 @@
+//! The agent process: JSON-RPC 2.0, one message per line on its stdio. Requests go
+//! both ways; what arrives while escape waits for an answer is kept for later, in order.
+//! The calls of escape's MCP server ([`crate::bridge`]) arrive on the same channel,
+//! so the engine waits on one thing.
+use crate::bridge::McpCall;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_LINE: usize = 64 * 1024 * 1024;
+const STDERR_TAIL: usize = 8 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RpcError {
+    #[error("agent ACP introuvable ou non exécutable : {0}")]
+    Spawn(std::io::Error),
+    #[error("agent ACP arrêté : {0}")]
+    Closed(String),
+    #[error("{what} : délai de {seconds} s dépassé")]
+    Timeout { what: String, seconds: u64 },
+    #[error("{what} : {message}")]
+    Remote { what: String, message: String },
+    #[error("écriture vers l’agent ACP : {0}")]
+    Write(std::io::Error),
+}
+
+/// What the engine waits for.
+pub enum Incoming {
+    /// A message of the agent: request, notification or response.
+    Line(Value),
+    Closed(String),
+    /// A `tools/call` of escape's MCP server.
+    Call(McpCall),
+}
+
+pub struct AgentProcess {
+    child: Child,
+    stdin: ChildStdin,
+    incoming: Receiver<Incoming>,
+    queued: VecDeque<Incoming>,
+    stderr: Arc<Mutex<String>>,
+    closed: Option<String>,
+    next_id: u64,
+}
+
+impl AgentProcess {
+    /// `sender` and `incoming` are one channel: the bridge holds another sender.
+    pub fn spawn(
+        mut command: Command,
+        sender: Sender<Incoming>,
+        incoming: Receiver<Incoming>,
+    ) -> Result<Self, RpcError> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(RpcError::Spawn)?;
+        let stdin = child.stdin.take().expect("stdin piped");
+        let stdout = child.stdout.take().expect("stdout piped");
+        let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let tail = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            while let Ok(n) = stderr_pipe.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut tail) = tail.lock() {
+                    tail.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                    if tail.len() > STDERR_TAIL {
+                        let cut = tail.len() - STDERR_TAIL;
+                        let cut = (cut..tail.len())
+                            .find(|i| tail.is_char_boundary(*i))
+                            .unwrap_or(0);
+                        tail.drain(..cut);
+                    }
+                }
+            }
+        });
+        std::thread::spawn(move || read_lines(stdout, sender));
+        Ok(Self {
+            child,
+            stdin,
+            incoming,
+            queued: VecDeque::new(),
+            stderr,
+            closed: None,
+            next_id: 0,
+        })
+    }
+
+    /// How the process ended, `None` while it runs (DEV-ESC-100).
+    pub fn exit(&mut self) -> Option<escape_core::engine::EngineExit> {
+        let stderr = self.stderr.lock().map(|t| t.clone()).unwrap_or_default();
+        escape_core::engine::EngineExit::of_child(&mut self.child, self.closed.as_deref(), &stderr)
+    }
+
+    fn closed_error(&self, reason: &str) -> RpcError {
+        let tail = self
+            .stderr
+            .lock()
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_default();
+        let lines: Vec<&str> = tail.lines().collect();
+        let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+        RpcError::Closed(if tail.is_empty() {
+            reason.to_owned()
+        } else {
+            format!("{reason}\n{tail}")
+        })
+    }
+
+    fn send(&mut self, message: &Value) -> Result<(), RpcError> {
+        if let Some(reason) = self.closed.clone() {
+            return Err(self.closed_error(&reason));
+        }
+        let mut line = serde_json::to_vec(message).expect("JSON values serialize");
+        line.push(b'\n');
+        self.stdin
+            .write_all(&line)
+            .and_then(|_| self.stdin.flush())
+            .map_err(RpcError::Write)
+    }
+
+    pub fn notify(&mut self, method: &str, params: Value) -> Result<(), RpcError> {
+        self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+    }
+
+    pub fn respond(&mut self, id: &Value, result: Value) -> Result<(), RpcError> {
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    pub fn respond_error(&mut self, id: &Value, code: i64, message: &str) -> Result<(), RpcError> {
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "error": {
+            "code": code, "message": message,
+        } }))
+    }
+
+    /// Sends a request without waiting; its answer comes through [`Self::next`].
+    pub fn start_request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.next_id += 1;
+        let id = json!(self.next_id);
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        Ok(id)
+    }
+
+    /// Sends a request and waits for its answer; the rest is kept for [`Self::next`].
+    pub fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let id = self.start_request(method, params)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let message = match self.incoming.recv_timeout(wait) {
+                Ok(Incoming::Line(message)) => message,
+                Ok(Incoming::Closed(reason)) => {
+                    self.closed = Some(reason.clone());
+                    return Err(self.closed_error(&reason));
+                }
+                Ok(other) => {
+                    self.queued.push_back(other);
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(RpcError::Timeout {
+                        what: method.into(),
+                        seconds: timeout.as_secs(),
+                    })
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(self.closed_error("lecteur arrêté"))
+                }
+            };
+            if is_response(&message) && message["id"] == id {
+                return answer(method, &message);
+            }
+            self.queued.push_back(Incoming::Line(message));
+        }
+    }
+
+    /// Next message or MCP call; `Ok(None)` on timeout.
+    pub fn next(&mut self, timeout: Duration) -> Result<Option<Incoming>, RpcError> {
+        if let Some(message) = self.queued.pop_front() {
+            return Ok(Some(message));
+        }
+        if let Some(reason) = self.closed.clone() {
+            return Err(self.closed_error(&reason));
+        }
+        match self.incoming.recv_timeout(timeout) {
+            Ok(Incoming::Closed(reason)) => {
+                self.closed = Some(reason.clone());
+                Err(self.closed_error(&reason))
+            }
+            Ok(other) => Ok(Some(other)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(self.closed_error("lecteur arrêté")),
+        }
+    }
+}
+
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A response: an id and no method.
+pub fn is_response(message: &Value) -> bool {
+    message.get("method").is_none() && message.get("id").is_some()
+}
+
+/// The result of a response, or its error.
+pub fn answer(what: &str, message: &Value) -> Result<Value, RpcError> {
+    match message.get("error") {
+        Some(error) => Err(RpcError::Remote {
+            what: what.into(),
+            message: error["message"]
+                .as_str()
+                .unwrap_or("erreur sans message")
+                .to_owned(),
+        }),
+        None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+    }
+}
+
+/// The agent's stdout, one JSON value per line, until it closes or sends anything else.
+fn read_lines(stdout: impl Read, sender: Sender<Incoming>) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let closed = match reader.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
+            Ok(0) => Some("fin de flux".to_owned()),
+            Ok(_) if !line.ends_with('\n') && line.len() >= MAX_LINE => {
+                Some("ligne de plus de 64 Mio".to_owned())
+            }
+            Ok(_) if line.trim().is_empty() => None,
+            Ok(_) => match serde_json::from_str::<Value>(line.trim_end()) {
+                Ok(value) => {
+                    if sender.send(Incoming::Line(value)).is_err() {
+                        return;
+                    }
+                    None
+                }
+                Err(_) => Some(format!(
+                    "ligne JSON invalide : {}",
+                    line.chars().take(200).collect::<String>()
+                )),
+            },
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(reason) = closed {
+            let _ = sender.send(Incoming::Closed(reason));
+            return;
+        }
+    }
+}
+
+/// A new channel for [`AgentProcess::spawn`] and the bridge.
+pub fn channel() -> (Sender<Incoming>, Receiver<Incoming>) {
+    mpsc::channel()
+}

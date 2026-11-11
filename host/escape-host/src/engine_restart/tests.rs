@@ -1,0 +1,369 @@
+//! A session whose engine ends, with the scripted ACP agent of `escape-engine-acp`:
+//! killed between two turns, dead at every start, dead during a turn.
+use crate::attachments::Turn;
+use crate::engines::{self, AccountId};
+use crate::hub::TaskState;
+use crate::session::TaskView;
+use crate::workspace::Placement;
+use crate::HarnessHost;
+use escape_core::permissions::PermissionMode;
+use escape_store::journal::Event;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn repository(dir: &Path) -> PathBuf {
+    let repo = dir.join("projet");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    repo
+}
+
+fn turn(consigne: &str) -> Turn {
+    Turn {
+        runtime: None,
+        review: None,
+        request_review: false,
+        consigne: consigne.into(),
+        attachments: Vec::new(),
+        model: None,
+        permission_mode: None,
+    }
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "attendu en vain : {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A session of the scripted agent playing `kind`, and where it logs.
+struct Bench {
+    dir: tempfile::TempDir,
+    host: HarnessHost,
+    task: &'static str,
+}
+
+impl Bench {
+    fn start(task: &'static str, kind: &str) -> Option<Self> {
+        // Skipped, and said, without a sandbox backend.
+        escape_sandbox::testing::backend_or_skip()?;
+        if escape_kernel::find_python().is_none() {
+            escape_sandbox::testing::skip(
+                "l’agent scripté est un script Python 3, introuvable ici",
+            );
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo = repository(dir.path());
+        engines::unsandboxed(&data);
+        let host = HarnessHost::open(data);
+        let bench = Self { dir, host, task };
+        bench
+            .host
+            .start(
+                task.into(),
+                &repo,
+                engines::scripted(kind, &bench.log()),
+                AccountId::default(),
+                None,
+                Placement::Worktree,
+                PermissionMode::Ask,
+                turn("Bonjour"),
+                false,
+            )
+            .unwrap();
+        bench.idle();
+        Some(bench)
+    }
+
+    fn log(&self) -> PathBuf {
+        self.dir.path().join("agent.log")
+    }
+
+    fn view(&self) -> TaskView {
+        self.host.sessions().unwrap()[self.task].view()
+    }
+
+    /// The turn ended; its error, if any.
+    fn idle(&self) -> Option<String> {
+        wait_for("la fin du tour", || self.view().state == TaskState::Idle);
+        self.view().error
+    }
+
+    fn send(&self, consigne: &str) -> Option<String> {
+        self.host.send(self.task, turn(consigne)).unwrap();
+        self.idle()
+    }
+
+    fn events(&self) -> Vec<Event> {
+        let harness = &self.host.ready_ref().unwrap().harness;
+        harness.journal().task_events(self.task).unwrap()
+    }
+
+    fn kinds(&self) -> Vec<String> {
+        self.events().into_iter().map(|e| e.kind).collect()
+    }
+
+    fn count(&self, kind: &str) -> usize {
+        self.kinds().iter().filter(|k| *k == kind).count()
+    }
+
+    fn event(&self, kind: &str) -> Event {
+        self.events()
+            .into_iter()
+            .find(|e| e.kind == kind)
+            .unwrap_or_else(|| panic!("{kind} absent : {:?}", self.kinds()))
+    }
+
+    /// Kills the agent and waits until nothing of it runs but its exit status.
+    fn kill_agent(&self) {
+        let pid = std::fs::read_to_string(self.dir.path().join("agent.log.pid")).unwrap();
+        let pid = pid.trim();
+        assert!(Command::new("kill")
+            .args(["-9", pid])
+            .status()
+            .unwrap()
+            .success());
+        wait_for("la fin de l’agent", || {
+            let state = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout);
+            state.trim().is_empty() || state.trim().starts_with('Z')
+        });
+    }
+
+    fn close(&self) {
+        self.host.close(self.task).unwrap();
+        wait_for("la session fermée", || {
+            self.view().state == TaskState::Closed
+        });
+    }
+}
+
+#[test]
+fn an_engine_killed_between_two_turns_is_started_again_from_a_recap() {
+    let Some(bench) = Bench::start("desk-restart-a", "text") else {
+        return;
+    };
+    assert_eq!(bench.view().error, None);
+    bench.kill_agent();
+
+    assert_eq!(bench.send("Encore"), None);
+    let kinds = bench.kinds();
+    let at = |kind: &str| kinds.iter().rposition(|k| k == kind).unwrap();
+    assert!(at("task.engine_exited") < at("task.engine_restarted"));
+    assert!(at("task.engine_restarted") < at("turn.finished"));
+    assert_eq!(bench.count("turn.finished"), 2);
+    // Why: killed, between two turns.
+    let exited = bench.event("task.engine_exited");
+    assert_eq!(exited.turn, None);
+    assert_eq!(exited.payload["engine"], "scripted");
+    assert_eq!(exited.payload["signal"], 9);
+    let restarted = bench.event("task.engine_restarted").payload;
+    assert_eq!(
+        (
+            &restarted["number"],
+            &restarted["recent"],
+            &restarted["max"]
+        ),
+        (&1.into(), &1.into(), &3.into())
+    );
+    assert_eq!(restarted["resume"], "recap");
+    let recap = restarted["recap"].as_str().unwrap();
+    assert!(recap.contains("Your engine process stopped"), "{recap}");
+    assert!(recap.contains("Turn 1 request:\nBonjour"), "{recap}");
+    // The new agent read that recap ahead of the message.
+    let log = std::fs::read_to_string(bench.log()).unwrap();
+    assert_eq!(log.matches("\"received\": \"initialize\"").count(), 2);
+    let prompts: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("\"received\": \"session/prompt\""))
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("Your engine process stopped") && prompts[1].contains("Encore"));
+    // The thread says it.
+    let transcript = serde_json::to_string(&bench.host.transcript(bench.task).unwrap()).unwrap();
+    assert!(transcript.contains("task.engine_restarted"), "{transcript}");
+    bench.close();
+}
+
+#[test]
+fn an_engine_that_dies_at_every_start_is_given_up_after_three_restarts() {
+    let Some(bench) = Bench::start("desk-restart-b", "text") else {
+        return;
+    };
+    std::fs::write(bench.dir.path().join("agent.log.broken"), "").unwrap();
+    bench.kill_agent();
+
+    for n in 1..=3 {
+        let error = bench.send(&format!("Essai {n}")).unwrap();
+        assert!(error.contains("n’a pas pu être relancé"), "{error}");
+        assert!(error.contains("au plus 3 fois en 5 min"), "{error}");
+    }
+    let error = bench.send("Essai 4").unwrap();
+    assert!(
+        error.contains("a déjà été relancé 3 fois en 5 min")
+            && error.contains("sélecteur de modèle"),
+        "{error}"
+    );
+    assert_eq!(bench.count("task.engine_exited"), 1);
+    assert_eq!(bench.count("task.engine_restart_failed"), 3);
+    assert_eq!(bench.count("task.engine_restart_refused"), 1);
+    // No turn ran on an engine that never started.
+    assert_eq!(bench.count("turn.started"), 1);
+    let failed = bench.event("task.engine_restart_failed").payload;
+    assert!(
+        failed["error"].as_str().unwrap().contains("cannot start"),
+        "{failed}"
+    );
+    // The session stays readable, and open.
+    assert_eq!(bench.view().state, TaskState::Idle);
+    let transcript = serde_json::to_string(&bench.host.transcript(bench.task).unwrap()).unwrap();
+    assert!(transcript.contains("task.engine_restart_refused"));
+    bench.close();
+}
+
+#[test]
+fn an_engine_that_dies_during_a_turn_fails_it_with_the_cause_then_the_next_turn_runs() {
+    // The agent dies during its first turn only.
+    let Some(bench) = Bench::start("desk-restart-c", "crash") else {
+        return;
+    };
+    let error = bench.view().error.unwrap();
+    assert!(error.contains("s’est arrêté pendant le tour"), "{error}");
+    assert!(error.contains("code 3") && error.contains("Le prochain message le relance"));
+    assert!(!error.contains("sk-ant-api03"), "{error}");
+    let exited = bench.event("task.engine_exited");
+    assert_eq!(exited.turn, Some(1));
+    assert_eq!(exited.payload["code"], 3);
+    let stderr = exited.payload["stderr"].as_str().unwrap();
+    assert!(
+        stderr.contains("out of memory, token [secret expurgé]"),
+        "{stderr}"
+    );
+    assert_eq!(bench.count("turn.failed"), 1);
+
+    // The failed turn is not played again: the next message runs on a new agent.
+    assert_eq!(bench.send("Reprends"), None);
+    assert_eq!(bench.count("turn.started"), 2);
+    assert_eq!(bench.count("task.engine_restarted"), 1);
+    let finished = bench
+        .events()
+        .into_iter()
+        .rfind(|e| e.kind == "turn.finished")
+        .unwrap();
+    assert_eq!(finished.turn, Some(2));
+    let recap = bench.event("task.engine_restarted").payload["recap"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(recap.contains("Turn 1 failed:"), "{recap}");
+    bench.close();
+}
+
+/// An instance billed to the API: its key is read from the vault and masked before its
+/// engine starts, at the first start and at a restart, a rotated key included.
+#[test]
+fn the_key_of_an_instance_is_masked_at_every_start_of_its_engine() {
+    if escape_sandbox::testing::backend_or_skip().is_none()
+        || escape_kernel::find_python().is_none()
+    {
+        return;
+    }
+    const KEY: &str = "kx7Qw9ZpLm3Rt8Vb2Nc5Hd";
+    const ROTATED: &str = "Yt4Jg6Ws1Ue0Oi9Pa3Ld";
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let repo = repository(dir.path());
+    engines::unsandboxed(&data);
+    let host = HarnessHost::open(data.clone());
+    let view = host
+        .add_provider_instance(crate::providers::InstanceAdd {
+            driver: "claude".into(),
+            label: "Clé".into(),
+            auth: crate::providers::AuthMethod::ApiKey,
+            endpoint: None,
+            api_key: Some(KEY.into()),
+        })
+        .unwrap();
+    let claude = engines::EngineChoice::parse("claude").unwrap();
+    let bound = host
+        .bind_instance(claude, Some(&view.id), &AccountId::default())
+        .unwrap();
+    let ready = host.ready_ref().unwrap();
+    let harness = std::sync::Arc::clone(&ready.harness);
+    let mut task = harness.create_task(&repo, "desk-mask-1", "HEAD").unwrap();
+    // The scripted agent stands for the engine: what is checked is what comes before it.
+    let launch = super::Launch {
+        engine: engines::scripted("text", &dir.path().join("agent.log")),
+        bound,
+        data_dir: data.clone(),
+        flags: ready.flags.clone(),
+        delegates: false,
+        workers: false,
+        worker_notes: None,
+        updates: std::sync::Arc::default(),
+    };
+    let task_id = task.id.clone();
+    let leaked = |value: &str| {
+        harness
+            .record_engine_fact(
+                &task_id,
+                "scripted",
+                "echo",
+                serde_json::json!({ "v": value }),
+            )
+            .unwrap();
+        let events = harness.journal().task_events(&task_id).unwrap();
+        serde_json::to_string(&events.last().unwrap().payload)
+            .unwrap()
+            .contains(value)
+    };
+    // Control: unknown to the harness before its engine starts.
+    assert!(leaked(KEY));
+    drop(launch.connect(&harness, &mut task, None).unwrap());
+    assert!(!leaked(KEY), "masked from the first start");
+    host.update_provider_instance(crate::providers::InstanceUpdate {
+        instance: view.id.to_string(),
+        label: None,
+        enabled: None,
+        api_key: Some(ROTATED.into()),
+    })
+    .unwrap();
+    // A restart reads the vault again: the new key is masked, the old one still is.
+    drop(
+        launch
+            .connect(&harness, &mut task, Some("recap".into()))
+            .unwrap(),
+    );
+    assert!(!leaked(ROTATED) && !leaked(KEY));
+    harness.close_task(task).unwrap();
+}

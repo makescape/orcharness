@@ -1,0 +1,209 @@
+//! What Claude Code asks of its host: a checked session, and refusals by default.
+use super::{err, is_ours, mcp_reply, ClaudeEngine, TOOL_ID, TOOL_NAME};
+use crate::{Mode, MCP_SERVER};
+use escape_core::engine::{Capabilities, EngineError, EngineStep};
+use serde_json::{json, Value};
+
+/// The session's tools: ours alone, whatever Claude Code version declares them.
+fn check_tools(init: &Value, capabilities: Capabilities) -> Result<(), EngineError> {
+    let tools: Vec<&str> = init["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let extra: Vec<&str> = tools
+        .iter()
+        .copied()
+        .filter(|t| !is_ours(capabilities, t))
+        .collect();
+    if !extra.is_empty() {
+        return Err(EngineError(format!(
+            "Claude Code expose d'autres outils que {TOOL_ID} : {} ; session arrêtée",
+            extra.join(", ")
+        )));
+    }
+    if !tools.contains(&TOOL_ID) {
+        return Err(EngineError(format!(
+            "{TOOL_ID} absent de la session Claude (serveur MCP {MCP_SERVER} : {})",
+            init["mcp_servers"]
+        )));
+    }
+    Ok(())
+}
+
+impl ClaudeEngine {
+    /// Escape mode accepts a session whose only tool is ours, whatever the version:
+    /// `system/init` is journaled with it, and this check is what holds the floor.
+    pub(super) fn check_init(&self, init: &Value) -> Result<(), EngineError> {
+        if self.config.mode != Mode::Escape {
+            return Ok(());
+        }
+        check_tools(init, self.config.capabilities)
+    }
+
+    pub(super) fn handle_request(&mut self, message: &Value) -> Result<(), EngineError> {
+        let request = &message["request"];
+        let id = message["request_id"].clone();
+        let process = self.process.as_mut().expect("handled while running");
+        match request["subtype"].as_str() {
+            Some("mcp_message") if request["message"]["method"] == "tools/call" => {
+                let call = &request["message"];
+                let rpc_id = call.get("id").cloned().unwrap_or(json!(0));
+                let name = call["params"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let offered = self.config.capabilities.offers(&name);
+                if request["server_name"] != MCP_SERVER || !offered {
+                    let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {
+                        "content": [{ "type": "text", "text": format!("Unknown tool {name}: only {TOOL_NAME} exists.") }],
+                        "isError": true,
+                    } });
+                    process
+                        .respond(&id, json!({ "mcp_response": reply }))
+                        .map_err(err)?;
+                    return Ok(());
+                }
+                let call_id = call["params"]["_meta"]["claudecode/toolUseId"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("mcp-{rpc_id}"));
+                let mut input = call["params"]["arguments"].clone();
+                if let Value::String(raw) = &input {
+                    input = serde_json::from_str(raw).unwrap_or(Value::Null);
+                }
+                self.pending_call = Some((id, rpc_id));
+                self.steps.push_back(EngineStep::UseTool {
+                    id: call_id,
+                    name,
+                    input,
+                });
+            }
+            Some("mcp_message") => {
+                process
+                    .respond(
+                        &id,
+                        json!({ "mcp_response": mcp_reply(&request["message"], self.config.capabilities) }),
+                    )
+                    .map_err(err)?;
+            }
+            // In plan mode Claude Code asks before each tool. Ours are read-only there.
+            Some("can_use_tool")
+                if self.plan
+                    && request["tool_name"]
+                        .as_str()
+                        .is_some_and(|tool| is_ours(self.config.capabilities, tool)) =>
+            {
+                process
+                    .respond(
+                        &id,
+                        json!({
+                            "behavior": "allow",
+                            "updatedInput": request["input"],
+                            "toolUseID": request["tool_use_id"],
+                        }),
+                    )
+                    .map_err(err)?;
+            }
+            Some("can_use_tool") => {
+                let reason = format!("Only {TOOL_NAME} is allowed in this harness.");
+                process
+                    .respond(
+                        &id,
+                        json!({
+                            "behavior": "deny",
+                            "message": reason,
+                            "toolUseID": request["tool_use_id"],
+                        }),
+                    )
+                    .map_err(err)?;
+                self.steps.push_back(EngineStep::Event {
+                    kind: "claude.declined".into(),
+                    payload: json!({ "subtype": "can_use_tool", "tool": request["tool_name"], "input": request["input"] }),
+                });
+            }
+            other => {
+                let subtype = other.unwrap_or("?").to_owned();
+                process
+                    .respond_error(&id, &format!("{subtype} refused by the harness"))
+                    .map_err(err)?;
+                self.steps.push_back(EngineStep::Event {
+                    kind: "claude.declined".into(),
+                    payload: json!({ "subtype": subtype, "request": request }),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{allowed_tools, DELEGATE_ID};
+    use super::*;
+    use escape_core::engine::DELEGATE_TOOL;
+
+    const NONE: Capabilities = Capabilities {
+        grep: false,
+        container: None,
+        mcp: false,
+        agents: false,
+        workers: false,
+        agent_engines: &[],
+    };
+
+    #[test]
+    fn any_version_runs_but_never_with_another_tool() {
+        let init = |tools: Value| json!({ "claude_code_version": "9.9.9", "tools": tools });
+        assert!(check_tools(&init(json!([TOOL_ID])), NONE).is_ok());
+        assert!(check_tools(&init(json!([TOOL_ID, "Bash"])), NONE).is_err());
+        assert!(check_tools(&init(json!([])), NONE).is_err());
+    }
+
+    #[test]
+    fn the_tools_are_named_after_a_neutral_server() {
+        assert_eq!(MCP_SERVER, "kernel");
+        assert_eq!(TOOL_ID, format!("mcp__{MCP_SERVER}__{TOOL_NAME}"));
+        assert_eq!(DELEGATE_ID, format!("mcp__{MCP_SERVER}__{DELEGATE_TOOL}"));
+        let init = |tools: Value| json!({ "tools": tools });
+        let delegates = Capabilities {
+            agents: true,
+            ..NONE
+        };
+        assert!(check_tools(&init(json!([TOOL_ID, DELEGATE_ID])), delegates).is_ok());
+        assert!(check_tools(&init(json!([TOOL_ID, DELEGATE_ID])), NONE).is_err());
+        // The name of the journals before DEV-ESC-60 is another server: stopped.
+        assert!(check_tools(&init(json!(["mcp__escape__run_code"])), NONE).is_err());
+        assert!(check_tools(&init(json!([TOOL_ID, "mcp__escape__run_code"])), NONE).is_err());
+    }
+
+    #[test]
+    fn the_worker_tools_count_only_for_a_task_that_has_them() {
+        let init = |tools: Value| json!({ "tools": tools });
+        let workers = Capabilities {
+            agents: true,
+            workers: true,
+            ..NONE
+        };
+        let all = json!([
+            TOOL_ID,
+            DELEGATE_ID,
+            "mcp__kernel__spawn_task",
+            "mcp__kernel__plan_tasks",
+            "mcp__kernel__wait",
+            "mcp__kernel__result"
+        ]);
+        assert!(check_tools(&init(all.clone()), workers).is_ok());
+        let delegates = Capabilities {
+            workers: false,
+            ..workers
+        };
+        assert!(check_tools(&init(all), delegates).is_err());
+        assert_eq!(
+            allowed_tools(workers),
+            "mcp__kernel__run_code,mcp__kernel__delegate,mcp__kernel__spawn_task,mcp__kernel__plan_tasks,mcp__kernel__wait,mcp__kernel__result"
+        );
+        assert_eq!(allowed_tools(NONE), TOOL_ID);
+    }
+}

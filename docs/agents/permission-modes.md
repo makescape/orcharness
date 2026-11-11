@@ -1,0 +1,159 @@
+<!-- Moved verbatim from AGENTS.md on 2026-11-08; the short English rule lives in AGENTS.md. -->
+
+## Permission modes
+
+A session has a mode, chosen at creation and changeable later: `PermissionMode` (`escape-core/src/permissions.rs`),
+journaled in `task.created` then `task.mode_changed`, and read on resume. **Plan** (`plan`): read-only kernel
+(`read_only`, the worktree changes from `writable` to `readable` in the profile), `tool:run_code` without a card and
+`fs.write` refused, the only refusal added by a mode; the mode is also sent to the engine (`Engine::set_mode`):
+`collaborationMode` on `turn/start` for Codex, `set_permission_mode` for Claude, which then requests `can_use_tool` for
+our tools, which are accepted. **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
+**Auto** (`auto`): `tool:run_code` without a card, sandboxed kernel; protected paths and `mcp.call` keep their card.
+**Full access** (`full`): no cards and kernel outside the sandbox (`unconfined_command`, same launcher and same job on
+Windows), with the user's PATH and HOME, without engine variables (`is_engine_variable`). A mode lifts a card, never a
+refusal: `.git` remains forbidden everywhere. Policy protected paths (`protected_paths`: `.env`, `.github`, `Cargo.lock`,
+`bun.lock`) are read-only in the kernel profile whether or not they exist (DEV-ESC-30, 07/11/2026):
+`Policy::write_protected` gives them to `SandboxProfile.write_denied`, without copying the list. In Ask and Auto,
+`open()` or a subprocess fails there (`PermissionError`); only `escape.write_file` writes them, through the host, after
+its card. Seatbelt also refuses to rename a folder that leads to a nested protected path. The refusal is not journaled
+(no `tool.denied`): the sandbox only reports it to the cell, and `kernel.files` sees no change. Plan was already
+read-only; Full access, outside the sandbox, changes nothing here, and `.git` remains refused by policy alone: the kernel
+can still rewrite a worktree's `.git` file. **The engine remains confined in every mode**: it only acts through the
+kernel, so a sandbox is still required to start it. T3 Code and Synara do not isolate anything and pass the mode to the
+engine. Console side: `apps/desktop/src/permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
+(DEV-ESC-89, decision of 08/11/2026, replacing Full access, chosen on 05/11/2026: the kernel stays sandboxed, and a
+model without Auto falls back to Ask), and the thread composer lets the user change it. Modes follow the model:
+`ModelInfo.modes` comes from the catalog (Auto only if Claude declares `supportsAutoMode`, all Codex models),
+`fitMode` falls back to Ask, and `modeName` gives each engine its own name ("Bypass permissions" for Claude). The choice
+is sent with every message, like the model (`Turn.permission_mode`, `setSessionMode`), and covers resuming a closed task:
+no dedicated Tauri command. `Harness::set_mode` applies between turns and forgets authorizations already given. A kernel
+whose rights change (Full access, Plan) restarts, and its Python state is lost. The engine learns this through a note placed
+before the next message, kept in `task.mode_changed` and absent from `turn.started` (`PermissionMode::change_note`: the
+mode, then its kernel, "This replaces what you were told of the kernel before."). When a session starts in a mode other
+than Ask, `engine_notes` in `escape-host` passes only the mode (`PermissionMode::engine_note`: who approves what).
+
+### What the model reads about its kernel (DEV-ESC-101)
+
+08/11/2026. `INSTRUCTIONS` promised everyone "The network is off and the home directory is unreadable" and "an isolated
+Python kernel", false in Full access and on an SSH machine falling back to `host` (`remote-hosts.md`). **Decision**: as
+with the Python sentence (DEV-ESC-83), the kernel sentence is based on what actually holds it, the mode and backend, and
+promises nothing else. Sole owner: `PermissionMode::kernel_note(Confinement)` (`escape-core/src/permissions.rs`);
+`Confinement::current()` reads the process backend: `Sandbox` (Seatbelt, AppContainer, Landlock), `Host`, or `None` in
+the bench container, whose prompt (`container_instructions`) says everything and does not change. `INSTRUCTIONS` no
+longer says anything about the network or HOME ("runs your code in a Python kernel"). The sentence goes at the start of
+the task context (`Task::project_context`, before the Python sentence), which Codex, Claude Code and ACP agents receive,
+in the app and CLI, and is rebuilt on each engine restart using the current mode:
+
+| Mode | Sandbox | `host` |
+| --- | --- | --- |
+| Ask, Auto | The kernel is isolated: the network is off and the home directory is unreadable. | The kernel is not isolated on this machine: it runs with the rights of the user's account, the network is on and files outside the working directory are reachable. |
+| Plan | The kernel is isolated and read-only: the network is off, the home directory is unreadable and no file of the working directory can change. | The kernel is not isolated on this machine and nothing holds it read-only: it runs with the rights of the user's account, the network is on and files outside the working directory are reachable. Change no file. |
+| Full access | The kernel runs outside the sandbox with the user's rights: the network is on, files outside the working directory are reachable, and the commands of the user's PATH work. | (same as Ask under `host`) |
+
+A sub-agent (`delegate`, read-only kernel in all modes) reads the Plan sentence (`Task::agent_context`). Mode notes no
+longer mention the kernel (Plan: "`run_code` runs without asking, and writing a file with `escape.write_file` is
+refused…"; Ask: "`run_code` needs a human's approval."; Auto: "`run_code` runs without asking."; Full access:
+"Nobody approves your commands: stay within what the request calls for."). Tests:
+`the_kernel_is_described_as_it_is_held_sandboxed_on_host_or_in_full_access` (`engine.rs`, all three cases),
+`only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks` (real task context in Auto and Full access),
+`declared_agents` (sub-agent). Not verified: a real SSH machine under `host` (`Confinement::current()` has not read the
+backend there), Windows and Linux.
+
+## Engine sandbox (`engine.sandbox`)
+
+Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in escape mode,
+codex app-server, Claude Code and ACP agents run under their own profile (`Services::Engine` in `escape-sandbox`: their
+account folder writable, worktrees and task folder readable, outgoing HTTPS and DNS, keychain on macOS; the rest of the
+user's disk unreadable). Previously, on macOS and Linux, the engine was kept on escape's tools only by its configuration
+(`--tools ""`, `check_init`, OpenCode configuration); the sandbox is the defense in depth. It changes nothing about the
+kernel, which keeps its own profile, or the modes: Full access takes the kernel out of the sandbox, never the engine.
+
+- **Where it applies**: `engine_sandboxed` in `escape-core` (`engine.rs`), sole owner, requires the flag and a backend
+  that confines. `escape-server` under Landlock is included (DEV-ESC-86, 08/11/2026: active by default, same refusals as
+the Linux app, `remote-hosts.md`). Under `host` (`escape-server` without Landlock) and `container` (Terminal-Bench
+bench), children run without a wrapper: no profile is applied, `engine_sandbox` returns `None`, and `harness_status`
+says `engineSandbox: false`. Without a backend (Linux without Landlock), nothing starts, including the engine. Bench
+native modes (`codex@natif`, `claude@natif`, `claude@bypass`) launch their own sandbox, which macOS does not allow to be
+nested: the flag still applies only to escape mode.
+- **Turning it off**: `"engine.sandbox": false` in the data folder's `flags.json` (`escape-harness flags set
+  engine.sandbox off`), `ESCAPE_FLAGS=engine.sandbox=off`, or `--flag engine.sandbox=off` for a CLI command; the app
+  rereads its flags at launch. `task.created.flags` journals the value and its source (`default`, `file`, `env`, `cli`),
+  and `harness_status` returns the source (`engineSandboxSource`) for "Réglages → Sandbox" (Settings → Sandbox), which shows the state, where
+  it comes from and how to turn it off or back on.
+- **Engine programs**: besides the program (or Codex release, `releases/<version>`), the profile reads what a package
+  manager installed alongside it (`program_support` in `escape-sandbox`, except Windows): the highest `node_modules`
+  folder containing it (Codex's native binary is the neighboring `@openai/codex-<platform>` package; pnpm links it from
+  `.pnpm`) and its first-line interpreter (`#!/usr/bin/env node`), searched in the login shell's PATH. Codex in escape
+  mode receives this PATH, as do Claude Code and ACP agents: an app launched from the desktop does not inherit it, and
+  `node` was missing for the npm Codex. Measured 08/11/2026 (macOS 26, Seatbelt): without this change, Codex 0.164.0
+  installed by `bun add -g` in HOME failed under the sandbox ("Missing optional dependency @openai/codex-darwin-arm64");
+  with it, its contract tests pass under the sandbox, as does Claude Code 2.1.319 installed by Bun (`bin` links to the
+  platform package's native binary). Standalone-installer Codex (`~/.codex/packages/standalone/releases/…`), native
+  Claude Code (`~/.local/share/claude/versions/…`) and OpenCode 2.2.6 (`~/.local/opt/…`, single binary) pass their
+  contracts under the sandbox. `/opt/homebrew` and `/usr/local` are not denied roots on macOS: a Homebrew program is
+  readable there without a rule. On Linux, Linuxbrew (`/home/linuxbrew`) is under a denied root and is opened only by
+  these rules: not measured.
+- **pnpm and dependencies outside the tree** (DEV-ESC-97, 08/11/2026): pnpm's `codex` and `claude` are shims, `#!/bin/sh`
+  scripts in `$PNPM_HOME/bin` that run `node "$basedir/../global/v11/<hash>/node_modules/…/codex.js"` or execute
+  `claude.exe`. pnpm 11 stores each package in its own folder in its global store (`<store>/v11/links/<package>/<version>/
+  <hash>/node_modules`) and links its dependencies there: Codex's native binary (`@openai/codex-darwin-arm64`, alias of
+  `@openai/codex@<version>-darwin-arm64`) is no longer under the same `node_modules`. `program_support` therefore also
+  reads, for a shim (interpreter named `sh`, `bash`, `dash` or `zsh`), the program it runs (`"$basedir/<path>"`, or
+  pnpm 11's `# cmd-shim-target=` line) with its tree and interpreter, plus the folders of links traversed along the way
+  (Seatbelt checks each link where it is: `$PNPM_HOME/global/v11`, never a denied root or a parent folder); and, for any
+  program in `node_modules`, dependencies (`dependencies`, `optionalDependencies`) that Node resolves outside folders
+  already read, recursively (at most 512 packages). Codex no longer takes the folder above `bin` for a release when its
+  program is a script (`is_script`): for an older pnpm shim (`$PNPM_HOME/codex`), that was the whole `~/Library`.
+  Measured: before, Codex and Claude Code installed by pnpm 11.23 (`pnpm add -g`, Claude Code with `--allow-build`,
+  without which its `bin/claude.exe` remains a script that fails even outside the sandbox) failed under the sandbox
+  ("Cannot find module …/codex.js", "Operation not permitted"); after, they start.
+- **Engine environment** (DEV-ESC-97, 08/11/2026): a cmux terminal exports
+  `NODE_OPTIONS=--require=/var/folders/…/restore-node-options.cjs --max-old-space-size=4096`. escape launched from there
+  (CLI, bench, `bun run desktop:dev`) passed it to the engine; under the sandbox this file is unreadable and npm or Bun
+  Codex died at startup ("Cannot find module …preload"). Outside the sandbox, the engine would load code belonging
+  neither to it nor to escape. Rule, sole owner `engine_env` in `escape-core`, applied by each engine crate to all
+  processes it starts (Codex, Claude Code, ACP agents, in every mode, sandboxed or not):
+  - `NODE_OPTIONS` is passed only if every option is on an allowlist that does not load code or a file (memory:
+    `--max-old-space-size`, `--max-semi-space-size`, `--stack-trace-limit`; diagnostics: `--enable-source-maps`,
+    `--no-warnings`, `--no-deprecation`, `--trace-warnings`, `--trace-deprecation`, `--trace-uncaught`,
+    `--unhandled-rejections`; network and certificates: `--dns-result-order`, `--use-openssl-ca`, `--use-bundled-ca`,
+    `--use-system-ca`), in the form `--name` or `--name=value`. Otherwise (`--require`, `-r`, `--import`, `--loader`,
+    `--inspect`, `--env-file`, `--openssl-config`, a quoted value…), the entire variable is excluded: cmux's is.
+  - Excluded whatever their value: `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `NODE_ICU_DATA`, `NODE_COMPILE_CACHE`,
+    `NODE_V8_COVERAGE`, `NODE_CHANNEL_FD`, `NODE_CHANNEL_SERIALIZATION_MODE`, `NODE_PRESERVE_SYMLINKS`,
+    `NODE_REDIRECT_WARNINGS` (module search, loaded data and caches, a parent Node channel); `BUN_OPTIONS` (arguments added
+    to every Bun executable, including `--preload`) and `BUN_BE_BUN` (turns an executable compiled by Bun, Claude Code or
+    OpenCode, into the Bun CLI); `LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`.
+  - Kept: `BUN_INSTALL`, `PNPM_HOME`, `npm_config_*` (read by installers, not launchers: pnpm's shim uses its own folder,
+    Bun's link points to the script or native binary; `BUN_INSTALL` only changes the Codex launcher indication
+    `CODEX_MANAGED_BY_BUN`), `NODE_EXTRA_CA_CERTS` (Node only warns if it cannot read it).
+  - Journal: `turn.started.engineEnvWithheld` gives excluded names, never a value (`Engine::withheld_env`, empty for an
+    engine without a process); absent when nothing is excluded. A sub-agent (`delegate`) is filtered the same way;
+    `agent.started` does not repeat the names, those of the turn that launched it apply to it.
+  Tests: offline unit tests (`engine_env`, `program_support` with pnpm 11 layout); real installations, ignored by default
+  because they require the network and all three installers (in a temporary folder, never the user's installations):
+  `ESCAPE_CONTRACT_REQUIRED=1 cargo test -p escape-engine-codex --test installers -- --ignored` and
+  `ESCAPE_CONTRACT_REQUIRED=1 cargo test -p escape-engine-claude --test installers -- --ignored`. Measured 08/11/2026
+  (macOS, Seatbelt, npm 10.9, pnpm 11.23, Bun 1.4.4): Codex 0.164.0 and Claude Code 2.1.319 installed by each start
+  under the sandbox (`initialize` replied, without a model turn), with and without
+  `NODE_OPTIONS=--require <file under /var/folders>`; previously, npm and Bun Codex failed with this `NODE_OPTIONS`, and
+  pnpm installations always failed. npm and Bun Claude Code is a native binary: it did not already read `NODE_OPTIONS`.
+  OpenCode (ACP agent) receives the same filtering; its contract was not rerun. Linux (Landlock) and Windows: not measured.
+- **Login and quotas**: `claude auth login`, `claude auth status`, `get_usage` and the catalog (`initialize`) read by the
+  app use a configuration without an engine profile, as before: the flag does not change them. The CLI (`status`,
+  `usecase`, `bench`) launches its engines with the profile, now by default; `--in-place` adds the task folder to reads,
+  as the app does.
+- **What the sandbox refuses, reported before the turn**:
+  - Claude CLI account (`cli`) on Linux and Windows: `writable_siblings` does not exist there (`~/.claude.json` writes
+    to neighboring names that will be created). Decision: a clear refusal, never launch outside the sandbox or silently
+    make an exception. The account list shows `CLI_UNSANDBOXABLE` ("connecte un compte dans escape" (connect an account in escape)), the turn refuses it
+    at startup, and "Réglages → Sandbox" says so. On macOS, the profile opens `~/.claude`, `~/.claude.json` and its
+    neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login (`tests/cli_login.rs`, ignored
+    by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
+  - OpenCode on Linux: its local server requires `Services::EngineLoopback`, which Landlock cannot enforce (it filters
+    TCP by port, never by host). Decision: refuse at startup through `loopback_unsandboxable` in `escape-engine-acp`
+    (before the launcher), which says to turn off the flag to use it, with the kernel remaining isolated; never silently
+    launch outside the sandbox. OpenCode is still experimental (dev feature `acp`); not measured on a Linux machine on
+    08/11/2026 (the unit test only exercises the refusal there under Landlock).
+- Neither the managed Python environment (DEV-ESC-83, owned by the kernel) nor value masking (DEV-ESC-84, on the
+  harness side) uses the engine profile.

@@ -1,0 +1,65 @@
+//! A closed kernel leaves no AppContainer profile. Alone in its test binary:
+//! it watches a directory that every other kernel of the machine writes to.
+#![cfg(windows)]
+use escape_harness::kernel::{self, KernelConfig, KernelSupervisor};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn profiles() -> HashSet<PathBuf> {
+    let packages = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Packages");
+    std::fs::read_dir(packages)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("escape.kernel."))
+        })
+        .collect()
+}
+
+#[test]
+fn a_clean_shutdown_releases_the_appcontainer_profile() {
+    let Some(python) = kernel::find_python() else {
+        eprintln!("ignoré : aucun Python 3 trouvé");
+        return;
+    };
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let data = tempfile::Builder::new()
+        .prefix("escape-test-")
+        .tempdir_in(format!(r"{drive}\"))
+        .unwrap();
+    let worktree = data.path().join("worktrees").join("t");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut kernel = KernelSupervisor::new(KernelConfig {
+        python,
+        python_env: None,
+        task_id: "t".into(),
+        worktree,
+        runtime_dir: data.path().join("runtime"),
+        scratch_dir: data.path().join("scratch"),
+        denied_roots: vec![],
+        readable_roots: vec![],
+        write_denied: vec![],
+        tool_dirs: vec![],
+        sandboxed: true,
+        read_only: false,
+        exec_timeout: Duration::from_secs(30),
+        interrupt_grace: Duration::from_millis(500),
+        startup_timeout: Duration::from_secs(30),
+        limits: kernel::KernelLimits::NONE,
+    });
+
+    let before = profiles();
+    kernel.ensure_started().unwrap().unwrap();
+    let created: Vec<PathBuf> = profiles().difference(&before).cloned().collect();
+    assert!(!created.is_empty(), "le profil du kernel n'a pas été créé");
+
+    kernel.shutdown();
+    let left = profiles();
+    assert!(
+        created.iter().all(|path| !left.contains(path)),
+        "profil encore présent : {created:?}"
+    );
+}

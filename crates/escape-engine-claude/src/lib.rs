@@ -1,0 +1,760 @@
+//! Claude subscription through the official Claude Code CLI, the way t3code
+//! does it: Claude Code keeps the login (`claude auth login`, OAuth in the
+//! browser, tokens in the macOS keychain) and escape only drives
+//! `claude -p` over stream-json. escape never sees the tokens.
+//!
+//! The account is isolated with `CLAUDE_CONFIG_DIR` under the escape data dir
+//! (not `HOME`, which would hide the keychain entry), one folder per account
+//! ([`accounts`]); the CLI's own login is used without it, never read. The child environment
+//! drops every inherited `CLAUDE*`, `ANTHROPIC*` and `CMUX*` variable: an API
+//! key or the parent Claude Code session must not leak into the engine.
+//!
+//! In escape mode Claude Code gets no built-in tool (`--tools ""`) and one MCP
+//! server hosted by escape on the same stdio (`type: sdk`), so the model's
+//! only tool is `run_code`, run in escape's kernel.
+pub mod accounts;
+pub mod auth;
+mod context;
+pub mod engine;
+pub mod sdk;
+pub mod stream;
+
+pub use escape_sandbox::EngineSandbox;
+
+use serde_json::json;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+/// Name of the MCP server escape hosts; Claude calls the tool `mcp__kernel__run_code`.
+/// Neutral on purpose (DEV-ESC-60): the model reads it in every tool name, and
+/// "escape" beside an isolated kernel could read as an escape attempt. Journals
+/// written before the 07/11/2026 name it `escape` (`mcp__escape__run_code`).
+pub const MCP_SERVER: &str = "kernel";
+
+/// The Claude Code version validated by the contract test (`tests/contract.rs`):
+/// preferred when installed and offered to install, never required. Bump it after
+/// that test passes.
+pub const CLAUDE_VERSION: &str = "2.1.319";
+
+/// Lifetime of Claude Code's prompt-cache writes (`CLAUDE_CODE_PROMPT_CACHE_TTL`).
+/// A 5-minute write costs 1.25× the input price, a 1-hour write 2×; a read
+/// costs the same. With a subscription Claude Code writes for 1 hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheTtl {
+    /// Cheaper while requests follow within 5 minutes (unattended runs); a
+    /// longer pause, a card left waiting for instance, writes the context again.
+    FiveMinutes,
+    OneHour,
+}
+
+impl CacheTtl {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "5m" => Ok(Self::FiveMinutes),
+            "1h" => Ok(Self::OneHour),
+            other => Err(format!("durée de cache inconnue : {other} (5m ou 1h)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveMinutes => "5m",
+            Self::OneHour => "1h",
+        }
+    }
+}
+
+/// Which harness runs the model's actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// escape: no Claude Code tool, `run_code` in escape's kernel.
+    Escape,
+    /// Claude Code as shipped: its tools, its Bash sandbox, edits accepted,
+    /// every other permission prompt denied. The baseline of the benchmark.
+    Native,
+    /// Native with `bypassPermissions`: no prompt at all, only Claude Code's
+    /// sandbox stands, like Codex `approval never`. Only on explicit request.
+    Bypass,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Escape => "escape-claude",
+            Mode::Native => "claude",
+            Mode::Bypass => "claude-bypass",
+        }
+    }
+}
+
+/// Settings of native mode: Claude Code's own sandbox for Bash (writes limited
+/// to the working directory, no network allowed), the closest equivalent of
+/// Codex `workspace-write` without approvals.
+pub fn native_settings() -> serde_json::Value {
+    json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true } })
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaudeConfig {
+    /// The public Agent SDK bridge; absent keeps the historical CLI transport.
+    pub sdk_bridge: Option<PathBuf>,
+    pub persist_session: bool,
+    pub resume_session: Option<String>,
+    pub requested_session: Option<String>,
+    /// Program and leading args; the Claude Code binary normally, a fake in tests.
+    pub program: Vec<OsString>,
+    /// Where Claude Code keeps this account: `CLAUDE_CONFIG_DIR`, or `~/.claude`
+    /// for the CLI's own login, which runs without that variable.
+    pub config_dir: PathBuf,
+    /// The account of `config_dir`; see [`accounts`].
+    pub account: accounts::AccountId,
+    /// Working and temporary folder of a sandboxed Claude Code: `config_dir`,
+    /// except for the CLI's login, whose folder escape does not write.
+    pub work_dir: PathBuf,
+    pub mode: Mode,
+    /// Operator note appended to the harness instructions (use-case specific).
+    pub extra_instructions: Option<String>,
+    /// The project rules escape read for the task (`Task::rules`), escape mode
+    /// only: there Claude Code reads no `CLAUDE.md` (`--setting-sources=`, `--safe-mode`).
+    pub rules: Option<String>,
+    /// Kernel helpers announced to the model (escape mode), from the flags.
+    pub capabilities: escape_core::engine::Capabilities,
+    pub model: Option<String>,
+    /// `--effort` (low … max); `None` keeps Claude Code's choice.
+    pub effort: Option<String>,
+    /// `--fast-mode on`: an SDK session has none unless it asks.
+    pub fast: bool,
+    /// Claude Code's refusal fallback: on `stop_reason: refusal` it retries on
+    /// another model and keeps it for the session. Off by default so that a
+    /// run is answered by the model under test; a refusal then stays visible.
+    pub refusal_fallback: bool,
+    /// Startup handshake and auth commands.
+    pub request_timeout: Duration,
+    /// Flag `engine.sandbox`: Claude Code itself runs under Seatbelt (escape
+    /// mode only; native mode starts its own Bash sandbox, which cannot be nested).
+    pub sandbox: Option<EngineSandbox>,
+    /// escape mode only; `None` keeps Claude Code's choice. Native Claude Code
+    /// always keeps its own, the baseline of the benchmark.
+    pub prompt_cache_ttl: Option<CacheTtl>,
+    /// The API key of an instance billed to the API ([`API_KEY_ENV`] only), set last,
+    /// after every inherited `ANTHROPIC*` is removed and [`escape_core::engine_env::withhold`]:
+    /// the host resolves it from its vault. Never with the CLI's login. `Debug` shows
+    /// its name only.
+    pub secret_env: escape_core::engine_env::SecretEnv,
+    /// A gateway reached instead of Anthropic's API, with the instance's key in
+    /// [`AUTH_TOKEN_ENV`]: its address and model aliases are escape's constants.
+    pub gateway: Option<Gateway>,
+}
+
+/// A gateway to Claude models other than Anthropic's API, as its documentation sets
+/// Claude Code up for it. Never an address a user or a file gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gateway {
+    /// <https://openrouter.ai/docs/guides/guides/claude-code-integration>
+    OpenRouter,
+}
+
+/// The key of a gateway, sent as a bearer token; `ANTHROPIC_API_KEY` is then empty.
+pub const AUTH_TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
+/// OpenRouter's Anthropic-compatible address, without `/v1`.
+pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api";
+
+impl Gateway {
+    /// What Claude Code gets besides the key: the gateway's address, an empty API key,
+    /// and the gateway's names for the models Claude Code's aliases stand for.
+    pub fn env(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::OpenRouter => &[
+                ("ANTHROPIC_BASE_URL", OPENROUTER_BASE_URL),
+                (API_KEY_ENV, ""),
+                (
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "~anthropic/claude-opus-latest[1m]",
+                ),
+                (
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "~anthropic/claude-sonnet-latest[1m]",
+                ),
+                (
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    "~anthropic/claude-haiku-latest",
+                ),
+                (
+                    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                    "~anthropic/claude-fable-latest[1m]",
+                ),
+                (
+                    "CLAUDE_CODE_SUBAGENT_MODEL",
+                    "~anthropic/claude-sonnet-latest[1m]",
+                ),
+            ],
+        }
+    }
+}
+
+/// The only variable [`ClaudeConfig::secret_env`] may set: never an OAuth token of
+/// Claude Code (`CLAUDE_CODE_OAUTH_TOKEN`), never a base URL.
+pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+
+/// The Claude Code binary: `ESCAPE_CLAUDE`, then the validated version kept by
+/// the native installer (`~/.local/share/claude/versions/<CLAUDE_VERSION>`,
+/// untouched by later updates), then `~/.local/bin/claude`, then `claude` along
+/// the PATH of the user's login shell, which an app started from the desktop
+/// does not inherit (as T3 Code finds it). Shell wrappers found in the PATH (cmux
+/// injects hooks and `--settings`) are skipped. Any version found is used.
+pub fn default_program() -> OsString {
+    if let Some(program) = std::env::var_os("ESCAPE_CLAUDE") {
+        return program;
+    }
+    if let Some(home) = escape_platform::home_dir() {
+        let exe = std::env::consts::EXE_SUFFIX;
+        let pinned = home
+            .join(".local/share/claude/versions")
+            .join(format!("{CLAUDE_VERSION}{exe}"));
+        let native = home.join(format!(".local/bin/claude{exe}"));
+        if let Some(found) = [pinned, native].into_iter().find(|p| p.exists()) {
+            return found.into();
+        }
+    }
+    let path = escape_platform::shell_path::login_path();
+    escape_platform::shell_path::find_all("claude", &path)
+        .into_iter()
+        .find_map(|found| usable_program(&found))
+        .map_or_else(|| "claude".into(), PathBuf::into_os_string)
+}
+
+/// A found `claude` escape can start: not a shell script wrapping the real one, and
+/// on Windows an executable, an npm shim being followed to the one it starts. Also the
+/// rule by which escape-host finds the `claude` of the machine to update (DEV-ESC-82).
+pub fn usable_program(found: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        let extension = found.extension()?.to_ascii_lowercase();
+        return match extension.to_str()? {
+            "exe" => Some(found.to_path_buf()),
+            "cmd" => escape_platform::shell_path::npm_shim_executable(found),
+            _ => None,
+        };
+    }
+    (!is_shell_wrapper(found)).then(|| found.to_path_buf())
+}
+
+/// A script run by a shell: cmux and others put one named `claude` first in the
+/// PATH to add their hooks. npm's `claude` runs under `node` and stays usable.
+fn is_shell_wrapper(path: &Path) -> bool {
+    let mut head = [0u8; 128];
+    let read = std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .unwrap_or(0);
+    let head = String::from_utf8_lossy(&head[..read]);
+    let Some(shebang) = head.strip_prefix("#!").and_then(|h| h.lines().next()) else {
+        return false;
+    };
+    shebang
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .any(|word| matches!(word, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"))
+}
+
+impl ClaudeConfig {
+    /// The default account: `claude-home` in the data directory.
+    pub fn isolated(data_dir: &Path) -> Self {
+        let config_dir = data_dir.join("claude-home");
+        Self {
+            sdk_bridge: None,
+            persist_session: false,
+            resume_session: None,
+            requested_session: None,
+            program: vec![default_program()],
+            work_dir: config_dir.clone(),
+            config_dir,
+            account: accounts::AccountId::default(),
+            mode: Mode::Escape,
+            extra_instructions: None,
+            rules: None,
+            capabilities: Default::default(),
+            model: None,
+            effort: None,
+            fast: false,
+            refusal_fallback: false,
+            request_timeout: Duration::from_secs(30),
+            sandbox: None,
+            prompt_cache_ttl: None,
+            secret_env: Default::default(),
+            gateway: None,
+        }
+    }
+
+    /// Program with the isolated config dir and a cleaned environment. Claude
+    /// Code reads and renews its own login there: escape never hands it a token.
+    /// The CLI's login runs without `CLAUDE_CONFIG_DIR`, in a folder escape leaves as it is.
+    pub fn base_command(&self) -> std::io::Result<Command> {
+        let cli = self.account.is_cli();
+        if !cli {
+            std::fs::create_dir_all(&self.config_dir)?;
+            escape_platform::restrict_dir(&self.config_dir)?;
+        }
+        let (program, leading) = self
+            .program
+            .split_first()
+            .ok_or_else(|| std::io::Error::other("programme claude vide"))?;
+        let mut sandbox_tmp = None;
+        let mut command = match (&self.sandbox, self.mode) {
+            (Some(sandbox), Mode::Escape) => {
+                if cli && !accounts::cli_runs_with(true) {
+                    return Err(std::io::Error::other(accounts::CLI_UNSANDBOXABLE));
+                }
+                let binary = escape_sandbox::resolve_program(program).ok_or_else(|| {
+                    std::io::Error::other(format!("claude introuvable : {program:?}"))
+                })?;
+                let tmp = self.work_dir.join("tmp");
+                std::fs::create_dir_all(&tmp)?;
+                escape_platform::restrict_dir(&self.work_dir)?;
+                let mut writable = vec![self.config_dir.clone()];
+                if cli {
+                    writable.push(self.work_dir.clone());
+                }
+                let mut profile = sandbox.profile(&binary, &writable);
+                if cli {
+                    profile.writable_siblings = vec![accounts::cli_config_file()];
+                }
+                let mut command = escape_sandbox::command(&binary, leading, &profile)
+                    .map_err(std::io::Error::other)?;
+                // The inherited directory is not readable here; agent sessions
+                // then move to the task worktree.
+                command.env("TMPDIR", &tmp).current_dir(&self.work_dir);
+                // The CLI's login is found from the real home.
+                if !cli {
+                    escape_sandbox::set_home(&mut command, &self.config_dir, &tmp);
+                }
+                sandbox_tmp = Some(tmp);
+                command
+            }
+            _ => {
+                let mut command = Command::new(program);
+                command.args(leading);
+                command
+            }
+        };
+        for (key, _) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            if key.starts_with("CLAUDE") || key.starts_with("ANTHROPIC") || key.starts_with("CMUX")
+            {
+                command.env_remove(key.as_ref());
+            }
+        }
+        // npm's and pnpm's `claude` may start through `node`.
+        escape_core::engine_env::withhold(&mut command);
+        if !cli {
+            command.env("CLAUDE_CONFIG_DIR", &self.config_dir);
+        }
+        // npm's `claude` needs `node` from the login shell's PATH.
+        command.env("PATH", escape_platform::shell_path::login_path());
+        if let Some(tmp) = sandbox_tmp {
+            // Otherwise Claude Code uses /tmp/claude-<uid>, shared with every other
+            // Claude Code session of the machine and denied by the profile.
+            command.env("CLAUDE_CODE_TMPDIR", tmp);
+        }
+        // The binary must not replace itself from under a running session.
+        command.env("DISABLE_AUTOUPDATER", "1");
+        // Last: nothing above removes or replaces it.
+        if let Some(gateway) = self.gateway {
+            // Its key, and only its key: no other identity beside it.
+            if cli || self.secret_env.names() != [AUTH_TOKEN_ENV] {
+                return Err(std::io::Error::other(
+                    "une passerelle de Claude Code demande sa clé, et rien d’autre",
+                ));
+            }
+            for (name, value) in gateway.env() {
+                command.env(name, value);
+            }
+            self.secret_env
+                .apply(&mut command, &[AUTH_TOKEN_ENV])
+                .map_err(std::io::Error::other)?;
+        } else if !self.secret_env.is_empty() {
+            if cli {
+                return Err(std::io::Error::other(
+                    "une clé d’API ne va pas avec le login du CLI de Claude Code",
+                ));
+            }
+            self.secret_env
+                .apply(&mut command, &[API_KEY_ENV])
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(command)
+    }
+
+    /// `claude -p` in stream-json, both ways, with the control protocol on stdio.
+    pub fn agent_command(&self, cwd: &Path, tool_timeout: Duration) -> std::io::Result<Command> {
+        let mut command = match &self.sdk_bridge {
+            Some(bridge) => sdk::command(self, bridge)?,
+            None => self.base_command()?,
+        };
+        if !self.refusal_fallback {
+            command.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
+        }
+        command.current_dir(cwd).args([
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--disable-slash-commands",
+        ]);
+        if !self.persist_session {
+            command.arg("--no-session-persistence");
+        }
+        if self.sdk_bridge.is_some() {
+            if let Some(session) = &self.requested_session {
+                command.arg("--escape-sdk-session").arg(session);
+            }
+            if let Some(session) = &self.resume_session {
+                command.arg("--escape-sdk-resume").arg(session);
+            }
+        }
+        if self.mode == Mode::Escape {
+            // Text as it is written, for the window: `stream_event`.
+            command.arg("--include-partial-messages");
+        }
+        if let Some(model) = &self.model {
+            command.arg("--model").arg(model);
+        }
+        if self.fast {
+            command.args(["--fast-mode", "on"]);
+        }
+        if let Some(effort) = &self.effort {
+            command.arg("--effort").arg(effort);
+        }
+        if let (Some(ttl), Mode::Escape) = (self.prompt_cache_ttl, self.mode) {
+            command.env("CLAUDE_CODE_PROMPT_CACHE_TTL", ttl.as_str());
+        }
+        // The same rules block as every engine gets; native Claude Code reads the
+        // project's CLAUDE.md itself, as shipped.
+        let (base, rules) = match self.mode {
+            Mode::Escape => (self.capabilities.instructions(), self.rules.as_deref()),
+            Mode::Native | Mode::Bypass => {
+                (escape_core::engine::NATIVE_INSTRUCTIONS.to_owned(), None)
+            }
+        };
+        let note = self.extra_instructions.as_deref();
+        let instructions = escape_core::engine::compose_instructions(&base, rules, note);
+        command.arg("--append-system-prompt").arg(instructions);
+        match self.mode {
+            Mode::Escape => {
+                let server = json!({ "mcpServers": { MCP_SERVER: {
+                    "type": "sdk", "name": MCP_SERVER, "timeout": tool_timeout.as_millis() as u64,
+                } } });
+                command
+                    .args(["--tools", ""])
+                    .arg("--mcp-config")
+                    .arg(server.to_string())
+                    .arg("--strict-mcp-config")
+                    // The worktree path and git status leave the system prompt
+                    // for the first message: the prompt, tool and instructions
+                    // included, is then the same for every task and stays cached.
+                    .arg("--exclude-dynamic-system-prompt-sections")
+                    // Settings, plugins and CLAUDE.md could carry hooks: commands
+                    // run outside the kernel. Safe mode also turns hooks off.
+                    .arg("--setting-sources=")
+                    .arg("--safe-mode")
+                    .args(["--permission-mode", "default"])
+                    .args(["--permission-prompt-tool", "stdio"])
+                    .arg("--allowedTools")
+                    .arg(engine::allowed_tools(self.capabilities));
+            }
+            Mode::Native | Mode::Bypass => {
+                if self.mode == Mode::Bypass {
+                    command
+                        .args(["--permission-mode", "bypassPermissions"])
+                        .arg("--allow-dangerously-skip-permissions");
+                } else {
+                    command.args(["--permission-mode", "acceptEdits"]);
+                }
+                command
+                    .args(["--permission-prompts", "none"])
+                    .args(["--disallowedTools", "WebSearch,WebFetch"])
+                    .arg("--settings")
+                    .arg(native_settings().to_string());
+                if self.account.is_cli() {
+                    // The CLI's login reads ~/.claude: without these, native Claude Code
+                    // brings the user's CLAUDE.md, plugins, hooks and MCP servers (measured
+                    // with 2.1.319: 172 MCP tools, +10 k tokens of context), and stops being
+                    // the Claude Code of an empty config dir that the `default` account runs.
+                    // The task's own settings and CLAUDE.md stay, as for that account.
+                    command
+                        .arg("--setting-sources=project,local")
+                        .arg("--strict-mcp-config");
+                }
+            }
+        }
+        Ok(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Withheld from the engine (DEV-ESC-97): the variable is removed, not passed.
+    fn withheld(command: &std::process::Command, name: &str) -> bool {
+        command.get_envs().any(|(k, v)| k == name && v.is_none())
+    }
+
+    #[test]
+    fn an_instance_api_key_is_set_after_the_inherited_ones_are_removed() {
+        use escape_core::engine_env::{SecretEnv, SecretValue};
+        std::env::set_var("ANTHROPIC_BASE_URL", "https://outside.invalid");
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::isolated(dir.path());
+        let key = |name: &str| {
+            SecretEnv::new(vec![(
+                name.into(),
+                SecretValue::new("fake-key-0123456789".into()),
+            )])
+        };
+        config.secret_env = key(API_KEY_ENV);
+        assert!(!format!("{config:?}").contains("fake-key"));
+        let command = config.base_command().unwrap();
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env(API_KEY_ENV), Some(Some("fake-key-0123456789".into())));
+        assert_eq!(env("ANTHROPIC_BASE_URL"), Some(None), "inherited, removed");
+        // Never an OAuth token, nor a key with the CLI's login.
+        config.secret_env = key("CLAUDE_CODE_OAUTH_TOKEN");
+        assert!(config.base_command().is_err());
+        config.secret_env = key(API_KEY_ENV);
+        config.account = accounts::AccountId::cli();
+        assert!(config.base_command().is_err());
+    }
+
+    /// OpenRouter as its documentation sets Claude Code up: its address, the key as a
+    /// bearer token, `ANTHROPIC_API_KEY` explicitly empty, the model aliases.
+    #[test]
+    fn a_gateway_gets_its_address_its_token_and_an_empty_api_key() {
+        use escape_core::engine_env::{SecretEnv, SecretValue};
+        std::env::set_var("ANTHROPIC_AUTH_TOKEN", "inherited-token");
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::isolated(dir.path());
+        config.gateway = Some(Gateway::OpenRouter);
+        let key = |name: &str| {
+            SecretEnv::new(vec![(
+                name.into(),
+                SecretValue::new("sk-or-v1-fake0123".into()),
+            )])
+        };
+        config.secret_env = key(AUTH_TOKEN_ENV);
+        assert!(!format!("{config:?}").contains("sk-or"));
+        let command = config.base_command().unwrap();
+        let set: std::collections::BTreeMap<String, String> = command
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .filter(|(k, _)| k.starts_with("ANTHROPIC") || k.starts_with("CLAUDE_CODE_SUBAGENT"))
+            .collect();
+        let expected: std::collections::BTreeMap<String, String> = [
+            ("ANTHROPIC_BASE_URL", "https://openrouter.ai/api"),
+            ("ANTHROPIC_AUTH_TOKEN", "sk-or-v1-fake0123"),
+            ("ANTHROPIC_API_KEY", ""),
+            (
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "~anthropic/claude-opus-latest[1m]",
+            ),
+            (
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "~anthropic/claude-sonnet-latest[1m]",
+            ),
+            (
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "~anthropic/claude-haiku-latest",
+            ),
+            (
+                "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                "~anthropic/claude-fable-latest[1m]",
+            ),
+            (
+                "CLAUDE_CODE_SUBAGENT_MODEL",
+                "~anthropic/claude-sonnet-latest[1m]",
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert_eq!(set, expected);
+        // The gateway takes its token only: no API key, nothing without a key.
+        config.secret_env = key(API_KEY_ENV);
+        assert!(config.base_command().is_err());
+        config.secret_env = SecretEnv::default();
+        assert!(config.base_command().is_err());
+        // Without the gateway, its token is refused.
+        config.gateway = None;
+        config.secret_env = key(AUTH_TOKEN_ENV);
+        assert!(config.base_command().is_err());
+    }
+
+    #[test]
+    fn claude_code_never_gets_what_loads_code_into_node() {
+        std::env::set_var("NODE_PATH", "/outside/node_modules");
+        let dir = tempfile::tempdir().unwrap();
+        let config = ClaudeConfig::isolated(dir.path());
+        assert!(withheld(&config.base_command().unwrap(), "NODE_PATH"));
+    }
+
+    fn agent(mode: Mode, ttl: Option<CacheTtl>) -> (Vec<String>, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::isolated(dir.path());
+        config.program = vec!["claude".into()];
+        config.mode = mode;
+        config.prompt_cache_ttl = ttl;
+        let command = config
+            .agent_command(dir.path(), Duration::from_secs(1))
+            .unwrap();
+        let args = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let ttl = command
+            .get_envs()
+            .find(|(key, _)| *key == "CLAUDE_CODE_PROMPT_CACHE_TTL")
+            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+        (args, ttl)
+    }
+
+    /// The CLI's login runs on Claude Code's default configuration, with the same
+    /// isolation as any escape session: no settings, hooks, MCP servers, slash
+    /// commands nor saved transcript of the user's, and no stray key in the way.
+    #[test]
+    fn the_cli_account_keeps_the_default_config_and_escape_isolation() {
+        std::env::set_var("ANTHROPIC_API_KEY_ESCAPE_TEST", "x");
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::for_account(dir.path(), &accounts::AccountId::cli());
+        config.program = vec!["claude".into()];
+        let command = config
+            .agent_command(dir.path(), Duration::from_secs(1))
+            .unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for flag in [
+            "--setting-sources=",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "{flag} absent : {args:?}");
+        }
+        let tools = args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(args[tools + 1], "");
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(k, v)| {
+                let v = v.map(|v| v.to_string_lossy().into_owned());
+                (k.to_string_lossy().into_owned(), v)
+            })
+            .collect();
+        let set = |key: &str| envs.iter().any(|(k, v)| k == key && v.is_some());
+        assert!(!set("CLAUDE_CONFIG_DIR"), "Claude Code reads ~/.claude");
+        assert!(
+            !envs.iter().any(|(k, _)| k == "HOME"),
+            "the real home stays"
+        );
+        assert!(envs.contains(&("ANTHROPIC_API_KEY_ESCAPE_TEST".into(), None)));
+    }
+
+    /// Native Claude Code on the CLI's login leaves the user's settings and MCP
+    /// servers out, like the empty config dir of `default`, and keeps the task's.
+    #[test]
+    fn native_claude_on_the_cli_account_leaves_the_user_configuration_out() {
+        let dir = tempfile::tempdir().unwrap();
+        for (account, isolated) in [
+            (accounts::AccountId::cli(), true),
+            (accounts::AccountId::default(), false),
+        ] {
+            for mode in [Mode::Native, Mode::Bypass] {
+                let mut config = ClaudeConfig::for_account(dir.path(), &account);
+                config.program = vec!["claude".into()];
+                config.mode = mode;
+                let args: Vec<String> = config
+                    .agent_command(dir.path(), Duration::from_secs(1))
+                    .unwrap()
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                for flag in ["--setting-sources=project,local", "--strict-mcp-config"] {
+                    assert_eq!(
+                        args.iter().any(|a| a == flag),
+                        isolated,
+                        "{flag} : {args:?}"
+                    );
+                }
+                assert!(
+                    !args.iter().any(|a| a == "--safe-mode"),
+                    "native Claude Code keeps the task's CLAUDE.md"
+                );
+            }
+        }
+    }
+
+    /// The rules block reaches `--append-system-prompt` as escape gave it, in escape
+    /// mode only, where Claude Code reads no `CLAUDE.md` of its own.
+    #[test]
+    fn the_project_rules_go_as_is_into_the_appended_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = "# Project rules\n\n<rules path=\"AGENTS.md\">\nUse tabs.\n</rules>";
+        let appended = |mode: Mode| {
+            let mut config = ClaudeConfig::isolated(dir.path());
+            config.program = vec!["claude".into()];
+            config.mode = mode;
+            config.rules = Some(rules.into());
+            config.extra_instructions = Some("recap".into());
+            let args: Vec<String> = config
+                .agent_command(dir.path(), Duration::from_secs(1))
+                .unwrap()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let at = args
+                .iter()
+                .position(|a| a == "--append-system-prompt")
+                .unwrap();
+            (args[at + 1].clone(), args)
+        };
+        let (escape, args) = appended(Mode::Escape);
+        assert_eq!(
+            escape,
+            escape_core::engine::compose_instructions(
+                &escape_core::engine::Capabilities::default().instructions(),
+                Some(rules),
+                Some("recap")
+            )
+        );
+        assert!(escape.contains(rules));
+        for flag in ["--setting-sources=", "--safe-mode"] {
+            assert!(args.iter().any(|a| a == flag), "{flag}");
+        }
+        let (native, _) = appended(Mode::Native);
+        assert!(!native.contains("Project rules"));
+    }
+
+    #[test]
+    fn the_cache_ttl_is_passed_to_escape_only_and_escape_keeps_its_prompt_static() {
+        let dynamic = "--exclude-dynamic-system-prompt-sections".to_owned();
+        let (args, ttl) = agent(Mode::Escape, Some(CacheTtl::FiveMinutes));
+        assert_eq!(ttl.as_deref(), Some("5m"));
+        assert!(args.contains(&dynamic));
+        let (args, ttl) = agent(Mode::Native, Some(CacheTtl::FiveMinutes));
+        assert_eq!(ttl, None, "native Claude Code keeps its own cache lifetime");
+        assert!(
+            !args.contains(&dynamic),
+            "native Claude Code stays as shipped"
+        );
+        assert_eq!(CacheTtl::parse("1h"), Ok(CacheTtl::OneHour));
+        assert!(CacheTtl::parse("10m").is_err());
+    }
+}

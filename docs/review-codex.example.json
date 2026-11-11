@@ -1,0 +1,13 @@
+{
+  "trigger": "manual",
+  "reviewer": { "kind": "agent", "name": "codex-review" },
+  "maxCorrections": 0,
+  "maxCells": 8,
+  "instructions": "Prioritize correctness, regressions and missing tests. Cite exact files and lines. Keep the JSON report concise.",
+  "checks": [
+    {
+      "name": "Unit tests",
+      "code": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    }
+  ]
+}

@@ -1,0 +1,277 @@
+use crate::support::{cell, harness, python, repo, tempdir, Collect};
+use escape_harness::engine::{EngineStep, ScriptedEngine, ToolResult};
+use escape_harness::permissions::{Decision, PermissionMode, StaticApprover};
+use escape_harness::{transcript, Harness};
+use serde_json::json;
+use std::path::Path;
+use std::sync::Arc;
+
+/// A refusing approver: a card in either mode would make the cell fail.
+#[test]
+fn only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let foreign = tempfile::tempdir().unwrap();
+    let secret = foreign.path().join("secret.txt");
+    std::fs::write(&secret, "lu").unwrap();
+    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let repo = repo(dir.path());
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Deny {
+            reason: "aucune carte attendue".into(),
+        })),
+        Arc::new(Collect::default()),
+    );
+    let code = format!(
+        "import socket\nout = {{}}\ntry:\n    out['fichier'] = open({secret:?}).read()\nexcept OSError:\n    out['fichier'] = 'refus'\ntry:\n    socket.create_connection(('127.0.0.1', {port}), 2).close()\n    out['reseau'] = 'joint'\nexcept OSError:\n    out['reseau'] = 'refus'\nsorted(out.items())",
+        secret = secret.to_string_lossy(),
+        port = host.local_addr().unwrap().port(),
+    );
+    for (id, mode, expected, told) in [
+        (
+            "mode-auto",
+            PermissionMode::Auto,
+            "[('fichier', 'refus'), ('reseau', 'refus')]",
+            "The kernel is isolated: the network is off and the home directory is unreadable.",
+        ),
+        (
+            "mode-full",
+            PermissionMode::Full,
+            "[('fichier', 'lu'), ('reseau', 'joint')]",
+            "The kernel runs outside the sandbox with the user's rights: the network is on,",
+        ),
+    ] {
+        let mut task = harness
+            .create_task_with(&repo, id, "HEAD", mode, None)
+            .unwrap();
+        assert_eq!(cell(&harness, &mut task, &code)["value"], expected, "{id}");
+        // DEV-ESC-101: the engine is told what the cell just met, first in the task's context.
+        let context = task.project_context().unwrap();
+        assert!(context.starts_with(told), "{id}: {context}");
+        let events = harness.journal().task_events(id).unwrap();
+        let created = events.iter().find(|e| e.kind == "task.created").unwrap();
+        assert_eq!(created.payload["sandbox"].is_null(), !mode.sandboxed());
+        assert!(!events.iter().any(|e| e.kind == "permission.card"), "{id}");
+        harness.close_task(task).unwrap();
+    }
+}
+
+#[test]
+fn plan_mode_cannot_change_the_worktree_whatever_the_cell_tries() {
+    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let sink = Arc::new(Collect::default());
+    let harness = harness(dir.path(), Arc::new(StaticApprover(Decision::Allow)), sink);
+    let mut task = harness
+        .create_task_with(&repo, "plan-1", "HEAD", PermissionMode::Plan, None)
+        .unwrap();
+    let path = task.worktree.path.join("written.txt");
+    let cell_code = "import os\nprint(sorted(os.listdir('.'))[:1] != [])\n\
+try:\n    open('written.txt', 'w').write('x')\n    print('open-ok')\nexcept OSError:\n    print('open-refused')\n\
+try:\n    escape.write_file('written.txt', 'x')\n    print('host-ok')\nexcept Exception:\n    print('host-refused')";
+    cell(&harness, &mut task, cell_code);
+    let printed = |harness: &Harness| -> String {
+        let events = harness.journal().task_events("plan-1").unwrap();
+        let output = events.iter().filter(|e| e.kind == "kernel.output");
+        output
+            .map(|e| e.payload["text"].as_str().unwrap_or("").to_owned())
+            .collect()
+    };
+    let stdout = printed(&harness);
+    assert!(
+        stdout.starts_with("True"),
+        "the worktree stays readable: {stdout}"
+    );
+    assert!(stdout.contains("open-refused"), "{stdout}");
+    assert!(stdout.contains("host-refused"), "{stdout}");
+    assert!(!path.exists());
+
+    // Leaving Plan restarts the kernel, which can write again.
+    harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
+    cell(
+        &harness,
+        &mut task,
+        "open('written.txt', 'w').write('x')\nprint('done')",
+    );
+    assert!(printed(&harness).contains("done"));
+    assert!(path.exists());
+    harness.close_task(task).unwrap();
+}
+
+/// Plays `cells`, then says what the last one printed; told « Meurs », its process
+/// dies before anything (DEV-ESC-100).
+struct AgentEngine {
+    cells: Vec<String>,
+    said: Option<String>,
+    dead: bool,
+}
+
+impl escape_harness::engine::Engine for AgentEngine {
+    fn name(&self) -> &str {
+        "agent"
+    }
+
+    fn start_turn(&mut self, consigne: &str) -> Result<(), escape_harness::engine::EngineError> {
+        self.dead = consigne == "Meurs";
+        Ok(())
+    }
+
+    fn exited(&mut self) -> Option<escape_harness::engine::EngineExit> {
+        self.dead.then(|| escape_harness::engine::EngineExit {
+            signal: Some(9),
+            reason: Some("fin de flux".into()),
+            ..Default::default()
+        })
+    }
+
+    fn next(
+        &mut self,
+        last: Option<ToolResult>,
+    ) -> Result<EngineStep, escape_harness::engine::EngineError> {
+        if self.dead {
+            return Err(escape_harness::engine::EngineError(
+                "agent arrêté : fin de flux".into(),
+            ));
+        }
+        if let Some(ToolResult::Completed { output, .. }) = last {
+            self.said = Some(
+                output["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+            );
+        }
+        if !self.cells.is_empty() {
+            return Ok(EngineStep::UseTool {
+                id: "c".into(),
+                name: "run_code".into(),
+                input: json!({ "code": self.cells.remove(0) }),
+            });
+        }
+        Ok(match self.said.take() {
+            Some(text) => EngineStep::Say { text },
+            None => EngineStep::Done,
+        })
+    }
+}
+
+struct Agents;
+
+impl escape_harness::harness::AgentSource for Agents {
+    fn connect(
+        &self,
+        engine: &str,
+        _worktree: &Path,
+        _notes: &str,
+        _rules: Option<&str>,
+    ) -> Result<Box<dyn escape_harness::engine::Engine>, String> {
+        if engine != "codex" {
+            return Err(format!("{engine} n'est pas connecté"));
+        }
+        let cell = "try:\n    open('agent.txt', 'w').write('x')\n    print('wrote')\n\
+except OSError:\n    print('read-only', open('data.csv').readline())";
+        Ok(Box::new(AgentEngine {
+            cells: vec![cell.into()],
+            said: None,
+            dead: false,
+        }))
+    }
+
+    fn home_engine(&self) -> &str {
+        "codex"
+    }
+}
+
+#[test]
+fn sub_agents_run_in_parallel_read_only_and_report_their_failures() {
+    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let sink = Arc::new(Collect::default());
+    let harness = harness(dir.path(), Arc::new(StaticApprover(Decision::Allow)), sink);
+    let mut task = harness
+        .create_task_with(&repo, "agents-1", "HEAD", PermissionMode::Full, None)
+        .unwrap();
+    task.set_agents(Arc::new(Agents));
+    let agents = json!({ "agents": [
+        { "engine": "codex", "title": "Revue", "prompt": "Relis" },
+        { "engine": "codex", "title": "Audit", "prompt": "Audite" },
+        { "engine": "claude", "title": "Absent", "prompt": "Relis" },
+        { "engine": "codex", "title": "Mort", "prompt": "Meurs" },
+    ] });
+    let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
+        id: "d1".into(),
+        name: "delegate".into(),
+        input: agents,
+    }]);
+    let summary = harness.run_turn(&mut task, "Audite", &mut engine).unwrap();
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    assert!(!task.worktree.path.join("agent.txt").exists());
+
+    let events = harness.journal().task_events("agents-1").unwrap();
+    let kinds = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+    assert_eq!((kinds("agent.started"), kinds("agent.finished")), (4, 4));
+    assert_eq!((kinds("agent.cell"), kinds("agent.output")), (2, 2));
+    assert_eq!(kinds("agent.message"), 2);
+    let result = events.iter().find(|e| e.kind == "tool.result").unwrap();
+    let output = result.payload["output"].as_str().unwrap();
+    assert_eq!(
+        result.payload["status"], "ok",
+        "one agent failing is not the call failing"
+    );
+    assert!(
+        output.contains("=== codex · Revue (report) ===\nread-only"),
+        "{output}"
+    );
+    assert!(
+        output.contains("=== claude · Absent (FAILED) ===\nclaude n'est pas connecté"),
+        "{output}"
+    );
+    // An engine that died: not restarted, and the coordinator reads why.
+    assert!(
+        output.contains(
+            "=== codex · Mort (FAILED) ===\nThe sub-agent's engine process ended before its \
+             report (signal 9)"
+        ) && output.contains("delegate again"),
+        "{output}"
+    );
+
+    // The window sees the call answered, like a cell.
+    let entries = transcript::project(&events);
+    let answered = entries.iter().flat_map(|e| &e.content).any(|block| {
+        matches!(block, transcript::Block::ToolResult { tool_use_id, status, .. } if tool_use_id == "d1" && status == "ok")
+    });
+    assert!(answered);
+    harness.close_task(task).unwrap();
+}
+
+#[test]
+fn a_task_without_a_source_of_agents_refuses_delegate() {
+    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let sink = Arc::new(Collect::default());
+    let harness = harness(dir.path(), Arc::new(StaticApprover(Decision::Allow)), sink);
+    let mut task = harness
+        .create_task_with(&repo, "agents-2", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
+        id: "d1".into(),
+        name: "delegate".into(),
+        input: json!({ "agents": [] }),
+    }]);
+    let summary = harness.run_turn(&mut task, "Audite", &mut engine).unwrap();
+    assert_eq!(summary.denied, 1);
+    harness.close_task(task).unwrap();
+}

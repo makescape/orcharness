@@ -1,0 +1,219 @@
+//! Workers (DEV-ESC-71): agents that write, started by the model of a coordinating
+//! task with `spawn_task`, waited for with `wait` and read with `result`. Unlike a
+//! sub-agent (`delegate`), a worker is a real task: its own detached worktree of the
+//! coordinator's repository, kernel, cards, checkpoints and journal, run as a session
+//! of the host ([`WorkerSource`]) that the user sees, answers and applies.
+//!
+//! - [`spawn`]: checks, base, creation of the worker's task, its first message
+//! - [`status`]: where a worker stands, from its journal and its session; `wait`
+//! - [`result`]: its report, checkpoints and diff, for the coordinator's model
+//!
+//! What holds: depth 1 (a worker never gets the tools), a mode never wider than the
+//! coordinator's (its own, taken at start), cards that go to the human through the
+//! [`crate::permissions::Approver`] like any task's, never to the coordinator, and
+//! nothing written into the project except through « Appliquer au projet ».
+mod result;
+mod spawn;
+mod status;
+#[cfg(test)]
+mod tests;
+
+pub(in crate::harness) use spawn::{check_coordinator, launch, PlanSlot, Spawn};
+pub(in crate::harness) use status::pending_card;
+pub use status::{WorkerStatus, WorkerStep};
+
+use super::{Harness, HarnessError, Task};
+use crate::engine::{ModelChoice, PLAN_TOOL, RESULT_TOOL, SPAWN_TASK_TOOL, WAIT_TOOL};
+use crate::taint::TaintSource;
+use serde_json::{json, Value};
+
+/// Runs the sessions of workers. The host owns engines, accounts and sessions; the
+/// harness creates the worker's task and decides everything else.
+pub trait WorkerSource: Send + Sync {
+    /// The registry id of the coordinator's engine: a worker without one runs on it.
+    fn home_engine(&self) -> String;
+
+    /// The engines a worker may run on; empty when it does not say.
+    fn engines(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The account a worker on `engine` runs on, journaled in its `task.created`: the
+    /// coordinator's for an engine with several, `None` for an engine with one.
+    fn account(&self, engine: &str) -> Result<Option<String>, String>;
+
+    /// The provider instance a worker on `engine` runs on, journaled beside its account
+    /// as an opaque id; `None` for a host that knows no instances.
+    fn instance(&self, _engine: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Runs the session of the worker on `task`, which the harness created: connects
+    /// its engine and sends `start.prompt` as its first message, in the background.
+    /// A failure after this returns is the session's: [`Self::state`] says it.
+    fn start(&self, task: Task, start: WorkerStart) -> Result<(), String>;
+
+    /// Where the session of `task_id` is now.
+    fn state(&self, task_id: &str) -> WorkerState;
+
+    /// Stops the worker: its cards refused, its cell interrupted, its session closed
+    /// at the end of its turn. Its worktree, checkpoints and journal stay.
+    fn stop(&self, task_id: &str);
+}
+
+/// What a worker's session is told before its first message.
+#[derive(Debug, Clone)]
+pub struct WorkerStart {
+    pub coordinator: String,
+    /// Registry id.
+    pub engine: String,
+    pub choice: ModelChoice,
+    /// For the engine's instructions: [`crate::engine::WORKER_NOTE`], then the declared
+    /// agent's own instructions.
+    pub notes: String,
+    pub prompt: String,
+}
+
+/// The session of a worker, as the host runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerState {
+    /// Starting or in a turn.
+    Working,
+    /// Waiting for a message: its turn is over.
+    Idle,
+    /// It never started: why.
+    Failed(String),
+    /// Closed, or not run by this host (a launch of the app before).
+    Closed,
+}
+
+/// A worker of a coordinator, as `worker.spawned` journaled it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRecord {
+    pub task: String,
+    pub title: String,
+    pub engine: String,
+}
+
+/// Why a worker tool did nothing: told to the model, or the journal failing.
+pub(in crate::harness) enum Refusal {
+    Model(String),
+    Harness(HarnessError),
+}
+
+impl From<HarnessError> for Refusal {
+    fn from(error: HarnessError) -> Self {
+        Self::Harness(error)
+    }
+}
+
+/// The coordinator of a task, from the payload of its `task.created`.
+pub(super) fn journaled_coordinator(created: &Value) -> Option<String> {
+    journaled_coordinator_of(&created["worker"])
+}
+
+/// The coordinator named in the `worker` of a `task.created`.
+pub(super) fn journaled_coordinator_of(worker: &Value) -> Option<String> {
+    worker["coordinator"].as_str().map(str::to_owned)
+}
+
+impl Harness {
+    /// The workers `coordinator` started, oldest first, from its journal: a reopened
+    /// coordinator finds them again.
+    pub fn workers_of(&self, coordinator: &str) -> Result<Vec<WorkerRecord>, HarnessError> {
+        let events = self.journal.task_events(coordinator)?;
+        Ok(events
+            .iter()
+            .filter(|e| e.kind == "worker.spawned")
+            .filter_map(|e| {
+                let field = |key: &str| e.payload[key].as_str().map(str::to_owned);
+                Some(WorkerRecord {
+                    task: field("task")?,
+                    title: field("title").unwrap_or_default(),
+                    engine: field("engine").unwrap_or_default(),
+                })
+            })
+            .collect())
+    }
+
+    /// Stops every worker of `coordinator` whose session is open, when the coordinator
+    /// is interrupted, closed or deleted. Nothing of them is deleted: each stays a
+    /// session the user can resume, apply or delete. Returns the workers stopped.
+    pub fn stop_workers(
+        &self,
+        coordinator: &str,
+        source: &dyn WorkerSource,
+        reason: &str,
+    ) -> Result<Vec<String>, HarnessError> {
+        let mut stopped = Vec::new();
+        for worker in self.workers_of(coordinator)? {
+            if !matches!(
+                source.state(&worker.task),
+                WorkerState::Working | WorkerState::Idle
+            ) {
+                continue;
+            }
+            source.stop(&worker.task);
+            self.record(
+                coordinator,
+                None,
+                "worker.stopped",
+                json!({ "task": worker.task, "title": worker.title, "reason": reason }),
+            )?;
+            stopped.push(worker.task);
+        }
+        Ok(stopped)
+    }
+
+    /// `spawn_task`, `plan_tasks`, `wait` or `result` of `task`'s model; its answer is journaled
+    /// (`tool.result`) like a sub-agent's. Also returns what taints the coordinator.
+    pub(super) fn worker_tool(
+        &self,
+        task: &mut Task,
+        turn: u32,
+        tool_id: &str,
+        name: &str,
+        input: &Value,
+    ) -> Result<(Value, Vec<TaintSource>), HarnessError> {
+        let started = std::time::Instant::now();
+        let answered = match name {
+            SPAWN_TASK_TOOL => self.spawn_task(task, turn, tool_id, input),
+            PLAN_TOOL => self.declare_plan(task, turn, tool_id, input),
+            WAIT_TOOL => self.wait_workers(task, turn, tool_id, input),
+            RESULT_TOOL => self.worker_result(task, input),
+            _ => Err(Refusal::Model(format!("{name} is not a worker tool"))),
+        };
+        let (status, text, mut sources) = match answered {
+            Ok((text, sources)) => ("ok", text, sources),
+            Err(Refusal::Model(reason)) => ("error", reason, Vec::new()),
+            Err(Refusal::Harness(error)) => return Err(error),
+        };
+        let mut output = json!({
+            "status": status,
+            "stdout": text,
+            "durationMs": started.elapsed().as_millis() as u64,
+        });
+        if crate::taint::value_holds_secret(&output) {
+            sources.push(TaintSource::redacted("worker", None));
+            escape_store::redact::redact_value(&mut output);
+        }
+        // The coordinator's values, and the worker's when its task is open here.
+        let worker = input["task"].as_str().filter(|_| name == RESULT_TOOL);
+        let values = [
+            Some(task.secrets.values()),
+            worker.and_then(|w| self.secret_values(w)),
+        ];
+        for values in values.into_iter().flatten() {
+            for hit in values.mask_value(&mut output) {
+                sources.push(TaintSource::masked("worker", None, &hit));
+            }
+        }
+        self.record(
+            &task.id,
+            Some(turn),
+            "tool.result",
+            json!({ "toolId": tool_id, "status": status, "output": output["stdout"] }),
+        )?;
+        Ok((output, sources))
+    }
+}

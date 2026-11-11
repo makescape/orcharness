@@ -1,0 +1,8 @@
+{
+  "name": "escape-harness-srt",
+  "private": true,
+  "description": "Claude Code's sandbox runtime (srt), pinned, for the frontiere probe case",
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.81"
+  }
+}

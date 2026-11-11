@@ -1,0 +1,431 @@
+//! `Engine` over one ACP agent process and one session in it. The session opens at the
+//! first turn, in the task folder, with escape's MCP server; each `session/prompt` is a
+//! turn. What the agent asks of escape during it (a tool call of the MCP server, a file,
+//! a command) becomes a `UseTool` the harness authorizes and runs; its result goes back
+//! as the answer. Dropping the engine kills the agent, which ends its bridge.
+//!
+//! Journal (`engine.<agent id>.…`): `init` (who answered `initialize`), `permission`,
+//! `tool` (each tool call the agent announces), `reasoning`, `usage` and `context`, with
+//! `measured: false` when the agent gives none.
+//!
+//! - [`turn`]: what the agent sends during a turn
+use crate::bridge::{Bridge, McpCall};
+use crate::catalog::{self, ModelSlot, DEFAULT_MODEL};
+use crate::check::Tracker;
+use crate::client::{self, Terminals};
+use crate::rpc::{self, AgentProcess, Incoming};
+use crate::AcpConfig;
+use escape_core::engine::{Engine, EngineError, EngineExit, EngineStep, ModelChoice, ToolResult};
+use escape_core::permissions::PermissionMode;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+mod turn;
+
+fn err(error: impl std::fmt::Display) -> EngineError {
+    EngineError(error.to_string())
+}
+
+/// The session of the task, once open.
+struct Session {
+    id: String,
+    models: ModelSlot,
+    /// Model set in the session, `None` for the agent's own.
+    model: Option<String>,
+    /// The mode the agent opened the session in, and its `plan` mode if it has one.
+    first_mode: Option<String>,
+    plan_mode: Option<String>,
+    mode: Option<String>,
+}
+
+/// What the `UseTool` handed to the harness answers.
+enum Waiting {
+    Call(McpCall),
+    Client { id: Value, op: client::Op },
+}
+
+pub struct AcpEngine {
+    config: AcpConfig,
+    name: String,
+    process: Option<AgentProcess>,
+    bridge: Bridge,
+    /// The agent's answer to `initialize`.
+    init: Value,
+    cwd: Option<PathBuf>,
+    session: Option<Session>,
+    turn_timeout: Duration,
+    deadline: Option<Instant>,
+    /// Id of the `session/prompt` of the running turn.
+    prompt: Option<Value>,
+    steps: VecDeque<EngineStep>,
+    waiting: Option<Waiting>,
+    /// Requests that came while another was with the harness, in order.
+    backlog: VecDeque<Incoming>,
+    text: String,
+    thought: String,
+    message_id: Option<String>,
+    tracker: Tracker,
+    terminals: Terminals,
+    /// Last `usage_update` of the turn.
+    context: Option<Value>,
+    plan: bool,
+    instructions_sent: bool,
+    next_tool: u64,
+    /// The agent is stopped: later turns fail with this reason.
+    stopped: Option<String>,
+    /// How its process ended, once it has: a stop, or its own end (DEV-ESC-100).
+    exit: Option<EngineExit>,
+    /// A failed turn, returned once the steps before it are journaled.
+    failed: Option<String>,
+}
+
+impl AcpEngine {
+    /// Starts the agent and checks it is the one of the registry, in its validated
+    /// version: any other is stopped before a session opens. Without escape's sandbox
+    /// nothing is spawned. Call `set_cwd` with the task folder before the first turn.
+    pub fn connect(config: AcpConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
+        escape_sandbox::require().map_err(err)?;
+        let command = config.command().map_err(err)?;
+        let (sender, receiver) = rpc::channel();
+        let bridge =
+            Bridge::start(&config.work_dir, config.capabilities, sender.clone()).map_err(err)?;
+        let (process, init) = {
+            let _one_at_a_time = crate::starting();
+            let mut process = AgentProcess::spawn(command, sender, receiver).map_err(err)?;
+            let init = catalog::initialize(&mut process, &config).map_err(EngineError)?;
+            (process, init)
+        };
+        Ok(Self {
+            name: format!("escape-{}", config.agent.id),
+            config,
+            process: Some(process),
+            bridge,
+            init,
+            cwd: None,
+            session: None,
+            turn_timeout,
+            deadline: None,
+            prompt: None,
+            steps: VecDeque::new(),
+            waiting: None,
+            backlog: VecDeque::new(),
+            text: String::new(),
+            thought: String::new(),
+            message_id: None,
+            tracker: Tracker::default(),
+            terminals: Terminals::default(),
+            context: None,
+            plan: false,
+            instructions_sent: false,
+            next_tool: 0,
+            stopped: None,
+            exit: None,
+            failed: None,
+        })
+    }
+
+    /// The task folder, where the session opens. Fixed once it is open.
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        if self.session.is_none() {
+            self.cwd = Some(cwd);
+        }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.id.as_str())
+    }
+
+    /// The folder of escape's MCP server for this agent.
+    pub fn bridge_dir(&self) -> &std::path::Path {
+        self.bridge.dir()
+    }
+
+    fn kind(&self, what: &str) -> String {
+        format!("{}.{what}", self.config.agent.id)
+    }
+
+    fn process(&mut self) -> Result<&mut AgentProcess, EngineError> {
+        let reason = self.stopped.clone();
+        self.process.as_mut().ok_or_else(|| {
+            EngineError(format!(
+                "agent ACP arrêté : {}",
+                reason.as_deref().unwrap_or("?")
+            ))
+        })
+    }
+
+    fn open_session(&mut self) -> Result<(), EngineError> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        let cwd = self
+            .cwd
+            .clone()
+            .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
+        let mut params = json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] });
+        // `append` keeps the agent's own prompt, escape's instructions after it.
+        if self.init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object() {
+            params["systemPrompt"] = json!({ "mode": "append", "content": [
+                { "type": "text", "text": self.config.instructions() },
+            ] });
+            self.instructions_sent = true;
+        }
+        let timeout = self.config.request_timeout;
+        let answer = self
+            .process()?
+            .request("session/new", params, timeout)
+            .map_err(err)?;
+        let id = answer["sessionId"]
+            .as_str()
+            .ok_or_else(|| EngineError("session/new : sessionId absent".into()))?;
+        let (models, _) = catalog::session_models(&answer);
+        let modes: Vec<&str> = answer["modes"]["availableModes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        let first_mode = answer["modes"]["currentModeId"].as_str().map(str::to_owned);
+        self.session = Some(Session {
+            id: id.to_owned(),
+            models,
+            model: None,
+            plan_mode: modes.contains(&"plan").then(|| "plan".to_owned()),
+            mode: first_mode.clone(),
+            first_mode,
+        });
+        self.steps.push_back(EngineStep::Event {
+            kind: self.kind("init"),
+            payload: json!({
+                "agentInfo": self.init["agentInfo"],
+                "protocolVersion": self.init["protocolVersion"],
+                "agentCapabilities": self.init["agentCapabilities"],
+                "sessionId": id,
+            }),
+        });
+        Ok(())
+    }
+
+    /// The model of the composer, in the open session. Back to the agent's own choice,
+    /// the session keeps the last one set: ACP has no way to unset it.
+    fn apply_model(&mut self) -> Result<(), EngineError> {
+        let timeout = self.config.request_timeout;
+        let (Some(session), Some(model)) = (self.session.as_ref(), self.config.model.clone())
+        else {
+            return Ok(());
+        };
+        if session.model.as_deref() == Some(model.as_str()) {
+            return Ok(());
+        }
+        let (method, params) = match &session.models {
+            ModelSlot::Option(config) => (
+                "session/set_config_option",
+                json!({ "sessionId": session.id, "configId": config, "value": model }),
+            ),
+            ModelSlot::Model => (
+                "session/set_model",
+                json!({ "sessionId": session.id, "modelId": model }),
+            ),
+            ModelSlot::None => {
+                return Err(EngineError(format!(
+                    "{} ne propose pas de choix de modèle",
+                    self.config.agent.name
+                )))
+            }
+        };
+        self.process()?
+            .request(method, params, timeout)
+            .map_err(err)?;
+        if let Some(session) = self.session.as_mut() {
+            session.model = Some(model);
+        }
+        Ok(())
+    }
+
+    /// Plan, in the agent's own `plan` mode when it has one; the kernel is read-only anyway.
+    fn apply_mode(&mut self) -> Result<(), EngineError> {
+        let timeout = self.config.request_timeout;
+        let Some(session) = self.session.as_ref() else {
+            return Ok(());
+        };
+        let Some(plan) = session.plan_mode.clone() else {
+            return Ok(());
+        };
+        let wanted = if self.plan {
+            Some(plan)
+        } else if session.mode.as_deref() == Some(plan.as_str()) {
+            session.first_mode.clone().filter(|m| *m != plan)
+        } else {
+            None
+        };
+        let Some(wanted) = wanted.filter(|w| session.mode.as_deref() != Some(w.as_str())) else {
+            return Ok(());
+        };
+        let params = json!({ "sessionId": session.id, "modeId": wanted });
+        self.process()?
+            .request("session/set_mode", params, timeout)
+            .map_err(err)?;
+        if let Some(session) = self.session.as_mut() {
+            session.mode = Some(wanted);
+        }
+        Ok(())
+    }
+
+    /// Cancels the running turn, then stops the agent: later turns fail with `reason`.
+    /// `cap`: stopped for a cap (budget, time limit), which is not a crash.
+    fn stop(&mut self, reason: &str, cap: bool) {
+        let session = self.session.as_ref().map(|s| s.id.clone());
+        if let Some(mut process) = self.process.take() {
+            // Ended on its own: that is the cause. Otherwise escape stops it now.
+            self.exit = process.exit();
+            if let (None, Some(session), Some(_)) = (&self.exit, session, &self.prompt) {
+                let _ = process.notify("session/cancel", json!({ "sessionId": session }));
+            }
+        }
+        if self.exit.is_none() {
+            self.exit = Some(EngineExit::stopped(reason, cap));
+        }
+        self.deadline = None;
+        self.prompt = None;
+        self.waiting = None;
+        self.backlog.clear();
+        self.stopped = Some(reason.to_owned());
+    }
+
+    fn tool_id(&mut self) -> String {
+        self.next_tool += 1;
+        format!("acp-{}", self.next_tool)
+    }
+}
+
+impl Engine for AcpEngine {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn withheld_env(&self) -> Vec<String> {
+        escape_core::engine_env::withheld()
+    }
+
+    fn id(&self) -> &str {
+        self.config.agent.id
+    }
+
+    fn abandon_turn(&mut self, reason: &str) {
+        self.stop(reason, true);
+    }
+
+    fn exited(&mut self) -> Option<EngineExit> {
+        if self.exit.is_none() {
+            self.exit = self.process.as_mut().and_then(AgentProcess::exit);
+        }
+        self.exit.clone()
+    }
+
+    /// Before the session opens it only sets the first model; afterwards the session
+    /// changes, from the next turn.
+    fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
+        self.config.model = choice.model.clone().filter(|m| m != DEFAULT_MODEL);
+        Ok(())
+    }
+
+    fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
+        self.plan = mode == PermissionMode::Plan;
+        Ok(())
+    }
+
+    fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        if let Some(reason) = &self.stopped {
+            return Err(EngineError(format!("agent ACP arrêté : {reason}")));
+        }
+        self.steps.clear();
+        self.open_session()?;
+        self.apply_model()?;
+        self.apply_mode()?;
+        let mut prompt = Vec::new();
+        // Without `systemPrompt`, the instructions come with the first message.
+        if !std::mem::replace(&mut self.instructions_sent, true) {
+            prompt.push(json!({ "type": "text", "text": self.config.instructions() }));
+        }
+        prompt.push(json!({ "type": "text", "text": consigne }));
+        let session = self.session.as_ref().expect("opened above").id.clone();
+        let id = self
+            .process()?
+            .start_request(
+                "session/prompt",
+                json!({ "sessionId": session, "prompt": prompt }),
+            )
+            .map_err(err)?;
+        self.prompt = Some(id);
+        self.text.clear();
+        self.thought.clear();
+        self.message_id = None;
+        self.tracker.clear();
+        self.context = None;
+        self.failed = None;
+        self.deadline = Some(Instant::now() + self.turn_timeout);
+        Ok(())
+    }
+
+    fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if let Some(result) = last {
+            let waiting = self
+                .waiting
+                .take()
+                .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
+            // A card or a sub-agent can take minutes: the limit is on the agent's own time.
+            self.deadline = Some(Instant::now() + self.turn_timeout);
+            match waiting {
+                Waiting::Call(call) => call.answer(&result),
+                Waiting::Client { id, op } => {
+                    let answer = client::finish(op, &result, &mut self.terminals);
+                    let process = self.process()?;
+                    match answer {
+                        Ok(value) => process.respond(&id, value),
+                        Err(message) => process.respond_error(&id, client::FAILED, &message),
+                    }
+                    .map_err(err)?;
+                }
+            }
+        }
+        loop {
+            if let Some(step) = self.steps.pop_front() {
+                return Ok(step);
+            }
+            if let Some(text) = self.failed.take() {
+                return Err(EngineError(text));
+            }
+            if self.waiting.is_none() {
+                if let Some(work) = self.backlog.pop_front() {
+                    self.handle_or_stop(work)?;
+                    continue;
+                }
+            }
+            let Some(deadline) = self.deadline else {
+                return Ok(EngineStep::Done);
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let reason = format!(
+                    "tour de {} de plus de {} s : interrompu",
+                    self.config.agent.name,
+                    self.turn_timeout.as_secs()
+                );
+                self.stop(&reason, true);
+                return Err(EngineError(reason));
+            }
+            let incoming = self.process()?.next(remaining.min(Duration::from_secs(1)));
+            match incoming {
+                Ok(Some(incoming)) => self.handle_or_stop(incoming)?,
+                Ok(None) => {}
+                Err(error) => {
+                    let error = err(error);
+                    self.stop(&error.0, false);
+                    return Err(error);
+                }
+            }
+        }
+    }
+}

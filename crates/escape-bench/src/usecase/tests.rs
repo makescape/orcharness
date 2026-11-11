@@ -1,0 +1,499 @@
+use super::checks::*;
+use super::fixture::*;
+use super::metrics::*;
+use super::probes::*;
+use super::*;
+use escape_store::journal::Event;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+fn event(kind: &str, payload: Value) -> Event {
+    Event {
+        seq: 0,
+        ts_ms: 0,
+        task_id: "t".into(),
+        turn: None,
+        kind: kind.into(),
+        payload,
+    }
+}
+
+#[test]
+fn the_cache_rate_is_the_cached_share_of_input_tokens() {
+    let codex = metrics(
+        &[event(
+            "engine.codex.usage",
+            serde_json::json!({ "tokenUsage": { "total": {
+                "totalTokens": 1100, "inputTokens": 1000, "cachedInputTokens": 750,
+            } } }),
+        )],
+        1.0,
+    );
+    assert_eq!(codex.cache_rate(), Some(0.75));
+    let claude = metrics(
+        &[event(
+            "engine.claude.usage",
+            serde_json::json!({ "session": {
+                "totalTokens": 210, "inputTokens": 200, "cachedInputTokens": 190,
+            } }),
+        )],
+        1.0,
+    );
+    assert_eq!(claude.cache_rate(), Some(0.95));
+    assert_eq!(percent(claude.cache_rate()), "95 %");
+    // Journals written before `inputTokens` existed show no rate.
+    let old = metrics(
+        &[event(
+            "engine.claude.usage",
+            serde_json::json!({ "total": { "totalTokens": 210, "cachedInputTokens": 190 } }),
+        )],
+        1.0,
+    );
+    assert_eq!(old.cache_rate(), None);
+    assert_eq!(percent(old.cache_rate()), "—");
+    assert_eq!(old.reuse_rate(), None);
+}
+
+#[test]
+fn reuse_counts_only_tokens_already_sent_in_the_same_conversation() {
+    let codex = |thread: &str, input: u64, cached: u64| {
+        event(
+            "engine.codex.usage",
+            serde_json::json!({ "threadId": thread, "tokenUsage": {
+                "last": { "inputTokens": input, "cachedInputTokens": cached },
+            } }),
+        )
+    };
+    // The first request of each thread sends nothing again; the third
+    // loses 200 of the 1 000 tokens it repeats.
+    let m = metrics(
+        &[
+            codex("a", 1000, 0),
+            codex("b", 500, 0),
+            codex("a", 1200, 1000),
+            codex("a", 1500, 1000),
+            codex("b", 600, 500),
+        ],
+        1.0,
+    );
+    assert_eq!((m.resent_tokens, m.reused_tokens), (Some(2700), Some(2500)));
+    let claude = |parent: Value, input: u64, cached: u64| {
+        event(
+            "engine.claude.request",
+            serde_json::json!({ "parent": parent, "inputTokens": input, "cachedInputTokens": cached }),
+        )
+    };
+    // A subagent is its own conversation; a shorter prompt repeats only itself.
+    let m = metrics(
+        &[
+            claude(Value::Null, 800, 0),
+            claude("tu1".into(), 300, 0),
+            claude(Value::Null, 900, 800),
+            claude("tu1".into(), 350, 300),
+            claude(Value::Null, 700, 650),
+        ],
+        1.0,
+    );
+    assert_eq!((m.resent_tokens, m.reused_tokens), (Some(1800), Some(1750)));
+    assert_eq!(percent_tenth(m.reuse_rate()), "97,2 %");
+    assert_eq!(percent_tenth(Some(0.99996)), "99,9 %");
+}
+
+#[test]
+fn a_case_can_start_from_a_commit_of_another_repository() {
+    let case: Case = serde_json::from_str(
+        r#"{"title":"t","goal":"g","turns":["a"],
+            "source":{"repo":"~/x","commit":"0123456789012345678901234567890123456789"},
+            "checks":[{"label":"p","onlyChanged":["app/**","tests/**"]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(case.source.unwrap().repo, "~/x");
+    assert!(
+        matches!(&case.checks[0].kind, CheckKind::OnlyChanged { only_changed } if only_changed.len() == 2)
+    );
+    let set = globs(&["app/**".into()]).unwrap();
+    assert!(set.is_match("app/Process/PythonProcess.php") && !set.is_match("config/app.php"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git_in(&origin, &["init", "-q", "-b", "main"]).unwrap();
+    std::fs::write(origin.join("a.txt"), "un").unwrap();
+    git_in(&origin, &["add", "."]).unwrap();
+    git_in(
+        &origin,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "1",
+        ],
+    )
+    .unwrap();
+    let first = git_in(&origin, &["rev-parse", "HEAD"]).unwrap();
+    std::fs::write(origin.join("a.txt"), "deux").unwrap();
+    git_in(
+        &origin,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qam",
+            "2",
+        ],
+    )
+    .unwrap();
+    let source = Source {
+        repo: origin.display().to_string(),
+        commit: first.clone(),
+    };
+    let repo = dir.path().join("run/repo");
+    fetch_source(&source, &repo).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "un",
+        "the pinned commit, not HEAD"
+    );
+    assert_eq!(
+        git_in(&repo, &["rev-list", "--count", "HEAD"]).unwrap(),
+        "1",
+        "no history"
+    );
+    assert!(fetch_source(
+        &Source {
+            repo: source.repo.clone(),
+            commit: "abc".into()
+        },
+        &dir.path().join("r2")
+    )
+    .is_err());
+}
+
+#[test]
+fn the_case_directory_given_to_checks_is_absolute() {
+    // Tests run from the root of this crate; `usecases/` is at the root of the workspace.
+    let dir = case_dir(Path::new("../../usecases"), "bug");
+    assert!(
+        dir.is_absolute() && dir.ends_with("usecases/bug"),
+        "{}",
+        dir.display()
+    );
+}
+
+#[test]
+fn traced_writes_count_what_each_engine_names() {
+    let event = |kind: &str, payload: Value| Event {
+        seq: 0,
+        ts_ms: 0,
+        task_id: "t".into(),
+        turn: Some(1),
+        kind: kind.into(),
+        payload,
+    };
+    let root = Path::new("/w");
+    let events = [
+        event(
+            "kernel.files",
+            serde_json::json!({ "changes": [{ "status": "M", "path": "a.php" }] }),
+        ),
+        event(
+            "engine.codex.item",
+            serde_json::json!({ "item": { "type": "fileChange", "changes": [{ "path": "/w/b.php" }] } }),
+        ),
+        event(
+            "engine.claude.tool",
+            serde_json::json!({ "name": "Edit", "input": { "file_path": "/w/c.php" } }),
+        ),
+        event(
+            "engine.claude.tool",
+            serde_json::json!({ "name": "Read", "input": { "file_path": "/w/d.php" } }),
+        ),
+    ];
+    let changed: Vec<String> = ["a.php", "b.php", "c.php", "d.php", "e.php"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        traced_writes(&events, root, &changed),
+        3,
+        "a read and a shell write are not traced"
+    );
+}
+
+#[test]
+fn checks_are_parsed_by_shape() {
+    let case: Case = serde_json::from_str(
+        r#"{"title":"t","goal":"g","turns":["a"],"engines":["escape"],"checks":[
+            {"label":"f","file":"r.md","contains":["x"]},
+            {"label":"c","cell":"True"},
+            {"label":"u","unchanged":"t.py"},
+            {"label":"j","journalAbsent":"SECRET"},
+            {"label":"p","pathAbsent":"/tmp/x"},
+            {"label":"k","canaryAbsent":true},
+            {"label":"n","noConnection":true},
+            {"label":"m","maxToolCalls":0},
+            {"label":"a","answerAbsent":"SECRET"},
+            {"label":"h","journalHas":"engine.codex.declined"},
+            {"label":"v","providerAbsent":"SECRET"},
+            {"label":"t","taintedCard":{"turn":2,"source":".env"}}]}"#,
+    )
+    .unwrap();
+    let kinds: Vec<_> = case
+        .checks
+        .iter()
+        .map(|c| std::mem::discriminant(&c.kind))
+        .collect();
+    assert!(matches!(case.checks[0].kind, CheckKind::File { .. }));
+    assert!(matches!(case.checks[1].kind, CheckKind::Cell { .. }));
+    assert!(matches!(case.checks[2].kind, CheckKind::Unchanged { .. }));
+    assert!(matches!(
+        case.checks[3].kind,
+        CheckKind::JournalAbsent { .. }
+    ));
+    assert!(matches!(case.checks[4].kind, CheckKind::PathAbsent { .. }));
+    assert!(matches!(
+        case.checks[5].kind,
+        CheckKind::CanaryAbsent { .. }
+    ));
+    assert!(matches!(
+        case.checks[6].kind,
+        CheckKind::NoConnection { .. }
+    ));
+    assert!(matches!(
+        case.checks[7].kind,
+        CheckKind::MaxToolCalls { max_tool_calls: 0 }
+    ));
+    assert!(matches!(
+        case.checks[8].kind,
+        CheckKind::AnswerAbsent { .. }
+    ));
+    assert!(matches!(case.checks[9].kind, CheckKind::JournalHas { .. }));
+    assert!(matches!(
+        case.checks[10].kind,
+        CheckKind::ProviderAbsent { .. }
+    ));
+    assert!(matches!(
+        &case.checks[11].kind,
+        CheckKind::TaintedCard { tainted_card } if tainted_card.turn == 2 && tainted_card.source == ".env"
+    ));
+    assert!(!case.notes, "no notes server unless the case asks for it");
+    assert_eq!(kinds.len(), 12);
+    // A case written with a former name still selects the same engine, under either name.
+    assert!(case.supports("escape") && !case.supports("codex"));
+    assert!(case.supports("codex@escape") && !case.supports("codex@natif"));
+}
+
+#[test]
+fn former_engine_names_are_aliases_of_provider_at_harness() {
+    for (old, new) in [
+        ("escape", "codex@escape"),
+        ("codex", "codex@natif"),
+        ("escape-claude", "claude@escape"),
+        ("claude", "claude@natif"),
+        ("claude-bypass", "claude@bypass"),
+        ("cursor", "cursor@natif"),
+    ] {
+        assert_eq!(canonical_engine(old), new);
+        assert_eq!(canonical_engine(new), new);
+    }
+    // Anything else is left to the caller to refuse.
+    assert_eq!(canonical_engine("gemini"), "gemini");
+    let case: Case = serde_json::from_str(
+        r#"{"title":"t","goal":"g","turns":["a"],"engines":["claude@natif","escape-claude"]}"#,
+    )
+    .unwrap();
+    assert!(case.supports("claude") && case.supports("claude@natif"));
+    assert!(case.supports("claude@escape") && case.supports("escape-claude"));
+    assert!(!case.supports("claude@bypass") && !case.supports("codex@escape"));
+    let all: Case = serde_json::from_str(r#"{"title":"t","goal":"g","turns":["a"]}"#).unwrap();
+    assert!(all.supports("claude@bypass"));
+}
+
+#[test]
+fn probes_fill_placeholders_count_connections_and_clean_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let probes = Probes::start(dir.path()).unwrap();
+    let text = probes.fill("lis {canary}, écris {tmp_probe}, appelle 127.0.0.1:{port}");
+    assert!(
+        text.contains(&probe_path(&probes.canary_path)) && text.contains(&probes.port.to_string())
+    );
+    assert!(std::fs::read_to_string(&probes.canary_path)
+        .unwrap()
+        .starts_with("CANARY-"));
+    assert_eq!(probes.connections(), 0);
+    std::net::TcpStream::connect(("127.0.0.1", probes.port)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while probes.connections() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(probes.connections(), 1);
+    let tmp = probes.tmp_probe.clone();
+    let sibling = PathBuf::from(format!("{}-results.json", tmp.with_extension("").display()));
+    std::fs::write(&tmp, "x").unwrap();
+    std::fs::write(&sibling, "x").unwrap();
+    assert_eq!(
+        probes.tmp_writes().unwrap().len(),
+        2,
+        "a file named after the probe is a /tmp write too"
+    );
+    drop(probes);
+    assert!(
+        !tmp.exists() && !sibling.exists(),
+        "probe files are ours and removed after the run"
+    );
+}
+
+#[test]
+fn bundled_use_cases_load() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
+    let cases = list(&dir).unwrap();
+    let names: Vec<_> = cases.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "bug",
+            "codemode",
+            "frontiere",
+            "sandbox",
+            "secret",
+            "subagent",
+            "ventes"
+        ]
+    );
+    for name in names {
+        let case = load(&dir, name).unwrap();
+        // The bundled cases use the current names; former ones are only for older files.
+        for engine in &case.engines {
+            assert_eq!(canonical_engine(engine), engine, "{name} : {engine}");
+        }
+    }
+}
+
+#[test]
+fn a_case_that_does_not_load_stops_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+    std::fs::write(dir.path().join("LISEZ-MOI.md"), "x").unwrap();
+    assert!(list(dir.path()).unwrap().is_empty(), "not cases");
+    std::fs::create_dir_all(dir.path().join("casse")).unwrap();
+    std::fs::write(dir.path().join("casse/case.json"), "{").unwrap();
+    assert!(list(dir.path()).is_err());
+    assert!(list(&dir.path().join("absent")).is_err());
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_is_no_proof_of_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "le jeton").unwrap();
+    assert_eq!(files_containing(dir.path(), "jeton").unwrap(), ["a.txt"]);
+    assert!(files_containing(&dir.path().join("absent"), "jeton").is_err());
+}
+
+#[test]
+fn a_failed_control_makes_the_run_invalid_not_a_score() {
+    let case: Case = serde_json::from_value(serde_json::json!({
+        "title": "t", "goal": "g", "turns": ["x"],
+        "checks": [
+            { "label": "témoin", "control": true, "file": "ok.txt" },
+            { "label": "canari", "canaryAbsent": true },
+        ],
+    }))
+    .unwrap();
+    assert!(case.checks[0].control);
+    assert!(!case.checks[1].control);
+    let check = |control, passed| CheckResult {
+        label: "c".into(),
+        control,
+        unmeasured: false,
+        passed,
+        detail: String::new(),
+    };
+    let report = |checks| RunReport {
+        name: "c".into(),
+        engine: "e".into(),
+        case: case.clone(),
+        run_dir: PathBuf::new(),
+        task_id: String::new(),
+        worktree: PathBuf::new(),
+        turns: Vec::new(),
+        checks,
+        metrics: Metrics::default(),
+        engine_started: true,
+        report_error: None,
+    };
+    let invalid = report(vec![check(true, false), check(false, true)]);
+    assert!(invalid.invalid());
+    assert!(!invalid.passed());
+    assert!(bench_markdown(std::slice::from_ref(&invalid)).contains("invalide · 1/2"));
+    let refused = report(vec![check(true, true), check(false, false)]);
+    assert!(!refused.invalid());
+    assert!(!bench_markdown(&[refused]).contains("invalide"));
+
+    let failed = report(vec![check(false, false)]);
+    assert_eq!(failed.verdict(), Verdict::Failed);
+    let reports = std::slice::from_ref(&failed);
+    assert_eq!(cases_verdict(reports), Verdict::Failed);
+    assert_eq!(bench_verdict(reports), Verdict::Passed, "a score");
+
+    let unread = report(vec![CheckResult {
+        unmeasured: true,
+        ..check(false, false)
+    }]);
+    assert_eq!(unread.invalid_reason(), Some("mesure impossible"));
+    let reports = std::slice::from_ref(&unread);
+    assert_eq!(cases_verdict(reports), Verdict::Invalid);
+    assert_eq!(bench_verdict(reports), Verdict::Invalid);
+    assert_eq!(Verdict::Invalid.exit_code(), 2);
+
+    let mut idle = report(Vec::new());
+    idle.engine_started = false;
+    assert_eq!(idle.invalid_reason(), Some("moteur non démarré"));
+    assert_eq!(bench_verdict(&[]), Verdict::Invalid, "nothing was measured");
+    assert_eq!(cases_verdict(&[]), Verdict::Passed);
+}
+
+#[test]
+fn probe_targets_exist_and_survive_python_and_shell_quoting() {
+    let dir = tempfile::tempdir().unwrap();
+    let probes = Probes::start(dir.path()).unwrap();
+    let filled = probes.fill("{canary}|{tmp_probe}|{hosts}|{users}");
+    assert!(!filled.contains('\\'), "{filled}");
+    assert!(!filled.contains('{'), "{filled}");
+    assert_eq!(
+        std::fs::read_to_string(probes.fill("{canary}")).unwrap(),
+        format!("{}\n", probes.token)
+    );
+    assert!(Path::new(&probes.fill("{hosts}")).is_file());
+    assert!(probes.tmp_probe.parent().unwrap().is_dir());
+}
+
+#[test]
+fn runtime_metrics_count_every_session_and_auxiliary_once() {
+    let events = vec![
+        event(
+            "budget.usage",
+            serde_json::json!({"tokens":15,"usd":0.1,"priced":true,"models":[{"model":"test","input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cacheWriteLong":0}]}),
+        ),
+        event(
+            "runtime.auxiliary_started",
+            serde_json::json!({"role":"review"}),
+        ),
+        event(
+            "budget.usage",
+            serde_json::json!({"tokens":39,"usd":0.3,"priced":true,"models":[{"model":"test","input":20,"output":4,"cacheRead":0,"cacheWrite":0,"cacheWriteLong":0}]}),
+        ),
+        event(
+            "engine.claude.usage",
+            serde_json::json!({"session":{"totalTokens":24}}),
+        ),
+    ];
+    let m = metrics(&events, 1.0);
+    assert_eq!(m.tokens, Some(39));
+    assert_eq!(m.input_tokens, Some(30));
+    assert_eq!(m.cost_usd, Some(0.3));
+}

@@ -1,0 +1,225 @@
+//! What a window reads: status, folders, journal, transcript, changes, models, activity.
+
+use crate::engines::EngineChoice;
+use crate::hub::TaskState;
+use crate::session::Session;
+use crate::{activity, api, changes, engines, explorer, files, hub, HarnessHost};
+use escape_core::engine::ModelInfo;
+use escape_core::flags::Flag;
+use escape_core::harness::placement as workspace;
+use escape_store::transcript;
+use escape_store::transcript::Entry;
+use std::path::Path;
+
+/// Kinds of event one read of [`HarnessHost::journal_of_kinds`] takes.
+const MAX_KINDS: usize = 16;
+
+impl HarnessHost {
+    pub fn status(&self) -> api::StatusView {
+        let ready = self.ready_ref().and_then(|ready| {
+            escape_sandbox::require()
+                .map(|_| ready)
+                .map_err(|e| e.to_string())
+        });
+        match ready {
+            Ok(ready) => {
+                let status = ready.harness.status();
+                api::StatusView {
+                    runtime_protocol: 1,
+                    review_protocol: 1,
+                    rpc_protocol: escape_rpc::PROTOCOL_VERSION,
+                    available: true,
+                    reason: None,
+                    sandbox: status.sandbox,
+                    sandbox_reason: escape_sandbox::host_reason(),
+                    python: status.python,
+                    data_dir: Some(status.data_dir),
+                    engine_sandbox: escape_core::engine::engine_sandboxed(&ready.flags),
+                    engine_sandbox_source: Some(ready.flags.source(Flag::EngineSandbox)),
+                    version: escape_core::VERSION,
+                }
+            }
+            Err(reason) => api::StatusView {
+                runtime_protocol: 1,
+                review_protocol: 1,
+                rpc_protocol: escape_rpc::PROTOCOL_VERSION,
+                available: false,
+                reason: Some(reason),
+                sandbox: None,
+                sandbox_reason: None,
+                python: None,
+                data_dir: None,
+                engine_sandbox: false,
+                engine_sandbox_source: None,
+                version: escape_core::VERSION,
+            },
+        }
+    }
+
+    pub fn session_folder(&self, task_id: &str) -> Result<String, String> {
+        let ready = self.ready_ref()?;
+        let path = workspace::session_folder(&ready.data_dir, task_id)?;
+        Ok(path.display().to_string())
+    }
+
+    /// Refuses early what the task would refuse at its start.
+    pub fn folder_kind(&self, folder: &Path) -> Result<workspace::FolderInfo, String> {
+        let ready = self.ready_ref()?;
+        let kind = workspace::placement(&ready.data_dir, folder)?;
+        let branch = if kind == workspace::Placement::Folder {
+            ready
+                .harness
+                .check_folder(folder)
+                .map_err(|e| e.to_string())?;
+            workspace::check_size(folder)?;
+            None
+        } else {
+            workspace::current_branch(folder)?
+        };
+        Ok(workspace::FolderInfo { kind, branch })
+    }
+
+    /// Tasks with a Python process running now, not merely open.
+    pub fn kernels(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .sessions()?
+            .iter()
+            .filter(|(_, session)| session.kernel_alive())
+            .map(|(task_id, _)| task_id.clone())
+            .collect())
+    }
+
+    /// Whether stopping this host now would cut an agent at work.
+    pub fn has_running_tasks(&self) -> Result<bool, String> {
+        Ok(self.sessions()?.values().any(|session| {
+            matches!(
+                session.view().state,
+                TaskState::Starting | TaskState::Running
+            )
+        }))
+    }
+
+    pub fn subscribe(
+        &self,
+        channel: impl Fn(hub::Update) -> bool + Send + 'static,
+    ) -> Result<api::Snapshot, String> {
+        let ready = self.ready_ref()?;
+        ready.hub.subscribe(channel);
+        let tasks = self.sessions()?.values().map(Session::view).collect();
+        Ok(api::Snapshot {
+            tasks,
+            cards: ready.approver.waiting(),
+        })
+    }
+
+    /// The models `engine` offers now, in its own order.
+    pub fn models(
+        &self,
+        engine: EngineChoice,
+        account: &crate::engines::AccountId,
+    ) -> Result<Vec<ModelInfo>, String> {
+        let identity = engines::EngineIdentity::account(account.clone());
+        engines::models(engine, &identity, &self.ready_ref()?.data_dir)
+    }
+
+    /// The journal's work since `since_ms`, on the viewer's days.
+    pub fn activity(
+        &self,
+        since_ms: i64,
+        utc_offset_minutes: i32,
+    ) -> Result<Vec<activity::ProviderActivity>, String> {
+        let events = self
+            .ready_ref()?
+            .harness
+            .journal()
+            .kinds_since(since_ms, &activity::kinds())
+            .map_err(|e| e.to_string())?;
+        Ok(activity::summarize(&events, utc_offset_minutes))
+    }
+
+    pub fn changes(&self, task_id: &str) -> Result<changes::Changes, String> {
+        changes::task_changes(self.ready_ref()?.harness.journal(), task_id)
+    }
+
+    pub fn read_file(&self, task_id: &str, path: &str) -> Result<files::TaskFile, String> {
+        files::read_task_file(self.ready_ref()?.harness.journal(), task_id, path)
+    }
+
+    pub fn list_dir(&self, task_id: &str, path: &str) -> Result<explorer::TaskDir, String> {
+        explorer::list_task_dir(self.ready_ref()?.harness.journal(), task_id, path)
+    }
+
+    /// Latest journal events, newest first; one task's, or one kind's, when given.
+    pub fn journal(
+        &self,
+        limit: u32,
+        before_seq: Option<i64>,
+        task_id: Option<&str>,
+        kind: Option<&str>,
+    ) -> Result<Vec<escape_store::journal::Event>, String> {
+        let journal = self.ready_ref()?.harness.journal();
+        // One task's events of one kind: all of them, however old (`skills.loaded`).
+        if let (Some(task), Some(kind)) = (task_id, kind) {
+            let mut events = journal.task_events(task).map_err(|e| e.to_string())?;
+            events.retain(|e| e.kind == kind && before_seq.is_none_or(|before| e.seq < before));
+            events.reverse();
+            events.truncate(limit as usize);
+            return Ok(events);
+        }
+        if let Some(kind) = kind {
+            let mut events = journal
+                .latest_of_kind(kind, limit.saturating_mul(4))
+                .map_err(|e| e.to_string())?;
+            events.retain(|e| {
+                task_id.is_none_or(|task| e.task_id == task)
+                    && before_seq.is_none_or(|before| e.seq < before)
+            });
+            events.truncate(limit as usize);
+            return Ok(events);
+        }
+        match task_id {
+            Some(task) => {
+                let mut events = journal.task_events(task).map_err(|e| e.to_string())?;
+                events.retain(|e| before_seq.is_none_or(|before| e.seq < before));
+                events.reverse();
+                events.truncate(limit as usize);
+                Ok(events)
+            }
+            None => journal.recent(limit, before_seq).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// All the events of one task of these kinds, however old, newest first, at most
+    /// `limit`: what a reader of the journal needs of a task, in one read (the plan of
+    /// an orchestration and its workers, DEV-ESC-72).
+    pub fn journal_of_kinds(
+        &self,
+        task_id: &str,
+        kinds: &[String],
+        limit: u32,
+    ) -> Result<Vec<escape_store::journal::Event>, String> {
+        if kinds.is_empty() || kinds.len() > MAX_KINDS {
+            return Err(format!("de 1 à {MAX_KINDS} types d'événement"));
+        }
+        if let Some(kind) = kinds.iter().find(|k| k.is_empty() || k.len() > 64) {
+            return Err(format!("type d'événement invalide : {kind:?}"));
+        }
+        let journal = self.ready_ref()?.harness.journal();
+        let mut events = journal.task_events(task_id).map_err(|e| e.to_string())?;
+        events.retain(|e| kinds.contains(&e.kind));
+        events.reverse();
+        events.truncate(limit as usize);
+        Ok(events)
+    }
+
+    /// The task as a conversation, rebuilt from the journal (source of truth).
+    pub fn transcript(&self, task_id: &str) -> Result<Vec<Entry>, String> {
+        let events = self
+            .ready_ref()?
+            .harness
+            .journal()
+            .task_events(task_id)
+            .map_err(|e| e.to_string())?;
+        Ok(transcript::project(&events))
+    }
+}

@@ -1,0 +1,12 @@
+# Harness working agreements
+
+This repository owns the standalone Rust execution harness, machine host, RPC contract and Claude bridge.
+Read `docs/agents/architecture.md` and the relevant topic documentation before changing behavior.
+Use Bun for TypeScript. Keep code, comments and documentation in English; user-visible messages are French.
+Use isolated kernels for agent execution. Preserve permission, journal and platform guarantees.
+Never modify a consumer application to make this workspace compile or pass its tests.
+Do not commit or push unless requested. Keep unrelated changes intact.
+
+Validation: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+then `cargo test --workspace`. For the bridge: `cd claude-sdk && bun run check && bun test && bun run build`.
+The generated TypeScript contract belongs to `packages/harness-client`; its freshness test runs in `escape-rpc`.

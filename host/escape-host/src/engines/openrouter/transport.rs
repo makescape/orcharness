@@ -1,0 +1,291 @@
+//! Cancelable direct HTTPS streaming. No process, plugin, account cache or retry.
+use escape_core::engine_env::SecretValue;
+use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
+use std::time::Duration;
+
+const URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+pub enum Wire {
+    Chunk(Value),
+    Done,
+    Error(String),
+}
+
+pub struct Request {
+    pub receiver: mpsc::Receiver<Wire>,
+    cancel: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Request {
+    pub fn start(key: SecretValue, body: Value) -> Result<Self, String> {
+        Self::at(URL.into(), true, key, body)
+    }
+
+    fn at(url: String, https: bool, key: SecretValue, body: Value) -> Result<Self, String> {
+        let (sender, receiver) = mpsc::sync_channel(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&cancel);
+        let thread = std::thread::Builder::new()
+            .name("openrouter-api".into())
+            .spawn(move || {
+                let run = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match run {
+                    Ok(runtime) => runtime.block_on(async {
+                        let result = tokio::select! {
+                            result = stream(&url, https, &key, body, &sender, &stopped) => result,
+                            _ = cancelled(&stopped) => Ok(()),
+                        };
+                        if let Err(error) = result {
+                            send(&sender, Wire::Error(error), &stopped).await;
+                        }
+                    }),
+                    Err(_) => {
+                        let _ = sender.send(Wire::Error("exécuteur API indisponible".into()));
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            receiver,
+            cancel,
+            thread: Some(thread),
+        })
+    }
+    #[cfg(test)]
+    pub fn scripted(chunks: Vec<Value>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(chunks.len() + 1);
+        for chunk in chunks {
+            sender.send(Wire::Chunk(chunk)).ok();
+        }
+        sender.send(Wire::Done).ok();
+        Self {
+            receiver,
+            cancel: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        }
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn cancelled(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn send(sender: &mpsc::SyncSender<Wire>, mut wire: Wire, cancel: &AtomicBool) -> bool {
+    while !cancel.load(Ordering::Acquire) {
+        match sender.try_send(wire) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(value)) => wire = value,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+async fn stream(
+    url: &str,
+    https: bool,
+    key: &SecretValue,
+    body: Value,
+    sender: &mpsc::SyncSender<Wire>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .https_only(https)
+        // No redirect can forward a request body or credential elsewhere.
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .user_agent("escape-desktop")
+        .build()
+        .map_err(|_| "client HTTPS indisponible")?;
+    let mut response = client
+        .post(url)
+        .bearer_auth(key.expose())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(&body).map_err(|_| "requête JSON invalide")?)
+        .send()
+        .await
+        .map_err(|_| "OpenRouter injoignable ou délai de réponse dépassé")?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "OpenRouter a répondu HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let mut decoder = Decoder::default();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "flux OpenRouter interrompu")?
+    {
+        for wire in decoder.feed(&chunk)? {
+            let done = matches!(wire, Wire::Done);
+            if !send(sender, wire, cancel).await || done {
+                return Ok(());
+            }
+        }
+    }
+    Err("flux OpenRouter incomplet : fin de réponse absente".into())
+}
+
+#[derive(Default)]
+struct Decoder {
+    pending: Vec<u8>,
+    data: Vec<u8>,
+    bytes: usize,
+}
+
+impl Decoder {
+    fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Wire>, String> {
+        self.bytes = self.bytes.saturating_add(chunk.len());
+        if self.bytes > MAX_BYTES {
+            return Err("réponse OpenRouter de plus de 8 Mio".into());
+        }
+        self.pending.extend_from_slice(chunk);
+        let mut result = Vec::new();
+        while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
+            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if line.is_empty() && !self.data.is_empty() {
+                let data = std::mem::take(&mut self.data);
+                if data == b"[DONE]" {
+                    result.push(Wire::Done);
+                    break;
+                }
+                let value = serde_json::from_slice(&data)
+                    .map_err(|_| "événement OpenRouter JSON illisible")?;
+                result.push(Wire::Chunk(value));
+            } else if let Some(mut data) = line.strip_prefix(b"data:") {
+                if data.first() == Some(&b' ') {
+                    data = &data[1..];
+                }
+                if !self.data.is_empty() {
+                    self.data.push(b'\n');
+                }
+                self.data.extend_from_slice(data);
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sse_handles_comments_crlf_multiple_events_and_split_utf8() {
+        let body = ": keepalive\r\ndata: {\"text\":\"été\"}\r\n\r\ndata: [DONE]\n\n";
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        for byte in body.as_bytes() {
+            events.extend(decoder.feed(&[*byte]).unwrap());
+        }
+        assert!(matches!(&events[0], Wire::Chunk(v) if v["text"] == "été"));
+        assert!(matches!(events[1], Wire::Done));
+        assert!(Decoder::default().feed(b"data: bad\n\n").is_err());
+        let mut decoder = Decoder {
+            bytes: MAX_BYTES,
+            ..Default::default()
+        };
+        assert!(decoder.feed(b"x").is_err());
+    }
+    #[test]
+    fn http_stream_status_failures_and_cancellation_are_bounded() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        fn server(status: &str, body: &str) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let response=format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            let thread = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut bytes = [0; 8192];
+                let count = socket.read(&mut bytes).unwrap();
+                let request = String::from_utf8_lossy(&bytes[..count]);
+                assert!(request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-key"));
+                socket.write_all(response.as_bytes()).unwrap();
+            });
+            (url, thread)
+        }
+        for (status, body, ok) in [
+            ("200 OK", "data: {\"choices\":[]}\n\ndata: [DONE]\n\n", true),
+            ("200 OK", "data: {\"choices\":[]}\n\n", false),
+            ("401 Unauthorized", "test-key never echoed", false),
+        ] {
+            let (url, thread) = server(status, body);
+            let request = Request::at(
+                url,
+                false,
+                SecretValue::new("test-key".into()),
+                serde_json::json!({"model":"test"}),
+            )
+            .unwrap();
+            loop {
+                match request
+                    .receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                {
+                    Wire::Chunk(_) => {}
+                    Wire::Done => {
+                        assert!(ok);
+                        break;
+                    }
+                    Wire::Error(error) => {
+                        assert!(!ok);
+                        assert!(!error.contains("test-key"));
+                        break;
+                    }
+                }
+            }
+            drop(request);
+            thread.join().unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let request = Request::at(
+            url,
+            false,
+            SecretValue::new("test-key".into()),
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut bytes = [0; 4096];
+        assert!(socket.read(&mut bytes).unwrap() > 0);
+        let start = std::time::Instant::now();
+        drop(request);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}

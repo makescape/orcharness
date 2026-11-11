@@ -1,0 +1,180 @@
+# Experimental task loop (09/11/2026)
+
+## Scope and ownership
+
+`escape-core/src/harness/runtime/` owns the task loop, around each engine's inference loop.
+The kernel runs tools; it does not decide when the task ends or what history is sent to the provider. Claude keeps
+its inference loop in the official binary launched by the public SDK. Codex keeps its loop in the app-server.
+This is not a direct model API client like the harness described by MiaAI_lab.
+
+```
+Console / CLI / escape-server
+             |
+             v
+ escape-core : context -> candidate -> declared tests -> review -> correction (0..2)
+             |                                          |
+             v                                          v
+ Engine (Codex / Claude SDK)                    Independent auxiliary engine
+             |                                          |
+             v                                          v
+ task kernel                                  isolated read-only kernel
+             |
+             v
+ masked journal: canonical history, evidence and decisions
+```
+
+The loop is in the harness. A model response becomes a candidate. Explicitly supplied deterministic criteria, then an
+independent review, produce `verified`, `unverified`, `needs_human` or `corrections_exhausted`. Without deterministic
+criteria, even a favorable review remains `unverified`. The reviewer receives conversational constraints and can read
+the worktree; it changes nothing. Declared checks use the task kernel and go through the existing authorization policy.
+The reviewer does not have the bench's hidden oracles. A review is not universal proof of compliance with the request.
+
+At most two corrections; lack of progress (same tree and same check results) stops earlier. Summary, review and correction
+inferences count against the task budget. A review error is a visible turn error, with a checkpoint of writes before it
+stops. Cancellation is observed between auxiliary steps; a provider call already blocked remains bounded by its timeout.
+Do not present cancellation as instantaneous.
+
+## Options and return to the historical path
+
+Three experimental flags, off by default: `claude.sdk`, `runtime.context`, `runtime.verify`. The corresponding Settings →
+Development options are `claude-sdk`, `runtime-context`, `runtime-verify`. The latter two require a compatible engine;
+Claude requires `claude.sdk`. An older SSH host without `runtimeProtocol: 1` refuses the new options. Choices are applied
+when a session starts or resumes, not in the middle of a turn. Session values are journaled. Turning off the flags returns
+to the historical path on the next open, without erasing the journal. The options change neither the chosen identity nor
+the rights of the kernel or engine.
+
+CLI example, after building the bridge:
+
+```sh
+bun --cwd apps/desktop run build:sdk
+cd harness
+cargo build --bin escape-harness
+ESCAPE_CLAUDE_SDK=/absolute/path/escape-claude-sdk target/debug/escape-harness run /path/to/project \
+  "Implement the requested change" --engine claude@escape --account cli --data /tmp/runtime-example \
+  --flag claude.sdk=on --flag runtime.context=on --flag runtime.verify=on
+```
+
+## Programmable review
+
+`ReviewConfig` in `escape-core` belongs to the caller, never the model. It is validated then journaled
+(`verification.configured`) and read for each candidate, including after reopening. Fields: `trigger` (`always`,
+default; `on_failure`; `manual`), `reviewer` (`inherit`, default; `engine` with engine/model/effort; `agent` with
+declared name), `instructions`, `checks`, `maxCells` (0..32, default 8) and `maxCorrections` (0..2, default 2). If
+`checks` is absent, previously declared criteria are kept; `[]` clears them. A more recent `set_verification_checks`
+replaces them.
+
+Deterministic checks still run even when policy skips review. `on_failure` runs the LLM only if a check fails. `manual`
+requires an explicit `request_review`, consumed once and kept across restart; corrections in the same turn are still
+reviewed. A skipped review remains `unverified`, even if checks pass. A refused check remains `needs_human`.
+`maxCorrections: 0` allows a review without automatic correction.
+
+The reviewer can be `codex-review` or any declared and authorized agent already loaded, or a registry engine with an
+explicit model/effort. It uses the machine's agent source (existing identities), without provider fallback. The CLI has
+Codex and Claude; the host has the drivers in its registry. Native tools are refused: all inspection goes through a
+separate kernel that is genuinely isolated and read-only, Plan mode, without host calls or delegation. Reviewer costs
+count against the task budget. Another engine uses its own place, with the main engine lending its place while waiting
+to avoid a cross-deadlock.
+
+CLI: `--review-config <fichier.json> --request-review`, with `runtime.verify=on`.
+[Example codex-review](../../harness/docs/review-codex.example.json). For a Claude actor, keep
+`--claude-model claude-opus-5-5 --claude-effort medium`, the SDK flag and selected account. `--codex-home` and
+`--effort` choose the Codex identity and effort as in other CLI commands.
+
+Desktop/SSH: existing calls `harness_start`, `harness_resume`, `harness_send` accept `review` and `requestReview`. The
+configuration applies to the owning thread before the next turn; it requires experimental verification to be enabled.
+The frontend exposes `ReviewConfig`/`ReviewOptions` in `platform/harness.ts` and refuses a host without
+`reviewProtocol: 1`. Calls without these fields remain unchanged.
+
+The app exposes **"Réglages → Revues" (Settings → Reviews)** (`#/reviews`, `G E`) and an entry in the session header
+(`#/reviews/<session>`). Versioned local preferences contain a default and profiles per task. They are included in the
+next start/send/resume only when the experiment is active; an explicit API configuration takes priority. Saving does not
+enable anything. The activation button explicitly turns on `claude-sdk`, `runtime-verify` and development mode. A session
+opened without these flags must be reopened. "Lancer une revue maintenant" (run a review now) uses normal message
+submission with forced resume and `requestReview`, keeping the identity choices. It is blocked during a turn, a pending
+decision or a message queue. Profiles are not synchronized between machines: the journal remains the source for the
+configuration actually applied by the harness.
+
+The view shows totals calculated from the published Opus medium campaign and, per session, the latest verdict and
+cumulative journal cost only if its price is complete. No counterfactual savings per session are invented. The campaign
+does not yet measure conditional reviews or cross-reviews with Codex.
+
+## Claude Agent SDK
+
+Public package `@anthropic-ai/claude-agent-sdk` **0.3.318**, validated Claude Code binary **2.1.319**. The TypeScript
+bridge uses `query`, `createSdkMcpServer`, `tool`, control methods and `resume`. Bun compiles it into a standalone
+executable. Rust retains the existing policy, tools and journal protocol. Native tools are empty; only tools from the
+kernel server declared by Rust are exposed. The permission callback authorizes only these tools, including in the
+reviewer's Plan mode; actual authorization remains in Rust. Any announced or called native tool remains an error.
+Settings sources are empty, hooks are disabled, no HTTP interception.
+
+The bridge starts the selected official binary and retains the chosen home/account. It does not read, pass or renew any
+OAuth token. Cache settings and identities remain those of the existing adapter. The root process and its descendants
+are stopped together. The bridge protocol/version is checked at initialization. The SDK version is derived from the only
+pin in `harness/claude-sdk/package.json`, embedded in the bridge and Rust at build time; it is not copied into a Rust
+constant. `get_usage` still depends on an explicitly experimental SDK method: the contract must be rerun for every update.
+
+`apps/desktop/scripts/build-claude-sdk.ts` produces the desktop payload and Linux musl x64/arm64 server payloads. Tauri signs
+and bundles the desktop bridge as an executable sidecar; SSH transfer identifies and installs the server/bridge pair.
+The user does not need a Bun installation or package resolution. Packages remain subject to the contracts and Anthropic
+rules described in [claude-runtime-context.md](claude-runtime-context.md); this implementation does not constitute
+Anthropic's commercial approval.
+
+## History and resume
+
+The masked journal remains the source of truth. `runtime-context/<task>/<hash-identity>.json` is a private, versioned
+session index, written atomically; no sensitive identity is copied into it. An invalid state refuses the turn. An
+interrupted turn, restore, engine/rules change or divergent state forces reconstruction. Calls without a known result
+are explicitly ambiguous and are never replayed automatically. Stable engine notes, especially those of workers, survive
+a context change.
+
+Claude SDK can resume its persisted session, with its exact ID and provider root recorded. The native cache is marked
+incomplete before actions, then complete after checkpoint. Deleting the task removes its transcripts and subfolders with
+that exact ID, then the index; a path outside recognized roots or a symbolic link is refused. Other sessions in the
+account are kept. A fork starts from the journal and does not reuse its parent's native ID.
+
+**Documented deviation from the plan for Codex 0.164.0**: `thread/resume` does not accept `experimentalRawEvents`. The
+real trial resumed the thread, then refused the first tool for lack of attestation. The driver therefore explicitly says
+it does not resume natively: after restart, the harness reconstructs a new ephemeral thread from the journal. The tool
+list check remains active. Do not claim native Codex resume until a new contract proves this attestation on a resumed
+thread.
+
+## Compaction
+
+At the start of a turn, compaction is triggered at 70% of the last measured prompt or on an explicit bench request. The
+journal is never truncated. An auxiliary engine summarizes earlier turns; the two latest complete turns remain attached.
+The new portable checkpoint (summary + recent exchanges) is journaled before resetting native context. A later
+reconstruction starts from this checkpoint and subsequent events, without reinserting all earlier summaries. Claude
+disables its automatic compaction in this configuration.
+
+Current guardrails: summary input and recent exchanges are each limited to 96,000 bytes, the summary to 32,000
+characters and 8,000 output tokens **when the engine reports them**. Exceeding a limit refuses the turn, without a silent
+fallback. Preflight adds the UTF-8 size of new text to the last measured prompt (including instructions/tools) and refuses
+above 80%: a conservative bound, especially after reset. Without a provider measurement, the reserve is explicitly
+unmeasured in the journal. Exact preflight counting with a provider tokenizer, mid-turn compaction and chunked compaction
+remain to be completed before general activation.
+
+## Validation and bench
+
+Scripted tests: corrupted private states, actions without results, deletion out of scope, review without criteria, lack
+of progress, resume after a complete turn, loss of acknowledgement after a write and reviewer write refusal; real kernels
+and real isolation for loop tests. SDK contract without inference: `initialize` check, SDK version, disconnected identity.
+The real bench separately tests transport, reviewer permissions, resume and compaction.
+
+Short versioned protocol: [bench/runtime/README.md](../../bench/runtime/README.md). Real results and limitations are
+recorded in `harness/BENCH.md`, without turning an invalid check into a score.
+
+Comparison with Claude Code native tools (09/11/2026):
+[protocol](../../bench/native-comparison/README.md),
+[results](../../bench/native-comparison/results/2026-11-09.md).
+The **Opus medium** reference campaign is published separately:
+[medium results](../../bench/native-comparison/results/2026-11-09-opus-medium.md).
+9/9 successes per configuration, SDK alone −49.4% equivalent API cost,
+systematic review +27.1%; acceptance tests are shared. The real Opus medium → `codex-review` test ends `verified`, with
+Codex usage recorded and audit without issue. It validates the integration, not a general price advantage.
+
+This first campaign uses **low** effort, not medium. Across three short tasks × three repetitions, the
+`claude.sdk=on`, `runtime.context=on`, `runtime.verify=off` profile gets 9/9 successes on final oracles, with 57.7% lower
+equivalent API cost than native. With review on every turn, the cost exceeds native by 21.5%, for the same measured
+success rate. Review is therefore not a general cost optimization; the flags remain experimental, with no change to
+defaults or app preferences. Without review, do not present the produced result as `verified`. The benchmark validates
+shared acceptance, not universally higher quality or an OAuth quota gain.

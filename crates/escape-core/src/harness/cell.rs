@@ -1,0 +1,204 @@
+//! `run_code`: one cell in the task kernel, its output journaled line by
+//! line, and the redacted result handed back to the engine with the images
+//! the cell showed.
+use super::host::TurnHandler;
+use super::images::{images_dir, CellImages};
+use super::secrets::Look;
+use super::{Harness, HarnessError, Task};
+use crate::image::ToolImage;
+use crate::secret_values::{Hit, SecretValues};
+use crate::taint::TaintSource;
+use escape_kernel::ExecOutcome;
+use serde_json::{json, Value};
+
+impl Harness {
+    pub(super) fn run_code(
+        &self,
+        task: &mut Task,
+        turn: u32,
+        tool_id: &str,
+        code: &str,
+    ) -> Result<(Value, Vec<ToolImage>), HarnessError> {
+        let mut state_lost = false;
+        let mut restarted = None;
+        if let Some(start) = task.kernel.ensure_started()? {
+            state_lost = start.state_lost;
+            restarted = start.notice.clone();
+            self.record(
+                &task.id,
+                Some(turn),
+                "kernel.started",
+                serde_json::to_value(&start).unwrap_or(Value::Null),
+            )?;
+        }
+        self.record(
+            &task.id,
+            Some(turn),
+            "kernel.exec",
+            json!({ "toolId": tool_id, "code": code }),
+        )?;
+        // Before it runs: a host call of this very cell may already be an exit.
+        let named: Vec<TaintSource> = crate::taint::named_secret_files(code)
+            .into_iter()
+            .map(|path| TaintSource::File { path })
+            .collect();
+        for source in &named {
+            self.taint(&task.id, turn, &mut task.taint, source.clone(), tool_id)?;
+        }
+        if task.last_tree.is_none() {
+            task.last_tree = task.worktree.snapshot(&cells_index(task)).ok();
+        }
+        // The kernel may have rewritten a secret file since the last cell.
+        self.refresh_secrets(task, Look::Known)?;
+        let mut handler = TurnHandler {
+            harness: self,
+            task_id: task.id.clone(),
+            turn,
+            mode: task.mode,
+            tool_id: tool_id.into(),
+            worktree: task.worktree.path.clone(),
+            output: String::new(),
+            failure: None,
+            search: task.search.as_ref(),
+            mcp: task.mcp.as_mut(),
+            skills: &task.skills,
+            taint: &mut task.taint,
+            images_dir: images_dir(&task.scratch),
+            image_budget: &mut task.image_budget,
+            images: Vec::new(),
+            cell_images: CellImages::new(named),
+            secrets: task.secrets.cell(task.worktree.path.clone()),
+            stream: Default::default(),
+        };
+        let outcome = task.kernel.exec(code, &mut handler)?;
+        handler.flush();
+        let (failure, output, images) = (handler.failure, handler.output, handler.images);
+        let mut cell_images = handler.cell_images;
+        let (touched, seen) = handler.secrets.into_parts();
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.record(
+            &task.id,
+            Some(turn),
+            "kernel.result",
+            json!({ "toolId": tool_id, "outcome": outcome }),
+        )?;
+        let mut changed = self.record_files(task, turn, tool_id)?;
+        // A secret file this cell wrote: its values are masked from what follows.
+        // `kernel.files` does not list an ignored `.env`; the watch saw it.
+        changed.extend(touched);
+        self.refresh_secrets(task, Look::Changed(&changed))?;
+        // The whole output, and the value of the last line, which no chunk carried,
+        // with the values read during the cell too: the file may be gone since.
+        let values = task.secrets.values_with(&seen);
+        let (mut output, held) = engine_output(&outcome, &output, state_lost, &values);
+        // Stopped for a cap between two cells: the model learns why its state is gone.
+        if let Some(notice) = restarted {
+            output["kernelRestarted"] = json!(notice);
+        }
+        for source in held.sources("cell") {
+            cell_images.met(&source);
+            self.taint(&task.id, turn, &mut task.taint, source, tool_id)?;
+        }
+        // A secret found in the whole output only: the cell's images came from it too.
+        if let Some(source) = cell_images.due() {
+            cell_images.added(&source);
+            self.taint(&task.id, turn, &mut task.taint, source, tool_id)?;
+        }
+        if let Some(note) = cell_images.note() {
+            let stdout = output["stdout"].as_str().unwrap_or_default();
+            let separator = if stdout.is_empty() || stdout.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            output["stdout"] = json!(format!("{stdout}{separator}{note}"));
+        }
+        Ok((output, images))
+    }
+
+    /// Every file the cell changed in the worktree, whatever wrote it (`open()`,
+    /// a subprocess, `escape.write_file`): the trace does not depend on the code
+    /// going through the host. Nothing changed: no event. A failed snapshot is
+    /// journaled as such rather than passed over, and the next cell compares
+    /// against the last known tree. Returns the paths that changed.
+    fn record_files(
+        &self,
+        task: &mut Task,
+        turn: u32,
+        tool_id: &str,
+    ) -> Result<Vec<String>, HarnessError> {
+        let mut paths = Vec::new();
+        let started = std::time::Instant::now();
+        let snapshot = task.worktree.snapshot(&cells_index(task));
+        let ms = started.elapsed().as_millis() as u64;
+        let payload = match (&task.last_tree, snapshot) {
+            (_, Err(e)) => json!({ "toolId": tool_id, "error": e.to_string(), "ms": ms }),
+            (None, Ok(tree)) => {
+                task.last_tree = Some(tree);
+                json!({ "toolId": tool_id, "error": "no tree before the cell", "ms": ms })
+            }
+            (Some(before), Ok(tree)) if *before == tree => return Ok(paths),
+            (Some(before), Ok(tree)) => {
+                let changes = task.worktree.diff(before, &tree);
+                task.last_tree = Some(tree);
+                match changes {
+                    Ok(changes) => {
+                        paths.extend(changes.iter().map(|change| change.path.clone()));
+                        json!({ "toolId": tool_id, "changes": changes, "ms": ms })
+                    }
+                    Err(e) => json!({ "toolId": tool_id, "error": e.to_string(), "ms": ms }),
+                }
+            }
+        };
+        self.record(&task.id, Some(turn), "kernel.files", payload)?;
+        Ok(paths)
+    }
+}
+
+/// Private index of the cell snapshots: in the scratch directory, outside the
+/// kernel's HOME, so code in the kernel cannot rewrite what it is compared to.
+fn cells_index(task: &Task) -> std::path::PathBuf {
+    task.scratch.join("cells.index")
+}
+
+/// What a cell's output held before it reached the engine: a secret of a known
+/// format, values of the task's secret files. Either taints its task.
+pub(super) struct Held {
+    redacted: bool,
+    masked: Vec<Hit>,
+}
+
+impl Held {
+    /// The sources of contamination, found `at` (`cell`, `agent`).
+    pub(super) fn sources(&self, at: &str) -> Vec<TaintSource> {
+        let redacted = self.redacted.then(|| TaintSource::redacted(at, None));
+        let masked = self
+            .masked
+            .iter()
+            .map(|hit| TaintSource::masked(at, None, hit));
+        redacted.into_iter().chain(masked).collect()
+    }
+}
+
+/// What the engine receives for a `run_code` call. It leaves the machine (model
+/// provider), so it is redacted like the journal and the values of the task's
+/// secret files are masked, in every form ([`crate::secret_values`]): a secret
+/// read from a repo file never reaches the provider verbatim, nor encoded.
+pub(super) fn engine_output(
+    outcome: &ExecOutcome,
+    output: &str,
+    state_lost: bool,
+    values: &SecretValues,
+) -> (Value, Held) {
+    let mut value = serde_json::to_value(outcome).unwrap_or(Value::Null);
+    value["stdout"] = json!(output);
+    value["stateLost"] = json!(state_lost);
+    let redacted = crate::taint::value_holds_secret(&value);
+    let masked = values.mask_value(&mut value);
+    if redacted {
+        escape_store::redact::redact_value(&mut value);
+    }
+    (value, Held { redacted, masked })
+}

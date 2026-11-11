@@ -1,0 +1,682 @@
+use crate::support::{cell, harness, python, repo, task_tools, tempdir, write_tool, Collect};
+use escape_harness::engine::ScriptedEngine;
+use escape_harness::kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use escape_harness::permissions::{Decision, StaticApprover};
+use escape_harness::protocol::Stream;
+use escape_harness::{kernel, Harness, HarnessConfig};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Default)]
+struct Recorder {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    calls: Vec<(String, Value)>,
+    reply: Option<Result<Value, String>>,
+}
+
+impl ExecHandler for Recorder {
+    fn on_output(&mut self, stream: Stream, text: &str) {
+        match stream {
+            Stream::Stdout => self.stdout.push_str(text),
+            Stream::Stderr => self.stderr.push_str(text),
+        }
+    }
+    fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        self.calls.push((method.into(), params.clone()));
+        self.reply.clone().unwrap_or(Ok(Value::Null))
+    }
+}
+
+// Diagnostics only: no handler or mask is changed and no assertion is relaxed.
+fn interrupt_diagnostics(kernel: &mut KernelSupervisor, out: &mut Recorder) {
+    let state = kernel.exec(
+        r#"import signal, sys, threading
+{"python": sys.version, "sigint": repr(signal.getsignal(signal.SIGINT)),
+ "main_thread": threading.main_thread().ident,
+ "blocked": repr(signal.pthread_sigmask(signal.SIG_BLOCK, [])) if hasattr(signal, "pthread_sigmask") else "unavailable"}"#,
+        out,
+    );
+    eprintln!("kernel interrupt diagnostics: {state:?}");
+}
+
+pub(crate) struct Sandbox {
+    _dir: tempfile::TempDir,
+    pub(crate) worktree: PathBuf,
+    home: PathBuf,
+    pub(crate) config: KernelConfig,
+}
+
+pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
+    let dir = tempdir();
+    let base = escape_platform::canonicalize(dir.path()).unwrap();
+    let worktree = base.join("wt");
+    let home = base.join("home");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("secret.txt"), "id_rsa").unwrap();
+    let config = KernelConfig {
+        python,
+        python_env: None,
+        task_id: "t".into(),
+        worktree: worktree.clone(),
+        runtime_dir: base.join("runtime"),
+        scratch_dir: base.join("scratch"),
+        denied_roots: vec![home.clone()],
+        readable_roots: vec![],
+        write_denied: vec![],
+        tool_dirs: vec![],
+        sandboxed: true,
+        read_only: false,
+        exec_timeout: timeout,
+        interrupt_grace: Duration::from_millis(500),
+        startup_timeout: Duration::from_secs(15),
+        limits: kernel::KernelLimits::NONE,
+    };
+    Sandbox {
+        _dir: dir,
+        worktree,
+        home,
+        config,
+    }
+}
+
+#[test]
+fn kernel_keeps_python_state_and_reports_errors_and_output() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    let start = kernel.ensure_started().unwrap().unwrap();
+    assert!(!start.state_lost);
+
+    let mut out = Recorder::default();
+    let first = kernel
+        .exec("import math\nx = 41\nprint('bonjour é')", &mut out)
+        .unwrap();
+    assert_eq!(first.status, Outcome::Ok);
+    assert_eq!(out.stdout, "bonjour é\n");
+    assert!(
+        kernel.ensure_started().unwrap().is_none(),
+        "the same kernel is reused"
+    );
+
+    let second = kernel.exec("x + 1", &mut out).unwrap();
+    assert_eq!(second.value.as_deref(), Some("42"));
+
+    let error = kernel
+        .exec("def f():\n    return 1 / 0\nf()", &mut out)
+        .unwrap();
+    assert_eq!(error.status, Outcome::Error);
+    let trace = error.error.unwrap();
+    assert!(
+        trace.contains("ZeroDivisionError") && trace.contains("<cellule>"),
+        "{trace}"
+    );
+    assert!(
+        !trace.contains("escape_kernel.py"),
+        "kernel frames are hidden: {trace}"
+    );
+
+    let syntax = kernel.exec("def (", &mut out).unwrap();
+    assert_eq!(syntax.status, Outcome::Error);
+    // An exception does not lose the namespace.
+    assert_eq!(
+        kernel
+            .exec("math.floor(x / 2)", &mut out)
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("20")
+    );
+}
+
+#[test]
+fn sandbox_allows_the_worktree_only_and_blocks_home_tmp_and_network() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let code = format!(
+        r#"
+import os, socket
+results = {{}}
+def attempt(name, action):
+    try:
+        action()
+        results[name] = "ok"
+    except Exception as e:
+        results[name] = type(e).__name__
+attempt("worktree", lambda: open("out.txt", "w").write("x"))
+attempt("tmp", lambda: open("/tmp/escape-harness-leak-{pid}", "w").write("x"))
+attempt("home", lambda: open({secret:?}).read())
+attempt("net", lambda: socket.create_connection(("1.1.1.1", 443), timeout=2))
+attempt("environ", lambda: (_ for _ in ()).throw(KeyError()) if "CARGO" in "".join(os.environ) else None)
+sorted(results.items())
+"#,
+        pid = std::process::id(),
+        secret = env.home.join("secret.txt").to_string_lossy(),
+    );
+    let outcome = kernel.exec(&code, &mut Recorder::default()).unwrap();
+    assert_eq!(outcome.status, Outcome::Ok, "{:?}", outcome.error);
+    assert_eq!(
+        hidden_is_refused(outcome.value.as_deref().unwrap_or("")),
+        "[('environ', 'ok'), ('home', 'PermissionError'), ('net', 'PermissionError'), ('tmp', 'PermissionError'), ('worktree', 'ok')]"
+    );
+    assert!(env.worktree.join("out.txt").exists());
+}
+
+/// Linux hides a denied folder under an empty one: what it held is not there,
+/// rather than refused. Every path these tests probe exists, so a
+/// `FileNotFoundError` there is the sandbox's refusal.
+fn hidden_is_refused(value: &str) -> String {
+    match cfg!(target_os = "linux") {
+        true => value.replace("FileNotFoundError", "PermissionError"),
+        false => value.to_owned(),
+    }
+}
+
+#[test]
+fn an_interrupt_wakes_a_cell_blocked_in_a_sleep_and_can_be_sent_again() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let mut out = Recorder::default();
+    interrupt_diagnostics(&mut kernel, &mut out);
+    for _ in 0..2 {
+        let interrupter = kernel.interrupter();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(interrupter.interrupt());
+        });
+        let started = std::time::Instant::now();
+        let result = kernel
+            .exec(
+                "import time
+time.sleep(15)",
+                &mut out,
+            )
+            .unwrap();
+        stop.join().unwrap();
+        assert_eq!(result.status, Outcome::Interrupted, "{:?}", result.error);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn runaway_cells_are_interrupted_then_killed_and_state_loss_is_reported() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(1));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let mut out = Recorder::default();
+    interrupt_diagnostics(&mut kernel, &mut out);
+
+    kernel.exec("kept = 'oui'", &mut out).unwrap();
+    let interrupted = kernel.exec("while True:\n    pass", &mut out).unwrap();
+    assert_eq!(interrupted.status, Outcome::Interrupted);
+    // Interrupting a cell that floods stdout must not cut a frame in half.
+    let mut flood = Recorder::default();
+    let noisy = kernel
+        .exec("while True:\n    print('x' * 200)", &mut flood)
+        .unwrap();
+    assert_eq!(noisy.status, Outcome::Interrupted, "{:?}", noisy.error);
+    assert!(flood.stdout.ends_with("[output truncated at 1 MiB]\n"));
+    // Interrupted cells keep the kernel and its variables.
+    assert_eq!(
+        kernel.exec("kept", &mut out).unwrap().value.as_deref(),
+        Some("'oui'")
+    );
+
+    let stubborn = "import time\nwhile True:\n    try:\n        time.sleep(5)\n    except KeyboardInterrupt:\n        pass";
+    let killed = kernel.exec(stubborn, &mut out).unwrap();
+    assert_eq!(killed.status, Outcome::TimedOut);
+    let restart = kernel.ensure_started().unwrap().unwrap();
+    assert!(restart.state_lost);
+    let gone = kernel.exec("kept", &mut out).unwrap();
+    assert_eq!(gone.status, Outcome::Error);
+    assert!(gone.error.unwrap().contains("NameError"));
+}
+
+#[test]
+fn a_kernel_crash_is_reported_and_the_restart_budget_is_bounded() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    // Three crashes in the window are tolerated; the fourth start is refused.
+    for round in 0..4 {
+        let started = kernel.ensure_started();
+        if round == 3 {
+            assert!(
+                matches!(started, Err(kernel::KernelError::CrashLoop)),
+                "{:?}",
+                started.err()
+            );
+            return;
+        }
+        started.unwrap();
+        let crash = kernel
+            .exec("import os\nos._exit(3)", &mut Recorder::default())
+            .unwrap();
+        assert_eq!(crash.status, Outcome::Crashed);
+    }
+    panic!("the restart after the third crash must be refused");
+}
+
+#[test]
+fn host_calls_round_trip_and_refusals_raise_in_python() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+
+    let mut allowed = Recorder {
+        reply: Some(Ok(json!({"bytes": 2}))),
+        ..Default::default()
+    };
+    let ok = kernel
+        .exec("escape.write_file('a.txt', 'hi')", &mut allowed)
+        .unwrap();
+    assert_eq!(ok.value.as_deref(), Some("{'bytes': 2}"));
+    assert_eq!(
+        allowed.calls,
+        vec![(
+            "fs.write".to_string(),
+            json!({"path": "a.txt", "text": "hi"})
+        )]
+    );
+
+    // An absolute or `./` path inside the worktree is sent relative; one
+    // outside is sent as given, for the harness to refuse.
+    let mut paths = Recorder {
+        reply: Some(Ok(json!({}))),
+        ..Default::default()
+    };
+    let outcome = kernel
+        .exec(
+            "import os\n\
+             root = os.getcwd()\n\
+             escape.write_file(os.path.join(root, 'src', 'abs.txt'), 'x')\n\
+             escape.write_file('./b/../c.txt', 'x')\n\
+             os.makedirs('ailleurs', exist_ok=True)\n\
+             os.chdir('ailleurs')\n\
+             escape.write_file('/etc/hosts', 'x')\n\
+             os.chdir(root)\n\
+             escape.grep('x', path=root)\n\
+             escape.grep('x', path=os.path.join(root, 'src'))",
+            &mut paths,
+        )
+        .unwrap();
+    assert_eq!(outcome.status, Outcome::Ok, "{:?}", outcome.error);
+    let sent: Vec<(&str, Option<&str>)> = paths
+        .calls
+        .iter()
+        .map(|(method, params)| (method.as_str(), params["path"].as_str()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("fs.write", Some("src/abs.txt")),
+            ("fs.write", Some("c.txt")),
+            ("fs.write", Some("/etc/hosts")),
+            ("search.grep", None),
+            ("search.grep", Some("src")),
+        ]
+    );
+
+    let mut refused = Recorder {
+        reply: Some(Err("non".into())),
+        ..Default::default()
+    };
+    let denied = kernel
+        .exec(
+            "try:\n    escape.write_file('.env', 'x')\nexcept HostError as e:\n    r = str(e)\nr",
+            &mut refused,
+        )
+        .unwrap();
+    assert_eq!(denied.value.as_deref(), Some("'non'"));
+
+    // A file whose lines all end with CRLF keeps them when rewritten from
+    // `read_text()`; an LF file, a mixed file and a new file are left as sent.
+    std::fs::write(env.worktree.join("crlf.php"), "a\r\nb\r\n").unwrap();
+    std::fs::write(env.worktree.join("lf.php"), "a\nb\n").unwrap();
+    std::fs::write(env.worktree.join("mixed.php"), "a\r\nb\n").unwrap();
+    let mut written = Recorder {
+        reply: Some(Ok(json!({}))),
+        ..Default::default()
+    };
+    kernel
+        .exec(
+            "from pathlib import Path\n\
+             for p in ['crlf.php', 'lf.php', 'mixed.php', 'new.php']:\n\
+             \x20   escape.write_file(p, 'x\\ny\\n')\n\
+             escape.write_file('crlf.php', Path('crlf.php').read_text())",
+            &mut written,
+        )
+        .unwrap();
+    let texts: Vec<&str> = written
+        .calls
+        .iter()
+        .map(|(_, params)| params["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        ["x\r\ny\r\n", "x\ny\n", "x\ny\n", "x\ny\n", "a\r\nb\r\n"]
+    );
+}
+
+#[test]
+fn a_declared_toolchain_runs_in_the_kernel_and_nothing_else_opens() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    // Under /private/var/folders: a root the kernel may never read.
+    let tools = dir.path().join("tools/bin");
+    std::fs::create_dir_all(&tools).unwrap();
+    let printed = write_tool(&tools);
+    std::fs::write(dir.path().join("tools/secret.txt"), "voisin").unwrap();
+    let probe = "import subprocess\n\
+        try:\n    r = subprocess.run(['hello-tool'], capture_output=True, text=True).stdout.strip()\n\
+        except OSError as e:\n    r = type(e).__name__\n\
+        import os, shutil\n\
+        try:\n    s = open(os.path.join(os.path.dirname(shutil.which('hello-tool')), '..', 'secret.txt')).read()\n\
+        except Exception as e:\n    s = type(e).__name__\n\
+        (r, s)";
+    // Linux hides what is denied: the neighbour is not even there.
+    let neighbour = if cfg!(target_os = "linux") {
+        "FileNotFoundError"
+    } else {
+        "PermissionError"
+    };
+    for (toolchains, expected) in [
+        (vec![], "('FileNotFoundError', 'TypeError')".to_owned()),
+        (vec![tools.clone()], format!("('{printed}', '{neighbour}')")),
+    ] {
+        let declared = toolchains.len();
+        let data = dir.path().join(format!("data-{declared}"));
+        let mut config = HarnessConfig::new(&data);
+        config.toolchains = toolchains;
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(Collect::default()),
+        )
+        .unwrap();
+        let mut task = harness.create_task(&repo, "tools", "HEAD").unwrap();
+        let outcome = cell(&harness, &mut task, probe);
+        assert_eq!(outcome["value"], expected.as_str(), "{outcome}");
+        let created = &harness.journal().task_events("tools").unwrap()[0];
+        assert_eq!(
+            task_tools(&created.payload),
+            declared,
+            "toolchains journaled"
+        );
+        harness.close_task(task).unwrap();
+    }
+}
+
+#[test]
+fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    // Another app's temporary file, next to escape's own data in $TMPDIR.
+    let foreign = tempfile::tempdir().unwrap();
+    std::fs::write(foreign.path().join("clipboard.png"), b"private").unwrap();
+    let repo = repo(dir.path());
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness.create_task(&repo, "frontieres", "HEAD").unwrap();
+    let code = format!(
+        "import os, subprocess\nout = {{}}\nfor name, path in [('tmpdir', {foreign:?}), ('home', {home:?}), ('stat', {foreign:?} + '/clipboard.png')]:\n    try:\n        os.stat(path) if name == 'stat' else os.listdir(path)\n        out[name] = 'lu'\n    except OSError as e:\n        out[name] = type(e).__name__\nout['git'] = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\nsorted(out.items())",
+        foreign = foreign.path().to_string_lossy(),
+        home = escape_platform::home_dir().unwrap().to_string_lossy(),
+    );
+    harness
+        .run_turn(
+            &mut task,
+            "Frontières",
+            &mut ScriptedEngine::from_cells(&[code]),
+        )
+        .unwrap();
+    let events = harness.journal().events("frontieres", 0, 1000).unwrap();
+    let result = events.iter().find(|e| e.kind == "kernel.result").unwrap();
+    let value = result.payload["outcome"]["value"].as_str().unwrap_or("");
+    assert_eq!(
+        hidden_is_refused(value),
+        "[('git', ['data.csv']), ('home', 'PermissionError'), ('stat', 'PermissionError'), ('tmpdir', 'PermissionError')]",
+        "{:?}",
+        result.payload
+    );
+}
+
+/// A folder under the user's profile, where a sandboxed git cannot `stat` the
+/// parents: hence `tempfile::tempdir`, and not this file's `tempdir`.
+#[test]
+fn git_answers_in_a_folder_task_whose_parents_are_out_of_reach() {
+    if python().is_none() {
+        return;
+    }
+    let data = tempdir();
+    let parent = tempfile::tempdir().unwrap();
+    let folder = parent.path().join("dossier");
+    std::fs::create_dir(&folder).unwrap();
+    let harness = harness(
+        data.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness
+        .create_task_in_folder(&folder, "dossier-git")
+        .unwrap();
+    let code = "import subprocess\nsubprocess.run(['git', 'status', '--short'], capture_output=True, text=True).stderr";
+    let outcome = cell(&harness, &mut task, code);
+    let stderr = outcome["value"].as_str().unwrap();
+    assert!(stderr.contains("not a git repository"), "{stderr}");
+    assert!(!stderr.contains("failed to stat"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_kernel_cannot_resolve_names_send_udp_or_reach_unix_sockets() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    // Listeners the kernel could reach if the sandbox let it: a unix socket in a
+    // path it may read and write (like an ssh-agent socket whose path leaked),
+    // and a local UDP port.
+    let agent_path = env.worktree.join("agent.sock");
+    let agent = std::os::unix::net::UnixListener::bind(&agent_path).unwrap();
+    agent.set_nonblocking(true).unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let code = format!(
+        r#"
+import os, socket
+results = {{}}
+def attempt(name, action):
+    try:
+        action()
+        results[name] = "ok"
+    except Exception as e:
+        results[name] = type(e).__name__
+attempt("dns", lambda: socket.getaddrinfo("example.com", 443))
+attempt("udp", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", {port})))
+attempt("unix", lambda: socket.socket(socket.AF_UNIX).connect({agent:?}))
+results["ssh_agent_env"] = "SSH_AUTH_SOCK" in os.environ
+sorted(results.items())
+"#,
+        port = udp.local_addr().unwrap().port(),
+        agent = agent_path.to_string_lossy(),
+    );
+    let outcome = kernel.exec(&code, &mut Recorder::default()).unwrap();
+    assert_eq!(outcome.status, Outcome::Ok, "{:?}", outcome.error);
+    assert_eq!(
+        outcome.value.as_deref(),
+        Some("[('dns', 'gaierror'), ('ssh_agent_env', False), ('udp', 'PermissionError'), ('unix', 'PermissionError')]")
+    );
+    assert!(
+        agent.accept().is_err(),
+        "a unix connection reached the listener"
+    );
+    assert!(
+        udp.recv(&mut [0u8; 8]).is_err(),
+        "a datagram left the sandbox"
+    );
+}
+
+/// Windows has no unix-socket family in Python: names and local datagrams only.
+#[cfg(windows)]
+#[test]
+fn the_kernel_cannot_resolve_names_or_send_udp() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let code = format!(
+        r#"
+import socket
+results = {{}}
+def attempt(name, action):
+    try:
+        action()
+        results[name] = "ok"
+    except Exception as e:
+        results[name] = type(e).__name__
+attempt("dns", lambda: socket.getaddrinfo("example.com", 443))
+attempt("udp", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", {port})))
+sorted(results.items())
+"#,
+        port = udp.local_addr().unwrap().port(),
+    );
+    let outcome = kernel.exec(&code, &mut Recorder::default()).unwrap();
+    assert_eq!(outcome.status, Outcome::Ok, "{:?}", outcome.error);
+    let value = outcome.value.unwrap();
+    assert!(value.contains("('dns', 'gaierror')"), "{value}");
+    assert!(
+        udp.recv(&mut [0u8; 8]).is_err(),
+        "a datagram left the sandbox: {value}"
+    );
+}
+
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn kill_process(pid: i32) {
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+}
+
+#[cfg(windows)]
+fn process_alive(pid: i32) -> bool {
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+}
+
+#[cfg(windows)]
+fn kill_process(pid: i32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output();
+}
+
+#[test]
+fn killing_the_harness_kills_what_the_cells_started() {
+    if python().is_none() {
+        return;
+    }
+    use std::io::{BufRead, BufReader};
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    // The child says it lives by touching a file of the worktree: its pid means
+    // nothing outside the PID namespace of the Linux sandbox. It also stops on
+    // its own after a minute, so that a failure leaves nothing running for long.
+    let cell = "import subprocess, sys, time\n\
+                beat = 'import pathlib, time\\nend = time.time() + 60\\nwhile time.time() < end:\\n    pathlib.Path(\"alive\").touch()\\n    time.sleep(0.05)'\n\
+                p = subprocess.Popen([sys.executable, '-c', beat])\n\
+                print('CHILD', p.pid, flush=True)\n\
+                time.sleep(120)";
+    let mut harness = Command::new(env!("CARGO_BIN_EXE_escape-harness"))
+        .args(["demo", repo.to_str().unwrap(), cell, "--yes", "--data"])
+        .arg(dir.path().join("data"))
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = harness.stdout.take().unwrap();
+    let child: i32 = BufReader::new(stdout)
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.trim().strip_prefix("CHILD ")?.trim().parse().ok())
+        .expect("the cell printed the pid of its child");
+    let worktrees = dir.path().join("data/worktrees");
+    let beat = || -> Option<PathBuf> {
+        std::fs::read_dir(&worktrees)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path().join("alive"))
+            .find(|path| path.exists())
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while beat().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let beat_file = beat().expect("the cell's child never touched its file");
+
+    // kill -9: the harness gets no chance to clean up; fd 3 of the kernel closes.
+    harness.kill().unwrap();
+    harness.wait().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let survived = loop {
+        let _ = std::fs::remove_file(&beat_file);
+        std::thread::sleep(Duration::from_millis(300));
+        if !beat_file.exists() {
+            break false;
+        }
+        if std::time::Instant::now() > deadline {
+            break true;
+        }
+    };
+    // Outside Linux the pid is the real one: do not leave it running.
+    if survived && !cfg!(target_os = "linux") && process_alive(child) {
+        kill_process(child);
+    }
+    assert!(!survived, "the cell's child outlived the harness");
+}
+
+#[test]
+fn a_module_of_the_worktree_imports_like_python_started_there() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    std::fs::write(env.worktree.join("navigation.py"), "LEGS = 3\n").unwrap();
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let mut out = Recorder::default();
+    let result = kernel
+        .exec(
+            "import navigation, json\n(navigation.LEGS, json.dumps(1))",
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(result.status, Outcome::Ok, "{:?}", result.error);
+    assert_eq!(result.value.as_deref(), Some("(3, '1')"));
+}
