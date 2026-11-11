@@ -78,5 +78,33 @@ jobs:
 
       # On Windows, end_to_end and fail_closed tests work under the drive root
       # system (tempdir() in tests/end_to_end/support.rs), outside C:\Users.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install pinned native test programs
+        shell: bash
+        run: |
+          set -euo pipefail
+          claude_version=$(sed -n 's/^pub const CLAUDE_VERSION: &str = "\(.*\)";$/\1/p' crates/escape-engine-claude/src/lib.rs)
+          opencode_version=$(sed -n 's/^pub const OPENCODE_VERSION: &str = "\(.*\)";$/\1/p' crates/escape-engine-acp/src/opencode.rs)
+          test -n "$claude_version"
+          test -n "$opencode_version"
+          bun install --global "@anthropic-ai/claude-code@$claude_version"
+          case "$(uname -m)" in
+            arm64) rust_arch=aarch64; target=darwin-arm64 ;;
+            x86_64) rust_arch=x86_64; target=darwin-x64 ;;
+            *) echo "Unsupported macOS runner architecture" >&2; exit 1 ;;
+          esac
+          sha256=$(grep -A3 "\"$rust_arch\"," crates/escape-engine-acp/src/opencode.rs | head -n4 | tail -n1 | tr -d ' ",')
+          test "${#sha256}" = 64
+          archive="$RUNNER_TEMP/opencode.zip"
+          curl --fail --location --retry 3 --connect-timeout 10 --max-time 180 --output "$archive" "https://github.com/anomalyco/opencode/releases/download/v$opencode_version/opencode-$target.zip"
+          printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/harness-programs"
+          unzip -q "$archive" -d "$RUNNER_TEMP/harness-programs"
+          chmod +x "$RUNNER_TEMP/harness-programs/opencode"
+          echo "$RUNNER_TEMP/harness-programs" >> "$GITHUB_PATH"
+
       - name: cargo test
         run: cargo test --workspace --no-fail-fast

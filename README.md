@@ -10,7 +10,9 @@ This workspace builds and tests without a desktop checkout or desktop lockfile.
 ## Requirements
 
 On macOS: stable Rust, Git and Python 3.11+. Bun is needed only for the Claude bridge and TypeScript tooling.
-Agent contracts use installed CLIs; unavailable CLIs can skip those tests unless `ESCAPE_CONTRACT_REQUIRED=1` is set.
+The full workspace suite requires installed Claude Code and OpenCode programs; CI installs the versions declared in
+the engine crates before testing. Native stream tests use a local fake provider, with no paid model call. Other CLI
+contracts can skip unavailable programs unless `ESCAPE_CONTRACT_REQUIRED=1` is set.
 
 ## Verify
 
