@@ -229,6 +229,7 @@ fn another_reviewer_gets_its_model_read_only_kernel_and_shared_budget() {
     h.configure_review(
         &task,
         &ReviewConfig {
+            trigger: ReviewTrigger::Always,
             reviewer: Reviewer::Engine {
                 engine: "other".into(),
                 model: Some("claude-opus-5-5".into()),
@@ -279,6 +280,7 @@ fn codex_review_uses_the_declared_agent_and_an_offline_reviewer_never_falls_back
     h.configure_review(
         &task,
         &ReviewConfig {
+            trigger: ReviewTrigger::Always,
             reviewer: Reviewer::Agent {
                 name: "codex-review".into(),
             },
@@ -301,6 +303,13 @@ fn codex_review_uses_the_declared_agent_and_an_offline_reviewer_never_falls_back
         .to_string()
         .contains("reviewer offline"));
     h.close_task(task).unwrap();
+}
+
+#[test]
+fn the_review_runs_on_a_failed_check_by_default() {
+    assert_eq!(ReviewConfig::default().trigger, ReviewTrigger::OnFailure);
+    let config: ReviewConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(config.trigger, ReviewTrigger::OnFailure);
 }
 
 #[test]

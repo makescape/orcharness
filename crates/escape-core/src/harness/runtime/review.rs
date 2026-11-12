@@ -1,16 +1,18 @@
 //! Caller-owned review policy, persisted independently of the model conversation.
 use super::super::{Harness, HarnessError, Task};
 use super::VerificationCheck;
-use crate::engine::{Engine, EngineError, ModelChoice};
+use crate::engine::EngineError;
 use escape_store::journal::Event;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 
+/// When the reviewer runs. `OnFailure` by default: a review on every candidate cost more
+/// than the native path for the same measured success (`docs/agents/task-runtime.md`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewTrigger {
-    #[default]
     Always,
+    #[default]
     OnFailure,
     Manual,
 }
@@ -47,7 +49,7 @@ pub struct ReviewConfig {
 impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
-            trigger: ReviewTrigger::Always,
+            trigger: ReviewTrigger::OnFailure,
             reviewer: Reviewer::Inherit,
             instructions: String::new(),
             max_corrections: 2,
@@ -166,12 +168,14 @@ impl Harness {
     }
 }
 
+#[cfg(feature = "orchestration")]
 pub(super) fn connect(
     task: &Task,
-    parent: &dyn Engine,
+    parent: &dyn crate::engine::Engine,
     config: &ReviewConfig,
     instructions: &str,
-) -> Result<(Box<dyn Engine>, Value), EngineError> {
+) -> Result<(Box<dyn crate::engine::Engine>, serde_json::Value), EngineError> {
+    use crate::engine::ModelChoice;
     if matches!(config.reviewer, Reviewer::Inherit) {
         return Ok((
             parent.auxiliary(instructions)?,

@@ -7,6 +7,8 @@
 //! - [`engine_exit`]: how an engine's process ended, and the restarts allowed for it
 //! - [`engine_env`]: the variables of escape's environment an engine process never gets
 //! - [`engine_tools`]: the tools beside `run_code`: `delegate` and the worker tools
+//! - [`engine_program`]: which version of an engine's program escape runs
+//! - [`semver`]: stable versions and the version ranges of the compatibility manifest
 //! - [`permissions`]: policy, cards, approver
 //! - [`taint`]: a task that may hold a secret, and the requests that leave the machine
 //! - [`secret_values`]: the values of the task's secret files, masked in every form
@@ -19,9 +21,11 @@
 //! Concrete engines live in `escape-engine-*` and depend on this crate, never
 //! the other way round. The crate does not depend on Tauri.
 pub mod analysis;
+pub mod compat;
 pub mod engine;
 pub mod engine_env;
 pub mod engine_exit;
+pub mod engine_program;
 pub mod engine_tools;
 pub mod flags;
 pub mod harness;
@@ -29,6 +33,7 @@ pub mod image;
 pub mod mcp;
 pub mod permissions;
 pub mod secret_values;
+pub mod semver;
 pub mod taint;
 pub mod usage;
 

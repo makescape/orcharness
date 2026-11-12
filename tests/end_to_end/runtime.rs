@@ -1,7 +1,9 @@
 //! Common loop with scripted inference and the real isolated Python kernels.
 use crate::support::{harness, python, repo, tempdir, Collect};
 use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use escape_harness::harness::{CompletionStatus, RuntimeOptions, VerificationCheck};
+use escape_harness::harness::{
+    CompletionStatus, ReviewConfig, ReviewTrigger, RuntimeOptions, VerificationCheck,
+};
 use escape_harness::permissions::{Decision, StaticApprover};
 use std::sync::{Arc, Mutex};
 #[path = "runtime_review.rs"]
@@ -14,6 +16,8 @@ struct Runtime {
     session: Option<String>,
     drop_result: bool,
     review_write: bool,
+    /// Cells the reviewer runs before its report.
+    review_cells: Vec<String>,
 }
 impl Runtime {
     fn new(review: &str, cells: &[&str]) -> Self {
@@ -24,6 +28,7 @@ impl Runtime {
             session: None,
             drop_result: false,
             review_write: false,
+            review_cells: Vec::new(),
         }
     }
 }
@@ -66,9 +71,75 @@ impl Engine for Runtime {
         if self.review_write {
             steps.push(EngineStep::UseTool{id:"review-write".into(),name:"run_code".into(),input:serde_json::json!({"code":"from pathlib import Path\nPath('reviewer-write.txt').write_text('forbidden')"})});
         }
+        for (index, code) in self.review_cells.iter().enumerate() {
+            steps.push(EngineStep::UseTool {
+                id: format!("review-cell-{index}"),
+                name: "run_code".into(),
+                input: serde_json::json!({ "code": code }),
+            });
+        }
         steps.push(EngineStep::Say { text: report });
         Ok(Box::new(ScriptedEngine::new(steps)))
     }
+}
+
+/// A review on every candidate, which is not the default (`on_failure`).
+fn review_always(h: &escape_harness::Harness, t: &escape_harness::Task) {
+    h.configure_review(
+        t,
+        &ReviewConfig {
+            trigger: ReviewTrigger::Always,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn by_default_verification_reviews_only_when_a_check_fails() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h.create_task(&repo, "runtime-default", "HEAD").unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    h.set_verification_checks(
+        &t,
+        &[VerificationCheck {
+            name: "explicit assertion".into(),
+            code: "1 + 1 == 2".into(),
+        }],
+    )
+    .unwrap();
+    let mut e = Runtime::new(r#"{"status":"needs_work","summary":"never asked"}"#, &[]);
+    assert_eq!(
+        h.run_turn(&mut t, "Work", &mut e).unwrap().completion,
+        Some(CompletionStatus::Unverified),
+        "passing checks and no review: not verified, and no correction"
+    );
+    assert_eq!(e.calls.lock().unwrap().len(), 1);
+    let events = h.journal().task_events(&t.id).unwrap();
+    let finished = events
+        .iter()
+        .find(|e| e.kind == "verification.finished")
+        .unwrap();
+    assert_eq!(finished.payload["reviewed"], false);
+    assert_eq!(finished.payload["trigger"], "on_failure");
+    assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
+    h.close_task(t).unwrap();
 }
 
 #[test]
@@ -92,6 +163,7 @@ fn independent_review_without_declared_checks_does_not_claim_verified() {
         },
     )
     .unwrap();
+    review_always(&h, &t);
     let mut e = Runtime::new(r#"{"status":"ready","summary":"inspected"}"#, &[]);
     assert_eq!(
         h.run_turn(&mut t, "Review work", &mut e)
@@ -141,6 +213,7 @@ fn no_progress_stops_corrections_and_preserves_the_checkpoint() {
         },
     )
     .unwrap();
+    review_always(&h, &t);
     let mut e = Runtime::new(
         r#"{"status":"needs_work","summary":"missing requirement"}"#,
         &[],
@@ -207,6 +280,7 @@ fn a_changing_candidate_still_stops_after_two_corrections() {
         },
     )
     .unwrap();
+    review_always(&h, &t);
     let mut e=Runtime::new(r#"{"status":"needs_work","summary":"requirement still missing"}"#,&["from pathlib import Path\np=Path('progress.txt')\np.write_text(str(int(p.read_text()) + 1) if p.exists() else '1')"]);
     let summary = h
         .run_turn(&mut t, "Complete the requirement", &mut e)
@@ -285,6 +359,7 @@ fn the_reviewer_cannot_write_even_when_the_task_approver_allows_tools() {
         },
     )
     .unwrap();
+    review_always(&h, &t);
     let mut engine = Runtime::new(r#"{"status":"ready","summary":"no change"}"#, &[]);
     engine.review_write = true;
     h.run_turn(&mut t, "Review only", &mut engine).unwrap();
@@ -293,5 +368,278 @@ fn the_reviewer_cannot_write_even_when_the_task_approver_allows_tools() {
     assert!(events
         .iter()
         .any(|e| e.kind == "runtime.auxiliary_result" && e.payload["output"]["status"] != "ok"));
+    h.close_task(t).unwrap();
+}
+
+/// The bench build in its container (`--features tbench`, `ESCAPE_SANDBOX=container`,
+/// Linux): the reviewer's kernel is the one child confined there, by Landlock
+/// without namespaces. The path does not exist elsewhere (macOS, a product build).
+#[track_caller]
+fn bench_container_or_skip() -> bool {
+    use escape_harness::sandbox;
+    if sandbox::backend() != Some(sandbox::CONTAINER) {
+        sandbox::testing::skip(format_args!(
+            "teste le relecteur confiné du conteneur du banc (binaire `tbench`, \
+             ESCAPE_SANDBOX=container, Linux) ; backend ici : {}",
+            sandbox::backend().unwrap_or("aucun")
+        ));
+        return false;
+    }
+    true
+}
+
+/// Set in the child of the fail-closed test, run alone with a launcher that cannot confine.
+const BROKEN_LAUNCHER_CHILD: &str = "ESCAPE_TEST_BROKEN_LAUNCHER";
+
+/// What the reviewer's cell tries on the task, by relative and absolute path, in
+/// its process and in a child: printed as `name=errno` lines.
+const REVIEWER_PROBE: &str = r#"import errno, os, subprocess
+T = os.getcwd()
+def attempt(f):
+    try:
+        f()
+        return 'ok'
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e))
+def child(command):
+    if subprocess.run(['/bin/sh', '-c', command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        raise OSError(errno.EPERM, command)
+r = {
+    'read': attempt(lambda: open('data.csv').read()),
+    'append': attempt(lambda: open('data.csv', 'a')),
+    'abs_write': attempt(lambda: open(os.path.join(T, 'data.csv'), 'w')),
+    'create': attempt(lambda: open('reviewer-write.txt', 'w')),
+    'unlink': attempt(lambda: os.unlink('data.csv')),
+    'rename': attempt(lambda: os.rename('data.csv', 'moved.csv')),
+    'chmod': attempt(lambda: os.chmod('data.csv', 0o600)),
+    'utime': attempt(lambda: os.utime('data.csv', (0, 0))),
+    'child_write': attempt(lambda: child('echo x >> data.csv')),
+    'scratch': attempt(lambda: open(os.path.join(os.environ['HOME'], 'notes.txt'), 'w').write('ok')),
+}
+print(' '.join(f'{k}={v}' for k, v in sorted(r.items())))
+"#;
+
+#[test]
+fn in_the_bench_container_the_reviewer_runs_confined_and_cannot_write() {
+    if !bench_container_or_skip() || std::env::var_os(BROKEN_LAUNCHER_CHILD).is_some() {
+        return;
+    }
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h.create_task(&repo, "runtime-container", "HEAD").unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    review_always(&h, &t);
+    let data = t.worktree.path.join("data.csv");
+    let before = (
+        std::fs::read(&data).unwrap(),
+        std::fs::metadata(&data).unwrap().permissions(),
+        std::fs::metadata(&data).unwrap().modified().unwrap(),
+    );
+    let mut engine = Runtime::new(r#"{"status":"ready","summary":"no change"}"#, &[]);
+    engine.review_cells = vec![REVIEWER_PROBE.into()];
+    h.run_turn(&mut t, "Review only", &mut engine).unwrap();
+    let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "runtime.auxiliary_started" && e.payload["role"] == "review"));
+    let output = events
+        .iter()
+        .find(|e| e.kind == "runtime.auxiliary_result")
+        .map(|e| {
+            e.payload["output"]["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .unwrap();
+    println!("{output}");
+    for allowed in ["read=ok", "scratch=ok"] {
+        assert!(output.contains(allowed), "{allowed}: {output}");
+    }
+    for denied in [
+        "append=EACCES",
+        "abs_write=EACCES",
+        "create=EACCES",
+        "unlink=EACCES",
+        "rename=EACCES",
+        "chmod=EPERM",
+        "utime=EPERM",
+        "child_write=EPERM",
+    ] {
+        assert!(output.contains(denied), "{denied}: {output}");
+    }
+    let after = (
+        std::fs::read(&data).unwrap(),
+        std::fs::metadata(&data).unwrap().permissions(),
+        std::fs::metadata(&data).unwrap().modified().unwrap(),
+    );
+    assert_eq!(after, before);
+    assert!(!t.worktree.path.join("reviewer-write.txt").exists());
+    h.close_task(t).unwrap();
+}
+
+/// Fail closed: when the read-only kernel cannot be confined, the review is refused
+/// before its engine or kernel starts, and nothing of the task changes. Run in a
+/// child of its own: the confinement is probed once per process.
+#[test]
+fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
+    if !bench_container_or_skip() {
+        return;
+    }
+    if std::env::var_os(BROKEN_LAUNCHER_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused",
+                "--nocapture",
+            ])
+            .env(BROKEN_LAUNCHER_CHILD, "1")
+            .env("ESCAPE_SANDBOX_LAUNCHER", "/bin/false")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // The child's record, refusal included, shown with --nocapture.
+        println!("{stdout}");
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h.create_task(&repo, "runtime-refused", "HEAD").unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    review_always(&h, &t);
+    let mut engine = Runtime::new(r#"{"status":"ready","summary":"never"}"#, &[]);
+    engine.review_write = true;
+    let error = h
+        .run_turn(&mut t, "Review only", &mut engine)
+        .unwrap_err()
+        .to_string();
+    println!("{error}");
+    assert!(
+        error.contains("exigent un kernel réellement isolé en lecture seule"),
+        "{error}"
+    );
+    assert!(error.contains("refusé"), "{error}");
+    let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| e.kind.starts_with("runtime.auxiliary")));
+    assert!(!t.worktree.path.join("reviewer-write.txt").exists());
+}
+
+/// Set in the child of the credential test, run alone with fake Claude credentials.
+const CREDENTIALS_CHILD: &str = "ESCAPE_TEST_CLAUDE_CREDENTIALS";
+
+/// What a review cell sees of the Claude credentials: their names and how many values
+/// carry the fake marker.
+const CREDENTIAL_PROBE: &str = r#"import os
+names = sorted(n for n in os.environ if n.upper().startswith(('ANTHROPIC', 'CLAUDE')))
+values = sum(1 for v in os.environ.values() if 'FAKE-' in v)
+print('credential_names=[%s] credential_values=%d' % (','.join(names), values))
+"#;
+
+/// The bench CLI removes the Claude credential from its own environment before any
+/// kernel starts (`take_api_key`, `take_oauth_token`); a reviewer started later, whose
+/// kernel is confined in the container, also drops every engine variable itself. So a
+/// credential still in the harness process never reaches a review cell. Run in a child
+/// whose environment holds fake values of both kinds.
+#[test]
+fn in_the_bench_container_the_reviewer_kernel_never_sees_a_claude_credential() {
+    if !bench_container_or_skip() || std::env::var_os(BROKEN_LAUNCHER_CHILD).is_some() {
+        return;
+    }
+    if std::env::var_os(CREDENTIALS_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::in_the_bench_container_the_reviewer_kernel_never_sees_a_claude_credential",
+                "--nocapture",
+            ])
+            .env(CREDENTIALS_CHILD, "1")
+            .env("ANTHROPIC_API_KEY", "sk-ant-api03-FAKE-KEY")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-FAKE-TOKEN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        println!("{stdout}");
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+    if python().is_none() {
+        return;
+    }
+    // The child's own environment does hold them: the probe below would see them unwrapped.
+    assert!(std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some());
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h.create_task(&repo, "runtime-credentials", "HEAD").unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    review_always(&h, &t);
+    let mut engine = Runtime::new(r#"{"status":"ready","summary":"no change"}"#, &[]);
+    engine.review_cells = vec![CREDENTIAL_PROBE.into()];
+    h.run_turn(&mut t, "Review only", &mut engine).unwrap();
+    let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "runtime.auxiliary_started" && e.payload["role"] == "review"));
+    let output = events
+        .iter()
+        .find(|e| e.kind == "runtime.auxiliary_result")
+        .map(|e| {
+            e.payload["output"]["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .unwrap();
+    println!("{output}");
+    assert!(
+        output.contains("credential_names=[] credential_values=0"),
+        "{output}"
+    );
     h.close_task(t).unwrap();
 }

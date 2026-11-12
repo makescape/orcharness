@@ -149,6 +149,7 @@ impl Places {
 
     /// Takes a place over the limit: a coordinator back from `wait` after an
     /// interruption ends its turn rather than wait again.
+    #[cfg(feature = "orchestration")]
     fn force_take(&self, engine: &str, task: &str) {
         self.lock().held.push((engine.to_owned(), task.to_owned()));
     }
@@ -267,12 +268,14 @@ impl Harness {
 
     /// Lends the place of `task`'s turn while it waits for its workers, which may need
     /// it; `None` when it holds none. Taken back by [`Self::take_back_place`].
+    #[cfg(feature = "orchestration")]
     pub(super) fn lend_place(&self, task: &Task) -> Option<String> {
         self.places.give_back(&task.id)
     }
 
     /// Back in line for the place lent; interrupted, it takes it over the limit
     /// rather than wait: its turn then ends.
+    #[cfg(feature = "orchestration")]
     pub(super) fn take_back_place(&self, task: &Task, engine: Option<String>) {
         let Some(engine) = engine else { return };
         if !self.places.wait_take(&engine, &task.id, &task.agents_stop) {

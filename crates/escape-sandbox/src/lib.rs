@@ -9,6 +9,9 @@
 //! SSH host whose kernel cannot confine, where `escape-server` falls back to
 //! `ESCAPE_SANDBOX=host` (see [`HOST`], feature `host`): children run with the
 //! rights of the user's account. With Landlock there, `escape-server` keeps it.
+//! In the bench container, the read-only kernel of an auxiliary session is the
+//! one child still confined ([`container_read_only_command`], Linux, feature
+//! `container`): Landlock and seccomp without namespaces, or refused.
 //! Callers check [`require`] before spawning any process, engines included:
 //! a refused sandbox starts nothing. `ESCAPE_SANDBOX=none` refuses on every
 //! platform, to check exactly that.
@@ -21,8 +24,9 @@ pub mod testing;
 #[cfg(feature = "host")]
 pub use backend::settle_server_backend;
 pub use backend::{
-    backend, command, host_reason, require, unsupported_reason, unwrapped, APPCONTAINER, CONTAINER,
-    CONTAINER_BUILD, HOST, HOST_BUILD, LANDLOCK, NONE, SANDBOX_ENV,
+    backend, command, container_read_only, container_read_only_command, host_reason, require,
+    unsupported_reason, unwrapped, APPCONTAINER, CONTAINER, CONTAINER_BUILD, HOST, HOST_BUILD,
+    LANDLOCK, NONE, SANDBOX_ENV,
 };
 pub use seatbelt::{engine_home_paths, seatbelt_policy};
 

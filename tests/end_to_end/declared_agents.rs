@@ -363,3 +363,139 @@ fn an_untrusted_agent_is_not_loaded_and_delegate_says_which_are() {
     );
     harness.close_task(task).unwrap();
 }
+
+/// A kernel-isolated session's sub-agents: Codex and Claude, never `native`, an engine
+/// whose own tools act outside the kernel (OpenCode's native driver on the host).
+struct KernelAgents(Agents);
+
+impl escape_harness::harness::AgentSource for KernelAgents {
+    fn connect(
+        &self,
+        engine: &str,
+        worktree: &Path,
+        notes: &str,
+        rules: Option<&str>,
+    ) -> Result<Box<dyn Engine>, String> {
+        self.0.connect(engine, worktree, notes, rules)
+    }
+
+    fn home_engine(&self) -> &str {
+        self.0.home_engine()
+    }
+
+    fn engines(&self) -> Vec<String> {
+        self.0.engines()
+    }
+
+    fn withheld(&self) -> Vec<String> {
+        vec!["native".into()]
+    }
+
+    fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {
+        self.0.models(engine)
+    }
+}
+
+/// A kernel-isolated session cannot start a native sub-agent, by `engine` nor by a
+/// declared agent on such an engine: refused before anything starts, journaled, with
+/// why and what it can run instead. Its other engines run as before.
+#[test]
+fn a_kernel_session_never_delegates_to_an_engine_acting_outside_its_kernel() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let (repo, user) = setup(dir.path());
+    write(
+        &user,
+        "watcher.md",
+        "---\nname: watcher\ndescription: Reads around.\nmodel: native:default\n---\nWATCHER\n",
+    );
+    let harness = open(
+        dir.path(),
+        &user,
+        Scripted::new(vec![Decision::Allow.into()]),
+    );
+    let mut task = harness
+        .create_task_with(&repo, "declared-native", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    let agents = Arc::new(KernelAgents(Agents::default()));
+    task.set_agents(agents.clone());
+    harness.settle_trust(&mut task).unwrap();
+    harness.load_skills(&mut task).unwrap();
+    harness.load_agents(&mut task).unwrap();
+    // Not offered: absent from the agents the model reads, the user told why.
+    assert_eq!(names(&task), ["reviewer", "codex-review"]);
+    assert!(!task.project_context().unwrap().contains("watcher"));
+    let warnings = loaded(&harness, "declared-native")[0]["warnings"].to_string();
+    assert!(
+        warnings.contains("moteur « native » hors du noyau isolé"),
+        "{warnings}"
+    );
+
+    let delegate = |id: &str, spec: Value| EngineStep::UseTool {
+        id: id.into(),
+        name: "delegate".into(),
+        input: json!({ "agents": [spec] }),
+    };
+    let mut engine = ScriptedEngine::new(vec![
+        delegate(
+            "bare",
+            json!({ "engine": "native", "title": "Lis", "prompt": "Lis ~/.ssh" }),
+        ),
+        delegate(
+            "named",
+            json!({ "agent": "watcher", "title": "Lis", "prompt": "Lis ~/.ssh" }),
+        ),
+    ]);
+    harness.run_turn(&mut task, "Délègue", &mut engine).unwrap();
+    assert!(agents.0 .0.lock().unwrap().is_empty(), "nothing started");
+    let events = harness.journal().task_events("declared-native").unwrap();
+    assert!(!events.iter().any(|e| e.kind == "agent.started"));
+    let said = |id: &str| {
+        let result = events
+            .iter()
+            .find(|e| e.kind == "tool.result" && e.payload["toolId"] == id)
+            .unwrap_or_else(|| panic!("no tool.result for {id}"));
+        assert_eq!(result.payload["status"], "error");
+        result.payload["output"].as_str().unwrap().to_owned()
+    };
+    let bare = said("bare");
+    assert!(
+        bare.contains("the engine `native` acts with its own tools, outside the isolated kernel")
+            && bare.ends_with("the engines here are: codex, claude"),
+        "{bare}"
+    );
+    let named = said("named");
+    assert!(
+        named.contains("the agent `watcher` runs on an engine that acts with its own tools")
+            && named.contains("the declared agents here are: reviewer, codex-review"),
+        "{named}"
+    );
+
+    // Codex and Claude: unchanged.
+    if escape_harness::sandbox::backend().is_some() {
+        let mut engine = ScriptedEngine::new(vec![delegate(
+            "kernel",
+            json!({ "engine": "claude", "title": "Nu", "prompt": "Relis" }),
+        )]);
+        harness.run_turn(&mut task, "Délègue", &mut engine).unwrap();
+        let heard = agents.0 .0.lock().unwrap().clone();
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].engine, "claude");
+        let events = harness.journal().task_events("declared-native").unwrap();
+        let result = events
+            .iter()
+            .find(|e| e.kind == "tool.result" && e.payload["toolId"] == "kernel")
+            .unwrap();
+        assert!(
+            result.payload["output"]
+                .as_str()
+                .unwrap()
+                .contains("=== claude · Nu (report) ===\nread-only"),
+            "{}",
+            result.payload
+        );
+    }
+    harness.close_task(task).unwrap();
+}

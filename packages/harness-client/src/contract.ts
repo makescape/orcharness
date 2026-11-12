@@ -38,6 +38,13 @@ export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown
 export type TaskState = "starting" | "running" | "idle" | "failed" | "closed";
 
 /**
+ * Where the model of a session acts, and so which of escape's guarantees hold for it.
+ * The host derives it from the engine's registry entry alone, and refuses an engine
+ * whose tools are not where its entry says.
+ */
+export type Isolation = "kernel" | "native";
+
+/**
  * State of a task as the window lists it after a reload.
  */
 export type TaskView = { taskId: string, repo: string, engine: string,
@@ -48,7 +55,12 @@ account?: string,
 /**
  * The provider instance it runs on (`providers`), from its engine and account.
  */
-instance: string, state: TaskState, error: string | null, };
+instance: string,
+/**
+ * Where its model acts. Absent from an older server: a client never reads its
+ * absence as `kernel`, and claims no kernel, sandbox or taint protection then.
+ */
+isolation?: Isolation, state: TaskState, error: string | null, };
 
 /**
  * A task forked from a checkpoint of another (DEV-ESC-81), closed until its first message.

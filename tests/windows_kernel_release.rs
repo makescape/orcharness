@@ -45,6 +45,7 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
         tool_dirs: vec![],
         sandboxed: true,
         read_only: false,
+        confined_in_container: false,
         exec_timeout: Duration::from_secs(30),
         interrupt_grace: Duration::from_millis(500),
         startup_timeout: Duration::from_secs(30),

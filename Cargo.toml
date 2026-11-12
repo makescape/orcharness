@@ -17,7 +17,9 @@ base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 escape-api = { path = "crates/escape-api" }
 escape-bench = { path = "crates/escape-bench" }
-escape-core = { path = "crates/escape-core" }
+# Without its default `orchestration`: a crate that needs workers, plans or the review
+# loop enables it (escape-host, the CLI); the others build against the core alone.
+escape-core = { path = "crates/escape-core", default-features = false }
 escape-engine-acp = { path = "crates/escape-engine-acp" }
 escape-engine-claude = { path = "crates/escape-engine-claude" }
 escape-engine-codex = { path = "crates/escape-engine-codex" }
@@ -73,9 +75,13 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+default = ["orchestration"]
+# Workers, orchestration plans and the experimental review loop (escape-core).
+orchestration = ["escape-core/orchestration"]
 # Bench binary only (Terminal-Bench, Linux musl): compiles in the `container` sandbox
-# mode (ESCAPE_SANDBOX=container, `run --in-place`). Never in a build for the user.
-tbench = ["escape-sandbox/container"]
+# mode (ESCAPE_SANDBOX=container, `run --in-place`) and the operator's Claude Code OAuth
+# token (`--claude-oauth-token-env`). Never in a build for the user.
+tbench = ["escape-sandbox/container", "escape-engine-claude/tbench"]
 
 [dependencies]
 escape-api.workspace = true

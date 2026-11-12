@@ -2,8 +2,9 @@
 //! `run_code`, declared as a dynamic tool; each call becomes a harness
 //! `UseTool` and its result is sent back as the dynamic tool response.
 //! Any other approval Codex asks for is declined: fail closed. In escape mode
-//! the Codex version is pinned and the tool list sent to the model is checked
-//! (`tools`) before any tool call is honored.
+//! the Codex version must be the one chosen (`CodexConfig::accepted_versions`) and
+//! the tool list sent to the model is checked (`tools`) before any tool call is
+//! honored, on every thread, whether its version was validated or not.
 use super::client::{AppServer, Message};
 use super::tools::ToolSet;
 use super::{auth, CodexConfig, Mode, CODEX_VERSION};

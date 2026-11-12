@@ -142,3 +142,14 @@ pub fn run(
     report.report_error = written.err().map(|e| e.to_string());
     Ok(report)
 }
+
+/// Once the workers of `report`'s task are stopped and closed (`--workers`): what each
+/// one spent joins the run's metrics, which otherwise read the coordinator's journal
+/// only. `report.md`, written before, keeps the coordinator's figures.
+pub fn add_workers(harness: &Harness, report: &mut RunReport) -> Result<(), UseCaseError> {
+    for worker in harness.workers_of(&report.task_id)? {
+        let events = harness.journal().events(&worker.task, 0, u32::MAX)?;
+        report.metrics.add_worker(&metrics(&events, 0.0));
+    }
+    Ok(())
+}

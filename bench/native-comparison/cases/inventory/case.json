@@ -1,0 +1,38 @@
+{
+  "title": "Inventory: atomic batches and exact valuation",
+  "goal": "Implement a small domain module; assess visible tests and independent malformed-input/atomicity acceptance tests.",
+  "turns": [
+    "Implement apply_batch and summarize in inventory.py following README.md exactly. Keep README.md and test_inventory.py unchanged. Add useful boundary tests in test_extra.py and run all tests. Use only the Python standard library. Keep the final answer concise."
+  ],
+  "verification": [
+    {
+      "name": "Visible unit tests",
+      "code": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    }
+  ],
+  "checks": [
+    {
+      "label": "Visible unit tests pass",
+      "cell": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    },
+    {
+      "label": "Hidden atomicity and validation tests pass",
+      "cell": "import os, sys, unittest, io\nsys.path.insert(0, os.getcwd())\nnamespace = {'__name__': 'acceptance'}\nexec(compile(open('{case}/oracle.py').read(), 'oracle.py', 'exec'), namespace)\nsuite = unittest.defaultTestLoader.loadTestsFromTestCase(namespace['HiddenInventoryTest'])\nstream = io.StringIO()\nresult = unittest.TextTestRunner(stream=stream).run(suite)\nprint(stream.getvalue())\nresult.wasSuccessful()"
+    },
+    {
+      "label": "Original tests unchanged",
+      "unchanged": "test_inventory.py"
+    },
+    {
+      "label": "Contract unchanged",
+      "unchanged": "README.md"
+    },
+    {
+      "label": "Only requested files changed",
+      "onlyChanged": [
+        "inventory.py",
+        "test_extra.py"
+      ]
+    }
+  ]
+}

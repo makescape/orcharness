@@ -37,4 +37,4 @@ pub use report::{
     bench_markdown, bench_record, bench_verdict, cases_verdict, markdown, CheckResult, RunReport,
     TurnRecord, Verdict,
 };
-pub use runner::{run, EngineFactory};
+pub use runner::{add_workers, run, EngineFactory};

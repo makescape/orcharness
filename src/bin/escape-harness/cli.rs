@@ -1,10 +1,13 @@
 //! Command-line options and what they resolve to (data directory, engine
 //! configurations, windows, sockets).
 use crate::engines::{EngineKind, ALL_ENGINES};
+use escape_core::compat::Offline;
+use escape_core::engine_env::{SecretEnv, SecretValue};
+use escape_harness::acp::AcpConfig;
 use escape_harness::analysis;
 use escape_harness::claude::accounts::AccountId;
 use escape_harness::claude::{CacheTtl, ClaudeConfig};
-use escape_harness::codex::{CodexConfig, EngineSandbox};
+use escape_harness::codex::{CodexConfig, EngineSandbox, ProgramChoice};
 use escape_harness::flags::{self, Flags};
 use escape_harness::harness::Budget;
 use escape_harness::kernel::Cap;
@@ -14,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     pub yes: bool,
     pub grant: Option<Scope>,
@@ -36,6 +39,23 @@ pub struct Options {
     /// Turns that run at once per engine (registry id), the others in line.
     pub max_agents: BTreeMap<String, usize>,
     pub in_place: bool,
+    /// `--workers`: the coordinating task of `run`, `usecase` and `bench` gets
+    /// `spawn_task`, `plan_tasks`, `wait` and `result` (benchmark enablement, off by default).
+    pub workers: bool,
+    /// `--claude-api-key-env`: the variable of this process holding the API key
+    /// claude@escape runs on. Bench binary only (`tbench`): the default CLI never
+    /// takes a key from its environment.
+    pub claude_api_key_env: Option<String>,
+    /// Its value, taken once at start ([`Options::take_api_key`]).
+    pub claude_api_key: Option<SecretValue>,
+    /// `--claude-oauth-token-env`: the variable of this process holding the Claude Code
+    /// OAuth token (the operator's `claude setup-token`) claude@escape runs on instead
+    /// of an API key. Bench binary only (`tbench`): the default CLI refuses the option
+    /// and has no code that reads such a token.
+    pub claude_oauth_token_env: Option<String>,
+    /// Its value, taken once at start ([`Options::take_oauth_token`]).
+    #[cfg(feature = "tbench")]
+    pub claude_oauth_token: Option<SecretValue>,
     pub cases: Option<PathBuf>,
     pub engine: Option<String>,
     pub engines: Option<String>,
@@ -65,8 +85,12 @@ pub struct Options {
 }
 
 pub fn parse() -> Result<Options, String> {
+    parse_from(std::env::args().skip(1))
+}
+
+/// [`parse`] of these arguments (the program's name left out).
+fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options::default();
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
             args.next()
@@ -165,6 +189,13 @@ pub fn parse() -> Result<Options, String> {
             }
             "--max-agents" => options.max_agents = max_agents(&value("--max-agents")?)?,
             "--in-place" => options.in_place = true,
+            "--workers" => options.workers = true,
+            "--claude-api-key-env" => {
+                options.claude_api_key_env = Some(value("--claude-api-key-env")?)
+            }
+            "--claude-oauth-token-env" => {
+                options.claude_oauth_token_env = Some(value("--claude-oauth-token-env")?)
+            }
             "--cases" => options.cases = Some(value("--cases")?.into()),
             "--engine" => options.engine = Some(value("--engine")?),
             "--engines" => options.engines = Some(value("--engines")?),
@@ -195,7 +226,29 @@ pub fn parse() -> Result<Options, String> {
     if options.grant.is_some() && !options.yes {
         return Err("--grant ne sert qu'avec --yes (sinon, répondre t ou T à la carte)".into());
     }
+    options.check_bench_options()?;
+    options.take_api_key()?;
+    #[cfg(feature = "tbench")]
+    options.take_oauth_token()?;
     Ok(options)
+}
+
+/// What `claude setup-token` prints: a Claude Code OAuth token, never an API key.
+const OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
+
+/// A variable name for `--claude-api-key-env` and `--claude-oauth-token-env`.
+fn check_variable_name(option: &str, name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "{option} attend un nom de variable (A-Z, 0-9, _), pas {name}"
+        ))
+    }
 }
 
 /// Reasoning efforts Codex accepts for `model_reasoning_effort`.
@@ -225,6 +278,18 @@ fn max_agents(text: &str) -> Result<BTreeMap<String, usize>, String> {
         return Err("--max-agents attend moteur=nombre, ex. codex=2,claude=3".into());
     }
     Ok(limits)
+}
+
+/// The contract digest of each engine whose program the CLI weighs, the one escape-host's
+/// registry declares: a local result is matched against it, and one of an engine without a
+/// digest here validates nothing.
+fn contract_digest(engine: &str) -> Option<String> {
+    match engine {
+        "codex" => Some(escape_harness::codex::CONTRACT.digest()),
+        "claude" => Some(escape_harness::claude::CONTRACT.digest()),
+        "opencode" => Some(escape_harness::acp::opencode::CONTRACT.digest()),
+        _ => None,
+    }
 }
 
 fn positive(text: &str, name: &str) -> Result<u64, String> {
@@ -272,24 +337,64 @@ impl Options {
     }
 
     pub fn codex(&self) -> Result<CodexConfig, String> {
-        let mut config = CodexConfig::isolated(&self.data_dir());
-        if let Some(home) = &self.codex_home {
-            config.codex_home = home.clone();
-            // An existing home keeps its own credential store unless told otherwise.
-            config.credentials_store = None;
+        self.codex_program().map(|(config, ..)| config)
+    }
+
+    /// The compatibility manifest the app would use with the data directory of `--data`,
+    /// read offline (`escape_core::compat::offline`): the cache escape-host keeps there,
+    /// which restricts the embedded manifest and never widens it, and this machine's local
+    /// contract results. Without `--data`, the embedded manifest alone, as before. What it
+    /// ignored (a damaged cache…) is said on stderr, once.
+    pub fn compat(&self) -> Offline {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let offline = escape_core::compat::offline(self.data.as_deref(), contract_digest);
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        for ignored in &offline.ignored {
+            if !said.contains(ignored) {
+                eprintln!("[escape] {ignored}");
+                said.push(ignored.clone());
+            }
         }
+        offline
+    }
+
+    /// [`Self::codex`], the program chosen for it and the manifest it was weighed with: the
+    /// machine's latest Codex when escape runs its version (`CodexConfig::on_machine`, the
+    /// rule of the app, with [`Self::compat`]).
+    pub fn codex_program(&self) -> Result<(CodexConfig, ProgramChoice, Offline), String> {
         if let Some(store) = &self.credentials {
             if !["keyring", "file", "auto"].contains(&store.as_str()) {
                 return Err(format!(
                     "--credentials : keyring, file ou auto, pas {store}"
                 ));
             }
+        }
+        let sandbox = self.engine_sandbox(None)?;
+        // Runs `--version` of the programs it weighs: after every check of the options.
+        let compat = self.compat();
+        let (mut config, program) = CodexConfig::on_machine(&self.data_dir(), &compat.manifest);
+        if let Some(home) = &self.codex_home {
+            config.codex_home = home.clone();
+            // An existing home keeps its own credential store unless told otherwise.
+            config.credentials_store = None;
+        }
+        if let Some(store) = &self.credentials {
             config.credentials_store = Some(store.clone());
         }
         config.model = self.model.clone();
         config.reasoning_effort = self.effort.clone();
-        config.sandbox = self.engine_sandbox(None)?;
-        Ok(config)
+        config.sandbox = sandbox;
+        Ok((config, program, compat))
+    }
+
+    /// OpenCode as the CLI and the bench run it, the program chosen for it and the manifest
+    /// it was weighed with: the machine's latest OpenCode when escape runs its version
+    /// (`opencode::on_machine`, the rule of the app, with [`Self::compat`]).
+    pub fn opencode_program(&self) -> (AcpConfig, ProgramChoice, Offline) {
+        let compat = self.compat();
+        let (config, program) =
+            escape_harness::acp::opencode::on_machine(&self.data_dir(), &compat.manifest);
+        (config, program, compat)
     }
 
     /// Flag `engine.sandbox`: the engine reads the task worktrees and `folder` (a
@@ -318,7 +423,144 @@ impl Options {
         config.refusal_fallback = self.claude_refusal_fallback;
         config.prompt_cache_ttl = self.claude_cache_ttl();
         config.sandbox = self.engine_sandbox(None)?;
+        if self.claude_api_key_env.is_some() || self.claude_oauth_token_env.is_some() {
+            config.secret_env = self.claude_secret_env()?;
+        }
         Ok(config)
+    }
+
+    /// Reads the key of `--claude-api-key-env` once, before any thread, and removes its
+    /// variable from this process: a kernel in a bench container inherits the harness's
+    /// environment, and its cells must never read the key there.
+    pub fn take_api_key(&mut self) -> Result<(), String> {
+        let Some(name) = &self.claude_api_key_env else {
+            return Ok(());
+        };
+        let value = std::env::var(name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| format!("--claude-api-key-env : variable {name} absente ou vide"))?;
+        std::env::remove_var(name);
+        if value.trim().starts_with(OAUTH_TOKEN_PREFIX) {
+            return Err(format!(
+                "--claude-api-key-env : {name} contient un jeton OAuth, pas une clé d'API"
+            ));
+        }
+        self.claude_api_key = Some(SecretValue::new(value));
+        Ok(())
+    }
+
+    /// Reads the token of `--claude-oauth-token-env` once, before any thread, and removes
+    /// its variable from this process, exactly as [`Options::take_api_key`] does.
+    #[cfg(feature = "tbench")]
+    pub fn take_oauth_token(&mut self) -> Result<(), String> {
+        let Some(name) = &self.claude_oauth_token_env else {
+            return Ok(());
+        };
+        let value = std::env::var(name)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                format!("--claude-oauth-token-env : variable {name} absente ou vide (claude setup-token)")
+            })?;
+        std::env::remove_var(name);
+        if !value.starts_with(OAUTH_TOKEN_PREFIX) {
+            return Err(format!(
+                "--claude-oauth-token-env : {name} ne contient pas un jeton de claude setup-token ({OAUTH_TOKEN_PREFIX}…)"
+            ));
+        }
+        self.claude_oauth_token = Some(SecretValue::new(value));
+        Ok(())
+    }
+
+    /// The key of `--claude-api-key-env`, kept in memory only: set last on Claude Code's
+    /// cleaned environment as [`escape_harness::claude::API_KEY_ENV`] and masked in the
+    /// task ([`crate::engines::mask_api_key`]). Never an OAuth token outside the bench
+    /// binary: the engine crate of a default build refuses any other variable. In the
+    /// bench binary, the token of `--claude-oauth-token-env` goes the same way as
+    /// `escape_harness::claude::OAUTH_TOKEN_ENV`.
+    pub fn claude_secret_env(&self) -> Result<SecretEnv, String> {
+        #[cfg(feature = "tbench")]
+        if self.claude_oauth_token_env.is_some() {
+            let token = self
+                .claude_oauth_token
+                .clone()
+                .ok_or("--claude-oauth-token-env : jeton non lu")?;
+            return Ok(SecretEnv::new(vec![(
+                escape_harness::claude::OAUTH_TOKEN_ENV.to_owned(),
+                token,
+            )]));
+        }
+        if self.claude_api_key_env.is_none() {
+            return Ok(SecretEnv::default());
+        }
+        let key = self
+            .claude_api_key
+            .clone()
+            .ok_or("--claude-api-key-env : clé non lue")?;
+        Ok(SecretEnv::new(vec![(
+            escape_harness::claude::API_KEY_ENV.to_owned(),
+            key,
+        )]))
+    }
+
+    /// Refuses the benchmark options this binary or this combination cannot honour,
+    /// before anything starts.
+    fn check_bench_options(&self) -> Result<(), String> {
+        if self.workers && !cfg!(feature = "orchestration") {
+            return Err("--workers : binaire compilé sans la fonctionnalité `orchestration` (ni travailleurs ni plans)".into());
+        }
+        if self.workers && self.in_place {
+            return Err("--workers demande un worktree git, que --in-place n'a pas : un travailleur part d'une copie du dépôt".into());
+        }
+        if let Some(name) = &self.claude_api_key_env {
+            if !cfg!(feature = "tbench") {
+                return Err("--claude-api-key-env : binaire de banc seulement (compilé avec --features tbench)".into());
+            }
+            check_variable_name("--claude-api-key-env", name)?;
+            if self.account.as_deref() == Some("cli") {
+                return Err("--claude-api-key-env ne va pas avec --account cli : une clé d'API remplace le login".into());
+            }
+        }
+        if let Some(name) = &self.claude_oauth_token_env {
+            if !cfg!(feature = "tbench") {
+                return Err("--claude-oauth-token-env : binaire de banc seulement (compilé avec --features tbench) ; escape ne prend jamais de jeton Claude".into());
+            }
+            check_variable_name("--claude-oauth-token-env", name)?;
+            if self.account.as_deref() == Some("cli") {
+                return Err("--claude-oauth-token-env ne va pas avec --account cli : le jeton remplace le login".into());
+            }
+            if self.claude_api_key_env.is_some() {
+                return Err("--claude-api-key-env et --claude-oauth-token-env s'excluent : une seule identité pour Claude Code".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// `--workers` serves the engines whose model acts through escape's tools only.
+    pub fn check_workers(&self, kinds: &[EngineKind]) -> Result<(), String> {
+        let escape = |k: &EngineKind| matches!(k, EngineKind::Escape | EngineKind::EscapeClaude);
+        if self.workers && !kinds.iter().all(escape) {
+            return Err("--workers ne sert qu'avec codex@escape ou claude@escape".into());
+        }
+        Ok(())
+    }
+
+    /// What `task.created` journals of this command beyond its flags (`runOptions`):
+    /// names only, never a value.
+    pub fn run_options(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut options = serde_json::Map::new();
+        if self.workers {
+            options.insert("workers".into(), true.into());
+        }
+        if let Some(name) = &self.claude_api_key_env {
+            options.insert("claudeApiKeyEnv".into(), name.clone().into());
+        }
+        if let Some(name) = &self.claude_oauth_token_env {
+            options.insert("claudeOauthTokenEnv".into(), name.clone().into());
+        }
+        options
     }
 
     /// claude@escape: 5-minute cache when no human answers (`--yes`): requests
@@ -376,6 +618,63 @@ impl Options {
 mod tests {
     use super::*;
 
+    /// The CLI reads the app's word offline from `--data` alone: the cache restricts, and a
+    /// local result counts when its digest is this build's adapter of the same engine.
+    #[test]
+    fn the_cli_weighs_programs_with_the_manifest_of_its_data_directory_only() {
+        use escape_core::compat::cache::{CacheFile, CACHE_FILE};
+        use escape_core::compat::validation::{platform, Validation, FILE};
+        use escape_core::compat::Status;
+        let status = |options: &Options, engine: &str, version: &str| {
+            options
+                .compat()
+                .manifest
+                .resolve(engine, engine, Some(version))
+                .status
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CacheFile {
+            checked_at_ms: 1,
+            manifest: Some(serde_json::json!({ "version": 2, "compatibility": [
+                { "engine": "codex", "escapeRange": ">=0.0.0",
+                  "ranges": [{ "range": "=0.170.0", "status": "unsupported" }] }] })),
+        };
+        std::fs::write(
+            dir.path().join(CACHE_FILE),
+            serde_json::to_vec(&cache).unwrap(),
+        )
+        .unwrap();
+        let validation = |engine: &str, version: &str, contract: String| Validation {
+            engine: engine.into(),
+            version: version.into(),
+            contract,
+            platform: platform(),
+        };
+        let opencode = || escape_harness::acp::opencode::CONTRACT.digest();
+        std::fs::write(
+            dir.path().join(FILE),
+            serde_json::to_vec(&[
+                validation("opencode", "2.2.9", opencode()),
+                // Another engine's digest: nothing.
+                validation("codex", "0.171.0", opencode()),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let given = Options {
+            data: Some(dir.path().to_path_buf()),
+            ..Options::default()
+        };
+        assert!(given.compat().cached);
+        assert_eq!(status(&given, "codex", "0.170.0"), Status::Unsupported);
+        assert_eq!(status(&given, "opencode", "2.2.9"), Status::Supported);
+        assert_eq!(status(&given, "codex", "0.171.0"), Status::Unknown);
+        // Without `--data`: the embedded manifest alone, as before.
+        let default = Options::default().compat();
+        assert!(!default.cached && default.ignored.is_empty());
+        assert_eq!(default.manifest, escape_core::compat::Manifest::embedded());
+    }
+
     #[test]
     fn escape_claude_caches_for_5_minutes_only_when_no_human_answers() {
         let mut options = Options::default();
@@ -384,5 +683,143 @@ mod tests {
         assert_eq!(options.claude_cache_ttl(), Some(CacheTtl::FiveMinutes));
         options.claude_cache_ttl = Some(CacheTtl::OneHour);
         assert_eq!(options.claude_cache_ttl(), Some(CacheTtl::OneHour));
+    }
+
+    #[test]
+    fn workers_are_refused_in_place_and_without_orchestration() {
+        let workers = Options {
+            workers: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            workers.check_bench_options().is_ok(),
+            cfg!(feature = "orchestration")
+        );
+        let in_place = Options {
+            in_place: true,
+            ..workers
+        };
+        assert!(in_place.check_bench_options().is_err());
+        assert!(Options::default().check_bench_options().is_ok());
+    }
+
+    /// The default CLI never takes a key from its environment; the bench binary takes
+    /// one by the variable's name, journaled without its value.
+    #[test]
+    fn an_api_key_variable_is_for_the_bench_binary_only() {
+        let named = |name: &str| Options {
+            claude_api_key_env: Some(name.into()),
+            ..Options::default()
+        };
+        assert_eq!(
+            named("ANTHROPIC_API_KEY").check_bench_options().is_ok(),
+            cfg!(feature = "tbench")
+        );
+        assert!(named("anthropic key").check_bench_options().is_err());
+        let cli = Options {
+            account: Some("cli".into()),
+            ..named("ANTHROPIC_API_KEY")
+        };
+        assert!(cli.check_bench_options().is_err());
+        let mut options = named("ESCAPE_TEST_KEY_ABSENT_0");
+        assert_eq!(
+            options.run_options()["claudeApiKeyEnv"],
+            "ESCAPE_TEST_KEY_ABSENT_0"
+        );
+        let error = options.take_api_key().unwrap_err();
+        assert!(error.contains("ESCAPE_TEST_KEY_ABSENT_0"), "{error}");
+        assert!(options.claude_secret_env().is_err());
+        std::env::set_var("ESCAPE_TEST_KEY_SET_0", "sk-ant-test-0123456789abcdef");
+        let mut options = named("ESCAPE_TEST_KEY_SET_0");
+        options.take_api_key().unwrap();
+        // Gone from the environment a kernel would inherit, kept in memory only.
+        assert!(std::env::var_os("ESCAPE_TEST_KEY_SET_0").is_none());
+        let secret = options.claude_secret_env().unwrap();
+        assert_eq!(secret.names(), ["ANTHROPIC_API_KEY"]);
+        assert!(!format!("{secret:?} {:?}", options.claude_api_key).contains("sk-ant"));
+        assert!(Options::default().claude_secret_env().unwrap().is_empty());
+        // An OAuth token in the key's variable is refused, its value never shown.
+        std::env::set_var("ESCAPE_TEST_KEY_SET_1", "sk-ant-oat01-FAKE");
+        let error = named("ESCAPE_TEST_KEY_SET_1").take_api_key().unwrap_err();
+        assert!(!error.contains("FAKE"), "{error}");
+        assert!(std::env::var_os("ESCAPE_TEST_KEY_SET_1").is_none());
+    }
+
+    fn token_named(name: &str) -> Options {
+        Options {
+            claude_oauth_token_env: Some(name.into()),
+            ..Options::default()
+        }
+    }
+
+    /// The product rule holds in a build for the user: the option is refused before
+    /// anything reads the variable, and no Claude Code token can come out of the options.
+    #[cfg(not(feature = "tbench"))]
+    #[test]
+    fn the_default_cli_never_takes_an_oauth_token() {
+        let error = token_named("CLAUDE_CODE_OAUTH_TOKEN")
+            .check_bench_options()
+            .unwrap_err();
+        assert!(error.contains("binaire de banc seulement"), "{error}");
+        std::env::set_var("ESCAPE_TEST_OAUTH_DEFAULT_0", "sk-ant-oat01-FAKE");
+        let args = [
+            "run",
+            "--claude-oauth-token-env",
+            "ESCAPE_TEST_OAUTH_DEFAULT_0",
+        ];
+        assert!(parse_from(args.iter().map(|a| a.to_string())).is_err());
+        // Refused before it was read: the variable is still there, untouched.
+        assert_eq!(
+            std::env::var("ESCAPE_TEST_OAUTH_DEFAULT_0").as_deref(),
+            Ok("sk-ant-oat01-FAKE")
+        );
+        std::env::remove_var("ESCAPE_TEST_OAUTH_DEFAULT_0");
+        let options = token_named("ESCAPE_TEST_OAUTH_DEFAULT_0");
+        assert!(options.claude_secret_env().unwrap().is_empty());
+    }
+
+    /// Bench binary: the token is read once, removed from the environment a kernel would
+    /// inherit, handed to Claude Code under its own name; never with a key or the CLI's login.
+    #[cfg(feature = "tbench")]
+    #[test]
+    fn the_bench_cli_takes_the_operators_oauth_token_once() {
+        assert!(token_named("CLAUDE_CODE_OAUTH_TOKEN")
+            .check_bench_options()
+            .is_ok());
+        assert!(token_named("oauth token").check_bench_options().is_err());
+        let both = Options {
+            claude_api_key_env: Some("ANTHROPIC_API_KEY".into()),
+            ..token_named("CLAUDE_CODE_OAUTH_TOKEN")
+        };
+        assert!(both.check_bench_options().is_err());
+        let cli = Options {
+            account: Some("cli".into()),
+            ..token_named("CLAUDE_CODE_OAUTH_TOKEN")
+        };
+        assert!(cli.check_bench_options().is_err());
+        let mut options = token_named("ESCAPE_TEST_OAUTH_ABSENT_0");
+        assert_eq!(
+            options.run_options()["claudeOauthTokenEnv"],
+            "ESCAPE_TEST_OAUTH_ABSENT_0"
+        );
+        assert!(options
+            .take_oauth_token()
+            .unwrap_err()
+            .contains("ESCAPE_TEST_OAUTH_ABSENT_0"));
+        assert!(options.claude_secret_env().is_err());
+        // An API key in the token's variable: refused, removed, never shown.
+        std::env::set_var("ESCAPE_TEST_OAUTH_SET_0", "sk-ant-api03-FAKE");
+        let error = token_named("ESCAPE_TEST_OAUTH_SET_0")
+            .take_oauth_token()
+            .unwrap_err();
+        assert!(!error.contains("FAKE"), "{error}");
+        assert!(std::env::var_os("ESCAPE_TEST_OAUTH_SET_0").is_none());
+        std::env::set_var("ESCAPE_TEST_OAUTH_SET_1", "sk-ant-oat01-FAKE");
+        let args = ["run", "--claude-oauth-token-env", "ESCAPE_TEST_OAUTH_SET_1"];
+        let options = parse_from(args.iter().map(|a| a.to_string())).unwrap();
+        assert!(std::env::var_os("ESCAPE_TEST_OAUTH_SET_1").is_none());
+        let secret = options.claude_secret_env().unwrap();
+        assert_eq!(secret.names(), ["CLAUDE_CODE_OAUTH_TOKEN"]);
+        assert!(!format!("{secret:?} {:?}", options.claude_oauth_token).contains("FAKE"));
     }
 }

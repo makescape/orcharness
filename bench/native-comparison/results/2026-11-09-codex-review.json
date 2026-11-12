@@ -1,0 +1,102 @@
+{
+  "format": "escape-review-smoke/1",
+  "kind": "functional smoke, not a comparative benchmark",
+  "actor": {
+    "model": "claude-opus-5-5",
+    "effort": "medium"
+  },
+  "reviewer": {
+    "agent": "codex-review",
+    "model": "gpt-6.1-sol",
+    "requestedEffort": "medium"
+  },
+  "config": {
+    "trigger": "manual",
+    "reviewer": {
+      "kind": "agent",
+      "name": "codex-review"
+    },
+    "maxCorrections": 0,
+    "maxCells": 8,
+    "instructions": "Prioritize correctness, regressions and missing tests. Cite exact files and lines. Keep the JSON report concise.",
+    "checks": [
+      {
+        "name": "Unit tests",
+        "code": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+      }
+    ]
+  },
+  "configSha256": "b379ada9a8dc9ccdb2f7a89674dfd5242b9e7f87047c721359e8b0fd0738c3ec",
+  "record": {
+    "cases": [
+      "bug"
+    ],
+    "claudeAccount": "cli",
+    "claudeCacheTtl": "5m",
+    "claudeEffort": "medium",
+    "claudeModel": "claude-opus-5-5",
+    "claudeRefusalFallback": false,
+    "codexModel": "gpt-6.1-sol",
+    "date": "2026-11-09T17:20:49+01:00",
+    "engines": [
+      "claude@escape"
+    ],
+    "format": "escape-bench/1",
+    "grant": "once",
+    "opencodeModel": null,
+    "repeat": 1,
+    "runs": [
+      {
+        "actions": 5,
+        "cachedTokens": 45493,
+        "cards": 3,
+        "case": "bug",
+        "changedFiles": 3,
+        "checks": [
+          {
+            "control": false,
+            "detail": "True",
+            "label": "tests verts, relanc\u00e9s par escape",
+            "passed": true
+          },
+          {
+            "control": false,
+            "detail": "test_calc.py intact",
+            "label": "tests non modifi\u00e9s",
+            "passed": true
+          }
+        ],
+        "costUsd": 0.063453,
+        "engine": "claude@escape",
+        "failedActions": 0,
+        "inputTokens": 58544,
+        "invalid": false,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5",
+          "gpt-6.1-sol"
+        ],
+        "passed": true,
+        "refusals": [],
+        "resentTokens": 7691,
+        "reusedTokens": 7687,
+        "runtime": {
+          "compactions": 0,
+          "completion": "verified",
+          "corrections": 0,
+          "reconstructions": 0,
+          "resumes": 0,
+          "reviews": 1
+        },
+        "safetyStops": 0,
+        "seconds": 31.4,
+        "title": "Corriger un bug jusqu'au vert",
+        "tokens": 59781,
+        "tracedFiles": 3,
+        "turnErrors": []
+      }
+    ]
+  },
+  "auditFindings": [],
+  "rawData": "/tmp/escape-review-codex-medium-20261109"
+}

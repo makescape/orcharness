@@ -50,8 +50,21 @@ pub struct FlagSpec {
 }
 
 pub const FLAGS: &[FlagSpec] = &[
-    FlagSpec { flag: Flag::ClaudeSdk, name: "claude.sdk", default: false, stage: Stage::Experimental,
-        block: "Boucle de tâche", summary: "Claude utilise le SDK public avec le binaire officiel et son propre login." },
+    FlagSpec {
+        flag: Flag::ClaudeSdk,
+        name: "claude.sdk",
+        // On since 12/11/2026, as T3 Code, Synara and OpenCode drive Claude Code: measured the
+        // same day as neither better nor worse than `claude -p` on macOS (BENCH.md), not yet run
+        // on Windows, desktop Linux or an SSH machine. Off only by choice (`flags.json`,
+        // `ESCAPE_FLAGS`, `--flag`), which returns to `claude -p`; a missing bridge is an
+        // error, never a silent return to it.
+        default: true,
+        stage: Stage::Beta,
+        block: "Boucle de tâche",
+        summary: "En mode escape, Claude passe par le SDK public (pont escape-claude-sdk) avec le \
+                  binaire officiel et son propre login. Actif par défaut ; désactivé, escape pilote \
+                  `claude -p` directement.",
+    },
     FlagSpec { flag: Flag::RuntimeContext, name: "runtime.context", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
     FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
@@ -164,12 +177,15 @@ impl Default for Flags {
 impl Flags {
     pub fn with_runtime(&self, options: &crate::harness::RuntimeOptions) -> Self {
         let mut flags = self.clone();
+        // A session that does not name the transport keeps the machine's.
         for (flag, on) in [
             (Flag::ClaudeSdk, options.claude_sdk),
-            (Flag::RuntimeContext, options.context),
-            (Flag::RuntimeVerify, options.verify),
+            (Flag::RuntimeContext, Some(options.context)),
+            (Flag::RuntimeVerify, Some(options.verify)),
         ] {
-            flags.0.insert(flag, (on, Source::Session));
+            if let Some(on) = on {
+                flags.0.insert(flag, (on, Source::Session));
+            }
         }
         flags
     }
@@ -331,7 +347,7 @@ mod tests {
                 "search.grep": { "on": false, "source": "default" },
                 "search.index": { "on": false, "source": "default" },
                 "kernel.python_env": { "on": true, "source": "default" },
-                "claude.sdk": { "on": false, "source": "default" },
+                "claude.sdk": { "on": true, "source": "default" },
                 "runtime.context": { "on": false, "source": "default" },
                 "runtime.verify": { "on": false, "source": "default" },
             })
@@ -350,6 +366,30 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn a_session_changes_only_the_transport_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = Flags::load(dir.path(), Some("claude.sdk=off"), &[]).unwrap();
+        // What a client sends for the experimental loop alone: no `claudeSdk` key.
+        let silent: crate::harness::RuntimeOptions =
+            serde_json::from_value(json!({ "context": true })).unwrap();
+        let flags = machine.with_runtime(&silent);
+        assert!(!flags.on(Flag::ClaudeSdk), "the machine's choice holds");
+        assert_ne!(flags.source(Flag::ClaudeSdk), Source::Session);
+        assert!(flags.on(Flag::RuntimeContext));
+        assert_eq!(flags.source(Flag::RuntimeContext), Source::Session);
+
+        let flags = Flags::default().with_runtime(&silent);
+        assert!(flags.on(Flag::ClaudeSdk), "and so does the default");
+        assert_eq!(flags.source(Flag::ClaudeSdk), Source::Default);
+
+        let cli: crate::harness::RuntimeOptions =
+            serde_json::from_value(json!({ "claudeSdk": false })).unwrap();
+        let flags = Flags::default().with_runtime(&cli);
+        assert!(!flags.on(Flag::ClaudeSdk));
+        assert_eq!(flags.source(Flag::ClaudeSdk), Source::Session);
     }
 
     #[test]

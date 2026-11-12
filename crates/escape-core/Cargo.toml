@@ -5,6 +5,14 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = ["orchestration"]
+# Frozen pending the decisive benchmark (`docs/agents/architecture.md`): writing workers
+# (`spawn_task`, `wait`, `result`), orchestration plans (`plan_tasks`), and the review,
+# verification and compaction of the experimental task loop. Off, the core still reads
+# what past sessions journaled about them.
+orchestration = []
+
 [dependencies]
 aho-corasick.workspace = true
 escape-platform.workspace = true

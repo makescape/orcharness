@@ -55,6 +55,70 @@ fn the_cache_rate_is_the_cached_share_of_input_tokens() {
     assert_eq!(old.reuse_rate(), None);
 }
 
+/// `--workers`: a run counts its workers and, once they are done, what they spent.
+#[test]
+fn a_run_counts_its_workers_and_adds_what_they_spent() {
+    let usage = |tokens: u64, usd: Option<f64>| {
+        event(
+            "budget.usage",
+            serde_json::json!({ "tokens": tokens, "usd": usd, "priced": usd.is_some(), "models": [
+                { "model": "gpt-test", "input": tokens - 10, "cacheRead": 0, "cacheWrite": 0,
+                  "cacheWriteLong": 0, "output": 10 },
+            ] }),
+        )
+    };
+    let spawned = event("worker.spawned", serde_json::json!({ "task": "t-w1" }));
+    let mut run = metrics(&[spawned, usage(1000, Some(1.0))], 1.0);
+    assert_eq!(run.workers, 1);
+    let worker = metrics(&[usage(500, Some(0.25))], 0.0);
+    run.add_worker(&worker);
+    assert_eq!((run.tokens, run.cost_usd), (Some(1500), Some(1.25)));
+    assert_eq!(run.input_tokens, Some(1480));
+    // A worker that reported nothing adds nothing; one that spent unpriced tokens
+    // leaves the run's cost unknown rather than too low.
+    run.add_worker(&metrics(&[], 0.0));
+    assert_eq!(run.cost_usd, Some(1.25));
+    run.add_worker(&metrics(&[usage(300, None)], 0.0));
+    assert_eq!((run.tokens, run.cost_usd), (Some(1800), None));
+}
+
+/// A review arm is judged on what the journal proves: the trigger configured last, the
+/// candidates verified and the reviewer sessions that really started.
+#[test]
+fn a_run_says_how_many_reviewer_sessions_followed_its_verifications() {
+    let configured = |trigger: &str| {
+        event(
+            "verification.configured",
+            serde_json::json!({ "trigger": trigger }),
+        )
+    };
+    let verified = event("verification.started", serde_json::json!({}));
+    let reviewer = event(
+        "runtime.auxiliary_started",
+        serde_json::json!({ "role": "review", "reviewer": "claude" }),
+    );
+    let summary = event(
+        "runtime.auxiliary_started",
+        serde_json::json!({ "role": "summary" }),
+    );
+    let m = metrics(
+        &[
+            configured("on_failure"),
+            configured("always"),
+            verified.clone(),
+            reviewer,
+            summary,
+            verified,
+        ],
+        1.0,
+    );
+    assert_eq!((m.reviews, m.review_sessions), (2, 1));
+    assert_eq!(m.review_trigger.as_deref(), Some("always"));
+    let none = metrics(&[], 1.0);
+    assert_eq!((none.reviews, none.review_sessions), (0, 0));
+    assert_eq!(none.review_trigger, None);
+}
+
 #[test]
 fn reuse_counts_only_tokens_already_sent_in_the_same_conversation() {
     let codex = |thread: &str, input: u64, cached: u64| {

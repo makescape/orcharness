@@ -288,8 +288,9 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
     ChatGPT login.
 - The account follows the session, catalog, quotas, sign-in and sign-out. A missing account is refused, never replaced.
   It is imported as instance `codex-<id>`.
-- A sub-agent or worker uses its task's account only on the same engine, otherwise that engine's default account
-  (`engines::account_on`). Previously, a Codex sub-agent would have taken a Claude account id.
+- A sub-agent or worker uses its task's account only on the same engine, otherwise that engine's default instance
+  (`providers::bind_default`), refused when it is disabled or not ready. A sub-agent also refuses a default instance
+  with its own home or secrets (an API key): its task could not mask values it never read.
 - Console: the account chosen in "Nouvelle session" (New session) is bound to its engine. Switching between two engines with accounts
   restarts on the default account, unless explicitly selected (`reopenAccount`).
 - Remaining for step 6:
@@ -354,7 +355,9 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
 - The same account is never listed twice:
   - previously read identities (case-insensitive address, organization) are kept in `provider-identities.json`, with
     no secret. They are written by account reads, sign-ins and sign-outs, never by a display-time probe, and an unknown
-    identity is never treated as a duplicate;
+    identity is never treated as a duplicate. A read only adds a connected identity, never forgets one: an expired
+    login reads as signed out without an error (the CLI's, and the default account that borrows it), yet stays the same
+    account, listed once with its reconnection; only a sign-out or a removal forgets it (11/11/2026);
   - a managed instance signed into the same account as an instance listed before it (CLI login first) carries
     `duplicateOf`, on `InstanceView` and in `harness_engine_accounts`;
   - a sign-in that lands on an account already present is immediately signed out, never the CLI one, with a message
@@ -482,8 +485,12 @@ The local contract uses OpenCode 2.2.6 and an isolated fake HTTP provider, witho
 URL without starting or stopping its server. The usual HOME/XDG profile and CLI providers are retained. This driver
 uses native tools: an explicit exception to the kernel and its isolation rule. Native permissions produce harness
 cards; Plan selects the Plan agent and refuses writes, Ask and Auto keep actions under approval, Full allows tools
-without a card. Native forms are tied to the task, shown in the thread and answered through the OpenCode protocol.
-An interruption must be confirmed by the server before the run is considered stopped.
+without a card. An answer for the turn or the task covers the same action on the same resources only (`bash ls` never
+covers another command); a request without a readable `resources` list is asked card by card. Native forms are tied to
+the task, shown in the thread and answered through the OpenCode protocol. An interruption must be confirmed by the
+server before the run is considered stopped; a server that does not answer never keeps the task from being
+interrupted, closed or deleted locally, and the turn is journaled as unconfirmed. A turn has the same 900 s of the
+engine's own time as Codex, Claude and ACP (reset after each card), then is abandoned.
 
 `opencode-native.json` stores activation, name, binary path, URL, secret references, variables and custom models.
 Secret values remain in the vault, never in IPC responses or this JSON. Changes are refused during an OpenCode turn.
@@ -491,3 +498,16 @@ Native sessions are linked to tasks through private files under `native-opencode
 profile and session match, explicit error if the server cannot be reached, new context if the native session was
 deleted. The private server registry can find an authenticated process after an unexpected stop; an external server
 never belongs to the app. Favorites, order and model visibility are kept in the console's local preferences.
+
+Isolation per session (12/11/2026): `TaskView.isolation` (`Isolation` in `escape-rpc`) is `kernel` (actions only through
+`run_code` in the isolated kernel: its sandbox, mode cards, cell journal and taint apply) or `native` (the engine's
+own tools: none of these confine them). `harness_engines` gives the same `isolation` per engine, before a session
+starts. Sole owner: `engines/isolation.rs` in `escape-host`, from the registry entry; every engine start
+(`Launch::connect`, new, reopened, restarted or worker) checks it against `Engine::uses_native_tools`, refuses a
+mismatch, then journals `engine.<id>.isolation`. An older server sends no `isolation`: a client must not read its
+absence as `kernel`. A kernel session is never offered a native engine for `delegate`, `spawn_task` or `plan_tasks`
+(`EngineChoice::agent_engines`), and a native permission that may leave the machine (anything but `LOCAL_ACTIONS`:
+`shell`, `webfetch`, `websearch`, MCP tools…) is a taint exit (12/11/2026, `docs/agents/taint.md`). The driver also
+reports each tool event (`EngineStep::NativeTool`: path, command, `exit`): a native `read` or `shell` that names `.env`,
+or a result the redaction or known values change, taints the task, and in Full access a tainted exit is journaled
+(`nativeExit`) for `journal check`; observation only, OpenCode's permission rules are unchanged.

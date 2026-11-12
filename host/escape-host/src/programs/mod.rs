@@ -4,8 +4,11 @@
 //!
 //! - an engine escape installs (Codex, an ACP agent with a release): the machine's program,
 //!   along the PATH of the login shell, if the compatibility manifest (`compat/`) says its
-//!   version is `supported`; else escape's copy of the validated version, in
-//!   `runtime/<engine>/` of the data directory, if it is there; else none, to install;
+//!   version is `supported`, or if it is newer than the validated one and the manifest
+//!   neither refuses nor excludes it (`unknown`, `graceful`: the user keeps the latest
+//!   version, run without guarantee, decision of 11/11/2026); else escape's copy of the
+//!   validated version, in `runtime/<engine>/` of the data directory, if it is there;
+//!   else none, to install;
 //! - an engine escape does not install (Claude Code): the machine's, whatever its version,
 //!   the manifest only advising, as T3 Code does;
 //! - the variable that names a program (`ESCAPE_CODEX`, `ESCAPE_OPENCODE`, `ESCAPE_CLAUDE`)
@@ -23,6 +26,7 @@ pub use runtime::{prune, remove, root};
 pub use view::{EngineMaintenance, ManagedView, ManifestView, ProgramView};
 
 use crate::compat::{self, Compatibility, Manifest, Status};
+use escape_core::engine_program::{self, Word};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -112,8 +116,8 @@ impl Choice {
     /// Refused when none runs here, saying what was found.
     pub fn require(&self) -> Result<(PathBuf, Vec<String>), String> {
         if let Some(chosen) = &self.chosen {
-            let accepted = match (&chosen.version, chosen.compatibility.status) {
-                (Some(version), Status::Supported) => vec![version.clone()],
+            let accepted = match &chosen.version {
+                Some(version) if runs(chosen, self.validated) => vec![version.clone()],
                 // Named by its variable in another version: the validated one alone.
                 _ => vec![self.validated.to_owned()],
             };
@@ -208,14 +212,12 @@ fn choose_with(
     let seen = |path: PathBuf| -> Option<Program> {
         // A program that does not answer is not one escape runs.
         let version = read(&path).ok()?;
-        let compatibility = advise(
-            manifest.resolve(weigh.engine, weigh.name, version.as_deref()),
-            weigh.any_version,
-        );
+        let compatibility = manifest.resolve(weigh.engine, weigh.name, version.as_deref());
+        let newer = newer_unrefused(version.as_deref(), compatibility.status, weigh.validated);
         Some(Program {
             path,
             version,
-            compatibility,
+            compatibility: advise(compatibility, weigh.any_version || newer),
         })
     };
     let mut choice = Choice {
@@ -249,7 +251,7 @@ fn choose_with(
             continue;
         };
         choice.machine.get_or_insert_with(|| program.clone());
-        if weigh.any_version || program.compatibility.status == Status::Supported {
+        if weigh.any_version || runs(&program, weigh.validated) {
             return Choice {
                 source: Source::Machine,
                 chosen: Some(program),
@@ -273,6 +275,29 @@ fn choose_with(
     choice
 }
 
+/// A version escape runs: the manifest supports it, or it is newer than the validated
+/// one and the manifest neither refuses nor excludes it (`escape_core::engine_program`,
+/// the rule the CLI's Codex follows too).
+fn runs(program: &Program, validated: &str) -> bool {
+    engine_program::runs(
+        program.version.as_deref(),
+        validated,
+        word(program.compatibility.status),
+    )
+}
+
+/// Newer than `validated`, and only unchecked (`unknown`) or partly supported
+/// (`graceful`): never a version the manifest says broken or out of range, never an
+/// older one (escape's copy of the validated version is then taken).
+fn newer_unrefused(version: Option<&str>, status: Status, validated: &str) -> bool {
+    engine_program::runs_unchecked(version, validated, word(status))
+}
+
+/// The manifest's status, as far as running the version goes.
+fn word(status: Status) -> Word {
+    status.word()
+}
+
 /// An engine that runs whatever its version says so beside the manifest's word.
 fn advise(mut compatibility: Compatibility, any_version: bool) -> Compatibility {
     if any_version && compatibility.status != Status::Supported {
@@ -292,7 +317,7 @@ mod tests {
         Manifest::parse(
             json!({ "version": 2, "compatibility": [
                 { "engine": "codex", "escapeRange": ">=0.1.0", "recommendedVersion": "0.164.0",
-                  "ranges": [{ "range": ">=0.164.0 <0.170.0", "status": "supported" }, { "range": "<0.150.0", "status": "broken" }] },
+                  "ranges": [{ "range": ">=0.164.0 <0.170.0", "status": "supported" }, { "range": "<0.150.0", "status": "broken" }, { "range": ">=0.180.0", "status": "broken" }] },
                 { "engine": "claude", "escapeRange": ">=0.1.0", "ranges": [{ "range": "=2.1.319", "status": "supported" }] },
             ]})
             .to_string()
@@ -327,14 +352,24 @@ mod tests {
     }
 
     #[test]
-    fn a_locally_validated_current_cli_wins_and_an_unknown_one_keeps_the_retained_release() {
+    fn a_newer_cli_runs_unchecked_and_a_locally_validated_one_runs_supported() {
         let dir = tempfile::tempdir().unwrap();
         let current = fake(dir.path(), "current", "echo 'codex-cli 0.167.0'");
         let retained = fake(dir.path(), "retained", "echo 'codex-cli 0.164.0'");
         let weigh = || weigh("codex", vec![current.clone(), retained.clone()], None);
         let choice = choose_with(weigh(), &Manifest::embedded(), read);
-        assert_eq!(choice.require().unwrap().0, retained);
-        assert_eq!(choice.machine.unwrap().path, current);
+        // Newer than the validated version and not refused: the user's latest runs.
+        assert_eq!(
+            choice.require().unwrap(),
+            (current.clone(), vec!["0.167.0".into()])
+        );
+        let chosen = choice.chosen.unwrap();
+        assert_eq!(chosen.compatibility.status, Status::Unknown);
+        assert!(chosen
+            .compatibility
+            .message
+            .unwrap()
+            .contains("sans garantie"));
         crate::compat::validation::save(
             dir.path(),
             crate::compat::validation::result("0.167.0".into()).unwrap(),
@@ -359,21 +394,36 @@ mod tests {
         let (program, accepted) = choice.require().unwrap();
         assert_eq!((program, accepted), (machine, vec!["0.164.0".to_owned()]));
         assert_eq!(choice.journal()["status"], "supported");
-        // A manifest that says more than this build checked does not make it run.
+        // A newer version runs, unchecked, before escape's copy.
         let newer = fake(dir.path(), "codex-neuf", "echo 'codex-cli 0.166.0'");
         let choice = choose_with(
-            weigh("codex", vec![newer], Some(copy.clone())),
+            weigh("codex", vec![newer.clone()], Some(copy.clone())),
+            &manifest(),
+            read,
+        );
+        assert_eq!(choice.source, Source::Machine);
+        assert_eq!(choice.require().unwrap(), (newer, vec!["0.166.0".into()]));
+    }
+
+    #[test]
+    fn a_newer_version_the_manifest_says_broken_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = fake(dir.path(), "codex", "echo 'codex-cli 0.181.0'");
+        let copy = fake(dir.path(), "copie", "echo 'codex-cli 0.164.0'");
+        let choice = choose_with(
+            weigh("codex", vec![broken], Some(copy.clone())),
             &manifest(),
             read,
         );
         assert_eq!(choice.source, Source::Escape);
-        assert_eq!(choice.require().unwrap().0, copy);
+        assert_eq!(choice.require().unwrap(), (copy, vec!["0.164.0".into()]));
+        assert_eq!(choice.machine.unwrap().compatibility.status, Status::Broken);
     }
 
     #[test]
-    fn another_version_gives_way_to_escapes_copy_or_to_an_installation() {
+    fn an_older_version_gives_way_to_escapes_copy_or_to_an_installation() {
         let dir = tempfile::tempdir().unwrap();
-        let machine = fake(dir.path(), "codex", "echo 'codex-cli 0.171.0'");
+        let machine = fake(dir.path(), "codex", "echo 'codex-cli 0.160.0'");
         let copy = fake(dir.path(), "copie", "exit 9");
         let choice = choose_with(
             weigh("codex", vec![machine.clone()], Some(copy.clone())),
@@ -391,7 +441,7 @@ mod tests {
             (seen.path.clone(), seen.compatibility.status),
             (machine.clone(), Status::Unknown)
         );
-        assert_eq!(choice.journal()["machine"]["version"], "0.171.0");
+        assert_eq!(choice.journal()["machine"]["version"], "0.160.0");
         // Without the copy: none, to install, and the error says what is there.
         let none = choose_with(
             weigh("codex", vec![machine], Some(dir.path().join("absente"))),
@@ -401,7 +451,7 @@ mod tests {
         assert_eq!(none.source, Source::Missing);
         let error = none.require().unwrap_err();
         assert!(
-            error.contains("0.171.0") && error.contains("installer la version 0.164.0"),
+            error.contains("0.160.0") && error.contains("installer la version 0.164.0"),
             "{error}"
         );
         // Nothing on the machine either.
@@ -454,16 +504,49 @@ mod tests {
         assert_eq!(missing.source, Source::Missing);
     }
 
+    /// The machine's latest Claude Code, newer than the one the embedded manifest
+    /// supports: it runs, journaled as unchecked, never as `supported`.
+    #[test]
+    fn the_latest_claude_runs_journaled_as_unchecked_by_the_embedded_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = fake(dir.path(), "claude", "echo '2.1.322 (Claude Code)'");
+        let choice = choose_with(
+            weigh("claude", vec![latest.clone()], None),
+            &Manifest::embedded(),
+            read,
+        );
+        assert_eq!(
+            choice.require().unwrap(),
+            (latest.clone(), vec!["2.1.322".into()])
+        );
+        let journal = choice.journal();
+        assert_eq!(
+            (&journal["path"], &journal["version"], &journal["status"]),
+            (
+                &json!(latest.display().to_string()),
+                &json!("2.1.322"),
+                &json!("unknown")
+            )
+        );
+        assert!(choice
+            .chosen
+            .unwrap()
+            .compatibility
+            .message
+            .unwrap()
+            .contains("sans garantie"));
+    }
+
     #[test]
     fn the_program_named_by_its_variable_comes_first() {
         let dir = tempfile::tempdir().unwrap();
-        let named = fake(dir.path(), "nomme", "echo 0.171.0");
+        let named = fake(dir.path(), "nomme", "echo 0.160.0");
         let machine = fake(dir.path(), "codex", "echo 0.164.0");
         let mut weighed = weigh("codex", vec![machine], None);
         weighed.named = Some(named.clone());
         let choice = choose_with(weighed, &manifest(), read);
         assert!(choice.named && choice.source == Source::Machine);
-        // Another version than a supported one: the validated one alone passes the engine.
+        // An older version than a supported one: the validated one alone passes the engine.
         assert_eq!(
             choice.require().unwrap(),
             (named, vec!["0.164.0".to_owned()])

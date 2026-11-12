@@ -1,19 +1,21 @@
 //! The manifest read online, as T3 Code refreshes its own (`ModelManifest.ts`): HTTPS only,
 //! 4 s at most, once an hour at most (a failed attempt counts), kept whole in
 //! `compat-manifest.json` of the data directory, private. A manifest that does not read,
-//! or of a lower `version` than the one known, is ignored: never a step back. A network
-//! error blocks nothing: the cache, else the embedded manifest, stays.
+//! or of a lower `version` than the one known, is ignored: never a step back. Nor is one
+//! more than [`MAX_LEAD`] revisions past the embedded manifest: a mistaken huge revision
+//! would otherwise hold every later correction off for good. A network error blocks
+//! nothing: the cache, else the embedded manifest, stays.
 use super::{Manifest, COMPAT_URL, URL_ENV};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use escape_core::compat::cache::{self, acceptable, CacheFile, MAX_LEAD};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
-/// The copy of the last manifest read online, in the data directory of the machine.
-pub const CACHE_FILE: &str = "compat-manifest.json";
+/// The copy of the last manifest read online, in the data directory of the machine: read
+/// offline by `escape_core::compat::cache`, written here alone.
+pub use escape_core::compat::cache::CACHE_FILE;
 /// Longest wait for the manifest, connection included.
 const TIMEOUT: Duration = Duration::from_secs(4);
 /// One attempt an hour at most.
@@ -36,15 +38,6 @@ struct Known {
     checked_at_ms: Option<i64>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CacheFile {
-    checked_at_ms: i64,
-    /// The manifest read online; `None` while none ever was.
-    #[serde(default)]
-    manifest: Option<Value>,
-}
-
 /// Per data directory: a host and its tests each have theirs.
 static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Known>>> = LazyLock::new(Mutex::default);
 
@@ -59,29 +52,19 @@ fn embedded() -> Current {
     }
 }
 
-/// What the data directory keeps; anything that does not read is the embedded manifest.
+/// What the data directory keeps (`escape_core::compat::cache`, as the CLI reads it);
+/// anything that does not read is the embedded manifest.
 fn load(data_dir: &Path) -> Known {
-    let embedded = embedded();
-    let file = std::fs::read(data_dir.join(CACHE_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok());
-    let Some(file) = file else {
-        return Known {
-            current: embedded,
-            checked_at_ms: None,
-        };
-    };
-    let cached = file
-        .manifest
-        .and_then(|value| Manifest::parse(value.to_string().as_bytes()).ok())
-        // A newer escape embeds a newer manifest than an older one fetched.
-        .filter(|manifest| manifest.version >= embedded.manifest.version);
+    let cached = cache::read(data_dir);
+    if let Some(ignored) = &cached.ignored {
+        eprintln!("[escape] {ignored}");
+    }
     Known {
-        current: cached.map_or(embedded, |manifest| Current {
+        current: cached.manifest.map_or_else(embedded, |manifest| Current {
             manifest: Arc::new(manifest),
             origin: Origin::Cache,
         }),
-        checked_at_ms: Some(file.checked_at_ms),
+        checked_at_ms: cached.checked_at_ms,
     }
 }
 
@@ -181,15 +164,17 @@ fn refresh_from(data_dir: &Path, url: &str, scheme: Scheme, now: i64) -> Current
     let fetched = fetch(url, scheme);
     with_known(data_dir, |known| {
         match fetched {
-            Ok(manifest) if manifest.version >= known.current.manifest.version => {
+            Ok(manifest) if acceptable(manifest.version, known.current.manifest.version) => {
                 known.current = Current {
                     manifest: Arc::new(manifest),
                     origin: Origin::Online,
                 };
             }
             Ok(manifest) => eprintln!(
-                "[escape] manifeste de compatibilité en ligne ignoré : version {} sous la {} connue",
-                manifest.version, known.current.manifest.version
+                "[escape] manifeste de compatibilité en ligne ignoré : version {} hors de {}..={}",
+                manifest.version,
+                known.current.manifest.version,
+                Manifest::embedded().version.saturating_add(MAX_LEAD)
             ),
             Err(error) => eprintln!("[escape] manifeste de compatibilité non relu : {error}"),
         }
@@ -266,7 +251,7 @@ pub(super) fn forget(data_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::io::BufRead;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -381,6 +366,20 @@ mod tests {
         drop(gone);
         let kept = refresh_from(dir.path(), &url, Scheme::HttpForTests, next());
         assert_eq!(kept.manifest.version, 5);
+        // A revision far past this build's is refused, read online or from the cache:
+        // it would hold every later correction off.
+        let (url, _) = serve("200 OK", manifest(u64::MAX, "~1"));
+        let kept = refresh_from(dir.path(), &url, Scheme::HttpForTests, next());
+        assert_eq!(kept.manifest.version, 5);
+        let cache = dir.path().join(CACHE_FILE);
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        file["manifest"]["version"] = json!(u64::MAX);
+        std::fs::write(&cache, file.to_string()).unwrap();
+        forget(dir.path());
+        assert_eq!(current(dir.path()).origin, Origin::Embedded);
+        let (url, _) = serve("200 OK", manifest(6, "=0.1.0"));
+        let corrected = refresh_from(dir.path(), &url, Scheme::HttpForTests, next());
+        assert_eq!(corrected.manifest.version, 6);
         // An embedded manifest newer than the cache wins at the next launch.
         let cache = dir.path().join(CACHE_FILE);
         let mut file: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();

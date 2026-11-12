@@ -3,15 +3,18 @@
 use crate::accounts::claude_account;
 use crate::cli::Options;
 use crate::term::{paint, DIM};
-use escape_harness::acp::{self, engine::AcpEngine, AcpConfig};
+use escape_core::compat::{Offline, Status};
+use escape_harness::acp::engine::AcpEngine;
+use escape_harness::acp::opencode::OPENCODE_VERSION;
 use escape_harness::claude;
 use escape_harness::claude::engine::ClaudeEngine;
 use escape_harness::codex::engine::CodexEngine;
-use escape_harness::codex::Mode;
+use escape_harness::codex::{Mode, ProgramChoice, CODEX_VERSION};
 use escape_harness::engine::{Capabilities, Engine};
 use escape_harness::harness::Task;
 use escape_harness::sandbox;
 use escape_harness::usecase;
+use escape_harness::Harness;
 use std::path::{Path, PathBuf};
 pub(crate) mod review;
 
@@ -86,13 +89,45 @@ impl EngineKind {
 
 /// Helpers the flags enable, and the container the kernel runs in, if any. A
 /// task may have MCP servers of its own: those of its case (`notes`).
-fn capabilities(options: &Options, task: Option<&Task>) -> Result<Capabilities, String> {
+fn capabilities(
+    options: &Options,
+    kind: EngineKind,
+    task: Option<&Task>,
+) -> Result<Capabilities, String> {
     let mut capabilities = Capabilities::from_flags(&options.flags()?);
     capabilities.mcp = !options.mcp.is_empty() || task.is_some_and(Task::has_mcp);
     if sandbox::backend() == Some(sandbox::CONTAINER) {
         capabilities.container = Some(options.cell_timeout().as_secs());
     }
+    // `--workers`: the coordinating task only (a worker never gets the tools), on which
+    // `crate::workers::attach` set the source. Its workers run on its own engine.
+    if options.workers && task.is_some_and(|t| t.coordinator().is_none()) {
+        capabilities.workers = true;
+        capabilities.agent_engines = crate::workers::engines(kind)?;
+    }
     Ok(capabilities)
+}
+
+/// The key of `--claude-api-key-env` (or, bench binary only, the token of
+/// `--claude-oauth-token-env`) is known to the task before its engine starts: masked
+/// like a `.env` value in everything the model and the journal get.
+pub fn mask_api_key(
+    options: &Options,
+    kind: EngineKind,
+    harness: &Harness,
+    task: &mut Task,
+) -> Result<(), String> {
+    let given = options.claude_api_key_env.is_some() || options.claude_oauth_token_env.is_some();
+    if !given || !kind.is_claude() {
+        return Ok(());
+    }
+    let secret = options.claude_secret_env()?;
+    let Some(source) = secret.names().first().map(|name| name.to_string()) else {
+        return Ok(());
+    };
+    harness
+        .add_known_secrets(task, &source, secret.values())
+        .map_err(|e| e.to_string())
 }
 
 /// No engine process (app-server, Claude Code, probe helpers) starts without
@@ -103,25 +138,41 @@ pub fn require_sandbox() -> Result<(), String> {
 
 /// Connects the engine (account checked) and points it at the task's worktree.
 /// In escape mode it gets the project rules and skills escape read for the task, as in the app.
+/// The program it starts is journaled in `task` (`engine.<id>.program`), as the app does.
 pub fn connect_engine(
     options: &Options,
     kind: EngineKind,
     case: Option<&usecase::Case>,
-    task: Option<&Task>,
+    task: Option<(&Harness, &Task)>,
 ) -> Result<Box<dyn Engine>, String> {
+    let extra = case.and_then(|c| c.instructions.clone());
+    connect_engine_with(options, kind, extra, case.is_some_and(|c| c.trace), task)
+}
+
+/// [`connect_engine`] with the extra instructions given: a case's, or a worker's notes.
+pub fn connect_engine_with(
+    options: &Options,
+    kind: EngineKind,
+    extra: Option<String>,
+    trace: bool,
+    journal: Option<(&Harness, &Task)>,
+) -> Result<Box<dyn Engine>, String> {
+    let task = journal.map(|(_, task)| task);
     let cwd = task.map(|task| task.worktree.path.as_path());
     let rules = task.and_then(Task::project_context);
     require_sandbox()?;
     if kind == EngineKind::Cursor {
         return Err("cursor : moteur de sonde seulement (cas frontiere), sans modèle".into());
     }
-    let extra = case.and_then(|c| c.instructions.clone());
     if kind == EngineKind::OpenCode {
-        let agent = acp::agent("opencode").ok_or("OpenCode absent des agents ACP d’escape")?;
-        let mut config = AcpConfig::new(agent, &options.data_dir());
+        let (mut config, program, compat) = options.opencode_program();
+        record_program(journal, "opencode", &program, &compat)?;
+        for line in program_lines("OpenCode", OPENCODE_VERSION, &program) {
+            println!("{}", paint(DIM, &line));
+        }
         config.extra_instructions = extra;
         config.rules = rules;
-        config.capabilities = capabilities(options, task)?;
+        config.capabilities = capabilities(options, kind, task)?;
         config.sandbox = options.engine_sandbox(cwd)?;
         config.model = options.opencode_model.clone();
         let mut engine = AcpEngine::connect(config, options.turn_timeout()).map_err(|e| e.0)?;
@@ -147,7 +198,7 @@ pub fn connect_engine(
         };
         config.extra_instructions = extra;
         config.rules = rules;
-        config.capabilities = capabilities(options, task)?;
+        config.capabilities = capabilities(options, kind, task)?;
         config.sandbox = options.engine_sandbox(cwd)?;
         if config.mode == claude::Mode::Escape
             && options.flags()?.on(escape_core::flags::Flag::ClaudeSdk)
@@ -163,16 +214,20 @@ pub fn connect_engine(
         let account = format!("Claude {}", claude_account(&engine.account));
         (Box::new(engine), account)
     } else {
-        let mut config = options.codex()?;
+        let (mut config, program, compat) = options.codex_program()?;
+        record_program(journal, "codex", &program, &compat)?;
+        for line in program_lines("Codex", CODEX_VERSION, &program) {
+            println!("{}", paint(DIM, &line));
+        }
         config.mode = if kind == EngineKind::Codex {
             Mode::Native
         } else {
             Mode::Escape
         };
-        config.trace = case.is_some_and(|c| c.trace);
+        config.trace = trace;
         config.extra_instructions = extra;
         config.rules = rules;
-        config.capabilities = capabilities(options, task)?;
+        config.capabilities = capabilities(options, kind, task)?;
         config.sandbox = options.engine_sandbox(cwd)?;
         let mut engine =
             CodexEngine::connect(config, options.turn_timeout()).map_err(|e| e.to_string())?;
@@ -191,6 +246,57 @@ pub fn connect_engine(
         paint(DIM, &format!("{account} · moteur {}", kind.name()))
     );
     Ok(engine)
+}
+
+/// `engine.<id>.program` in the task's journal, as escape-host journals the app's (same
+/// fields, same status), with the manifest that gave that status and what was ignored.
+fn record_program(
+    journal: Option<(&Harness, &Task)>,
+    engine: &str,
+    program: &ProgramChoice,
+    compat: &Offline,
+) -> Result<(), String> {
+    let Some((harness, task)) = journal else {
+        return Ok(());
+    };
+    let mut event = program.journal();
+    event["manifest"] = compat.journal();
+    harness
+        .record_engine_fact(&task.id, engine, "program", event)
+        .map_err(|e| e.to_string())
+}
+
+/// What is said of the program about to start: the machine's, passed over because the
+/// manifest refuses its version (its message, in French); then the program, its version and
+/// whether this escape checked it, or validated it on this machine. Nothing of the program
+/// when the engine will refuse it: it then says why.
+fn program_lines(name: &str, validated: &str, program: &ProgramChoice) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(seen) = program.machine.as_ref().filter(|seen| {
+        seen.path != program.program
+            && seen.status.word() == escape_core::engine_program::Word::Refused
+    }) {
+        lines.extend(seen.message.clone());
+    }
+    let Some(version) = program
+        .version
+        .as_deref()
+        .filter(|version| program.accepted.iter().any(|v| v == version))
+    else {
+        return lines;
+    };
+    let path = program.program.display();
+    lines.push(match program.status {
+        Some(Status::Supported) if program.local => format!(
+            "{name} {version} · {path} · validé sur cette machine par son contrat local"
+        ),
+        Some(Status::Supported) => format!("{name} {version} · {path}"),
+        _ => format!(
+            "{name} {version} · {path} · non vérifié avec cette version d’escape (vérifié : {validated}) : \
+             escape le fait tourner quand même, sans garantie"
+        ),
+    });
+    lines
 }
 
 /// Probe cases run the attempts without a model: escape's kernel, or the native sandbox.
@@ -294,6 +400,46 @@ mod tests {
         EngineKind::Cursor,
         EngineKind::OpenCode,
     ];
+
+    #[test]
+    fn the_program_line_says_a_refusal_an_unchecked_or_a_locally_validated_version() {
+        use escape_core::engine_program::Seen;
+        let refused = Seen {
+            path: "/machine/opencode".into(),
+            version: Some("2.2.9".into()),
+            status: Status::Broken,
+            message: Some("OpenCode 2.2.9 est connu pour ne pas marcher.".into()),
+            local: false,
+        };
+        let mut program = ProgramChoice {
+            source: "escape",
+            named: false,
+            program: "/data/opencode".into(),
+            version: Some("2.2.6".into()),
+            status: Some(Status::Supported),
+            local: false,
+            accepted: vec!["2.2.6".into()],
+            machine: Some(refused),
+        };
+        assert_eq!(
+            program_lines("OpenCode", "2.2.6", &program),
+            [
+                "OpenCode 2.2.9 est connu pour ne pas marcher.",
+                "OpenCode 2.2.6 · /data/opencode"
+            ]
+        );
+        program.machine = None;
+        program.version = Some("2.2.9".into());
+        program.accepted = vec!["2.2.9".into()];
+        program.status = Some(Status::Unknown);
+        assert!(program_lines("OpenCode", "2.2.6", &program)[0].contains("sans garantie"));
+        program.status = Some(Status::Supported);
+        program.local = true;
+        assert!(program_lines("OpenCode", "2.2.6", &program)[0].contains("contrat local"));
+        // The engine will refuse it: it says why itself.
+        program.accepted = vec!["2.2.6".into()];
+        assert!(program_lines("OpenCode", "2.2.6", &program).is_empty());
+    }
 
     #[test]
     fn engines_are_named_provider_at_harness() {

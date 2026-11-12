@@ -15,14 +15,22 @@
 //!
 //! Needs Landlock ABI 4 (Linux 6.7) and unprivileged user namespaces; without
 //! either, no backend: escape refuses to start, and says what to enable.
+//!
+//! The bench build alone (feature `container`) adds a mode without namespaces
+//! for the read-only kernel of an auxiliary session in its container
+//! (`landlock_only`): the default build neither compiles nor parses it.
 
 mod filter;
+#[cfg(feature = "container")]
+mod landlock_only;
 mod launcher;
 mod ns;
 mod plan;
 mod rules;
 mod run;
 
+#[cfg(feature = "container")]
+pub(crate) use landlock_only::{command as landlock_only_command, status as landlock_only_status};
 pub use launcher::LAUNCH_FLAG;
 pub(crate) use launcher::{command, status, use_self_as_launcher};
 pub use run::launch;

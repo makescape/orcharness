@@ -24,13 +24,38 @@ impl Harness {
         taint: &[TaintSource],
         request: PermissionRequest,
     ) -> Result<Decision, HarnessError> {
+        let grouping = Some(request.key());
+        let exit = crate::taint::is_exit(&request);
+        self.authorize_grouped(task_id, turn, mode, taint, request, grouping, exit)
+    }
+
+    /// `grouping`: what a turn or task grant covers. The policy still matches
+    /// the request's key; a request whose reach cannot be named (`None`) is
+    /// asked card by card, whatever the answer's scope. `exit`: the request may
+    /// carry data out of the machine ([`crate::taint::guard`]).
+    // One argument per thing a decision depends on.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authorize_grouped(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        grouping: Option<String>,
+        exit: bool,
+    ) -> Result<Decision, HarnessError> {
         let key = request.key();
-        let tainted = !taint.is_empty() && crate::taint::is_exit(&request);
-        let evaluation =
-            crate::taint::guard(&request, self.config.policy.evaluate(&request), taint);
-        let evaluation = mode.apply(&request, evaluation);
+        let tainted = !taint.is_empty() && exit;
+        let evaluation = crate::taint::guard(exit, self.config.policy.evaluate(&request), taint);
+        let mut evaluation = mode.apply(&request, evaluation);
+        evaluation.groupable &= grouping.is_some();
+        let grouping = grouping.unwrap_or_else(|| key.clone());
         // Journaled with every decision of an exit of a tainted task.
         let label = tainted.then(|| crate::taint::card_label(taint));
+        // A native exit has no key of `EXITS`: its decisions carry the mark
+        // `journal check` reads (`nativeExit`).
+        let native_exit = exit && !crate::taint::is_exit(&request);
         let (kind, name, input) = (request.kind, request.name.as_str(), &request.input);
         let decision = match evaluation.rule {
             Rule::Allow => Decision::Allow,
@@ -42,17 +67,21 @@ impl Harness {
             Rule::Ask => {
                 let covering = evaluation
                     .groupable
-                    .then(|| self.grants().covering(task_id, turn, &key).cloned())
+                    .then(|| self.grants().covering(task_id, turn, &grouping).cloned())
                     .flatten();
                 if let Some(grant) = covering {
                     self.record(
                         task_id,
                         Some(turn),
                         "permission.decided",
-                        json!({
-                            "key": key, "by": "grant", "decision": Decision::Allow,
-                            "grant": { "cardId": grant.card_id, "scope": grant.scope, "turn": grant.turn },
-                        }),
+                        marked(
+                            json!({
+                                "key": key, "by": "grant", "decision": Decision::Allow,
+                                "grant": { "cardId": grant.card_id, "scope": grant.scope, "turn": grant.turn },
+                            }),
+                            &None,
+                            native_exit,
+                        ),
                     )?;
                     return Ok(Decision::Allow);
                 }
@@ -99,16 +128,17 @@ impl Harness {
                     task_id,
                     Some(turn),
                     "permission.decided",
-                    with_taint(
+                    marked(
                         json!({ "cardId": card.id, "by": "human", "decision": decision, "scope": scope }),
                         &label,
+                        native_exit,
                     ),
                 )?;
                 // Kept only once journaled: a grant never covers anything unrecorded.
                 self.grants().add(
                     task_id,
                     Grant {
-                        key,
+                        key: grouping,
                         card_id: card.id,
                         scope,
                         turn,
@@ -121,19 +151,24 @@ impl Harness {
             task_id,
             Some(turn),
             "permission.decided",
-            with_taint(
+            marked(
                 json!({ "key": key, "by": "policy", "decision": decision }),
                 &label,
+                native_exit,
             ),
         )?;
         Ok(decision)
     }
 }
 
-/// `taint` in a decision about an exit of a tainted task, absent otherwise.
-fn with_taint(mut payload: Value, label: &Option<String>) -> Value {
+/// `taint` in a decision about an exit of a tainted task, `nativeExit` in one
+/// about a native action that may leave the machine; absent otherwise.
+fn marked(mut payload: Value, label: &Option<String>, native_exit: bool) -> Value {
     if let Some(label) = label {
         payload["taint"] = json!(label);
+    }
+    if native_exit {
+        payload["nativeExit"] = json!(true);
     }
     payload
 }

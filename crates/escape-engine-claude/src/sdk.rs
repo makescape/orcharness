@@ -45,9 +45,23 @@ pub fn program(data: &Path) -> std::io::Result<PathBuf> {
             }))
             .collect(),
     };
-    candidates.into_iter().find(|p| p.is_absolute() && p.is_file()).ok_or_else(|| {
-        std::io::Error::other("Claude Agent SDK indisponible : construire escape-claude-sdk ou sélectionner le transport CLI")
-    })
+    candidates
+        .iter()
+        .find(|p| p.is_absolute() && p.is_file())
+        .cloned()
+        .ok_or_else(|| std::io::Error::other(missing(&candidates)))
+}
+
+/// Says where the bridge was looked for and the two ways out; the caller never falls back to
+/// `claude -p` on its own, which would hide a broken installation.
+fn missing(candidates: &[PathBuf]) -> String {
+    let searched: Vec<_> = candidates.iter().map(|p| p.display().to_string()).collect();
+    format!(
+        "Claude Agent SDK indisponible : escape-claude-sdk introuvable (cherché : {}). \
+         Réinstaller escape ou définir ESCAPE_CLAUDE_SDK sur le binaire du pont ; \
+         pour revenir à `claude -p`, désactiver le flag claude.sdk (claude.sdk=off).",
+        searched.join(", ")
+    )
 }
 
 pub(super) fn command(config: &ClaudeConfig, bridge: &Path) -> std::io::Result<Command> {
@@ -93,6 +107,18 @@ mod tests {
             "invalid JSON",
         ] {
             assert!(version_from(manifest).is_err());
+        }
+    }
+
+    #[test]
+    fn a_missing_bridge_names_the_places_searched_and_the_way_back() {
+        let message = missing(&[PathBuf::from("/opt/escape/escape-claude-sdk")]);
+        for part in [
+            "/opt/escape/escape-claude-sdk",
+            "ESCAPE_CLAUDE_SDK",
+            "claude.sdk=off",
+        ] {
+            assert!(message.contains(part), "{message}");
         }
     }
 }

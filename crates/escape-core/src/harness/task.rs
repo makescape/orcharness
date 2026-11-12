@@ -162,6 +162,7 @@ pub struct Task {
     /// Asks the sub-agents running now to stop, and a `wait` for workers to end.
     pub(super) agents_stop: Arc<AtomicBool>,
     /// Where workers run (`spawn_task`); `None` leaves the task without the worker tools.
+    #[cfg(feature = "orchestration")]
     pub(super) workers: Option<Arc<dyn WorkerSource>>,
     /// The task that started this one as a worker, from its `task.created`.
     pub(super) coordinator: Option<String>,
@@ -308,12 +309,20 @@ impl Task {
 
     /// The task can start workers from now on, when [`Self::can_run_workers`]; the
     /// engine must announce the worker tools too. Returns whether it can.
+    #[cfg(feature = "orchestration")]
     pub fn set_workers(&mut self, source: Arc<dyn WorkerSource>) -> bool {
         let can = self.can_run_workers();
         if can {
             self.workers = Some(source);
         }
         can
+    }
+
+    /// Without the `orchestration` feature no task runs workers: the engine is never
+    /// told of the worker tools.
+    #[cfg(not(feature = "orchestration"))]
+    pub fn set_workers(&mut self, _source: Arc<dyn WorkerSource>) -> bool {
+        false
     }
 }
 
@@ -583,6 +592,10 @@ impl Harness {
         if let Some(origin) = forked_from {
             created["forkedFrom"] = origin;
         }
+        // Absent rather than empty: a task the host creates journals what it always did.
+        if !self.config.run_options.is_empty() {
+            created["runOptions"] = Value::Object(self.config.run_options.clone());
+        }
         self.record(task_id, None, "task.created", created)?;
         let mut task = self.build_task(worktree, scratch, task_id, python, 0, mode)?;
         task.coordinator = worker
@@ -672,6 +685,7 @@ impl Harness {
             tool_dirs: self.config.toolchains.clone(),
             sandboxed: mode.sandboxed(),
             read_only: mode.read_only(),
+            confined_in_container: false,
             exec_timeout: self.config.exec_timeout,
             interrupt_grace: Duration::from_secs(2),
             startup_timeout: Duration::from_secs(15),
@@ -693,6 +707,7 @@ impl Harness {
                 .then(|| self.hub(self.config.mcp_servers.clone(), mcp_timeout(&self.config))),
             agents: None,
             agents_stop: Arc::default(),
+            #[cfg(feature = "orchestration")]
             workers: None,
             coordinator: None,
             rules: Rules::default(),

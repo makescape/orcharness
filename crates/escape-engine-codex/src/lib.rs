@@ -16,10 +16,36 @@ pub use config::{
     CodexConfig, Gateway, Mode, API_KEY_ENV, DISABLED_FEATURES, OPENROUTER_BASE_URL,
     OPENROUTER_KEY_ENV,
 };
+pub use escape_core::engine_program::ProgramChoice;
 pub use release::{
-    default_program, installed_program, release, standalone_program, version_from_user_agent,
-    Release, CODEX_VERSION,
+    choose_program, default_program, embedded_status, installed_program, machine_programs, release,
+    standalone_program, version_from_user_agent, Release, CODEX_VERSION,
 };
+
+use escape_core::compat::validation::Contract;
+use escape_core::contract_source;
+
+/// The model-free suite that validates an installed Codex (`tests/contract.rs`), and the
+/// sources a local result of it holds for: escape-host records and reads such results, the
+/// CLI reads them (`escape_core::compat::validation`), with this one digest.
+pub static CONTRACT: Contract = Contract::new(
+    "escape-engine-codex",
+    "contract",
+    "ESCAPE_CODEX_CONTRACT_VERSION",
+    &[
+        contract_source!("src/lib.rs"),
+        contract_source!("src/config.rs"),
+        contract_source!("src/client.rs"),
+        contract_source!("src/engine.rs"),
+        contract_source!("src/tools.rs"),
+        contract_source!("src/catalog.rs"),
+        contract_source!("src/auth.rs"),
+        contract_source!("src/accounts.rs"),
+        contract_source!("src/release.rs"),
+        contract_source!("tests/contract.rs"),
+        contract_source!("Cargo.toml"),
+    ],
+);
 
 pub use client::{AppServer, ClientError, Message};
 pub use escape_sandbox::EngineSandbox;

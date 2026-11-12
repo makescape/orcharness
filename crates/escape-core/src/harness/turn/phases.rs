@@ -44,18 +44,23 @@ impl Harness {
         id: String,
         name: String,
         input: Value,
+        exit: bool,
         denied: &mut usize,
     ) -> Result<ToolResult, HarnessError> {
-        let decision = self.authorize(
+        let request = PermissionRequest {
+            kind: RequestKind::Tool,
+            name,
+            input,
+        };
+        let grouping = native_grouping(&request);
+        let decision = self.authorize_grouped(
             &task.id,
             task.turn,
             task.mode,
             task.taint.sources(),
-            PermissionRequest {
-                kind: RequestKind::Tool,
-                name,
-                input,
-            },
+            request,
+            grouping,
+            exit,
         )?;
         Ok(match decision {
             Decision::Allow => ToolResult::Completed {
@@ -105,5 +110,66 @@ impl Harness {
             checkpoint,
             completion,
         })
+    }
+}
+
+/// What a grant on a native permission covers: the same action on the same
+/// resources (`bash ls` does not cover `bash rm -rf`). Without a readable list
+/// of resources the request is asked card by card.
+pub(super) fn native_grouping(request: &PermissionRequest) -> Option<String> {
+    let mut resources = request
+        .input
+        .get("resources")?
+        .as_array()?
+        .iter()
+        .map(|resource| resource.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    if resources.is_empty() {
+        return None;
+    }
+    resources.sort();
+    resources.dedup();
+    Some(json!([request.key(), resources]).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_grouping;
+    use crate::permissions::{PermissionRequest, RequestKind};
+    use serde_json::json;
+
+    fn request(name: &str, input: serde_json::Value) -> PermissionRequest {
+        PermissionRequest {
+            kind: RequestKind::Tool,
+            name: name.into(),
+            input,
+        }
+    }
+
+    #[test]
+    fn a_native_grant_covers_the_same_resources_only() {
+        let ls = native_grouping(&request("opencode.bash", json!({"resources":["ls"]})));
+        let rm = native_grouping(&request("opencode.bash", json!({"resources":["rm -rf /"]})));
+        let edit = native_grouping(&request("opencode.edit", json!({"resources":["ls"]})));
+        assert!(ls.is_some() && ls != rm && ls != edit);
+        assert_eq!(
+            native_grouping(&request(
+                "opencode.read",
+                json!({"resources":["b","a","a"]})
+            )),
+            native_grouping(&request("opencode.read", json!({"resources":["a","b"]}))),
+        );
+    }
+
+    #[test]
+    fn a_native_request_without_readable_resources_is_never_grouped() {
+        for input in [
+            json!({}),
+            json!({"resources":[]}),
+            json!({"resources":"ls"}),
+            json!({"resources":["ls", 1]}),
+        ] {
+            assert_eq!(native_grouping(&request("opencode.bash", input)), None);
+        }
     }
 }

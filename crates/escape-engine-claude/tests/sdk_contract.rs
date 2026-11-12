@@ -7,6 +7,14 @@ use std::time::Duration;
 fn sdk_bridge_preserves_the_signed_out_control_contract() {
     let data = tempfile::tempdir().unwrap();
     let mut config = ClaudeConfig::isolated(data.path());
+    // As `contract.rs`: the expected version kept by the native installer, by default.
+    if std::env::var_os("ESCAPE_CLAUDE").is_none() {
+        let expected = std::env::var("ESCAPE_CLAUDE_CONTRACT_VERSION")
+            .unwrap_or_else(|_| escape_engine_claude::CLAUDE_VERSION.into());
+        if let Some(kept) = escape_engine_claude::native_installer_version(&expected) {
+            config.program = vec![kept.into_os_string()];
+        }
+    }
     let Ok(bridge) = sdk::program(data.path()) else {
         escape_sandbox::testing::skip(format_args!(
             "SDK bridge absent; build harness/claude-sdk first"

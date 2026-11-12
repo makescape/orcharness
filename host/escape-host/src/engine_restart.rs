@@ -97,6 +97,18 @@ impl Launch {
             task.has_mcp(),
             program,
         )?;
+        // Where its model acts, checked against the engine itself, then journaled at every
+        // start beside its program (`engine.<id>.isolation`): a mismatch refuses the
+        // session before any turn, never labels a native one kernel-isolated.
+        let isolation = self.engine.confirm_isolation(engine.uses_native_tools())?;
+        harness
+            .record_engine_fact(
+                &task.id,
+                self.engine.id(),
+                "isolation",
+                serde_json::json!({ "isolation": isolation }),
+            )
+            .map_err(|e| e.to_string())?;
         engine.bind_task(&task.id).map_err(|e| e.to_string())?;
         for secret in engine.known_secrets() {
             harness

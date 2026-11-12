@@ -2,7 +2,11 @@
 
 use crate::auth;
 use crate::client::{AppServer, ClientError};
-use crate::release::{default_program, prefer_installed, version_from_user_agent, CODEX_VERSION};
+use crate::release::{
+    choose_program, default_program, prefer_installed, version_from_user_agent, CODEX_VERSION,
+};
+use escape_core::compat::Manifest;
+use escape_core::engine_program::ProgramChoice;
 use escape_sandbox::EngineSandbox;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -85,9 +89,10 @@ pub struct CodexConfig {
     pub sandbox: Option<EngineSandbox>,
     /// Home of the Codex CLI, whose login serves when `codex_home` has none.
     pub cli_home: Option<PathBuf>,
-    /// The versions escape mode accepts from `initialize`: [`CODEX_VERSION`] alone, as the
-    /// CLI and the bench run it. The app sets the version of the program it chose, the
-    /// machine's when its compatibility manifest says it is supported (DEV-ESC-82).
+    /// The versions escape mode accepts from `initialize`: [`CODEX_VERSION`] alone in
+    /// [`Self::isolated`]. The app (escape-host, DEV-ESC-82), the CLI and the bench
+    /// ([`Self::on_machine`]) set the version of the program they chose, the
+    /// machine's latest when escape runs it: a program replaced before its start is refused.
     pub accepted_versions: Vec<String>,
     /// The API key of an instance billed to the API ([`API_KEY_ENV`] only), set last,
     /// after every inherited `OPENAI*`/`CODEX_*` is removed and
@@ -159,6 +164,20 @@ pub(crate) fn withhold_inherited_identity(command: &mut Command) {
 }
 
 impl CodexConfig {
+    /// [`Self::isolated`] on the Codex [`choose_program`] chooses with `manifest` (the one
+    /// the app would use, read offline), at its version only: the CLI and the bench, which
+    /// then journal the choice (`engine.codex.program`).
+    pub fn on_machine(data_dir: &std::path::Path, manifest: &Manifest) -> (Self, ProgramChoice) {
+        let choice = choose_program(data_dir, manifest);
+        let mut config = Self::isolated(data_dir);
+        config.program = vec![choice.program.clone().into_os_string()];
+        config.accepted_versions = choice.accepted.clone();
+        (config, choice)
+    }
+
+    /// The pinned Codex ([`default_program`], or `ESCAPE_CODEX`), accepted at
+    /// [`CODEX_VERSION`] alone: what the contract tests validate by default, and the base
+    /// whose program escape-host and [`Self::on_machine`] replace with their choice.
     pub fn isolated(data_dir: &std::path::Path) -> Self {
         let program = std::env::var_os("ESCAPE_CODEX")
             .unwrap_or_else(|| prefer_installed(default_program(), data_dir));

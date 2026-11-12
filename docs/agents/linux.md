@@ -14,3 +14,16 @@ Confinement does not use cgroup v2: only the `user@<uid>.service` subtree of a s
 - **Network**: the kernel opens no socket (seccomp on `socket(2)`: no TCP, UDP, Unix or netlink), and Landlock refuses all TCP. An engine (`Services::Engine`) can access TCP 443 and 53 (Landlock), listens on no port, and opens only IP and netlink (seccomp), never a Unix socket: no SSH agent, D-Bus, or the secret stores behind them. A `stdio+net:` server (`Services::Network`) can access any TCP port, without listening. Accepted difference: UDP to any host and port remains open to engines and `stdio+net:`, because Landlock does not filter UDP and DNS needs it (like outbound ports on Windows). `socketpair(2)` remains allowed.
 - **The rest**: seccomp also refuses the kernel keyring (`keyctl`, `add_key`, `request_key`), io_uring (which opens sockets without `socket(2)`) and injecting keystrokes into a terminal (`TIOCSTI`, `TIOCLINUX`). The program cannot signal or trace anything outside its namespace (PID namespace, `ptrace` rule and Landlock ABI 6 scopes). `SECBIT_NOROOT`: root in the namespace regains no capabilities at `exec`.
 - `writable_siblings` is refused, as under AppContainer: Landlock grants a folder, not a family of future names. The Claude CLI Account therefore does not run under `engine.sandbox` (`CLI_UNSANDBOXABLE`), enabled by default since 08/11/2026 (DEV-ESC-85, details in `permission-modes.md`): refused with this message, never launched outside the sandbox. OpenCode (`EngineLoopback`) is refused there as well.
+
+### Bench only: the reviewer's kernel without namespaces
+
+In `container` mode (`tbench` build, feature `container` of `escape-sandbox`) no child is wrapped, except the
+read-only kernel of an auxiliary session (reviewer, compaction summary: `KernelConfig::confined_in_container`, set
+by `runtime/auxiliary.rs`). It goes through the same launcher in a mode without namespaces (`--landlock-only`,
+`linux/landlock_only.rs`, unknown to the default build): descriptors above 4 closed, every capability dropped,
+`no_new_privs`, the rules of `rules.rs` with every right of ABI 6 required (signal and abstract-socket scopes
+included), then `filter::program_without_namespaces` (the kernel's filter plus `chmod`/`chown`/xattr/`utime`,
+`ptrace`, `process_vm_*`, `pidfd_getfd`, `setsid`, `setpgid`, `unshare`, `setns`, and limits or scheduling of
+another process), and `exec` in place. A probe (`--probe-landlock-only`) runs the whole confinement once per
+process; when it fails, the auxiliary session is refused. Works under Docker's default seccomp profile (measured
+on Linux 7.2, ABI 10, as root and as uid 1000); limits and tests: `bench/decisive/README.md`, G2.

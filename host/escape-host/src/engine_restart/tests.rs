@@ -215,6 +215,33 @@ fn an_engine_killed_between_two_turns_is_started_again_from_a_recap() {
     bench.close();
 }
 
+/// A kernel engine's session says so in its view, and its journal at every start,
+/// a restart included, before the engine's first turn.
+#[test]
+fn a_session_states_its_isolation_in_its_view_and_at_every_engine_start() {
+    let Some(bench) = Bench::start("desk-isolation-a", "text") else {
+        return;
+    };
+    assert_eq!(bench.view().isolation, engines::Isolation::Kernel);
+    let view = serde_json::to_value(bench.view()).unwrap();
+    assert_eq!(view["isolation"], "kernel");
+    bench.kill_agent();
+    assert_eq!(bench.send("Encore"), None);
+    let facts: Vec<Event> = bench
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == "engine.scripted.isolation")
+        .collect();
+    assert_eq!(facts.len(), 2, "{:?}", bench.kinds());
+    assert!(facts
+        .iter()
+        .all(|e| e.payload == serde_json::json!({ "isolation": "kernel" })));
+    let kinds = bench.kinds();
+    let first = |kind: &str| kinds.iter().position(|k| k == kind).unwrap();
+    assert!(first("engine.scripted.isolation") < first("turn.started"));
+    bench.close();
+}
+
 #[test]
 fn an_engine_that_dies_at_every_start_is_given_up_after_three_restarts() {
     let Some(bench) = Bench::start("desk-restart-b", "text") else {

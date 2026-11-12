@@ -277,8 +277,14 @@ pub(in crate::harness) fn launch(
     spawn: &Spawn,
 ) -> Result<Launch, String> {
     let known = source.engines();
+    let withheld = source.withheld();
     let check = |engine: &str| match known.is_empty() || known.iter().any(|e| e == engine) {
         true => Ok(()),
+        false if withheld.iter().any(|e| e == engine) => Err(format!(
+            "spawn_task: the engine `{engine}` acts with its own tools, outside the isolated \
+kernel of this session, so no worker of it starts from here; the engines are: {}",
+            known.join(", ")
+        )),
         false => Err(format!(
             "spawn_task: no engine `{engine}` here; the engines are: {}",
             known.join(", ")
@@ -307,6 +313,13 @@ pub(in crate::harness) fn launch(
             .iter()
             .map(|a| a.name.as_str())
             .collect();
+        if task.declared_agents.withheld.contains(name) {
+            return Err(format!(
+                "spawn_task: the agent `{name}` runs on an engine that acts with its own tools, \
+outside the isolated kernel of this session, so no worker of it starts from here; the engines are: {}",
+                known.join(", ")
+            ));
+        }
         return Err(match names.is_empty() {
             true => format!("spawn_task: no agent named `{name}`: none is declared"),
             false => format!(

@@ -7,6 +7,9 @@
 //! Not the `semver` crate: it has no `||`, joins comparators by commas, and reads a partial
 //! `=1.2` as `1.2.*` where T3 Code reads `1.2.0`. A manifest written for one would mean
 //! something else to the other.
+//!
+//! Read by [`crate::compat`], the manifest of escape-host and of the CLI and the bench, and
+//! by [`crate::engine_program`], the rule of which program version escape runs.
 
 /// A stable version: three numbers, nothing after. A prerelease or a build is unknown to
 /// the manifest, as in T3 Code.

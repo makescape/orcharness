@@ -311,6 +311,7 @@ fn a_turn_without_a_free_place_waits_in_line_instead_of_starting() {
 }
 
 #[test]
+#[cfg(feature = "orchestration")]
 fn a_worker_gets_the_budget_of_its_coordinator_which_lends_its_place_while_it_waits() {
     use crate::workers::{answer, coordinator, kinds, setup_with, tool, write};
     use escape_harness::harness::WorkerSource;

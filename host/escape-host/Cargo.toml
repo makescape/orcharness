@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+default = ["orchestration"]
+# Forwarded to escape-core: workers, plans and the review loop (frozen, see escape-core).
+orchestration = ["escape-core/orchestration"]
 # escape-server: the sandbox backend of an SSH host.
 server = ["escape-sandbox/host"]
 

@@ -114,20 +114,32 @@ impl HarnessHost {
             "chatgpt" => accounts::chatgpt(&ready.data_dir, account),
             _ => accounts::claude(&ready.data_dir, ready.harness.journal(), account),
         };
-        // What it is signed in as, kept for the listing of duplicates (`providers::identity`):
-        // read here, never by a probe of its own. A failed read changes nothing.
         if let Some(engine) = EngineChoice::of_provider(provider) {
-            if view.error.is_none() || view.connected {
-                self.remember_account(
-                    engine,
-                    account,
-                    view.connected,
-                    view.email.as_deref(),
-                    view.organization.as_deref(),
-                );
-            }
+            self.remember_read(engine, account, &view);
         }
         Ok(view)
+    }
+
+    /// What a read says the account is signed in as, kept for the listing of duplicates
+    /// (`providers::identity`): read here, never by a probe of its own. A read only adds:
+    /// a login that expired reads as signed out without an error (the CLI's, and the
+    /// default account that borrows it), yet it is still the same account. Only a
+    /// sign-out or a removal forgets it.
+    pub(crate) fn remember_read(
+        &self,
+        engine: EngineChoice,
+        account: &AccountId,
+        view: &accounts::AccountView,
+    ) {
+        if view.connected {
+            self.remember_account(
+                engine,
+                account,
+                true,
+                view.email.as_deref(),
+                view.organization.as_deref(),
+            );
+        }
     }
 
     pub fn logout(&self, provider: &str, account: &AccountId) -> Result<(), String> {
@@ -565,6 +577,7 @@ mod tests {
             engine: engine.id(),
             account: Some(id.to_string()),
             instance: instance_of(engine, &id).to_string(),
+            isolation: engine.isolation(),
             state,
             error: None,
         };

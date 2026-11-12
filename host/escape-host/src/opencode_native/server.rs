@@ -218,6 +218,26 @@ impl Server {
         format!("{path}?{}", query.query().unwrap_or_default())
     }
 }
+#[cfg(test)]
+impl Server {
+    /// A server that never answers: nothing listens on the discard port.
+    pub(crate) fn unreachable(data: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            data: data.into(),
+            ledger: None,
+            owned_pid: None,
+            base: "http://127.0.0.1:9".into(),
+            password: SecretValue::new(String::new()),
+            client: reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_millis(500))
+                .timeout(Duration::from_secs(1))
+                .build()
+                .unwrap(),
+            child: Mutex::new(None),
+        })
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         if let Some(pid) = self.owned_pid {

@@ -68,8 +68,8 @@ impl RuntimeView {
         }
     }
 
-    /// The official installer takes a version, and leaves it where
-    /// `escape_engine_claude::default_program` looks for it first.
+    /// The official installer takes a version, and links it from `~/.local/bin/claude`,
+    /// where `escape_engine_claude::default_program` looks first.
     pub(super) fn with_claude_command(mut self) -> Self {
         if self.state != "ready" {
             self.install_command = Some(if cfg!(windows) {

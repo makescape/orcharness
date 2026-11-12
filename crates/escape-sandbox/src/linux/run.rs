@@ -43,6 +43,13 @@ const FORWARDED: [libc::c_int; 7] = [
 pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
     let outcome = match parse(args) {
         Ok(Request::Probe) => probe().map(|()| 0),
+        #[cfg(feature = "container")]
+        Ok(Request::ProbeLandlockOnly) => super::landlock_only::probe().map(|()| 0),
+        #[cfg(feature = "container")]
+        Ok(Request::Run(plan)) if plan.landlock_only => super::landlock_only::run(&plan),
+        Ok(Request::Run(plan)) if plan.landlock_only => {
+            Err("mode sans espaces de noms absent de ce binaire".into())
+        }
         Ok(Request::Run(plan)) => run(&plan),
         Err(error) => Err(error),
     };
@@ -80,6 +87,7 @@ fn probe() -> Result<(), String> {
         services: Services::None,
         program: PathBuf::new(),
         args: Vec::new(),
+        landlock_only: false,
     };
     confine(&plan, &filter)
 }

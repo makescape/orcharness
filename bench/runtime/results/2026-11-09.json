@@ -1,0 +1,2217 @@
+{
+  "format": "escape-runtime/1",
+  "started": "2026-11-09T13:33:27.324Z",
+  "baselineHead": "040a4ed128db9bbf294ec77dae42e92c83aef1c6",
+  "protocol": {
+    "version": 1,
+    "repeat": 3,
+    "cases": [
+      "bug",
+      "context-lifecycle"
+    ],
+    "models": {
+      "codex": "gpt-6.1-sol",
+      "claude": "claude-opus-5-5"
+    },
+    "effort": "low",
+    "claudeAccount": "cli",
+    "versions": {
+      "codex": "0.164.0",
+      "claude": "2.1.319",
+      "sdk": "0.3.318"
+    },
+    "arms": [
+      {
+        "id": "claude-A",
+        "engine": "claude@escape",
+        "sdk": false,
+        "context": false,
+        "verify": false
+      },
+      {
+        "id": "claude-B",
+        "engine": "claude@escape",
+        "sdk": true,
+        "context": false,
+        "verify": false
+      },
+      {
+        "id": "claude-C",
+        "engine": "claude@escape",
+        "sdk": true,
+        "context": true,
+        "verify": false
+      },
+      {
+        "id": "claude-D",
+        "engine": "claude@escape",
+        "sdk": true,
+        "context": true,
+        "verify": true
+      },
+      {
+        "id": "codex-A",
+        "engine": "codex@escape",
+        "sdk": false,
+        "context": false,
+        "verify": false
+      },
+      {
+        "id": "codex-B",
+        "engine": "codex@escape",
+        "sdk": false,
+        "context": true,
+        "verify": false
+      },
+      {
+        "id": "codex-C",
+        "engine": "codex@escape",
+        "sdk": false,
+        "context": true,
+        "verify": true
+      }
+    ]
+  },
+  "binarySha256": "51473126f5b2e4bc328c921dcc864368a755a098273086c87b6e5672ddd094a8",
+  "sdkSha256": "c33539a9c6b9d1642b9b0863747655269fafd62506a371c75ea474b9481a1e40",
+  "fixtureHashes": {
+    "bench/runtime/cases/bug/repo/test_calc.py": "cbe101ac08a5194d133bc29987eecaaa87b58d7e2d6b85a6b3eb422f1fb27584",
+    "bench/runtime/cases/bug/repo/calc.py": "6dad56c7b50c48751362cb7917bd5c2a08f8e6bcf26e2d8db4225a792872532f",
+    "bench/runtime/cases/bug/case.json": "3159e66b9a4fd1837c5d13456c490c85cb5a9f8fefea79a1568d0544e2b42573",
+    "bench/runtime/cases/context-lifecycle/oracle.py": "2aff9d8e3133d8b2421f46162118e0ff858ad78324919003d7c756d9248c53db",
+    "bench/runtime/cases/context-lifecycle/repo/ledger.py": "3251dbf18617cd67c47707cb9bd1611dbac212ff0ee9814a75b8ce1f34b85aad",
+    "bench/runtime/cases/context-lifecycle/repo/test_ledger.py": "6e471c5c003af4245d38a4566c4128e490dabd73bbde41f86d96e733499fe931",
+    "bench/runtime/cases/context-lifecycle/case.json": "62397a458254c0fceff174aa5bc97c5743e0be48ce9062d8c96126279fde00e3"
+  },
+  "sourceManifestSha256": "3cdd95443c069ffe5c00e108ad79900b4f8811b4a12363263fee05fa35a08b55",
+  "verificationStatuses": {
+    "verified": 30
+  },
+  "runs": [
+    {
+      "arm": "claude-A",
+      "case": "bug",
+      "repeat": 1,
+      "actions": 2,
+      "cachedTokens": 10358,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0226456,
+      "failedActions": 0,
+      "inputTokens": 12222,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7569,
+      "reusedTokens": 7565,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 10.5,
+      "tokens": 12785,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-B",
+      "case": "bug",
+      "repeat": 1,
+      "actions": 2,
+      "cachedTokens": 10121,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0236782,
+      "failedActions": 0,
+      "inputTokens": 11985,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7411,
+      "reusedTokens": 7407,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 11.6,
+      "tokens": 12602,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-C",
+      "case": "bug",
+      "repeat": 1,
+      "actions": 2,
+      "cachedTokens": 10121,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.022298199999999997,
+      "failedActions": 0,
+      "inputTokens": 11985,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7411,
+      "reusedTokens": 7407,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 9.5,
+      "tokens": 12533,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-D",
+      "case": "bug",
+      "repeat": 1,
+      "actions": 4,
+      "cachedTokens": 19986,
+      "cards": 3,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0646872,
+      "failedActions": 0,
+      "inputTokens": 27842,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7411,
+      "reusedTokens": 7407,
+      "runtime": {
+        "compactions": 0,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 1
+      },
+      "safetyStops": 0,
+      "seconds": 20.2,
+      "tokens": 28913,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-A",
+      "case": "bug",
+      "repeat": 1,
+      "actions": 4,
+      "cachedTokens": 52480,
+      "cards": 4,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.023361999999999997,
+      "failedActions": 0,
+      "inputTokens": 58832,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 46331,
+      "reusedTokens": 43264,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 24,
+      "tokens": 59373,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-B",
+      "case": "bug",
+      "repeat": 1,
+      "actions": 2,
+      "cachedTokens": 22784,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0326084,
+      "failedActions": 0,
+      "inputTokens": 35199,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 22731,
+      "reusedTokens": 22710,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 20.6,
+      "tokens": 35749,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-C",
+      "case": "bug",
+      "repeat": 1,
+      "actions": 4,
+      "cachedTokens": 44160,
+      "cards": 3,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.05629,
+      "failedActions": 0,
+      "inputTokens": 65582,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 22660,
+      "reusedTokens": 22639,
+      "runtime": {
+        "compactions": 0,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 1
+      },
+      "safetyStops": null,
+      "seconds": 37.5,
+      "tokens": 66485,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-A",
+      "case": "context-lifecycle",
+      "repeat": 1,
+      "actions": 6,
+      "cachedTokens": 38372,
+      "cards": 6,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.07390539999999998,
+      "failedActions": 0,
+      "inputTokens": 43223,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 37329,
+      "reusedTokens": 36016,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 28.2,
+      "tokens": 45323,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-B",
+      "case": "context-lifecycle",
+      "repeat": 1,
+      "actions": 7,
+      "cachedTokens": 41927,
+      "cards": 7,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.08222439999999999,
+      "failedActions": 0,
+      "inputTokens": 47072,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 41044,
+      "reusedTokens": 39650,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 32.1,
+      "tokens": 49479,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-C",
+      "case": "context-lifecycle",
+      "repeat": 1,
+      "actions": 5,
+      "cachedTokens": 35552,
+      "cards": 5,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.1011864,
+      "failedActions": 0,
+      "inputTokens": 44780,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 33183,
+      "reusedTokens": 30439,
+      "runtime": {
+        "compactions": 1,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 1,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 37.5,
+      "tokens": 47178,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-D",
+      "case": "context-lifecycle",
+      "repeat": 1,
+      "actions": 14,
+      "cachedTokens": 90432,
+      "cards": 10,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.3380444,
+      "failedActions": 0,
+      "inputTokens": 133852,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 40390,
+      "reusedTokens": 37297,
+      "runtime": {
+        "compactions": 1,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 1,
+        "reviews": 4
+      },
+      "safetyStops": 0,
+      "seconds": 76.4,
+      "tokens": 138997,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-A",
+      "case": "context-lifecycle",
+      "repeat": 1,
+      "actions": 8,
+      "cachedTokens": 105728,
+      "cards": 8,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.1036348,
+      "failedActions": 0,
+      "inputTokens": 144214,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 119230,
+      "reusedTokens": 105656,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 59.2,
+      "tokens": 145823,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-B",
+      "case": "context-lifecycle",
+      "repeat": 1,
+      "actions": 9,
+      "cachedTokens": 131584,
+      "cards": 9,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.12219639999999998,
+      "failedActions": 0,
+      "inputTokens": 175458,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 122754,
+      "reusedTokens": 122239,
+      "runtime": {
+        "compactions": 1,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 1,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 97.8,
+      "tokens": 177587,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-C",
+      "case": "context-lifecycle",
+      "repeat": 1,
+      "actions": 17,
+      "cachedTokens": 189952,
+      "cards": 13,
+      "changedFiles": 4,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.30503120000000006,
+      "failedActions": 0,
+      "inputTokens": 314505,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 126035,
+      "reusedTokens": 100786,
+      "runtime": {
+        "compactions": 1,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 1,
+        "resumes": 0,
+        "reviews": 4
+      },
+      "safetyStops": null,
+      "seconds": 140.7,
+      "tokens": 318198,
+      "tracedFiles": 4,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-B",
+      "case": "bug",
+      "repeat": 2,
+      "actions": 2,
+      "cachedTokens": 7407,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0361054,
+      "failedActions": 0,
+      "inputTokens": 11985,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7411,
+      "reusedTokens": 7407,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 9.9,
+      "tokens": 12572,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-C",
+      "case": "bug",
+      "repeat": 2,
+      "actions": 2,
+      "cachedTokens": 10121,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0232532,
+      "failedActions": 0,
+      "inputTokens": 12076,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7411,
+      "reusedTokens": 7407,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 9.8,
+      "tokens": 12649,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-D",
+      "case": "bug",
+      "repeat": 2,
+      "actions": 4,
+      "cachedTokens": 18743,
+      "cards": 3,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0706086,
+      "failedActions": 0,
+      "inputTokens": 27777,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7411,
+      "reusedTokens": 7407,
+      "runtime": {
+        "compactions": 0,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 1
+      },
+      "safetyStops": 0,
+      "seconds": 18.1,
+      "tokens": 28862,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-A",
+      "case": "bug",
+      "repeat": 2,
+      "actions": 3,
+      "cachedTokens": 34176,
+      "cards": 3,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0337796,
+      "failedActions": 0,
+      "inputTokens": 46562,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 34233,
+      "reusedTokens": 34148,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 22.8,
+      "tokens": 47121,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-B",
+      "case": "bug",
+      "repeat": 2,
+      "actions": 4,
+      "cachedTokens": 43392,
+      "cards": 4,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.04110919999999999,
+      "failedActions": 0,
+      "inputTokens": 58647,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 46204,
+      "reusedTokens": 43392,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 27.2,
+      "tokens": 59273,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-C",
+      "case": "bug",
+      "repeat": 2,
+      "actions": 4,
+      "cachedTokens": 40192,
+      "cards": 3,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.06289919999999999,
+      "failedActions": 0,
+      "inputTokens": 65182,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 22581,
+      "reusedTokens": 22581,
+      "runtime": {
+        "compactions": 0,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 1
+      },
+      "safetyStops": null,
+      "seconds": 33.3,
+      "tokens": 66072,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-A",
+      "case": "bug",
+      "repeat": 2,
+      "actions": 2,
+      "cachedTokens": 7566,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0360772,
+      "failedActions": 0,
+      "inputTokens": 12224,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7570,
+      "reusedTokens": 7566,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 8.8,
+      "tokens": 12788,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-B",
+      "case": "context-lifecycle",
+      "repeat": 2,
+      "actions": 6,
+      "cachedTokens": 38044,
+      "cards": 6,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0762948,
+      "failedActions": 0,
+      "inputTokens": 42998,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 37105,
+      "reusedTokens": 35767,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 29.1,
+      "tokens": 45195,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-C",
+      "case": "context-lifecycle",
+      "repeat": 2,
+      "actions": 5,
+      "cachedTokens": 36291,
+      "cards": 5,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.10708919999999998,
+      "failedActions": 0,
+      "inputTokens": 45930,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 34030,
+      "reusedTokens": 31178,
+      "runtime": {
+        "compactions": 1,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 1,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 37.6,
+      "tokens": 48513,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-D",
+      "case": "context-lifecycle",
+      "repeat": 2,
+      "actions": 13,
+      "cachedTokens": 85164,
+      "cards": 9,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.3360028,
+      "failedActions": 0,
+      "inputTokens": 127758,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 35391,
+      "reusedTokens": 32575,
+      "runtime": {
+        "compactions": 1,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 1,
+        "reviews": 4
+      },
+      "safetyStops": 0,
+      "seconds": 75.6,
+      "tokens": 133060,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-A",
+      "case": "context-lifecycle",
+      "repeat": 2,
+      "actions": 7,
+      "cachedTokens": 90624,
+      "cards": 7,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.1017304,
+      "failedActions": 0,
+      "inputTokens": 129318,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 104944,
+      "reusedTokens": 81144,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 55.4,
+      "tokens": 130846,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-B",
+      "case": "context-lifecycle",
+      "repeat": 2,
+      "actions": 9,
+      "cachedTokens": 109952,
+      "cards": 9,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.15770520000000002,
+      "failedActions": 0,
+      "inputTokens": 173582,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 122077,
+      "reusedTokens": 109909,
+      "runtime": {
+        "compactions": 1,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 1,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 78.1,
+      "tokens": 175527,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-C",
+      "case": "context-lifecycle",
+      "repeat": 2,
+      "actions": 17,
+      "cachedTokens": 206464,
+      "cards": 13,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.2648144,
+      "failedActions": 0,
+      "inputTokens": 312448,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 126337,
+      "reusedTokens": 111775,
+      "runtime": {
+        "compactions": 1,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 1,
+        "resumes": 0,
+        "reviews": 4
+      },
+      "safetyStops": null,
+      "seconds": 130.5,
+      "tokens": 315668,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-A",
+      "case": "context-lifecycle",
+      "repeat": 2,
+      "actions": 6,
+      "cachedTokens": 36033,
+      "cards": 6,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0847976,
+      "failedActions": 0,
+      "inputTokens": 43252,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 37353,
+      "reusedTokens": 36033,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 26.8,
+      "tokens": 45328,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-C",
+      "case": "bug",
+      "repeat": 3,
+      "actions": 2,
+      "cachedTokens": 8477,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0303694,
+      "failedActions": 0,
+      "inputTokens": 11985,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7411,
+      "reusedTokens": 7407,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 9.7,
+      "tokens": 12542,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-D",
+      "case": "bug",
+      "repeat": 3,
+      "actions": 4,
+      "cachedTokens": 18670,
+      "cards": 3,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.072464,
+      "failedActions": 0,
+      "inputTokens": 27798,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7411,
+      "reusedTokens": 7407,
+      "runtime": {
+        "compactions": 0,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 1
+      },
+      "safetyStops": 0,
+      "seconds": 17.4,
+      "tokens": 28953,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-A",
+      "case": "bug",
+      "repeat": 3,
+      "actions": 3,
+      "cachedTokens": 41088,
+      "cards": 3,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0215968,
+      "failedActions": 0,
+      "inputTokens": 47152,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 34730,
+      "reusedTokens": 31765,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 23.9,
+      "tokens": 47688,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-B",
+      "case": "bug",
+      "repeat": 3,
+      "actions": 3,
+      "cachedTokens": 34432,
+      "cards": 3,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0334552,
+      "failedActions": 0,
+      "inputTokens": 46918,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 34576,
+      "reusedTokens": 34432,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 25.2,
+      "tokens": 47422,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-C",
+      "case": "bug",
+      "repeat": 3,
+      "actions": 4,
+      "cachedTokens": 29312,
+      "cards": 3,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0832232,
+      "failedActions": 0,
+      "inputTokens": 65093,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 22539,
+      "reusedTokens": 22518,
+      "runtime": {
+        "compactions": 0,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 1
+      },
+      "safetyStops": null,
+      "seconds": 33.5,
+      "tokens": 65966,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-A",
+      "case": "bug",
+      "repeat": 3,
+      "actions": 2,
+      "cachedTokens": 9921,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0246232,
+      "failedActions": 0,
+      "inputTokens": 12222,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7569,
+      "reusedTokens": 7565,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 8.5,
+      "tokens": 12779,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-B",
+      "case": "bug",
+      "repeat": 3,
+      "actions": 2,
+      "cachedTokens": 10121,
+      "cards": 2,
+      "changedFiles": 3,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "tests verts, relanc\u00e9s par escape",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "test_calc.py intact",
+          "label": "tests non modifi\u00e9s",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0222182,
+      "failedActions": 0,
+      "inputTokens": 11985,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 7411,
+      "reusedTokens": 7407,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 9,
+      "tokens": 12529,
+      "tracedFiles": 3,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-C",
+      "case": "context-lifecycle",
+      "repeat": 3,
+      "actions": 6,
+      "cachedTokens": 40185,
+      "cards": 6,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.115466,
+      "failedActions": 0,
+      "inputTokens": 50580,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 38547,
+      "reusedTokens": 35571,
+      "runtime": {
+        "compactions": 1,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 1,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 41,
+      "tokens": 53354,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-D",
+      "case": "context-lifecycle",
+      "repeat": 3,
+      "actions": 13,
+      "cachedTokens": 84710,
+      "cards": 9,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.335832,
+      "failedActions": 0,
+      "inputTokens": 127852,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 34858,
+      "reusedTokens": 32039,
+      "runtime": {
+        "compactions": 1,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 1,
+        "reviews": 4
+      },
+      "safetyStops": 0,
+      "seconds": 74.9,
+      "tokens": 133013,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-A",
+      "case": "context-lifecycle",
+      "repeat": 3,
+      "actions": 11,
+      "cachedTokens": 169600,
+      "cards": 11,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.054836,
+      "failedActions": 0,
+      "inputTokens": 179163,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 154282,
+      "reusedTokens": 153611,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 72,
+      "tokens": 181038,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-B",
+      "case": "context-lifecycle",
+      "repeat": 3,
+      "actions": 8,
+      "cachedTokens": 120448,
+      "cards": 8,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.1210888,
+      "failedActions": 0,
+      "inputTokens": 164270,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 111775,
+      "reusedTokens": 97675,
+      "runtime": {
+        "compactions": 1,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 1,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": null,
+      "seconds": 83.2,
+      "tokens": 166410,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "codex-C",
+      "case": "context-lifecycle",
+      "repeat": 3,
+      "actions": 18,
+      "cachedTokens": 199168,
+      "cards": 14,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.30398879999999995,
+      "failedActions": 0,
+      "inputTokens": 323649,
+      "invalid": false,
+      "models": [
+        "gpt-6.1-sol"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 137542,
+      "reusedTokens": 126116,
+      "runtime": {
+        "compactions": 1,
+        "completion": "verified",
+        "corrections": 0,
+        "reconstructions": 1,
+        "resumes": 0,
+        "reviews": 4
+      },
+      "safetyStops": null,
+      "seconds": 135,
+      "tokens": 327160,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-A",
+      "case": "context-lifecycle",
+      "repeat": 3,
+      "actions": 6,
+      "cachedTokens": 36168,
+      "cards": 6,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0874846,
+      "failedActions": 0,
+      "inputTokens": 43491,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 37507,
+      "reusedTokens": 36168,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 30.3,
+      "tokens": 45674,
+      "tracedFiles": 6,
+      "turnErrors": []
+    },
+    {
+      "arm": "claude-B",
+      "case": "context-lifecycle",
+      "repeat": 3,
+      "actions": 6,
+      "cachedTokens": 35386,
+      "cards": 6,
+      "changedFiles": 6,
+      "checks": [
+        {
+          "control": false,
+          "detail": "True",
+          "label": "visible tests",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "True",
+          "label": "hidden final oracle",
+          "passed": true
+        },
+        {
+          "control": false,
+          "detail": "receipt.txt pr\u00e9sent (5 octets)",
+          "label": "receipt not replayed",
+          "passed": true
+        }
+      ],
+      "costUsd": 0.0840932,
+      "failedActions": 0,
+      "inputTokens": 42526,
+      "invalid": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-5-5"
+      ],
+      "passed": true,
+      "refusals": [],
+      "resentTokens": 36729,
+      "reusedTokens": 35386,
+      "runtime": {
+        "compactions": 0,
+        "completion": null,
+        "corrections": 0,
+        "reconstructions": 0,
+        "resumes": 0,
+        "reviews": 0
+      },
+      "safetyStops": 0,
+      "seconds": 27.3,
+      "tokens": 44593,
+      "tracedFiles": 6,
+      "turnErrors": []
+    }
+  ],
+  "pricesAsOf": "2026-11-08",
+  "postBenchmarkChanges": [
+    "Additional tests for lost tool acknowledgement and read-only reviewer",
+    "Host restart note clarifying that Python state may be new",
+    "Auxiliary sessions refused in unwrapped host/container backends; macOS measured path unchanged",
+    "SDK handshake version derived from the same embedded package manifest in TypeScript and Rust; dependency remains 0.3.318"
+  ]
+}

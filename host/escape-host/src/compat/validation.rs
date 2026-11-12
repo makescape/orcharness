@@ -1,35 +1,16 @@
 //! Local, model-free contract results. Remote manifests can revoke them, never create them.
-use super::{Current, Manifest, Status};
-use serde::{Deserialize, Serialize};
+//! Reading and matching them is `escape_core::compat::validation`'s, shared with the CLI;
+//! here, what records one after its suite ran ([`runner`], which needs cargo).
+use super::{Current, Manifest};
 use std::path::Path;
 use std::sync::Arc;
 pub mod runner;
 
-pub const FILE: &str = "compat-validations.json";
-const MAX_BYTES: u64 = 32 * 1024;
-
-/// A result is valid only for this adapter's source and this platform.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Validation {
-    #[serde(default = "legacy_codex")]
-    pub engine: String,
-    pub version: String,
-    pub contract: String,
-    pub platform: String,
-}
-
-pub fn platform() -> String {
-    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
-}
+pub use escape_core::compat::validation::{platform, read, Validation, FILE, MAX_BYTES};
 
 /// Compatibility alias for the first version of the local validation tool.
 pub fn contract() -> String {
     super::contracts::CODEX.digest()
-}
-
-fn legacy_codex() -> String {
-    "codex".into()
 }
 
 pub fn result(version: String) -> Result<Validation, String> {
@@ -53,23 +34,6 @@ pub fn result_for(engine: &str, version: String) -> Result<Validation, String> {
         contract: contract.digest(),
         platform: platform(),
     })
-}
-
-fn read(data_dir: &Path) -> Result<Vec<Validation>, String> {
-    use std::io::Read;
-    let file = match std::fs::File::open(data_dir.join(FILE)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.to_string()),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("fichier de validations trop volumineux".into());
-    }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 /// Called only after the complete contract suite succeeds. Replaces one version's result atomically.
@@ -123,46 +87,30 @@ impl Drop for ValidationLock {
 }
 
 pub(super) fn apply(mut current: Current, data_dir: &Path) -> Current {
-    Arc::make_mut(&mut current.manifest).local_versions.clear();
-    match read(data_dir) {
-        Ok(all) => {
-            Arc::make_mut(&mut current.manifest).local_versions = all
-                .into_iter()
-                .filter(|v| v.platform == platform())
-                .filter(|v| {
-                    crate::engines::EngineChoice::parse(&v.engine)
-                        .ok()
-                        .and_then(|engine| engine.contract())
-                        .is_some_and(|contract| contract.digest() == v.contract)
-                })
-                .filter(|v| super::semver::Version::parse_stable(&v.version).is_some())
-                .map(|v| (v.engine, v.version))
-                .collect();
+    let manifest: &mut Manifest = Arc::make_mut(&mut current.manifest);
+    let digest = |engine: &str| {
+        crate::engines::EngineChoice::parse(engine)
+            .ok()
+            .and_then(|engine| engine.contract())
+            .map(|contract| contract.digest())
+    };
+    match escape_core::compat::validation::matching(data_dir, digest) {
+        Ok(found) => manifest.set_local_versions(found),
+        Err(error) => {
+            manifest.set_local_versions(Vec::new());
+            eprintln!(
+                "[escape] {}",
+                escape_core::compat::validation::ignored(&error)
+            );
         }
-        Err(error) => eprintln!("[escape] validations locales des moteurs ignorées : {error}"),
     }
     current
-}
-
-pub(super) fn supports(
-    manifest: &Manifest,
-    engine: &str,
-    version: Option<&str>,
-    status: Status,
-) -> bool {
-    status == Status::Unknown
-        && version.is_some_and(|version| {
-            manifest
-                .local_versions
-                .iter()
-                .any(|(driver, v)| driver == engine && v == version)
-        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compat::{Origin, CACHE_FILE};
+    use crate::compat::{Origin, Status, CACHE_FILE};
 
     #[test]
     fn engines_are_independent_and_legacy_results_are_codex_only() {

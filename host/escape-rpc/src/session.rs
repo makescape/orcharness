@@ -18,6 +18,24 @@ pub enum TaskState {
     Closed,
 }
 
+/// Where the model of a session acts, and so which of escape's guarantees hold for it.
+/// The host derives it from the engine's registry entry alone, and refuses an engine
+/// whose tools are not where its entry says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    /// Only through `run_code` in escape's isolated kernel: its sandbox, the permission
+    /// mode's cards, the journal of each cell and the task's taint apply, and the engine
+    /// process runs under `engine.sandbox` when the machine turns it on.
+    Kernel,
+    /// Through the engine's own native tools (OpenCode's native driver, authorized by the
+    /// user), in the CLI's usual profile: neither the kernel, its sandbox, the engine
+    /// sandbox nor taint confine them. Only the engine's own permission requests become
+    /// cards; Full access lets them run without one.
+    Native,
+}
+
 /// State of a task as the window lists it after a reload.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -32,6 +50,10 @@ pub struct TaskView {
     pub account: Option<String>,
     /// The provider instance it runs on (`providers`), from its engine and account.
     pub instance: String,
+    /// Where its model acts. Absent from an older server: a client never reads its
+    /// absence as `kernel`, and claims no kernel, sandbox or taint protection then.
+    #[cfg_attr(test, ts(as = "Option<Isolation>", optional))]
+    pub isolation: Isolation,
     pub state: TaskState,
     pub error: Option<String>,
 }

@@ -12,9 +12,11 @@ mod kernel;
 mod kernel_limits;
 mod modes_agents;
 mod permissions;
+#[cfg(feature = "orchestration")]
 mod plans;
 mod python_env;
 mod rules;
+#[cfg(feature = "orchestration")]
 mod runtime;
 mod search_mcp;
 mod secret_values;
@@ -22,4 +24,5 @@ mod secret_written;
 mod skills;
 mod support;
 mod taint;
+#[cfg(feature = "orchestration")]
 mod workers;

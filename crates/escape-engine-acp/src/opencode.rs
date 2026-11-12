@@ -32,10 +32,14 @@
 use crate::setup::{
     self, AgentAuth, AgentSetup, Archive, AuthProvider, ConfiguredProviders, Release,
 };
-use crate::{program_on_path, AcpAgent, AgentEnv, MCP_SERVER};
+use crate::{program_on_path, AcpAgent, AcpConfig, AgentEnv, MCP_SERVER};
+use escape_core::compat::validation::Contract;
+use escape_core::compat::Manifest;
+use escape_core::contract_source;
+use escape_core::engine_program::{self, ProgramChoice, Spec};
 use serde_json::{json, Value};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The version its contract test validated (`tests/opencode.rs`).
 pub const OPENCODE_VERSION: &str = "2.2.6";
@@ -139,10 +143,9 @@ pub fn release() -> Option<Release> {
 }
 
 /// `ESCAPE_OPENCODE`, else the copy escape installed in `data_dir`, else `opencode` along
-/// the PATH of the login shell: the program of the CLI and the bench, where another version
-/// than [`OPENCODE_VERSION`] is refused at `initialize`. The app chooses its own
-/// (`programs/` of `escape-host`): the machine's when its compatibility manifest says that
-/// version is supported, whose configuration the contract test checked the same way.
+/// the PATH of the login shell, accepted at [`OPENCODE_VERSION`] alone ([`AcpConfig::new`]):
+/// what the contract test validates by default. The app (`programs/` of `escape-host`) and
+/// the CLI and the bench ([`on_machine`]) replace it with their choice.
 pub fn program(data_dir: &Path) -> OsString {
     setup::resolve(
         std::env::var_os(PROGRAM_ENV),
@@ -150,6 +153,92 @@ pub fn program(data_dir: &Path) -> OsString {
         || program_on_path("opencode"),
     )
 }
+
+/// OpenCode to [`engine_program::choose`].
+const SPEC: Spec<'static> = Spec {
+    id: "opencode",
+    name: "OpenCode",
+    command: "opencode",
+    validated: OPENCODE_VERSION,
+};
+
+/// The OpenCode programs of this machine: the first `opencode` along the PATH of the login
+/// shell (the user's current CLI), the place escape-host looks too (`Machine::OnPath`).
+pub fn machine_programs() -> Vec<PathBuf> {
+    let path = escape_platform::shell_path::login_path();
+    escape_platform::shell_path::find_all(SETUP.command, &path)
+        .into_iter()
+        .take(1)
+        .collect()
+}
+
+/// The OpenCode of the CLI and the bench, chosen as escape-host chooses the app's (same
+/// places, same rule, `escape_core::engine_program`), with `manifest`, the one the app
+/// would use (`escape_core::compat::offline`): `ESCAPE_OPENCODE` first, whatever it is;
+/// else the machine's `opencode` when its version is the validated one, or a newer one the
+/// manifest neither refuses nor excludes (run unchecked); else escape's copy of the
+/// validated version in `data_dir`; else none. Runs `--version` of the programs it weighs,
+/// in the agent's folder of `data_dir`, never the user's.
+pub fn choose_program(data_dir: &Path, manifest: &Manifest) -> ProgramChoice {
+    let named = std::env::var_os(PROGRAM_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let machine = match named {
+        Some(_) => Vec::new(),
+        None => machine_programs(),
+    };
+    let copy = release().map(|release| release.program(data_dir));
+    engine_program::choose(&SPEC, named, machine, copy, manifest, |program| {
+        read_version(program, data_dir)
+    })
+}
+
+/// [`AcpConfig::new`] on the OpenCode [`choose_program`] chooses, at its version only: a
+/// program replaced before its start is refused at `initialize`. The CLI and the bench then
+/// journal the choice (`engine.opencode.program`).
+pub fn on_machine(data_dir: &Path, manifest: &Manifest) -> (AcpConfig, ProgramChoice) {
+    let choice = choose_program(data_dir, manifest);
+    let config = AcpConfig::new(&OPENCODE, data_dir).with_program(
+        choice.program.clone().into_os_string(),
+        choice.accepted.clone(),
+    );
+    (config, choice)
+}
+
+/// `<program> --version` (`opencode v2.2.6`) with the agent's own environment, as
+/// « Réglages » reads it; `None` when it does not answer.
+fn read_version(program: &Path, data_dir: &Path) -> Option<String> {
+    AcpConfig::new(&OPENCODE, data_dir)
+        .with_program(program.as_os_str().to_owned(), Vec::new())
+        .installed_version()
+        .ok()
+        .flatten()
+}
+
+/// The model-free suite that validates an installed OpenCode (`tests/opencode.rs`), and the
+/// sources a local result of it holds for: escape-host records and reads such results, the
+/// CLI reads them (`escape_core::compat::validation`), with this one digest.
+pub static CONTRACT: Contract = Contract::new(
+    "escape-engine-acp",
+    "opencode",
+    "ESCAPE_OPENCODE_CONTRACT_VERSION",
+    &[
+        contract_source!("src/bridge/fifo.rs"),
+        contract_source!("src/bridge/mod.rs"),
+        contract_source!("src/catalog.rs"),
+        contract_source!("src/check.rs"),
+        contract_source!("src/client.rs"),
+        contract_source!("src/engine/mod.rs"),
+        contract_source!("src/engine/turn.rs"),
+        contract_source!("src/lib.rs"),
+        contract_source!("src/mcp.rs"),
+        contract_source!("src/opencode.rs"),
+        contract_source!("src/rpc.rs"),
+        contract_source!("src/setup.rs"),
+        contract_source!("tests/opencode.rs"),
+        contract_source!("Cargo.toml"),
+    ],
+);
 
 /// `auth list --format json`: `[{"id", "name", "connections": [{"type", "id", "label",
 /// "method"}]}]`, no secret in it; other fields are ignored.
@@ -433,6 +522,89 @@ mod tests {
         assert_eq!(
             envs[std::ffi::OsStr::new("OPENCODE_CONFIG_PROJECT_DISABLE")],
             Some(std::ffi::OsStr::new("1"))
+        );
+    }
+
+    /// The CLI and the bench choose OpenCode by the app's rule, with the manifest it would
+    /// use: the machine's latest version, unchecked; never an older or a refused one.
+    #[cfg(unix)]
+    #[test]
+    fn the_machines_latest_opencode_runs_unless_the_manifest_refuses_it() {
+        use escape_core::compat::Status;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let fake = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho 'opencode v{version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let latest = fake("opencode", "2.2.9");
+        let older = fake("older", "2.2.5");
+        let copy = dir.path().join("copy");
+        std::fs::write(&copy, "").unwrap();
+        let choose = |named: Option<PathBuf>, machine: Vec<PathBuf>, manifest: &Manifest| {
+            engine_program::choose(&SPEC, named, machine, Some(copy.clone()), manifest, |p| {
+                read_version(p, &data)
+            })
+        };
+        let embedded = Manifest::embedded();
+        // Newer than the validated version: it runs at its own version alone, unchecked.
+        let choice = choose(None, vec![latest.clone()], &embedded);
+        assert_eq!(
+            (
+                choice.source,
+                &choice.program,
+                &choice.accepted,
+                choice.status
+            ),
+            (
+                "machine",
+                &latest,
+                &vec!["2.2.9".to_owned()],
+                Some(Status::Unknown)
+            )
+        );
+        let journal = choice.journal();
+        assert_eq!(
+            (&journal["status"], &journal["locallyValidated"]),
+            (&json!("unknown"), &json!(false))
+        );
+        // Older: escape's copy of the validated version.
+        let choice = choose(None, vec![older.clone()], &embedded);
+        assert_eq!(
+            (choice.source, &choice.program, &choice.accepted),
+            ("escape", &copy, &vec![OPENCODE_VERSION.to_owned()])
+        );
+        assert_eq!(choice.journal()["machine"]["version"], "2.2.5");
+        // Refused by the manifest in use: passed over, and its message says why.
+        let refusing = Manifest::parse(
+            json!({ "version": 2, "compatibility": [{ "engine": "opencode",
+                "escapeRange": ">=0.0.0", "ranges": [{ "range": "=2.2.9", "status": "broken" }] }] })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let choice = choose(None, vec![latest.clone()], &refusing);
+        assert_eq!((choice.source, &choice.program), ("escape", &copy));
+        let seen = choice.machine.unwrap();
+        assert_eq!(seen.status, Status::Broken);
+        assert!(seen.message.unwrap().contains("connu pour ne pas marcher"));
+        // Validated on this machine by its local contract result: `supported`, said so.
+        let mut validated = Manifest::embedded();
+        validated.set_local_versions(vec![("opencode".into(), "2.2.9".into())]);
+        let choice = choose(None, vec![latest.clone()], &validated);
+        assert_eq!(
+            (choice.status, choice.local, &choice.accepted),
+            (Some(Status::Supported), true, &vec!["2.2.9".to_owned()])
+        );
+        assert_eq!(choice.journal()["locallyValidated"], true);
+        // `ESCAPE_OPENCODE` comes first; older, the engine accepts the validated one alone.
+        let choice = choose(Some(older.clone()), vec![latest], &embedded);
+        assert_eq!(
+            (choice.named, &choice.program, &choice.accepted),
+            (true, &older, &vec![OPENCODE_VERSION.to_owned()])
         );
     }
 

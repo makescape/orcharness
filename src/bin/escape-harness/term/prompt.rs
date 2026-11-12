@@ -4,6 +4,10 @@
 use super::{paint, AMBER, DIM, RED};
 use escape_harness::permissions::{Answer, Approver, Card, Decision, Scope};
 use std::io::{BufRead, Write};
+use std::sync::Mutex;
+
+/// Held while a card waits for its answer in the terminal.
+static ASKING: Mutex<()> = Mutex::new(());
 
 pub struct Prompt {
     pub yes: bool,
@@ -33,6 +37,8 @@ impl Approver for Prompt {
                 scope,
             };
         }
+        // The cards of `--workers` come from several threads: one question at a time.
+        let _asking = ASKING.lock().unwrap_or_else(|p| p.into_inner());
         let choices = if card.groupable {
             "[o] oui · [t] pour ce tour · [T] pour la tâche · [N] non"
         } else {

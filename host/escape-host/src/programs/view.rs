@@ -37,7 +37,7 @@ fn program_view(program: &Program) -> ProgramView {
     ProgramView {
         path: program.path.display().to_string(),
         version: program.version.clone(),
-        compatibility: program.compatibility.clone(),
+        compatibility: compat::wire(&program.compatibility),
     }
 }
 

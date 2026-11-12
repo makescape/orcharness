@@ -13,6 +13,13 @@ use std::path::Path;
 
 /// Kinds of event one read of [`HarnessHost::journal_of_kinds`] takes.
 const MAX_KINDS: usize = 16;
+/// `reviewProtocol` of `harness_status`: 0 without the `orchestration` feature, as on an
+/// older machine, so that a window sends no review configuration here.
+const REVIEW_PROTOCOL: u32 = if cfg!(feature = "orchestration") {
+    1
+} else {
+    0
+};
 
 impl HarnessHost {
     pub fn status(&self) -> api::StatusView {
@@ -26,7 +33,7 @@ impl HarnessHost {
                 let status = ready.harness.status();
                 api::StatusView {
                     runtime_protocol: 1,
-                    review_protocol: 1,
+                    review_protocol: REVIEW_PROTOCOL,
                     rpc_protocol: escape_rpc::PROTOCOL_VERSION,
                     available: true,
                     reason: None,
@@ -41,7 +48,7 @@ impl HarnessHost {
             }
             Err(reason) => api::StatusView {
                 runtime_protocol: 1,
-                review_protocol: 1,
+                review_protocol: REVIEW_PROTOCOL,
                 rpc_protocol: escape_rpc::PROTOCOL_VERSION,
                 available: false,
                 reason: Some(reason),

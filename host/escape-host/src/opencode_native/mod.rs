@@ -1,9 +1,11 @@
 //! Native OpenCode 2 provider: the user's CLI profile, local or configured HTTP server.
 mod continuation;
 mod engine;
+#[cfg(test)]
+pub(crate) use engine::can_leave;
 pub mod forms;
 mod ledger;
-mod server;
+pub(crate) mod server;
 pub mod settings;
 mod stream;
 use crate::{

@@ -1,12 +1,15 @@
 //! `usecase` and `bench`: fixture repositories, real turns, checks run by
 //! escape, and the comparison table read by the inspector (`apps/inspector/`, Benchmarks page).
 use crate::cli::Options;
-use crate::engines::{check_accounts, connect_engine, probe_engine, require_sandbox, EngineKind};
+use crate::engines::{
+    check_accounts, connect_engine, mask_api_key, probe_engine, require_sandbox, EngineKind,
+};
 use crate::runs::{harness, local_now, stamp, warn_transcripts};
 use crate::term::{paint, AMBER, BOLD, DIM, GREEN, RED};
 use escape_harness::permissions::Scope;
 use escape_harness::usecase::Verdict;
 use escape_harness::{usecase, Harness};
+use std::sync::Arc;
 
 pub fn case_names(options: &Options, which: &[&str]) -> Result<Vec<String>, String> {
     let all: Vec<String> = usecase::list(&options.cases_dir())
@@ -29,7 +32,7 @@ pub fn case_names(options: &Options, which: &[&str]) -> Result<Vec<String>, Stri
 
 pub fn play(
     options: &Options,
-    harness: &Harness,
+    harness: &Arc<Harness>,
     name: &str,
     kind: EngineKind,
 ) -> Result<usecase::RunReport, String> {
@@ -43,7 +46,9 @@ pub fn play(
         "\n{}",
         paint(BOLD, &format!("━━ {name} · moteur {} ━━", kind.name()))
     );
-    let report = usecase::run(
+    // One source for the whole run: an engine restarted by the case keeps its workers.
+    let mut workers = None;
+    let played = usecase::run(
         harness,
         &options.cases_dir(),
         name,
@@ -54,10 +59,30 @@ pub fn play(
             if case.is_probe() {
                 return probe_engine(options, kind, case, &task.worktree.path);
             }
-            connect_engine(options, kind, Some(case), Some(task))
+            mask_api_key(options, kind, harness, task)?;
+            if workers.is_none() {
+                workers = crate::workers::attach(options, harness, task, kind)?;
+            } else if let Some(source) = &workers {
+                task.set_workers(source.clone());
+            }
+            connect_engine(options, kind, Some(case), Some((harness, task)))
         },
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    // Its workers run on their own worktrees, which the checks never read: they are
+    // stopped once the run is over, then what they spent joins its metrics.
+    let mut report = match played {
+        Ok(report) => report,
+        Err(error) => {
+            if let Some(source) = &workers {
+                source.abandon();
+            }
+            return Err(error.to_string());
+        }
+    };
+    if let Some(source) = &workers {
+        crate::workers::finish(harness, &report.task_id, source)?;
+        usecase::add_workers(harness, &mut report).map_err(|e| e.to_string())?;
+    }
     warn_transcripts(harness);
     println!("\n{}", paint(BOLD, "Vérifications (par escape)"));
     for check in &report.checks {
@@ -114,10 +139,11 @@ pub fn usecases(options: &Options, which: &str) -> Result<Verdict, String> {
         let case = usecase::load(&options.cases_dir(), name).map_err(|e| e.to_string())?;
         needs_model |= !case.is_probe();
     }
+    options.check_workers(&[kind])?;
     if needs_model {
         check_accounts(options, &[kind])?;
     }
-    let harness = harness(options)?;
+    let harness = Arc::new(harness(options)?);
     let mut reports = Vec::new();
     for name in &names {
         let case = usecase::load(&options.cases_dir(), name).map_err(|e| e.to_string())?;
@@ -150,10 +176,11 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
         let case = usecase::load(&options.cases_dir(), name).map_err(|e| e.to_string())?;
         needs_model |= !case.is_probe();
     }
+    options.check_workers(&kinds)?;
     if needs_model {
         check_accounts(options, &kinds)?;
     }
-    let harness = harness(options)?;
+    let harness = Arc::new(harness(options)?);
     let mut reports = Vec::new();
     for name in &names {
         let case = usecase::load(&options.cases_dir(), name).map_err(|e| e.to_string())?;
@@ -219,6 +246,8 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
             "claudeRefusalFallback": options.claude_refusal_fallback,
             "claudeCacheTtl": options.claude_cache_ttl().map(|ttl| ttl.as_str()),
             "grant": options.grant.unwrap_or_default(),
+            // `--workers`: offered to every escape engine's task of this bench.
+            "workers": options.workers,
         }),
     );
     let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;

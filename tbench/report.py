@@ -1,6 +1,6 @@
 """Terminal-Bench report: Harbor jobs side by side, task by task.
 
-    ~/.local/share/uv/tools/harbor/bin/python harness/tbench/report.py \\
+    ~/.local/share/uv/tools/harbor/bin/python tbench/report.py \\
         poc-testing-tmp/tbench/jobs/<job> [<job>…] > report.md
 
 Each trial counts once: reward (1 = the verifier passed), API-equivalent cost

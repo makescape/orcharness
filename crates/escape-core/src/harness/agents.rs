@@ -56,6 +56,14 @@ pub trait AgentSource: Send + Sync {
         Vec::new()
     }
 
+    /// Engines of the driver's registry left out of [`Self::engines`] because they act
+    /// with their own tools, outside the isolated kernel, while the task's session is
+    /// kernel-isolated: `delegate` refuses them by name before anything starts, and a
+    /// declared agent on one is not loaded. Empty when none is.
+    fn withheld(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The catalog of `engine` (`harness_models`), which a declared agent's model is
     /// resolved against; never an inference. Without it, the model stays unchecked.
     fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {
@@ -139,7 +147,8 @@ impl Harness {
         tool_id: &str,
         input: &Value,
     ) -> Result<(Value, Vec<TaintSource>, Vec<AgentUsage>), HarnessError> {
-        let specs = match parse(input, &task.declared_agents) {
+        let source = task.agents.as_deref().expect("checked by the turn");
+        let specs = match parse(input, &task.declared_agents, source) {
             Ok(specs) => specs,
             Err(reason) => {
                 // Answered in the journal too: the window shows why nothing started.
@@ -153,7 +162,6 @@ impl Harness {
                 return Ok((refused, Vec::new(), Vec::new()));
             }
         };
-        let source = task.agents.as_deref().expect("checked by the turn");
         let started = std::time::Instant::now();
         task.agents_stop.store(false, Ordering::SeqCst);
         let launches: Vec<Launch> = specs.iter().map(|spec| launch(task, spec)).collect();
@@ -233,8 +241,13 @@ impl Harness {
 }
 
 /// The sub-agents of a call, each a declared agent of `declared` or an engine: checked
-/// before any starts, so the model fixes its call at once.
-fn parse(input: &Value, declared: &DeclaredAgents) -> Result<Vec<AgentSpec>, String> {
+/// before any starts, so the model fixes its call at once. An engine `source` withholds
+/// from this session, or a declared agent on one, is refused with why.
+fn parse(
+    input: &Value,
+    declared: &DeclaredAgents,
+    source: &dyn AgentSource,
+) -> Result<Vec<AgentSpec>, String> {
     let delegation: Delegation = serde_json::from_value(input.clone())
         .map_err(|e| format!("{DELEGATE_TOOL}: invalid input: {e}"))?;
     let count = delegation.agents.len();
@@ -255,8 +268,24 @@ fn parse(input: &Value, declared: &DeclaredAgents) -> Result<Vec<AgentSpec>, Str
                     "{DELEGATE_TOOL}: each sub-agent needs `agent` (a declared agent) or `engine`"
                 ))
             }
+            (None, Some(engine)) if source.withheld().contains(engine) => {
+                return Err(format!(
+                    "{DELEGATE_TOOL}: the engine `{engine}` acts with its own tools, outside the \
+isolated kernel of this session, so no sub-agent of it runs there; the engines here are: {}",
+                    source.engines().join(", ")
+                ))
+            }
             (Some(name), None) if declared.find(name).is_none() => {
                 let known: Vec<&str> = declared.agents.iter().map(|a| a.name.as_str()).collect();
+                if declared.withheld.contains(name) {
+                    return Err(format!(
+                        "{DELEGATE_TOOL}: the agent `{name}` runs on an engine that acts with its own \
+tools, outside the isolated kernel of this session, so it does not run there; the declared \
+agents here are: {}; the engines here are: {}",
+                        if known.is_empty() { "none".to_owned() } else { known.join(", ") },
+                        source.engines().join(", ")
+                    ));
+                }
                 return Err(match known.is_empty() {
                     true => format!("{DELEGATE_TOOL}: no agent named `{name}`: none is declared"),
                     false => format!(
@@ -445,6 +474,15 @@ impl Run<'_> {
                     said.push(text);
                 }
                 EngineStep::Delta { .. } | EngineStep::Event { .. } => {}
+                // Its report reaches the task's model: what its tools saw taints the task.
+                EngineStep::NativeTool { payload, tool, .. } => {
+                    for source in self
+                        .harness
+                        .native_tool_sources(self.task_id, &payload, &tool)
+                    {
+                        self.tainted(source);
+                    }
+                }
                 EngineStep::Usage(report) => *usage = Some(report),
                 EngineStep::NativePermission { id: call, .. } => {
                     last=Some(ToolResult::Denied{id:call,reason:"Native sub-agents are read-only and cannot receive additional permissions.".into()});
@@ -601,10 +639,37 @@ mod tests {
     use super::*;
     use crate::engine::render_result;
 
+    /// A kernel-isolated session's source: `native` acts outside its kernel.
+    struct Kernel;
+
+    impl AgentSource for Kernel {
+        fn connect(
+            &self,
+            engine: &str,
+            _: &Path,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Box<dyn Engine>, String> {
+            Err(format!("{engine} never starts in this test"))
+        }
+
+        fn home_engine(&self) -> &str {
+            "codex"
+        }
+
+        fn engines(&self) -> Vec<String> {
+            vec!["codex".into(), "claude".into()]
+        }
+
+        fn withheld(&self) -> Vec<String> {
+            vec!["native".into()]
+        }
+    }
+
     #[test]
     fn a_delegation_is_checked_before_anything_starts() {
         let none = DeclaredAgents::default();
-        let parse = |input: &Value| parse(input, &none);
+        let parse = |input: &Value| parse(input, &none, &Kernel);
         let agent = json!({ "engine": "codex", "title": "Revue", "prompt": "Relis" });
         assert_eq!(parse(&json!({ "agents": [agent] })).unwrap().len(), 1);
         let chosen = json!({ "agents": [{ "engine": "claude", "title": "T", "prompt": "P", "model": "haiku" }] });
@@ -624,6 +689,51 @@ mod tests {
         // What the model reads of ours never names escape beside its sandbox (DEV-ESC-60).
         assert_eq!(
             crate::engine::escape_beside_sandbox(DECLARED_NOTE),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A kernel-isolated session never starts a sub-agent on an engine acting outside
+    /// its kernel, by `engine` or by a declared agent on it: refused with why, and with
+    /// what it can run instead.
+    #[test]
+    fn an_engine_outside_the_kernel_is_refused_by_name() {
+        let call = |spec: Value| json!({ "agents": [spec] });
+        let none = DeclaredAgents::default();
+        let refused = parse(
+            &call(json!({ "engine": "native", "title": "T", "prompt": "P" })),
+            &none,
+            &Kernel,
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("`native` acts with its own tools")
+                && refused.contains("isolated kernel")
+                && refused.ends_with("the engines here are: codex, claude"),
+            "{refused}"
+        );
+        assert_eq!(
+            crate::engine::escape_beside_sandbox(&refused),
+            Vec::<String>::new()
+        );
+        let codex = call(json!({ "engine": "codex", "title": "T", "prompt": "P" }));
+        assert_eq!(parse(&codex, &none, &Kernel).unwrap().len(), 1);
+        let mut withheld = DeclaredAgents::default();
+        withheld.withheld.push("explorer".into());
+        let named = call(json!({ "agent": "explorer", "title": "T", "prompt": "P" }));
+        let refused = parse(&named, &withheld, &Kernel).unwrap_err();
+        assert!(
+            refused.contains("the agent `explorer` runs on an engine that acts with its own tools")
+                && refused.contains("the declared agents here are: none")
+                && refused.ends_with("the engines here are: codex, claude"),
+            "{refused}"
+        );
+        let unknown = call(json!({ "agent": "other", "title": "T", "prompt": "P" }));
+        assert!(parse(&unknown, &withheld, &Kernel)
+            .unwrap_err()
+            .contains("no agent named `other`"));
+        assert_eq!(
+            crate::engine::escape_beside_sandbox(&refused),
             Vec::<String>::new()
         );
     }

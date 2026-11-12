@@ -1,5 +1,5 @@
-//! Contract with the installed Claude Code (`ESCAPE_CLAUDE`, else the validated
-//! version of the native installer): validated version, the session escape
+//! Contract with the installed Claude Code (`ESCAPE_CLAUDE`, else the expected
+//! version kept by the native installer, else the machine's current one): validated version, the session escape
 //! mode really opens (its `system/init` lists `mcp__kernel__run_code` and nothing else), and
 //! every control request escape sends.
 //!
@@ -21,9 +21,21 @@ fn expected_version() -> String {
     std::env::var("ESCAPE_CLAUDE_CONTRACT_VERSION").unwrap_or_else(|_| CLAUDE_VERSION.into())
 }
 
+/// The isolated config on the program under contract: `ESCAPE_CLAUDE`, else the
+/// expected version kept by the native installer, else the one escape would run.
+fn contract_config(dir: &Path) -> ClaudeConfig {
+    let mut config = ClaudeConfig::isolated(dir);
+    if std::env::var_os("ESCAPE_CLAUDE").is_none() {
+        if let Some(kept) = escape_engine_claude::native_installer_version(&expected_version()) {
+            config.program = vec![kept.into_os_string()];
+        }
+    }
+    config
+}
+
 #[track_caller]
 fn claude(dir: &Path) -> Option<ClaudeConfig> {
-    let config = ClaudeConfig::isolated(dir);
+    let config = contract_config(dir);
     let program = config.program.first()?.clone();
     let found = Command::new(&program)
         .arg("--version")

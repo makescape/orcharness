@@ -85,12 +85,12 @@ Paths below are relative to the repository root, as seen in the working tree on 
 
 | Responsibility | Current code | Consequence |
 | --- | --- | --- |
-| Official CLI and identity | `harness/crates/escape-engine-claude/src/lib.rs`, `harness/crates/escape-engine-claude/src/auth.rs` | Claude retains and renews its login; our instances choose its folder |
-| Tools and permissions | `harness/crates/escape-engine-claude/src/engine/control.rs`, `harness/crates/escape-core/src/harness/turn.rs` | We already run our tools; Claude waits for their result |
-| Active conversation | `harness/crates/escape-engine-claude/src/engine/mod.rs` | The same process receives successive messages and retains its context |
-| Durable history | `harness/crates/escape-store/src/transcript/`, journal | Redacted audit source; transcript is a projection with capped blocks |
-| Restart and reopen | `harness/crates/escape-core/src/harness/resume/recap.rs`, `harness/host/escape-host/src/engine_restart.rs` | New engine supplied with a recap, not native resume |
-| Context measurement | `harness/crates/escape-engine-claude/src/engine/mod.rs`, `docs/agents/context-usage.md` | Reads native context; not a message selection policy |
+| Official CLI and identity | `crates/escape-engine-claude/src/lib.rs`, `crates/escape-engine-claude/src/auth.rs` | Claude retains and renews its login; our instances choose its folder |
+| Tools and permissions | `crates/escape-engine-claude/src/engine/control.rs`, `harness/crates/escape-core/src/harness/turn.rs` | We already run our tools; Claude waits for their result |
+| Active conversation | `crates/escape-engine-claude/src/engine/mod.rs` | The same process receives successive messages and retains its context |
+| Durable history | `crates/escape-store/src/transcript/`, journal | Redacted audit source; transcript is a projection with capped blocks |
+| Restart and reopen | `crates/escape-core/src/harness/resume/recap.rs`, `host/escape-host/src/engine_restart.rs` | New engine supplied with a recap, not native resume |
+| Context measurement | `crates/escape-engine-claude/src/engine/mod.rs`, `docs/agents/context-usage.md` | Reads native context; not a message selection policy |
 | End of turn | `harness/crates/escape-core/src/harness/turn.rs` | `EngineStep::Done` ends the turn without independently checking the whole objective |
 
 Our command already uses `--tools ""`, a controlled MCP server, `--strict-mcp-config`, `--setting-sources=` and
@@ -145,7 +145,9 @@ be qualified against Anthropic's terms; the agreement reported by OpenCode does 
 
 ## Experimental implementation on 09/11/2026
 
-The first public Agent SDK path and shared task loop are now implemented behind flags that are off by default.
+The first public Agent SDK path and shared task loop are now implemented behind flags. Since 12/11/2026 the SDK path
+(`claude.sdk`) is on by default; the task loop flags stay off. The default changes the transport, not the open question
+above about Anthropic's terms.
 Operational details, limitations and evidence are in [task-runtime.md](task-runtime.md). The SDK retains the official
 binary and its authentication; the harness owns context projection, compaction, declared criteria, independent review
 and bounded corrections. Codex 0.164.0 reconstructs its context after restart: native resume does not retain the tool

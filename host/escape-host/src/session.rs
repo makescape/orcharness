@@ -145,6 +145,7 @@ impl Session {
                 engine: spec.engine.id(),
                 account: spec.journaled_account(),
                 instance: spec.instance().to_string(),
+                isolation: spec.engine.isolation(),
                 state: TaskState::Starting,
                 error: None,
             }),
@@ -159,7 +160,9 @@ impl Session {
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
             .name(format!("escape-task-{}", spec.task_id))
-            .spawn(move || run(&harness, &worker, spec, inbox))
+            .spawn(move || {
+                guarded(&worker, || run(&harness, &worker, spec, inbox));
+            })
             .map_err(|e| format!("tâche non démarrée : {e}"))?;
         Ok(Self { commands, shared })
     }
@@ -254,6 +257,24 @@ pub(crate) fn engine_notes(
         .chain((mode != PermissionMode::default()).then(|| mode.engine_note()))
         .collect();
     (!notes.is_empty()).then(|| notes.join("\n\n"))
+}
+
+/// A panic would otherwise leave the task shown at work forever, refusing every
+/// send, apply and deletion: the thread is over, so the task has failed.
+fn guarded(shared: &Shared, work: impl FnOnce()) {
+    let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) else {
+        return;
+    };
+    let reason = panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "cause inconnue".into());
+    eprintln!("[escape] tâche arrêtée par une erreur interne : {reason}");
+    shared.set(
+        TaskState::Failed,
+        Some(format!("erreur interne de la tâche : {reason}")),
+    );
 }
 
 /// Where a task stands once its engine would not connect and its worktree was closed again.
@@ -468,6 +489,29 @@ mod tests {
         assert!(full.contains("not a git repository") && full.contains("Full access"));
         // The kernel is said once, by the task's context, from what really holds it.
         assert!(!full.contains("network"));
+    }
+
+    #[test]
+    fn a_panic_in_the_task_thread_leaves_it_failed_not_at_work() {
+        let shared = Shared {
+            view: Mutex::new(TaskView {
+                task_id: "t".into(),
+                repo: "/r".into(),
+                engine: "codex",
+                account: None,
+                instance: "codex".into(),
+                isolation: engines::Isolation::Kernel,
+                state: TaskState::Running,
+                error: None,
+            }),
+            interrupter: Mutex::default(),
+            agents_stop: Mutex::default(),
+            hub: Arc::new(Hub::default()),
+        };
+        guarded(&shared, || panic!("boom"));
+        let view = shared.view().clone();
+        assert_eq!(view.state, TaskState::Failed);
+        assert!(view.error.unwrap().contains("boom"));
     }
 
     #[test]

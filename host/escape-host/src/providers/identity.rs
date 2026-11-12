@@ -393,6 +393,40 @@ mod tests {
         assert!(views.iter().all(|v| v.duplicate_of.is_none()));
     }
 
+    /// A login that expired reads as signed out without an error: the CLI's, and the
+    /// default account that borrows it, stay the same account, listed once.
+    #[test]
+    fn an_expired_login_stays_the_same_account_until_a_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let codex = EngineChoice::parse("codex").unwrap();
+        remember(
+            dir.path(),
+            &id("codex-cli"),
+            Some(who("kev@example.com", None)),
+        );
+        remember(dir.path(), &id("codex"), Some(who("kev@example.com", None)));
+        let expired = crate::accounts::AccountView {
+            error: None,
+            ..crate::accounts::AccountView::failed("chatgpt", String::new())
+        };
+        let (cli, default) = (AccountId::parse("cli").unwrap(), AccountId::default());
+        host.remember_read(codex, &cli, &expired);
+        host.remember_read(codex, &default, &expired);
+        let duplicate = |host: &HarnessHost| {
+            host.provider_instances()
+                .unwrap()
+                .into_iter()
+                .find(|v| v.id.as_str() == "codex")
+                .unwrap()
+                .duplicate_of
+        };
+        assert_eq!(duplicate(&host), Some(id("codex-cli")));
+        // A sign-out forgets it.
+        host.remember_account(codex, &default, false, None, None);
+        assert_eq!(duplicate(&host), None);
+    }
+
     #[test]
     fn a_sign_in_to_an_account_already_here_is_signed_out_again() {
         let dir = tempfile::tempdir().unwrap();

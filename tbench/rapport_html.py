@@ -1,6 +1,6 @@
 """HTML report for the Terminal-Bench audit: how escape's harness compares with Codex.
 
-    python3 -I harness/tbench/rapport_html.py poc-testing-tmp/tbench > poc-testing-tmp/tbench/rapport.html
+    python3 -I tbench/rapport_html.py poc-testing-tmp/tbench > poc-testing-tmp/tbench/rapport.html
 
 Reads Harbor jobs (`jobs/*/*/result.json`) and the tables in `AUDIT.md` (fixes, failure analysis).
 Standalone page: no remote scripts or styles. Jobs `t*` are native Codex controls; the others are

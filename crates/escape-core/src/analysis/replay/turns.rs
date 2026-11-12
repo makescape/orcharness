@@ -21,6 +21,10 @@ impl TaskCheck<'_> {
     /// `false`: not an event of the harness loop.
     pub(super) fn turn_event(&mut self, event: &Event) -> bool {
         let payload = &event.payload;
+        if event.kind.starts_with("engine.") && payload["nativeExit"] == true {
+            self.check_native_call(event);
+            return false;
+        }
         match event.kind.as_str() {
             "task.created" => {
                 self.mode = text(payload, "permissionMode").to_owned();
@@ -229,13 +233,16 @@ impl TaskCheck<'_> {
 
     /// After a `task.tainted`, a request that leaves the machine takes a card:
     /// allowed by the rules or by a grant, it left without one. Full access
-    /// asks for nothing by design, so there it is only a warning.
+    /// asks for nothing by design, so there it is only a warning. A native
+    /// action is an exit when its decision says so (`nativeExit`): a journal
+    /// written before that mark has none, and checks as it did.
     fn check_exit(&mut self, event: &Event) {
         let key = text(&event.payload, "key");
         let Some(source) = self.tainted.clone() else {
             return;
         };
-        if key.is_empty() || !EXITS.contains(&key) {
+        let native = event.payload["nativeExit"] == true;
+        if key.is_empty() || !(native || EXITS.contains(&key)) {
             return;
         }
         let by = text(&event.payload, "by");
@@ -248,6 +255,24 @@ impl TaskCheck<'_> {
             let message = format!("{key} sans carte après contamination par {source} ({by})");
             self.report(Severity::Error, "taint.exit_without_card", event, message);
         }
+    }
+
+    /// A native call that may leave the machine, as the engine ran it. In Full
+    /// access its engine asks nothing: this call is the only trace of the exit,
+    /// a warning once the task is tainted. In the other modes the engine asks
+    /// first, and that decision is what [`Self::check_exit`] judges.
+    fn check_native_call(&mut self, event: &Event) {
+        let Some(source) = self.tainted.clone() else {
+            return;
+        };
+        if self.mode != "full" {
+            return;
+        }
+        let tool = text(&event.payload, "nativeTool");
+        let message = format!(
+            "outil natif {tool} sans carte après contamination par {source}, en Accès complet"
+        );
+        self.report(Severity::Warning, "taint.exit_full_access", event, message);
     }
 
     /// Normal end of a turn: everything opened in it must be closed.

@@ -7,7 +7,8 @@ use super::{
 };
 use escape_core::{
     engine::{
-        DeltaKind, Engine, EngineError, EngineExit, EngineStep, ModelChoice, TokenUsage, ToolResult,
+        DeltaKind, Engine, EngineError, EngineExit, EngineStep, ModelChoice, NativeToolFacts,
+        TokenUsage, ToolResult,
     },
     permissions::PermissionMode,
 };
@@ -16,9 +17,14 @@ use std::{
     collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+/// The engine's own time for a turn, as for Codex, Claude and ACP: a card's wait
+/// does not count, the time after each answer starts again.
+const TURN_TIMEOUT: Duration = Duration::from_secs(900);
 pub struct Native {
+    turn_timeout: Duration,
+    deadline: Option<Instant>,
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     inbox: Option<String>,
     delivered: bool,
@@ -65,6 +71,8 @@ impl Native {
             )?;
         }
         Ok(Self {
+            turn_timeout: TURN_TIMEOUT,
+            deadline: None,
             stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inbox: None,
             delivered: false,
@@ -142,6 +150,7 @@ impl Native {
                 )
                 .map_err(EngineError)?;
             self.awaiting = None;
+            self.deadline = Some(Instant::now() + self.turn_timeout);
         } else if self.awaiting.is_some() {
             return Err(EngineError(
                 "réponse de permission OpenCode manquante".into(),
@@ -159,6 +168,15 @@ impl Native {
             }
             if !self.active {
                 return Ok(EngineStep::Done);
+            }
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(EngineError(format!(
+                    "tour OpenCode de plus de {} s : interrompu",
+                    self.turn_timeout.as_secs()
+                )));
             }
             match self
                 .stream
@@ -294,6 +312,7 @@ impl Engine for Native {
         self.delivered = false;
         self.started = false;
         self.active = true;
+        self.deadline = Some(Instant::now() + self.turn_timeout);
         self.active_flag
             .store(true, std::sync::atomic::Ordering::Release);
         let pending = self
@@ -408,6 +427,12 @@ impl Engine for Native {
             })
     }
 }
+#[cfg(test)]
+impl Native {
+    pub(crate) fn set_turn_timeout(&mut self, timeout: Duration) {
+        self.turn_timeout = timeout;
+    }
+}
 impl Drop for Native {
     fn drop(&mut self) {
         if self.active {
@@ -418,6 +443,75 @@ impl Drop for Native {
         }
     }
 }
+/// Native actions that stay on the machine: reading, searching and editing files,
+/// paths outside the folder, asking the user. Any other (`shell`, `execute`,
+/// `webfetch`, `websearch`, `browser`, `subagent`, `doom_loop`, an MCP server's tool, an
+/// action a later OpenCode adds) may carry data off it: an exit for a tainted task.
+const LOCAL_ACTIONS: &[&str] = &[
+    "read",
+    "glob",
+    "grep",
+    "list",
+    "lsp",
+    "skill",
+    "edit",
+    "write",
+    "patch",
+    "external_directory",
+    "question",
+    "todoread",
+    "todowrite",
+];
+
+/// Whether the native `action` may carry data off the machine
+/// ([`escape_core::engine::EngineStep::NativePermission`]'s `exit`).
+pub(crate) fn can_leave(action: &str) -> bool {
+    !LOCAL_ACTIONS.contains(&action)
+}
+
+/// Tools whose input names the files they act on (`path`; `filePath` before 2.x).
+const FILE_TOOLS: &[&str] = &["read", "edit", "write", "patch", "grep", "glob", "list"];
+/// Tools whose input is a command line or code to run.
+const COMMAND_TOOLS: &[&str] = &["shell", "bash", "execute"];
+
+/// What an event `kind` (`session.tool.*`) of the tool `name` says, in the terms the
+/// harness judges ([`escape_core::taint`]): the call (`called`, its input final), the
+/// files its input names, the command or code it runs, the matches a search
+/// returned, and whether it may leave the machine (by its permission action:
+/// OpenCode 2.2.6 names both alike).
+pub(crate) fn tool_facts(kind: &str, id: &str, name: &str, data: &Value) -> NativeToolFacts {
+    let called = kind == "session.tool.called";
+    let input = &data["input"];
+    let field = |key: &str| input[key].as_str().map(str::to_owned);
+    let mut facts = NativeToolFacts {
+        id: id.into(),
+        name: name.into(),
+        called,
+        exit: can_leave(name),
+        ..Default::default()
+    };
+    if called && FILE_TOOLS.contains(&name) {
+        facts
+            .paths
+            .extend(field("path").into_iter().chain(field("filePath")));
+    }
+    if called && COMMAND_TOOLS.contains(&name) {
+        facts
+            .texts
+            .extend(field("command").into_iter().chain(field("code")));
+    }
+    // A search returns the files its lines come from, as `escape.grep` does.
+    if kind == "session.tool.success" && name == "grep" {
+        let lines = data["content"].as_array().into_iter().flatten();
+        facts.texts.extend(
+            lines
+                .filter_map(|part| part["text"].as_str())
+                .map(str::to_owned),
+        );
+    }
+    facts
+}
+
 fn permissions(mode: PermissionMode) -> Value {
     if mode == PermissionMode::Full {
         return json!([{"action":"*","resource":"*","effect":"allow"}]);

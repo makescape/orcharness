@@ -8,6 +8,9 @@
 //! an exact candidate for local validation. Without Codex, or with another
 //! version, the tests are skipped (`escape_sandbox::testing::skip`, which names
 //! the version found), unless `ESCAPE_CONTRACT_REQUIRED=1` (CI): then they fail.
+//! The program is `CodexConfig::isolated`'s (the pinned release kept by the standalone
+//! installer, else `codex` on the PATH), never the CLI's `CodexConfig::on_machine`, which
+//! takes the machine's latest: by default a newer installed Codex is skipped, not validated.
 #![cfg(unix)]
 use escape_engine_codex::tools::ToolSet;
 use escape_engine_codex::{CodexConfig, CODEX_VERSION};

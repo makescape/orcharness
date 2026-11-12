@@ -7,6 +7,13 @@ use std::path::PathBuf;
 
 /// First argument after the launch flag that asks for a probe only.
 pub(crate) const PROBE: &str = "--probe";
+/// Bench build only: first argument that asks for a probe of the mode without
+/// namespaces (`landlock_only`). Unknown to the default build.
+#[cfg(feature = "container")]
+pub(crate) const PROBE_LANDLOCK_ONLY: &str = "--probe-landlock-only";
+/// Bench build only: the flag of a plan run without namespaces. Unknown to the
+/// default build, whose launcher refuses it as any unknown argument.
+const LANDLOCK_ONLY: &str = "--landlock-only";
 
 /// A profile once resolved by the parent: absolute paths without links, the
 /// protected paths kept only when they exist beneath a writable root.
@@ -20,11 +27,17 @@ pub(crate) struct Plan {
     pub services: Services,
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// Confined by Landlock, seccomp and dropped capabilities alone, in the
+    /// caller's namespaces (`landlock_only`): the read-only kernel of an
+    /// auxiliary session in the bench container. Never set by the default build.
+    pub landlock_only: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Request {
     Probe,
+    #[cfg(feature = "container")]
+    ProbeLandlockOnly,
     Run(Plan),
 }
 
@@ -43,6 +56,9 @@ impl Plan {
     /// program and its arguments, untouched.
     pub fn to_args(&self) -> Vec<OsString> {
         let mut args = Vec::new();
+        if self.landlock_only {
+            args.push(LANDLOCK_ONLY.into());
+        }
         for (flag, paths) in [
             ("--write", &self.writable),
             ("--read", &self.readable),
@@ -74,11 +90,22 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
         services: Services::None,
         program: PathBuf::new(),
         args: Vec::new(),
+        landlock_only: false,
     };
     let mut first = true;
     while let Some(flag) = args.next() {
         if first && flag == OsStr::new(PROBE) {
             return Ok(Request::Probe);
+        }
+        #[cfg(feature = "container")]
+        if first && flag == OsStr::new(PROBE_LANDLOCK_ONLY) {
+            return Ok(Request::ProbeLandlockOnly);
+        }
+        // Bench build only, and only first: the default build reads it as unknown.
+        if cfg!(feature = "container") && first && flag == OsStr::new(LANDLOCK_ONLY) {
+            plan.landlock_only = true;
+            first = false;
+            continue;
         }
         first = false;
         if flag == OsStr::new("--") {
@@ -127,9 +154,40 @@ mod tests {
             program: "/usr/bin/python3".into(),
             // Arguments that look like the launcher's own stay the program's.
             args: vec!["--write".into(), "--".into(), "-I".into()],
+            landlock_only: false,
         };
         assert_eq!(parse(plan.to_args()).unwrap(), Request::Run(plan));
         assert_eq!(parse([OsString::from(PROBE)]).unwrap(), Request::Probe);
+    }
+
+    /// The mode without namespaces exists in the bench build only: the default
+    /// build's launcher refuses its flag and its probe as unknown arguments.
+    #[test]
+    fn the_mode_without_namespaces_is_the_bench_builds_alone() {
+        let plan = Plan {
+            writable: vec!["/scratch".into()],
+            readable: vec!["/task".into()],
+            protected: Vec::new(),
+            denied: vec!["/root".into()],
+            services: Services::None,
+            program: "/usr/bin/python3".into(),
+            args: vec!["--landlock-only".into()],
+            landlock_only: true,
+        };
+        let args = plan.to_args();
+        assert_eq!(args[0], OsString::from(LANDLOCK_ONLY));
+        let probe = [OsString::from("--probe-landlock-only")];
+        if cfg!(feature = "container") {
+            assert_eq!(parse(args).unwrap(), Request::Run(plan));
+            #[cfg(feature = "container")]
+            assert_eq!(parse(probe).unwrap(), Request::ProbeLandlockOnly);
+        } else {
+            assert!(parse(args).unwrap_err().contains("--landlock-only"));
+            assert!(parse(probe).unwrap_err().contains("--probe-landlock-only"));
+        }
+        // Never anywhere but first, in any build: a program's own argument stays its own.
+        let late = ["--write", "/w", "--landlock-only", "--", "/bin/true"].map(OsString::from);
+        assert!(parse(late).is_err());
     }
 
     #[test]

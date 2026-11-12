@@ -2,8 +2,13 @@
 //! refusals and limits of the provider.
 use super::{short, text, TaskCheck};
 use crate::analysis::Severity;
+use crate::engine::DELEGATE_TOOL;
+use crate::engine_tools::WORKER_TOOLS;
 use escape_store::journal::Event;
 use serde_json::Value;
+
+/// The tool every escape session of Claude Code has.
+const RUN_CODE_TOOL: &str = "run_code";
 
 impl TaskCheck<'_> {
     pub(super) fn engine_event(&mut self, event: &Event) {
@@ -32,16 +37,27 @@ impl TaskCheck<'_> {
                     .and_then(Value::as_array)
                     .map(|t| t.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default();
+                // Only the harness's own tools, `run_code` among them: `delegate` in a session
+                // that delegates, the worker tools in one given workers (the engine refuses a
+                // turn that lists another before it starts, `check_init`). The server is
                 // `kernel` since DEV-ESC-60 (07/11/2026); older journals say `escape`.
-                if !matches!(
-                    tools[..],
-                    ["mcp__kernel__run_code"] | ["mcp__escape__run_code"]
-                ) {
+                fn own(tool: &str) -> Option<&str> {
+                    tool.strip_prefix("mcp__kernel__")
+                        .or_else(|| tool.strip_prefix("mcp__escape__"))
+                }
+                let known = |name: &str| {
+                    name == RUN_CODE_TOOL || name == DELEGATE_TOOL || WORKER_TOOLS.contains(&name)
+                };
+                let expected = tools.iter().all(|tool| own(tool).is_some_and(known))
+                    && tools.iter().any(|tool| own(tool) == Some(RUN_CODE_TOOL));
+                if !expected {
                     self.report(
                         Severity::Error,
                         "engine.tools_unexpected",
                         event,
-                        format!("Claude Code expose {tools:?} au lieu de run_code seul"),
+                        format!(
+                            "Claude Code expose {tools:?} : un outil hors de ceux du harnais, ou pas run_code"
+                        ),
                     );
                 }
             }

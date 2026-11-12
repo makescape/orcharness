@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Bench binary only (harness feature `tbench`): `ClaudeConfig::secret_env` may also carry
+# a Claude Code OAuth token (`OAUTH_TOKEN_ENV`), the operator's `claude setup-token`. The
+# default build has no such code path: escape never collects a Claude token.
+tbench = []
+
 [dependencies]
 escape-platform.workspace = true
 escape-core.workspace = true

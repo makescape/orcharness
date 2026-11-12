@@ -63,6 +63,7 @@ impl Harness {
 
     /// The same for a task that has not run a turn yet: a worker started by a
     /// tainted coordinator is tainted from its creation.
+    #[cfg(feature = "orchestration")]
     pub(super) fn taint_from_start(
         &self,
         task: &mut super::Task,

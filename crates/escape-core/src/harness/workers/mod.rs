@@ -12,19 +12,29 @@
 //! coordinator's (its own, taken at start), cards that go to the human through the
 //! [`crate::permissions::Approver`] like any task's, never to the coordinator, and
 //! nothing written into the project except through « Appliquer au projet ».
+//!
+//! The tools themselves ([`spawn`], [`status`], [`result`], [`Harness::worker_tool`]) come
+//! with the `orchestration` feature only. Without it, what stays reads what past sessions
+//! journaled (a worker's coordinator, a coordinator's workers) and stops the workers
+//! of a coordinator whose sessions this host still runs.
+#[cfg(feature = "orchestration")]
 mod result;
+#[cfg(feature = "orchestration")]
 mod spawn;
+#[cfg(feature = "orchestration")]
 mod status;
-#[cfg(test)]
+#[cfg(all(test, feature = "orchestration"))]
 mod tests;
 
+#[cfg(feature = "orchestration")]
 pub(in crate::harness) use spawn::{check_coordinator, launch, PlanSlot, Spawn};
+#[cfg(feature = "orchestration")]
 pub(in crate::harness) use status::pending_card;
+#[cfg(feature = "orchestration")]
 pub use status::{WorkerStatus, WorkerStep};
 
 use super::{Harness, HarnessError, Task};
-use crate::engine::{ModelChoice, PLAN_TOOL, RESULT_TOOL, SPAWN_TASK_TOOL, WAIT_TOOL};
-use crate::taint::TaintSource;
+use crate::engine::ModelChoice;
 use serde_json::{json, Value};
 
 /// Runs the sessions of workers. The host owns engines, accounts and sessions; the
@@ -35,6 +45,13 @@ pub trait WorkerSource: Send + Sync {
 
     /// The engines a worker may run on; empty when it does not say.
     fn engines(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Engines left out of [`Self::engines`] because they act with their own tools,
+    /// outside the isolated kernel, while the coordinator is kernel-isolated: refused by
+    /// name, saying why. Empty when none is.
+    fn withheld(&self) -> Vec<String> {
         Vec::new()
     }
 
@@ -96,11 +113,13 @@ pub struct WorkerRecord {
 }
 
 /// Why a worker tool did nothing: told to the model, or the journal failing.
+#[cfg(feature = "orchestration")]
 pub(in crate::harness) enum Refusal {
     Model(String),
     Harness(HarnessError),
 }
 
+#[cfg(feature = "orchestration")]
 impl From<HarnessError> for Refusal {
     fn from(error: HarnessError) -> Self {
         Self::Harness(error)
@@ -167,6 +186,7 @@ impl Harness {
 
     /// `spawn_task`, `plan_tasks`, `wait` or `result` of `task`'s model; its answer is journaled
     /// (`tool.result`) like a sub-agent's. Also returns what taints the coordinator.
+    #[cfg(feature = "orchestration")]
     pub(super) fn worker_tool(
         &self,
         task: &mut Task,
@@ -174,7 +194,9 @@ impl Harness {
         tool_id: &str,
         name: &str,
         input: &Value,
-    ) -> Result<(Value, Vec<TaintSource>), HarnessError> {
+    ) -> Result<(Value, Vec<crate::taint::TaintSource>), HarnessError> {
+        use crate::engine::{PLAN_TOOL, RESULT_TOOL, SPAWN_TASK_TOOL, WAIT_TOOL};
+        use crate::taint::TaintSource;
         let started = std::time::Instant::now();
         let answered = match name {
             SPAWN_TASK_TOOL => self.spawn_task(task, turn, tool_id, input),

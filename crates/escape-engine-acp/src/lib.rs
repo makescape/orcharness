@@ -57,7 +57,7 @@ pub struct AcpAgent {
     /// `agentInfo.name` it answers to `initialize`.
     pub agent_name: &'static str,
     /// `agentInfo.version` validated with `args` by its contract test: any other is refused,
-    /// unless the app's compatibility manifest supports it ([`AcpConfig::accepted_versions`]).
+    /// unless the program chosen for it runs another ([`AcpConfig::accepted_versions`]).
     pub version: &'static str,
     /// Its own variables, given its folder in the data directory, whose subfolders it
     /// creates: where it keeps its configuration, login and data, and what keeps it on
@@ -150,9 +150,9 @@ pub struct AcpConfig {
     /// Model chosen in the composer; `None` keeps the agent's.
     pub model: Option<String>,
     /// The versions `initialize` may answer ([`check::check_initialize`]): the agent's
-    /// validated one alone, as the CLI and the bench run it. The app sets the version of
-    /// the program it chose, the machine's when its compatibility manifest says it is
-    /// supported (DEV-ESC-82).
+    /// validated one alone, as the contract test runs it. The app, the CLI and the bench
+    /// ([`opencode::on_machine`]) set the version of the program they chose, the machine's
+    /// latest when escape runs it (DEV-ESC-82, `escape_core::engine_program`).
     pub accepted_versions: Vec<String>,
 }
 

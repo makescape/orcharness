@@ -322,6 +322,18 @@ pub enum EngineStep {
         id: String,
         name: String,
         input: Value,
+        /// The action can carry data out of the machine (network, MCP, its own
+        /// sub-agents): in a tainted task it is asked card by card
+        /// ([`crate::taint::guard`]). Only the engine knows its tools: when unsure, `true`.
+        exit: bool,
+    },
+    /// An event of a native engine's own tool, journaled as `engine.<kind>` like
+    /// [`Self::Event`], with what its driver says of the call ([`NativeToolFacts`]):
+    /// the harness reads there what taints the task and which calls may leave.
+    NativeTool {
+        kind: String,
+        payload: Value,
+        tool: NativeToolFacts,
     },
     /// Engine-side fact worth journaling as `engine.<kind>` (usage, reasoning, refusal…).
     Event {
@@ -333,6 +345,26 @@ pub enum EngineStep {
     /// it (`budget.usage`); an engine that never sends it is not measured.
     Usage(Vec<TokenUsage>),
     Done,
+}
+
+/// What a native engine's driver reports of one event of its own tool, in generic
+/// terms: only the driver knows its tools, and [`crate::taint`] judges these facts
+/// (a file named, a call that may leave the machine) as it judges a cell's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct NativeToolFacts {
+    /// The call's id in the engine.
+    pub id: String,
+    /// The tool's name, as the engine calls it.
+    pub name: String,
+    /// This event is the call itself, its input final: the engine runs it now.
+    pub called: bool,
+    /// The call can carry data out of the machine (network, MCP, its own
+    /// sub-agents), as for [`EngineStep::NativePermission`]: when unsure, `true`.
+    pub exit: bool,
+    /// Files its input names as paths (to read, edit, write or search).
+    pub paths: Vec<String>,
+    /// Text whose words may name files: a command line, code, the matches of a search.
+    pub texts: Vec<String>,
 }
 
 /// What the harness sends back to the engine after a tool request. For

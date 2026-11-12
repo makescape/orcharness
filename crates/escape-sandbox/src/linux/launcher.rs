@@ -43,7 +43,7 @@ fn launcher() -> Option<(PathBuf, Option<&'static str>)> {
         .map(|path| (path, None))
 }
 
-fn launcher_command() -> Option<Command> {
+pub(super) fn launcher_command() -> Option<Command> {
     let (path, flag) = launcher()?;
     let mut command = Command::new(path);
     command.args(flag);
@@ -134,7 +134,7 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     Ok(command)
 }
 
-fn resolve<A: AsRef<OsStr>>(
+pub(super) fn resolve<A: AsRef<OsStr>>(
     program: &Path,
     args: &[A],
     profile: &SandboxProfile,
@@ -171,6 +171,7 @@ fn resolve<A: AsRef<OsStr>>(
         services: profile.services,
         program: program.to_path_buf(),
         args: args.iter().map(|a| a.as_ref().to_owned()).collect(),
+        landlock_only: false,
     })
 }
 

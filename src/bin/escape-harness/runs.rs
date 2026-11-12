@@ -21,6 +21,7 @@ pub fn harness(options: &Options) -> Result<Harness, String> {
     }
     config.budget = options.budget.clone();
     config.max_agents = options.max_agents.clone();
+    config.run_options = options.run_options();
     Harness::open(
         config,
         Arc::new(Prompt {
@@ -81,20 +82,33 @@ pub fn run(options: &Options, repo: &str, consignes: &[String]) -> Result<(), St
     // Sandbox, then account: nothing starts and no worktree is left behind.
     require_sandbox()?;
     let kind = options.kind()?;
+    options.check_workers(&[kind])?;
     check_accounts(options, &[kind])?;
-    let harness = harness(options)?;
+    let harness = Arc::new(harness(options)?);
     let mut task = create_task(options, &harness, repo, &format!("run-{}", stamp()))?;
+    crate::engines::mask_api_key(options, kind, &harness, &mut task)?;
     crate::engines::review::configure(options, &harness, &mut task)?;
+    let workers = crate::workers::attach(options, &harness, &mut task, kind)?;
     println!(
         "{}",
         paint(DIM, &format!("worktree {}", task.worktree.path.display()))
     );
-    let mut engine = connect_engine(options, kind, None, Some(&task))?;
+    let mut engine = connect_engine(options, kind, None, Some((&harness, &task)))?;
+    let mut outcome = Ok(());
     for consigne in consignes {
-        harness
+        outcome = harness
             .run_turn(&mut task, consigne, engine.as_mut())
-            .map_err(|e| e.to_string())?;
+            .map(drop)
+            .map_err(|e| e.to_string());
+        if outcome.is_err() {
+            break;
+        }
     }
+    // The workers end before the command: none is left running behind it.
+    if let Some(workers) = &workers {
+        crate::workers::finish(&harness, &task.id, workers)?;
+    }
+    outcome?;
     let path = task.worktree.path.clone();
     harness.close_task(task).map_err(|e| e.to_string())?;
     warn_transcripts(&harness);

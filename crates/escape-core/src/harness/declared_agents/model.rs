@@ -104,7 +104,7 @@ impl ModelSpec {
         }
     }
 
-    fn engine(&self) -> Option<&str> {
+    pub(super) fn engine(&self) -> Option<&str> {
         match self {
             Self::Inherit | Self::Role { engine: None, .. } => None,
             Self::Role {

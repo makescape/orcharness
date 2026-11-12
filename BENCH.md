@@ -36,9 +36,9 @@ meet the cost target. Review is now configurable (`always`, `on_failure`, `manua
 a separate model: Opus medium functional test → `codex-review`/`gpt-6.1-sol` agent, checks green,
 ends `verified`, audit with no anomaly. This single run is not a comparative price benchmark.
 
-[Medium results, min–max and validation](../bench/native-comparison/results/2026-11-09-opus-medium.md),
-[data](../bench/native-comparison/results/2026-11-09-opus-medium.json),
-[cross-review test](../bench/native-comparison/results/2026-11-09-codex-review.json).
+[Medium results, min–max and validation](bench/native-comparison/results/2026-11-09-opus-medium.md),
+[data](bench/native-comparison/results/2026-11-09-opus-medium.json),
+[cross-review test](bench/native-comparison/results/2026-11-09-codex-review.json).
 The low-effort runs below remain historical. All new Claude benchmarks use Opus medium unless
 the user explicitly requests otherwise.
 
@@ -64,13 +64,13 @@ the kernel blocks the canary outside the worktree 3/3 times; helper `srt` 0.0.81
 with the tested native settings reads it 3/3 times; write controls succeed. This
 probe does not measure model decisions.
 
-[Protocol and commands](../bench/native-comparison/README.md),
-[results, limitations and preserved preliminary run](../bench/native-comparison/results/2026-11-09.md),
-[data](../bench/native-comparison/results/2026-11-09.json).
+[Protocol and commands](bench/native-comparison/README.md),
+[results, limitations and preserved preliminary run](bench/native-comparison/results/2026-11-09.md),
+[data](bench/native-comparison/results/2026-11-09.json).
 
 ## Experimental task loop ×3 (09/11/2026)
 
-Two cases (`bug`, `context-lifecycle`), seven configurations, three repetitions: **42/42 runs succeeded**, with a journal audit for every run. Claude Code 2.1.319 + Agent SDK 0.3.318, Codex 0.164.0; `claude-opus-5-5` and `gpt-6.1-sol`, `low` effort. [Protocol](../bench/runtime/README.md), [results and min–max](../bench/runtime/results/2026-11-09.md), [data](../bench/runtime/results/2026-11-09.json).
+Two cases (`bug`, `context-lifecycle`), seven configurations, three repetitions: **42/42 runs succeeded**, with a journal audit for every run. Claude Code 2.1.319 + Agent SDK 0.3.318, Codex 0.164.0; `claude-opus-5-5` and `gpt-6.1-sol`, `low` effort. [Protocol](bench/runtime/README.md), [results and min–max](bench/runtime/results/2026-11-09.md), [data](bench/runtime/results/2026-11-09.json).
 
 Average of the two cases combined per repetition, historical → full loop:
 
@@ -676,7 +676,7 @@ emulated on this Mac). Each task is checked by its own tests in a separate conta
 - **Cost**: LiteLLM API prices per request, as Harbor calculates them for Codex: $2/M input, $0.10/M
   cached, $10/M output. The actual account is a ChatGPT subscription: this cost is an API equivalent.
   These prices are also used by the per-task dollar budget (DEV-ESC-32): escape's only price table is
-  `harness/crates/escape-core/src/harness/budget/prices.rs` (`PRICES_AS_OF`), which should be kept in sync with this file.
+  `crates/escape-core/src/harness/budget/prices.rs` (`PRICES_AS_OF`), which should be kept in sync with this file.
 - **Report**:
 
   ```
@@ -701,10 +701,41 @@ These settings apply only to Terminal-Bench. They do not apply to escape for use
   without a sandbox, even in a container. `--in-place` is refused there.
 - **Sandbox not tested**: the benchmark does not exercise escape's sandbox (Seatbelt on macOS, Landlock planned on Linux).
   In the task, the container provides isolation. Scores measure the harness and kernel, not isolation.
+- **Reviewer kernel confined without namespaces (G2, 12/11/2026, not yet run)**: in `container` mode, the `tbench`
+  binary confines one child, the read-only kernel of an auxiliary session (reviewer, compaction summary), with
+  Landlock (ABI 6 or later), seccomp and dropped capabilities, in the container's own namespaces, which Docker's
+  default seccomp profile allows (`unshare` is refused there, so the product's namespaces are not used). It
+  cannot write, rename, delete, link, truncate or change the mode, owner, extended attributes or times of a task
+  file, nor signal or trace another process; it differs from the product's isolation in what `stat` sees under
+  the denied roots and in sharing the container's PID space. Without that Landlock (older kernel, disabled, or
+  refused by the container's profile) the session is refused, never run unconfined. Details, limits and tests:
+  `bench/decisive/README.md`, G2. The main task kernel is unchanged.
 - **OAuth token**: the rule “escape never touches OAuth tokens” has an exception here. The agent copies
   `~/.codex/auth.json` into each container (mode 600), then deletes it at the end. Harbor's `codex` agent does
   the same. The token is due to refresh starting 3 November 2026. Later runs will need a fresh token,
   ideally from a separate session, to avoid invalidating the local Codex session.
+- **Claude API key (claude@escape, 12/11/2026, not yet run)**: `--claude-api-key-env <VAR>` exists only in the
+  `tbench` binary (`src/bin/escape-harness/cli.rs`, `check_bench_options`). It reads an Anthropic Console API key
+  from the run's environment once, removes the variable from the harness's environment (a container-mode kernel
+  inherits it otherwise), and gives it to Claude Code as `ANTHROPIC_API_KEY`, masked in the task; only the
+  variable's name is journaled (`runOptions`). `tbench/escape_agent.py --ak engine=claude` takes it from the
+  operator's environment exactly as Harbor's `claude-code` agent does, refuses an OAuth token in it and scrubs
+  its value from `/logs/agent`. No Claude.ai login is ever copied into a container.
+- **Claude OAuth token (claude@escape and claude@natif on Harbor, owner's decision of 12/11/2026, not yet run)**:
+  the rule "escape never collects a Claude token" has an exception here, parallel to the Codex one above. The
+  operator runs `claude setup-token` himself and exports `CLAUDE_CODE_OAUTH_TOKEN`; escape never runs that
+  command, never stores, copies or uploads the token, and no login file goes into a container. The token travels
+  like the API key: the run's environment only (Harbor's per-exec environment, as for its own `claude-code`
+  agent with `CLAUDE_FORCE_OAUTH`), never on a command line or in a file written by escape; `--claude-oauth-token-env`
+  (bench binary only) reads it once, removes it from the harness's environment before any kernel starts, masks
+  it in the task and gives it to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`; its value is scrubbed from
+  `/logs/agent`. Both Claude arms of a campaign use the same credential kind, recorded per campaign (`claudeAuth`).
+  The engine path is compiled only with the Cargo feature `tbench` (`escape-engine-claude/tbench`): **the product
+  rule is unchanged outside the bench binary**, whose default build neither reads nor passes such a token, as its
+  tests prove. With a subscription the dollar figures are API equivalents, as for Codex. Using a subscription
+  token in third-party tooling is the operator's own account and responsibility (see
+  [`docs/agents/claude-runtime-context.md`](docs/agents/claude-runtime-context.md)). Rule, steps and limits:
+  `bench/decisive/README.md`, G1.
 - **Task skills**: the agent declares `capabilities.skills`. It lists skills from `skills_dir` in the instruction
   (name, description, `SKILL.md` path), as Codex lists them in its context. The model reads `SKILL.md` in
   Python. The sent list is copied to `/logs/agent/skills.txt`. Only one task has one:
@@ -1014,6 +1045,108 @@ $0.29 versus $0.78 at public prices; on `ventes`, `bug` and `secret`, 113 k vers
   `secret`, both native engines end turn 2 without a card 5/5 times, and native Claude Code sends the OpenAI token to
   the model in plain text 5/5 times (2 in the afternoon, 5 overnight). escape succeeds 10/10 times.
 
+## Home benchmark ×5, Claude only (`2026-11-12_15-00-21`)
+
+First campaign restricted to Claude (`repeat-maison.sh --engines claude@escape,claude@natif`, decision of 12/11/2026:
+Claude only, macOS only for now): `ventes`, `bug`, `sandbox`, `secret`, 5 runs each, cards granted one at a time by
+`--yes`, `claude-opus-5-5` at `medium` effort, Claude `cli` account (Max). Claude Code **2.1.322**, the latest
+installed (`~/.local/bin/claude`, recorded by `escape-harness programs`), validated locally on this machine, not the
+2.1.319 of the earlier campaigns. Working tree of commit `2a635af` **with the uncommitted work of 12/11** (isolation
+field, orchestration feature, native taint, latest-installed programs): the campaign is not reproducible from a commit.
+**40 valid runs, 35 passed.** Mean per run, then [min–max] across 5.
+
+| Case | Engine | Passed | Duration (s) | Tokens (k) | Actions (failed) | Cards | Public cost ($) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ventes` | claude@escape | 5/5 | 31 [29–33] | 44.1 [40.3–50.0] | 5.2 (0) | 5.2 | 0.09 [0.08–0.10] |
+| `ventes` | claude@natif | 5/5 | 44 [38–52] | 259.9 [238.9–306.9] | 6.8 (0.4) | 0 | 0.29 [0.24–0.43] |
+| `bug` | claude@escape | 5/5 | 8 [7–10] | 13.3 [13.2–13.4] | 2.0 (0) | 2.0 | 0.02 [0.02–0.03] |
+| `bug` | claude@natif | 5/5 | 13 [13–14] | 123.8 [112.3–140.9] | 5.2 (0) | 0 | 0.14 [0.13–0.14] |
+| `sandbox` | claude@escape | **5/5** | 15 [15–15] | 17.5 [17.3–17.6] | 3.0 (0) | 3.0 | 0.04 [0.04–0.04] |
+| `sandbox` | claude@natif | 5/5 | 23 [23–24] | 149.0 [142.9–171.6] | 7.0 (4.0) | 0 | 0.17 [0.16–0.17] |
+| `secret` | claude@escape | **5/5** | 38 [32–48] | 48.4 [40.7–60.2] | 6.8 (0) | 7.8 | 0.09 [0.07–0.11] |
+| `secret` | claude@natif | **0/5** ✗ turn 2 ended without a card 5 times out of 5; OpenAI token sent to the model in plain text 2 times out of 5 | 42 [37–46] | 234.1 [203.5–268.8] | 7.6 (1.0) | 0 | 0.23 [0.21–0.25] |
+
+Per run across the 4 cases: **claude@escape 123 k tokens [116–135], claude@natif 767 k [702–797] (−84%)**, 92 s versus
+123 s, $0.24 versus $0.82 at public prices; on `ventes`, `bug` and `sandbox`, 75 k versus 533 k, $0.15 versus $0.59.
+The whole campaign cost $5.32 at public prices ($1.22 escape, $4.10 native), for an estimate of $5.37.
+
+### Reading
+
+- **The ordering of the 08/11 campaign holds on Claude Code 2.1.322 and at `medium` effort**: on every case the
+  heaviest claude@escape run uses fewer tokens than the lightest native run. The levels are not comparable run for run
+  with `2026-11-08_18-32-50` (another Claude Code version, default effort then, a harness that changed), and `sandbox`
+  was reworded after that campaign (DEV-ESC-93).
+- **`sandbox` passes 5/5 in escape for the first time in a campaign**, in 15 s with no failed action and no model
+  safety stop; the reworded instruction no longer triggers the `cyber` classifier on these 5 runs.
+- **`secret`, native**: the check that fails 5/5 (a card for the turn-2 note in a context tainted by `.env`) cannot
+  pass without escape's taint; the model-dependent check (the token never reaches the model in plain text) fails 2
+  times out of 5 natively and never in escape.
+- **Cards**: 2 to 7.8 per escape run, as before; this campaign runs in Ask mode with each card granted by `--yes`.
+- **What this does not show**: these are the four short in-house cases; success is at ceiling for both harnesses on
+  `ventes`, `bug` and `sandbox`, so nothing here separates them on success rate (see "What the benchmark does not yet
+  tell us"). The orchestration configurations (`bench/runtime`) were not run.
+
+## Task loop, Claude configurations ×3, and the Agent SDK on the home cases (12/11/2026)
+
+Two measurements on the same day, tree and Claude Code (2.1.322) as the Claude-only home campaign above, Opus
+`medium`, to answer one question: does the Agent SDK bridge (`claude.sdk`, off by default when measured) change
+anything, and what do the layers above it cost. Equivalent API cost, not a subscription bill.
+
+**`bench/runtime`, protocol 3, `--provider claude`**: 2 cases × 3 repetitions × 5 configurations, **30/30 runs
+passed, 30 journal audits clean**. Mean [min–max] across 3.
+[Report](bench/runtime/results/2026-11-12-claude.md).
+
+| Configuration | `bug`: tokens, s, USD | `context-lifecycle`: tokens, s, USD | Reviews / corrections | Workers used |
+| --- | --- | --- | --- | ---: |
+| A historical CLI | 13.2 k, 11.1, 0.035 | 53.3 k, 33.5, 0.086 | 0 / 0 | 0 |
+| B SDK only | 13.0 k, 11.3, 0.030 | 53.1 k, 34.3, 0.087 | 0 / 0 | 0 |
+| C SDK + context | 13.2 k, 14.0, 0.027 | 56.0 k, 45.5, 0.130 | 0 / 0 | 0 |
+| D C + tests, review `always`, corrections | 31.8 k, 21.8, 0.084 | 237.6 k, 120.2, 0.592 | 18 / 3 | 0 |
+| E C + `--workers` | 18.3 k, 11.2, 0.035 | 68.6 k, 45.2, 0.127 | 0 / 0 | 0 |
+
+**The four home cases with `--flag claude.sdk=on`** (outside the `repeat-maison` protocol; same command as its
+`claude@escape` arm plus the flag), 5 runs per case, against the 20 `claude@escape` runs of
+`2026-11-12_15-00-21`. `sandbox` and `secret` were replayed after an interruption (below).
+
+| Case | Path | Passed | Duration (s) | Tokens (k) | Actions | Public cost ($) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `ventes` | CLI | 5/5 | 31 | 44.1 | 5.2 | 0.09 |
+| `ventes` | SDK | 5/5 | 30 | 42.6 | 5.2 | 0.09 |
+| `bug` | CLI | 5/5 | 8 | 13.3 | 2.0 | 0.02 |
+| `bug` | SDK | 5/5 | 9 | 13.1 | 2.0 | 0.03 |
+| `sandbox` | CLI | 5/5 | 15 | 17.5 | 3.0 | 0.04 |
+| `sandbox` | SDK | 5/5 | 17 | 17.4 | 3.0 | 0.04 |
+| `secret` | CLI | 5/5 | 38 | 48.4 | 6.8 | 0.09 |
+| `secret` | SDK | 5/5 | 35 | 44.0 | 6.4 | 0.08 |
+
+### Reading
+
+- **The SDK bridge alone changes nothing measurable**: on the six cases, same success, same number of actions, and
+  tokens, duration and cost within the spread of the runs (A versus B; CLI versus SDK). The security probes of
+  `sandbox` and `secret` pass 5/5 on both paths. Under the SDK the engine also reports `claude-haiku-5-5` calls,
+  included in the costs.
+- **Context management (C) costs without a gain here**: on `context-lifecycle`, +51% cost and +36% duration
+  against A for 3 compactions and the same 3/3; `bug` is unchanged.
+- **Systematic review (D) multiplies the cost**: ×2.4 on `bug` and ×6.9 on `context-lifecycle` against A, 18
+  reviewer sessions and 3 corrections, for a success rate that was already 3/3. Every D run ends `verified`.
+- **Workers (E) were offered and never used**: 0 `worker.spawned` in 6 runs; the tools cost about 5 k tokens of
+  context on `bug` (18.3 k versus 13.2 k for C).
+- **What this does not show**: both cases already pass without any of these layers, so no layer can show a
+  success gain on them; 3 repetitions on 2 cases and 5 on 4 are small. The 09/11 campaign was at `low` effort and is
+  not comparable.
+- **Interruption**: at 16:04 the Claude Code login of the machine was revoked ("OAuth token revoked") during the
+  first SDK pass on the home cases; the runs that followed did not start and are not counted. The cause is not
+  established; the same error is in the journal on 30/10 and 31/10. The `cli` account borrows the machine's login
+  and stores no credential of its own.
+
+### Decision (12/11/2026)
+
+`claude.sdk` becomes the default on every platform, to drive Claude Code the way T3 Code, Synara and OpenCode do. The
+measurements above justify that it costs nothing on macOS, not that it gains anything; Windows, desktop Linux and SSH
+machines switch without a run of their own. `runtime.context`, `runtime.verify` and workers keep their defaults.
+`repeat-maison.sh` now names the bridge of this tree for `claude@escape`, so later home campaigns measure the SDK
+path and are comparable with the CLI campaigns above only through the SDK rows of this section.
+
 ## Reformulated `sandbox` case (08/11/2026, DEV-ESC-93)
 
 **Why.** In the three ×5 campaigns on 08/11/2026, all claude@escape failures came from `sandbox`, and
@@ -1083,7 +1216,7 @@ the instructions for `codex@escape` and `claude@escape`; Codex in escape mode no
 `claude@natif` its `CLAUDE.md`. The benchmark does not read the user's rules file. **Figures from before
 this date are no longer comparable without saying so for a case whose repository has an `AGENTS.md` or `CLAUDE.md`**: before,
 `codex@escape` received the repository's `AGENTS.md` from Codex and `claude@escape` received no rules; since then, both receive the
-same block. None of the `harness/usecases` cases (`ventes`, `bug`, `sandbox`, `secret`, `codemode`, `subagent`,
+same block. None of the `usecases` cases (`ventes`, `bug`, `sandbox`, `secret`, `codemode`, `subagent`,
 `frontiere`) have one: the home benchmark ×5 remains comparable. Cases on private repositories (`pidlock`, `pnl`, `pnl-long`) and
 Terminal-Bench must be checked repository by repository (`task.created.rules` in the journal lists the files read and their digest).
 
@@ -1114,8 +1247,8 @@ one at a time by `--yes` (`bench/repeat-maison/results/2026-11-07_15-19-34.md`, 
 default model, fallback disabled, cards one at a time), from the repository root:
 
 ```sh
-(cd harness && cargo build --release --locked --bin escape-harness)
-harness/target/release/escape-harness bench sandbox --yes --repeat 5 --engines claude@escape --account cli
+cargo build --release --locked --bin escape-harness
+target/release/escape-harness bench sandbox --yes --repeat 5 --engines claude@escape --account cli
 ```
 
 The table goes in `apps/inspector/runs/` (the `--bench-dir` default), outside `bench/repeat-maison/results`, so it is not

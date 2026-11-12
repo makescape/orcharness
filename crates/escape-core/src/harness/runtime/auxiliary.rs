@@ -65,12 +65,18 @@ impl Harness {
         cells_limit: usize,
         review: Option<&super::ReviewConfig>,
     ) -> Result<String, HarnessError> {
-        if escape_sandbox::backend().is_none() || escape_sandbox::unwrapped() {
-            return Err(EngineError(
-                "les sessions auxiliaires exigent un kernel réellement isolé en lecture seule"
-                    .into(),
-            )
-            .into());
+        let refused =
+            "les sessions auxiliaires exigent un kernel réellement isolé en lecture seule";
+        // The bench container (`tbench` build) confines this kernel alone, without
+        // namespaces; checked before any engine starts. `host` never does.
+        let container = escape_sandbox::backend() == Some(escape_sandbox::CONTAINER);
+        if escape_sandbox::backend().is_none() || (escape_sandbox::unwrapped() && !container) {
+            return Err(EngineError(refused.into()).into());
+        }
+        if container {
+            if let Err(reason) = escape_sandbox::container_read_only() {
+                return Err(EngineError(format!("{refused} : {reason}")).into());
+            }
         }
         self.budget_left(task)?;
         let instructions = "You are an independent read-only verifier. Use only the kernel tools. \
@@ -104,6 +110,7 @@ impl Harness {
         config.scratch_dir = task.scratch.join("runtime").join(role);
         config.sandboxed = true;
         config.read_only = true;
+        config.confined_in_container = true;
         let mut kernel = KernelSupervisor::new(config);
         self.record(
             &task.id,
@@ -168,7 +175,7 @@ impl Harness {
                             json!({"role":role,"kind":kind,"payload":payload}),
                         )?;
                     }
-                    EngineStep::NativePermission { .. } => {
+                    EngineStep::NativePermission { .. } | EngineStep::NativeTool { .. } => {
                         return Err(
                             EngineError("outil natif interdit en vérification".into()).into()
                         )

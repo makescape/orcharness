@@ -4,11 +4,14 @@
 //! [`ENGINES`] is their registry: an engine is its crate plus one entry here, and an
 //! ACP agent one entry of `escape_engine_acp::AGENTS`, made into an entry by [`acp`].
 //! The window reads the entries (`harness_engines`) instead of a list of its own,
-//! sub-agents may run on any of them, and the rest of the host only asks an
+//! sub-agents may run on any of them their session's isolation allows, and the rest of the host only asks an
 //! [`EngineChoice`] what it can do, never which engine it is.
 mod acp;
 mod contracts;
+mod isolation;
 mod openrouter;
+
+pub use isolation::Isolation;
 
 pub(crate) use acp::config as acp_config;
 #[cfg(all(test, unix))]
@@ -429,7 +432,8 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     engines
 });
 
-/// The ids of [`ENGINES`], those `delegate` and `spawn_task` offer.
+/// The ids of [`ENGINES`]; `delegate` and `spawn_task` offer those of
+/// [`EngineChoice::agent_engines`].
 pub(crate) static ENGINE_IDS: LazyLock<Vec<&'static str>> =
     LazyLock::new(|| ENGINES.iter().map(|entry| entry.id).collect());
 
@@ -455,6 +459,8 @@ impl Serialize for Entry {
             view.serialize_field("native", &true)?;
         }
         view.serialize_field("trial", &matches!(self.driver, Driver::Acp(_)))?;
+        // Where a session on it acts, before one is started; an older window ignores it.
+        view.serialize_field("isolation", &self.isolation())?;
         // Where its instances billed to the API may send requests, and their key's variable.
         view.serialize_field("apiEndpoints", self.instances.endpoints)?;
         if matches!(self.driver, Driver::Api { .. }) {
@@ -667,7 +673,8 @@ pub fn connect(
         agents: delegates,
         workers,
         mcp,
-        agent_engines: ENGINE_IDS.as_slice(),
+        // A kernel-isolated session is never offered a native engine.
+        agent_engines: choice.agent_engines(),
         ..Capabilities::from_flags(flags)
     };
     let sandbox = engine_sandbox(data_dir, flags, Some(worktree)).map_err(|e| e.to_string())?;
@@ -700,8 +707,8 @@ pub(crate) fn codex_config(
     Ok(config)
 }
 
-/// Claude Code's program, found as its crate finds it (validated version of its native
-/// installer, `~/.local/bin`, the PATH without shell wrappers).
+/// Claude Code's program, found as its crate finds it: the machine's current one
+/// (`~/.local/bin`, then the PATH without shell wrappers), whatever its version.
 fn claude_on_machine() -> Vec<PathBuf> {
     let found = PathBuf::from(escape_engine_claude::default_program());
     if found.is_absolute() && found.is_file() {
@@ -800,19 +807,6 @@ fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     Ok(Box::new(engine))
 }
 
-/// The account an agent of a task (sub-agent, worker) runs on when on `choice`: the
-/// task's own on the same engine, else the default one. Account ids are per engine:
-/// a Claude account is no Codex account, even under the same name.
-pub(crate) fn account_on(
-    choice: EngineChoice,
-    home: Option<(EngineChoice, &AccountId)>,
-) -> AccountId {
-    match home {
-        Some((engine, account)) if engine == choice && choice.has_accounts() => account.clone(),
-        _ => AccountId::default(),
-    }
-}
-
 /// Sub-agents of a task: the same engines, logins and binaries as the task. A
 /// sub-agent on the task's engine runs on the task's account, on another engine
 /// on that engine's default account.
@@ -846,15 +840,25 @@ impl Agents {
     }
 
     /// The identity a sub-agent on `choice` runs on: the task's own on its engine, the
-    /// default account of any other (never the task's key on another provider).
-    fn identity_for(&self, choice: EngineChoice) -> EngineIdentity {
+    /// default instance of any other (never the task's key on another provider),
+    /// refused when that instance is disabled or not ready, as for a worker. An
+    /// instance with its own home or secrets is refused too: the task could not
+    /// mask values it never read.
+    fn identity_for(&self, choice: EngineChoice) -> Result<EngineIdentity, String> {
         if choice == self.engine {
-            return self.identity.clone();
+            return Ok(self.identity.clone());
         }
-        EngineIdentity::account(account_on(
-            choice,
-            Some((self.engine, &self.identity.account)),
-        ))
+        let bound = crate::providers::bind_default(&self.data_dir, choice)?;
+        if !bound.entry.enabled {
+            return Err(format!("instance {} désactivée", bound.id));
+        }
+        if bound.home.is_some() || !bound.entry.environment.is_empty() {
+            return Err(format!(
+                "instance {} : un sous-agent ne s’exécute que sur un compte, sans clé d’API",
+                bound.id
+            ));
+        }
+        Ok(EngineIdentity::account(bound.account))
     }
 }
 
@@ -864,7 +868,12 @@ impl AgentSource for Agents {
     }
 
     fn engines(&self) -> Vec<String> {
-        ENGINE_IDS.iter().map(|id| (*id).to_owned()).collect()
+        let offered = self.engine.agent_engines();
+        offered.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    fn withheld(&self) -> Vec<String> {
+        self.engine.withheld_engines()
     }
 
     fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {
@@ -873,7 +882,7 @@ impl AgentSource for Agents {
         if let Some(models) = catalogs.get(choice.id()) {
             return Ok(models.clone());
         }
-        let models = models(choice, &self.identity_for(choice), &self.data_dir)?;
+        let models = models(choice, &self.identity_for(choice)?, &self.data_dir)?;
         catalogs.insert(choice.id(), models.clone());
         Ok(models)
     }
@@ -886,6 +895,13 @@ impl AgentSource for Agents {
         rules: Option<&str>,
     ) -> Result<Box<dyn Engine>, String> {
         let choice = EngineChoice::parse(engine)?;
+        // `delegate` refuses it first, saying why; never started all the same.
+        if !self.engine.agent_engines().contains(&choice.id()) {
+            return Err(format!(
+                "moteur {} refusé : ses outils agissent hors du noyau isolé de cette session",
+                choice.name()
+            ));
+        }
         let notes = Some(if choice.is_native() {
             notes.replace(escape_core::engine::AGENT_NOTE,
                 "You are a read-only sub-agent. Another agent assigned this task and reads your report. Use native read-only tools, never edit files, run commands that modify state, or request additional permissions.")
@@ -893,7 +909,7 @@ impl AgentSource for Agents {
         } else {
             notes.to_owned()
         });
-        let identity = self.identity_for(choice);
+        let identity = self.identity_for(choice)?;
         connect(
             choice,
             &identity,
@@ -1017,21 +1033,29 @@ mod tests {
         assert_eq!((codex.provider(), claude.provider()), ("chatgpt", "claude"));
     }
 
-    /// A task's account goes with it only on its own engine: its Claude account
-    /// `travail-1` is not the Codex account of the same name.
+    /// A sub-agent on another engine goes through that engine's default instance,
+    /// as a worker does: disabled, it is refused rather than used anyway.
     #[test]
-    fn an_agent_on_another_engine_runs_on_its_default_account() {
-        let (codex, claude) = (
-            EngineChoice::parse("codex").unwrap(),
-            EngineChoice::parse("claude").unwrap(),
-        );
-        let opencode = EngineChoice::parse("opencode").unwrap();
+    fn a_sub_agent_on_another_engine_is_refused_a_disabled_default_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = EngineChoice::parse("codex").unwrap();
+        let claude = EngineChoice::parse("claude").unwrap();
+        let spec = codex.instances();
+        let book = serde_json::json!({"version":1,"instances":{"codex":{
+            "driver":"codex","home":{"managed":spec.home},"auth":spec.auth[0],"enabled":false
+        }},"removed":[]});
+        std::fs::write(dir.path().join("providers.json"), book.to_string()).unwrap();
         let work = AccountId::parse("travail-1").unwrap();
-        assert_eq!(account_on(claude, Some((claude, &work))), work);
-        assert!(account_on(codex, Some((claude, &work))).is_default());
-        assert_eq!(account_on(codex, Some((codex, &work))), work);
-        assert!(account_on(opencode, Some((opencode, &work))).is_default());
-        assert!(account_on(claude, None).is_default());
+        let agents = Agents::new(
+            dir.path().to_path_buf(),
+            Flags::default(),
+            EngineIdentity::account(work.clone()),
+            claude,
+        );
+        let refused = agents.identity_for(codex).unwrap_err();
+        assert!(refused.contains("désactivée"), "{refused}");
+        // On its own engine, the task's account goes with it.
+        assert_eq!(agents.identity_for(claude).unwrap().account, work);
     }
 
     #[test]
@@ -1058,21 +1082,23 @@ mod tests {
             serde_json::to_value(descriptors()).unwrap(),
             json!([
                 { "id": "codex", "name": "Codex", "logo": "openai", "provider": "chatgpt",
-                  "providerName": "ChatGPT", "accounts": true, "modeNames": {}, "trial": false,
+                  "providerName": "ChatGPT", "accounts": true, "modeNames": {}, "trial": false, "isolation": "kernel",
                   "apiEndpoints": [
                     { "id": "openai", "name": "OpenAI", "variable": "OPENAI_API_KEY" },
                     { "id": "openrouter", "name": "OpenRouter", "variable": "OPENROUTER_API_KEY" } ] },
                 { "id": "claude", "name": "Claude Code", "logo": "anthropic", "provider": "claude",
                   "providerName": "Claude", "accounts": true, "modeNames": { "full": "Bypass permissions" }, "trial": false,
+                  "isolation": "kernel",
                   "apiEndpoints": [
                     { "id": "anthropic", "name": "Anthropic", "variable": "ANTHROPIC_API_KEY" },
                     { "id": "openrouter", "name": "OpenRouter", "variable": "OPENROUTER_API_KEY" } ] },
                 { "id": "openrouter", "name": "OpenRouter", "logo": "openrouter", "provider": "openrouter",
-                  "providerName": "OpenRouter", "accounts": false, "modeNames": {}, "trial": false,
+                  "providerName": "OpenRouter", "accounts": false, "modeNames": {}, "trial": false, "isolation": "kernel",
                   "apiEndpoints": [{ "id": "openrouter", "name": "OpenRouter", "variable": "OPENROUTER_API_KEY" }],
                   "api": true },
                 { "id": "opencode", "name": "OpenCode", "logo": "opencode", "provider": "opencode",
                   "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false, "native": true,
+                  "isolation": "native",
                   "apiEndpoints": [] },
             ])
         );
@@ -1136,11 +1162,43 @@ mod tests {
         );
     }
 
+    /// A kernel-isolated session offers every kernel engine of the registry, never the
+    /// native one, which it refuses by name; a native session keeps them all.
     #[test]
-    fn delegate_offers_every_engine_of_the_registry() {
+    fn delegate_offers_the_engines_its_session_isolation_allows() {
         assert_eq!(
             ENGINE_IDS.as_slice(),
             ["codex", "claude", "openrouter", "opencode"]
         );
+        for id in ["codex", "claude", "openrouter"] {
+            let engine = EngineChoice::parse(id).unwrap();
+            assert_eq!(
+                engine.agent_engines(),
+                ["codex", "claude", "openrouter"],
+                "{id}"
+            );
+            assert_eq!(engine.withheld_engines(), ["opencode"], "{id}");
+        }
+        let native = EngineChoice::parse("opencode").unwrap();
+        assert_eq!(native.agent_engines(), ENGINE_IDS.as_slice());
+        assert!(native.withheld_engines().is_empty());
+        let agents = |id: &str| {
+            Agents::new(
+                PathBuf::from("/nowhere"),
+                Flags::default(),
+                EngineIdentity::default(),
+                EngineChoice::parse(id).unwrap(),
+            )
+        };
+        assert_eq!(agents("codex").engines(), ["codex", "claude", "openrouter"]);
+        assert_eq!(agents("codex").withheld(), ["opencode"]);
+        assert_eq!(agents("opencode").engines(), ENGINE_IDS.as_slice());
+        assert!(agents("opencode").withheld().is_empty());
+        // Never connected from a kernel session, whatever reaches it.
+        let refused = agents("codex")
+            .connect("opencode", Path::new("/nowhere"), "", None)
+            .err()
+            .unwrap();
+        assert!(refused.contains("hors du noyau isolé"), "{refused}");
     }
 }

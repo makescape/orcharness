@@ -5,18 +5,21 @@
 //! - [`term`]: display, event view, cards in the terminal
 //! - [`engines`]: engines, connection, required accounts
 //! - [`accounts`], [`runs`], [`tasks`], [`usecases`], [`flags`], [`journal`], [`api`], [`search`]: the commands
+//! - [`workers`]: the workers of `--workers`, plain tasks of the same harness
 mod accounts;
 mod api;
 mod cli;
 mod engines;
 mod flags;
 mod journal;
+mod programs;
 mod python_env;
 mod runs;
 mod search;
 mod tasks;
 mod term;
 mod usecases;
+mod workers;
 
 use std::process::ExitCode;
 use term::{paint, RED};
@@ -34,6 +37,8 @@ Comptes (via les binaires officiels : codex app-server, Claude Code)
   accounts remove <id>        Déconnecte puis retire un compte Claude (pas le principal)
   logout [--engine claude]    Déconnexion du compte utilisé par escape
   status                      Comptes, quotas, Python, sandbox, dossier de données
+  programs [--json]           Programmes des moteurs que lancerait cette commande (Claude Code, Codex, SDK
+                              Claude) et leur version, sans compte ni réseau : ce qu'un banc enregistre
 
 Python du kernel
   python-env                  Interpréteur que prend un kernel ouvert maintenant, ses paquets, ce qu'en lit le modèle
@@ -107,7 +112,8 @@ Options
                         données, sans réseau ; stdio+net lui ouvre le réseau sortant) ; refusé sous Windows
   --since <durée>       journal check : 30m, 24h, 7d ou all (défaut 24h)
   --task <id>           journal check : une seule tâche
-  --json                journal check : rapport JSON ; journal transcript : NDJSON ; search : réponse
+  --json                journal check : rapport JSON ; journal transcript : NDJSON ; search : réponse ;
+                        programs : objet escape-programs/1
   --socket <chemin>     api : socket à utiliser (défaut : <données>/api.sock)
   --after <seq>         api follow : reprendre après cet événement (défaut : le dernier)
   --yes                 Accepte toutes les cartes (sinon : question dans le terminal : o, t pour le tour, T pour la tâche)
@@ -153,6 +159,21 @@ Options
                         conteneur dédié, avec ESCAPE_SANDBOX=container : le conteneur sert alors de
                         sandbox (réseau et fichiers du conteneur ouverts au kernel, journalisé).
                         Banc seulement : binaire compilé avec --features tbench
+  --workers             run, usecase, bench : la tâche reçoit spawn_task, plan_tasks, wait et result ; chaque
+                        travailleur est une tâche du même harnais, sur un worktree, avec le moteur, le modèle,
+                        l'effort et le compte de la commande, arrêté à la fin de la commande. codex@escape ou
+                        claude@escape seulement ; refusé avec --in-place et sans la fonctionnalité orchestration ;
+                        journalisé dans task.created (runOptions). Désactivé par défaut
+  --claude-api-key-env <VAR>
+                        claude@escape avec la clé d'API Anthropic lue dans la variable VAR de ce processus,
+                        donnée à Claude Code comme ANTHROPIC_API_KEY, masquée, jamais écrite (seul son nom
+                        est journalisé). Jamais un jeton OAuth. Banc seulement : binaire compilé avec
+                        --features tbench
+  --claude-oauth-token-env <VAR>
+                        Banc seulement (--features tbench, refusé ailleurs) : claude@escape avec le jeton
+                        de claude setup-token de l'opérateur, lu dans VAR, retiré de l'environnement,
+                        donné à Claude Code comme CLAUDE_CODE_OAUTH_TOKEN, masqué (seul son nom est
+                        journalisé). Exclut --claude-api-key-env
   --cases <dossier>     Dossier des cas d'usage (défaut : harness/usecases)
   --engine <moteur>     Moteur de run et usecase (défaut codex@escape)
   --engines <a,b…>      bench : moteurs comparés (défaut : les quatre)
@@ -205,6 +226,7 @@ fn main() -> ExitCode {
         ["api", "get", target] => api::get(&options, target),
         ["api", "follow"] => api::follow(&options).map(|_| true),
         ["search", dir, pattern] => search::search(&options, dir, pattern),
+        ["programs"] => programs::show(&options).map(|_| true),
         ["python-env"] => python_env::status(&options).map(|_| true),
         ["python-env", "prepare"] => python_env::prepare(&options).map(|_| true),
         ["help"] => {

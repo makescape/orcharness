@@ -94,7 +94,7 @@ the backoffice (`/v1/outcomes`) counts them like any failed cell.
 
 ### Tests
 
-`harness/tests/end_to_end/kernel_limits.rs` (low limits: 256 MiB, 1 s; each cell that exceeds is bounded on its own, a
+`tests/end_to_end/kernel_limits.rs` (low limits: 256 MiB, 1 s; each cell that exceeds is bounded on its own, a
 limit that fails to hold makes the test fail, not the machine): allocation exceeding the limit four times in a row
 (reason, value, kernel restarted without `CrashLoop`), process growing between two cells (except Windows: the job refuses
 the process's allocation itself, nothing is stopped), CPU loop interrupted then kernel stopped if it persists, two busy

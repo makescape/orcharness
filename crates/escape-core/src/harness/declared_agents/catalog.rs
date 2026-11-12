@@ -85,6 +85,10 @@ pub struct DeclaredAgents {
     block: Option<String>,
     pub bytes: usize,
     pub truncated: bool,
+    /// Agents not loaded because their engine acts outside the isolated kernel of a
+    /// kernel-isolated session ([`AgentSource::withheld`]): `delegate` and `spawn_task`
+    /// say why when the model names one.
+    pub withheld: Vec<String>,
 }
 
 /// What the agents of a task are resolved against.
@@ -128,6 +132,8 @@ impl DeclaredAgents {
         }));
         let mut catalogs = Catalogs::default();
         let mut agents: Vec<DeclaredAgent> = Vec::new();
+        let outside = at.source.withheld();
+        let mut withheld = Vec::new();
         for candidate in candidates {
             let mut warn = |reason: String| {
                 warnings.push(AgentWarning {
@@ -160,6 +166,14 @@ impl DeclaredAgents {
             };
             if let Some(kept) = agents.iter().find(|a| a.name == file.name) {
                 warn(format!("même nom que {}, qui prévaut", kept.path));
+                continue;
+            }
+            let engine = file.model.engine().unwrap_or(at.source.home_engine());
+            if outside.iter().any(|e| e == engine) {
+                warn(format!(
+                    "moteur « {engine} » hors du noyau isolé : une session isolée ne le lance pas, agent non chargé"
+                ));
+                withheld.push(file.name);
                 continue;
             }
             let runs_on = match resolve(&file.model, at.source, &mut catalogs) {
@@ -209,7 +223,10 @@ impl DeclaredAgents {
                 instructions: file.instructions,
             });
         }
-        Self::assemble(agents, warnings)
+        Self {
+            withheld,
+            ..Self::assemble(agents, warnings)
+        }
     }
 
     fn assemble(agents: Vec<DeclaredAgent>, warnings: Vec<AgentWarning>) -> Self {
@@ -241,6 +258,7 @@ impl DeclaredAgents {
             warnings,
             bytes,
             truncated,
+            withheld: Vec::new(),
         }
     }
 

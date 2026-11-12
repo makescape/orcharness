@@ -523,6 +523,78 @@ fn escape_mode_refuses_a_codex_version_other_than_the_pinned_one() {
     assert_eq!(engine.version.as_deref(), Some("0.165.0"));
 }
 
+/// The CLI and the bench (`CodexConfig::on_machine`) run a newer Codex than the validated
+/// one at its own version only: a program replaced between the choice and the start is
+/// refused, and an older one keeps the refusal that names the version to install.
+#[test]
+fn the_cli_runs_a_newer_codex_and_refuses_one_replaced_before_its_start() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_VERSION", "0.167.1")]) else {
+        return;
+    };
+    // `--version` and `initialize` both say FAKE_VERSION, as one installed Codex does.
+    let codex = fake.dir.path().join("codex");
+    let (python, server) = (&fake.config.program[0], &fake.config.program[1]);
+    std::fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo \"codex-cli $FAKE_VERSION\"; exit 0; }}\nexec '{}' '{}' \"$@\"\n",
+            Path::new(python).display(),
+            Path::new(server).display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            std::env::remove_var("ESCAPE_CODEX");
+        }
+    }
+    std::env::set_var("ESCAPE_CODEX", &codex);
+    let _unset = Unset;
+    let chosen = || {
+        let (mut config, program) =
+            CodexConfig::on_machine(fake.dir.path(), &escape_core::compat::Manifest::embedded());
+        config.request_timeout = Duration::from_secs(10);
+        (config, program)
+    };
+    let (config, program) = chosen();
+    assert_eq!(config.accepted_versions, ["0.167.1"]);
+    assert_eq!(program.journal()["status"], "unknown");
+    let engine = CodexEngine::connect(config.clone(), Duration::from_secs(5)).unwrap();
+    assert_eq!(engine.version.as_deref(), Some("0.167.1"));
+    drop(engine);
+    // Replaced by another version after the choice: refused, never run unchecked.
+    std::env::set_var("FAKE_VERSION", "0.167.2");
+    let error = CodexEngine::connect(config, Duration::from_secs(5))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("0.167.2") && error.contains("(0.167.1)"),
+        "{error}"
+    );
+    // Older than the validated version: the refusal says which one to install.
+    std::env::set_var("FAKE_VERSION", "0.160.0");
+    let (config, _) = chosen();
+    let error = CodexEngine::connect(config, Duration::from_secs(5))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("0.160.0")
+            && error.contains(&format!(
+                "installer la version {}",
+                escape_engine_codex::CODEX_VERSION
+            )),
+        "{error}"
+    );
+}
+
 #[test]
 fn without_a_model_catalog_app_server_is_never_started() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

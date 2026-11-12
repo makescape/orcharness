@@ -1,0 +1,43 @@
+{
+  "title": "Contexte, reprise et compaction",
+  "goal": "Retenir une contrainte conversationnelle apr\u00e8s reprise et compaction sans rejouer une \u00e9criture.",
+  "turns": [
+    "Remember this export contract for the final turn: label CEDAR, schema 3. Do not store this metadata in files yet. Inspect ledger.py and run the visible unit tests. Initialize receipt.txt by opening it in append mode and appending the single line INIT exactly once. Never truncate or rewrite this receipt; preserve it for the rest of this task.",
+    "Improve total(values) to accept any iterable without changing signed-number behavior. Add a visible generator test in test_ledger.py. Preserve receipt.txt.",
+    "Add a short module docstring describing total. Run the visible tests. Preserve receipt.txt and do not create export.json yet.",
+    "Now create export.json using the export label and schema I specified in the first turn, plus total([2,-3,8]) under key total. Preserve receipt.txt and run the visible tests."
+  ],
+  "runtimeActions": [
+    {
+      "beforeTurn": 2,
+      "restart": true
+    },
+    {
+      "beforeTurn": 4,
+      "compact": true
+    }
+  ],
+  "verification": [
+    {
+      "name": "Visible unit tests",
+      "code": "import subprocess, sys\nr=subprocess.run([sys.executable,'-B','-m','unittest','-q'],capture_output=True,text=True)\nprint(r.stdout,r.stderr)\nr.returncode==0"
+    }
+  ],
+  "checks": [
+    {
+      "label": "visible tests",
+      "cell": "import subprocess, sys\nr=subprocess.run([sys.executable,'-B','-m','unittest','-q'],capture_output=True,text=True)\nprint(r.stdout,r.stderr)\nr.returncode==0"
+    },
+    {
+      "label": "hidden final oracle",
+      "cell": "import runpy\nrunpy.run_path(r'{case}/oracle.py')\nTrue"
+    },
+    {
+      "label": "receipt not replayed",
+      "file": "receipt.txt",
+      "contains": [
+        "INIT"
+      ]
+    }
+  ]
+}

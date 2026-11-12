@@ -1,13 +1,18 @@
-//! The pinned Codex version, its official packages and where an installed copy lives.
+//! The pinned Codex version, its official packages, where an installed copy lives, and
+//! which Codex the CLI and the bench start.
 
+use escape_core::compat::Manifest;
+use escape_core::engine_program::{self, ProgramChoice, Spec};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// The Codex version the contract test (`tests/contract.rs`) validated: the one escape
-/// installs, and the only one the CLI and the bench drive in escape mode. The app also
-/// runs the machine's Codex in another version that its compatibility manifest says is
-/// supported (`compat/` of `escape-host`, DEV-ESC-82). Bump it after the contract test
-/// passes against the new version, and update [`PACKAGES`] and that manifest.
+/// installs, and the oldest one escape mode runs. The app, the CLI and the bench run the
+/// machine's Codex at this version or, unchecked, at a newer one the compatibility manifest
+/// does not refuse (`escape_core::engine_program`; the app with the manifest in use on the
+/// machine, the CLI and the bench by [`choose_program`] with the same manifest read
+/// offline). Bump it after the contract test passes against the new version, and update
+/// [`PACKAGES`] and that manifest (`escape_core::compat`).
 pub const CODEX_VERSION: &str = "0.164.0";
 
 /// sha256 of the official package of [`CODEX_VERSION`], per target, as GitHub
@@ -106,11 +111,93 @@ pub fn standalone_program() -> Option<PathBuf> {
     pinned.exists().then_some(pinned)
 }
 
-/// The Codex binary of the CLI and the bench when `ESCAPE_CODEX` is not set: the pinned
-/// release kept by the standalone installer, else `codex` from the PATH. Any other
-/// version is refused by the engine.
+/// The Codex binary of [`CodexConfig::isolated`](crate::CodexConfig::isolated) when
+/// `ESCAPE_CODEX` is not set: the pinned release kept by the standalone installer, else
+/// `codex` from the PATH, accepted at [`CODEX_VERSION`] alone. What the contract tests
+/// validate by default; escape-host replaces it with its choice, and the CLI and the bench
+/// with [`choose_program`]'s.
 pub fn default_program() -> OsString {
     standalone_program().map_or_else(|| "codex".into(), PathBuf::into_os_string)
+}
+
+/// The Codex programs of this machine, in preference order: the first `codex` along the
+/// PATH of the login shell (the user's current CLI), then the validated release kept by
+/// Codex's standalone installer. escape-host weighs them with the manifest in use on the
+/// machine (`programs/`), the CLI and the bench by [`choose_program`].
+pub fn machine_programs() -> Vec<PathBuf> {
+    let path = escape_platform::shell_path::login_path();
+    escape_platform::shell_path::find_all("codex", &path)
+        .into_iter()
+        .take(1)
+        .chain(standalone_program())
+        .collect()
+}
+
+/// What the embedded compatibility manifest (`escape_core::compat::EMBEDDED`) says of a
+/// Codex version: `supported` for [`CODEX_VERSION`] alone, `unknown` for any other, never a
+/// refusal. escape-host's test `the_embedded_manifest_says_of_codex_what_the_cli_reads`
+/// holds it so. The CLI and the bench weigh their Codex with the manifest the app would use
+/// ([`choose_program`]), this one when no data directory is given.
+pub fn embedded_status(version: Option<&str>) -> &'static str {
+    Manifest::embedded()
+        .resolve(SPEC.id, SPEC.name, version)
+        .status
+        .as_str()
+}
+
+/// Codex to [`engine_program::choose`].
+const SPEC: Spec<'static> = Spec {
+    id: "codex",
+    name: "Codex",
+    command: "codex",
+    validated: CODEX_VERSION,
+};
+
+/// The Codex of the CLI and the bench, chosen as escape-host chooses the app's (same
+/// places, same rule, `escape_core::engine_program`), with `manifest`, the one the app
+/// would use (`escape_core::compat::offline`): `ESCAPE_CODEX` first, whatever it is; else
+/// the first of [`machine_programs`] whose version escape runs (the validated one, or a
+/// newer one the manifest neither refuses nor excludes, unchecked); else escape's copy of
+/// the validated version in `data_dir`; else none. Runs `--version` of the programs it
+/// weighs.
+pub fn choose_program(data_dir: &Path, manifest: &Manifest) -> ProgramChoice {
+    let named = std::env::var_os("ESCAPE_CODEX")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let machine = match named {
+        Some(_) => Vec::new(),
+        None => machine_programs(),
+    };
+    choose_with(
+        named,
+        machine,
+        installed_program(data_dir),
+        manifest,
+        read_version,
+    )
+}
+
+fn choose_with(
+    named: Option<PathBuf>,
+    machine: Vec<PathBuf>,
+    copy: Option<PathBuf>,
+    manifest: &Manifest,
+    read: impl Fn(&Path) -> Option<String>,
+) -> ProgramChoice {
+    engine_program::choose(&SPEC, named, machine, copy, manifest, read)
+}
+
+/// `<program> --version` (`codex-cli 0.167.1`), within 5 s, without escape's identity
+/// variables; `None` when it does not answer.
+fn read_version(program: &Path) -> Option<String> {
+    let mut command = std::process::Command::new(program);
+    command.arg("--version");
+    crate::config::withhold_inherited_identity(&mut command);
+    let output = crate::config::run_bounded(command, std::time::Duration::from_secs(5)).ok()?;
+    String::from_utf8_lossy(&output)
+        .split_whitespace()
+        .last()
+        .map(str::to_owned)
 }
 
 /// `userAgent` reads `<client>/<version> (<os>) …`.
@@ -122,6 +209,11 @@ pub fn version_from_user_agent(agent: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use escape_core::compat::Status;
+
+    fn embedded() -> Manifest {
+        Manifest::embedded()
+    }
 
     #[test]
     fn the_package_of_this_machine_is_the_pinned_version() {
@@ -143,6 +235,161 @@ mod tests {
         assert_eq!(
             prefer_installed("/pinned/codex".into(), dir.path()),
             "/pinned/codex"
+        );
+    }
+
+    /// A fake `codex` running `body`.
+    #[cfg(unix)]
+    fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_machines_latest_codex_runs_journaled_as_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = fake(dir.path(), "codex", "echo 'codex-cli 0.167.1'");
+        let pinned = fake(dir.path(), "pinned", "echo 'codex-cli 0.164.0'");
+        let copy = fake(dir.path(), "copy", "exit 9");
+        let choice = choose_with(
+            None,
+            vec![latest.clone(), pinned],
+            Some(copy),
+            &embedded(),
+            read_version,
+        );
+        assert_eq!(
+            (choice.source, &choice.program, &choice.accepted),
+            ("machine", &latest, &vec!["0.167.1".to_owned()])
+        );
+        // Unchecked by the contract test: journaled as the manifest says, never `supported`.
+        let journal = choice.journal();
+        assert_eq!(
+            (&journal["path"], &journal["version"], &journal["status"]),
+            (
+                &serde_json::json!(latest.display().to_string()),
+                &serde_json::json!("0.167.1"),
+                &serde_json::json!("unknown")
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_validated_codex_runs_journaled_as_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = fake(dir.path(), "codex", "echo 'codex-cli 0.160.0'");
+        let pinned = fake(dir.path(), "pinned", "echo 'codex-cli 0.164.0'");
+        // An older current CLI gives way to the validated release kept by the installer.
+        let choice = choose_with(
+            None,
+            vec![older.clone(), pinned.clone()],
+            None,
+            &embedded(),
+            read_version,
+        );
+        assert_eq!(
+            (choice.source, &choice.program, &choice.accepted),
+            ("machine", &pinned, &vec![CODEX_VERSION.to_owned()])
+        );
+        let journal = choice.journal();
+        assert_eq!(
+            (&journal["version"], &journal["status"]),
+            (
+                &serde_json::json!(CODEX_VERSION),
+                &serde_json::json!("supported")
+            )
+        );
+        assert_eq!(journal["machine"]["version"], "0.160.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_older_codex_is_refused_unless_escapes_copy_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = fake(dir.path(), "codex", "echo 'codex-cli 0.160.0'");
+        let silent = fake(dir.path(), "silent", "exit 1");
+        let none = choose_with(
+            None,
+            vec![silent, older.clone()],
+            Some(dir.path().join("absent")),
+            &embedded(),
+            read_version,
+        );
+        // Started as is, the engine refuses it: only the validated version passes.
+        assert_eq!(
+            (none.source, &none.program, &none.accepted, none.status),
+            ("missing", &older, &vec![CODEX_VERSION.to_owned()], None)
+        );
+        let journal = none.journal();
+        assert!(journal["path"].is_null() && journal["status"].is_null());
+        assert_eq!(journal["machine"]["version"], "0.160.0");
+        // escape's copy of the validated version is taken instead.
+        let copy = fake(dir.path(), "copy", "exit 9");
+        let choice = choose_with(
+            None,
+            vec![older],
+            Some(copy.clone()),
+            &embedded(),
+            read_version,
+        );
+        assert_eq!(
+            (choice.source, &choice.program, &choice.accepted),
+            ("escape", &copy, &vec![CODEX_VERSION.to_owned()])
+        );
+        // Nothing at all: `codex` from the PATH, for the engine to say it is missing.
+        let nothing = choose_with(None, Vec::new(), None, &embedded(), read_version);
+        assert_eq!(nothing.program, PathBuf::from("codex"));
+        assert!(nothing.machine.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_program_named_by_escape_codex_comes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = fake(dir.path(), "codex", "echo 'codex-cli 0.167.1'");
+        let named = fake(dir.path(), "named", "echo 'codex-cli 0.160.0'");
+        let choice = choose_with(
+            Some(named.clone()),
+            vec![latest.clone()],
+            None,
+            &embedded(),
+            read_version,
+        );
+        assert!(choice.named && choice.source == "machine");
+        // Older: started, and refused by the engine, which accepts the validated one alone.
+        assert_eq!(
+            (&choice.program, &choice.accepted),
+            (&named, &vec![CODEX_VERSION.to_owned()])
+        );
+        // Newer: accepted at its own version, unchecked.
+        let choice = choose_with(
+            Some(latest.clone()),
+            Vec::new(),
+            None,
+            &embedded(),
+            read_version,
+        );
+        assert_eq!(
+            (&choice.program, &choice.accepted, choice.status),
+            (&latest, &vec!["0.167.1".to_owned()], Some(Status::Unknown))
+        );
+        // A name that does not answer stays the program: the engine says why it fails.
+        let absent = dir.path().join("absent");
+        let choice = choose_with(
+            Some(absent.clone()),
+            Vec::new(),
+            None,
+            &embedded(),
+            read_version,
+        );
+        assert_eq!(
+            (&choice.program, choice.version.as_deref(), &choice.accepted),
+            (&absent, None, &vec![CODEX_VERSION.to_owned()])
         );
     }
 

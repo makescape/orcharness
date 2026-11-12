@@ -14,7 +14,9 @@ marked secret** (`.env`, `.env.<suffix>` except `.example`/`.sample`/`.template`
 `escape.grep` returning lines from such a file, and **redaction that removes something** from a cell's output (as chunks
 arrive, then on the full output and last-line value), HostCall parameters or result, or a sub-agent cell (its report reaches
 the task model), as well as **masking a known value** in the same places (`masked`, with the file and form, never the value),
-and **an image shown to the model from a secret context** (`image`, see "Images" below). Reading with `open()` is not
+and **an image shown to the model from a secret context** (`image`, see "Images" below); in a native session, **a native
+tool's call or result** that names such a file, or that the redaction or the known values would change ("Native
+sessions" below). Reading with `open()` is not
 observable: the sandbox does not report reads and `kernel.files` only sees changes; a name constructed at runtime
 (`'.e' + 'nv'`) therefore evades the first source, leaving only redaction. Each new source is journaled (`task.tainted`,
 `source` and `toolId`, up to 16; a worker and its coordinator also taint one another, see "Workers"); taint lasts for the
@@ -38,6 +40,38 @@ checks this: a case with `"notes": true` gets `notes`, an MCP server on the loop
 `escape-bench`, tool `save`, given to the task by `Harness::add_task_mcp`), and the `taintedCard` check
 (`{"turn": 2, "source": ".env"}`) requires that a card from this turn name the source and that no exit was sent without a
 card. The `secret` case uses it on turn 2: its runs before 07/11/2026 are no longer comparable for this case.
+
+Native sessions (12/11/2026): a native permission (`EngineStep::NativePermission`) carries `exit`, set by its driver
+(OpenCode: every action but `LOCAL_ACTIONS`, unknown ones and MCP tools included), and `guard` treats it like `mcp.call`:
+same non-groupable card, label and refusal note (`tests/end_to_end/taint.rs`). A native task is also tainted by its own
+tools, the same afternoon. What the harness observes of them is OpenCode's event stream, `session.tool.*` (2.2.6):
+`input.started` (call id, tool name), `input.delta`/`input.ended` (input text), `called` (call id and final input:
+`path` for `read`, `edit`, `write`, `grep`, `glob`; `command` for `shell`; `code` for `execute`), `progress`, `success`
+and `failed` (the `content` the tool returned, as text). The driver turns each into `EngineStep::NativeTool`: the payload
+journaled as `engine.opencode.native_tool`, and generic facts (`NativeToolFacts`: call id, name, `called`, `exit` from
+the same `can_leave`, `paths` named by a file tool's input, `texts`: a command line or code, and the lines a `grep`
+returned). `escape-core` names no engine: `native_tool_files` (`src/taint.rs`) applies the kernel rules to these facts,
+`is_secret_path` to a path, `named_secret_files` to a text (same list, `.env.example` excluded), and `harness/turn/native.rs`
+adds `redacted`/`masked` with `at: "native"` and the tool as `method` when the redaction or the known values would change
+the event ("un secret expurgé de l'outil natif read"). Before this, native tool events were already redacted and masked
+in the journal (`Harness::record`, `Journal::append`), but silently: OpenCode sends the tool's result to the model
+itself, unredacted, and escape cannot stand in that path; the task is now tainted instead. The sources are journaled
+(`task.tainted`, `toolId` the call id) before the event, so a `read` of `.env` followed by a `webfetch` in the same turn
+already meets the guard. A native sub-agent's tool events taint the task that reads its report. Not observable: a file
+the tool reaches without its name in the input (a `glob` pattern, a script that opens `.env` without naming it on the
+command line, `$(printf '.e%s' nv)`), the tools of OpenCode's own `subagent` (another session, filtered from the stream:
+only its result is checked), an event whose call id lost its name (then `exit` is assumed), and a secret that is not the
+value of a file marked secret in the task folder and has no known format. A single shell call that
+both reads and sends (`curl -d @.env …`) is judged on its permission, asked before the call taints the task: in Ask and
+Auto that card is asked anyway, unless the same command was granted earlier in the task.
+
+Full access: OpenCode asks nothing (`permissions(mode)` allows every action), so no card, as documented, and nothing is
+blocked. Every call that may leave (`called` and `exit`) is journaled with `nativeExit: true`, `nativeTool` and, once the
+task is tainted, `taint` (the card label). `journal check` reads the mark: after `task.tainted`, such a call in Full
+access is a warning (`taint.exit_full_access`). In Ask and Auto, the decision of a native exit's permission carries
+`nativeExit: true` (`authorize.rs`, from the same `exit` the guard uses), and `taint.exit_without_card` applies to it as
+to `EXITS`: allowed by policy or by a grant after `task.tainted` is an error. A journal written before the mark has none
+and checks as it did (`a_native_exit_after_a_taint_is_reported_and_an_older_journal_stays_clean`).
 
 ## Known values (DEV-ESC-84, 08/11/2026)
 

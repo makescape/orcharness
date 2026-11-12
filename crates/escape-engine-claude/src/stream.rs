@@ -18,6 +18,11 @@ pub enum StreamError {
         "claude introuvable ou non exécutable ({0}) : installer Claude Code ou définir ESCAPE_CLAUDE"
     )]
     Spawn(std::io::Error),
+    #[error(
+        "pont Claude Agent SDK introuvable ou non exécutable ({0}) : réinstaller escape ou définir \
+         ESCAPE_CLAUDE_SDK ; pour revenir à `claude -p`, désactiver le flag claude.sdk (claude.sdk=off)"
+    )]
+    SpawnBridge(std::io::Error),
     #[error("Claude Code arrêté : {0}")]
     Closed(String),
     #[error("{what} : délai de {seconds} s dépassé")]
@@ -58,7 +63,12 @@ impl ClaudeProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(StreamError::Spawn)?;
+        // With the bridge, the program that failed to start is the bridge, not Claude Code.
+        let mut child = command.spawn().map_err(if tree {
+            StreamError::SpawnBridge
+        } else {
+            StreamError::Spawn
+        })?;
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
         let mut stderr_pipe = child.stderr.take().expect("stderr piped");

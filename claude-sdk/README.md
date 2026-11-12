@@ -1,6 +1,8 @@
 # Claude Agent SDK bridge
 
-This package is the source of the executable used by the Rust Claude driver when `claude.sdk` is enabled.
+This package is the source of the executable used by the Rust Claude driver when `claude.sdk` is enabled, which is the
+default since 12/11/2026: a harness without this executable beside it, or named by `ESCAPE_CLAUDE_SDK`, refuses Claude
+sessions in escape mode rather than returning to `claude -p` on its own.
 `src/main.ts` calls Anthropic's public Agent SDK and forwards host kernel tools over stdio. It launches the selected
 official Claude Code executable with its existing identity; it does not read or renew OAuth credentials.
 

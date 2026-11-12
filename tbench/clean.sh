@@ -6,7 +6,7 @@
 #
 # Delete: the bench's Docker containers, networks, and images (harborframework/terminal-bench, harbor-prebuilt),
 # the Docker build cache (all projects: it can be rebuilt, but future builds will be slower),
-# poc-testing-tmp/tbench (jobs, tasks, binaries) except AUDIT.md and rapport.html, harness/target, ~/.cache/harbor,
+# poc-testing-tmp/tbench (jobs, tasks, binaries) except AUDIT.md and rapport.html, target, ~/.cache/harbor,
 # the uv harbor and cargo-zigbuild tools, the Rust x86_64-unknown-linux-musl target, /tmp/escape-*.
 # Keep: AUDIT.md, rapport.html, other Docker images and volumes, ~/.codex.
 set -euo pipefail

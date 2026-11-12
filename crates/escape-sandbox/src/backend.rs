@@ -217,10 +217,71 @@ pub fn command<A: AsRef<OsStr>>(
     Ok(command)
 }
 
+/// Bench build only: why a read-only kernel cannot be confined under [`CONTAINER`]
+/// without namespaces. The default build has no such kernel at all.
+#[cfg(not(all(feature = "container", target_os = "linux")))]
+const NO_CONTAINER_READ_ONLY: &str = "kernel en lecture seule dans le conteneur du banc : réservé \
+    au binaire du banc sous Linux (fonctionnalité `tbench`), absent de ce binaire";
+
+/// Whether a read-only kernel (an auxiliary session's) can be confined under
+/// [`CONTAINER`], where no other child is: Landlock, seccomp and dropped
+/// capabilities without namespaces (`linux::landlock_only`), probed once. `Err`
+/// says why not, under any other backend and in any build without `container`
+/// on Linux: such a kernel is then refused, never run unwrapped.
+pub fn container_read_only() -> Result<(), &'static str> {
+    if backend() != Some(CONTAINER) {
+        return Err("kernel en lecture seule du conteneur : hors du mode container");
+    }
+    #[cfg(all(feature = "container", target_os = "linux"))]
+    return linux::landlock_only_status();
+    #[cfg(not(all(feature = "container", target_os = "linux")))]
+    Err(NO_CONTAINER_READ_ONLY)
+}
+
+/// `program args…` of a read-only kernel under [`CONTAINER`], confined as
+/// [`container_read_only`] says; refused when it cannot be. The caller sets env
+/// and stdio, and keeps the kernel's channel on descriptors 3 and 4: every other
+/// descriptor is closed before the program runs.
+pub fn container_read_only_command<A: AsRef<OsStr>>(
+    program: &Path,
+    args: &[A],
+    profile: &SandboxProfile,
+) -> Result<Command, SandboxError> {
+    container_read_only().map_err(SandboxError::Unsupported)?;
+    #[cfg(all(feature = "container", target_os = "linux"))]
+    return linux::landlock_only_command(program, args, profile);
+    #[cfg(not(all(feature = "container", target_os = "linux")))]
+    {
+        let _ = (program, args, profile);
+        Err(SandboxError::Unsupported(NO_CONTAINER_READ_ONLY))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Services;
+
+    /// The default build cannot reach a read-only kernel of the container: it is
+    /// refused, whatever the machine.
+    #[test]
+    fn a_read_only_kernel_of_the_container_exists_in_the_bench_build_only() {
+        if cfg!(all(feature = "container", target_os = "linux")) {
+            return;
+        }
+        let profile = SandboxProfile {
+            writable: vec![],
+            writable_siblings: vec![],
+            write_denied: vec![],
+            readable: vec![],
+            denied: vec![],
+            services: Services::None,
+        };
+        assert!(container_read_only().is_err());
+        let refused = container_read_only_command(Path::new("/bin/true"), &[] as &[&str], &profile)
+            .unwrap_err();
+        assert!(matches!(refused, SandboxError::Unsupported(_)), "{refused}");
+    }
 
     #[test]
     fn the_container_backend_needs_the_bench_build_the_opt_in_and_a_container() {

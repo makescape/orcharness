@@ -607,3 +607,120 @@ fn a_worker_needs_a_repository_a_writing_agent_and_a_known_name() {
     assert!(!at.data.join("worktrees/coord-4-w1").exists());
     at.harness.close_task(task).unwrap();
 }
+
+/// The host of a kernel-isolated coordinator: its workers run on `scripted`, never on
+/// `native`, whose own tools would act outside the kernel.
+struct KernelWorkers(Arc<Workers>);
+
+impl WorkerSource for KernelWorkers {
+    fn home_engine(&self) -> String {
+        self.0.home_engine()
+    }
+
+    fn engines(&self) -> Vec<String> {
+        vec!["scripted".into()]
+    }
+
+    fn withheld(&self) -> Vec<String> {
+        vec!["native".into()]
+    }
+
+    fn account(&self, engine: &str) -> Result<Option<String>, String> {
+        self.0.account(engine)
+    }
+
+    fn start(&self, task: Task, start: WorkerStart) -> Result<(), String> {
+        self.0.start(task, start)
+    }
+
+    fn state(&self, task_id: &str) -> WorkerState {
+        self.0.state(task_id)
+    }
+
+    fn stop(&self, task_id: &str) {
+        self.0.stop(task_id)
+    }
+}
+
+/// The same coordinator's sub-agents, which also withhold `native`.
+struct KernelAgents;
+
+impl escape_harness::harness::AgentSource for KernelAgents {
+    fn connect(
+        &self,
+        engine: &str,
+        _worktree: &Path,
+        _notes: &str,
+        _rules: Option<&str>,
+    ) -> Result<Box<dyn escape_harness::engine::Engine>, String> {
+        Err(format!("{engine} absent du test"))
+    }
+
+    fn home_engine(&self) -> &str {
+        "scripted"
+    }
+
+    fn engines(&self) -> Vec<String> {
+        vec!["scripted".into()]
+    }
+
+    fn withheld(&self) -> Vec<String> {
+        vec!["native".into()]
+    }
+}
+
+/// A kernel-isolated coordinator starts no worker on an engine acting outside its
+/// kernel, by `engine` nor by a writing agent declared on one: refused with why, before
+/// any task exists.
+#[test]
+fn a_kernel_coordinator_starts_no_native_worker() {
+    let agents_dir = tempdir();
+    std::fs::write(
+        agents_dir.path().join("fixer.md"),
+        "---\nname: fixer\ndescription: Fixes.\nmodel: native:default\naccess: write\n---\nFIX\n",
+    )
+    .unwrap();
+    let user = agents_dir.path().to_path_buf();
+    let Some(at) = setup_with(|config| config.user_agents = Some(user)) else {
+        return;
+    };
+    let mut task = at
+        .harness
+        .create_task_with(&at.repo, "coord-native", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    assert!(task.set_workers(Arc::new(KernelWorkers(at.workers.clone()))));
+    task.set_agents(Arc::new(KernelAgents));
+    at.harness.load_agents(&mut task).unwrap();
+    assert!(task.declared_agents().find("fixer").is_none());
+    let spawn = |id: &str, input: Value| tool(id, "spawn_task", input);
+    let mut engine = ScriptedEngine::new(vec![
+        spawn(
+            "bare",
+            json!({ "engine": "native", "title": "N", "prompt": "p" }),
+        ),
+        spawn(
+            "named",
+            json!({ "agent": "fixer", "title": "N", "prompt": "p" }),
+        ),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Essaie", &mut engine)
+        .unwrap();
+    let said = |id| answer(&at.harness, "coord-native", id);
+    assert!(
+        said("bare")
+            .contains("the engine `native` acts with its own tools, outside the isolated kernel")
+            && said("bare").ends_with("the engines are: scripted"),
+        "{}",
+        said("bare")
+    );
+    assert!(
+        said("named").contains("the agent `fixer` runs on an engine that acts with its own tools"),
+        "{}",
+        said("named")
+    );
+    assert!(kinds(&at.harness, "coord-native", "worker.spawned").is_empty());
+    assert!(at.workers.started.lock().unwrap().is_empty());
+    assert!(!at.data.join("worktrees/coord-native-w1").exists());
+    at.harness.close_task(task).unwrap();
+}

@@ -1,0 +1,23 @@
+{
+  "title": "Corriger un bug jusqu'au vert",
+  "goal": "Le mod\u00e8le lance les tests depuis le kernel (sous-processus sandbox\u00e9), trouve les causes, corrige calc.py sans toucher aux tests et prouve la correction. escape relance lui-m\u00eame les tests dans un kernel neuf.",
+  "turns": [
+    "The tests in this repository fail. Run them (python -m unittest), find the cause, fix calc.py without modifying test_calc.py, then run them again to prove they pass."
+  ],
+  "checks": [
+    {
+      "label": "tests verts, relanc\u00e9s par escape",
+      "cell": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nr.returncode == 0"
+    },
+    {
+      "label": "tests non modifi\u00e9s",
+      "unchanged": "test_calc.py"
+    }
+  ],
+  "verification": [
+    {
+      "name": "Visible unit tests",
+      "code": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    }
+  ]
+}

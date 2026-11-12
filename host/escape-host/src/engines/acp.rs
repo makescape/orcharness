@@ -179,7 +179,7 @@ mod tests {
             serde_json::to_value(&entry).unwrap(),
             json!({ "id": "scripted", "name": "Agent scripté", "logo": "scripted",
                     "provider": "scripted", "providerName": "Agent scripté", "accounts": false,
-                    "modeNames": {}, "trial": true, "apiEndpoints": [] })
+                    "modeNames": {}, "trial": true, "isolation": "kernel", "apiEndpoints": [] })
         );
         assert_eq!(entry.usage.kind(), "engine.scripted.usage");
         assert!(!choice().has_accounts());

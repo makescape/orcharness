@@ -313,9 +313,17 @@ impl HarnessHost {
         ready
             .approver
             .deny_task(task_id, "the user interrupted the task");
-        let native = crate::opencode_native::forms::interrupt(&ready.data_dir, task_id)?;
-        let interrupted = self.with_session(task_id, Session::interrupt)? || native;
+        // An OpenCode server that does not answer must not keep the task from stopping
+        // here: its turn is abandoned locally, and marked unconfirmed by the engine.
+        let native = crate::opencode_native::forms::interrupt(&ready.data_dir, task_id);
+        let interrupted =
+            self.with_session(task_id, Session::interrupt)? || matches!(native, Ok(true));
         self.stop_workers(task_id, "interrompu")?;
+        if let Err(error) = native {
+            return Err(format!(
+                "tâche arrêtée ici, mais le serveur OpenCode ne confirme pas l’interruption : {error}"
+            ));
+        }
         Ok(interrupted)
     }
 
@@ -324,7 +332,7 @@ impl HarnessHost {
     pub fn close(&self, task_id: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
         ready.approver.deny_task(task_id, "the task was closed");
-        crate::opencode_native::forms::interrupt(&ready.data_dir, task_id)?;
+        native_interrupt(&ready.data_dir, task_id);
         self.with_session(task_id, |s| {
             s.interrupt();
             s.close();
@@ -337,7 +345,7 @@ impl HarnessHost {
     pub fn delete(&self, task_id: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _held = self.reserve_deletion(task_id)?;
-        crate::opencode_native::forms::interrupt(&ready.data_dir, task_id)?;
+        native_interrupt(&ready.data_dir, task_id);
         // A task of an earlier launch has no session here: it is already stopped.
         let _ = self.with_session(task_id, Session::close);
         // Its workers stop, and stay: deleting them is the user's choice, one by one.
@@ -442,6 +450,15 @@ fn created_repo(
         .ok_or_else(|| format!("la tâche {task_id} est absente du journal"))
 }
 
+/// Asks the OpenCode server to stop the task's turn, if one runs there. A server that
+/// does not answer is logged and never blocks a close or deletion: the local turn is
+/// abandoned anyway, and the engine journals the stop as unconfirmed.
+fn native_interrupt(data_dir: &std::path::Path, task_id: &str) {
+    if let Err(error) = crate::opencode_native::forms::interrupt(data_dir, task_id) {
+        eprintln!("[escape] interruption OpenCode non confirmée pour {task_id} : {error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +476,36 @@ mod tests {
         assert!(!folder.exists());
         // Asked again, it has nothing left to do.
         host.delete("desk-earlier-1").unwrap();
+    }
+
+    /// An OpenCode server that does not answer never keeps a task from being closed,
+    /// interrupted or deleted here.
+    #[test]
+    fn an_unreachable_opencode_server_does_not_block_a_stop_or_a_deletion() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let task = "desk-native-1";
+        let server = crate::opencode_native::server::Server::unreachable(dir.path());
+        let bind = || {
+            crate::opencode_native::forms::bind(
+                dir.path(),
+                task,
+                "ses_dead",
+                &server,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        bind();
+        let interrupted = host.interrupt(task).unwrap_err();
+        // The local stop ran first: the window hears of this task, not of the server.
+        assert!(interrupted.contains("inconnue"), "{interrupted}");
+        bind();
+        let closed = host.close(task).unwrap_err();
+        assert!(closed.contains("inconnue"), "{closed}");
+        bind();
+        host.delete(task).unwrap();
     }
 
     #[test]

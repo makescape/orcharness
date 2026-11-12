@@ -1,24 +1,26 @@
 //! The compatibility manifest of the engines' programs (DEV-ESC-82), after T3 Code's
 //! (`providerCompatibility.ts`, `model-manifest.json` of pingdotgg/t3code): for each engine
 //! and range of escape versions, which program versions are `supported`, `graceful`,
-//! `unsupported` or `broken`; any other is `unknown`. The only owner of that rule: the
-//! choice of a program (`programs/`) and the window only read [`Compatibility`].
+//! `unsupported` or `broken`; any other is `unknown`. What a manifest says offline is
+//! `escape_core::compat`'s, shared with the CLI and the bench; the choice of a program
+//! (`programs/`) and the window only read [`Compatibility`].
 //!
 //! One manifest is embedded ([`EMBEDDED`]), holding only what a contract test checked. A
-//! newer one may be read online ([`online`]): HTTPS only, at most once an hour, kept in
-//! `compat-manifest.json` of the data directory; one that does not read, or whose
-//! `version` is lower than the one known, is ignored. It is published in the public
-//! repository makescape/escape-compat ([`PUBLISHED_URL`]); `ESCAPE_COMPAT_URL` sets another
-//! address, or `off` none, and without one nothing is requested.
+//! newer one may be read online ([`online`], the only part that needs the network): HTTPS
+//! only, at most once an hour, kept in `compat-manifest.json` of the data directory; one
+//! that does not read, or whose `version` is lower than the one known, is ignored. It is
+//! published in the public repository makescape/escape-compat ([`PUBLISHED_URL`]);
+//! `ESCAPE_COMPAT_URL` sets another address, or `off` none, and without one nothing is
+//! requested.
 pub mod contracts;
 mod online;
-pub mod semver;
 pub mod validation;
+/// Read by escape-core, whose rule of which version runs (`engine_program`) compares with it.
+pub use escape_core::semver;
 
 pub use online::{current, refresh, refresh_in_background, Current, Origin, CACHE_FILE};
 
-use self::semver::{satisfies, valid_range, Version};
-use serde::{Deserialize, Serialize};
+pub use escape_core::compat::{Compatibility, Manifest, Policy, RangeStatus, Status, EMBEDDED};
 
 /// Where the manifest is published: the public repository makescape/escape-compat (decided
 /// on 08/11/2026, escape's own repository being private).
@@ -34,218 +36,49 @@ pub const COMPAT_URL: Option<&str> = if cfg!(test) {
 /// Overrides [`COMPAT_URL`]: an `https://` address, or `off` for none.
 pub const URL_ENV: &str = "ESCAPE_COMPAT_URL";
 
-/// The manifest built into this escape: what the contract tests validated.
-pub const EMBEDDED: &str = include_str!("manifest.json");
-
-/// The embedded manifest supports `version` of `engine` for this escape.
-fn embedded_supports(engine: &str, version: Version, escape_version: &str) -> bool {
-    static EMBEDDED_MANIFEST: std::sync::OnceLock<Manifest> = std::sync::OnceLock::new();
-    EMBEDDED_MANIFEST
-        .get_or_init(Manifest::embedded)
-        .policy(engine, escape_version)
-        .is_some_and(|policy| policy.status_of(version) == Status::Supported)
-}
-
-pub use escape_rpc::programs::Status;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RangeStatus {
-    pub range: String,
-    pub status: Status,
-}
-
-/// The rule of one engine for a range of escape versions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Policy {
-    /// Its id in the registry (`codex`, `claude`, `opencode`…).
-    pub engine: String,
-    /// The escape versions it is for.
-    pub escape_range: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recommended_range: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recommended_version: Option<String>,
-    /// The first range holding a version gives its status.
-    pub ranges: Vec<RangeStatus>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Manifest {
-    /// Its revision: a manifest of a lower one never replaces a higher one.
-    pub version: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
-    #[serde(default)]
-    pub compatibility: Vec<Policy>,
-    /// Populated only from local contract results, never deserialized from a remote manifest.
-    #[serde(skip)]
-    local_versions: Vec<(String, String)>,
-}
-
-pub use escape_rpc::programs::Compatibility;
-
-impl Manifest {
-    /// Reads and checks a manifest; refused whole at the first fault.
-    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let manifest: Self = serde_json::from_slice(bytes)
-            .map_err(|e| format!("manifeste de compatibilité illisible : {e}"))?;
-        manifest.check()?;
-        Ok(manifest)
-    }
-
-    /// The manifest of this build.
-    pub fn embedded() -> Self {
-        Self::parse(EMBEDDED.as_bytes()).expect("le manifeste embarqué se lit")
-    }
-
-    /// Every range reads, and a recommended version is stable and supported, as T3 Code
-    /// checks its policies.
-    fn check(&self) -> Result<(), String> {
-        for policy in &self.compatibility {
-            let fault = |what: &str| {
-                Err(format!(
-                    "manifeste de compatibilité, {} : {what}",
-                    policy.engine
-                ))
-            };
-            let ranges = policy.ranges.iter().map(|r| r.range.as_str());
-            let mut all = std::iter::once(policy.escape_range.as_str())
-                .chain(policy.recommended_range.as_deref())
-                .chain(ranges);
-            if policy.engine.is_empty() {
-                return fault("moteur sans nom");
-            }
-            if let Some(bad) = all.find(|range| !valid_range(range)) {
-                return fault(&format!("plage invalide « {bad} »"));
-            }
-            if let Some(recommended) = &policy.recommended_version {
-                let Some(version) = Version::parse_stable(recommended) else {
-                    return fault(&format!("version recommandée invalide « {recommended} »"));
-                };
-                let in_range = policy
-                    .recommended_range
-                    .as_deref()
-                    .is_none_or(|range| satisfies(version, range));
-                if !in_range || policy.status_of(version) != Status::Supported {
-                    return fault(&format!(
-                        "la version recommandée {recommended} n’est pas prise en charge"
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The policy of `engine` for this escape, `escape_version`.
-    pub fn policy(&self, engine: &str, escape_version: &str) -> Option<&Policy> {
-        let escape = Version::parse_stable(escape_version)?;
-        self.compatibility
-            .iter()
-            .find(|policy| policy.engine == engine && satisfies(escape, &policy.escape_range))
-    }
-
-    /// How `version` of `engine` (named `name` to the user) stands with this escape.
-    pub fn resolve(&self, engine: &str, name: &str, version: Option<&str>) -> Compatibility {
-        self.resolve_for(engine, name, version, escape_core::VERSION)
-    }
-
-    fn resolve_for(
-        &self,
-        engine: &str,
-        name: &str,
-        version: Option<&str>,
-        escape_version: &str,
-    ) -> Compatibility {
-        let policy = self.policy(engine, escape_version);
-        let stable = version.and_then(Version::parse_stable);
-        let status = match (policy, stable) {
-            (Some(policy), Some(stable)) => policy.status_of(stable),
-            _ => Status::Unknown,
-        };
-        // A manifest read online narrows, never widens: what runs (Codex and OpenCode with
-        // their own tools cut by a configuration measured on one version) stays what the
-        // contract tests of this build checked. Online, a version can only become broken.
-        let status = match (status, stable) {
-            (Status::Supported, Some(stable))
-                if !embedded_supports(engine, stable, escape_version) =>
-            {
-                Status::Unknown
-            }
-            (status, _) => status,
-        };
-        let status = if validation::supports(self, engine, version, status) {
-            Status::Supported
-        } else {
-            status
-        };
-        let original = policy.and_then(|p| p.recommended_version.clone());
-        let recommended_version = self
-            .local_versions
-            .iter()
-            .filter(|(driver, _)| driver == engine)
-            .map(|(_, version)| version)
-            .filter(|v| {
-                Version::parse_stable(v).is_some_and(|v| {
-                    policy.is_none_or(|p| {
-                        matches!(p.status_of(v), Status::Unknown | Status::Supported)
-                    })
-                })
-            })
-            .chain(original.iter())
-            .max_by_key(|v| Version::parse_stable(v))
-            .cloned();
-        let recommended_range = if recommended_version != original {
-            recommended_version.as_ref().map(|v| format!("={v}"))
-        } else {
-            policy.and_then(|p| p.recommended_range.clone())
-        };
-        let named = match version {
-            Some(version) => format!("{name} {version}"),
-            None => format!("{name}, de version illisible,"),
-        };
-        let message = match status {
-            Status::Supported => None,
-            Status::Graceful => Some(format!(
-                "{named} n’est pris en charge qu’en partie par cette version d’escape."
-            )),
-            Status::Unsupported => Some(format!(
-                "{named} est hors de la plage prise en charge par cette version d’escape."
-            )),
-            Status::Broken => Some(format!(
-                "{named} est connu pour ne pas marcher avec cette version d’escape."
-            )),
-            Status::Unknown => Some(format!(
-                "{named} n’a pas été vérifié avec cette version d’escape."
-            )),
-        };
-        let recommendation = recommended_version.as_ref().or(recommended_range.as_ref());
-        Compatibility {
-            status,
-            message: message.map(|message| match recommendation {
-                Some(recommended) => format!("{message} Version recommandée : {recommended}."),
-                None => message,
-            }),
-            recommended_version,
-            recommended_range,
-        }
-    }
-}
-
-impl Policy {
-    fn status_of(&self, version: Version) -> Status {
-        self.ranges
-            .iter()
-            .find(|entry| satisfies(version, &entry.range))
-            .map_or(Status::Unknown, |entry| entry.status)
+/// [`Compatibility`] as the window reads it (`escape_rpc::programs`).
+pub fn wire(compatibility: &Compatibility) -> escape_rpc::programs::Compatibility {
+    use escape_rpc::programs::Status as Wire;
+    escape_rpc::programs::Compatibility {
+        status: match compatibility.status {
+            Status::Supported => Wire::Supported,
+            Status::Graceful => Wire::Graceful,
+            Status::Unsupported => Wire::Unsupported,
+            Status::Broken => Wire::Broken,
+            Status::Unknown => Wire::Unknown,
+        },
+        message: compatibility.message.clone(),
+        recommended_version: compatibility.recommended_version.clone(),
+        recommended_range: compatibility.recommended_range.clone(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// escape-core's word and the window's read the same, whatever the status.
+    #[test]
+    fn the_wire_compatibility_reads_as_escape_cores() {
+        for status in [
+            Status::Supported,
+            Status::Graceful,
+            Status::Unsupported,
+            Status::Broken,
+            Status::Unknown,
+        ] {
+            let compatibility = Compatibility {
+                status,
+                message: Some("m".into()),
+                recommended_version: None,
+                recommended_range: Some("=1.0.0".into()),
+            };
+            assert_eq!(
+                serde_json::to_value(&compatibility).unwrap(),
+                serde_json::to_value(wire(&compatibility)).unwrap()
+            );
+        }
+    }
 
     /// A manifest read online may break a version, never vouch for one this build did not
     /// check: escape's isolation of Codex and OpenCode was measured on the embedded ones.
@@ -303,6 +136,31 @@ mod tests {
             manifest.resolve("gemini", "Gemini", Some("1.0.0")).status,
             Status::Unknown
         );
+    }
+
+    /// The CLI and the bench reach no manifest but read the embedded one's word of Codex
+    /// from the engine crate (`escape_engine_codex::embedded_status`): the two must agree.
+    #[test]
+    fn the_embedded_manifest_says_of_codex_what_the_cli_reads() {
+        let manifest = Manifest::embedded();
+        let validated = escape_engine_codex::CODEX_VERSION;
+        for version in [
+            Some(validated),
+            Some("0.0.1"),
+            Some("0.163.9"),
+            Some("0.167.1"),
+            Some("9.0.0"),
+            Some("0.168.0-alpha.1"),
+            Some("codex"),
+            None,
+        ] {
+            let status = manifest.resolve("codex", "Codex", version).status;
+            assert_eq!(
+                serde_json::to_value(status).unwrap(),
+                escape_engine_codex::embedded_status(version),
+                "{version:?}"
+            );
+        }
     }
 
     fn policy(ranges: serde_json::Value) -> Manifest {

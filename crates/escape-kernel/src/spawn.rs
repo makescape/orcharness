@@ -256,7 +256,19 @@ impl Kernel {
             KernelError::Sandbox(SandboxError::InvalidPath(script.display().to_string()))
         })?;
         let arguments = ["-I", "-B", script_arg];
-        let mut command = if config.sandboxed {
+        // The bench container confines no child but this one (an auxiliary
+        // session's read-only kernel): confined, or refused, never unwrapped.
+        let confined_in_container = config.sandboxed
+            && config.confined_in_container
+            && sandbox::backend() == Some(sandbox::CONTAINER);
+        let mut command = if confined_in_container {
+            if !config.read_only {
+                return Err(KernelError::Sandbox(SandboxError::Unsupported(
+                    "kernel confiné dans le conteneur : lecture seule exigée",
+                )));
+            }
+            sandbox::container_read_only_command(&python, &arguments, &profile)?
+        } else if config.sandboxed {
             sandbox::command(&python, &arguments, &profile)?
         } else {
             sandbox::unconfined_command(&python, &arguments)?
@@ -290,6 +302,18 @@ impl Kernel {
                 "PATH",
                 kernel_path(&python, &config.tool_dirs, &[inherited]),
             );
+            // The confined read-only kernel keeps the image's toolchains, but
+            // writes only where the product's would: its scratch directory.
+            if confined_in_container {
+                for (name, _) in std::env::vars_os() {
+                    if is_engine_variable(&name) {
+                        command.env_remove(name);
+                    }
+                }
+                command
+                    .env("HOME", &config.scratch_dir)
+                    .env("TMPDIR", &config.scratch_dir);
+            }
         } else {
             command
                 .env_clear()

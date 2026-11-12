@@ -3,6 +3,7 @@
 //! spent stops the turn after its checkpoint.
 use super::{Harness, HarnessError, Task};
 mod completion;
+mod native;
 mod phases;
 mod tools;
 use super::CompletionStatus;
@@ -148,6 +149,19 @@ impl Harness {
                 EngineStep::Event { kind, payload } => {
                     self.record(&task.id, Some(turn), &format!("engine.{kind}"), payload)?;
                 }
+                EngineStep::NativeTool {
+                    kind,
+                    payload,
+                    tool,
+                } => {
+                    if !engine.uses_native_tools() {
+                        return Err(crate::engine::EngineError(
+                            "native tool event from a kernel engine".into(),
+                        )
+                        .into());
+                    }
+                    self.native_tool(task, turn, &kind, payload, &tool)?;
+                }
                 EngineStep::Usage(report) => {
                     stopped = self.engine_usage(task, turn, &report)?;
                 }
@@ -160,7 +174,12 @@ impl Harness {
                     )?;
                     messages.push(text);
                 }
-                EngineStep::NativePermission { id, name, input } => {
+                EngineStep::NativePermission {
+                    id,
+                    name,
+                    input,
+                    exit,
+                } => {
                     if !engine.uses_native_tools() {
                         return Err(crate::engine::EngineError(
                             "native permission from a kernel engine".into(),
@@ -171,7 +190,8 @@ impl Harness {
                     if tool_calls > self.config.max_tool_calls {
                         return Err(HarnessError::StepLimit(self.config.max_tool_calls));
                     }
-                    last = Some(self.native_permission(task, id, name, input, &mut denied)?);
+                    last =
+                        Some(self.native_permission(task, id, name, input, exit, &mut denied)?);
                 }
                 EngineStep::UseTool { id, name, input } => {
                     tool_calls += 1;

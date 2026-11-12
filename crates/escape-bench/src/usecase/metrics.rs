@@ -10,7 +10,14 @@ pub struct Metrics {
     pub compactions: usize,
     pub resumes: usize,
     pub reconstructions: usize,
+    /// Candidates verified (`verification.started`); kept under this name for older tables.
     pub reviews: usize,
+    /// Reviewer sessions started (`runtime.auxiliary_started` with role `review`). A
+    /// refused reviewer never starts one: fewer sessions than verifications under the
+    /// trigger `always` means the review was not applied.
+    pub review_sessions: usize,
+    /// Review trigger configured last (`verification.configured`), `None` when never set.
+    pub review_trigger: Option<String>,
     pub corrections: usize,
     pub completion: Option<String>,
     pub tokens: Option<u64>,
@@ -40,6 +47,9 @@ pub struct Metrics {
     /// event names as written (see [`traced_writes`]).
     pub changed_files: usize,
     pub traced_files: usize,
+    /// Workers the coordinator started (`worker.spawned`, `--workers`): 0 when offered
+    /// and never used. Their spending is added by [`super::add_workers`].
+    pub workers: usize,
 }
 
 /// Request by request (Codex `tokenUsage.last`, `engine.claude.request`), per
@@ -193,6 +203,16 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .iter()
             .filter(|e| e.kind == "verification.started")
             .count(),
+        review_sessions: events
+            .iter()
+            .filter(|e| e.kind == "runtime.auxiliary_started" && e.payload["role"] == "review")
+            .count(),
+        review_trigger: events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "verification.configured")
+            .and_then(|e| e.payload["trigger"].as_str())
+            .map(str::to_owned),
         corrections: events
             .iter()
             .filter(|e| e.kind == "runtime.continued")
@@ -215,6 +235,7 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
         ),
         changed_files: 0,
         traced_files: 0,
+        workers: events.iter().filter(|e| e.kind == "worker.spawned").count(),
         models,
         safety_stops: (!safety.is_empty()).then(|| safety.iter().sum()),
         refusals: events
@@ -272,4 +293,36 @@ pub(super) fn percent_tenth(rate: Option<f64>) -> String {
     rate.map_or("—".into(), |r| {
         format!("{:.1} %", (r * 1000.0).floor() / 10.0).replace('.', ",")
     })
+}
+
+impl Metrics {
+    /// Adds what a worker of this run spent: tokens, cost and actions. A cost stays
+    /// known only while every worker that used tokens priced them; a worker that
+    /// reported nothing adds nothing.
+    pub fn add_worker(&mut self, worker: &Metrics) {
+        fn sum<T: std::ops::Add<Output = T>>(own: Option<T>, other: Option<T>) -> Option<T> {
+            match (own, other) {
+                (Some(a), Some(b)) => Some(a + b),
+                (own, None) => own,
+                (None, Some(_)) => None,
+            }
+        }
+        let unpriced = worker.tokens.is_some_and(|t| t > 0) && worker.cost_usd.is_none();
+        self.cost_usd = if unpriced {
+            None
+        } else {
+            sum(self.cost_usd, worker.cost_usd)
+        };
+        self.tokens = sum(self.tokens, worker.tokens);
+        self.input_tokens = sum(self.input_tokens, worker.input_tokens);
+        self.cached_tokens = sum(self.cached_tokens, worker.cached_tokens);
+        self.actions += worker.actions;
+        self.failed_actions += worker.failed_actions;
+        self.cards += worker.cards;
+        for model in &worker.models {
+            if !self.models.contains(model) {
+                self.models.push(model.clone());
+            }
+        }
+    }
 }

@@ -2,7 +2,7 @@
 
 ## Version and release
 
-There is one escape version, 0.1.0 on 07/11/2026 (DEV-ESC-66): `version` in `[workspace.package]` in `harness/Cargo.toml` is authoritative, copied into `apps/desktop/Cargo.toml` and
+There is one escape version, 0.1.0 on 07/11/2026 (DEV-ESC-66): `version` in `[workspace.package]` in `Cargo.toml` is authoritative, copied into `apps/desktop/Cargo.toml` and
 `apps/desktop/package.json`; `tauri.conf.json` has none, Tauri reads it from Cargo. `apps/desktop/tests/version.test.ts` fails on any discrepancy, including `Cargo.lock`. It is read through
 `escape_core::VERSION`, in `task.created.escapeVersion` (absent from an older journal), `version` in `harness_status`
 ("Réglages → Sandbox" (Settings → Sandbox)) and `GET /v1/health`.
@@ -37,3 +37,9 @@ ESCAPE_TEST_HOST=esc90 ESCAPE_TEST_OLD_SERVER=<ancien escape-server> ESCAPE_TEST
 ```
 
 Not verified: a `release` build signed by Developer ID and notarized (the update then replaces a signed `.app`), Windows (NSIS installer launched by the plugin) and Linux (AppImage), a real release on `makescape/escape-releases`, `escaped` replaced after an actual installation (the refusal by its gate and `reach_current` are the parts already tested), and a real SSH machine.
+
+## Contract drift
+
+`.github/workflows/contract-drift.yml` runs nightly (03:17 UTC) and on `workflow_dispatch`, never on push or PR: on `macos-latest` it installs the latest released Codex, Claude Code and OpenCode and runs each engine's contract tests against it through `ESCAPE_<ENGINE>` and `ESCAPE_<ENGINE>_CONTRACT_VERSION` with `ESCAPE_CONTRACT_REQUIRED=1` (`scripts-contract-drift.ts` resolves versions and writes the job summary). An engine whose latest release is its pinned version is reported and not rerun.
+A red job means that release breaks escape's contract (or could not be installed): its summary gives the pinned and latest versions, the release date and the failing tests. The pin stays; nothing is changed automatically.
+A green job is only evidence for that version on macOS: to adopt it, follow the revalidation order in [engine programs](engine-programs.md) (embedded compatibility manifest first, then the version constant and its package checksums in this repository), and rerun `contracts.yml`.

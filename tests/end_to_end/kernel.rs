@@ -71,6 +71,7 @@ pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
         tool_dirs: vec![],
         sandboxed: true,
         read_only: false,
+        confined_in_container: false,
         exec_timeout: timeout,
         interrupt_grace: Duration::from_millis(500),
         startup_timeout: Duration::from_secs(15),

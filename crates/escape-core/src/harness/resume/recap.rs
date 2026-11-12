@@ -167,11 +167,13 @@ fn recap_after(head: &str, events: &[Event]) -> String {
         )
     });
     let recap = compose(head, before.as_deref(), events);
-    // A plan of workers it declared and that is not finished: carried on, not declared again.
-    match crate::harness::recap_line(events) {
-        Some(plan) => format!("{recap}\n\n{plan}"),
-        None => recap,
+    // A plan of workers it declared and that is not finished: carried on, not declared
+    // again. Without the `orchestration` feature there is no `wait` to carry it on.
+    #[cfg(feature = "orchestration")]
+    if let Some(plan) = crate::harness::recap_line(events) {
+        return format!("{recap}\n\n{plan}");
     }
+    recap
 }
 
 /// The recap a fork starts with: the turns of task `source` up to the

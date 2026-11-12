@@ -1,6 +1,6 @@
 //! Tool authorization and dispatch, shared by every task-loop cycle.
 use super::super::{Harness, HarnessError, Task};
-use crate::engine::{ToolResult, DELEGATE_TOOL, WORKER_TOOLS};
+use crate::engine::{ToolResult, DELEGATE_TOOL};
 use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use serde_json::{json, Value};
 impl Harness {
@@ -51,7 +51,11 @@ impl Harness {
                             images: Vec::new(),
                         }
                     }
-                    (tool, _) if task.workers.is_some() && WORKER_TOOLS.contains(&tool) => {
+                    #[cfg(feature = "orchestration")]
+                    (tool, _)
+                        if task.workers.is_some()
+                            && crate::engine::WORKER_TOOLS.contains(&tool) =>
+                    {
                         let (output, sources) = self.worker_tool(task, turn, &id, tool, &input)?;
                         // What a worker read reaches this model with its result.
                         for source in sources {

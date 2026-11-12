@@ -1,7 +1,12 @@
 //! Claude subscription through the official Claude Code CLI, the way t3code
 //! does it: Claude Code keeps the login (`claude auth login`, OAuth in the
-//! browser, tokens in the macOS keychain) and escape only drives
-//! `claude -p` over stream-json. escape never sees the tokens.
+//! browser, tokens in the macOS keychain) and escape only drives it over
+//! stream-json. escape never sees the tokens.
+//!
+//! Two transports reach that binary. In escape mode the default since 12/11/2026 is the
+//! public Agent SDK through the `escape-claude-sdk` bridge ([`sdk`], flag `claude.sdk`),
+//! which is what t3code, Synara and OpenCode use; with the flag off, and always for the
+//! native and bypass modes, escape runs `claude -p` itself.
 //!
 //! The account is isolated with `CLAUDE_CONFIG_DIR` under the escape data dir
 //! (not `HOME`, which would hide the keychain entry), one folder per account
@@ -37,6 +42,63 @@ pub const MCP_SERVER: &str = "kernel";
 /// preferred when installed and offered to install, never required. Bump it after
 /// that test passes.
 pub const CLAUDE_VERSION: &str = "2.1.319";
+
+/// The model-free suites that validate an installed Claude Code (`tests/contract.rs`,
+/// `tests/sdk_contract.rs`), and the sources a local result of them holds for: escape-host
+/// records and reads such results, the CLI reads them (`escape_core::compat::validation`),
+/// with this one digest.
+pub static CONTRACT: escape_core::compat::validation::Contract =
+    escape_core::compat::validation::Contract::new(
+        "escape-engine-claude",
+        "contract",
+        "ESCAPE_CLAUDE_CONTRACT_VERSION",
+        &[
+            escape_core::contract_source!("src/accounts.rs"),
+            escape_core::contract_source!("src/auth.rs"),
+            escape_core::contract_source!("src/context.rs"),
+            escape_core::contract_source!("src/engine/account.rs"),
+            escape_core::contract_source!("src/engine/catalog.rs"),
+            escape_core::contract_source!("src/engine/control.rs"),
+            escape_core::contract_source!("src/engine/events.rs"),
+            escape_core::contract_source!("src/engine/mcp.rs"),
+            escape_core::contract_source!("src/engine/mod.rs"),
+            escape_core::contract_source!("src/engine/usage.rs"),
+            escape_core::contract_source!("src/lib.rs"),
+            escape_core::contract_source!("src/stream.rs"),
+            escape_core::contract_source!("src/sdk.rs"),
+            escape_core::contract_source!("tests/sdk_contract.rs"),
+            escape_core::contract_source!("tests/contract.rs"),
+            escape_core::contract_source!("Cargo.toml"),
+            (
+                "bridge/main.ts",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../claude-sdk/src/main.ts"
+                )),
+            ),
+            (
+                "bridge/protocol.ts",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../claude-sdk/src/protocol.ts"
+                )),
+            ),
+            (
+                "bridge/package.json",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../claude-sdk/package.json"
+                )),
+            ),
+            (
+                "bridge/bun.lock",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../claude-sdk/bun.lock"
+                )),
+            ),
+        ],
+    );
 
 /// Lifetime of Claude Code's prompt-cache writes (`CLAUDE_CODE_PROMPT_CACHE_TTL`).
 /// A 5-minute write costs 1.25× the input price, a 1-hour write 2×; a read
@@ -142,7 +204,8 @@ pub struct ClaudeConfig {
     /// The API key of an instance billed to the API ([`API_KEY_ENV`] only), set last,
     /// after every inherited `ANTHROPIC*` is removed and [`escape_core::engine_env::withhold`]:
     /// the host resolves it from its vault. Never with the CLI's login. `Debug` shows
-    /// its name only.
+    /// its name only. The bench binary (feature `tbench`) also accepts the operator's
+    /// OAuth token in `OAUTH_TOKEN_ENV` instead of the key, never both.
     pub secret_env: escape_core::engine_env::SecretEnv,
     /// A gateway reached instead of Anthropic's API, with the instance's key in
     /// [`AUTH_TOKEN_ENV`]: its address and model aliases are escape's constants.
@@ -195,35 +258,73 @@ impl Gateway {
     }
 }
 
-/// The only variable [`ClaudeConfig::secret_env`] may set: never an OAuth token of
-/// Claude Code (`CLAUDE_CODE_OAUTH_TOKEN`), never a base URL.
+/// The only variable [`ClaudeConfig::secret_env`] may set in a build for the user: never
+/// an OAuth token of Claude Code (`CLAUDE_CODE_OAUTH_TOKEN`), never a base URL.
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
-/// The Claude Code binary: `ESCAPE_CLAUDE`, then the validated version kept by
-/// the native installer (`~/.local/share/claude/versions/<CLAUDE_VERSION>`,
-/// untouched by later updates), then `~/.local/bin/claude`, then `claude` along
-/// the PATH of the user's login shell, which an app started from the desktop
-/// does not inherit (as T3 Code finds it). Shell wrappers found in the PATH (cmux
-/// injects hooks and `--settings`) are skipped. Any version found is used.
+/// Bench binary only (feature `tbench`, `bench/decisive/README.md`, G1): the Claude Code
+/// OAuth token the operator made with `claude setup-token` and handed to the benchmark,
+/// as Harbor's own `claude-code` agent takes it. The default build has neither this name
+/// nor any path that sets it: escape never collects a Claude token.
+#[cfg(feature = "tbench")]
+pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// What [`ClaudeConfig::secret_env`] may set without a gateway.
+#[cfg(not(feature = "tbench"))]
+const CREDENTIAL_ENV: &[&str] = &[API_KEY_ENV];
+#[cfg(feature = "tbench")]
+const CREDENTIAL_ENV: &[&str] = &[API_KEY_ENV, OAUTH_TOKEN_ENV];
+
+/// The Claude Code binary: the machine's current one, whatever its version, as the
+/// user's own `claude` runs it (decision of 12/11/2026). `ESCAPE_CLAUDE`, then
+/// `~/.local/bin/claude` (the native installer's link to its current version), then
+/// `claude` along the PATH of the user's login shell, which an app started from the
+/// desktop does not inherit (as T3 Code finds it). Shell wrappers found in the PATH
+/// (cmux injects hooks and `--settings`) are skipped. The installer's `versions/`
+/// folder is never looked into, not even last: `~/.local/bin/claude` is its pointer to
+/// the current version, so a version file found there without it is one the user no
+/// longer runs (the contract tests find `CLAUDE_VERSION` by [`native_installer_version`]).
 pub fn default_program() -> OsString {
-    if let Some(program) = std::env::var_os("ESCAPE_CLAUDE") {
-        return program;
+    machine_program(
+        std::env::var_os("ESCAPE_CLAUDE"),
+        escape_platform::home_dir().as_deref(),
+        escape_platform::shell_path::login_path,
+    )
+    .map_or_else(|| "claude".into(), PathBuf::into_os_string)
+}
+
+/// [`default_program`] without the process environment; the login PATH is read only
+/// when no earlier place has one.
+fn machine_program(
+    named: Option<OsString>,
+    home: Option<&Path>,
+    login_path: impl FnOnce() -> OsString,
+) -> Option<PathBuf> {
+    if let Some(program) = named {
+        return Some(program.into());
     }
-    if let Some(home) = escape_platform::home_dir() {
-        let exe = std::env::consts::EXE_SUFFIX;
-        let pinned = home
-            .join(".local/share/claude/versions")
-            .join(format!("{CLAUDE_VERSION}{exe}"));
-        let native = home.join(format!(".local/bin/claude{exe}"));
-        if let Some(found) = [pinned, native].into_iter().find(|p| p.exists()) {
-            return found.into();
-        }
-    }
-    let path = escape_platform::shell_path::login_path();
-    escape_platform::shell_path::find_all("claude", &path)
-        .into_iter()
-        .find_map(|found| usable_program(&found))
-        .map_or_else(|| "claude".into(), PathBuf::into_os_string)
+    let exe = std::env::consts::EXE_SUFFIX;
+    home.map(|home| home.join(format!(".local/bin/claude{exe}")))
+        .filter(|native| native.exists())
+        .or_else(|| {
+            escape_platform::shell_path::find_all("claude", &login_path())
+                .into_iter()
+                .find_map(|found| usable_program(&found))
+        })
+}
+
+/// The file the native installer keeps for `version`
+/// (`~/.local/share/claude/versions/<version>`), when it is there. For the contract
+/// tests, which validate [`CLAUDE_VERSION`] by default: escape itself runs the
+/// machine's current program ([`default_program`]), never this one by preference.
+pub fn native_installer_version(version: &str) -> Option<PathBuf> {
+    let exe = std::env::consts::EXE_SUFFIX;
+    escape_platform::home_dir()
+        .map(|home| {
+            home.join(".local/share/claude/versions")
+                .join(format!("{version}{exe}"))
+        })
+        .filter(|found| found.is_file())
 }
 
 /// A found `claude` escape can start: not a shell script wrapping the real one, and
@@ -378,8 +479,15 @@ impl ClaudeConfig {
                     "une clé d’API ne va pas avec le login du CLI de Claude Code",
                 ));
             }
+            // One identity: Claude Code would prefer the key over the token.
+            #[cfg(feature = "tbench")]
+            if self.secret_env.names().len() != 1 {
+                return Err(std::io::Error::other(
+                    "Claude Code reçoit une seule identité : la clé d’API ou le jeton OAuth",
+                ));
+            }
             self.secret_env
-                .apply(&mut command, &[API_KEY_ENV])
+                .apply(&mut command, CREDENTIAL_ENV)
                 .map_err(std::io::Error::other)?;
         }
         Ok(command)
@@ -525,9 +633,9 @@ mod tests {
         };
         assert_eq!(env(API_KEY_ENV), Some(Some("fake-key-0123456789".into())));
         assert_eq!(env("ANTHROPIC_BASE_URL"), Some(None), "inherited, removed");
-        // Never an OAuth token, nor a key with the CLI's login.
+        // Never an OAuth token (outside the bench binary), nor a key with the CLI's login.
         config.secret_env = key("CLAUDE_CODE_OAUTH_TOKEN");
-        assert!(config.base_command().is_err());
+        assert_eq!(config.base_command().is_ok(), cfg!(feature = "tbench"));
         config.secret_env = key(API_KEY_ENV);
         config.account = accounts::AccountId::cli();
         assert!(config.base_command().is_err());
@@ -593,6 +701,71 @@ mod tests {
         // Without the gateway, its token is refused.
         config.gateway = None;
         config.secret_env = key(AUTH_TOKEN_ENV);
+        assert!(config.base_command().is_err());
+    }
+
+    /// The product rule: a build for the user sets no OAuth token on Claude Code, whatever
+    /// `secret_env` carries.
+    #[cfg(not(feature = "tbench"))]
+    #[test]
+    fn the_default_build_never_hands_claude_code_an_oauth_token() {
+        use escape_core::engine_env::{SecretEnv, SecretValue};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::isolated(dir.path());
+        let token = SecretValue::new("sk-ant-oat01-FAKE".into());
+        config.secret_env = SecretEnv::new(vec![("CLAUDE_CODE_OAUTH_TOKEN".into(), token.clone())]);
+        assert!(config.base_command().is_err());
+        config.secret_env = SecretEnv::new(vec![
+            (
+                API_KEY_ENV.into(),
+                SecretValue::new("fake-key-0123456789".into()),
+            ),
+            ("CLAUDE_CODE_OAUTH_TOKEN".into(), token),
+        ]);
+        assert!(config.base_command().is_err());
+        config.secret_env = SecretEnv::default();
+        let command = config.base_command().unwrap();
+        let token_set = command
+            .get_envs()
+            .any(|(k, v)| k == "CLAUDE_CODE_OAUTH_TOKEN" && v.is_some());
+        assert!(!token_set);
+        assert_eq!(CREDENTIAL_ENV, [API_KEY_ENV]);
+    }
+
+    /// Bench binary: the operator's token reaches Claude Code under its own name, after the
+    /// inherited variables are removed; alone, never with the CLI's login, a key or a gateway.
+    #[cfg(feature = "tbench")]
+    #[test]
+    fn the_bench_binary_hands_claude_code_the_operators_oauth_token_alone() {
+        use escape_core::engine_env::{SecretEnv, SecretValue};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::isolated(dir.path());
+        let secret = |name: &str, value: &str| (name.to_owned(), SecretValue::new(value.into()));
+        config.secret_env = SecretEnv::new(vec![secret(OAUTH_TOKEN_ENV, "sk-ant-oat01-FAKE")]);
+        assert!(!format!("{config:?}").contains("sk-ant-oat01"));
+        let command = config.base_command().unwrap();
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env(OAUTH_TOKEN_ENV), Some(Some("sk-ant-oat01-FAKE".into())));
+        assert!(
+            !matches!(env(API_KEY_ENV), Some(Some(_))),
+            "no key beside it"
+        );
+        assert!(env("CLAUDE_CONFIG_DIR").is_some_and(|v| v.is_some()));
+        config.secret_env = SecretEnv::new(vec![
+            secret(API_KEY_ENV, "fake-key-0123456789"),
+            secret(OAUTH_TOKEN_ENV, "sk-ant-oat01-FAKE"),
+        ]);
+        assert!(config.base_command().is_err());
+        config.secret_env = SecretEnv::new(vec![secret(OAUTH_TOKEN_ENV, "sk-ant-oat01-FAKE")]);
+        config.gateway = Some(Gateway::OpenRouter);
+        assert!(config.base_command().is_err());
+        config.gateway = None;
+        config.account = accounts::AccountId::cli();
         assert!(config.base_command().is_err());
     }
 
@@ -756,5 +929,71 @@ mod tests {
         );
         assert_eq!(CacheTtl::parse("1h"), Ok(CacheTtl::OneHour));
         assert!(CacheTtl::parse("10m").is_err());
+    }
+
+    #[cfg(unix)]
+    fn executable(path: &Path, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+
+    /// The native installer's layout: its current version linked from `~/.local/bin`,
+    /// the validated one still kept beside it.
+    #[cfg(unix)]
+    #[test]
+    fn the_current_claude_is_preferred_to_the_validated_version_kept_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let versions = home.join(".local/share/claude/versions");
+        executable(&versions.join(CLAUDE_VERSION), "#!/usr/bin/env node\n");
+        let latest = executable(&versions.join("9.9.9"), "#!/usr/bin/env node\n");
+        let native = home.join(".local/bin/claude");
+        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&latest, &native).unwrap();
+        let path_dir = dir.path().join("path");
+        executable(&path_dir.join("claude"), "#!/usr/bin/env node\n");
+        let unread = || panic!("the login PATH is read only without a native claude");
+        // The link itself: the maintenance owner `~/.local/bin/claude` is detected by it.
+        assert_eq!(machine_program(None, Some(&home), unread), Some(native));
+        // `ESCAPE_CLAUDE` still comes first.
+        assert_eq!(
+            machine_program(Some("/named/claude".into()), Some(&home), unread),
+            Some(PathBuf::from("/named/claude"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_native_claude_the_path_s_first_real_one_runs_never_a_kept_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        // A version left by the installer without its `~/.local/bin` link: not run.
+        executable(
+            &home
+                .join(".local/share/claude/versions")
+                .join(CLAUDE_VERSION),
+            "#!/usr/bin/env node\n",
+        );
+        let none = || OsString::new();
+        assert_eq!(machine_program(None, Some(&home), none), None);
+        // A dangling link is no program either.
+        let native = home.join(".local/bin/claude");
+        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(home.join("gone"), &native).unwrap();
+        assert_eq!(machine_program(None, Some(&home), none), None);
+        // Along the PATH, a shell wrapper (cmux's) is skipped for the real one.
+        executable(
+            &dir.path().join("wrapper/claude"),
+            "#!/bin/zsh\nexec claude --settings x \"$@\"\n",
+        );
+        let real = executable(&dir.path().join("real/claude"), "#!/usr/bin/env node\n");
+        let path =
+            || std::env::join_paths([dir.path().join("wrapper"), dir.path().join("real")]).unwrap();
+        assert_eq!(machine_program(None, Some(&home), path), Some(real.clone()));
+        assert_eq!(machine_program(None, None, path), Some(real));
+        assert_eq!(native_installer_version("0.0.0-absent"), None);
     }
 }

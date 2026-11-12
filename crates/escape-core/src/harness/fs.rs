@@ -359,13 +359,20 @@ fn write_checked(root: &Path, relative: &str, data: &[u8]) -> std::io::Result<()
             dir = OwnedFd::from_raw_fd(fd);
         }
         let raw = std::os::fd::AsRawFd::as_raw_fd(&dir);
+        // O_NONBLOCK: opening a FIFO for writing would otherwise wait for a reader,
+        // holding the session before the type check below can refuse it.
         let fd = libc::openat(
             raw,
             file_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             0o644 as libc::c_uint,
         );
         if fd < 0 {
+            if errno().raw_os_error() == Some(libc::ENXIO) {
+                return Err(std::io::Error::other(
+                    "target is not a regular file, or is a hard link: refused",
+                ));
+            }
             return Err(errno());
         }
         let file = OwnedFd::from_raw_fd(fd);
@@ -377,6 +384,16 @@ fn write_checked(root: &Path, relative: &str, data: &[u8]) -> std::io::Result<()
             return Err(std::io::Error::other(
                 "target is not a regular file, or is a hard link: refused",
             ));
+        }
+        let flags = libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_GETFL);
+        if flags < 0
+            || libc::fcntl(
+                std::os::fd::AsRawFd::as_raw_fd(&file),
+                libc::F_SETFL,
+                flags & !libc::O_NONBLOCK,
+            ) < 0
+        {
+            return Err(errno());
         }
         // Truncate only after the checks: a refused target is left intact.
         if libc::ftruncate(std::os::fd::AsRawFd::as_raw_fd(&file), 0) < 0 {
@@ -518,5 +535,24 @@ mod tests {
         assert_eq!(std::fs::read(outside.join("target")).unwrap(), b"keep");
         assert!(!outside.join("x.txt").exists());
         assert!(write_beneath(&root, "../escape.txt", b"no").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_to_a_fifo_is_refused_without_waiting_for_a_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+        let (done, wait) = std::sync::mpsc::channel();
+        let root = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = done.send(write_beneath(&root, "pipe", b"no").is_err());
+        });
+        let refused = wait
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a write to a FIFO must not block");
+        assert!(refused);
     }
 }

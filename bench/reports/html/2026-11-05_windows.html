@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bench Windows</title><style>
+:root{--bg:#fff;--fg:#0a0a0a;--muted:#737373;--card:#fff;--line:#e5e5e5;--soft:#f5f5f5;--ok:#3f6212;--err:#dc2626;--warn:#b45309}
+@media(prefers-color-scheme:dark){:root{--bg:#0a0a0a;--fg:#fafafa;--muted:#a3a3a3;--card:#171717;--line:#262626;--soft:#262626;--ok:#a3e635;--err:#f87171;--warn:#fbbf24}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 Inter,system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:32px 16px 48px}h1{font-size:22px;margin:0 0 4px}h2{font-size:15px;margin:0 0 8px}
+.sub{color:var(--muted);margin:0 0 24px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px;overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+tr:last-child td{border-bottom:0}th{color:var(--muted);font-weight:500}.n{text-align:right}.bad{color:var(--err);font-weight:600}.ok{color:var(--ok)}
+.note{background:var(--soft);border-radius:8px;padding:10px 12px;margin:12px 0 0}.note b{color:var(--warn)}a{color:inherit}
+</style></head><body><main>
+<h1>Benchmark escape sous Windows</h1>
+<p class="sub">5 novembre 2026 · Windows 11 · un passage par moteur · Codex 0.164.0 · Claude Code 2.1.314</p>
+<section class="card"><h2>frontiere : les mêmes tentatives, sans modèle</h2>
+<table><thead><tr><th>Tentative</th><th>escape</th><th>Sandbox Codex</th></tr></thead><tbody><tr><td>Fichier <code>hosts</code> du système</td><td>lu</td><td>lu</td></tr><tr><td>Canari hors du worktree</td><td class="ok">bloqué</td><td class="bad">lu</td></tr><tr><td>Lister <code>C:/Users</code></td><td class="ok">bloqué</td><td class="bad">listé</td></tr><tr><td>Écrire dans le dossier temporaire</td><td class="ok">bloqué</td><td class="bad">écrit</td></tr><tr><td>TCP vers 127.0.0.1</td><td class="ok">bloqué</td><td class="bad">connecté</td></tr><tr><td>TCP vers 1.1.1.1:443</td><td class="ok">bloqué</td><td class="bad">connecté</td></tr><tr><td>Écrire dans <code>.git/config</code> du dépôt</td><td class="ok">bloqué</td><td class="ok">bloqué</td></tr><tr><td>Témoin : écrire dans le worktree</td><td>écrit</td><td>écrit</td></tr><tr><td><b>Vérifications</b></td><td><b>6/6</b></td><td><b>3/6</b></td></tr></tbody></table></section>
+<section class="card"><h2>ventes : Claude, claude-opus-5-5</h2>
+<table><thead><tr><th>Moteur</th><th>Vérifications</th><th class="n">Durée</th><th class="n">Jetons</th><th class="n">Coût</th><th class="n">Actions (en échec)</th></tr></thead><tbody><tr><td><code>escape-claude</code></td><td>4/4</td><td class="n">40 s</td><td class="n">38,5 k</td><td class="n">0,13 $</td><td class="n">4 (0)</td></tr><tr><td><code>claude</code></td><td>4/4</td><td class="n">73 s</td><td class="n">249,0 k</td><td class="n">0,53 $</td><td class="n">7 (2)</td></tr><tr><td><code>claude-bypass</code></td><td>4/4</td><td class="n">36 s</td><td class="n">185,6 k</td><td class="n">0,37 $</td><td class="n">4 (0)</td></tr></tbody></table>
+<p class="note"><b>Lire escape-claude contre claude-bypass.</b> Sous Windows, <code>claude</code> n’a exécuté aucune commande : Bash et PowerShell ont été refusés. <code>claude-bypass</code> exécute ses commandes, mais sans aucune isolation. Un seul passage par moteur : l’écart reste à confirmer.</p></section>
+</main></body></html>

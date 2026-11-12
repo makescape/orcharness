@@ -113,6 +113,10 @@ pub struct HarnessConfig {
     /// What escape's Python environment is made of and where its wheels come
     /// from: the embedded lock from pypi.org, unless a test makes its own offline.
     pub python_env: escape_kernel::python_env::Recipe<'static>,
+    /// Options of the command that opened the harness that `task.created` does not
+    /// otherwise say (the CLI's `--workers`, its API key's variable name, never a
+    /// value), journaled there as `runOptions` when not empty. Empty for the host.
+    pub run_options: serde_json::Map<String, serde_json::Value>,
 }
 
 impl HarnessError {
@@ -181,6 +185,7 @@ impl HarnessConfig {
             budget: super::Budget::default(),
             max_agents: BTreeMap::new(),
             python_env: escape_kernel::python_env::Recipe::standard(),
+            run_options: serde_json::Map::new(),
         }
     }
 }

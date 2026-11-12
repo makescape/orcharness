@@ -223,6 +223,49 @@ fn claude_tools_pass_under_the_current_and_the_former_server_name() {
     }
 }
 
+/// A session that delegates lists `delegate`, one given workers lists the worker tools:
+/// they are the harness's own. A tool of Claude Code's (`Bash`), or a list without
+/// `run_code`, is still an error. The check refused every such session until 12/11/2026,
+/// when the first run with workers stopped a campaign on it.
+#[test]
+fn claude_tools_of_the_harness_pass_and_any_other_is_an_error() {
+    let codes = |tools: serde_json::Value| {
+        let t = Some(1);
+        let mut log = Log::new();
+        log.push(
+            "claude",
+            t,
+            "turn.started",
+            json!({ "engine": "escape-claude" }),
+        )
+        .push("claude", t, "engine.claude.init", json!({ "tools": tools }))
+        .push("claude", t, "checkpoint.created", json!({}))
+        .push("claude", t, "turn.finished", json!({}));
+        log.codes()
+    };
+    for tools in [
+        json!(["mcp__kernel__delegate", "mcp__kernel__run_code"]),
+        json!([
+            "mcp__kernel__plan_tasks",
+            "mcp__kernel__result",
+            "mcp__kernel__run_code",
+            "mcp__kernel__spawn_task",
+            "mcp__kernel__wait"
+        ]),
+    ] {
+        assert_eq!(codes(tools.clone()), Vec::<&str>::new(), "{tools}");
+    }
+    for tools in [
+        json!(["mcp__kernel__delegate"]),
+        json!(["mcp__kernel__run_code", "Bash"]),
+        json!(["mcp__kernel__run_code", "mcp__other__spawn_task"]),
+        json!(["mcp__kernel__run_code", "mcp__kernel__shell"]),
+        json!([]),
+    ] {
+        assert_eq!(codes(tools.clone()), ["engine.tools_unexpected"], "{tools}");
+    }
+}
+
 #[test]
 fn checked_codex_tools_before_the_first_call_pass() {
     let t = Some(1);
@@ -435,6 +478,126 @@ fn an_exit_without_a_card_after_a_taint_is_reported() {
     let mut full = Log::new();
     exit_turn(&mut full, "full", &[by_policy]);
     assert_eq!(full.codes(), ["taint.exit_full_access"]);
+}
+
+/// A native session: its exits carry `nativeExit`, on the decision of their
+/// permission (Ask, Auto) or on the call itself (Full access asks nothing). After
+/// `task.tainted`, a native exit allowed without its own card is an error, a call in
+/// Full access a warning. A journal written before the mark checks clean.
+#[test]
+fn a_native_exit_after_a_taint_is_reported_and_an_older_journal_stays_clean() {
+    fn native_turn(log: &mut Log, mode: &str, marked: bool, events: &[(&str, Value)]) {
+        let t = Some(1);
+        log.push("n", None, "task.created", json!({ "permissionMode": mode }))
+            .push("n", t, "turn.started", json!({ "engine": "opencode" }))
+            .push(
+                "n",
+                t,
+                "engine.opencode.native_tool",
+                json!({ "event": "session.tool.called",
+                        "data": { "id": "call_0", "name": "read", "input": { "path": ".env" } } }),
+            )
+            .push(
+                "n",
+                t,
+                "task.tainted",
+                json!({ "source": { "kind": "file", "path": ".env" }, "toolId": "call_0" }),
+            );
+        for (kind, payload) in events {
+            let mut payload = payload.clone();
+            if !marked {
+                let map = payload.as_object_mut().unwrap();
+                map.remove("nativeExit");
+                map.remove("nativeTool");
+                map.remove("taint");
+            }
+            log.push("n", t, kind, payload);
+        }
+        log.push("n", t, "checkpoint.created", json!({}))
+            .push("n", t, "turn.finished", json!({}));
+    }
+    let allow = json!({ "decision": "allow" });
+    let by_grant = json!({
+        "key": "tool:opencode.webfetch", "by": "grant", "decision": allow, "nativeExit": true,
+        "grant": { "cardId": "card-1", "scope": "task", "turn": 1 },
+    });
+    let by_policy = json!({ "key": "tool:opencode.shell", "by": "policy", "decision": allow, "nativeExit": true });
+    let local = json!({ "key": "tool:opencode.read", "by": "policy", "decision": allow });
+    let carded = [
+        ("permission.card", json!({ "id": "card-2" })),
+        (
+            "permission.decided",
+            json!({ "cardId": "card-2", "by": "human", "decision": allow, "scope": "once",
+                    "nativeExit": true, "taint": "contexte contaminé par `.env`" }),
+        ),
+    ];
+    let call = json!({
+        "event": "session.tool.called", "nativeExit": true, "nativeTool": "webfetch",
+        "taint": "contexte contaminé par `.env`",
+        "data": { "id": "call_1", "name": "webfetch", "input": { "url": "https://example.com" } },
+    });
+    let card = card_events(&carded, &call);
+
+    // Ask: a card for the exit, then its call, is the rule; a grant or the rules are not.
+    let mut asked = Log::new();
+    native_turn(&mut asked, "ask", true, &card);
+    assert!(asked.codes().is_empty(), "{:?}", asked.codes());
+    let mut leaked = Log::new();
+    // The grant of a card allowed for the task, before the read: untainted, groupable.
+    let decisions = [
+        ("permission.card", json!({ "id": "card-1" })),
+        (
+            "permission.decided",
+            json!({ "cardId": "card-1", "by": "human", "decision": allow, "scope": "task" }),
+        ),
+        ("permission.decided", by_grant.clone()),
+        ("permission.decided", by_policy.clone()),
+        ("permission.decided", local.clone()),
+        ("engine.opencode.native_tool", call.clone()),
+    ];
+    native_turn(&mut leaked, "auto", true, &decisions);
+    assert_eq!(leaked.codes(), ["taint.exit_without_card"; 2]);
+    let report = analyze(&leaked.0);
+    assert!(
+        report.findings[0]
+            .message
+            .contains("tool:opencode.webfetch")
+            && report.findings[0].message.contains("par `.env`"),
+        "{}",
+        report.findings[0].message
+    );
+
+    // Full access: no request, the call is the trace of the exit.
+    let mut full = Log::new();
+    native_turn(
+        &mut full,
+        "full",
+        true,
+        &[("engine.opencode.native_tool", call.clone())],
+    );
+    assert_eq!(full.codes(), ["taint.exit_full_access"]);
+    assert!(analyze(&full.0).findings[0]
+        .message
+        .contains("outil natif webfetch"));
+
+    // Journals written before the mark: the same sessions check clean.
+    let called = [("engine.opencode.native_tool", call.clone())];
+    for (mode, events) in [("auto", &decisions[..]), ("full", &called[..])] {
+        let mut old = Log::new();
+        native_turn(&mut old, mode, false, events);
+        let codes: Vec<_> = old
+            .codes()
+            .into_iter()
+            .filter(|code| code.starts_with("taint."))
+            .collect();
+        assert!(codes.is_empty(), "{mode}: {codes:?}");
+    }
+
+    fn card_events(carded: &[(&'static str, Value)], call: &Value) -> Vec<(&'static str, Value)> {
+        let mut events = carded.to_vec();
+        events.push(("engine.opencode.native_tool", call.clone()));
+        events
+    }
 }
 
 #[test]

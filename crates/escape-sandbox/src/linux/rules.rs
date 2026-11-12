@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 
 /// Landlock ABI 4 (Linux 6.7): files and TCP ports. Below it, no backend.
 pub(crate) const MIN_ABI: i32 = 4;
+/// Landlock ABI 6 (Linux 6.12): the signal and abstract Unix socket scopes,
+/// required by the mode without namespaces (`landlock_only`).
+#[cfg(feature = "container")]
+pub(crate) const SCOPED_ABI: i32 = 6;
 /// The ABI of the rights escape asks for, tested on Linux 7.2 (ABI 10). What a
 /// kernel between [`MIN_ABI`] and it lacks is left out (`BestEffort`): device
 /// ioctls (5), the signal and abstract Unix socket scopes (6), which the PID
@@ -61,12 +65,19 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
         // Any port out, no listening port.
         Services::Network => AccessNet::BindTcp.into(),
     };
+    // Without namespaces (`landlock_only`), the scopes are the only thing that keeps
+    // signals and abstract sockets inside: everything of ABI 6 must hold.
+    let newer = if plan.landlock_only {
+        CompatLevel::HardRequirement
+    } else {
+        CompatLevel::BestEffort
+    };
     let ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(ABI::V4))
         .and_then(|r| r.handle_access(net))
         .and_then(|r| {
-            r.set_compatibility(CompatLevel::BestEffort)
+            r.set_compatibility(newer)
                 .handle_access(AccessFs::from_all(TARGET))
         })
         .and_then(|r| r.scope(Scope::from_all(TARGET)))
@@ -86,6 +97,13 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
         let Ok(fd) = PathFd::new(&path) else {
             continue;
         };
+        // Every right must hold without namespaces: a file gets only a file's
+        // rights, which the best effort of the product's mode drops by itself.
+        let access = if plan.landlock_only && !path.is_dir() {
+            access & AccessFs::from_file(TARGET)
+        } else {
+            access
+        };
         created = created
             .add_rule(PathBeneath::new(fd, access))
             .map_err(error)?;
@@ -100,6 +118,15 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
     let status = created.restrict_self().map_err(error)?;
     if status.ruleset == RulesetStatus::NotEnforced {
         return Err("Landlock : règles non appliquées".into());
+    }
+    if plan.landlock_only
+        && (status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs)
+    {
+        return Err(format!(
+            "Landlock : règles appliquées en partie ({:?}, no_new_privs {}), refusé sans \
+             espaces de noms",
+            status.ruleset, status.no_new_privs
+        ));
     }
     Ok(())
 }

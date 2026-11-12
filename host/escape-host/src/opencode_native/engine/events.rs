@@ -117,6 +117,7 @@ impl Native {
                     id: id.into(),
                     name: format!("opencode.{action}"),
                     input: data.clone(),
+                    exit: can_leave(action),
                 });
             }
             "session.execution.succeeded" if self.started && self.delivered => {
@@ -154,12 +155,15 @@ impl Native {
             }
             kind if kind.starts_with("session.tool.") => {
                 let mut payload = data.clone();
-                if let Some(name) = data["id"].as_str().and_then(|id| self.names.get(id)) {
+                let id = data["id"].as_str().unwrap_or_default();
+                let name = self.names.get(id).cloned();
+                if let Some(name) = &name {
                     payload["name"] = json!(name);
                 }
-                self.ready.push_back(EngineStep::Event {
+                self.ready.push_back(EngineStep::NativeTool {
                     kind: "opencode.native_tool".into(),
                     payload: json!({"event":kind,"data":payload}),
+                    tool: tool_facts(kind, id, name.as_deref().unwrap_or_default(), data),
                 });
             }
             _ => {}

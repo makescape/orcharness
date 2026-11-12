@@ -1,3 +1,5 @@
+Frozen since 12/11/2026 pending the decisive benchmark (`bench/decisive/`): no new behaviour here; bug fixes only.
+
 # Experimental task loop (09/11/2026)
 
 ## Scope and ownership
@@ -36,12 +38,14 @@ Do not present cancellation as instantaneous.
 
 ## Options and return to the historical path
 
-Three experimental flags, off by default: `claude.sdk`, `runtime.context`, `runtime.verify`. The corresponding Settings →
-Development options are `claude-sdk`, `runtime-context`, `runtime-verify`. The latter two require a compatible engine;
-Claude requires `claude.sdk`. An older SSH host without `runtimeProtocol: 1` refuses the new options. Choices are applied
-when a session starts or resumes, not in the middle of a turn. Session values are journaled. Turning off the flags returns
-to the historical path on the next open, without erasing the journal. The options change neither the chosen identity nor
-the rights of the kernel or engine.
+Three flags. `claude.sdk` is on by default since 12/11/2026 (see [Claude Agent SDK](#claude-agent-sdk)); `runtime.context`
+and `runtime.verify` are experimental and off by default, with the Settings → Development options `runtime-context` and
+`runtime-verify`. The latter two require a compatible engine; Claude requires `claude.sdk`. A session's `runtime` object
+that does not name `claudeSdk` keeps the machine's `claude.sdk`; one that does overrides it for that session. An older
+SSH host without `runtimeProtocol: 1` refuses the two experimental options. Choices are applied when a session starts or
+resumes, not in the middle of a turn. Session values are journaled. Turning off the flags returns to the historical path
+on the next open, without erasing the journal. The options change neither the chosen identity nor the rights of the
+kernel or engine.
 
 CLI example, after building the bridge:
 
@@ -51,14 +55,14 @@ cd harness
 cargo build --bin escape-harness
 ESCAPE_CLAUDE_SDK=/absolute/path/escape-claude-sdk target/debug/escape-harness run /path/to/project \
   "Implement the requested change" --engine claude@escape --account cli --data /tmp/runtime-example \
-  --flag claude.sdk=on --flag runtime.context=on --flag runtime.verify=on
+  --flag runtime.context=on --flag runtime.verify=on
 ```
 
 ## Programmable review
 
 `ReviewConfig` in `escape-core` belongs to the caller, never the model. It is validated then journaled
-(`verification.configured`) and read for each candidate, including after reopening. Fields: `trigger` (`always`,
-default; `on_failure`; `manual`), `reviewer` (`inherit`, default; `engine` with engine/model/effort; `agent` with
+(`verification.configured`) and read for each candidate, including after reopening. Fields: `trigger` (`always`;
+`on_failure`, default; `manual`), `reviewer` (`inherit`, default; `engine` with engine/model/effort; `agent` with
 declared name), `instructions`, `checks`, `maxCells` (0..32, default 8) and `maxCorrections` (0..2, default 2). If
 `checks` is absent, previously declared criteria are kept; `[]` clears them. A more recent `set_verification_checks`
 replaces them.
@@ -76,7 +80,7 @@ count against the task budget. Another engine uses its own place, with the main 
 to avoid a cross-deadlock.
 
 CLI: `--review-config <fichier.json> --request-review`, with `runtime.verify=on`.
-[Example codex-review](../../harness/docs/review-codex.example.json). For a Claude actor, keep
+[Example codex-review](../review-codex.example.json). For a Claude actor, keep
 `--claude-model claude-opus-5-5 --claude-effort medium`, the SDK flag and selected account. `--codex-home` and
 `--effort` choose the Codex identity and effort as in other CLI commands.
 
@@ -88,7 +92,8 @@ The frontend exposes `ReviewConfig`/`ReviewOptions` in `platform/harness.ts` and
 The app exposes **"Réglages → Revues" (Settings → Reviews)** (`#/reviews`, `G E`) and an entry in the session header
 (`#/reviews/<session>`). Versioned local preferences contain a default and profiles per task. They are included in the
 next start/send/resume only when the experiment is active; an explicit API configuration takes priority. Saving does not
-enable anything. The activation button explicitly turns on `claude-sdk`, `runtime-verify` and development mode. A session
+enable anything. The activation button explicitly turns on `runtime-verify` and development mode (the app then names `claudeSdk`
+itself, as the loop needs it for Claude). A session
 opened without these flags must be reopened. "Lancer une revue maintenant" (run a review now) uses normal message
 submission with forced resume and `requestReview`, keeping the identity choices. It is blocked during a turn, a pending
 decision or a message queue. Profiles are not synchronized between machines: the journal remains the source for the
@@ -110,7 +115,7 @@ Settings sources are empty, hooks are disabled, no HTTP interception.
 The bridge starts the selected official binary and retains the chosen home/account. It does not read, pass or renew any
 OAuth token. Cache settings and identities remain those of the existing adapter. The root process and its descendants
 are stopped together. The bridge protocol/version is checked at initialization. The SDK version is derived from the only
-pin in `harness/claude-sdk/package.json`, embedded in the bridge and Rust at build time; it is not copied into a Rust
+pin in `claude-sdk/package.json`, embedded in the bridge and Rust at build time; it is not copied into a Rust
 constant. `get_usage` still depends on an explicitly experimental SDK method: the contract must be rerun for every update.
 
 `apps/desktop/scripts/build-claude-sdk.ts` produces the desktop payload and Linux musl x64/arm64 server payloads. Tauri signs
@@ -118,6 +123,17 @@ and bundles the desktop bridge as an executable sidecar; SSH transfer identifies
 The user does not need a Bun installation or package resolution. Packages remain subject to the contracts and Anthropic
 rules described in [claude-runtime-context.md](claude-runtime-context.md); this implementation does not constitute
 Anthropic's commercial approval.
+
+**Default transport since 12/11/2026.** In escape mode Claude goes through the bridge unless `claude.sdk` is turned
+off (`flags.json`, `ESCAPE_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `escape-harness flags set claude.sdk off`),
+which returns to `claude -p`. The decision aligns escape with T3 Code, Synara and OpenCode, which drive Claude Code
+through the same SDK; it is not a measured gain: on 12/11/2026 the two transports were indistinguishable on macOS
+(`BENCH.md`, 30/30 and 20/20 runs). Native and bypass sessions, the model catalogue and the account probe still use the
+CLI directly. A bridge that is missing or does not start is an error that names the places searched and the way back,
+never a silent return to `claude -p`: `escape-harness` run from a build tree needs `ESCAPE_CLAUDE_SDK`. Not yet run on
+Windows, desktop Linux or an SSH machine; an SSH machine whose server predates the change keeps `claude -p`. Under the
+SDK no tool-call timeout is set on Claude Code's side (the CLI path passes one in `--mcp-config`): the kernel's cell
+timeout and the turn deadline, both in Rust, bound a call on either path.
 
 ## History and resume
 
@@ -161,7 +177,7 @@ and real isolation for loop tests. SDK contract without inference: `initialize` 
 The real bench separately tests transport, reviewer permissions, resume and compaction.
 
 Short versioned protocol: [bench/runtime/README.md](../../bench/runtime/README.md). Real results and limitations are
-recorded in `harness/BENCH.md`, without turning an invalid check into a score.
+recorded in `BENCH.md`, without turning an invalid check into a score.
 
 Comparison with Claude Code native tools (09/11/2026):
 [protocol](../../bench/native-comparison/README.md),
@@ -175,6 +191,6 @@ Codex usage recorded and audit without issue. It validates the integration, not 
 This first campaign uses **low** effort, not medium. Across three short tasks × three repetitions, the
 `claude.sdk=on`, `runtime.context=on`, `runtime.verify=off` profile gets 9/9 successes on final oracles, with 57.7% lower
 equivalent API cost than native. With review on every turn, the cost exceeds native by 21.5%, for the same measured
-success rate. Review is therefore not a general cost optimization; the flags remain experimental, with no change to
-defaults or app preferences. Without review, do not present the produced result as `verified`. The benchmark validates
+success rate. Review is therefore not a general cost optimization; `runtime.context` and `runtime.verify` remain
+experimental, with no change to their defaults or app preferences (`claude.sdk` alone became the default on 12/11/2026). Without review, do not present the produced result as `verified`. The benchmark validates
 shared acceptance, not universally higher quality or an OAuth quota gain.

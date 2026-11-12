@@ -50,6 +50,7 @@ mod images;
 mod mcp_servers;
 pub mod placement;
 mod places;
+#[cfg(feature = "orchestration")]
 mod plan;
 mod python;
 mod resume;
@@ -81,6 +82,7 @@ pub use mcp_servers::{
     ProjectMcpServers,
 };
 pub use places::{EnginePlaces, QueuedTurn};
+#[cfg(feature = "orchestration")]
 pub use plan::{
     recap_line, replay as replay_plans, worker_node_state, NodeState, NodeView, PlanNode, PlanView,
 };
@@ -104,7 +106,9 @@ pub use trust::{
     SkippedDeclaration, TrustRecord, TrustState,
 };
 pub use turn::TurnSummary;
-pub use workers::{WorkerRecord, WorkerSource, WorkerStart, WorkerState, WorkerStatus, WorkerStep};
+pub use workers::{WorkerRecord, WorkerSource, WorkerStart, WorkerState};
+#[cfg(feature = "orchestration")]
+pub use workers::{WorkerStatus, WorkerStep};
 
 use crate::permissions::Approver;
 use escape_sandbox as sandbox;

@@ -77,6 +77,12 @@ pub struct KernelConfig {
     /// Plan mode and sub-agents: the worktree is readable, only the scratch
     /// directory is writable. Means nothing outside the sandbox.
     pub read_only: bool,
+    /// An auxiliary session's read-only kernel (reviewer, compaction summary):
+    /// in the bench container, where no other child is confined, it runs
+    /// confined read-only by Landlock without namespaces, or is refused
+    /// (`escape_sandbox::container_read_only_command`). Means nothing under any
+    /// other backend; needs `read_only`.
+    pub confined_in_container: bool,
     pub exec_timeout: Duration,
     pub interrupt_grace: Duration,
     pub startup_timeout: Duration,

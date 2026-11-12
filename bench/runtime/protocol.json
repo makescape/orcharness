@@ -1,0 +1,94 @@
+{
+  "version": 3,
+  "repeat": 3,
+  "cases": [
+    "bug",
+    "context-lifecycle"
+  ],
+  "models": {
+    "codex": "gpt-6.1-sol",
+    "claude": "claude-opus-5-5"
+  },
+  "effort": "low",
+  "claudeEffort": "medium",
+  "claudeAccount": "cli",
+  "versions": {
+    "sdk": "0.3.318"
+  },
+  "programs": "not pinned: the latest installed Claude Code and Codex, as escape chooses them (escape-harness programs --json), recorded in campaign.json at the start and checked again before every run",
+  "arms": [
+    {
+      "id": "claude-A",
+      "engine": "claude@escape",
+      "sdk": false,
+      "context": false,
+      "verify": false,
+      "workers": false
+    },
+    {
+      "id": "claude-B",
+      "engine": "claude@escape",
+      "sdk": true,
+      "context": false,
+      "verify": false,
+      "workers": false
+    },
+    {
+      "id": "claude-C",
+      "engine": "claude@escape",
+      "sdk": true,
+      "context": true,
+      "verify": false,
+      "workers": false
+    },
+    {
+      "id": "claude-D",
+      "engine": "claude@escape",
+      "sdk": true,
+      "context": true,
+      "verify": true,
+      "workers": false,
+      "review": "always"
+    },
+    {
+      "id": "claude-E",
+      "engine": "claude@escape",
+      "sdk": true,
+      "context": true,
+      "verify": false,
+      "workers": true
+    },
+    {
+      "id": "codex-A",
+      "engine": "codex@escape",
+      "sdk": false,
+      "context": false,
+      "verify": false,
+      "workers": false
+    },
+    {
+      "id": "codex-B",
+      "engine": "codex@escape",
+      "sdk": false,
+      "context": true,
+      "verify": false,
+      "workers": false
+    },
+    {
+      "id": "codex-C",
+      "engine": "codex@escape",
+      "sdk": false,
+      "context": true,
+      "verify": true,
+      "workers": false,
+      "review": "always"
+    }
+  ],
+  "reference": {
+    "source": "results/2026-11-09.json",
+    "runs": 42,
+    "tokens": 3463620,
+    "seconds": 1845,
+    "apiEquivalentUsd": 4.1947988
+  }
+}

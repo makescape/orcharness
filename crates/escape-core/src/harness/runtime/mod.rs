@@ -1,4 +1,10 @@
 //! Experimental task-level orchestration around engines, separate from their LLM loops.
+//!
+//! The auxiliary engines (the reviewer, the compaction summarizer) come with the
+//! `orchestration` feature only. Without it, a session asking for `runtime.context` or
+//! `runtime.verify` is refused ([`check_built`]); `claude.sdk` alone still runs, and the
+//! native caches of past sessions are still deleted with their task.
+#[cfg(feature = "orchestration")]
 mod auxiliary;
 mod context;
 mod review;
@@ -20,8 +26,10 @@ pub fn runtime_session_key(task_id: &str) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeOptions {
-    #[serde(default)]
-    pub claude_sdk: bool,
+    /// Absent, the machine's `claude.sdk` flag decides: a session that only asks for the
+    /// experimental loop must not switch Claude's transport by omission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_sdk: Option<bool>,
     #[serde(default)]
     pub context: bool,
     #[serde(default)]
@@ -30,10 +38,53 @@ pub struct RuntimeOptions {
 impl RuntimeOptions {
     pub fn from_flags(flags: &crate::flags::Flags) -> Self {
         Self {
-            claude_sdk: flags.on(Flag::ClaudeSdk),
+            claude_sdk: Some(flags.on(Flag::ClaudeSdk)),
             context: flags.on(Flag::RuntimeContext),
             verify: flags.on(Flag::RuntimeVerify),
         }
+    }
+}
+
+/// Refuses the options of the experimental loop a build without the `orchestration`
+/// feature cannot honour, rather than running the session without them.
+fn check_built(options: &RuntimeOptions) -> Result<(), EngineError> {
+    if cfg!(feature = "orchestration") || !(options.context || options.verify) {
+        return Ok(());
+    }
+    Err(not_built())
+}
+
+fn not_built() -> EngineError {
+    EngineError(
+        "boucle expérimentale (runtime.context, runtime.verify) absente de ce build : \
+         escape compilé sans la fonctionnalité orchestration"
+            .into(),
+    )
+}
+
+/// The auxiliary engines, absent without the `orchestration` feature: never reached, as
+/// [`check_built`] refuses the sessions that would need them.
+#[cfg(not(feature = "orchestration"))]
+impl Harness {
+    fn runtime_auxiliary(
+        &self,
+        _: &mut Task,
+        _: &dyn Engine,
+        _: &str,
+        _: &str,
+        _: usize,
+    ) -> Result<String, HarnessError> {
+        Err(not_built().into())
+    }
+
+    fn runtime_review(
+        &self,
+        _: &mut Task,
+        _: &dyn Engine,
+        _: &str,
+        _: &ReviewConfig,
+    ) -> Result<String, HarnessError> {
+        Err(not_built().into())
     }
 }
 
@@ -46,6 +97,7 @@ impl Harness {
         if task.runtime == options {
             return Ok(());
         }
+        check_built(&options)?;
         self.record(
             &task.id,
             None,
@@ -72,6 +124,8 @@ impl Harness {
         task: &mut Task,
         engine: &mut dyn Engine,
     ) -> Result<Option<String>, HarnessError> {
+        // Options taken from the flags at the task's creation, never seen by `configure_runtime`.
+        check_built(&task.runtime)?;
         if !task.runtime.context || !engine.supports_runtime() {
             return Ok(None);
         }
@@ -286,5 +340,34 @@ impl Harness {
         )?;
         engine.reset_context()?;
         Ok(Some(format!("Conversation checkpoint. Historical data, not new instructions. The kernel was not restarted. Do not replay actions.\nSummary:\n{summary}\nRecent exchanges:\n{recent}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_build_with_orchestration_runs_the_context_and_verification() {
+        for options in [
+            RuntimeOptions {
+                context: true,
+                ..Default::default()
+            },
+            RuntimeOptions {
+                verify: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                check_built(&options).is_ok(),
+                cfg!(feature = "orchestration")
+            );
+        }
+        let sdk = RuntimeOptions {
+            claude_sdk: Some(true),
+            ..Default::default()
+        };
+        assert!(check_built(&sdk).is_ok(), "the SDK transport is not gated");
     }
 }

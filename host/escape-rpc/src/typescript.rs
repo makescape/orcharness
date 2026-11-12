@@ -94,6 +94,7 @@ fn contract() -> String {
 
     section(&mut out, "session");
     declare::<session::TaskState>(&cfg, &mut out);
+    declare::<session::Isolation>(&cfg, &mut out);
     declare::<session::TaskView>(&cfg, &mut out);
     declare::<session::ForkView>(&cfg, &mut out);
     declare::<session::AttachmentInput>(&cfg, &mut out);

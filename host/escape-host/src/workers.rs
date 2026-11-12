@@ -54,8 +54,20 @@ impl WorkerSource for HostWorkers {
             .unwrap_or_default()
     }
 
+    /// A kernel-isolated coordinator never starts a native worker.
     fn engines(&self) -> Vec<String> {
-        ENGINE_IDS.iter().map(|id| (*id).to_owned()).collect()
+        let offered = match &self.home {
+            Some((engine, _)) => engine.agent_engines(),
+            None => ENGINE_IDS.as_slice(),
+        };
+        offered.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    fn withheld(&self) -> Vec<String> {
+        self.home
+            .as_ref()
+            .map(|(engine, _)| engine.withheld_engines())
+            .unwrap_or_default()
     }
 
     fn account(&self, engine: &str) -> Result<Option<String>, String> {
