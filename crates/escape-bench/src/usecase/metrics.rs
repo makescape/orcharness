@@ -30,6 +30,18 @@ pub struct Metrics {
     /// token sent for the first time cannot be cached; these can.
     pub resent_tokens: Option<u64>,
     pub reused_tokens: Option<u64>,
+    /// Prompt tokens the first request of each conversation read from the cache:
+    /// left there by an earlier run, they make this one cheaper than a cold start.
+    pub carried_tokens: Option<u64>,
+    /// Requests that read less from the cache than the previous request of their
+    /// conversation had: a prefix once cached was lost (rewritten history, expiry).
+    pub cache_breaks: Option<u64>,
+    /// Prompt tokens of the run's first request: what the engine sends before any work.
+    pub first_request_tokens: Option<u64>,
+    /// [`Self::cost_usd`] as if the run had started with an empty cache: the carried
+    /// tokens billed as cache writes rather than reads. `None` when a carried token's
+    /// model or price is unknown.
+    pub cold_cost_usd: Option<f64>,
     /// Harness `run_code` requests + native Codex commands and patches + native Claude tool calls.
     pub actions: usize,
     /// Failed cells + native commands with a non-zero exit code + Claude tool errors.
@@ -52,19 +64,46 @@ pub struct Metrics {
     pub workers: usize,
 }
 
-/// Request by request (Codex `tokenUsage.last`, `engine.claude.request`), per
-/// conversation: what each prompt repeats of the previous one, and what of it
-/// came from the cache. `None` without per-request usage.
-pub(super) fn cache_reuse(events: &[Event]) -> Option<(u64, u64)> {
-    let mut previous: HashMap<String, u64> = HashMap::new();
-    let (mut resent, mut reused, mut seen) = (0, 0, false);
+/// The prompt cache followed request by request (Codex `tokenUsage.last`,
+/// `engine.claude.request`, the direct API engines' `usage`), per conversation.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct CacheTrace {
+    /// What each prompt repeats of the previous one, and what of it came from the cache.
+    pub resent: u64,
+    pub reused: u64,
+    /// Cache reads of each conversation's first request, by model when the event says.
+    pub carried: Vec<(Option<String>, u64)>,
+    pub breaks: u64,
+    pub first_request: Option<u64>,
+}
+
+impl CacheTrace {
+    fn carried_total(&self) -> u64 {
+        self.carried.iter().map(|(_, n)| n).sum()
+    }
+}
+
+/// `None` without per-request usage (older journals, engines that report per turn).
+pub(super) fn cache_trace(events: &[Event]) -> Option<CacheTrace> {
+    // Per conversation: the prompt size and cache read of its last request.
+    let mut previous: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut trace = CacheTrace::default();
+    let mut seen = false;
     for event in events {
-        let (conversation, usage) = match event.kind.as_str() {
+        let (conversation, usage, model) = match event.kind.as_str() {
             "engine.codex.usage" => (
                 &event.payload["threadId"],
                 &event.payload["tokenUsage"]["last"],
+                None,
             ),
-            "engine.claude.request" => (&event.payload["parent"], &event.payload),
+            "engine.claude.request" => (
+                &event.payload["parent"],
+                &event.payload,
+                event.payload["model"].as_str(),
+            ),
+            "engine.openrouter.usage" | "engine.openai-compatible.usage" => {
+                (&Value::Null, &event.payload["usage"], None)
+            }
             _ => continue,
         };
         let (Some(input), Some(cached)) = (
@@ -74,13 +113,59 @@ pub(super) fn cache_reuse(events: &[Event]) -> Option<(u64, u64)> {
             continue;
         };
         seen = true;
-        if let Some(before) = previous.insert(conversation.to_string(), input) {
-            let repeated = before.min(input);
-            resent += repeated;
-            reused += cached.min(repeated);
+        trace.first_request.get_or_insert(input);
+        let key = format!("{}|{conversation}", event.kind);
+        match previous.insert(key, (input, cached)) {
+            Some((before, before_cached)) => {
+                let repeated = before.min(input);
+                trace.resent += repeated;
+                trace.reused += cached.min(repeated);
+                if cached < before_cached {
+                    trace.breaks += 1;
+                }
+            }
+            None => trace.carried.push((model.map(str::to_owned), cached)),
         }
     }
-    seen.then_some((resent, reused))
+    seen.then_some(trace)
+}
+
+/// What a carried token would have cost more as a cache write than it did as a
+/// read, for `model`: at the write duration the run used, else the 5 minute one; a
+/// provider that bills no cache write (OpenAI) bills it as input.
+fn cold_premium(model: &str, usages: &[escape_core::usage::TokenUsage]) -> Option<f64> {
+    let price = escape_core::harness::price(model)?;
+    let of_model = || usages.iter().filter(|u| u.model.as_deref() == Some(model));
+    let write = if of_model().any(|u| u.cache_write_long > 0) {
+        price.cache_write_long
+    } else {
+        price.cache_write
+    }
+    .unwrap_or(price.input);
+    Some((write - price.cache_read) / 1_000_000.0)
+}
+
+/// [`Metrics::cold_cost_usd`]: a carried token without a model is the run's when
+/// it used one model only.
+fn cold_cost(
+    cost: Option<f64>,
+    trace: &CacheTrace,
+    usages: &[escape_core::usage::TokenUsage],
+    models: &[String],
+) -> Option<f64> {
+    let mut total = cost?;
+    for (model, carried) in &trace.carried {
+        if *carried == 0 {
+            continue;
+        }
+        let model = match model {
+            Some(model) => model.as_str(),
+            None if models.len() == 1 => models[0].as_str(),
+            None => return None,
+        };
+        total += *carried as f64 * cold_premium(model, usages)?;
+    }
+    Some(total)
 }
 
 pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
@@ -161,7 +246,7 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
         .iter()
         .filter_map(|e| e.payload["safetyStops"].as_u64())
         .collect();
-    let reuse = cache_reuse(events);
+    let trace = cache_trace(events);
     let mut cost = escape_core::analysis::ClaudeCost::default();
     claude.iter().for_each(|e| cost.add(&e.payload));
     let normalized: Vec<_> = events.iter().filter(|e| e.kind == "budget.usage").collect();
@@ -185,7 +270,7 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .sum()
     });
     let cached = (!usages.is_empty()).then(|| usages.iter().map(|u| u.cache_read).sum());
-    Metrics {
+    let mut metrics = Metrics {
         seconds,
         compactions: events
             .iter()
@@ -248,8 +333,12 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .or_else(|| total("totalTokens")),
         input_tokens: input.or_else(|| total("inputTokens")).filter(|n| *n > 0),
         cached_tokens: cached.or_else(|| total("cachedInputTokens")),
-        resent_tokens: reuse.map(|r| r.0),
-        reused_tokens: reuse.map(|r| r.1),
+        resent_tokens: trace.as_ref().map(|t| t.resent),
+        reused_tokens: trace.as_ref().map(|t| t.reused),
+        carried_tokens: trace.as_ref().map(CacheTrace::carried_total),
+        cache_breaks: trace.as_ref().map(|t| t.breaks),
+        first_request_tokens: trace.as_ref().and_then(|t| t.first_request),
+        cold_cost_usd: None,
         actions: events.iter().filter(|e| e.kind == "tool.requested").count()
             + native.len()
             + claude_tools
@@ -262,7 +351,11 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .iter()
             .filter(|e| e.kind == "permission.card")
             .count(),
-    }
+    };
+    metrics.cold_cost_usd = trace
+        .as_ref()
+        .and_then(|t| cold_cost(metrics.cost_usd, t, &usages, &metrics.models));
+    metrics
 }
 
 pub(super) fn tokens(n: Option<u64>) -> String {
@@ -316,6 +409,15 @@ impl Metrics {
         self.tokens = sum(self.tokens, worker.tokens);
         self.input_tokens = sum(self.input_tokens, worker.input_tokens);
         self.cached_tokens = sum(self.cached_tokens, worker.cached_tokens);
+        self.carried_tokens = sum(self.carried_tokens, worker.carried_tokens);
+        self.cache_breaks = sum(self.cache_breaks, worker.cache_breaks);
+        // A worker's cold cost is known only when its cost is: summed like the cost.
+        self.cold_cost_usd =
+            if unpriced || (worker.cost_usd.is_some() && worker.cold_cost_usd.is_none()) {
+                None
+            } else {
+                sum(self.cold_cost_usd, worker.cold_cost_usd)
+            };
         self.actions += worker.actions;
         self.failed_actions += worker.failed_actions;
         self.cards += worker.cards;

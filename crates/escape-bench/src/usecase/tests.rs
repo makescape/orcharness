@@ -162,6 +162,131 @@ fn reuse_counts_only_tokens_already_sent_in_the_same_conversation() {
     assert_eq!((m.resent_tokens, m.reused_tokens), (Some(1800), Some(1750)));
     assert_eq!(percent_tenth(m.reuse_rate()), "97,2 %");
     assert_eq!(percent_tenth(Some(0.99996)), "99,9 %");
+    // Nothing carried, first prompt of 800; the shorter last prompt reads 650
+    // where the one before read 800: a rewritten history, one break.
+    assert_eq!(
+        (m.carried_tokens, m.cache_breaks, m.first_request_tokens),
+        (Some(0), Some(1), Some(800))
+    );
+}
+
+#[test]
+fn a_warm_start_is_carried_and_a_lost_prefix_is_a_break() {
+    let claude = |parent: Value, input: u64, cached: u64| {
+        event(
+            "engine.claude.request",
+            serde_json::json!({ "parent": parent, "model": "claude-opus-5-5",
+                "inputTokens": input, "cachedInputTokens": cached }),
+        )
+    };
+    let m = metrics(
+        &[
+            // An earlier run left 2 000 tokens of the main prompt and 100 of a subagent's.
+            claude(Value::Null, 3000, 2000),
+            claude("tu1".into(), 500, 100),
+            claude(Value::Null, 4000, 2998),
+            // The prefix is rewritten: it reads less than the request before it.
+            claude(Value::Null, 4200, 1500),
+            claude(Value::Null, 4300, 4198),
+        ],
+        1.0,
+    );
+    assert_eq!(
+        (m.carried_tokens, m.cache_breaks, m.first_request_tokens),
+        (Some(2100), Some(1), Some(3000))
+    );
+    // Direct API engines report each request in their usage event; an older event
+    // with only a total says nothing.
+    let direct = |input: Option<u64>, cached: u64| {
+        let mut usage = serde_json::json!({ "totalTokens": 10 });
+        if let Some(input) = input {
+            usage["inputTokens"] = input.into();
+            usage["cachedInputTokens"] = cached.into();
+        }
+        event(
+            "engine.openrouter.usage",
+            serde_json::json!({ "usage": usage }),
+        )
+    };
+    let m = metrics(
+        &[
+            direct(None, 0),
+            direct(Some(1000), 0),
+            direct(Some(1500), 990),
+        ],
+        1.0,
+    );
+    assert_eq!((m.resent_tokens, m.reused_tokens), (Some(1000), Some(990)));
+    assert_eq!(m.first_request_tokens, Some(1000));
+    assert_eq!(metrics(&[direct(None, 0)], 1.0).carried_tokens, None);
+}
+
+#[test]
+fn the_cold_cost_bills_carried_tokens_as_cache_writes() {
+    let budget = |write: u64, write_long: u64, usd: f64| {
+        event(
+            "budget.usage",
+            serde_json::json!({ "usd": usd, "priced": true, "tokens": 1, "models": [{
+                "model": "claude-opus-5-5", "input": 2, "output": 0, "cacheRead": 1_000_000,
+                "cacheWrite": write, "cacheWriteLong": write_long,
+            }] }),
+        )
+    };
+    let request = event(
+        "engine.claude.request",
+        serde_json::json!({ "parent": null, "model": "claude-opus-5-5",
+            "inputTokens": 1_000_000, "cachedInputTokens": 1_000_000 }),
+    );
+    // One hour writes in the run: a million carried tokens cost 8 − 0.20 more.
+    let long = metrics(&[request.clone(), budget(0, 10, 1.0)], 1.0);
+    assert!((long.cold_cost_usd.unwrap() - 8.8).abs() < 1e-9);
+    // Five minute writes: 5 − 0.20 more.
+    let short = metrics(&[request.clone(), budget(10, 0, 1.0)], 1.0);
+    assert!((short.cold_cost_usd.unwrap() - 5.8).abs() < 1e-9);
+    // Codex says no model per request: the run's only model, billed as input.
+    let codex = metrics(
+        &[
+            event(
+                "engine.codex.usage",
+                serde_json::json!({ "threadId": "a", "tokenUsage": {
+                    "last": { "inputTokens": 1_000_000, "cachedInputTokens": 500_000 } } }),
+            ),
+            event(
+                "budget.usage",
+                serde_json::json!({ "usd": 1.0, "priced": true, "tokens": 1, "models": [{
+                    "model": "gpt-6.1-sol", "input": 500_000, "output": 0, "cacheRead": 500_000,
+                    "cacheWrite": 0, "cacheWriteLong": 0 }] }),
+            ),
+        ],
+        1.0,
+    );
+    assert!((codex.cold_cost_usd.unwrap() - 1.95).abs() < 1e-9);
+    // An unknown model leaves the cold cost unknown, never guessed.
+    let unknown = metrics(
+        &[
+            event(
+                "engine.claude.request",
+                serde_json::json!({ "parent": null, "model": "mystery",
+                "inputTokens": 10, "cachedInputTokens": 10 }),
+            ),
+            budget(0, 1, 1.0),
+        ],
+        1.0,
+    );
+    assert_eq!(unknown.cold_cost_usd, None);
+    // Nothing carried: the cold cost is the cost.
+    let cold = metrics(
+        &[
+            event(
+                "engine.claude.request",
+                serde_json::json!({ "parent": null, "model": "claude-opus-5-5",
+                "inputTokens": 10, "cachedInputTokens": 0 }),
+            ),
+            budget(0, 1, 1.0),
+        ],
+        1.0,
+    );
+    assert_eq!(cold.cold_cost_usd, Some(1.0));
 }
 
 #[test]
