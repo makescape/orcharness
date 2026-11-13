@@ -43,6 +43,30 @@ pub fn merge_paths(shell: Option<&OsStr>, inherited: Option<&OsStr>) -> OsString
     std::env::join_paths(seen).unwrap_or_default()
 }
 
+/// `path` without its entries inside `temporary`, the system's temporary directory.
+/// A terminal or a tool may put per-session wrappers first there (cmux writes
+/// `$TMPDIR/cmux-cli-shims/<id>/codex`): such a file is not a program installed on
+/// the machine, it would be run in place of the user's CLI and it vanishes with its
+/// session. Entries are compared as written and resolved (`/var` is `/private/var`
+/// on macOS); a `temporary` with no parent (a root) removes nothing.
+pub fn without_temporary(path: &OsStr, temporary: &Path) -> OsString {
+    if temporary.parent().is_none() {
+        return path.to_owned();
+    }
+    let resolved = temporary.canonicalize().ok();
+    let inside = |entry: &Path| {
+        entry.starts_with(temporary)
+            || resolved.as_deref().is_some_and(|resolved| {
+                entry.starts_with(resolved)
+                    || entry
+                        .canonicalize()
+                        .is_ok_and(|entry| entry.starts_with(resolved))
+            })
+    };
+    std::env::join_paths(std::env::split_paths(path).filter(|entry| !inside(entry)))
+        .unwrap_or_else(|_| path.to_owned())
+}
+
 /// Capture and child exit share one deadline, including time spent launching.
 /// EOF may depend on a profile's descendants, not just on its main shell.
 #[cfg(unix)]
@@ -305,14 +329,16 @@ fn probe() -> Option<OsString> {
 
 static LOGIN_PATH: Mutex<Option<OsString>> = Mutex::new(None);
 
-/// The login shell's PATH merged with the inherited one, read once per process:
-/// up to a few seconds the first time.
+/// The login shell's PATH merged with the inherited one, minus the entries inside
+/// the temporary directory ([`without_temporary`]), read once per process: up to a
+/// few seconds the first time.
 pub fn login_path() -> OsString {
     let mut cached = LOGIN_PATH.lock().unwrap_or_else(|p| p.into_inner());
     cached
         .get_or_insert_with(|| {
             let inherited = std::env::var_os("PATH");
-            merge_paths(probe().as_deref(), inherited.as_deref())
+            let merged = merge_paths(probe().as_deref(), inherited.as_deref());
+            without_temporary(&merged, &std::env::temp_dir())
         })
         .clone()
 }
@@ -448,6 +474,34 @@ pub fn shim_target(text: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A per-session wrapper directory under the temporary directory (cmux's
+    /// `cmux-cli-shims/<id>`) is dropped, written as is or through a link to it;
+    /// installed places keep their order, and a root removes nothing.
+    #[test]
+    fn a_path_entry_inside_the_temporary_directory_is_dropped() {
+        let temporary = tempfile::tempdir().unwrap();
+        let shims = temporary.path().join("cmux-cli-shims").join("0CE8240D");
+        std::fs::create_dir_all(&shims).unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        let (first, second) = (installed.path().join("bin"), installed.path().join("local"));
+        let path = std::env::join_paths([&first, &shims, &second]).unwrap();
+        let kept = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(without_temporary(&path, temporary.path()), kept);
+        // The temporary directory named through its resolved form, the entry as written.
+        let resolved = temporary.path().canonicalize().unwrap();
+        assert_eq!(without_temporary(&path, &resolved), kept);
+        #[cfg(unix)]
+        {
+            let link = installed.path().join("link");
+            std::os::unix::fs::symlink(&shims, &link).unwrap();
+            let linked = std::env::join_paths([&first, &link, &second]).unwrap();
+            assert_eq!(without_temporary(&linked, temporary.path()), kept);
+        }
+        let root = temporary.path().ancestors().last().unwrap();
+        assert_eq!(without_temporary(&path, root), path);
+        assert!(without_temporary(OsStr::new(""), temporary.path()).is_empty());
+    }
 
     /// Only the names asked come back, and a name is never shell code: the shell runs
     /// one fixed script, whatever is asked.

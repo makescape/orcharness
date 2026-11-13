@@ -39,6 +39,8 @@ pub fn engines(kind: EngineKind) -> Result<&'static [&'static str], String> {
 struct Run {
     state: Arc<Mutex<WorkerState>>,
     interrupter: Interrupter,
+    /// Ends its running turn: a stopped worker does not run its cell again.
+    control: escape_harness::harness::TurnControl,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -155,6 +157,7 @@ impl WorkerSource for CliWorkers {
         let state = Arc::new(Mutex::new(WorkerState::Working));
         let stop = Arc::new(AtomicBool::new(false));
         let interrupter = task.interrupter();
+        let control = task.turn_control();
         let task_id = task.id.clone();
         let options = self.options.clone();
         let (kind, connect) = (self.kind, self.connect);
@@ -164,6 +167,7 @@ impl WorkerSource for CliWorkers {
             Run {
                 state: Arc::clone(&state),
                 interrupter,
+                control,
                 stop: Arc::clone(&stop),
                 thread: None,
             },
@@ -210,9 +214,12 @@ impl WorkerSource for CliWorkers {
         })
     }
 
-    /// Its running cell interrupted; its task closes at the end of its turn.
+    /// Its turn ended where it stands and its running cell interrupted; its task
+    /// closes once the turn is over.
     fn stop(&self, task_id: &str) {
         if let Some(run) = self.runs().get(task_id) {
+            run.control
+                .stop("la session qui a lancé ce travailleur a été arrêtée");
             run.interrupter.interrupt();
             run.stop.store(true, Ordering::SeqCst);
         }

@@ -48,10 +48,18 @@ impl Capabilities {
                 description: SPAWN_TASK_DESCRIPTION.to_owned(),
                 input_schema: spawn_task_input_schema(self.agent_engines),
             });
+            let mut description = PLAN_DESCRIPTION.replace("{max}", &MAX_WORKERS.to_string());
+            let mut input_schema = plan_input_schema(self.agent_engines);
+            // Flag `plan.combine`: off, nothing of it reaches the engine.
+            if self.combine {
+                description = format!("{description} {PLAN_COMBINE_DESCRIPTION}");
+                input_schema["properties"]["tasks"]["items"]["properties"]["combine"] =
+                    plan_combine_schema();
+            }
             tools.push(ToolSpec {
                 name: PLAN_TOOL,
-                description: PLAN_DESCRIPTION.replace("{max}", &MAX_WORKERS.to_string()),
-                input_schema: plan_input_schema(self.agent_engines),
+                description,
+                input_schema,
             });
             tools.push(ToolSpec {
                 name: WAIT_TOOL,
@@ -87,6 +95,17 @@ once every task it comes after is done; tasks without `after` start at once, at 
 workers in all. The plan is kept, and carries on after a restart. Then call `wait`: the next tasks start while you \
 wait. A task starts once, never twice: one that failed or was stopped waits until the user resumes its session, and \
 the tasks after it wait too. One plan at a time.";
+
+/// Added to [`PLAN_DESCRIPTION`] when nodes may combine (flag `plan.combine`).
+const PLAN_COMBINE_DESCRIPTION: &str = "A task with `after` may set `combine`: its worker then starts from your \
+working directory with the changes of the tasks it comes after already applied, in the order of the plan, to bring \
+them together, run the tests, fix what does not fit and leave one change to apply. If those changes conflict, the \
+task fails and names the files, and the tasks after it do not start.";
+
+/// The `combine` property of a node of `plan_tasks`, when nodes may combine.
+fn plan_combine_schema() -> Value {
+    json!({ "type": "boolean", "description": "Start from the changes of every task in `after`, already applied. Needs `after`." })
+}
 
 const WAIT_DESCRIPTION: &str = "Waits until the named workers (all of yours by default) stop working: their turn is \
 done or failed, they were stopped, or they wait for an approval that only the user gives, in the worker's session. \
@@ -188,6 +207,7 @@ pub(crate) fn texts_for_the_model() -> Vec<String> {
     let all = Capabilities {
         agents: true,
         workers: true,
+        combine: true,
         agent_engines: &["codex", "claude"],
         ..Capabilities::default()
     };

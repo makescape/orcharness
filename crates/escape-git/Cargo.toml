@@ -10,5 +10,9 @@ escape-platform.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# A bounded network command is killed with its whole process group (`publish`).
+libc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

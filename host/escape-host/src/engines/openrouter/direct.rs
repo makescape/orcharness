@@ -1,7 +1,7 @@
 use super::{
     openrouter::Model,
     response::Response,
-    transport::{Request, Wire},
+    transport::{Request, Target, Wire},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use escape_core::engine::{
@@ -15,7 +15,38 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::time::Duration;
 
+/// The provider a [`Direct`] engine speaks to: where, under which engine id (its events
+/// are `<id>.usage`, `<id>.reasoning`), and how its catalog names models.
+#[derive(Debug, Clone)]
+pub struct Service {
+    pub target: Target,
+    pub id: &'static str,
+    pub engine: &'static str,
+    /// Put before a model's own id in the catalog the window reads (`openrouter/`).
+    pub prefix: &'static str,
+    /// Leave `max_tokens` out for a model that declares no output limit (declarative
+    /// instances). OpenRouter always sends it, `0` included, as it always did.
+    pub omit_unknown_output: bool,
+}
+
+impl Service {
+    pub fn openrouter() -> Self {
+        Self {
+            target: Target::openrouter(),
+            id: "openrouter",
+            engine: "escape-openrouter",
+            prefix: "openrouter/",
+            omit_unknown_output: false,
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.target.name
+    }
+}
+
 pub struct Direct {
+    service: Service,
     key: SecretValue,
     models: Vec<Model>,
     selected: usize,
@@ -37,6 +68,7 @@ pub struct Direct {
 
 impl Direct {
     pub fn new(
+        service: Service,
         key: SecretValue,
         models: Vec<Model>,
         capabilities: Capabilities,
@@ -44,14 +76,16 @@ impl Direct {
         notes: Option<&str>,
     ) -> Result<Self, String> {
         if models.is_empty() {
-            return Err("catalogue OpenRouter vide".into());
+            return Err(format!("catalogue {} vide", service.name()));
         }
         let mut tools = vec![
             json!({"type":"function","function":{"name":"run_code","description":TOOL_DESCRIPTION,"parameters":tool_input_schema()}}),
         ];
         tools.extend(capabilities.tools().into_iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.input_schema}})));
         let instructions = compose_instructions(&capabilities.instructions(), rules, notes);
+        let response = Response::new(service.name());
         Ok(Self {
+            service,
             key,
             models,
             selected: 0,
@@ -59,7 +93,7 @@ impl Direct {
             history: vec![json!({"role":"system","content":instructions})],
             tools,
             request: None,
-            response: Response::default(),
+            response,
             ready: VecDeque::new(),
             calls: VecDeque::new(),
             awaiting: None,
@@ -76,21 +110,32 @@ impl Direct {
         let model = &self.models[self.selected];
         if !self.images.is_empty() {
             if !model.images {
-                return Err(EngineError("ce modèle OpenRouter ne prend pas en charge les images ; choisis un modèle compatible".into()));
+                return Err(EngineError(format!(
+                    "ce modèle {} ne prend pas en charge les images ; choisis un modèle compatible",
+                    self.service.name()
+                )));
             }
             let images:Vec<Value>=self.images.drain(..).map(|img| json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",img.mime_type,STANDARD.encode(img.data.as_ref()))}})).collect();
             self.history.push(json!({"role":"user","content":images}));
         }
         self.request_usage = TokenUsage::default();
         let body = self.request_body();
-        self.request = Some(Request::start(self.key.clone(), body).map_err(EngineError)?);
+        self.request = Some(
+            Request::start(&self.service.target, self.key.clone(), body).map_err(EngineError)?,
+        );
         Ok(())
     }
 
     fn request_body(&self) -> Value {
         let model = &self.models[self.selected];
-        json!({"model":model.id,"messages":self.history,"tools":self.tools,"tool_choice":"auto","parallel_tool_calls":false,
-            "stream":true,"stream_options":{"include_usage":true},"max_tokens":model.output.min(32768)})
+        let mut body = json!({"model":model.id,"messages":self.history,"tools":self.tools,"tool_choice":"auto","parallel_tool_calls":false,
+            "stream":true,"stream_options":{"include_usage":true}});
+        // A declarative model without an output limit leaves it to its endpoint;
+        // OpenRouter's body stays the one it always sent.
+        if model.output > 0 || !self.service.omit_unknown_output {
+            body["max_tokens"] = json!(model.output.min(32768));
+        }
+        body
     }
 
     fn report_usage(&mut self, usage: TokenUsage) {
@@ -104,7 +149,7 @@ impl Direct {
         self.ready
             .push_back(EngineStep::Usage(vec![self.usage.clone()]));
         self.ready.push_back(EngineStep::Event {
-            kind: "openrouter.usage".into(),
+            kind: format!("{}.usage", self.service.id),
             payload: json!({"usage":{"totalTokens":delta.total()}}),
         });
     }
@@ -115,7 +160,10 @@ impl Direct {
                 ToolResult::Denied { id, .. } | ToolResult::Completed { id, .. } => id,
             };
             if self.awaiting.as_deref() != Some(id) {
-                return Err(EngineError("résultat d’outil OpenRouter inattendu".into()));
+                return Err(EngineError(format!(
+                    "résultat d’outil {} inattendu",
+                    self.service.name()
+                )));
             }
             let (_, text) = render_result(&result);
             self.history
@@ -123,7 +171,10 @@ impl Direct {
             self.images.extend(result.images().iter().cloned());
             self.awaiting = None;
         } else if self.awaiting.is_some() {
-            return Err(EngineError("résultat d’outil OpenRouter manquant".into()));
+            return Err(EngineError(format!(
+                "résultat d’outil {} manquant",
+                self.service.name()
+            )));
         }
         if let Some(step) = self.ready.pop_front() {
             return Ok(step);
@@ -159,7 +210,8 @@ impl Direct {
                 }
                 Ok(Wire::Done) => {
                     self.request.take();
-                    let response = std::mem::take(&mut self.response)
+                    let fresh = Response::new(self.service.name());
+                    let response = std::mem::replace(&mut self.response, fresh)
                         .finish(self.capabilities, &self.models[self.selected].id)?;
                     self.history.push(response.message);
                     if let Some(usage) = response.usage {
@@ -167,7 +219,7 @@ impl Direct {
                     }
                     if !response.reasoning.is_empty() {
                         self.ready.push_back(EngineStep::Event {
-                            kind: "openrouter.reasoning".into(),
+                            kind: format!("{}.reasoning", self.service.id),
                             payload: json!({"text":response.reasoning}),
                         });
                     }
@@ -188,9 +240,10 @@ impl Direct {
                     })
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(EngineError(
-                        "connexion OpenRouter interrompue sans fin de réponse".into(),
-                    ))
+                    return Err(EngineError(format!(
+                        "connexion {} interrompue sans fin de réponse",
+                        self.service.name()
+                    )))
                 }
             }
         }
@@ -199,10 +252,10 @@ impl Direct {
 
 impl Engine for Direct {
     fn name(&self) -> &str {
-        "escape-openrouter"
+        self.service.engine
     }
     fn id(&self) -> &str {
-        "openrouter"
+        self.service.id
     }
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
         if self.active {
@@ -217,9 +270,15 @@ impl Engine for Direct {
             Some(id) => self
                 .models
                 .iter()
-                .position(|m| m.info().id == id)
+                .position(|m| {
+                    id.strip_prefix(self.service.prefix)
+                        .is_some_and(|own| own == m.id)
+                })
                 .ok_or_else(|| {
-                    EngineError("modèle absent du catalogue OpenRouter avec outils".into())
+                    EngineError(format!(
+                        "modèle absent du catalogue {} avec outils",
+                        self.service.name()
+                    ))
                 })?,
             None => 0,
         };
@@ -270,6 +329,7 @@ mod tests {
     use super::*;
     fn engine() -> Direct {
         Direct::new(
+            Service::openrouter(),
             SecretValue::new("test-only".into()),
             vec![Model {
                 id: "maker/model".into(),
@@ -348,6 +408,65 @@ mod tests {
         engine.abandon_turn("cancel");
         assert!(engine.exited().is_some());
         assert!(engine.start_turn("retry without recap").is_err());
+    }
+    /// The request body exactly as 319c157 built it (`max_tokens` always present, `0`
+    /// included): the golden OpenRouter must keep producing byte for byte.
+    fn pinned_body(engine: &Direct) -> Value {
+        let model = &engine.models[engine.selected];
+        json!({"model":model.id,"messages":engine.history,"tools":engine.tools,"tool_choice":"auto","parallel_tool_calls":false,
+            "stream":true,"stream_options":{"include_usage":true},"max_tokens":model.output.min(32768)})
+    }
+    #[test]
+    fn openrouter_request_bodies_are_byte_identical_to_the_pinned_ones() {
+        let with_tools = Capabilities {
+            agents: true,
+            workers: true,
+            agent_engines: &["codex", "claude"],
+            ..Capabilities::from_flags(&Default::default())
+        };
+        let mut checked = 0;
+        for (output, expected) in [(8192, 8192), (0, 0), (100_000, 32768)] {
+            for capabilities in [Capabilities::from_flags(&Default::default()), with_tools] {
+                let mut engine = Direct::new(
+                    Service::openrouter(),
+                    SecretValue::new("test-only".into()),
+                    vec![Model {
+                        id: "maker/model".into(),
+                        name: "Model".into(),
+                        context: 131072,
+                        output,
+                        images: false,
+                    }],
+                    capabilities,
+                    Some("Project rules"),
+                    None,
+                )
+                .unwrap();
+                // A turn's history without starting a network request.
+                engine
+                    .history
+                    .push(json!({"role":"user","content":"inspect"}));
+                let body = engine.request_body();
+                assert_eq!(
+                    serde_json::to_vec(&body).unwrap(),
+                    serde_json::to_vec(&pinned_body(&engine)).unwrap()
+                );
+                assert_eq!(body["max_tokens"], expected);
+                let tools = body["tools"].as_array().unwrap().len();
+                assert_eq!(tools > 1, capabilities.agents);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 6);
+        // The declarative driver alone omits an unknown limit.
+        let mut service = Service::openrouter();
+        service.omit_unknown_output = true;
+        let mut engine = engine();
+        engine.models[0].output = 0;
+        engine.service = service;
+        assert!(engine.request_body().get("max_tokens").is_none());
+        engine.models[0].output = 4096;
+        assert_eq!(engine.request_body()["max_tokens"], 4096);
     }
     #[test]
     fn wrong_tool_result_fails_without_starting_another_request() {

@@ -71,18 +71,18 @@ impl WorkerSource for HostWorkers {
     }
 
     fn account(&self, engine: &str) -> Result<Option<String>, String> {
-        let choice = EngineChoice::parse(engine)?;
+        let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
         let bound = self.bound_for(choice)?;
         Ok(choice.has_accounts().then(|| bound.account.to_string()))
     }
 
     fn instance(&self, engine: &str) -> Result<Option<String>, String> {
-        let choice = EngineChoice::parse(engine)?;
+        let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
         Ok(Some(self.bound_for(choice)?.id.to_string()))
     }
 
     fn start(&self, task: Task, start: WorkerStart) -> Result<(), String> {
-        let choice = EngineChoice::parse(&start.engine)?;
+        let choice = EngineChoice::parse_on(&start.engine, &self.data_dir)?;
         let bound = self.bound_for(choice)?;
         let task_id = task.id.clone();
         let repo = task.worktree.repo.clone();
@@ -145,6 +145,9 @@ impl WorkerSource for HostWorkers {
         self.approver
             .deny_task(task_id, "the coordinating session was stopped");
         if let Some(session) = self.sessions().get(task_id) {
+            // Before its cell is interrupted: the turn ends there, the engine is not
+            // given the interrupted cell to run again.
+            session.stop_turn("la session qui a lancé ce travailleur a été arrêtée");
             session.interrupt();
             session.close();
         }

@@ -67,6 +67,8 @@ impl Daemon {
 
     /// Serves every client until the process ends.
     pub fn listen(self: &Arc<Self>, listener: UnixListener) {
+        // Flag `schedules` off: nothing starts, nothing is read.
+        crate::schedules::spawn(Arc::clone(self));
         for stream in listener.incoming().flatten() {
             let daemon = Arc::clone(self);
             std::thread::spawn(move || daemon.serve(stream));
@@ -127,6 +129,19 @@ impl Daemon {
         // Kernels see their pipe close and end their process group; engines see the
         // end of their stdin.
         std::process::exit(0);
+    }
+}
+
+/// A schedule starts its tasks through the gate, as a window's call does.
+impl crate::schedules::Place for Daemon {
+    fn host(&self) -> &HarnessHost {
+        &self.host
+    }
+
+    fn start_task(&self, params: Value) -> Result<Value, String> {
+        self.gate
+            .enter()
+            .and_then(|_work| dispatch(&self.host, "harness_start", params))
     }
 }
 

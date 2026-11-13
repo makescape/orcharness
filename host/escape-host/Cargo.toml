@@ -42,7 +42,8 @@ escape-sandbox.workspace = true
 escape-store.workspace = true
 ignore.workspace = true
 base64.workspace = true
-chrono.workspace = true
+# `clock`: the local time zone of the schedules, daylight saving time included; `serde`: their state.
+chrono = { workspace = true, features = ["clock", "serde"] }
 reqwest.workspace = true
 flate2.workspace = true
 sha2.workspace = true

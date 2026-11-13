@@ -224,3 +224,42 @@ fn a_plan_whose_tasks_wait_for_each_other_is_refused_and_journaled() {
     assert!(worker_tasks(&at.harness, "plan-2").is_empty());
     at.harness.close_task(task).unwrap();
 }
+
+/// After `plan_tasks` a model names the nodes it declared: `wait` and `result` take a
+/// node id as the task of its worker, and say so of a node whose worker has not started.
+#[test]
+fn wait_and_result_take_the_id_of_a_plan_node() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "plan-n");
+    let mut engine = ScriptedEngine::new(vec![
+        tool("plan", "plan_tasks", plan(&write("c.txt", "c\n"))),
+        // b never ends: only a is waited for, by its node id.
+        tool("wait", "wait", json!({ "tasks": ["a"], "timeout": 30 })),
+        tool("read", "result", json!({ "task": "a" })),
+        tool("by-task", "result", json!({ "task": "plan-n-w1" })),
+        tool("early", "result", json!({ "task": "c" })),
+        tool("nope", "wait", json!({ "tasks": ["z"], "timeout": 1 })),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Planifie", &mut engine)
+        .unwrap();
+    let waited = answer(&at.harness, "plan-n", "wait");
+    assert!(waited.contains("plan-n-w1"), "{waited}");
+    let read = answer(&at.harness, "plan-n", "read");
+    assert!(read.starts_with("Worker plan-n-w1"), "{read}");
+    assert!(read.contains("a.txt"), "{read}");
+    assert_eq!(read, answer(&at.harness, "plan-n", "by-task"));
+    let early = answer(&at.harness, "plan-n", "early");
+    assert!(
+        early.contains("the node `c` of plan p1 has no worker yet (state: pending)"),
+        "{early}"
+    );
+    let nope = answer(&at.harness, "plan-n", "nope");
+    assert!(
+        nope.contains("z is not a worker of this session")
+            && nope.contains("a → plan-n-w1")
+            && nope.contains("c → not started"),
+        "{nope}"
+    );
+    at.workers.release.store(true, Ordering::SeqCst);
+}

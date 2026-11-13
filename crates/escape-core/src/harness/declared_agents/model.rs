@@ -1,7 +1,8 @@
 //! The model of a declared agent: as written, then resolved against the engine's own
 //! catalog (`harness_models`, the same the model picker shows), never a list of escape's.
 //!
-//! - absent or `inherit`: the task's engine, its default model;
+//! - absent or `inherit`: the task's engine, on the model and effort of its session
+//!   (the engine's defaults while the host named none);
 //! - `strong` (`fort`), `fast` (`rapide`): a role, on the task's engine or on the one
 //!   named before it (`codex:strong`). The catalog lists the engine's models in its own
 //!   order, its recommended one first, and says nothing of speed: `strong` is that first
@@ -124,6 +125,11 @@ pub struct Resolved {
     /// `None`: the engine's default.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// No `model:` or `inherit`: on the session's own engine the agent takes the
+    /// session's model and effort when it starts ([`crate::harness::Task`]). An
+    /// `engine:default`, or a model the catalog did not have, stays the engine's default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit: bool,
 }
 
 /// The catalogs read while resolving the agents of one load, by engine.
@@ -155,6 +161,7 @@ pub(super) fn resolve(
     }
     let mut resolved = Resolved {
         engine: engine.clone(),
+        inherit: matches!(spec, ModelSpec::Inherit),
         ..Resolved::default()
     };
     let warning = match spec {

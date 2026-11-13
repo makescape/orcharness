@@ -313,6 +313,7 @@ fn trust_card(
         .map(|d| d.sha256.as_str())
         .collect();
     Card {
+        secret_request: None,
         id,
         task_id: task.id.clone(),
         turn: task.turn + 1,

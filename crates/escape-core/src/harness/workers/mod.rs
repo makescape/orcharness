@@ -18,6 +18,8 @@
 //! journaled (a worker's coordinator, a coordinator's workers) and stops the workers
 //! of a coordinator whose sessions this host still runs.
 #[cfg(feature = "orchestration")]
+mod named;
+#[cfg(feature = "orchestration")]
 mod result;
 #[cfg(feature = "orchestration")]
 mod spawn;
@@ -199,6 +201,14 @@ impl Harness {
         use crate::taint::TaintSource;
         let started = std::time::Instant::now();
         let answered = match name {
+            // The user interrupted this turn, which stopped its workers: starting others
+            // would undo what they asked. `wait` says it at once, `result` still reads.
+            SPAWN_TASK_TOOL | PLAN_TOOL if task.turn_control.interrupted() => {
+                Err(Refusal::Model(format!(
+                    "{name}: the user interrupted this turn and its workers were stopped; no \
+worker starts now. Say where things stand and end your turn"
+                )))
+            }
             SPAWN_TASK_TOOL => self.spawn_task(task, turn, tool_id, input),
             PLAN_TOOL => self.declare_plan(task, turn, tool_id, input),
             WAIT_TOOL => self.wait_workers(task, turn, tool_id, input),

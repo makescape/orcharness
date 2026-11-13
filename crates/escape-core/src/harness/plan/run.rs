@@ -1,9 +1,11 @@
 //! `plan_tasks`, and the plan carried on: the transitions of its started nodes
 //! journaled as they are seen, and the nodes whose dependencies are done started
 //! as workers, within the limits of workers.
+use super::combine::Combine;
 use super::graph::{self, PlanNode};
 use super::replay::{replay, worker_node_state, NodeState, PlanView};
 use crate::engine_tools::{MAX_RUNNING_WORKERS, MAX_WORKERS};
+use crate::flags::Flag;
 use crate::harness::workers::{launch, PlanSlot, Refusal, Spawn, WorkerState};
 use crate::harness::{Harness, HarnessError, Task};
 use crate::taint::TaintSource;
@@ -68,6 +70,18 @@ after are done. Then read each `result`.",
         let source = task.workers.clone().expect("checked by the turn");
         crate::harness::workers::check_coordinator(task)
             .map_err(|e| Refusal::Model(e.replace("spawn_task", "plan_tasks")))?;
+        // Flag off, the field does not exist: the whole plan is refused, saying why.
+        if !self.config.flags.on(Flag::PlanCombine) {
+            let tasks = input["tasks"].as_array().map_or(&[][..], Vec::as_slice);
+            if let Some(node) = tasks.iter().find(|t| t.get("combine").is_some()) {
+                return Err(Refusal::Model(format!(
+                    "plan_tasks: the task `{}` sets `combine`, which needs the experimental flag `{}`, off on \
+this machine: declare the plan without `combine`, or ask the user to turn the flag on",
+                    node["id"].as_str().unwrap_or("?"),
+                    Flag::PlanCombine.name()
+                )));
+            }
+        }
         let declare: Declare = serde_json::from_value(input.clone())
             .map_err(|e| Refusal::Model(format!("plan_tasks: invalid input: {e}")))?;
         // One plan at a time: a second one would start again what the first still runs.
@@ -149,11 +163,28 @@ tasks that wait for them.\n{}",
                 if working >= MAX_RUNNING_WORKERS {
                     return Ok(plans);
                 }
-                let spawn = spawn_of(&plans[p].nodes[i].node, self.after_note(&plans[p], i)?);
+                // Read now, used only if its task is created now: never combined twice.
+                let combine = match plans[p].nodes[i].node.combine {
+                    false => None,
+                    true if !self.config.flags.on(Flag::PlanCombine) => {
+                        Some(Combine::refused(format!(
+                            "combine: the experimental flag `{}` is now off on this machine, so this task \
+cannot start from the changes it comes after",
+                            Flag::PlanCombine.name()
+                        )))
+                    }
+                    true => Some(self.combine_of(&plans[p], i)?),
+                };
+                let note = match &combine {
+                    Some(combine) => combine.note(),
+                    None => self.after_note(&plans[p], i)?,
+                };
+                let spawn = spawn_of(&plans[p].nodes[i].node, note);
                 let (plan, node) = (plans[p].id.clone(), plans[p].nodes[i].node.id.clone());
                 let slot = PlanSlot {
                     plan: &plan,
                     node: &node,
+                    combine: combine.as_ref(),
                 };
                 let (worker, state) =
                     match self.start_worker(task, turn, tool_id, &spawn, Some(slot)) {
@@ -169,7 +200,10 @@ tasks that wait for them.\n{}",
                 if state == NodeState::Working {
                     working += 1;
                 }
-                let payload = state.payload(&plan, &node, worker.as_deref());
+                let mut payload = state.payload(&plan, &node, worker.as_deref());
+                if let Some(conflict) = combine.as_ref().and_then(Combine::conflict) {
+                    payload["conflict"] = conflict;
+                }
                 self.record(&task.id, Some(turn), "plan.node", payload)?;
                 let view = &mut plans[p].nodes[i];
                 view.task = worker;
@@ -191,16 +225,14 @@ tasks that wait for them.\n{}",
                 Some(worker) => self.events_of(worker)?,
                 None => Vec::new(),
             };
-            let base = events
-                .iter()
-                .find(|e| e.kind == "task.created")
-                .and_then(|e| e.payload["base"].as_str());
+            // `task.created.base`, unless a rebase moved it since.
+            let base = crate::harness::rebase::task_base(&events);
             let last = events
                 .iter()
                 .rev()
-                .filter(|e| e.kind == "checkpoint.created")
+                .filter(|e| e.kind == "checkpoint.created" || e.kind == "task.rebased")
                 .find_map(|e| e.payload["commit"].as_str());
-            let change = match (base, last) {
+            let change = match (base.as_deref(), last) {
                 (Some(base), Some(last)) if base != last => format!("`git diff {base} {last}`"),
                 _ => "no change".to_owned(),
             };

@@ -11,6 +11,8 @@ struct Call {
 
 #[derive(Default)]
 pub struct Response {
+    /// The provider's name in errors (`OpenRouter`, a declarative instance's label).
+    name: String,
     text: String,
     reasoning: String,
     details: BTreeMap<u64, Value>,
@@ -20,18 +22,26 @@ pub struct Response {
 }
 
 impl Response {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
     pub fn chunk(&mut self, chunk: Value) -> Result<Vec<EngineStep>, EngineError> {
         if chunk.get("error").is_some() {
-            return Err(EngineError(
-                "OpenRouter a interrompu la génération (erreur du fournisseur)".into(),
-            ));
+            return Err(EngineError(format!(
+                "{} a interrompu la génération (erreur du fournisseur)",
+                self.name
+            )));
         }
         if let Some(usage) = chunk.get("usage").filter(|v| !v.is_null()) {
             self.usage = Some(usage.clone());
         }
         let choices = chunk["choices"]
             .as_array()
-            .ok_or_else(|| EngineError("flux OpenRouter sans choices".into()))?;
+            .ok_or_else(|| EngineError(format!("flux {} sans choices", self.name)))?;
         let Some(choice) = choices.first() else {
             return Ok(Vec::new());
         };
@@ -43,7 +53,7 @@ impl Response {
             for call in calls {
                 let index = call["index"]
                     .as_u64()
-                    .ok_or_else(|| EngineError("outil OpenRouter sans index".into()))?;
+                    .ok_or_else(|| EngineError(format!("outil {} sans index", self.name)))?;
                 let entry = self.calls.entry(index).or_default();
                 if let Some(id) = call["id"].as_str() {
                     entry.id.push_str(id);
@@ -62,7 +72,7 @@ impl Response {
                 let entry = self.details.entry(index).or_insert_with(|| json!({}));
                 let fields = detail
                     .as_object()
-                    .ok_or_else(|| EngineError("raisonnement OpenRouter illisible".into()))?;
+                    .ok_or_else(|| EngineError(format!("raisonnement {} illisible", self.name)))?;
                 for (key, value) in fields {
                     if ["text", "data", "summary"].contains(&key.as_str()) {
                         let text = value.as_str().ok_or_else(|| {
@@ -102,10 +112,11 @@ impl Response {
         let finish = self
             .finish
             .as_deref()
-            .ok_or_else(|| EngineError("réponse OpenRouter sans motif de fin".into()))?;
+            .ok_or_else(|| EngineError(format!("réponse {} sans motif de fin", self.name)))?;
         if !["stop", "tool_calls"].contains(&finish) {
             return Err(EngineError(format!(
-                "OpenRouter a arrêté la réponse : {finish}"
+                "{} a arrêté la réponse : {finish}",
+                self.name
             )));
         }
         if (finish == "tool_calls") != !self.calls.is_empty() {
@@ -113,6 +124,7 @@ impl Response {
                 "fin de réponse incompatible avec les appels d’outils".into(),
             ));
         }
+        let name = self.name;
         let mut calls = Vec::new();
         let mut pending = VecDeque::new();
         let mut ids = HashSet::new();
@@ -121,17 +133,17 @@ impl Response {
                 || !ids.insert(call.id.clone())
                 || !capabilities.offers(&call.name)
             {
-                return Err(EngineError(
-                    "appel d’outil OpenRouter inconnu ou identifiant dupliqué".into(),
-                ));
+                return Err(EngineError(format!(
+                    "appel d’outil {name} inconnu ou identifiant dupliqué"
+                )));
             }
             let input: Value = serde_json::from_str(&call.arguments).map_err(|_| {
-                EngineError("arguments d’outil OpenRouter incomplets ou invalides".into())
+                EngineError(format!("arguments d’outil {name} incomplets ou invalides"))
             })?;
             if !input.is_object() {
-                return Err(EngineError(
-                    "arguments d’outil OpenRouter non structurés".into(),
-                ));
+                return Err(EngineError(format!(
+                    "arguments d’outil {name} non structurés"
+                )));
             }
             calls.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}}));
             pending.push_back(EngineStep::UseTool {
@@ -192,31 +204,31 @@ mod tests {
     }
     #[test]
     fn fragmented_tool_calls_are_validated_before_any_execution() {
-        let mut response = Response::default();
+        let mut response = Response::new("OpenRouter");
         response.chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"run_code","arguments":"{\"code\":"}}]}}]})).unwrap();
         response.chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"1+1\"}"}}]},"finish_reason":"tool_calls"}]})).unwrap();
         let result = response.finish(caps(), "x/model").unwrap();
         assert!(
             matches!(&result.pending[0],EngineStep::UseTool {name,input,..} if name=="run_code" && input["code"]=="1+1")
         );
-        let mut bad = Response::default();
+        let mut bad = Response::new("OpenRouter");
         bad.chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"exec","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})).unwrap();
         assert!(bad.finish(caps(), "x").is_err());
     }
     #[test]
     fn usage_only_chunks_count_cache_separately_and_truncation_is_an_error() {
-        let mut response = Response::default();
+        let mut response = Response::new("OpenRouter");
         response
             .chunk(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
             .unwrap();
         response.chunk(json!({"choices":[],"usage":{"prompt_tokens":20,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens":4}})).unwrap();
         let usage = response.finish(caps(), "x").unwrap().usage.unwrap();
         assert_eq!((usage.input, usage.cache_read, usage.output), (15, 5, 4));
-        assert!(Response::default().finish(caps(), "x").is_err());
+        assert!(Response::new("OpenRouter").finish(caps(), "x").is_err());
     }
     #[test]
     fn reasoning_and_content_in_one_chunk_are_kept_with_tool_continuations() {
-        let mut response = Response::default();
+        let mut response = Response::new("OpenRouter");
         let steps=response.chunk(json!({"choices":[{"delta":{"content":"answer","reasoning":"thinking","reasoning_details":[{"index":0,"type":"reasoning.text","text":"first "}]}}]})).unwrap();
         assert_eq!(steps.len(), 2);
         response.chunk(json!({"choices":[{"delta":{"reasoning_details":[{"index":0,"text":"second"}]},"finish_reason":"stop"}]})).unwrap();

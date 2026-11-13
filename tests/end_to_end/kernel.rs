@@ -76,6 +76,7 @@ pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
         interrupt_grace: Duration::from_millis(500),
         startup_timeout: Duration::from_secs(15),
         limits: kernel::KernelLimits::NONE,
+        helpers: Vec::new(),
     };
     Sandbox {
         _dir: dir,

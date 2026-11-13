@@ -5,7 +5,7 @@
 use super::grants::Grant;
 use super::{Harness, HarnessError};
 use crate::permissions::{
-    Card, Decision, PermissionMode, PermissionRequest, RequestKind, Rule, Scope,
+    Card, Decision, Evaluation, PermissionMode, PermissionRequest, RequestKind, Rule, Scope,
 };
 use crate::taint::TaintSource;
 use serde_json::{json, Value};
@@ -25,7 +25,8 @@ impl Harness {
         request: PermissionRequest,
     ) -> Result<Decision, HarnessError> {
         let grouping = Some(request.key());
-        let exit = crate::taint::is_exit(&request);
+        // A method behind a flag that is off is no exit: it does not exist.
+        let exit = crate::taint::is_exit(&request) && !self.unknown_host_method(&request);
         self.authorize_grouped(task_id, turn, mode, taint, request, grouping, exit)
     }
 
@@ -47,7 +48,16 @@ impl Harness {
     ) -> Result<Decision, HarnessError> {
         let key = request.key();
         let tainted = !taint.is_empty() && exit;
-        let evaluation = crate::taint::guard(exit, self.config.policy.evaluate(&request), taint);
+        let evaluation = if self.unknown_host_method(&request) {
+            // Refused as the policy refuses a method it does not know, word for word.
+            Evaluation {
+                rule: Rule::Deny,
+                reason: Some(format!("unknown host method: {}", request.name)),
+                groupable: false,
+            }
+        } else {
+            crate::taint::guard(exit, self.config.policy.evaluate(&request), taint)
+        };
         let mut evaluation = mode.apply(&request, evaluation);
         evaluation.groupable &= grouping.is_some();
         let grouping = grouping.unwrap_or_else(|| key.clone());
@@ -102,6 +112,7 @@ impl Harness {
                     input: card_input,
                     groupable: evaluation.groupable,
                     taint: label.clone(),
+                    secret_request: self.secret_request(&request),
                 };
                 // The card is on disk before anyone can answer it.
                 self.record(
@@ -161,6 +172,17 @@ impl Harness {
     }
 }
 
+impl Harness {
+    /// A host method whose module is off on this machine: the policy gets it as a method
+    /// it does not know, so a flag that is off leaves the refusal and its journal as they
+    /// were before the method existed (`secret.call` without `secrets.broker`).
+    pub(super) fn unknown_host_method(&self, request: &PermissionRequest) -> bool {
+        request.kind == RequestKind::HostCall
+            && request.name == super::secret_broker::METHOD
+            && !self.config.flags.on(crate::flags::Flag::SecretsBroker)
+    }
+}
+
 /// `taint` in a decision about an exit of a tainted task, `nativeExit` in one
 /// about a native action that may leave the machine; absent otherwise.
 fn marked(mut payload: Value, label: &Option<String>, native_exit: bool) -> Value {
@@ -205,6 +227,15 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             "Appeler l'outil MCP {} du serveur {}",
             input.get("tool").and_then(Value::as_str).unwrap_or("?"),
             input.get("server").and_then(Value::as_str).unwrap_or("?")
+        ),
+        (RequestKind::HostCall, "secret.call") => format!(
+            "Appeler {} {} sous l'identité {}",
+            input
+                .get("http_method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET"),
+            input.get("url").and_then(Value::as_str).unwrap_or("?"),
+            input.get("identity").and_then(Value::as_str).unwrap_or("?")
         ),
         _ => format!("{name} demandé"),
     }

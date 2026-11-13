@@ -101,7 +101,7 @@ impl TurnHandler<'_> {
         }
     }
 
-    fn use_values(&self) {
+    pub(super) fn use_values(&self) {
         let values = Arc::clone(self.secrets.values());
         self.harness.use_secret_values(&self.task_id, values);
     }
@@ -244,6 +244,13 @@ impl TurnHandler<'_> {
                     journal: Some(journal),
                 })
             }
+            super::secret_broker::METHOD => {
+                let (value, journal) = self.secret_call(params)?;
+                Ok(Reply {
+                    value,
+                    journal: Some(journal),
+                })
+            }
             _ => Err(format!("unknown host method: {method}")),
         }
     }
@@ -341,6 +348,23 @@ impl ExecHandler for TurnHandler<'_> {
         }
         for hit in self.secrets.values().find_in_value(&seen) {
             self.taint(TaintSource::masked("host.call", Some(method), &hit));
+        }
+        // A service call that cannot go is refused before its card. With the flag off
+        // the policy refuses it as an unknown method, as before the broker existed.
+        if method == super::secret_broker::METHOD
+            && self
+                .harness
+                .config
+                .flags
+                .on(crate::flags::Flag::SecretsBroker)
+        {
+            if let Err(error) = self.secret_precheck(params) {
+                let payload = json!({ "method": method, "ok": false, "error": error });
+                if !self.record("host.result", payload) {
+                    return Err("journal unavailable: result not recorded".into());
+                }
+                return Err(error);
+            }
         }
         let request = PermissionRequest {
             kind: RequestKind::HostCall,

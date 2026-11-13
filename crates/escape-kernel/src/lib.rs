@@ -88,7 +88,13 @@ pub struct KernelConfig {
     pub startup_timeout: Duration,
     /// Memory of the kernel and its processes, CPU time of a cell (DEV-ESC-87).
     pub limits: KernelLimits,
+    /// Optional `escape` helpers, sent in the init frame: [`HELPER_SERVICE`] adds
+    /// `escape.service`. Empty: the `escape` object every kernel always had.
+    pub helpers: Vec<String>,
 }
+
+/// `escape.service(...)`, the secret broker's helper (flag `secrets.broker`).
+pub const HELPER_SERVICE: &str = "service";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

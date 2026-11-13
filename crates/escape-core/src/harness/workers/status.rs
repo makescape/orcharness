@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 /// Between two looks at the workers of a `wait`.
 const POLL: Duration = Duration::from_millis(250);
 
+/// How a `wait` ends when the user interrupted the coordinator, during it or before.
+const INTERRUPTED: &str = "Interrupted by the user.";
+
 /// What a worker is doing, in the words of the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
@@ -91,6 +94,17 @@ pub fn worker_status(record: &WorkerRecord, events: &[Event], state: &WorkerStat
             .to_owned()))),
         _ => None,
     });
+    // Cut from outside (`reason: interrupted`): the worker did not get to its end.
+    let cut = events
+        .iter()
+        .rev()
+        .find(|e| {
+            matches!(
+                e.kind.as_str(),
+                "turn.started" | "turn.finished" | "turn.failed"
+            )
+        })
+        .is_some_and(|e| e.kind == "turn.failed" && e.payload["reason"] == "interrupted");
     let step = match state {
         WorkerState::Working => match (pending_card(events), queued(events)) {
             (Some(request), _) => WorkerStep::WaitingForUser { request },
@@ -105,7 +119,7 @@ pub fn worker_status(record: &WorkerRecord, events: &[Event], state: &WorkerStat
             error: error.clone(),
         },
         WorkerState::Closed => WorkerStep::Closed {
-            finished: matches!(ended, Some(Some(_))),
+            finished: matches!(ended, Some(Some(_))) && !cut,
         },
     };
     WorkerStatus {
@@ -191,8 +205,15 @@ impl Harness {
     ) -> Result<(String, Vec<TaintSource>), Refusal> {
         let wait: Wait = serde_json::from_value(input.clone())
             .map_err(|e| Refusal::Model(format!("wait: invalid input: {e}")))?;
+        // The user interrupted this turn before this call (between two tools, where
+        // nothing ran to interrupt): its workers were stopped then. Nothing of the plan
+        // starts, nothing is waited for, and the model is told, as inside a `wait`.
+        let interrupted = task.turn_control.interrupted();
         // The plan moves on first: its next tasks may start now.
-        let mut plans = self.advance_plans(task, turn, tool_id)?;
+        let mut plans = match interrupted {
+            true => self.plans_of(&task.id)?,
+            false => self.advance_plans(task, turn, tool_id)?,
+        };
         let planned = !plans.is_empty();
         let all = self.workers_of(&task.id)?;
         if all.is_empty() && plans.is_empty() {
@@ -205,20 +226,25 @@ impl Harness {
             Some(names) => {
                 let mut chosen = Vec::new();
                 for name in names {
-                    match all.iter().find(|w| &w.task == name) {
-                        Some(record) => chosen.push(record.clone()),
-                        None => {
-                            let known: Vec<&str> = all.iter().map(|w| w.task.as_str()).collect();
-                            return Err(Refusal::Model(format!(
-                                "wait: {name} is not a worker of this session; they are: {}",
-                                known.join(", ")
-                            )));
-                        }
+                    // A task id, or the id of the plan node the worker was started for.
+                    let record =
+                        super::named::named("wait", name, &all, &plans).map_err(Refusal::Model)?;
+                    if !chosen.iter().any(|c: &WorkerRecord| c.task == record.task) {
+                        chosen.push(record.clone());
                     }
                 }
                 Some(chosen)
             }
         };
+        if interrupted {
+            let source = task.workers.clone().expect("checked by the turn");
+            let records = chosen.unwrap_or(all);
+            let statuses = self.worker_statuses(&records, source.as_ref())?;
+            let mut text: Vec<String> = statuses.iter().map(WorkerStatus::line).collect();
+            text.extend(plans.iter().map(crate::harness::PlanView::lines));
+            text.push(INTERRUPTED.to_owned());
+            return Ok((text.join("\n"), Vec::new()));
+        }
         let limit = Duration::from_secs(
             wait.timeout
                 .unwrap_or(MAX_WAIT_SECS)
@@ -272,7 +298,7 @@ impl Harness {
                 break (statuses, None);
             }
             if task.agents_stop.load(Ordering::SeqCst) {
-                break (statuses, Some("Interrupted by the user."));
+                break (statuses, Some(INTERRUPTED));
             }
             if started.elapsed() >= limit {
                 break (

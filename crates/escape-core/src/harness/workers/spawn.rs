@@ -37,6 +37,9 @@ differ from the above, they win.";
 pub(in crate::harness) struct Launch {
     engine: String,
     choice: ModelChoice,
+    /// The choice is the coordinator's own model or effort ([`Task::inherited_model`]),
+    /// journaled as `modelInherited`.
+    inherited: bool,
     notes: String,
     /// The declared agent's profile, for `worker.spawned`; `None` for a bare engine.
     profile: Option<Value>,
@@ -48,6 +51,8 @@ pub(in crate::harness) struct Launch {
 pub(in crate::harness) struct PlanSlot<'a> {
     pub plan: &'a str,
     pub node: &'a str,
+    /// A node that combines (flag `plan.combine`): what its worker starts from.
+    pub combine: Option<&'a crate::harness::plan::combine::Combine>,
 }
 
 /// A worker started, or found again for its node after a stop in the middle of its start.
@@ -135,6 +140,15 @@ impl Harness {
                 )
                 .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?,
         };
+        // A combining node: its files start from `base` with its dependencies' changes.
+        let combined = match slot.and_then(|s| s.combine) {
+            Some(combine) => Some(
+                combine
+                    .build(&task.worktree, &base, &task.id)
+                    .map_err(Refusal::Model)?,
+            ),
+            None => None,
+        };
         let identity = source
             .account(&launch.engine)
             .and_then(|account| {
@@ -150,10 +164,20 @@ impl Harness {
             worker["plan"] = json!(slot.plan);
             worker["node"] = json!(slot.node);
         }
+        if let Some(combined) = &combined {
+            worker["combine"] = combined.journal.clone();
+        }
         // Its folder in the repository, as the coordinator's: the same rules apply.
         let folder = session_folder(task);
         let mut worker_task = self
-            .create_in_worktree(&folder, &id, &base, task.mode, identity, Some(worker))
+            .create_in_worktree(
+                &folder,
+                &id,
+                (&base, combined.as_ref().map(|c| c.commit.as_str())),
+                task.mode,
+                identity,
+                Some(worker),
+            )
             .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?;
         // A budget of its own, with the coordinator's limits: what it spends is its own.
         self.set_budget(&mut worker_task, task.spend.budget().clone())?;
@@ -164,15 +188,28 @@ impl Harness {
             };
             self.taint_from_start(&mut worker_task, coordinator)?;
         }
+        // The changes it starts with may carry what their workers saw.
+        for tainted in slot.and_then(|s| s.combine).map_or(&[][..], |c| &c.tainted) {
+            let source = TaintSource::Worker {
+                task: tainted.clone(),
+            };
+            self.taint_from_start(&mut worker_task, source)?;
+        }
         let base = worker_task.worktree.base.clone();
         let mut spawned = json!({
             "toolId": tool_id, "task": id, "title": title, "engine": launch.engine,
             "model": launch.choice.model, "effort": launch.choice.effort,
             "agent": launch.profile, "base": base, "mode": task.mode, "prompt": spawn.prompt,
         });
+        if launch.inherited {
+            spawned["modelInherited"] = json!(true);
+        }
         if let Some(slot) = slot {
             spawned["plan"] = json!(slot.plan);
             spawned["node"] = json!(slot.node);
+        }
+        if let Some(combined) = combined {
+            spawned["combine"] = combined.journal;
         }
         self.record(&task.id, Some(turn), "worker.spawned", spawned)?;
         let start = WorkerStart {
@@ -224,21 +261,19 @@ impl Harness {
                 "spawn_task: the task {id} exists already and is not this worker"
             )));
         }
-        let base = created.payload["base"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        // `task.created.base`, unless a rebase moved it since.
+        let base = crate::harness::rebase::task_base(&events).unwrap_or_default();
         let engine = worker["engine"].as_str().unwrap_or_default().to_owned();
-        self.record(
-            &task.id,
-            Some(turn),
-            "worker.spawned",
-            json!({
-                "toolId": tool_id, "task": id, "title": worker["title"], "engine": engine,
-                "base": base, "mode": created.payload["permissionMode"],
-                "plan": slot.plan, "node": slot.node, "recovered": true,
-            }),
-        )?;
+        let mut spawned = json!({
+            "toolId": tool_id, "task": id, "title": worker["title"], "engine": engine,
+            "base": base, "mode": created.payload["permissionMode"],
+            "plan": slot.plan, "node": slot.node, "recovered": true,
+        });
+        // What it combined, as its creation journaled it: never combined again.
+        if !worker["combine"].is_null() {
+            spawned["combine"] = worker["combine"].clone();
+        }
+        self.record(&task.id, Some(turn), "worker.spawned", spawned)?;
         Ok(Some(Started {
             id: id.to_owned(),
             engine,
@@ -270,7 +305,8 @@ pub(in crate::harness) fn one_line(title: &str) -> String {
 }
 
 /// The engine, model and instructions of a worker: a declared agent allowed to write,
-/// a bare engine, or the coordinator's own engine.
+/// a bare engine, or the coordinator's own engine. Without a model of its own, a worker
+/// on the coordinator's engine runs on the coordinator's model and effort.
 pub(in crate::harness) fn launch(
     task: &Task,
     source: &dyn WorkerSource,
@@ -293,12 +329,20 @@ kernel of this session, so no worker of it starts from here; the engines are: {}
     let Some(name) = &spawn.agent else {
         let engine = spawn.engine.clone().unwrap_or_else(|| source.home_engine());
         check(&engine)?;
+        let (choice, inherited) = match &spawn.model {
+            Some(model) => (
+                ModelChoice {
+                    model: Some(model.clone()),
+                    ..ModelChoice::default()
+                },
+                false,
+            ),
+            None => inherit(task, &engine, source),
+        };
         return Ok(Launch {
             engine,
-            choice: ModelChoice {
-                model: spawn.model.clone(),
-                ..ModelChoice::default()
-            },
+            choice,
+            inherited,
             notes: WORKER_NOTE.to_owned(),
             profile: None,
         });
@@ -334,16 +378,23 @@ outside the isolated kernel of this session, so no worker of it starts from here
         ));
     }
     check(&agent.runs_on.engine)?;
-    let choice = match &spawn.model {
-        Some(model) => ModelChoice {
-            model: Some(model.clone()),
-            ..ModelChoice::default()
-        },
-        None => ModelChoice {
-            model: agent.runs_on.model.clone(),
-            effort: agent.runs_on.effort.clone(),
-            fast: None,
-        },
+    let (choice, inherited) = match &spawn.model {
+        Some(model) => (
+            ModelChoice {
+                model: Some(model.clone()),
+                ..ModelChoice::default()
+            },
+            false,
+        ),
+        None if agent.runs_on.inherit => inherit(task, &agent.runs_on.engine, source),
+        None => (
+            ModelChoice {
+                model: agent.runs_on.model.clone(),
+                effort: agent.runs_on.effort.clone(),
+                fast: None,
+            },
+            false,
+        ),
     };
     let mut notes = format!(
         "{WORKER_NOTE}\n\n{}",
@@ -357,9 +408,18 @@ outside the isolated kernel of this session, so no worker of it starts from here
     Ok(Launch {
         engine: agent.runs_on.engine.clone(),
         choice,
+        inherited,
         notes,
         profile: Some(profile),
     })
+}
+
+/// The coordinator's model and effort for a worker on `engine` that names none, and
+/// whether anything was taken from it.
+fn inherit(task: &Task, engine: &str, source: &dyn WorkerSource) -> (ModelChoice, bool) {
+    let choice = task.inherited_model(engine, &source.home_engine());
+    let inherited = choice != ModelChoice::default();
+    (choice, inherited)
 }
 
 /// A commit the model names: git resolves it in the repository (`--end-of-options`),

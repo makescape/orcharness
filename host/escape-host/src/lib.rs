@@ -22,6 +22,8 @@
 //! - [`trust`]: the user's trust in what a project declares, read and revoked from « Réglages »
 //! - [`mcp`]: the machine's and its projects' MCP servers, for « Réglages → MCP »
 //! - [`places`]: how many turns of each engine run at once, for « Exécution et file »
+//! - [`schedules`]: ordinary tasks started at the times of `schedules.json` (flag `schedules`)
+//! - [`secret_identities`]: the values of the secret broker's identities, in the machine's vault
 //! - [`api`]: the DTOs and input checks of that surface
 //! - [`rpc`]: the same surface as JSON lines, for `escape-server` and `escaped`
 //! - [`daemon`]: those daemons, their socket, gate and clients (DEV-ESC-46)
@@ -56,16 +58,21 @@ pub mod engine_restart;
 pub mod engine_setup;
 pub mod engines;
 pub mod explorer;
+pub mod fallback;
 pub mod files;
 pub mod hub;
 pub mod install;
 pub mod maintenance;
 pub mod mcp;
 pub mod model_catalog;
+pub mod modules;
 pub mod places;
 pub mod programs;
 pub mod providers;
+pub mod rebase;
 pub mod rpc;
+pub mod schedules;
+pub mod secret_identities;
 pub mod session;
 pub mod trust;
 pub mod workers;
@@ -137,6 +144,10 @@ impl HarnessHost {
             eprintln!("[escape] {error}");
         }
         config.max_agents = limits.applied().clone();
+        // The identities' credentials of the secret broker, in the instances' vault.
+        config.secret_store = Some(Arc::new(secret_identities::VaultStore(
+            providers::vault::Vault::for_machine(&data_dir),
+        )));
         let harness =
             Harness::open(config, approver.clone(), hub.clone()).map_err(|e| e.to_string())?;
         // The back office reads the journal through it. Without it the app works the same;

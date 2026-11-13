@@ -10,7 +10,7 @@ use crate::providers::{self, InstanceId};
 use crate::workers::HostWorkers;
 use escape_core::engine::NO_GIT_NOTE;
 use escape_core::flags::Flags;
-use escape_core::harness::{CheckpointRestored, Identity};
+use escape_core::harness::{CheckpointRestored, Identity, Rebased};
 use escape_core::permissions::PermissionMode;
 use escape_core::{Harness, Task};
 use escape_kernel::Interrupter;
@@ -23,10 +23,15 @@ mod review;
 /// What the folder of a task came back to, or why it did not.
 pub type Restored = Result<CheckpointRestored, String>;
 
+/// What a rebase on the project's current commit did, or why it did not.
+pub type Rebase = Result<Rebased, String>;
+
 enum Command {
     Turn(Turn),
     /// Back to a checkpoint between two turns: the thread owns the task (DEV-ESC-81).
     Restore(String, Sender<Restored>),
+    /// Replayed on the project's current commit between two turns (`changes.rebase`).
+    Rebase(bool, Sender<Rebase>),
     Close,
 }
 
@@ -100,6 +105,8 @@ struct Shared {
     interrupter: Mutex<Option<Interrupter>>,
     /// Stops the sub-agents of the task, if any run.
     agents_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// Tells the running turn that the user interrupted, or ends it.
+    turn_control: Mutex<Option<escape_core::harness::TurnControl>>,
     hub: Arc<Hub>,
 }
 
@@ -151,6 +158,7 @@ impl Session {
             }),
             interrupter: Mutex::default(),
             agents_stop: Mutex::default(),
+            turn_control: Mutex::default(),
             hub,
         });
         let (commands, inbox) = mpsc::channel();
@@ -190,7 +198,8 @@ impl Session {
             .map_err(|_| "la tâche est terminée".to_string())
     }
 
-    /// Stops the running cell and sub-agents, if any. The engine's turn itself goes on.
+    /// Stops the running cell and sub-agents, if any. The engine's turn itself goes on,
+    /// knowing the user interrupted: it starts no worker and waits for none any more.
     pub fn interrupt(&self) -> bool {
         if let Some(stop) = &*self
             .shared
@@ -200,6 +209,9 @@ impl Session {
         {
             stop.store(true, Ordering::SeqCst);
         }
+        if let Some(control) = &*self.turn_control() {
+            control.interrupt();
+        }
         let interrupter = self
             .shared
             .interrupter
@@ -207,6 +219,21 @@ impl Session {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         interrupter.is_some_and(|i| i.interrupt())
+    }
+
+    /// Ends the running turn at its next step, before its engine does: for a session
+    /// stopped from outside, whose model would otherwise run its interrupted cell again.
+    pub fn stop_turn(&self, reason: &str) {
+        if let Some(control) = &*self.turn_control() {
+            control.stop(reason);
+        }
+    }
+
+    fn turn_control(&self) -> MutexGuard<'_, Option<escape_core::harness::TurnControl>> {
+        self.shared
+            .turn_control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Whether a Python process runs for this task right now.
@@ -229,6 +256,16 @@ impl Session {
         let (answer, answered) = mpsc::channel();
         self.commands
             .send(Command::Restore(checkpoint.to_owned(), answer))
+            .map_err(|_| "la tâche est terminée".to_string())?;
+        Ok(answered)
+    }
+
+    /// Replays the change on the project's current commit once the thread picks it up,
+    /// between two turns, as [`Self::restore`] does.
+    pub fn rebase(&self, with_conflicts: bool) -> Result<Receiver<Rebase>, String> {
+        let (answer, answered) = mpsc::channel();
+        self.commands
+            .send(Command::Rebase(with_conflicts, answer))
             .map_err(|_| "la tâche est terminée".to_string())?;
         Ok(answered)
     }
@@ -370,6 +407,10 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
         )));
     }
     *shared.agents_stop.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.agents_stop());
+    *shared
+        .turn_control
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(task.turn_control());
     // A worker, or a task without a worktree, never gets the worker tools.
     let workers = spec
         .workers
@@ -425,6 +466,13 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
                 let _ = answer.send(restored);
                 continue;
             }
+            Ok(Command::Rebase(with_conflicts, answer)) => {
+                let rebased = harness
+                    .rebase_checkpoint(&mut task, with_conflicts)
+                    .map_err(|e| e.to_string());
+                let _ = answer.send(rebased);
+                continue;
+            }
             Ok(Command::Close) | Err(_) => break,
         };
         shared.set(TaskState::Running, None);
@@ -447,7 +495,9 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
             .and_then(|()| review::configure(harness, &task, &mut turn))
             .and_then(|()| engine.ready(harness, &mut task).map(drop))
             .and_then(|()| match turn.model.take() {
-                Some(choice) => engine.set_model(&choice),
+                // Kept by the task too: its workers and sub-agents on this engine
+                // run on the same model and effort unless they name another.
+                Some(choice) => engine.set_model(&choice).map(|()| task.set_model(&choice)),
                 None => Ok(()),
             });
         // The journal already holds `turn.failed`; the task stays usable.
@@ -506,6 +556,7 @@ mod tests {
             }),
             interrupter: Mutex::default(),
             agents_stop: Mutex::default(),
+            turn_control: Mutex::default(),
             hub: Arc::new(Hub::default()),
         };
         guarded(&shared, || panic!("boom"));

@@ -15,6 +15,7 @@ import base64
 import importlib.machinery
 import io
 import json
+import json as _json_module
 import os
 import queue
 import signal
@@ -355,6 +356,53 @@ class SkillResult(dict):
         return "\n".join(out)
 
     __repr__ = __str__
+
+
+# `escape.service`: set on `Host` only when the task has the helper (init `helpers`).
+def _service(self, identity, url, method="GET", headers=None, body=None, json=None):
+    """Call an https:// service as `identity`, an identity the user declared on this
+    machine: the harness adds its credential to the request, and this code never sees
+    it. Only the identity's declared hosts are reachable, redirects are not followed,
+    and each call waits for a human's approval. `json` sends a JSON body. Returns a
+    ServiceResponse (`.status`, `.headers`, `.text`, `.json()`)."""
+    headers = {str(k): str(v) for k, v in (headers or {}).items()}
+    if json is not None:
+        if body is not None:
+            raise HostError("give `body` or `json`, not both")
+        body = _json_module.dumps(json)
+        if not any(k.lower() == "content-type" for k in headers):
+            headers["Content-Type"] = "application/json"
+    if isinstance(body, (bytes, bytearray)):
+        body = bytes(body).decode("utf-8")
+    params = {"identity": str(identity), "url": str(url), "http_method": str(method),
+              "headers": headers, "body": None if body is None else str(body)}
+    return ServiceResponse(self.call("secret.call", **params))
+
+
+class ServiceResponse(dict):
+    """Answer of escape.service: `status`, `headers` (lower-case names), `text`."""
+
+    @property
+    def status(self):
+        return self.get("status")
+
+    @property
+    def ok(self):
+        return 200 <= (self.get("status") or 0) < 300
+
+    @property
+    def headers(self):
+        return self.get("headers") or {}
+
+    @property
+    def text(self):
+        return self.get("text") or ""
+
+    def json(self):
+        return _json_module.loads(self.text)
+
+    def __str__(self):
+        return f'{self.get("identity")} {self.status}\n{self.text}'
 
 
 class McpResult(dict):
@@ -747,6 +795,8 @@ def main():
     # container the environment is cleared, so there is none.
     extra = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
     sys.path[1:1] = [entry for entry in extra if entry not in sys.path]
+    if "service" in (init.get("helpers") or ()):
+        Host.service = _service
     host = Host()
     _prepare_images(host)
     namespace = {"__name__": "__main__", "escape": host, "HostError": HostError}

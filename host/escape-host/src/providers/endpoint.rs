@@ -49,6 +49,17 @@ pub(super) fn of(
     engine: EngineChoice,
     instance: &Instance,
 ) -> Result<Option<&'static ApiEndpoint>, String> {
+    // The declarative driver sends to the instance's own HTTPS address, checked by
+    // `super::declarative::check`, never to one of these endpoints.
+    if super::declarative::is(engine) {
+        return match instance.endpoint {
+            None => Ok(None),
+            Some(_) => Err(
+                "instance déclarative : pas de point d’accès d’escape (endpoint), son adresse est baseUrl"
+                    .into(),
+            ),
+        };
+    }
     if instance.base_url.is_some() {
         return Err("adresse d’API refusée : escape n’envoie qu’aux adresses qu’il connaît".into());
     }
@@ -113,6 +124,8 @@ mod tests {
             legacy_account: None,
             endpoint,
             base_url: None,
+            protocol: None,
+            models: None,
         }
     }
 

@@ -21,6 +21,11 @@ pub struct PlanNode {
     pub engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Flag `plan.combine`: its worker starts with the changes of the nodes it comes
+    /// after applied ([`super::combine`]). Journaled only when set: a plan without it
+    /// reads as it always did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub combine: bool,
 }
 
 /// The nodes, tidied (titles on one line, each dependency once), when they make a
@@ -75,6 +80,12 @@ pub fn check(nodes: Vec<PlanNode>, room: usize) -> Result<Vec<PlanNode>, String>
             if !after.contains(&dep) {
                 after.push(dep);
             }
+        }
+        if node.combine && after.is_empty() {
+            return Err(format!(
+                "plan_tasks: the task `{}` sets `combine` but comes after no task: there is nothing to combine",
+                node.id
+            ));
         }
         node.after = after;
         node.title = node.title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -141,6 +152,7 @@ pub(super) fn node(id: &str, after: &[&str]) -> PlanNode {
         agent: None,
         engine: None,
         model: None,
+        combine: false,
     }
 }
 
@@ -173,5 +185,12 @@ mod tests {
         let mut empty = node("a", &[]);
         empty.prompt = " ".into();
         assert!(refused(vec![empty], 8).contains("needs a `title` and a `prompt`"));
+        let mut alone = node("b", &[]);
+        alone.combine = true;
+        let alone = refused(vec![node("a", &[]), alone], 8);
+        assert!(
+            alone.contains("`b` sets `combine` but comes after no task"),
+            "{alone}"
+        );
     }
 }

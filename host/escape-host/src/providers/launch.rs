@@ -52,7 +52,7 @@ impl Bound {
         // Under the engine's own names: Claude Code reads OpenRouter's key as its token.
         let api = match self.entry.auth {
             AuthMethod::ApiKey => {
-                let engine = EngineChoice::parse(&self.entry.driver)?;
+                let engine = EngineChoice::parse_on(&self.entry.driver, data_dir)?;
                 super::endpoint::of(engine, &self.entry)?
             }
             _ => None,
@@ -242,6 +242,10 @@ impl HarnessHost {
         instance: &InstanceId,
     ) -> Result<crate::accounts::AccountView, String> {
         let engine = EngineChoice::of_provider(provider)
+            .or_else(|| {
+                let ready = self.ready_ref().ok()?;
+                EngineChoice::of_provider_on(provider, &ready.data_dir)
+            })
             .ok_or_else(|| format!("fournisseur inconnu : {provider}"))?;
         let data_dir = self.ready_ref()?.data_dir.clone();
         let entry = {

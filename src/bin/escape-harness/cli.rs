@@ -39,6 +39,10 @@ pub struct Options {
     /// Turns that run at once per engine (registry id), the others in line.
     pub max_agents: BTreeMap<String, usize>,
     pub in_place: bool,
+    /// `task rebase --with-conflicts`: conflicts are laid out in the task's folder.
+    pub with_conflicts: bool,
+    /// `task publish --allow-tainted`: the human read the diff of a tainted task.
+    pub allow_tainted: bool,
     /// `--workers`: the coordinating task of `run`, `usecase` and `bench` gets
     /// `spawn_task`, `plan_tasks`, `wait` and `result` (benchmark enablement, off by default).
     pub workers: bool,
@@ -78,6 +82,9 @@ pub struct Options {
     pub mcp: Vec<ServerSpec>,
     pub since: Option<String>,
     pub task: Option<String>,
+    /// `task publish`: the branch is `escape/<branch>`, and the commit message.
+    pub branch: Option<String>,
+    pub message: Option<String>,
     pub json: bool,
     pub socket: Option<PathBuf>,
     pub after: Option<i64>,
@@ -98,6 +105,8 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         };
         match arg.as_str() {
             "--yes" => options.yes = true,
+            "--with-conflicts" => options.with_conflicts = true,
+            "--allow-tainted" => options.allow_tainted = true,
             "--grant" => {
                 let text = value("--grant")?;
                 options.grant = Some(
@@ -118,6 +127,8 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             }
             "--since" => options.since = Some(value("--since")?),
             "--task" => options.task = Some(value("--task")?),
+            "--branch" => options.branch = Some(value("--branch")?),
+            "--message" => options.message = Some(value("--message")?),
             "--json" => options.json = true,
             "--socket" => options.socket = Some(value("--socket")?.into()),
             "--after" => {

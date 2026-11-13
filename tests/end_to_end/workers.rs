@@ -79,6 +79,7 @@ impl Approver for Gate {
 struct Run {
     state: Arc<Mutex<WorkerState>>,
     interrupter: Interrupter,
+    control: escape_harness::harness::TurnControl,
     stop: Arc<AtomicBool>,
 }
 
@@ -167,6 +168,7 @@ impl WorkerSource for Workers {
         let run = Run {
             state: Arc::clone(&state),
             interrupter: task.interrupter(),
+            control: task.turn_control(),
             stop: Arc::clone(&stop),
         };
         self.runs.lock().unwrap().insert(task.id.clone(), run);
@@ -200,6 +202,9 @@ impl WorkerSource for Workers {
     fn stop(&self, task_id: &str) {
         self.gate.deny_task(task_id);
         if let Some(run) = self.runs.lock().unwrap().get(task_id) {
+            // As the host does: the turn ends where it stands, then its cell is cut.
+            run.control
+                .stop("la session qui a lancé ce travailleur a été arrêtée");
             run.interrupter.interrupt();
             run.stop.store(true, Ordering::SeqCst);
         }
@@ -722,5 +727,260 @@ fn a_kernel_coordinator_starts_no_native_worker() {
     assert!(kinds(&at.harness, "coord-native", "worker.spawned").is_empty());
     assert!(at.workers.started.lock().unwrap().is_empty());
     assert!(!at.data.join("worktrees/coord-native-w1").exists());
+    at.harness.close_task(task).unwrap();
+}
+
+/// Without a model of its own, a worker on the coordinator's engine runs on the
+/// coordinator's model and effort, never its fast tier; on another engine it keeps that
+/// engine's defaults, and a model the call names wins.
+#[test]
+fn a_worker_inherits_the_coordinator_model_on_its_engine_only() {
+    use escape_harness::engine::ModelChoice;
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "coord-m");
+    task.set_model(&ModelChoice {
+        model: Some("claude-fable-5-2".into()),
+        effort: Some("medium".into()),
+        fast: Some("fast".into()),
+    });
+    let spawn = |id: &str, extra: Value| {
+        let mut input = json!({ "title": id, "prompt": write(&format!("{id}.txt"), "x\n") });
+        for (key, value) in extra.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        tool(id, "spawn_task", input)
+    };
+    let mut engine = ScriptedEngine::new(vec![
+        spawn("same", json!({})),
+        spawn("named", json!({ "model": "claude-haiku-5-5" })),
+        spawn("other", json!({ "engine": "elsewhere" })),
+        tool("wait", "wait", json!({})),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Répartis", &mut engine)
+        .unwrap();
+    let spawned = kinds(&at.harness, "coord-m", "worker.spawned");
+    let ran_on = |title: &str| {
+        let p = spawned.iter().find(|p| p["title"] == title).unwrap();
+        (
+            p["model"].as_str().map(str::to_owned),
+            p["effort"].as_str().map(str::to_owned),
+            p["modelInherited"] == true,
+        )
+    };
+    assert_eq!(
+        ran_on("same"),
+        (
+            Some("claude-fable-5-2".to_owned()),
+            Some("medium".to_owned()),
+            true
+        )
+    );
+    assert_eq!(
+        ran_on("named"),
+        (Some("claude-haiku-5-5".to_owned()), None, false)
+    );
+    assert_eq!(ran_on("other"), (None, None, false));
+    // What the host was asked to start them on.
+    let started = at.workers.started.lock().unwrap();
+    let same = started
+        .iter()
+        .find(|s| s.choice.model.as_deref() == Some("claude-fable-5-2"))
+        .unwrap();
+    assert_eq!(
+        (same.choice.effort.as_deref(), same.choice.fast.clone()),
+        (Some("medium"), None)
+    );
+}
+
+/// A worker stopped by its coordinator ends its turn where it stands: the engine is
+/// not given its interrupted cell back, so it neither runs it again nor goes on to
+/// finish its change.
+#[test]
+fn a_stopped_worker_ends_its_turn_and_runs_nothing_more() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "coord-s");
+    // A cell before, a long one to be stopped in, and one after that must never run.
+    let cells = format!(
+        "{}|import time\nfor _ in range(1200): time.sleep(0.05)|{}",
+        write("avant.txt", "x\n"),
+        write("apres.txt", "y\n")
+    );
+    let mut engine = ScriptedEngine::new(vec![tool(
+        "spawn",
+        "spawn_task",
+        json!({ "title": "Long", "prompt": cells }),
+    )]);
+    at.harness
+        .run_turn(&mut task, "Lance", &mut engine)
+        .unwrap();
+    eventually("the worker's long cell", || {
+        kinds(&at.harness, "coord-s-w1", "kernel.exec").len() == 2
+    });
+    let stopped = at
+        .harness
+        .stop_workers("coord-s", at.workers.as_ref(), "interrompu")
+        .unwrap();
+    assert_eq!(stopped, ["coord-s-w1"]);
+    eventually("worker closed", || {
+        at.workers.state("coord-s-w1") == WorkerState::Closed
+    });
+    let worktree = at.data.join("worktrees/coord-s-w1");
+    assert!(worktree.join("avant.txt").exists());
+    assert!(
+        !worktree.join("apres.txt").exists(),
+        "the cell after the interrupted one ran"
+    );
+    assert_eq!(kinds(&at.harness, "coord-s-w1", "kernel.exec").len(), 2);
+    // The turn is cut, said as an interruption, and checkpointed where it stood.
+    let failed = kinds(&at.harness, "coord-s-w1", "turn.failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["reason"], "interrupted");
+    assert!(
+        failed[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("tour arrêté avant sa fin"),
+        "{failed:?}"
+    );
+    assert!(kinds(&at.harness, "coord-s-w1", "turn.finished").is_empty());
+    assert_eq!(
+        kinds(&at.harness, "coord-s-w1", "checkpoint.created").len(),
+        1
+    );
+    // Its coordinator reads it as stopped before its end, not as done.
+    let mut engine = ScriptedEngine::new(vec![tool("wait", "wait", json!({ "timeout": 5 }))]);
+    at.harness
+        .run_turn(&mut task, "Où en est-il ?", &mut engine)
+        .unwrap();
+    let waited = answer(&at.harness, "coord-s", "wait");
+    assert!(
+        waited.contains("stopped before the end of its turn"),
+        "{waited}"
+    );
+    at.harness.close_task(task).unwrap();
+}
+
+/// A scripted coordinator the user interrupts between two of its tool calls: `act`
+/// runs when the engine is asked for its step number `at`, as the window's button would.
+struct InterruptedBetween {
+    inner: ScriptedEngine,
+    at: usize,
+    asked: usize,
+    act: Box<dyn FnMut() + Send>,
+}
+
+impl Engine for InterruptedBetween {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.inner.start_turn(consigne)
+    }
+
+    fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if self.asked == self.at {
+            (self.act)();
+        }
+        self.asked += 1;
+        self.inner.next(last)
+    }
+}
+
+/// An interruption pressed between `spawn_task` and `wait`, where no cell runs and no
+/// wait is in progress, is remembered until the turn ends: the wait answers at once
+/// that the user interrupted, and no other worker starts. The next turn is free again.
+#[test]
+fn an_interruption_between_two_tools_holds_until_the_turn_ends() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "coord-i");
+    let sleeper = "import time\nfor _ in range(1200): time.sleep(0.05)";
+    let spawn = |id: &str| tool(id, "spawn_task", json!({ "title": id, "prompt": sleeper }));
+    let (harness, workers, control) = (
+        Arc::clone(&at.harness),
+        Arc::clone(&at.workers),
+        task.turn_control(),
+    );
+    let mut engine = InterruptedBetween {
+        inner: ScriptedEngine::new(vec![
+            spawn("first"),
+            tool("wait", "wait", json!({ "timeout": 120 })),
+            spawn("second"),
+            tool("read", "result", json!({ "task": "coord-i-w1" })),
+        ]),
+        // Asked for its second step: `spawn_task` answered, `wait` not requested yet.
+        at: 1,
+        asked: 0,
+        act: Box::new(move || {
+            // What the host does on Interrompre: the turn is told, its workers stop.
+            control.interrupt();
+            harness
+                .stop_workers("coord-i", workers.as_ref(), "interrompu")
+                .unwrap();
+        }),
+    };
+    let started = Instant::now();
+    at.harness
+        .run_turn(&mut task, "Lance", &mut engine)
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "the wait did not end at once"
+    );
+    let waited = answer(&at.harness, "coord-i", "wait");
+    assert!(waited.contains("coord-i-w1"), "{waited}");
+    assert!(waited.ends_with("Interrupted by the user."), "{waited}");
+    let refused = answer(&at.harness, "coord-i", "second");
+    assert!(
+        refused.contains("the user interrupted this turn"),
+        "{refused}"
+    );
+    assert_eq!(kinds(&at.harness, "coord-i", "worker.spawned").len(), 1);
+    assert!(answer(&at.harness, "coord-i", "read").starts_with("Worker coord-i-w1"));
+    eventually("worker closed", || {
+        at.workers.state("coord-i-w1") == WorkerState::Closed
+    });
+
+    // A new message is a new turn: the interruption of the last one does not count.
+    let mut engine = ScriptedEngine::new(vec![tool(
+        "third",
+        "spawn_task",
+        json!({ "title": "third", "prompt": write("t.txt", "t\n") }),
+    )]);
+    at.harness
+        .run_turn(&mut task, "Relance", &mut engine)
+        .unwrap();
+    assert!(answer(&at.harness, "coord-i", "third").contains("started"));
+    eventually("third done", || {
+        at.workers.state("coord-i-w2") == WorkerState::Idle
+    });
+    at.harness.close_task(task).unwrap();
+}
+
+/// Stopped before its first turn began, a worker asks nothing of its engine: the
+/// stop holds for the session, it is not forgotten when the turn starts.
+#[test]
+fn a_task_stopped_before_its_turn_runs_nothing_of_it() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "coord-b");
+    task.turn_control().stop("arrêtée avant de commencer");
+    let mut engine = ScriptedEngine::new(vec![tool(
+        "cell",
+        "run_code",
+        json!({ "code": write("jamais.txt", "x\n") }),
+    )]);
+    let error = at
+        .harness
+        .run_turn(&mut task, "Écris", &mut engine)
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("interrupted"));
+    assert!(error.to_string().contains("arrêtée avant de commencer"));
+    assert!(kinds(&at.harness, "coord-b", "tool.requested").is_empty());
+    assert!(!task.worktree.path.join("jamais.txt").exists());
+    assert_eq!(
+        kinds(&at.harness, "coord-b", "turn.failed")[0]["reason"],
+        "interrupted"
+    );
     at.harness.close_task(task).unwrap();
 }

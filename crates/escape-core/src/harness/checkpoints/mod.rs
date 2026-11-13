@@ -75,7 +75,7 @@ fn known(events: &[Event]) -> Vec<Known> {
         match event.kind.as_str() {
             "task.created" => add(p["base"].as_str(), Some(0), event.seq),
             "checkpoint.created" => add(p["commit"].as_str(), event.turn, event.seq),
-            "checkpoint.restored" => {
+            "checkpoint.restored" | "task.rebased" => {
                 add(p["backup"].as_str(), None, event.seq);
                 add(p["commit"].as_str(), None, event.seq);
             }

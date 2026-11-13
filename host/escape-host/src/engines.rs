@@ -12,6 +12,7 @@ mod isolation;
 mod openrouter;
 
 pub use isolation::Isolation;
+pub(crate) use openrouter::{compatible as compatible_engine, Target as ApiTarget};
 
 pub(crate) use acp::config as acp_config;
 #[cfg(all(test, unix))]
@@ -432,6 +433,11 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     engines
 });
 
+/// The OpenAI-compatible driver of the declarative instances (`providers::declarative`):
+/// parsed by id like an entry, but out of [`ENGINES`], so that nothing lists, offers or
+/// counts it unless `providers.declarative` is on.
+pub(crate) static DECLARATIVE: LazyLock<Entry> = LazyLock::new(openrouter::compatible_entry);
+
 /// The ids of [`ENGINES`]; `delegate` and `spawn_task` offer those of
 /// [`EngineChoice::agent_engines`].
 pub(crate) static ENGINE_IDS: LazyLock<Vec<&'static str>> =
@@ -585,6 +591,25 @@ impl EngineChoice {
             .map(Self)
     }
 
+    /// [`Self::parse`], plus the declarative driver while `providers.declarative` is on
+    /// on this machine (read now): off, the name is refused exactly as before it existed.
+    pub(crate) fn parse_on(name: &str, data_dir: &Path) -> Result<Self, String> {
+        if name == DECLARATIVE.id && crate::providers::declarative::flag_on(data_dir).is_ok() {
+            return Ok(Self(&DECLARATIVE));
+        }
+        Self::parse(name)
+    }
+
+    /// [`Self::of_provider`], plus the declarative driver while its flag is on.
+    pub(crate) fn of_provider_on(provider: &str, data_dir: &Path) -> Option<Self> {
+        if provider == DECLARATIVE.provider
+            && crate::providers::declarative::flag_on(data_dir).is_ok()
+        {
+            return Some(Self(&DECLARATIVE));
+        }
+        Self::of_provider(provider)
+    }
+
     /// The ACP agent it is, when its entry says how escape sets it up (OpenCode):
     /// install, connections of its providers. Refused for any other engine.
     pub fn agent_setup(self) -> Result<&'static escape_engine_acp::AcpAgent, String> {
@@ -614,6 +639,11 @@ impl EngineChoice {
     /// What its provider instances may be.
     pub(crate) fn instances(self) -> &'static InstanceSpec {
         &self.0.instances
+    }
+
+    /// The OpenAI-compatible driver of the declarative instances, out of [`Self::all`].
+    pub(crate) fn declarative() -> Self {
+        Self(&DECLARATIVE)
     }
 
     /// Every engine of the registry, in its order.
@@ -877,7 +907,7 @@ impl AgentSource for Agents {
     }
 
     fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {
-        let choice = EngineChoice::parse(engine)?;
+        let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
         let mut catalogs = self.catalogs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(models) = catalogs.get(choice.id()) {
             return Ok(models.clone());
@@ -894,7 +924,7 @@ impl AgentSource for Agents {
         notes: &str,
         rules: Option<&str>,
     ) -> Result<Box<dyn Engine>, String> {
-        let choice = EngineChoice::parse(engine)?;
+        let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
         // `delegate` refuses it first, saying why; never started all the same.
         if !self.engine.agent_engines().contains(&choice.id()) {
             return Err(format!(
@@ -910,11 +940,13 @@ impl AgentSource for Agents {
             notes.to_owned()
         });
         let identity = self.identity_for(choice)?;
+        // A sub-agent's kernel has no `escape.service`: its instructions say none.
+        let flags = self.flags.without(escape_core::flags::Flag::SecretsBroker);
         connect(
             choice,
             &identity,
             &self.data_dir,
-            &self.flags,
+            &flags,
             worktree,
             notes,
             rules.map(str::to_owned),

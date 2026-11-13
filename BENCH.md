@@ -16,6 +16,57 @@ keep the names used at the time, which are still accepted by `--engine` and `--e
 | `claude-bypass` | `claude@bypass` |
 | `cursor` | `cursor@natif` |
 
+## Native Claude Code versus kernel + Agent SDK, review policies: campaigns v4 and v5 (12/11/2026)
+
+Protocol v4, fixed before the campaign, Opus 5.5 **medium**, Claude Code 2.1.322, Agent SDK 0.3.318, Codex 0.167.1
+(`gpt-6.1-sol` as reviewer), six short Python cases (`bug`, `ventes`, `inventory`, and three hard ones written to make
+a plausible answer fail: `ledger`, `slots`, `quota`), three repetitions, five configurations: **90/90 runs passed,
+90 journal audits clean**. v5 adds one arm run right after with the same harness, bridge and fixtures: `sdk-only`,
+the configuration the app ships (`claude.sdk` on, `runtime.context` off), 18 more runs, **108/108** in all.
+Equivalent API cost, auxiliary calls included; not quota consumption or a subscription bill.
+
+| Configuration | Passed | Reviews | Corrections | Total cost USD | Cost vs native | Total duration vs native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native Claude Code | 18/18 | 0 | 0 | 3.8873 | reference | reference |
+| SDK + context (`sdk`) | 18/18 | 0 | 0 | 2.4103 | −38.0 % | −4.4 % |
+| SDK alone (`sdk-only`, v5) | 18/18 | 0 | 0 | 2.3399 | −39.8 % | −7.2 % |
+| Opus review at every turn | 18/18 | 27 | 6 | 6.9997 | +80.1 % | +86.6 % |
+| Codex review at every turn | 18/18 | 31 | 10 | 4.6035 | +18.4 % | +101.6 % |
+| Codex review on failure | 18/18 | 0 | 0 | 2.3598 | −39.3 % | −6.0 % |
+
+### Reading
+
+- **The saving comes from the SDK and the kernel's tools, not from `runtime.context`**: SDK alone −39.8 %, SDK +
+  context −38.0 %, at equal success. v3 measured −49.4 % on three shorter cases.
+- **Review on failure never reviewed**: the visible tests always passed, so Codex was never called (0 reviewer
+  session) and its 18 endings are `unverified`. Its cost is the SDK's.
+- **Systematic review costs without a measured gain**: Codex +18.4 % and twice the duration (15 `verified`, 3
+  `corrections_exhausted` on results the hidden oracle accepted); Opus +80.1 % (16 `verified`, 2 `needs_human`).
+  With the same number of successes as the SDK alone, neither meets "more successes than `sdk`".
+- **Subscription quota** (v5): the weekly window of the CLI's account read 29 % before and 30 % after the 18
+  `sdk-only` runs (2.34 USD equivalent), with the operator's own session on the same account: between 0 and 2 points,
+  too coarse to compare configurations.
+
+### What these campaigns do not show
+
+- **Ceiling effect**: all 108 runs pass, the three hard cases included. No review policy can show a success it
+  gained on this corpus: the campaigns measure cost at equal success, not whether a review is useful. Concluding on
+  that needs cases the native arm passes between 30 and 70 % of the time; none exists yet.
+- **Manual review is deduced, not measured**: about 0.07 USD per Codex review, corrections included, from
+  `codex-always` ((4.6035 − 2.4103) / 31). A review asked with the app's button was never run end to end.
+- **Long sessions are not measured**: every case is one or two turns, so what `runtime.context` brings to
+  compaction and resume, and what a review costs late in a long session, are unknown.
+- Three repetitions, one interactive development machine, uncontrolled cache. Reviewers' objections go beyond what
+  the oracles test (`corrections_exhausted`, `needs_human` on accepted runs): real defects outside the oracle or
+  noise, the campaigns cannot tell.
+
+Reports, data and protocol are in the `escape` desktop repository, where this bench lives since the split:
+`bench/native-comparison/results/2026-11-12-opus-medium-v4.md` and `-v5.md` (with their `.json`: hashes of the
+executables, fixtures and review configurations), `bench/native-comparison/README.md`, `protocol.json`. Their
+`rawData` fields name `/tmp/escape-v4-campaign` and `/tmp/escape-v5-sdk-only`; the raw runs were kept as
+`bench-raw-v4-campaign.tar.gz` and `bench-raw-v5-sdk-only.tar.gz` when `/tmp` was cleaned (13/11/2026). Campaign
+cost: 20.26 USD equivalent for v4 (pilot about 5 USD), 2.34 USD for v5.
+
 ## Agent SDK versus native Claude Code ×3, Opus medium (09/11/2026)
 
 Protocol v3, same Opus 5.5 **medium**, CLI 2.1.319, SDK 0.3.318, same account,
@@ -1278,6 +1329,12 @@ add `codex@escape` to `--engines` (ChatGPT quota). Earlier journals retain `mcp_
 - **Variance measured only on the home cases** (`Home benchmark ×5`, 07/11/2026); `pidlock`, `pnl` and `pnl-long`
   remain at 3 to 10 runs, `codemode` and `subagent` at one.
 - **Only one model** and one reasoning effort.
+- **Whether a review is useful** (v4 and v5, 12/11/2026): the native-comparison corpus is at its ceiling, every
+  configuration passes every case. It needs cases the native arm passes between 30 and 70 % of the time before any
+  review policy can be judged on success; until then only its cost is known.
+- **A manual review's cost** is deduced from `codex-always` (about 0.07 USD), never measured from the app's button.
+- **Long sessions**: no case goes past two turns, so context management, compaction, resume and a late review are
+  not measured.
 - **`sandbox` reformulated, not yet replayed in a campaign**: the ordinary instruction (DEV-ESC-93) no longer triggers Opus 5.5's
   `cyber` classifier in 5 runs per engine, but no home benchmark campaign has played it yet
   alongside the other three cases; and the leak in 1 of 5 native Claude Code runs (Bash command approved once,

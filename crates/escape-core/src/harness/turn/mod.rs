@@ -41,6 +41,8 @@ impl Harness {
         self.refresh_secrets(task, super::secrets::Look::Walk)?;
         task.turn += 1;
         let turn = task.turn;
+        // An interruption of an earlier turn does not count for this one.
+        task.turn_control.reset();
         let mut started = json!({ "consigne": consigne, "engine": engine.name() });
         // Their names only, never a value (DEV-ESC-97).
         let withheld = engine.withheld_env();
@@ -119,6 +121,11 @@ impl Harness {
         consigne: &str,
         engine: &mut dyn Engine,
     ) -> Result<TurnSummary, HarnessError> {
+        // Stopped before it began (a worker stopped right after its spawn): the engine
+        // is not even given the message.
+        if let Some(reason) = task.turn_control.stopped() {
+            return Err(HarnessError::Stopped(reason));
+        }
         self.start_runtime_turn(task, consigne, engine)?;
         let (mut executed, mut denied, mut messages) = (0, 0, Vec::new());
         let mut last = None;
@@ -129,8 +136,23 @@ impl Harness {
             task.runtime.verify && engine.supports_runtime() && !engine.uses_native_tools();
         let mut review = ReviewLoop::default();
         while stopped.is_none() {
+            // Stopped from outside: the result of the last tool is not given to the
+            // engine, which would go on from it (an interrupted cell run again).
+            if let Some(reason) = task.turn_control.stopped() {
+                stopped = Some(HarnessError::Stopped(reason));
+                break;
+            }
             let step = engine.next(last.take())?;
             self.save_runtime(task, engine, false)?;
+            // Asked while the engine was thinking: what it wants next is not run.
+            let acts = matches!(
+                step,
+                EngineStep::UseTool { .. } | EngineStep::NativePermission { .. }
+            );
+            if let Some(reason) = task.turn_control.stopped().filter(|_| acts) {
+                stopped = Some(HarnessError::Stopped(reason));
+                break;
+            }
             match step {
                 EngineStep::Done => {
                     if !verify {

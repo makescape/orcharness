@@ -11,6 +11,8 @@
 //! - [`task`]: a task from its worktree and kernel to its closing
 //! - [`delete`]: a task deleted by the user, from its data to its journal
 //! - [`checkpoints`]: back to a checkpoint, or a new task forked from one
+//! - [`rebase`]: a task's change replayed on the project's current commit (`changes.rebase`)
+//! - [`publish`]: a task's change pushed as one commit on a new branch (flag `changes.publish`)
 //! - [`turn`]: one turn, the engine loop and its checkpoint
 //! - [`authorize`]: policy, cards and decisions, all journaled
 //! - [`grants`]: answers that cover a request for the turn or the task
@@ -52,11 +54,14 @@ pub mod placement;
 mod places;
 #[cfg(feature = "orchestration")]
 mod plan;
+mod publish;
 mod python;
+mod rebase;
 mod resume;
 mod rules;
 mod runtime;
 mod search;
+mod secret_broker;
 mod secret_watch;
 mod secrets;
 mod sink;
@@ -86,7 +91,9 @@ pub use places::{EnginePlaces, QueuedTurn};
 pub use plan::{
     recap_line, replay as replay_plans, worker_node_state, NodeState, NodeView, PlanNode, PlanView,
 };
+pub use publish::{GhProgram, PublishRequest, PublishTools, Published, PullRequest, SecretScan};
 pub use python::{KernelPython, PythonEnvOutcome, PythonSource};
+pub use rebase::{moves_base, task_base, unresolved_rebase, Bases, Conflicted, Rebased};
 pub use resume::{recap, restart_recap, Reopened};
 pub use rules::{
     read_user, user_rules_path, Origin, RuleFile, Rules, RulesError, Skipped, UserRules,
@@ -96,11 +103,15 @@ pub use runtime::{
     runtime_session_key, CompletionStatus, ReviewConfig, ReviewTrigger, Reviewer, RuntimeOptions,
     VerificationCheck,
 };
+pub use secret_broker::{
+    reference as secret_identity_reference, Identities as SecretIdentities, SecretStore,
+    FILE as SECRET_IDENTITIES_FILE,
+};
 pub use sink::{EventSink, NullSink};
 pub use skills::{
     is_skill_path, user_skills_path, Skill, SkillOrigin, SkillWarning, Skills, SKILLS_LIMIT,
 };
-pub use task::{folder_history, written_by_a_task, Identity, Task, Written};
+pub use task::{folder_history, written_by_a_task, Identity, Task, TurnControl, Written};
 pub use trust::{
     project_of, Declaration, DeclarationKind, Declarations, ProjectTrust, Settled,
     SkippedDeclaration, TrustRecord, TrustState,

@@ -31,4 +31,7 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The secret broker's tests: a local TLS server under a certificate authority of their own.
+rcgen.workspace = true
+rustls.workspace = true
 tempfile.workspace = true

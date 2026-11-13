@@ -145,6 +145,26 @@ pub const METHODS: &[Method] = &[
     // Places of the engines of the machine; writing a limit frees places (DEV-ESC-45).
     reads("harness_engine_places"),
     works("harness_set_engine_limit"),
+    // The experimental modules (phase 2 of the module roadmap, 13/11/2026). A flag is
+    // kept in `flags.json` and applied when the harness next opens.
+    reads("harness_flags"),
+    works("harness_flag_set"),
+    // Each module's settings file of the data directory, read and replaced whole.
+    reads("harness_quota_fallbacks"),
+    works("harness_quota_fallbacks_save"),
+    reads("harness_schedules"),
+    works("harness_schedules_save"),
+    reads("harness_secret_identities"),
+    works("harness_secret_identities_save"),
+    // A value goes to the machine's vault and is never read back.
+    works("harness_secret_value_set"),
+    works("harness_secret_value_remove"),
+    // An instance of the OpenAI-compatible driver (`providers.declarative`).
+    works("harness_provider_endpoint_add"),
+    // A task's change pushed as one commit on a new branch, or replayed on the project's
+    // current commit: human-initiated, never during a turn.
+    works("harness_publish_changes"),
+    works("harness_rebase_task"),
 ];
 
 /// The method an older window names by `name`, and that former name.
@@ -252,6 +272,16 @@ mod tests {
             "harness_mcp_enable",
             "harness_mcp_probe",
             "harness_set_engine_limit",
+            // The modules (13/11/2026): everything of them that writes.
+            "harness_flag_set",
+            "harness_quota_fallbacks_save",
+            "harness_schedules_save",
+            "harness_secret_identities_save",
+            "harness_secret_value_set",
+            "harness_secret_value_remove",
+            "harness_provider_endpoint_add",
+            "harness_publish_changes",
+            "harness_rebase_task",
         ]
         .into();
         let derived: BTreeSet<&str> = STARTS_WORK.iter().copied().collect();

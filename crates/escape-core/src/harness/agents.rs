@@ -23,6 +23,7 @@ use escape_protocol::Stream;
 use escape_search::WorktreeSearch;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -98,6 +99,9 @@ impl AgentSpec {
 struct Launch {
     engine: String,
     choice: ModelChoice,
+    /// The choice is the session's own model or effort ([`Task::inherited_model`]),
+    /// journaled as `modelInherited`.
+    inherited: bool,
     notes: String,
     context: Option<String>,
     /// What `escape.skill` may load.
@@ -313,13 +317,31 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
         .agent
         .as_deref()
         .and_then(|n| task.declared_agents.find(n));
+    // The session's own engine: a sub-agent on it without a model of its own runs on
+    // the session's model and effort.
+    let home = task.agents.as_ref().map(|source| source.home_engine());
+    let inherit = |engine: &str| {
+        let choice = home.map_or_else(ModelChoice::default, |h| task.inherited_model(engine, h));
+        let inherited = choice != ModelChoice::default();
+        (choice, inherited)
+    };
+    let named = |model: &String| {
+        let choice = ModelChoice {
+            model: Some(model.clone()),
+            ..ModelChoice::default()
+        };
+        (choice, false)
+    };
     let Some(agent) = declared else {
+        let engine = spec.engine.clone().unwrap_or_default();
+        let (choice, inherited) = match &spec.model {
+            Some(model) => named(model),
+            None => inherit(&engine),
+        };
         return Launch {
-            engine: spec.engine.clone().unwrap_or_default(),
-            choice: ModelChoice {
-                model: spec.model.clone(),
-                ..ModelChoice::default()
-            },
+            engine,
+            choice,
+            inherited,
             notes: AGENT_NOTE.to_owned(),
             context: task.agent_context(&task.skills),
             skills: task.skills.clone(),
@@ -330,16 +352,17 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
         Some(names) => task.skills.subset(names),
         None => task.skills.clone(),
     };
-    let choice = match &spec.model {
-        Some(model) => ModelChoice {
-            model: Some(model.clone()),
-            ..ModelChoice::default()
-        },
-        None => ModelChoice {
-            model: agent.runs_on.model.clone(),
-            effort: agent.runs_on.effort.clone(),
-            fast: None,
-        },
+    let (choice, inherited) = match &spec.model {
+        Some(model) => named(model),
+        None if agent.runs_on.inherit => inherit(&agent.runs_on.engine),
+        None => (
+            ModelChoice {
+                model: agent.runs_on.model.clone(),
+                effort: agent.runs_on.effort.clone(),
+                fast: None,
+            },
+            false,
+        ),
     };
     let mut notes = format!(
         "{AGENT_NOTE}\n\n{}",
@@ -355,6 +378,7 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
     Launch {
         engine: agent.runs_on.engine.clone(),
         choice,
+        inherited,
         notes,
         context: task.agent_context(&skills),
         skills,
@@ -393,6 +417,9 @@ impl Run<'_> {
         if let Some(effort) = &launch.choice.effort {
             started["effort"] = json!(effort);
         }
+        if launch.inherited {
+            started["modelInherited"] = json!(true);
+        }
         if let Some(profile) = &launch.profile {
             started["agent"] = profile.clone();
         }
@@ -424,9 +451,15 @@ impl Run<'_> {
     fn kernel_config(&self, id: &str) -> KernelConfig {
         let mut config = self.kernel.clone();
         config.task_id = id.to_owned();
-        config.scratch_dir = self.scratch.join("agents").join(id).join("home");
+        config.scratch_dir = self
+            .scratch
+            .join("agents")
+            .join(home_segment(id))
+            .join("home");
         config.sandboxed = true;
         config.read_only = true;
+        // A sub-agent sends nothing out: no service call.
+        config.helpers.clear();
         config
     }
 
@@ -634,9 +667,71 @@ impl ExecHandler for AgentHandler<'_> {
     }
 }
 
+/// Longest kept part of an agent id in its directory name: room for the digest, far under any file name limit.
+const HOME_SEGMENT_MAX: usize = 48;
+
+/// The directory name of a sub-agent's home. Its id comes from the engine's tool call id, so it is outside data: kept
+/// as is only when it is plain (`[A-Za-z0-9._-]`, no leading dot, short); otherwise its plain characters, then a digest
+/// of the whole id so two ids never share a home. A quote, a slash or `..` never reaches the path, nor the sandbox
+/// profile, which refuses such paths.
+fn home_segment(id: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    if !id.is_empty()
+        && !id.starts_with('.')
+        && id.len() <= HOME_SEGMENT_MAX
+        && id.chars().all(plain)
+    {
+        return id.to_owned();
+    }
+    let kept: String = id
+        .chars()
+        .map(|c| if plain(c) { c } else { '_' })
+        .take(HOME_SEGMENT_MAX)
+        .collect();
+    let digest: String = Sha256::digest(id.as_bytes())[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{}-{digest}", kept.trim_start_matches('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sub_agent_home_is_named_by_plain_characters_only() {
+        assert_eq!(home_segment("toolu_01ABC-2"), "toolu_01ABC-2");
+        let quoted = home_segment("mcp-\"sdk-2\"-1");
+        assert!(quoted.starts_with("mcp-_sdk-2_-1-"), "{quoted}");
+        for id in [
+            "mcp-\"sdk-2\"-1",
+            "../../etc-0",
+            "..",
+            ".hidden",
+            "a/b",
+            "",
+            &"x".repeat(300),
+        ] {
+            let segment = home_segment(id);
+            assert!(
+                !segment.is_empty() && !segment.starts_with('.'),
+                "{id:?} -> {segment:?}"
+            );
+            assert!(
+                segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
+                "{id:?} -> {segment:?}"
+            );
+            assert!(
+                segment.len() <= HOME_SEGMENT_MAX + 13,
+                "{id:?} -> {segment:?}"
+            );
+        }
+        // Two ids that differ only by an unsafe character never share a home.
+        assert_ne!(home_segment("mcp-\"a\"-1"), home_segment("mcp-'a'-1"));
+    }
     use crate::engine::render_result;
 
     /// A kernel-isolated session's source: `native` acts outside its kernel.

@@ -1,6 +1,6 @@
 //! Sum only journaled cost increments. Cumulative task totals would count earlier
 //! turns again and include work outside the requested time window.
-use crate::engines::ENGINES;
+use crate::engines::Entry;
 use escape_store::journal::Event;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -19,7 +19,10 @@ struct Turn<'a> {
     unpriced: bool,
 }
 
-pub(super) fn summarize(events: &[Event]) -> HashMap<&str, Cost> {
+pub(super) fn summarize(
+    events: &[Event],
+    engines: &[&'static Entry],
+) -> HashMap<&'static str, Cost> {
     let mut turns = HashMap::new();
     for event in events {
         let turn = turns
@@ -27,12 +30,10 @@ pub(super) fn summarize(events: &[Event]) -> HashMap<&str, Cost> {
             .or_insert_with(Turn::default);
         if event.kind == "turn.started" {
             turn.usage = true;
-            turn.provider = event.payload["engine"].as_str().and_then(|engine| {
-                ENGINES
-                    .iter()
-                    .find(|entry| engine.contains(entry.id))
-                    .map(|entry| entry.provider)
-            });
+            turn.provider = event.payload["engine"]
+                .as_str()
+                .and_then(|engine| super::owner(engines, engine))
+                .map(|entry| entry.provider);
         } else if event.kind == "budget.usage" {
             let usd = event
                 .payload
@@ -48,7 +49,7 @@ pub(super) fn summarize(events: &[Event]) -> HashMap<&str, Cost> {
                 }
                 None => turn.unpriced = true,
             }
-        } else if let Some(entry) = ENGINES
+        } else if let Some(entry) = engines
             .iter()
             .find(|entry| entry.usage.kind() == event.kind)
         {
@@ -115,7 +116,7 @@ mod tests {
                 json!({"source": "engine", "usd": 22, "added": {"usd": 0.125}}),
             ),
         ];
-        let costs = summarize(&events);
+        let costs = summarize(&events, &crate::activity::counted(&events));
         assert_eq!(costs["chatgpt"].usd, Some(0.75));
         assert!(costs["chatgpt"].complete);
         assert_eq!(costs["claude"].usd, Some(0.125));
@@ -140,7 +141,7 @@ mod tests {
                 json!({"source": "engine", "added": {"usd": null}}),
             ),
         ];
-        let costs = summarize(&events);
+        let costs = summarize(&events, &crate::activity::counted(&events));
         assert_eq!(costs["chatgpt"].usd, Some(1.0));
         assert!(!costs["chatgpt"].complete);
         assert_eq!(costs["claude"].usd, None);
@@ -159,7 +160,7 @@ mod tests {
                     json!({"source": "engine", "added": {"usd": usd}}),
                 ),
             ];
-            let costs = summarize(&events);
+            let costs = summarize(&events, &crate::activity::counted(&events));
             assert_eq!(costs["chatgpt"].complete, usd == json!(0));
             assert_eq!(costs["chatgpt"].usd, (usd == json!(0)).then_some(0.0));
         }

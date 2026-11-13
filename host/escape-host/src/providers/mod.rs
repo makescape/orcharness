@@ -8,6 +8,7 @@
 //! the same folder, imported again at every read until the window and the journal
 //! speak of instances: the old account calls stay the way to create, rename and
 //! remove them, and the book follows. Nothing is moved, nothing is erased here.
+pub(crate) mod declarative;
 pub mod endpoint;
 mod env;
 mod identity;
@@ -121,6 +122,8 @@ fn import(data_dir: &Path, book: &mut Book) -> Result<bool, String> {
                         legacy_account: Some(account.to_string()),
                         endpoint: None,
                         base_url: None,
+                        protocol: None,
+                        models: None,
                     };
                     book.put(&id, &instance)?;
                     changed = true;
@@ -164,6 +167,8 @@ fn implicit(engine: EngineChoice) -> Vec<(InstanceId, Instance)> {
         legacy_account: None,
         endpoint: None,
         base_url: None,
+        protocol: None,
+        models: None,
     };
     let mut implicit = Vec::new();
     if spec.borrowed_login {
@@ -182,7 +187,13 @@ fn implicit(engine: EngineChoice) -> Vec<(InstanceId, Instance)> {
 fn views(data_dir: &Path, book: &Book) -> Vec<InstanceView> {
     let mut views = Vec::new();
     let mut listed = std::collections::BTreeSet::new();
-    for engine in EngineChoice::all() {
+    // The declarative driver is out of the registry's list: its instances are listed
+    // under it while its flag is on. Off, they are entries of no driver of this build,
+    // listed below exactly as before the driver existed.
+    let declarative = declarative::flag_on(data_dir)
+        .is_ok()
+        .then(EngineChoice::declarative);
+    for engine in EngineChoice::all().chain(declarative) {
         let defaults = implicit(engine);
         let mut own: Vec<(InstanceId, Result<Instance, String>)> = defaults
             .iter()
@@ -241,6 +252,7 @@ fn views(data_dir: &Path, book: &Book) -> Vec<InstanceView> {
             legacy_account: instance.ok().and_then(|i| i.legacy_account),
             duplicate_of: None,
             endpoint: None,
+            base_url: None,
         });
     }
     identity::flag_views(data_dir, &mut views);
@@ -269,6 +281,7 @@ fn view(
                 legacy_account: None,
                 duplicate_of: None,
                 endpoint: None,
+                base_url: None,
             }
         }
     };
@@ -277,6 +290,10 @@ fn view(
         .ok()
         .flatten()
         .map(|api| api.endpoint);
+    // Only the declarative driver reads an address of its entry; shown as written.
+    let base_url = declarative::is(engine)
+        .then(|| instance.base_url.as_ref()?.as_str().map(str::to_owned))
+        .flatten();
     InstanceView {
         id,
         driver: instance.driver,
@@ -289,6 +306,7 @@ fn view(
         legacy_account: instance.legacy_account,
         duplicate_of: None,
         endpoint,
+        base_url,
     }
 }
 
@@ -300,6 +318,14 @@ fn availability(
     default: bool,
     instance: &Instance,
 ) -> Availability {
+    // A declarative instance says first that its flag is off, then what is wrong with
+    // its address, protocol or models, before its key.
+    let declarative = declarative::is(engine);
+    if declarative {
+        if let Err(reason) = declarative::flag_on(data_dir).and(declarative::check(instance)) {
+            return Availability::Unavailable(reason);
+        }
+    }
     let spec = engine.instances();
     if !spec.auth.contains(&instance.auth) {
         return Availability::Unavailable(format!(
@@ -322,8 +348,9 @@ fn availability(
     }
     match instance.home.managed_dir(data_dir) {
         Err(reason) => return Availability::Unavailable(reason),
-        // The default home is made by its first sign-in; any other by its creation.
-        Ok(Some(dir)) if !default && !dir.is_dir() => {
+        // The default home is made by its first sign-in; any other by its creation. A
+        // declarative instance is written by hand and keeps nothing in its home.
+        Ok(Some(dir)) if !default && !declarative && !dir.is_dir() => {
             return Availability::Unavailable(format!(
                 "dossier de l’instance absent : {}",
                 dir.display()

@@ -107,18 +107,37 @@ pub struct Worktree {
 impl Worktree {
     /// Creates `path` as a detached worktree of `repo` at `base` (a commit-ish).
     pub fn create(repo: &Path, path: &Path, task_id: &str, base: &str) -> Result<Self, GitError> {
+        Self::create_at(repo, path, task_id, base, None)
+    }
+
+    /// [`Self::create`], its files those of `checkout` when given: a task whose base
+    /// (what its diff, apply and restore count from) is not the tree it starts with.
+    pub fn create_at(
+        repo: &Path,
+        path: &Path,
+        task_id: &str,
+        base: &str,
+        checkout: Option<&str>,
+    ) -> Result<Self, GitError> {
         validate_task_id(task_id)?;
         let repo = resolved(git_direct(repo, ["rev-parse", "--show-toplevel"], &[])?);
-        let base = git_direct(
-            &repo,
-            [
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{base}^{{commit}}"),
-            ],
-            &[],
-        )?;
+        let commit = |name: &str| {
+            git_direct(
+                &repo,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{name}^{{commit}}"),
+                ],
+                &[],
+            )
+        };
+        let base = commit(base)?;
+        let checkout = match checkout {
+            Some(name) => commit(name)?,
+            None => base.clone(),
+        };
         git_direct(
             &repo,
             [
@@ -126,7 +145,7 @@ impl Worktree {
                 "add".as_ref(),
                 "--detach".as_ref(),
                 path.as_os_str(),
-                base.as_ref(),
+                checkout.as_ref(),
             ],
             &[],
         )?;

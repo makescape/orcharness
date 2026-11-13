@@ -70,6 +70,22 @@ pub struct Card {
     /// is asked on its own (`contexte contaminé par `.env``, [`crate::taint`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taint: Option<String>,
+    /// On a card of `secret.call` whose identity has no value yet: the card also asks
+    /// the human for it ([`SecretRequest`]). Absent on every other card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_request: Option<SecretRequest>,
+}
+
+/// A service call under an identity whose value the machine's vault does not hold. The
+/// human may give it on the card: their window keeps it in the vault
+/// (`harness_secret_value_set`), then allows. The value never passes through the card,
+/// its answer or the journal; allowed without one, the call is refused to the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretRequest {
+    pub identity: String,
+    /// The hosts the identity may reach, as declared: what the value will be sent to.
+    pub hosts: Vec<String>,
 }
 
 /// How far an answer reaches: this card only, or the same request (same
@@ -208,6 +224,10 @@ impl PermissionMode {
         if self == Self::Plan && worker {
             return Evaluation::deny("plan mode is read-only: no worker starts".into());
         }
+        // A call carrying a credential keeps its own card in every mode.
+        if ALWAYS_ASKED.contains(&request.key().as_str()) {
+            return evaluation;
+        }
         // Both stay inside a sandbox: a sub-agent is read-only in every mode.
         let confined = matches!(request.key().as_str(), "tool:run_code" | "tool:delegate");
         // A worker runs in this same mode, with its own cards: Auto starts it as it runs code.
@@ -310,6 +330,7 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
 ];
 /// Allowlist: any other method is refused before reaching the policy.
 /// `mcp.call` acts on a server outside the kernel: it goes through the policy (a card by default).
+/// `secret.call` (the secret broker) sends a credential out: a card of its own, always.
 pub const HOST_METHODS: &[&str] = &[
     "env.info",
     "fs.write",
@@ -318,7 +339,12 @@ pub const HOST_METHODS: &[&str] = &[
     "mcp.call",
     "skill.load",
     "image.show",
+    "secret.call",
 ];
+
+/// Requests asked card by card in every mode, whatever a rule or grant says, unless
+/// a rule refuses them: what goes out with a credential the model never saw.
+pub const ALWAYS_ASKED: &[&str] = &["host:secret.call"];
 
 impl Default for Policy {
     fn default() -> Self {
@@ -347,6 +373,16 @@ impl Policy {
             }
             if READ_ONLY_HOST_METHODS.contains(&request.name.as_str()) {
                 return Evaluation::rule(Rule::Allow);
+            }
+            if ALWAYS_ASKED.contains(&request.key().as_str()) {
+                if self.rules.get(&request.key()) == Some(&Rule::Deny) {
+                    return Evaluation::deny(format!("refused by policy ({})", request.key()));
+                }
+                return Evaluation {
+                    rule: Rule::Ask,
+                    reason: None,
+                    groupable: false,
+                };
             }
             if request.name == "fs.write" {
                 let path = request
@@ -387,6 +423,15 @@ impl Policy {
         } else {
             self.default
         }))
+    }
+
+    /// The protected path `path` (`a/b` style, relative to the task's folder) lies
+    /// under, as [`Policy::evaluate`] matches a write.
+    pub fn protected_prefix(&self, path: &str) -> Option<&str> {
+        self.protected_paths
+            .iter()
+            .find(|prefix| starts_with_any(path, std::slice::from_ref(prefix)))
+            .map(String::as_str)
     }
 
     /// The protected paths inside `worktree`, for the profile of its sandboxed

@@ -1,6 +1,10 @@
 //! OpenRouter uses its official HTTPS API directly, without a local agent program.
+//! The same driver, on another HTTPS address, is the OpenAI-compatible driver of the
+//! declarative provider instances (`providers::declarative`, flag
+//! `providers.declarative`): [`compatible_entry`], [`compatible`].
 use super::{Connection, Driver, EngineIdentity, Entry, InstanceSpec, TokenReport};
 use crate::model_catalog::openrouter;
+use escape_core::engine::Capabilities;
 use escape_core::engine::{Engine, ModelInfo};
 use escape_core::engine_env::SecretValue;
 use std::path::Path;
@@ -8,6 +12,8 @@ use std::path::Path;
 mod direct;
 mod response;
 mod transport;
+
+pub(crate) use transport::Target;
 
 pub(super) fn entry() -> Entry {
     Entry {
@@ -66,11 +72,72 @@ fn models(identity: &EngineIdentity, data_dir: &Path) -> Result<Vec<ModelInfo>, 
 fn connect(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     let models = catalog(at.identity, at.data_dir)?;
     Ok(Box::new(direct::Direct::new(
+        direct::Service::openrouter(),
         key(at.identity)?.clone(),
         models,
         at.capabilities,
         at.rules.as_deref(),
         at.notes.as_deref(),
+    )?))
+}
+
+/// The registry entry of the OpenAI-compatible driver. Out of `ENGINES`: parsed by id,
+/// listed and offered only while `providers.declarative` is on (`providers::declarative`).
+pub(super) fn compatible_entry() -> Entry {
+    use crate::providers::declarative;
+    Entry {
+        id: declarative::DRIVER,
+        name: "Compatible OpenAI",
+        logo: declarative::DRIVER,
+        provider: declarative::DRIVER,
+        provider_name: "Point d’accès compatible OpenAI",
+        accounts: None,
+        instances: InstanceSpec {
+            home: "openai-compatible-home",
+            borrowed_login: false,
+            auth: &[crate::providers::AuthMethod::ApiKey],
+            env: &[declarative::KEY_VAR],
+            // Its address is the instance's own `baseUrl`, never one of escape's endpoints.
+            endpoints: &[],
+        },
+        mode_names: &[],
+        usage: TokenReport::PerTurn {
+            kind: "engine.openai-compatible.usage",
+            tokens: "/usage/totalTokens",
+        },
+        native: false,
+        driver: Driver::Api {
+            connect: declarative::connect,
+            models: declarative::models,
+        },
+        program: None,
+    }
+}
+
+/// The direct chat-completions engine on `target`, for a declarative instance: models
+/// are named by their own ids, its events are `openai-compatible.*`.
+pub(crate) fn compatible(
+    target: Target,
+    key: SecretValue,
+    models: Vec<openrouter::Model>,
+    capabilities: Capabilities,
+    rules: Option<&str>,
+    notes: Option<&str>,
+) -> Result<Box<dyn Engine>, String> {
+    let service = direct::Service {
+        target,
+        id: crate::providers::declarative::DRIVER,
+        engine: "escape-openai-compatible",
+        prefix: "",
+        omit_unknown_output: true,
+    };
+    Ok(Box::new(direct::Direct::new(
+        service,
+        key,
+        models,
+        capabilities,
+        rules,
+        notes,
     )?))
 }
 

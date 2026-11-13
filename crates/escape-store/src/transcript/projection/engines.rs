@@ -98,9 +98,13 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
                 .and_then(Value::as_str)
                 .unwrap_or("no category")
         ))],
-        "engine.claude.model" => {
-            vec![emit.notice(format!("model is now {}", flat_text(&p["model"])))]
-        }
+        // The engine's first answer names its model (`previous` null): not a change, so
+        // not a notice. Same rule as the analysis replay (`engine.model_changed`).
+        "engine.claude.model" if !p["previous"].is_null() => vec![emit.notice(format!(
+            "model is now {} (was {})",
+            flat_text(&p["model"]),
+            flat_text(&p["previous"])
+        ))],
         "engine.codex.error" => vec![emit.notice(flat_text(&p["error"]))],
         "engine.codex.warning" => vec![emit.notice(capped(&flat_text(&p["message"])))],
         // Only the limits that stopped or slowed the engine.
@@ -247,8 +251,24 @@ mod tests {
             "engine.codex.warning",
             json!({ "message": "Code Mode is unavailable" }),
         );
+        // The first model an engine names is no change; a later different one is.
+        add(
+            "engine.claude.model",
+            json!({ "model": "claude-sonnet-5-5", "previous": null, "parent": null }),
+        );
+        add(
+            "engine.claude.model",
+            json!({ "model": "claude-opus-5-5", "previous": "claude-sonnet-5-5", "parent": null }),
+        );
         let entries = project(&journal.task_events("t").unwrap());
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 7);
+        assert_eq!(
+            entries[6].content[0],
+            Block::Notice {
+                kind: "engine.claude.model".into(),
+                text: "model is now claude-opus-5-5 (was claude-sonnet-5-5)".into()
+            }
+        );
         assert_eq!(
             entries[4].content[0],
             Block::Notice {

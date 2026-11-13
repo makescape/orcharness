@@ -29,17 +29,10 @@ impl Harness {
         let read: Read = serde_json::from_value(input.clone())
             .map_err(|e| Refusal::Model(format!("result: invalid input: {e}")))?;
         let workers = self.workers_of(&task.id)?;
-        let Some(record) = workers.iter().find(|w| w.task == read.task) else {
-            let known: Vec<&str> = workers.iter().map(|w| w.task.as_str()).collect();
-            return Err(Refusal::Model(match known.is_empty() {
-                true => "result: no worker was started from this session".into(),
-                false => format!(
-                    "result: {} is not a worker of this session; they are: {}",
-                    read.task,
-                    known.join(", ")
-                ),
-            }));
-        };
+        // A task id, or the id of the plan node the worker was started for.
+        let plans = self.plans_of(&task.id)?;
+        let record =
+            super::named::named("result", &read.task, &workers, &plans).map_err(Refusal::Model)?;
         let events = self
             .journal
             .task_events(&record.task)
@@ -110,16 +103,15 @@ fn diff(events: &[Event]) -> String {
     let Some(created) = events.iter().find(|e| e.kind == "task.created") else {
         return "unknown: the worker is not in the journal".into();
     };
-    let (Some(repo), Some(base)) = (
-        created.payload["repo"].as_str(),
-        created.payload["base"].as_str(),
-    ) else {
+    // `task.created.base`, unless a rebase moved it since.
+    let base = crate::harness::rebase::task_base(events);
+    let (Some(repo), Some(base)) = (created.payload["repo"].as_str(), base.as_deref()) else {
         return "unknown: the worker has no repository".into();
     };
     let last = events
         .iter()
         .rev()
-        .filter(|e| e.kind == "checkpoint.created")
+        .filter(|e| e.kind == "checkpoint.created" || e.kind == "task.rebased")
         .find_map(|e| e.payload["commit"].as_str());
     let Some(last) = last.filter(|commit| *commit != base) else {
         return format!("no change from its base {base} yet");

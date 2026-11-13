@@ -4,7 +4,7 @@
 use crate::usage::TokenUsage;
 
 /// When the prices below were read, journaled with every cost (`pricesAsOf`).
-pub const PRICES_AS_OF: &str = "2026-11-08";
+pub const PRICES_AS_OF: &str = "2026-11-13";
 
 /// Dollars per million tokens. `None`: the provider bills no such tokens, or the
 /// price is not known; tokens of that kind then leave the cost unknown.
@@ -19,8 +19,9 @@ pub struct Price {
     pub output: f64,
 }
 
-/// Sources: Anthropic first-party API prices (`claude-api` reference, cached
-/// 2026-10-06; cache writes at 1.25× the input for 5 minutes and 2× for one hour,
+/// Sources: Anthropic first-party API prices (the pricing page of the Claude
+/// platform documentation, read 2026-11-13: every Claude row below, cache reads
+/// included; cache writes at 1.25× the input for 5 minutes and 2× for one hour,
 /// which the costs Claude Code journaled confirm for Opus 5.5 in `BENCH.md`),
 /// OpenAI through LiteLLM as Harbor counts Codex (`BENCH.md`, Terminal-Bench).
 /// Claude Haiku 5.5 is left out: its price depends on the size of each prompt,
@@ -40,10 +41,20 @@ const PRICES: &[(&str, Price)] = &[
         "claude-sonnet-5-5",
         Price {
             input: 2.0,
-            cache_read: 0.20,
+            cache_read: 0.10,
             cache_write: Some(2.5),
             cache_write_long: Some(4.0),
             output: 10.0,
+        },
+    ),
+    (
+        "claude-fable-5-2",
+        Price {
+            input: 8.0,
+            cache_read: 0.20,
+            cache_write: Some(10.0),
+            cache_write_long: Some(16.0),
+            output: 40.0,
         },
     ),
     (
@@ -117,6 +128,12 @@ mod tests {
         assert!((opus - 32.2).abs() < 1e-9, "{opus}");
         let prefixed = cost(&usage(Some("anthropic/claude-opus-5-5"))).unwrap();
         assert!((prefixed - opus).abs() < 1e-9);
+        // 8 + 0.20 + 16 + 40: workers and sub-agents of a Fable session are priced too.
+        let fable = cost(&usage(Some("claude-fable-5-2"))).unwrap();
+        assert!((fable - 64.2).abs() < 1e-9, "{fable}");
+        // 2 + 0.10 + 4 + 10: Sonnet 5.5 reads its cache at half the price of Opus 5.5.
+        let sonnet = cost(&usage(Some("claude-sonnet-5-5"))).unwrap();
+        assert!((sonnet - 16.1).abs() < 1e-9, "{sonnet}");
     }
 
     #[test]

@@ -16,6 +16,10 @@
 //! journal; one cut in the middle is `interrupted` and never starts again by itself,
 //! nor does a failed one: the user resumes its session, the same task, and the nodes
 //! after it wait until it is done. A node therefore has one task, at most, ever.
+//!
+//! With the flag `plan.combine`, a node may also ask for `combine`: its worker starts
+//! with the changes of the nodes it comes after already applied ([`combine`]).
+pub(in crate::harness) mod combine;
 mod graph;
 mod replay;
 mod run;

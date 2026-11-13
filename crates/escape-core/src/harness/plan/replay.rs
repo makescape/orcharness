@@ -161,6 +161,8 @@ pub fn worker_node_state(events: &[Event], state: &WorkerState) -> NodeState {
     let end = events.iter().rev().find_map(|e| match e.kind.as_str() {
         "turn.started" => Some(End::Open),
         "turn.finished" => Some(End::Finished),
+        // Stopped from outside before its end: cut, not failed.
+        "turn.failed" if e.payload["reason"] == "interrupted" => Some(End::Interrupted),
         "turn.failed" => Some(End::Failed(
             e.payload["error"]
                 .as_str()

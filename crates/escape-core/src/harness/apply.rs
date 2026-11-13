@@ -15,11 +15,14 @@ pub struct Applied {
 }
 
 /// The last checkpoint given to the repository: the next time starts from it,
-/// so that a second application does not bring the same changes twice.
+/// so that a second application does not bring the same changes twice. One
+/// made before the base moved (a rebase, or a restore across one) counted from
+/// another commit: the next time starts from the base.
 pub fn last_applied(events: &[Event]) -> Option<&str> {
     events
         .iter()
         .rev()
+        .take_while(|e| !super::rebase::moves_base(e))
         .find(|e| e.kind == "task.changes_applied")
         .and_then(|e| e.payload["to"].as_str())
 }
@@ -45,8 +48,15 @@ impl Harness {
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| HarnessError::Apply(format!("task.created sans {key}")))
         };
-        let (repo, base, reference) = (field("repo")?, field("base")?, field("checkpointRef")?);
+        let (repo, reference) = (field("repo")?, field("checkpointRef")?);
+        field("base")?;
+        // `task.created.base`, unless a rebase moved it since.
+        let base = super::rebase::task_base(&events).unwrap_or_default();
+        let base = base.as_str();
         let repo = Path::new(repo);
+        if let Some(reason) = super::rebase::unresolved_rebase(&events, repo, reference)? {
+            return Err(refused(&reason));
+        }
         let commit =
             match read_history(repo, None, &["rev-parse", "--verify", "--quiet", reference]) {
                 Ok(found) => found.trim().to_owned(),

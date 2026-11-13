@@ -72,7 +72,8 @@ impl Tls {
     }
 
     /// The TLS session over `socket`; the handshake happens on the first write.
-    pub(crate) fn wrap(
+    /// Also the secret broker's (`escape-core`), so both share one verification.
+    pub fn wrap(
         &self,
         socket: TcpStream,
         host: &str,

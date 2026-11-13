@@ -185,6 +185,7 @@ impl crate::HarnessHost {
                 }
             }
         }
+        crate::providers::declarative::describe(data, &mut result)?;
         Ok(result)
     }
 }

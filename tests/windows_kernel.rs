@@ -76,6 +76,7 @@ fn fixture(python: PathBuf) -> Fixture {
         interrupt_grace: Duration::from_millis(500),
         startup_timeout: Duration::from_secs(30),
         limits: kernel::KernelLimits::NONE,
+        helpers: Vec::new(),
     };
     Fixture {
         _data: data,

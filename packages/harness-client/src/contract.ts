@@ -22,7 +22,7 @@ export type Event<T> = { event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `escaped` and `escape-server`. */
-export type HarnessMethod = "harness_status" | "harness_kernels" | "harness_activity" | "harness_opencode_questions" | "harness_opencode_question_reply" | "harness_opencode_settings" | "harness_opencode_settings_save" | "harness_engines" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_transcript" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_start" | "harness_resume" | "harness_send" | "harness_interrupt" | "harness_close" | "harness_delete" | "harness_answer" | "harness_apply_changes" | "harness_restore_checkpoint" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit";
+export type HarnessMethod = "harness_status" | "harness_kernels" | "harness_activity" | "harness_opencode_questions" | "harness_opencode_question_reply" | "harness_opencode_settings" | "harness_opencode_settings_save" | "harness_engines" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_transcript" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_start" | "harness_resume" | "harness_send" | "harness_interrupt" | "harness_close" | "harness_delete" | "harness_answer" | "harness_apply_changes" | "harness_restore_checkpoint" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_quota_fallbacks" | "harness_quota_fallbacks_save" | "harness_schedules" | "harness_schedules_save" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** The former name an older window may still send for a method of `METHODS`. */
 export type LegacyHarnessMethod = "harness_claude_accounts" | "harness_claude_account_add" | "harness_claude_account_rename" | "harness_claude_account_remove";
@@ -243,6 +243,182 @@ export type CatalogModel = { id: string, name: string, context: number | null,
 compatible: boolean | null, };
 
 export type ModelCatalogView = { source: string, fetchedAtMs: number, error: string | null, models: Array<CatalogModel>, };
+
+// ---------- modules ----------
+
+/**
+ * A settings file of the machine's data directory, as read now.
+ */
+export type ModuleFileState = "absent" | "ready" | "refused";
+
+/**
+ * A flag of the machine (`harness_flags`).
+ */
+export type FlagView = { name: string,
+/**
+ * In French, what turning it on does.
+ */
+summary: string, stage: "experimental" | "beta",
+/**
+ * As the running harness applies it, read when it opened.
+ */
+on: boolean,
+/**
+ * Where that value comes from.
+ */
+source: "default" | "file" | "env" | "cli" | "session",
+/**
+ * What the harness will apply once restarted, when the file was changed since.
+ */
+next: boolean,
+/**
+ * A module of the roadmap: the window may turn it on or off (`harness_flag_set`).
+ */
+settable: boolean, };
+
+/**
+ * `harness_flag_set`: `on` absent or `null` puts the flag back to its default.
+ */
+export type FlagSet = { name: string, on?: boolean | null, };
+
+/**
+ * `engine-fallbacks.json` (`harness_quota_fallbacks`): for an instance, the ordered
+ * instances it may fall back to. An empty list is an explicit refusal.
+ */
+export type QuotaFallbacks = { file: string, state: ModuleFileState, reason: string | null, fallbacks: { [key in string]: Array<string> }, maxFallbacks: number, };
+
+/**
+ * `harness_quota_fallbacks_save`: the whole policy, replacing the file.
+ */
+export type QuotaFallbacksSave = { fallbacks: { [key in string]: Array<string> }, };
+
+/**
+ * When a schedule fires: `times` (local `HH:MM`) or `everyMinutes`, on `days`
+ * (`mon`..`sun`, every day when absent).
+ */
+export type ScheduleRule = { times?: Array<string> | null, everyMinutes?: number | null, days?: Array<string> | null, };
+
+/**
+ * One schedule as `schedules.json` writes it.
+ */
+export type ScheduleEntry = { id: string, enabled: boolean, rule: ScheduleRule,
+/**
+ * Absolute path of the project's folder on the machine.
+ */
+project: string, prompt: string, engine: string, instance?: string | null,
+/**
+ * `plan`, `ask` or `auto`: never wider.
+ */
+mode: string, model?: string | null, effort?: string | null, };
+
+/**
+ * What the host kept of a schedule's runs (`schedules-state.json`).
+ */
+export type ScheduleRun = {
+/**
+ * When the host first saw the entry as it is: no slot before it fires.
+ */
+sinceMs: number, lastSlotMs: number | null, lastTask: string | null,
+/**
+ * Starts that failed in a row.
+ */
+failures: number,
+/**
+ * Why the host stopped this schedule; changing its entry starts it again.
+ */
+disabled: string | null, };
+
+export type ScheduleView = { entry: ScheduleEntry,
+/**
+ * `None` until the host has seen the entry (within a tick of 30 s), or after it changed.
+ */
+run: ScheduleRun | null, };
+
+/**
+ * `schedules.json` and its runs (`harness_schedules`).
+ */
+export type Schedules = { file: string, state: ModuleFileState, reason: string | null, schedules: Array<ScheduleView>, maxSchedules: number, minEveryMinutes: number, maxEveryMinutes: number,
+/**
+ * Failed starts in a row after which the host stops a schedule.
+ */
+maxFailures: number, };
+
+/**
+ * `harness_schedules_save`: every schedule, replacing the file.
+ */
+export type SchedulesSave = { schedules: Array<ScheduleEntry>, };
+
+/**
+ * One identity of the secret broker as `secret-identities.json` writes it: never a value.
+ */
+export type SecretIdentityEntry = { name: string,
+/**
+ * Exact host names, `:port` when not 443.
+ */
+hosts: Array<string>,
+/**
+ * `Name: text{secret}text`.
+ */
+header: string, };
+
+export type SecretIdentityView = { entry: SecretIdentityEntry,
+/**
+ * Whether the machine's vault holds its value; never the value.
+ */
+stored: boolean,
+/**
+ * Why the vault could not say.
+ */
+vaultError: string | null, };
+
+/**
+ * The identities and whether each has its value (`harness_secret_identities`).
+ */
+export type SecretIdentities = { file: string, state: ModuleFileState, reason: string | null, identities: Array<SecretIdentityView>,
+/**
+ * Where values are kept on this machine.
+ */
+vault: "keychain" | "file", };
+
+/**
+ * `harness_secret_identities_save`: every identity, replacing the file.
+ */
+export type SecretIdentitiesSave = { identities: Array<SecretIdentityEntry>, };
+
+/**
+ * `harness_secret_value_set`: the value goes to the machine's vault and nowhere else.
+ */
+export type SecretValueSet = { name: string, value: string, };
+
+/**
+ * A model a declarative instance declares.
+ */
+export type EndpointModel = { id: string, name?: string | null, contextTokens?: number | null, maxOutputTokens?: number | null, images?: boolean | null, };
+
+/**
+ * `harness_provider_endpoint_add`: an instance of the OpenAI-compatible driver. HTTPS
+ * only; `models` absent or `null` asks the endpoint for its list at each use.
+ */
+export type EndpointAdd = { label: string, baseUrl: string, models?: Array<EndpointModel> | null, apiKey: string, };
+
+/**
+ * `harness_publish_changes`: what is absent is chosen by the harness (branch from the
+ * task id, message from the session).
+ */
+export type PublishCall = { taskId: string, branch?: string | null, message?: string | null, title?: string | null,
+/**
+ * The human read the diff of a tainted task and publishes it all the same.
+ */
+allowTainted: boolean, };
+
+/**
+ * `harness_rebase_task`.
+ */
+export type RebaseCall = { taskId: string,
+/**
+ * Lay a conflict out in the task's folder (markers) instead of changing nothing.
+ */
+withConflicts: boolean, };
 
 // ---------- opencode ----------
 

@@ -5,7 +5,7 @@
 //! view, the window's engine list and the journal all read it here, and a connected
 //! engine whose tools are not where its entry says is refused before any turn: no
 //! session acting natively ever presents itself as kernel-isolated.
-use super::{EngineChoice, Entry, ENGINES, ENGINE_IDS};
+use super::{EngineChoice, Entry, DECLARATIVE, ENGINES, ENGINE_IDS};
 pub use escape_rpc::session::Isolation;
 use std::sync::LazyLock;
 
@@ -16,6 +16,15 @@ static KERNEL_ENGINE_IDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         .filter(|entry| entry.isolation() == Isolation::Kernel)
         .map(|entry| entry.id)
         .collect()
+});
+
+/// What a session on a declarative instance may start (`providers.declarative`, on
+/// since it started): every kernel engine, and its own driver on its own instance, as
+/// an OpenRouter session starts OpenRouter's. No other session is offered that driver.
+static DECLARATIVE_SESSION_ENGINE_IDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut ids = KERNEL_ENGINE_IDS.clone();
+    ids.push(DECLARATIVE.id);
+    ids
 });
 
 impl Entry {
@@ -40,6 +49,9 @@ impl EngineChoice {
     /// or result would come back into the isolated session. A native session keeps
     /// every engine of the registry.
     pub(crate) fn agent_engines(self) -> &'static [&'static str] {
+        if self.id() == DECLARATIVE.id {
+            return DECLARATIVE_SESSION_ENGINE_IDS.as_slice();
+        }
         match self.isolation() {
             Isolation::Kernel => KERNEL_ENGINE_IDS.as_slice(),
             Isolation::Native => ENGINE_IDS.as_slice(),

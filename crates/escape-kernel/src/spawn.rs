@@ -175,6 +175,7 @@ impl Kernel {
             protocol: protocol::PROTOCOL_VERSION,
             task_id: config.task_id.clone(),
             worktree: config.worktree.to_string_lossy().into_owned(),
+            helpers: config.helpers.clone(),
         })?;
         match kernel.events.recv_timeout(config.startup_timeout) {
             Ok(Event::Frame(FromKernel::Ready {

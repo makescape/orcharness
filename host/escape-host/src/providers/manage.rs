@@ -7,7 +7,6 @@
 //! A key is never sent back, logged, journaled or put in an error. A failure never
 //! leaves a key in the vault without the entry that names it: an entry is written only
 //! once its key is in the vault, and a key is taken out first when removing.
-use super::endpoint::ApiEndpoint;
 use super::launch::entry_of;
 use super::model::{AuthMethod, EnvVar, Home, Instance, InstanceId, InstanceView};
 use super::store::{self, Book};
@@ -118,9 +117,9 @@ fn fresh_id(
 }
 
 /// The driver an instance belongs to, from its entry or its implicit id.
-fn driver_of(book: &Book, id: &InstanceId) -> Result<EngineChoice, String> {
+fn driver_of(data_dir: &Path, book: &Book, id: &InstanceId) -> Result<EngineChoice, String> {
     if let Some(entry) = book.get(id) {
-        return EngineChoice::parse(&entry?.driver);
+        return EngineChoice::parse_on(&entry?.driver, data_dir);
     }
     EngineChoice::all()
         .find(|engine| implicit(*engine).iter().any(|(i, _)| i == id))
@@ -176,7 +175,13 @@ impl HarnessHost {
             AuthMethod::ApiKey => {
                 let api = super::endpoint::find(engine, add.endpoint)?;
                 let key = api_key(add.api_key.as_deref())?;
-                self.add_api_key_instance(engine, name, api, &key)
+                self.add_api_key_instance(
+                    engine,
+                    name,
+                    (api.variable, Some(api.endpoint)),
+                    None,
+                    &key,
+                )
             }
             AuthMethod::AgentProviders => Err(format!(
                 "les fournisseurs de {} se connectent dans son terminal",
@@ -185,15 +190,72 @@ impl HarnessHost {
         }
     }
 
+    /// A new instance of the OpenAI-compatible driver (flag `providers.declarative`):
+    /// its HTTPS address and models as the entry writes them, its key in the vault.
+    /// Checked by the driver's own rule before anything is kept, so what the window
+    /// adds is an entry the driver takes; `models` absent asks the endpoint for them.
+    pub fn add_provider_endpoint(
+        &self,
+        add: escape_rpc::modules::EndpointAdd,
+    ) -> Result<InstanceView, String> {
+        let data_dir = self.ready_ref()?.data_dir.clone();
+        super::declarative::flag_on(&data_dir)?;
+        let engine = self.engine_named(super::declarative::DRIVER)?;
+        let name = label(&add.label)?;
+        let key = api_key(Some(&add.api_key))?;
+        let models = match &add.models {
+            None => serde_json::Value::String(super::declarative::DISCOVER.to_owned()),
+            Some(models) => serde_json::to_value(models).map_err(|e| e.to_string())?,
+        };
+        let declared = (
+            serde_json::Value::String(add.base_url.trim().to_owned()),
+            models,
+        );
+        self.add_api_key_instance(
+            engine,
+            name,
+            (super::declarative::KEY_VAR, None),
+            Some(declared),
+            &key,
+        )
+    }
+
+    /// `declared`: the address and the models of a declarative instance.
     fn add_api_key_instance(
         &self,
         engine: EngineChoice,
         name: String,
-        api: &ApiEndpoint,
+        (var, endpoint): (&str, Option<super::Endpoint>),
+        declared: Option<(serde_json::Value, serde_json::Value)>,
         key: &SecretValue,
     ) -> Result<InstanceView, String> {
         let data_dir = self.ready_ref()?.data_dir.clone();
-        let var = api.variable;
+        let (base_url, protocol, models) = match declared {
+            Some((base_url, models)) => (
+                Some(base_url),
+                Some(super::declarative::PROTOCOL.to_owned()),
+                Some(models),
+            ),
+            None => (None, None, None),
+        };
+        if base_url.is_some() {
+            // Before a home or a key exists: an address or models the driver refuses
+            // leave nothing behind.
+            super::declarative::check(&Instance {
+                driver: engine.id().to_owned(),
+                label: Some(name.clone()),
+                home: Home::Managed(String::new()),
+                auth: AuthMethod::ApiKey,
+                environment: Vec::new(),
+                enabled: true,
+                created_at_ms: None,
+                legacy_account: None,
+                endpoint: None,
+                base_url: base_url.clone(),
+                protocol: protocol.clone(),
+                models: models.clone(),
+            })?;
+        }
         let (_held, mut book) = self.book()?;
         let id = fresh_id(&data_dir, &book, engine, &name)?;
         let home = make_home(&data_dir, &id)?;
@@ -219,8 +281,10 @@ impl HarnessHost {
             enabled: true,
             created_at_ms: Some(super::now_ms()),
             legacy_account: None,
-            endpoint: Some(api.endpoint),
-            base_url: None,
+            endpoint,
+            base_url,
+            protocol,
+            models,
         };
         let saved = book
             .put(&id, &entry)
@@ -252,7 +316,7 @@ impl HarnessHost {
             .transpose()?;
         let (engine, entry) = {
             let (_held, book) = self.book()?;
-            let engine = driver_of(&book, &id)?;
+            let engine = driver_of(&data_dir, &book, &id)?;
             (engine, entry_of(&book, engine, &id)?)
         };
         let implicit = implicit(engine).iter().any(|(i, _)| *i == id);
@@ -303,7 +367,7 @@ impl HarnessHost {
         let id = InstanceId::parse(instance)?;
         let (engine, entry) = {
             let (_held, book) = self.book()?;
-            let engine = driver_of(&book, &id)?;
+            let engine = driver_of(&data_dir, &book, &id)?;
             (engine, entry_of(&book, engine, &id)?)
         };
         if implicit(engine).iter().any(|(i, _)| *i == id) {
@@ -349,7 +413,13 @@ impl HarnessHost {
                 format!("instance {id} non retirée : sa clé reste dans le coffre ({reference}) : {error}")
             })?;
         }
-        if let Some(home) = entry.home.managed_dir(&data_dir)? {
+        // A declarative instance is written by hand: its `home` may name any folder of
+        // the data directory, and escape never made it, so it is never erased.
+        let home = match super::declarative::is(engine) {
+            true => None,
+            false => entry.home.managed_dir(&data_dir)?,
+        };
+        if let Some(home) = home {
             match std::fs::remove_dir_all(&home) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

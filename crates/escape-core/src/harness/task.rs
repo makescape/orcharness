@@ -141,6 +141,51 @@ impl Start {
     }
 }
 
+/// What a host asks of a task's running turn from another thread, beside the cell it
+/// interrupts ([`Task::interrupter`]) and the sub-agents it stops ([`Task::agents_stop`]).
+/// An interruption is forgotten when the next turn starts; a stop is for good.
+#[derive(Clone, Default)]
+pub struct TurnControl {
+    interrupted: Arc<AtomicBool>,
+    stop: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl TurnControl {
+    /// The user interrupted the task. Its turn goes on (the engine decides what comes
+    /// next), but its workers were stopped with it: for the rest of this turn no worker
+    /// starts, and a `wait` answers at once that the user interrupted.
+    pub fn interrupt(&self) {
+        self.interrupted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Ends the running turn at its next step, before the engine does: nothing more is
+    /// run for it, it is checkpointed and fails as `interrupted` with `reason`. For a
+    /// session stopped from outside (a worker whose coordinator was interrupted), whose
+    /// engine would otherwise run its interrupted cell again and finish its change.
+    /// It holds for this task from then on: a turn that had not started yet (a worker
+    /// stopped right after its spawn) ends before it asks anything of its engine. The
+    /// host closes the session; resumed later, it is a new task with a new control.
+    pub fn stop(&self, reason: &str) {
+        *self.stop.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.to_owned());
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.interrupted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Why the turn must end now, if it was asked to.
+    pub(super) fn stopped(&self) -> Option<String> {
+        self.stop.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// A new turn starts: an interruption of the last one does not count. A stop does.
+    pub(super) fn reset(&self) {
+        self.interrupted
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub struct Task {
     pub(super) runtime: super::RuntimeOptions,
     pub id: String,
@@ -161,6 +206,11 @@ pub struct Task {
     pub(super) agents: Option<Arc<dyn AgentSource>>,
     /// Asks the sub-agents running now to stop, and a `wait` for workers to end.
     pub(super) agents_stop: Arc<AtomicBool>,
+    /// What the host asked of the running turn from another thread ([`TurnControl`]).
+    pub(super) turn_control: TurnControl,
+    /// The model and effort of the session's own engine, as its host last set them
+    /// ([`Task::set_model`]); empty while the engine runs on its defaults.
+    pub(super) model: crate::engine::ModelChoice,
     /// Where workers run (`spawn_task`); `None` leaves the task without the worker tools.
     #[cfg(feature = "orchestration")]
     pub(super) workers: Option<Arc<dyn WorkerSource>>,
@@ -295,6 +345,34 @@ impl Task {
         Arc::clone(&self.agents_stop)
     }
 
+    /// For the host, to act on the running turn from another thread.
+    pub fn turn_control(&self) -> TurnControl {
+        self.turn_control.clone()
+    }
+
+    /// The host says which model and effort the session's engine now runs on: what its
+    /// workers and sub-agents on the same engine inherit ([`Task::inherited_model`]).
+    pub fn set_model(&mut self, choice: &crate::engine::ModelChoice) {
+        self.model = choice.clone();
+    }
+
+    /// What a worker or a sub-agent on `engine` runs on when neither its call nor its
+    /// declared agent names a model: on the session's own engine (`home`), the session's
+    /// model and effort, so a coordinator on a strong model is not helped by the CLI's
+    /// default one; on another engine, that engine's defaults, the only ones known to
+    /// fit it. Never the fast tier: what a turn pays for is the session's choice, not
+    /// its workers'.
+    pub(super) fn inherited_model(&self, engine: &str, home: &str) -> crate::engine::ModelChoice {
+        match engine == home {
+            true => crate::engine::ModelChoice {
+                model: self.model.model.clone(),
+                effort: self.model.effort.clone(),
+                fast: None,
+            },
+            false => Default::default(),
+        }
+    }
+
     /// The coordinator of a worker; `None` for any other task.
     pub fn coordinator(&self) -> Option<&str> {
         self.coordinator.as_deref()
@@ -347,7 +425,7 @@ impl Harness {
         account: Option<&str>,
     ) -> Result<Task, HarnessError> {
         let identity = Identity::account(account);
-        self.create_in_worktree(repo, task_id, base, mode, identity, None)
+        self.create_in_worktree(repo, task_id, (base, None), mode, identity, None)
     }
 
     /// [`Self::create_task_with`], with the provider instance journaled beside the account.
@@ -359,15 +437,17 @@ impl Harness {
         mode: PermissionMode,
         identity: Identity,
     ) -> Result<Task, HarnessError> {
-        self.create_in_worktree(repo, task_id, base, mode, identity, None)
+        self.create_in_worktree(repo, task_id, (base, None), mode, identity, None)
     }
 
     /// `worker`: what `task.created` keeps of a worker (its coordinator, title, engine).
+    /// `base`, and the commit its files start from when it is another (a combining
+    /// worker of a plan, `plan::combine`).
     pub(super) fn create_in_worktree(
         &self,
         repo: &Path,
         task_id: &str,
-        base: &str,
+        (base, checkout): (&str, Option<&str>),
         mode: PermissionMode,
         identity: Identity,
         worker: Option<Value>,
@@ -378,7 +458,7 @@ impl Harness {
         let repo = &escape_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
         let (worktree_path, scratch) = self.worktree_slot(repo, task_id)?;
-        let worktree = Worktree::create(repo, &worktree_path, task_id, base)?;
+        let worktree = Worktree::create_at(repo, &worktree_path, task_id, base, checkout)?;
         // The folder the session was opened on, inside the repository: its rules count too.
         let dir = rules::relative_dir(&worktree.repo, repo);
         let rules = (dir.as_str(), user);
@@ -690,6 +770,7 @@ impl Harness {
             interrupt_grace: Duration::from_secs(2),
             startup_timeout: Duration::from_secs(15),
             limits: self.kernel_limits(),
+            helpers: self.kernel_helpers(),
         });
         let search = self.search_for(&worktree, common_dir, task_id);
         let mut task = Task {
@@ -707,6 +788,8 @@ impl Harness {
                 .then(|| self.hub(self.config.mcp_servers.clone(), mcp_timeout(&self.config))),
             agents: None,
             agents_stop: Arc::default(),
+            turn_control: TurnControl::default(),
+            model: Default::default(),
             #[cfg(feature = "orchestration")]
             workers: None,
             coordinator: None,
@@ -728,7 +811,7 @@ impl Harness {
     /// Phase 2 starts building (or opening) the index of the base commit now,
     /// so that it is often ready by the first search. The index directory and
     /// the FSEvents cookies live in the data directory, out of the kernel's reach.
-    fn search_for(
+    pub(super) fn search_for(
         &self,
         worktree: &Worktree,
         common_dir: PathBuf,

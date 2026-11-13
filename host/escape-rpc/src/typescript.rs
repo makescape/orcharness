@@ -13,8 +13,8 @@ use ts_rs::{Config, TS};
 
 use crate::methods::{SERVER_SHUTDOWN, SERVER_VERSION, SUBSCRIBE};
 use crate::{
-    accounts, activity, changes, envelope, files, models, opencode, programs, providers, session,
-    METHODS, PROTOCOL_VERSION,
+    accounts, activity, changes, envelope, files, models, modules, opencode, programs, providers,
+    session, METHODS, PROTOCOL_VERSION,
 };
 
 /// Set to write the file instead of comparing it.
@@ -127,6 +127,28 @@ fn contract() -> String {
     section(&mut out, "models");
     declare::<models::CatalogModel>(&cfg, &mut out);
     declare::<models::ModelCatalogView>(&cfg, &mut out);
+
+    section(&mut out, "modules");
+    declare::<modules::FileState>(&cfg, &mut out);
+    declare::<modules::FlagView>(&cfg, &mut out);
+    declare::<modules::FlagSet>(&cfg, &mut out);
+    declare::<modules::QuotaFallbacks>(&cfg, &mut out);
+    declare::<modules::QuotaFallbacksSave>(&cfg, &mut out);
+    declare::<modules::ScheduleRule>(&cfg, &mut out);
+    declare::<modules::ScheduleEntry>(&cfg, &mut out);
+    declare::<modules::ScheduleRun>(&cfg, &mut out);
+    declare::<modules::ScheduleView>(&cfg, &mut out);
+    declare::<modules::Schedules>(&cfg, &mut out);
+    declare::<modules::SchedulesSave>(&cfg, &mut out);
+    declare::<modules::SecretIdentityEntry>(&cfg, &mut out);
+    declare::<modules::SecretIdentityView>(&cfg, &mut out);
+    declare::<modules::SecretIdentities>(&cfg, &mut out);
+    declare::<modules::SecretIdentitiesSave>(&cfg, &mut out);
+    declare::<modules::SecretValueSet>(&cfg, &mut out);
+    declare::<modules::EndpointModel>(&cfg, &mut out);
+    declare::<modules::EndpointAdd>(&cfg, &mut out);
+    declare::<modules::PublishCall>(&cfg, &mut out);
+    declare::<modules::RebaseCall>(&cfg, &mut out);
 
     section(&mut out, "opencode");
     declare::<opencode::CustomModel>(&cfg, &mut out);

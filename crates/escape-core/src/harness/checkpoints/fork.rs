@@ -64,6 +64,10 @@ impl Harness {
             worker: None,
         };
         let p = &created.payload;
+        // The base the checkpoint was made on: a rebase may have moved it since.
+        let base = crate::harness::rebase::Bases::read(&events)
+            .of(&known.commit)
+            .map(str::to_owned);
         let git_dir = p["gitDir"].as_str().filter(|v| !v.is_empty());
         let mut task = match git_dir {
             Some(git_dir) => self.fork_folder(p, git_dir, &known, task_id, python, start)?,
@@ -72,7 +76,7 @@ impl Harness {
                     "une tâche lancée sur place dans un conteneur ne se forke pas".into(),
                 ))
             }
-            None => self.fork_worktree(p, &known, task_id, python, start)?,
+            None => self.fork_worktree(p, base.as_deref(), &known, task_id, python, start)?,
         };
         task.taint = Taint::journaled(&until);
         for taint in task.taint.sources() {
@@ -97,6 +101,7 @@ impl Harness {
     fn fork_worktree(
         &self,
         p: &Value,
+        base: Option<&str>,
         known: &Known,
         task_id: &str,
         python: KernelPython,
@@ -108,7 +113,8 @@ impl Harness {
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| HarnessError::Fork(format!("task.created sans {name}")))
         };
-        let (repo, base) = (field("repo")?, field("base")?);
+        let (repo, created) = (field("repo")?, field("base")?);
+        let base = base.unwrap_or(created);
         let user = self.user_rules()?;
         let repo = escape_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());

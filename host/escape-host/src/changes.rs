@@ -122,7 +122,10 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
             .map(str::to_owned)
             .ok_or_else(|| format!("task.created sans {key}"))
     };
-    let (repo, base, reference) = (field("repo")?, field("base")?, field("checkpointRef")?);
+    let (repo, reference) = (field("repo")?, field("checkpointRef")?);
+    field("base")?;
+    // `task.created.base`, unless a rebase moved it since.
+    let base = escape_core::harness::task_base(&events).unwrap_or_default();
     let applied = last_applied(&events).map(str::to_owned);
     // git would fail on it at every read: `cannot change to …`.
     if matches!(std::fs::metadata(&repo), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {

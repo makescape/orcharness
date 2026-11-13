@@ -16,7 +16,12 @@ use std::path::Path;
 
 /// The variables that are always secrets: an instance gives them by reference to the
 /// vault, never as a value in `providers.json`, and only with [`AuthMethod::ApiKey`].
-pub const SECRET_VARS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
+pub const SECRET_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    super::declarative::KEY_VAR,
+];
 
 /// Why `instance` cannot start an engine because of its environment, if it cannot.
 /// Asks the vault whether each secret is there, without reading it.
@@ -89,7 +94,7 @@ pub fn resolve_env(
     data_dir: &Path,
     instance: &Instance,
 ) -> Result<Vec<(String, SecretValue)>, String> {
-    let engine = EngineChoice::parse(&instance.driver)?;
+    let engine = EngineChoice::parse_on(&instance.driver, data_dir)?;
     if !instance.enabled {
         return Err("instance désactivée".into());
     }

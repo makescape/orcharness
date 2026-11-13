@@ -132,6 +132,45 @@ impl SecretValues {
         hits
     }
 
+    /// What [`Self::find`] would find in bytes that need not be text (a blob a
+    /// push would send): every form is plain ASCII or UTF-8, matched byte for byte.
+    pub fn find_bytes(&self, bytes: &[u8]) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        for found in self.automaton.iter().flat_map(|a| a.find_iter(bytes)) {
+            self.add_hit(&mut hits, found.pattern().as_usize());
+        }
+        hits
+    }
+
+    /// The patterns found in `bytes`, as numbers of this matcher: one value in one
+    /// form each, so two blobs that share a number hold the same value written the
+    /// same way. Never the value; [`Self::pattern_hit`] says what a number stands for.
+    pub fn find_patterns(&self, bytes: &[u8]) -> Vec<usize> {
+        let mut patterns = Vec::new();
+        for found in self.automaton.iter().flat_map(|a| a.find_iter(bytes)) {
+            let pattern = found.pattern().as_usize();
+            if !patterns.contains(&pattern) {
+                patterns.push(pattern);
+            }
+        }
+        patterns
+    }
+
+    /// The file and the form of a pattern [`Self::find_patterns`] returned.
+    pub fn pattern_hit(&self, pattern: usize) -> Option<Hit> {
+        let (file, form) = *self.patterns.get(pattern)?;
+        Some(Hit {
+            file: self.files[file].clone(),
+            form,
+        })
+    }
+
+    /// The longest form in bytes: a value cut between two chunks is found when
+    /// the next chunk starts with the previous one's last `longest() - 1` bytes.
+    pub fn longest(&self) -> usize {
+        self.longest
+    }
+
     /// Masks every string of `value`, keys aside.
     pub fn mask_value(&self, value: &mut Value) -> Vec<Hit> {
         let mut hits = Vec::new();

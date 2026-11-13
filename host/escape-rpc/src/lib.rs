@@ -10,7 +10,7 @@
 //! - [`envelope`]: `Request`, `Response` and the event frame
 //! - [`methods`]: each method, whether it starts work, its legacy alias
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
-//!   [`providers`], [`models`], [`activity`], [`opencode`]
+//!   [`providers`], [`models`], [`activity`], [`opencode`], [`modules`]
 
 pub mod accounts;
 pub mod activity;
@@ -19,6 +19,7 @@ pub mod envelope;
 pub mod files;
 pub mod methods;
 pub mod models;
+pub mod modules;
 pub mod opencode;
 pub mod programs;
 pub mod providers;

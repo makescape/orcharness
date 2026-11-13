@@ -28,6 +28,8 @@ pub(crate) enum Hold {
     Restore,
     /// A new task from one of its checkpoints (DEV-ESC-81).
     Fork,
+    /// Its change replayed on the project's current commit (`changes.rebase`).
+    Rebase,
 }
 
 impl Hold {
@@ -40,6 +42,9 @@ impl Hold {
             Self::Fork => {
                 format!("la tâche {task_id} est en train d’être forkée : réessaie dans un instant")
             }
+            Self::Rebase => format!(
+                "la tâche {task_id} est rejouée sur le commit actuel du projet : réessaie dans un instant"
+            ),
         }
     }
 }
@@ -289,6 +294,31 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Publishes the work of a task as one commit on a new branch pushed to `origin`
+    /// (flag `changes.publish`). Phase 1: no RPC method calls it yet. The turn must be
+    /// over, as for [`Self::apply_changes`]; the sessions are not held during the
+    /// push, whose turn check the harness repeats from the journal.
+    pub fn publish_changes(
+        &self,
+        task_id: &str,
+        request: &escape_core::harness::PublishRequest,
+    ) -> Result<escape_core::harness::Published, String> {
+        let harness = {
+            let ready = self.ready_ref()?;
+            let sessions = self.sessions()?;
+            self.refuse_held(task_id)?;
+            if let Some(TaskState::Running | TaskState::Starting) =
+                sessions.get(task_id).map(|s| s.view().state)
+            {
+                return Err("l’agent travaille encore : attends la fin du tour".into());
+            }
+            Arc::clone(&ready.harness)
+        };
+        harness
+            .publish_changes(task_id, request)
+            .map_err(|e| e.to_string())
+    }
+
     fn with_session<T>(&self, task_id: &str, act: impl FnOnce(&Session) -> T) -> Result<T, String> {
         let sessions = self.sessions()?;
         let session = sessions
@@ -392,6 +422,30 @@ fn engine_account(engine: EngineChoice, account: Option<AccountId>) -> AccountId
         return AccountId::default();
     }
     account.unwrap_or_default()
+}
+
+/// The instance [`HarnessHost::resume`] binds, resolved as it does: named, else the
+/// journal's on this engine, else its account's. The quota fallback reads it first.
+pub(crate) fn resume_target(
+    harness: &escape_core::harness::Harness,
+    task_id: &str,
+    engine: EngineChoice,
+    account: &Option<AccountId>,
+    instance: &Option<InstanceId>,
+) -> Result<InstanceId, String> {
+    if let Some(instance) = instance {
+        return Ok(instance.clone());
+    }
+    if account.is_none() {
+        if let Some(journaled) = resume_instance(harness, task_id, engine)? {
+            return Ok(journaled);
+        }
+    }
+    let account = resume_account(harness, task_id, engine, account.clone())?;
+    Ok(providers::instance_of(
+        engine,
+        &engine_account(engine, account),
+    ))
 }
 
 /// The instance the journal names for a reopened task on `engine`, when that engine ran

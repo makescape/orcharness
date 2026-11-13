@@ -74,7 +74,17 @@ impl Harness {
         handler.flush();
         let (failure, output, images) = (handler.failure, handler.output, handler.images);
         let mut cell_images = handler.cell_images;
+        let provided = handler.secrets.take_provided();
         let (touched, seen) = handler.secrets.into_parts();
+        // A credential the broker sent stays masked for the rest of the task.
+        for (source, values) in provided {
+            let values: Vec<crate::engine_env::SecretValue> = values
+                .into_iter()
+                .filter(|v| v.chars().count() >= crate::secret_values::forms::MIN_FORM_CHARS)
+                .map(crate::engine_env::SecretValue::new)
+                .collect();
+            self.add_known_secrets(task, &source, &values)?;
+        }
         if let Some(error) = failure {
             return Err(error);
         }

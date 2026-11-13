@@ -92,6 +92,8 @@ escape-engine-acp.workspace = true
 escape-engine-claude.workspace = true
 escape-engine-codex.workspace = true
 escape-git.workspace = true
+# The machine's vault, for `secret set|remove|list` (the secret broker's identities).
+escape-host.workspace = true
 escape-kernel.workspace = true
 escape-mcp.workspace = true
 escape-protocol.workspace = true
@@ -102,8 +104,14 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+# `secret set` reads a value from the terminal without echo (termios).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 libc.workspace = true
 rcgen.workspace = true
+# A crash between two journal entries, made by cutting the journal (`plan_combine`).
+rusqlite.workspace = true
 rustls.workspace = true
 tempfile.workspace = true

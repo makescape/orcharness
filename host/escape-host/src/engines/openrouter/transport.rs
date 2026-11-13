@@ -1,4 +1,6 @@
 //! Cancelable direct HTTPS streaming. No process, plugin, account cache or retry.
+//! The same transport serves OpenRouter and the declarative OpenAI-compatible
+//! endpoints (`providers::declarative`): only the address and the name in errors differ.
 use escape_core::engine_env::SecretValue;
 use serde_json::Value;
 use std::sync::{
@@ -16,6 +18,41 @@ pub enum Wire {
     Error(String),
 }
 
+/// Where a request goes and how its errors name it. `https` is false only for the
+/// loopback mocks of the tests (`Target::loopback`); every production target is https.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub url: String,
+    pub name: String,
+    https: bool,
+}
+
+impl Target {
+    /// OpenRouter's official chat completions address.
+    pub fn openrouter() -> Self {
+        Self::https(URL.into(), "OpenRouter".into())
+    }
+
+    /// An HTTPS address: the client refuses anything else, whatever the URL says.
+    pub fn https(url: String, name: String) -> Self {
+        Self {
+            url,
+            name,
+            https: true,
+        }
+    }
+
+    /// A plain HTTP loopback mock, for tests only.
+    #[cfg(test)]
+    pub fn loopback(url: String, name: &str) -> Self {
+        Self {
+            url,
+            name: name.into(),
+            https: false,
+        }
+    }
+}
+
 pub struct Request {
     pub receiver: mpsc::Receiver<Wire>,
     cancel: Arc<AtomicBool>,
@@ -23,11 +60,8 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn start(key: SecretValue, body: Value) -> Result<Self, String> {
-        Self::at(URL.into(), true, key, body)
-    }
-
-    fn at(url: String, https: bool, key: SecretValue, body: Value) -> Result<Self, String> {
+    pub fn start(target: &Target, key: SecretValue, body: Value) -> Result<Self, String> {
+        let target = target.clone();
         let (sender, receiver) = mpsc::sync_channel(64);
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&cancel);
@@ -40,7 +74,7 @@ impl Request {
                 match run {
                     Ok(runtime) => runtime.block_on(async {
                         let result = tokio::select! {
-                            result = stream(&url, https, &key, body, &sender, &stopped) => result,
+                            result = stream(&target, &key, body, &sender, &stopped) => result,
                             _ = cancelled(&stopped) => Ok(()),
                         };
                         if let Err(error) = result {
@@ -102,15 +136,14 @@ async fn send(sender: &mpsc::SyncSender<Wire>, mut wire: Wire, cancel: &AtomicBo
 }
 
 async fn stream(
-    url: &str,
-    https: bool,
+    target: &Target,
     key: &SecretValue,
     body: Value,
     sender: &mpsc::SyncSender<Wire>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let client = reqwest::Client::builder()
-        .https_only(https)
+        .https_only(target.https)
         // No redirect can forward a request body or credential elsewhere.
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
@@ -118,25 +151,26 @@ async fn stream(
         .user_agent("escape-desktop")
         .build()
         .map_err(|_| "client HTTPS indisponible")?;
+    let name = &target.name;
     let mut response = client
-        .post(url)
+        .post(&target.url)
         .bearer_auth(key.expose())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(serde_json::to_vec(&body).map_err(|_| "requête JSON invalide")?)
         .send()
         .await
-        .map_err(|_| "OpenRouter injoignable ou délai de réponse dépassé")?;
+        .map_err(|_| format!("{name} injoignable ou délai de réponse dépassé"))?;
     if !response.status().is_success() {
         return Err(format!(
-            "OpenRouter a répondu HTTP {}",
+            "{name} a répondu HTTP {}",
             response.status().as_u16()
         ));
     }
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder::new(name);
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "flux OpenRouter interrompu")?
+        .map_err(|_| format!("flux {name} interrompu"))?
     {
         for wire in decoder.feed(&chunk)? {
             let done = matches!(wire, Wire::Done);
@@ -145,21 +179,30 @@ async fn stream(
             }
         }
     }
-    Err("flux OpenRouter incomplet : fin de réponse absente".into())
+    Err(format!("flux {name} incomplet : fin de réponse absente"))
 }
 
-#[derive(Default)]
 struct Decoder {
+    name: String,
     pending: Vec<u8>,
     data: Vec<u8>,
     bytes: usize,
 }
 
 impl Decoder {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            pending: Vec::new(),
+            data: Vec::new(),
+            bytes: 0,
+        }
+    }
+
     fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Wire>, String> {
         self.bytes = self.bytes.saturating_add(chunk.len());
         if self.bytes > MAX_BYTES {
-            return Err("réponse OpenRouter de plus de 8 Mio".into());
+            return Err(format!("réponse {} de plus de 8 Mio", self.name));
         }
         self.pending.extend_from_slice(chunk);
         let mut result = Vec::new();
@@ -176,7 +219,7 @@ impl Decoder {
                     break;
                 }
                 let value = serde_json::from_slice(&data)
-                    .map_err(|_| "événement OpenRouter JSON illisible")?;
+                    .map_err(|_| format!("événement {} JSON illisible", self.name))?;
                 result.push(Wire::Chunk(value));
             } else if let Some(mut data) = line.strip_prefix(b"data:") {
                 if data.first() == Some(&b' ') {
@@ -198,18 +241,22 @@ mod tests {
     #[test]
     fn sse_handles_comments_crlf_multiple_events_and_split_utf8() {
         let body = ": keepalive\r\ndata: {\"text\":\"été\"}\r\n\r\ndata: [DONE]\n\n";
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new("OpenRouter");
         let mut events = Vec::new();
         for byte in body.as_bytes() {
             events.extend(decoder.feed(&[*byte]).unwrap());
         }
         assert!(matches!(&events[0], Wire::Chunk(v) if v["text"] == "été"));
         assert!(matches!(events[1], Wire::Done));
-        assert!(Decoder::default().feed(b"data: bad\n\n").is_err());
-        let mut decoder = Decoder {
-            bytes: MAX_BYTES,
-            ..Default::default()
-        };
+        assert_eq!(
+            Decoder::new("OpenRouter")
+                .feed(b"data: bad\n\n")
+                .err()
+                .unwrap(),
+            "événement OpenRouter JSON illisible"
+        );
+        let mut decoder = Decoder::new("OpenRouter");
+        decoder.bytes = MAX_BYTES;
         assert!(decoder.feed(b"x").is_err());
     }
     #[test]
@@ -241,9 +288,8 @@ mod tests {
             ("401 Unauthorized", "test-key never echoed", false),
         ] {
             let (url, thread) = server(status, body);
-            let request = Request::at(
-                url,
-                false,
+            let request = Request::start(
+                &Target::loopback(url, "OpenRouter"),
                 SecretValue::new("test-key".into()),
                 serde_json::json!({"model":"test"}),
             )
@@ -271,9 +317,8 @@ mod tests {
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let request = Request::at(
-            url,
-            false,
+        let request = Request::start(
+            &Target::loopback(url, "OpenRouter"),
             SecretValue::new("test-key".into()),
             serde_json::json!({}),
         )

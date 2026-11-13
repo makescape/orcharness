@@ -499,3 +499,111 @@ fn a_kernel_session_never_delegates_to_an_engine_acting_outside_its_kernel() {
     }
     harness.close_task(task).unwrap();
 }
+
+/// Without a model of its own, a sub-agent on the session's engine runs on the
+/// session's model and effort, never its fast tier; on another engine it keeps that
+/// engine's defaults, and a model named by the call or the declaration wins.
+#[test]
+fn a_sub_agent_inherits_the_session_model_on_its_engine_only() {
+    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let (repo, user) = setup(dir.path());
+    write(
+        &user,
+        "helper.md",
+        "---\nname: helper\ndescription: Helps.\n---\nHELPER\n",
+    );
+    write(
+        &user,
+        "pinned.md",
+        "---\nname: pinned\ndescription: Pinned.\nmodel: claude:default\n---\nPINNED\n",
+    );
+    let harness = open(
+        dir.path(),
+        &user,
+        Scripted::new(vec![Decision::Allow.into()]),
+    );
+    let mut task = harness
+        .create_task_with(&repo, "inherit-1", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    let agents = Arc::new(Agents::default());
+    start(&harness, &mut task, &agents);
+    task.set_model(&ModelChoice {
+        model: Some("claude-fable-5-2".into()),
+        effort: Some("medium".into()),
+        fast: Some("fast".into()),
+    });
+    let call = |id: &str, agents: Value| EngineStep::UseTool {
+        id: id.into(),
+        name: "delegate".into(),
+        input: json!({ "agents": agents }),
+    };
+    let mut engine = ScriptedEngine::new(vec![
+        call(
+            "d1",
+            json!([
+                { "engine": "claude", "title": "Meme", "prompt": "P" },
+                { "engine": "codex", "title": "Autre", "prompt": "P" },
+                { "engine": "claude", "title": "Nomme", "prompt": "P", "model": "claude-haiku-5-5" },
+                { "agent": "helper", "title": "Declare", "prompt": "P" },
+            ]),
+        ),
+        call(
+            "d2",
+            json!([{ "agent": "pinned", "title": "Defaut", "prompt": "P" }]),
+        ),
+    ]);
+    harness.run_turn(&mut task, "Délègue", &mut engine).unwrap();
+
+    let events = harness.journal().task_events("inherit-1").unwrap();
+    let started = |title: &str| {
+        events
+            .iter()
+            .find(|e| e.kind == "agent.started" && e.payload["title"] == title)
+            .map(|e| e.payload.clone())
+            .unwrap_or_else(|| panic!("pas de agent.started pour {title}"))
+    };
+    let ran_on = |title: &str| {
+        let p = started(title);
+        (
+            p["model"].as_str().map(str::to_owned),
+            p["effort"].as_str().map(str::to_owned),
+            p["modelInherited"] == true,
+        )
+    };
+    let session = (
+        Some("claude-fable-5-2".to_owned()),
+        Some("medium".to_owned()),
+        true,
+    );
+    assert_eq!(ran_on("Meme"), session);
+    assert_eq!(ran_on("Declare"), session);
+    assert_eq!(ran_on("Autre"), (None, None, false));
+    assert_eq!(
+        ran_on("Nomme"),
+        (Some("claude-haiku-5-5".to_owned()), None, false)
+    );
+    // `claude:default` asks for the engine's default: said, so kept.
+    assert_eq!(ran_on("Defaut"), (None, None, false));
+    // What the engines were really set to, and never the session's fast tier.
+    let heard = agents.0.lock().unwrap().clone();
+    let inherited: Vec<&Heard> = heard
+        .iter()
+        .filter(|h| {
+            h.choice
+                .as_ref()
+                .is_some_and(|c| c.model.as_deref() == Some("claude-fable-5-2"))
+        })
+        .collect();
+    assert_eq!(inherited.len(), 2);
+    for heard in inherited {
+        let choice = heard.choice.clone().unwrap();
+        assert_eq!(heard.engine, "claude");
+        assert_eq!(
+            (choice.effort.as_deref(), choice.fast),
+            (Some("medium"), None)
+        );
+    }
+}

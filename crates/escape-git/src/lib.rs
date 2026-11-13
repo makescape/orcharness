@@ -4,20 +4,31 @@
 //!
 //! - [`files`]: what git sees in a worktree, for search (listings, blobs)
 //! - `restore`, `fork`: back to a checkpoint, or a new task started from one
+//! - `rebase`: the work of a task replayed on the project's current commit
+//! - [`publish`]: a task's change as one commit on a new branch pushed to `origin`
 
 mod apply;
 mod checkpoint;
+mod combine;
 mod command;
 mod fork;
+mod merge_tree;
+pub mod publish;
+mod rebase;
 mod remove;
 mod restore;
 mod worktree;
 
 pub use apply::{apply_changes, ApplyError};
 pub use checkpoint::{read_history, Checkpoint, FileChange};
+pub use combine::{Change, Combination, CombineError, COMBINE_MIN_GIT};
 pub use command::forget_separate;
 pub(crate) use command::resolved;
 pub use fork::export_tree;
+pub use rebase::{
+    check_merge_tree, dirty_files, files_with_markers, merge_trees, project_head, LaidOut, Merged,
+    MERGE_TREE_MIN,
+};
 pub use remove::{remove_checkpoints, remove_task};
 pub use restore::Restored;
 pub use worktree::{common_dir, current_branch, has_commit, validate_task_id, Worktree};

@@ -32,6 +32,8 @@ pub enum HarnessError {
     InvalidBudget(String),
     #[error("tour interrompu en file d'attente : aucune place libre pour le moteur {0}")]
     Queued(String),
+    #[error("tour arrêté avant sa fin : {0}")]
+    Stopped(String),
     #[error("--in-place ne sert que dans un conteneur dédié (ESCAPE_SANDBOX=container, binaire de banc compilé avec --features tbench) : ailleurs, la tâche changerait le dépôt sans revue")]
     InPlace,
     #[error("{0} est le worktree d'une session : ouvre son projet")]
@@ -44,6 +46,8 @@ pub enum HarnessError {
     Reopen(String),
     #[error("changements non appliqués : {0}")]
     Apply(String),
+    #[error("publication refusée : {0}")]
+    Publish(String),
     #[error("le tour {0} de cette tâche n'est pas fini (ou escape s'est arrêté pendant ce tour : rouvre la session d'abord) : rien n'est fait pendant un tour")]
     TurnRunning(u32),
     #[error("{0}")]
@@ -52,6 +56,8 @@ pub enum HarnessError {
     Restore(String),
     #[error("fork impossible : {0}")]
     Fork(String),
+    #[error("reprise sur le projet impossible : {0}")]
+    Rebase(String),
     #[error(transparent)]
     Rules(#[from] super::rules::RulesError),
     #[error("confiance du projet : {0}")]
@@ -117,6 +123,9 @@ pub struct HarnessConfig {
     /// otherwise say (the CLI's `--workers`, its API key's variable name, never a
     /// value), journaled there as `runOptions` when not empty. Empty for the host.
     pub run_options: serde_json::Map<String, serde_json::Value>,
+    /// The machine's vault, where the secret broker reads identities' credentials
+    /// (flag `secrets.broker`); `None`: every `escape.service` call is refused.
+    pub secret_store: Option<std::sync::Arc<dyn super::SecretStore>>,
 }
 
 impl HarnessError {
@@ -124,7 +133,7 @@ impl HarnessError {
     pub fn reason(&self) -> Option<&'static str> {
         match self {
             Self::Budget(_) => Some("budget"),
-            Self::Queued(_) => Some("interrupted"),
+            Self::Queued(_) | Self::Stopped(_) => Some("interrupted"),
             _ => None,
         }
     }
@@ -186,6 +195,7 @@ impl HarnessConfig {
             max_agents: BTreeMap::new(),
             python_env: escape_kernel::python_env::Recipe::standard(),
             run_options: serde_json::Map::new(),
+            secret_store: None,
         }
     }
 }

@@ -4,6 +4,19 @@ use crate::{Mode, MCP_SERVER};
 use escape_core::engine::{Capabilities, EngineError, EngineStep};
 use serde_json::{json, Value};
 
+/// The id of a `tools/call`: Claude Code's tool use id, else one made of its JSON-RPC id. The Agent SDK bridge sends
+/// no tool use id and a string RPC id (`"sdk-2"`): its text is taken, not its JSON form, or the quotes reach the
+/// sub-agents' directory names and the sandbox profile refuses them.
+fn call_id(call: &Value, rpc_id: &Value) -> String {
+    if let Some(id) = call["params"]["_meta"]["claudecode/toolUseId"].as_str() {
+        return id.to_owned();
+    }
+    match rpc_id {
+        Value::String(rpc) => format!("mcp-{rpc}"),
+        other => format!("mcp-{other}"),
+    }
+}
+
 /// The session's tools: ours alone, whatever Claude Code version declares them.
 fn check_tools(init: &Value, capabilities: Capabilities) -> Result<(), EngineError> {
     let tools: Vec<&str> = init["tools"]
@@ -65,10 +78,7 @@ impl ClaudeEngine {
                         .map_err(err)?;
                     return Ok(());
                 }
-                let call_id = call["params"]["_meta"]["claudecode/toolUseId"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("mcp-{rpc_id}"));
+                let call_id = call_id(call, &rpc_id);
                 let mut input = call["params"]["arguments"].clone();
                 if let Value::String(raw) = &input {
                     input = serde_json::from_str(raw).unwrap_or(Value::Null);
@@ -150,7 +160,9 @@ mod tests {
         mcp: false,
         agents: false,
         workers: false,
+        combine: false,
         agent_engines: &[],
+        service: false,
     };
 
     #[test]
@@ -205,5 +217,19 @@ mod tests {
             "mcp__kernel__run_code,mcp__kernel__delegate,mcp__kernel__spawn_task,mcp__kernel__plan_tasks,mcp__kernel__wait,mcp__kernel__result"
         );
         assert_eq!(allowed_tools(NONE), TOOL_ID);
+    }
+
+    #[test]
+    fn a_call_id_never_carries_the_quotes_of_a_json_rpc_id() {
+        let call = |meta: Value| json!({ "params": { "_meta": meta } });
+        assert_eq!(
+            call_id(
+                &call(json!({ "claudecode/toolUseId": "toolu_01" })),
+                &json!("sdk-2")
+            ),
+            "toolu_01"
+        );
+        assert_eq!(call_id(&call(json!({})), &json!("sdk-2")), "mcp-sdk-2");
+        assert_eq!(call_id(&call(Value::Null), &json!(7)), "mcp-7");
     }
 }

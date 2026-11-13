@@ -4,7 +4,8 @@
 //! - [`cli`]: options and what they resolve
 //! - [`term`]: display, event view, cards in the terminal
 //! - [`engines`]: engines, connection, required accounts
-//! - [`accounts`], [`runs`], [`tasks`], [`usecases`], [`flags`], [`journal`], [`api`], [`search`]: the commands
+//! - [`accounts`], [`runs`], [`tasks`], [`usecases`], [`flags`], [`journal`], [`api`], [`search`],
+//!   [`secrets`]: the commands
 //! - [`workers`]: the workers of `--workers`, plain tasks of the same harness
 mod accounts;
 mod api;
@@ -16,6 +17,7 @@ mod programs;
 mod python_env;
 mod runs;
 mod search;
+mod secrets;
 mod tasks;
 mod term;
 mod usecases;
@@ -62,6 +64,19 @@ Tâches (checkpoint : numéro de tour, base pour le départ, ou empreinte d'un c
                               Nouvelle tâche partie de ce checkpoint, avec le résumé des tours d'avant :
                               worktree du même dépôt, ou dossier neuf pour une session sans projet
                               (refusé pour un dossier à toi)
+  task rebase <tâche> [--with-conflicts]
+                              Rejoue les changements de la tâche sur le commit actuel du projet (flag
+                              changes.rebase), après un checkpoint de sauvegarde qui l'annule ; refusé
+                              pendant un tour. Un conflit ne change rien et nomme ses fichiers ;
+                              --with-conflicts les pose dans le dossier de la tâche, à résoudre par un tour
+  task publish <tâche> [--branch nom] [--message texte] [--allow-tainted]
+                              Flag changes.publish : un seul commit (dernier checkpoint sur la base de la
+                              tâche) sur une nouvelle branche escape/<nom> poussée sur origin avec tes
+                              identifiants git, jamais forcée, puis une pull request en brouillon (gh
+                              connecté) ou son adresse. Projet, index et branches existantes intacts ;
+                              refusé pendant un tour, pour un dossier sur place ou sans changement, si
+                              le changement contient un fichier ou une valeur secrète (sans exception),
+                              et pour une tâche contaminée sauf --allow-tainted (noté au journal)
 
 Vérification
   journal check               Analyse le journal : tours inachevés, exécutions sans décision, cartes sans
@@ -70,6 +85,12 @@ Vérification
                               (--since 24h par défaut, --task, --json)
   journal transcript <tâche>  Transcription de la tâche, projetée du journal (--json : NDJSON brut)
   journal rebuild             Réécrit les transcriptions depuis le journal (--task : une seule)
+  secret list                 Identités du courtier de secrets (flag secrets.broker, secret-identities.json) :
+                              hôtes et valeur enregistrée ou non (jamais la valeur)
+  secret set <nom>            Enregistre la valeur d'une identité déclarée dans le coffre de la machine
+                              (trousseau sur macOS, sinon fichiers privés) : lue sur l'entrée standard, ou
+                              tapée sans écho dans un terminal, jamais en argument
+  secret remove <nom>         Retire la valeur d'une identité du coffre
   flags                       Feature flags : valeur, origine, étape
   flags set <nom> on|off|default
                               Enregistre un flag dans le dossier de données (flags.json)
@@ -217,6 +238,11 @@ fn main() -> ExitCode {
             tasks::restore(&options, task, checkpoint).map(|_| true)
         }
         ["task", "fork", task, checkpoint] => tasks::fork(&options, task, checkpoint).map(|_| true),
+        ["task", "rebase", task] => tasks::rebase(&options, task).map(|_| true),
+        ["task", "publish", task] => tasks::publish(&options, task).map(|_| true),
+        ["secret", "set", name] => secrets::set(&options, name).map(|_| true),
+        ["secret", "remove", name] => secrets::remove(&options, name).map(|_| true),
+        ["secret"] | ["secret", "list"] => secrets::list(&options).map(|_| true),
         ["flags"] | ["flags", "list"] => flags::list(&options).map(|_| true),
         ["flags", "set", name, value] => flags::set(&options, name, value).map(|_| true),
         ["journal", "check"] => journal::check(&options),

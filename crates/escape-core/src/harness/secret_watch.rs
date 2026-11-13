@@ -196,6 +196,10 @@ pub(in crate::harness) struct CellSecrets<'a> {
     seen: Vec<(String, Vec<String>)>,
     /// The secret files the cell changed.
     touched: Vec<String>,
+    /// Values the host learned are secret during the cell, no file holding them (an
+    /// identity's credential sent by `escape.service`): masked for the rest of the cell,
+    /// then for the rest of the task ([`Self::take_provided`]).
+    provided: Vec<(String, Vec<String>)>,
     /// The output not published yet, in order: until the next look, or, once a
     /// secret file changed (`held`), until the end of the cell.
     waiting: Vec<(Stream, String)>,
@@ -229,6 +233,7 @@ impl<'a> CellSecrets<'a> {
             known,
             seen: Vec::new(),
             touched: Vec::new(),
+            provided: Vec::new(),
             waiting: Vec::new(),
             held: false,
             looked: None,
@@ -310,6 +315,23 @@ impl<'a> CellSecrets<'a> {
         }
         changed |= self.rebuild();
         (changed, std::mem::take(&mut self.waiting))
+    }
+
+    /// A value the host knows is secret, under `source`: masked in the rest of the
+    /// cell's output at once. True when the values changed.
+    pub fn provide(&mut self, source: &str, value: String) -> bool {
+        match self.provided.iter_mut().find(|(s, _)| s == source) {
+            Some((_, values)) if values.contains(&value) => {}
+            Some((_, values)) => values.push(value.clone()),
+            None => self.provided.push((source.to_owned(), vec![value.clone()])),
+        }
+        self.add(source, vec![value]);
+        self.rebuild()
+    }
+
+    /// What [`Self::provide`] got, for the task to keep once the cell is over.
+    pub fn take_provided(&mut self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut self.provided)
     }
 
     /// The secret files the cell changed and the values read during it.

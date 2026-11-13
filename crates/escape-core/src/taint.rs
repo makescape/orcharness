@@ -24,7 +24,8 @@
 //!   Its driver forwards what the tool returned to the model itself: the
 //!   journal gets the redacted copy, the model never did.
 //!
-//! What counts as leaving ([`EXITS`]): `mcp.call` alone. The network of a
+//! What counts as leaving ([`EXITS`]): `mcp.call` and `secret.call` (the secret
+//! broker, `escape.service`). The network of a
 //! sandboxed kernel is off, and `escape.write_file` writes under the task's
 //! folder only. A native engine's own tools act outside the kernel: their
 //! permissions say whether they can leave (network, MCP, sub-agents), and
@@ -38,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Requests that send data out of the machine through the host.
-pub const EXITS: &[&str] = &["host:mcp.call"];
+pub const EXITS: &[&str] = &["host:mcp.call", "host:secret.call"];
 
 /// `.env.example` and its kind describe variables, they hold none.
 const ENV_TEMPLATES: &[&str] = &["example", "sample", "template", "dist", "defaults"];

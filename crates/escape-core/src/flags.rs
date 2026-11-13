@@ -27,6 +27,24 @@ pub enum Flag {
     SearchIndex,
     /// The kernel runs in escape's own Python environment, once prepared (DEV-ESC-83).
     PythonEnv,
+    /// Before a turn, a task whose instance's quota is exhausted switches to a fallback
+    /// instance the machine's `engine-fallbacks.json` lists (escape-host `fallback`).
+    QuotaFallback,
+    /// `escape.service(...)`: HTTPS calls under a declared identity whose credential the
+    /// harness adds (`harness::secret_broker`).
+    SecretsBroker,
+    /// Provider instances of `providers.json` on an OpenAI-compatible HTTPS endpoint.
+    ProvidersDeclarative,
+    /// The host starts ordinary tasks at the times of `schedules.json` (phase 1).
+    Schedules,
+    /// The user replays a task's change on the project's current commit (`harness::rebase`).
+    ChangesRebase,
+    /// A node of a plan may ask for `combine`: its worker starts with the changes of the
+    /// nodes it comes after already applied (`harness::plan::combine`).
+    PlanCombine,
+    /// A human publishes a task's change as one commit on a new branch pushed to `origin`,
+    /// with a draft pull request (`harness::publish`).
+    ChangesPublish,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -115,6 +133,82 @@ pub const FLAGS: &[FlagSpec] = &[
                   tour à l'ouverture de l'app ou par escape-harness python-env prepare ; sinon le \
                   Python de la machine, comme avant. Coupé : ni préparation ni usage.",
     },
+    FlagSpec {
+        flag: Flag::QuotaFallback,
+        name: "quota.fallback",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Moteurs et comptes",
+        summary: "Avant un tour, une session dont l'instance a un quota épuisé (relu à l'instant) \
+                  bascule sur une instance de secours listée dans engine-fallbacks.json, par le \
+                  changement de moteur habituel (reprise avec résumé) ; chaque décision est \
+                  journalisée. Usage inconnu : aucune bascule.",
+    },
+    FlagSpec {
+        flag: Flag::SecretsBroker,
+        name: "secrets.broker",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Fichiers et outils sous contrôle du harness · courtier de secrets",
+        summary: "escape.service(identité, url, …) dans le kernel : le harness appelle un service HTTPS \
+                  sous une identité déclarée dans secret-identities.json et ajoute lui-même son secret \
+                  (trousseau, sinon fichier privé) ; le kernel ne le voit jamais. Hôtes déclarés seulement, \
+                  aucune redirection suivie, une carte par appel dans tous les modes.",
+    },
+    FlagSpec {
+        flag: Flag::ProvidersDeclarative,
+        name: "providers.declarative",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Fournisseurs · escape-host",
+        summary: "Une instance de providers.json peut viser un point d'accès HTTPS compatible OpenAI \
+                  (baseUrl, protocole, modèles déclarés ou découverts, clé dans le coffre de la \
+                  machine) sans code de plus. Coupé : ces instances restent listées indisponibles.",
+    },
+    FlagSpec {
+        flag: Flag::Schedules,
+        name: "schedules",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Hôte · escape-host",
+        summary: "L'hôte démarre une tâche ordinaire aux heures de schedules.json (dossier de données \
+                  de la machine) : heures fixes ou intervalle, jours de la semaine, jamais plus large \
+                  que le mode Auto. Coupé : ni boucle ni lecture du fichier.",
+    },
+    FlagSpec {
+        flag: Flag::ChangesRebase,
+        name: "changes.rebase",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Changements · reprise sur le projet",
+        summary: "Quand le commit du projet a avancé depuis le départ d'une tâche, l'utilisateur peut \
+                  rejouer ses changements dessus (fusion à trois voies sans copie de travail, \
+                  escape-harness task rebase) : un checkpoint de sauvegarde d'abord, l'annulation par \
+                  sa restauration ; un conflit ne change rien et nomme ses fichiers. Coupé : refusé.",
+    },
+    FlagSpec {
+        flag: Flag::PlanCombine,
+        name: "plan.combine",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Travailleurs et plans",
+        summary: "Une tâche d'un plan peut demander `combine` : son travailleur part du dossier du \
+                  coordinateur avec les changements des tâches qu'elle suit déjà appliqués (fusion à \
+                  trois voies, sans toucher aucune copie de travail), pour intégrer, tester et rendre \
+                  un seul changement à appliquer. Un conflit fait échouer la tâche en nommant les \
+                  fichiers. Coupé : le champ n'existe pas.",
+    },
+    FlagSpec {
+        flag: Flag::ChangesPublish,
+        name: "changes.publish",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Projet et changements",
+        summary: "Publier une tâche : un seul commit (dernier checkpoint sur la base de la tâche) sur \
+                  une nouvelle branche escape/<nom> poussée sur origin avec les identifiants git de \
+                  l'utilisateur, jamais forcée, puis une pull request en brouillon (gh) ou son adresse. \
+                  Copie de travail, index et branches existantes intacts. Coupé : refusé.",
+    },
 ];
 
 impl Flag {
@@ -175,6 +269,15 @@ impl Default for Flags {
 }
 
 impl Flags {
+    /// These flags with `flag` off: what a part of a session that may not use it sees
+    /// (a sub-agent never calls a service, `secrets.broker`).
+    pub fn without(&self, flag: Flag) -> Self {
+        let mut flags = self.clone();
+        let source = flags.source(flag);
+        flags.0.insert(flag, (false, source));
+        flags
+    }
+
     pub fn with_runtime(&self, options: &crate::harness::RuntimeOptions) -> Self {
         let mut flags = self.clone();
         // A session that does not name the transport keeps the machine's.
@@ -349,7 +452,14 @@ mod tests {
                 "kernel.python_env": { "on": true, "source": "default" },
                 "claude.sdk": { "on": true, "source": "default" },
                 "runtime.context": { "on": false, "source": "default" },
+                "quota.fallback": { "on": false, "source": "default" },
                 "runtime.verify": { "on": false, "source": "default" },
+                "secrets.broker": { "on": false, "source": "default" },
+                "providers.declarative": { "on": false, "source": "default" },
+                "schedules": { "on": false, "source": "default" },
+                "changes.rebase": { "on": false, "source": "default" },
+                "plan.combine": { "on": false, "source": "default" },
+                "changes.publish": { "on": false, "source": "default" },
             })
         );
 

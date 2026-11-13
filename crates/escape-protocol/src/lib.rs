@@ -26,6 +26,10 @@ pub enum ToKernel {
         protocol: u32,
         task_id: String,
         worktree: String,
+        /// Optional `escape` helpers this task has (`service`: flag `secrets.broker`).
+        /// Left out when empty, so a kernel without one gets the frame it always got.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        helpers: Vec<String>,
     },
     Exec {
         id: u64,
@@ -153,6 +157,28 @@ mod tests {
         let mut buffer = Vec::new();
         write_frame(&mut buffer, message).unwrap();
         buffer
+    }
+
+    #[test]
+    fn an_init_without_helpers_is_the_frame_kernels_always_got() {
+        let init = |helpers: Vec<String>| ToKernel::Init {
+            protocol: 1,
+            task_id: "t".into(),
+            worktree: "/w".into(),
+            helpers,
+        };
+        assert_eq!(
+            serde_json::to_string(&init(Vec::new())).unwrap(),
+            r#"{"type":"init","protocol":1,"task_id":"t","worktree":"/w"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&init(vec!["service".into()])).unwrap(),
+            r#"{"type":"init","protocol":1,"task_id":"t","worktree":"/w","helpers":["service"]}"#
+        );
+        let old: ToKernel =
+            serde_json::from_str(r#"{"type":"init","protocol":1,"task_id":"t","worktree":"/w"}"#)
+                .unwrap();
+        assert_eq!(old, init(Vec::new()));
     }
 
     #[test]

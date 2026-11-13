@@ -1,7 +1,7 @@
 //! What the journal says about past work, per engine account: turns and tokens
 //! per day, turns per hour of the day. Counts only, never a consigne. Which event
 //! counts the tokens of an engine, and how, is in its entry of the registry.
-use crate::engines::{Entry, TokenReport, ENGINES};
+use crate::engines::{Entry, TokenReport, DECLARATIVE, ENGINES};
 use escape_store::journal::Event;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,7 +13,36 @@ pub fn kinds() -> Vec<&'static str> {
     std::iter::once("turn.started")
         .chain(std::iter::once("budget.usage"))
         .chain(ENGINES.iter().map(|entry| entry.usage.kind()))
+        // The declarative instances' driver: none of its events without its flag.
+        .chain(std::iter::once(DECLARATIVE.usage.kind()))
         .collect()
+}
+
+/// The entries counted: the registry's, then the declarative driver when the journal
+/// has work of it (`providers.declarative`, now or once). Without any, the answer is the
+/// registry's alone, as before that driver existed.
+pub(crate) fn counted(events: &[Event]) -> Vec<&'static Entry> {
+    let mut engines: Vec<&'static Entry> = ENGINES.iter().collect();
+    let declarative: &'static Entry = &DECLARATIVE;
+    let ran = |event: &Event| {
+        event.kind == declarative.usage.kind()
+            || (event.kind == "turn.started"
+                && event.payload["engine"].as_str().is_some_and(|engine| {
+                    owner(&engines, engine).is_none() && engine.contains(declarative.id)
+                }))
+    };
+    if events.iter().any(ran) {
+        engines.push(declarative);
+    }
+    engines
+}
+
+/// The entry whose engine `engine` (a `turn.started` name, `escape-codex`) is.
+pub(crate) fn owner<'a>(engines: &[&'a Entry], engine: &str) -> Option<&'a Entry> {
+    engines
+        .iter()
+        .copied()
+        .find(|entry| engine.contains(entry.id))
 }
 
 const DAY_MS: i64 = 86_400_000;
@@ -58,10 +87,10 @@ fn tokens_at(payload: &Value, pointer: &str) -> u64 {
 /// One count per provider of the registry, in its order: engines of one provider add
 /// up. `utc_offset_minutes` places events on the viewer's days and hours.
 pub fn summarize(events: &[Event], utc_offset_minutes: i32) -> Vec<ProviderActivity> {
-    let engines: &[Entry] = &ENGINES;
+    let engines = counted(events);
     let offset = i64::from(utc_offset_minutes) * 60_000;
     let mut providers: Vec<&'static str> = Vec::new();
-    for entry in engines {
+    for entry in &engines {
         if !providers.contains(&entry.provider) {
             providers.push(entry.provider);
         }
@@ -77,7 +106,7 @@ pub fn summarize(events: &[Event], utc_offset_minutes: i32) -> Vec<ProviderActiv
             // The account behind a turn; the scripted engine has none.
             let engine = event.payload.get("engine").and_then(Value::as_str);
             let Some(index) = engine
-                .and_then(|engine| engines.iter().find(|entry| engine.contains(entry.id)))
+                .and_then(|engine| owner(&engines, engine))
                 .and_then(slot)
             else {
                 continue;
@@ -113,7 +142,7 @@ pub fn summarize(events: &[Event], utc_offset_minutes: i32) -> Vec<ProviderActiv
         };
         totals[index].day(day).tokens += tokens;
     }
-    let costs = cost::summarize(events);
+    let costs = cost::summarize(events, &engines);
     providers
         .into_iter()
         .zip(totals)
@@ -154,9 +183,48 @@ mod tests {
                 "engine.codex.usage",
                 "engine.claude.usage",
                 "engine.openrouter.usage",
-                "engine.opencode.usage"
+                "engine.opencode.usage",
+                "engine.openai-compatible.usage"
             ]
         );
+    }
+
+    /// The declarative driver counts like OpenRouter, on the same path, and only when the
+    /// journal has work of it: otherwise the answer is the registry's alone.
+    #[test]
+    fn declarative_instances_count_only_when_they_worked() {
+        let others = [
+            event(0, "a", "turn.started", json!({ "engine": "escape-codex" })),
+            event(
+                0,
+                "a",
+                "engine.codex.usage",
+                json!({ "usage": { "totalTokens": 3 } }),
+            ),
+        ];
+        let before = summarize(&others, 0);
+        let providers: Vec<&str> = before.iter().map(|p| p.provider).collect();
+        assert_eq!(providers, ["chatgpt", "claude", "openrouter", "opencode"]);
+        let mut events = others.to_vec();
+        events.push(event(
+            DAY_MS,
+            "b",
+            "turn.started",
+            json!({ "engine": "escape-openai-compatible" }),
+        ));
+        events.push(event(
+            DAY_MS,
+            "b",
+            "engine.openai-compatible.usage",
+            json!({ "usage": { "totalTokens": 40 } }),
+        ));
+        let after = summarize(&events, 0);
+        assert_eq!(after[..4], before[..], "the registry's rows unchanged");
+        let declarative = &after[4];
+        assert_eq!(declarative.provider, "openai-compatible");
+        assert_eq!(declarative.tasks, 1);
+        assert_eq!(declarative.days[0].turns, 1);
+        assert_eq!(declarative.days[0].tokens, 40);
     }
 
     #[test]

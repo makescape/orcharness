@@ -109,6 +109,7 @@ mod tests {
 
     fn card(id: &str, task: &str) -> Card {
         Card {
+            secret_request: None,
             id: id.into(),
             task_id: task.into(),
             turn: 1,

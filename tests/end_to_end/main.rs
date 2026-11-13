@@ -13,7 +13,10 @@ mod kernel_limits;
 mod modes_agents;
 mod permissions;
 #[cfg(feature = "orchestration")]
+mod plan_combine;
+#[cfg(feature = "orchestration")]
 mod plans;
+mod publish_rebase;
 mod python_env;
 mod rules;
 #[cfg(feature = "orchestration")]

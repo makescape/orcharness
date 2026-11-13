@@ -138,10 +138,19 @@ pub struct Instance {
     /// endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<Endpoint>,
-    /// Never written by escape: an entry naming an address of its own is unavailable,
-    /// escape only sends to its own constants.
+    /// Never written by escape. For the drivers of escape's own endpoints, an entry naming
+    /// an address of its own is unavailable: they only send to their constants. For the
+    /// OpenAI-compatible driver (`super::declarative`), the HTTPS address it calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<serde_json::Value>,
+    /// The wire protocol of a declarative instance (`openai-chat`); read only for the
+    /// OpenAI-compatible driver (`super::declarative`), ignored by the others as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// The models of a declarative instance: a list, or `"discover"`. Kept as read, so
+    /// a malformed one leaves the instance listed unavailable with its reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<serde_json::Value>,
 }
 
 fn enabled() -> bool {
@@ -171,4 +180,8 @@ pub struct InstanceView {
     pub duplicate_of: Option<InstanceId>,
     /// Where an instance billed to the API sends its requests; `null` for the others.
     pub endpoint: Option<Endpoint>,
+    /// The HTTPS address a declarative instance calls (`providers.declarative`), as its
+    /// entry writes it. Absent for every other instance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }

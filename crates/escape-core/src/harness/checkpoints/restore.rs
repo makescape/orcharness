@@ -4,6 +4,7 @@
 //! its next message.
 
 use super::{resolve, short};
+use crate::harness::rebase::Bases;
 use crate::harness::resume::unfinished_turn;
 use crate::harness::{Harness, HarnessError, Reopened, Task};
 use escape_git::FileChange;
@@ -54,12 +55,19 @@ impl Harness {
             &task.scratch,
         )?;
         let message = format!("escape {} · retour au {label}", task.id);
+        // A checkpoint made before or after a rebase counts from the base it was made on.
+        let before = task.worktree.base.clone();
+        let base = Bases::read(&events)
+            .of(&known.commit)
+            .map_or_else(|| before.clone(), str::to_owned);
+        task.worktree.base.clone_from(&base);
         let done = task
             .worktree
             .restore(&known.commit, &backup.commit, &message, &task.scratch);
         let done = match done {
             Ok(done) => done,
             Err(error) => {
+                task.worktree.base = before;
                 let reason = error.to_string();
                 // Best effort: the error is what the caller must hear.
                 let _ = self.record(
@@ -74,6 +82,9 @@ impl Harness {
                 )));
             }
         };
+        if task.worktree.base != before {
+            self.follow_base(task);
+        }
         // Variables of earlier cells describe files that went back: a new kernel.
         task.kernel.shutdown();
         // The next cell compares with the folder as it is now, not as the last cell left it.
@@ -95,6 +106,10 @@ impl Harness {
             changes: done.changes,
         };
         let mut payload = serde_json::to_value(&restored).unwrap_or_default();
+        // Only when it moved: a journal without a rebase reads as it always did.
+        if base != before {
+            payload["base"] = json!(base);
+        }
         payload["kernelRestarted"] = json!(true);
         payload["note"] = json!(note);
         self.record(&task.id, None, "checkpoint.restored", payload)?;

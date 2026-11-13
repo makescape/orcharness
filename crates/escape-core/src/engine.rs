@@ -111,6 +111,13 @@ const GREP_NOT_RG: &str =
 
 /// Added when the task has MCP servers (`--mcp`): the harness reaches them, the
 /// model calls them from the kernel, each call checked and journaled.
+/// Added when the kernel has `escape.service` (flag `secrets.broker`).
+pub(crate) const SERVICE_INSTRUCTIONS: &str = "To call an https:// service under an identity the user declared on \
+this machine, use `escape.service(identity, url, method=\"GET\", headers=None, body=None, json=None)`: the harness \
+adds that identity's credential to the request, so the secret is never visible to your code or to you, only the \
+identity's declared hosts are reachable, and each call waits for a human's approval. It returns `.status`, \
+`.headers`, `.text` and `.json()`.";
+
 pub(crate) const MCP_INSTRUCTIONS: &str = "MCP servers are attached to this task. `escape.mcp_tools()` lists each server \
 with its tools and their input schemas; call a tool with `escape.mcp(server, tool, **arguments)`. It returns the MCP \
 result: `.text` joins its text parts, `['content']` holds every part (images as base64 `data`, also shown to you with the result of the cell), and \
@@ -173,9 +180,15 @@ pub struct Capabilities {
     /// The engine also gets `spawn_task`, `plan_tasks`, `wait` and `result`: workers
     /// that write, each a task of its own ([`crate::engine_tools`]).
     pub workers: bool,
+    /// With `workers`, a node of `plan_tasks` may ask for `combine` (flag `plan.combine`):
+    /// off, the tool's schema and description are those without it, byte for byte.
+    pub combine: bool,
     /// The engines a sub-agent may run on, as the driver's registry names them
     /// (`codex`, `claude`): escape-core knows none.
     pub agent_engines: &'static [&'static str],
+    /// `escape.service(...)` is in the kernel (flag `secrets.broker`): the instructions
+    /// say so. Off, they are those without it, byte for byte.
+    pub service: bool,
 }
 
 /// « `codex` or `claude` », « `a`, `b` or `c` ».
@@ -197,7 +210,9 @@ impl Capabilities {
             mcp: false,
             agents: false,
             workers: false,
+            combine: flags.on(Flag::PlanCombine),
             agent_engines: &[],
+            service: flags.on(Flag::SecretsBroker),
         }
     }
 
@@ -214,6 +229,10 @@ impl Capabilities {
         };
         let base = match self.mcp {
             true => format!("{base} {MCP_INSTRUCTIONS}"),
+            false => base,
+        };
+        let base = match self.service {
+            true => format!("{base} {SERVICE_INSTRUCTIONS}"),
             false => base,
         };
         let base = match self.agents {
@@ -241,6 +260,9 @@ impl Capabilities {
         }
         if self.mcp {
             helpers.push_str(", escape.mcp_tools(), escape.mcp(server, tool, **arguments)");
+        }
+        if self.service {
+            helpers.push_str(", escape.service(identity, url, method=\"GET\", …)");
         }
         TOOL_DESCRIPTION.replace("escape.info().", &format!("{helpers}."))
     }
@@ -696,7 +718,9 @@ mod tests {
                 agents: bits & 4 != 0,
                 container: (bits & 8 != 0).then_some(60),
                 workers: bits & 4 != 0,
+                combine: bits & 4 != 0,
                 agent_engines: &["codex", "claude"],
+                service: bits & 2 != 0,
             };
             texts.push(capabilities.instructions());
             texts.push(capabilities.tool_description());
@@ -826,7 +850,9 @@ mod tests {
             mcp: false,
             agents: false,
             workers: false,
+            combine: false,
             agent_engines: &[],
+            service: false,
         };
         let text = container.instructions();
         assert!(text.contains("the network is on"));

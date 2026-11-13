@@ -43,18 +43,21 @@ impl Harness {
         if git_dir.is_some() {
             self.check_folder(&PathBuf::from(field("worktree")?))?;
         }
+        // `task.created.base`, unless a rebase moved it since.
+        field("base")?;
+        let base = crate::harness::rebase::task_base(&events).unwrap_or_default();
         let worktree = match git_dir {
             Some(git_dir) => Worktree::reopen_in_place(
                 &PathBuf::from(field("worktree")?),
                 &PathBuf::from(git_dir),
                 task_id,
-                field("base")?,
+                &base,
             )?,
             None => Worktree::reopen(
                 &PathBuf::from(field("repo")?),
                 &PathBuf::from(field("worktree")?),
                 task_id,
-                field("base")?,
+                &base,
             )?,
         };
         let scratch = self.scratch(task_id)?;

@@ -120,7 +120,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(host.start(
                 task_id(&call.task_id)?,
                 &folder(&call.repo)?,
-                EngineChoice::parse(&call.engine)?,
+                host.engine_named(&call.engine)?,
                 account_id(call.account.as_deref())?,
                 instance_id(call.instance.as_deref())?,
                 call.placement,
@@ -175,9 +175,9 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 .as_deref()
                 .map(|a| account_id(Some(a)))
                 .transpose()?;
-            json(host.resume(
+            json(host.resume_with_quota_fallback(
                 task_id(&call.task_id)?,
-                EngineChoice::parse(&call.engine)?,
+                host.engine_named(&call.engine)?,
                 account,
                 instance_id(call.instance.as_deref())?,
                 call.turn.into_turn()?,
@@ -193,7 +193,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 turn: TurnFields,
             }
             let call: Call = args(params)?;
-            json(host.send(&task_id(&call.task_id)?, call.turn.into_turn()?)?)
+            json(host.send_with_quota_fallback(&task_id(&call.task_id)?, call.turn.into_turn()?)?)
         }
         "harness_interrupt" => {
             let call: TaskCall = args(params)?;
@@ -275,7 +275,7 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
                 provider: String,
             }
             let call: Call = args(params)?;
-            json(host.model_catalog(EngineChoice::parse(&call.engine)?, &call.provider)?)
+            json(host.model_catalog(host.engine_named(&call.engine)?, &call.provider)?)
         }
         // Its provider instances (`providers`): read, the import of old accounts aside.
         "harness_provider_instances" => json(host.provider_instances()?),
@@ -301,7 +301,7 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
                 instance: Option<String>,
             }
             let call: Call = args(params)?;
-            let engine = EngineChoice::parse(&call.engine)?;
+            let engine = host.engine_named(&call.engine)?;
             // Both checked, as the window names both: a bad account is refused even
             // beside an instance.
             let account = account_id(call.account.as_deref())?;
@@ -732,6 +732,21 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         "harness_engine_places" | "harness_set_engine_limit" => {
             crate::places::rpc(host, method, params)
         }
+        // The experimental modules: their flags, their settings files, and a task's
+        // change published or replayed on its project (`modules`).
+        "harness_flags"
+        | "harness_flag_set"
+        | "harness_quota_fallbacks"
+        | "harness_quota_fallbacks_save"
+        | "harness_schedules"
+        | "harness_schedules_save"
+        | "harness_secret_identities"
+        | "harness_secret_identities_save"
+        | "harness_secret_value_set"
+        | "harness_secret_value_remove"
+        | "harness_provider_endpoint_add"
+        | "harness_publish_changes"
+        | "harness_rebase_task" => crate::modules::rpc(host, method, params),
         other => match legacy_accounts(other, params) {
             Some((generic, params)) => engine_accounts(host, generic, params),
             None => Err(format!("méthode inconnue : {other}")),
@@ -1066,6 +1081,7 @@ mod tests {
             &after[end..],
             include_str!("maintenance/mod.rs"),
             include_str!("places/mod.rs"),
+            include_str!("modules.rs"),
         ];
         for name in &routed {
             let arm = format!("\"{name}\" =>");
