@@ -175,14 +175,19 @@ impl Response {
 
 fn token_usage(usage: &Value, model: &str) -> TokenUsage {
     let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);
-    let cached = usage["prompt_tokens_details"]["cached_tokens"]
+    let details = &usage["prompt_tokens_details"];
+    let cached = details["cached_tokens"].as_u64().unwrap_or(0).min(prompt);
+    // `prompt_tokens` counts the tokens written to the cache too. OpenRouter does not
+    // say their duration; escape asks for none, so they are the 5 minute writes.
+    let written = details["cache_write_tokens"]
         .as_u64()
         .unwrap_or(0)
-        .min(prompt);
+        .min(prompt - cached);
     TokenUsage {
         model: Some(model.into()),
-        input: prompt - cached,
+        input: prompt - cached - written,
         cache_read: cached,
+        cache_write: written,
         output: usage["completion_tokens"].as_u64().unwrap_or(0),
         ..Default::default()
     }
@@ -225,6 +230,34 @@ mod tests {
         let usage = response.finish(caps(), "x").unwrap().usage.unwrap();
         assert_eq!((usage.input, usage.cache_read, usage.output), (15, 5, 4));
         assert!(Response::new("OpenRouter").finish(caps(), "x").is_err());
+    }
+    #[test]
+    fn cache_writes_are_taken_out_of_the_input() {
+        let mut response = Response::new("OpenRouter");
+        response
+            .chunk(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+            .unwrap();
+        response.chunk(json!({"choices":[],"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":600,"cache_write_tokens":390},"completion_tokens":4}})).unwrap();
+        let usage = response.finish(caps(), "x").unwrap().usage.unwrap();
+        assert_eq!(
+            (
+                usage.input,
+                usage.cache_read,
+                usage.cache_write,
+                usage.cache_write_long
+            ),
+            (10, 600, 390, 0)
+        );
+        // A write count above what the prompt holds never makes the input negative.
+        let mut odd = Response::new("OpenRouter");
+        odd.chunk(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+            .unwrap();
+        odd.chunk(json!({"choices":[],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":50},"completion_tokens":1}})).unwrap();
+        let usage = odd.finish(caps(), "x").unwrap().usage.unwrap();
+        assert_eq!(
+            (usage.input, usage.cache_read, usage.cache_write),
+            (0, 4, 6)
+        );
     }
     #[test]
     fn reasoning_and_content_in_one_chunk_are_kept_with_tool_continuations() {

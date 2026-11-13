@@ -12,8 +12,14 @@ OpenAI-compatible HTTPS endpoint, so adding a provider of that family is an entr
   journal fields and messages; only the address and the name in errors are parameters.
 - Protocol `openai-chat`: `POST <baseUrl>/chat/completions` with `stream: true`, `tools`,
   `stream_options.include_usage`; `max_tokens` only for a model that declares `maxOutputTokens`
-  (`Service::omit_unknown_output`). OpenRouter's body is unchanged: `max_tokens` always, `0` included, as
-  319c157 sent it (golden test `openrouter_request_bodies_are_byte_identical_to_the_pinned_ones`).
+  (`Service::omit_unknown_output`). OpenRouter's body is 319c157's (`max_tokens` always, `0` included)
+  plus its prompt cache hints since 13/11/2026 (`Service::cache_hints`): a random `session_id` per
+  conversation for sticky routing to one provider cache, and the top-level `cache_control` an
+  `anthropic/` model needs to cache at all (golden test
+  `openrouter_request_bodies_are_byte_identical_to_the_pinned_ones`). A declarative endpoint gets
+  neither: it may refuse fields it does not know. Cache writes (`prompt_tokens_details.cache_write_tokens`)
+  are counted apart from the input, as 5 minute writes. Each `usage` event carries the request's
+  `inputTokens`, `cachedInputTokens` and `cacheWriteTokens` for the bench.
   Events are `openai-compatible.usage` and `openai-compatible.reasoning`.
 - HTTPS only: `baseUrl` must be `https://` with a host and no credentials, query or fragment; the client
   is built with `https_only(true)` (rustls, platform verification) whatever the URL says.

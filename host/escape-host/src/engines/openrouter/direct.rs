@@ -27,6 +27,11 @@ pub struct Service {
     /// Leave `max_tokens` out for a model that declares no output limit (declarative
     /// instances). OpenRouter always sends it, `0` included, as it always did.
     pub omit_unknown_output: bool,
+    /// Send OpenRouter's prompt cache hints: a `session_id` per conversation, so every
+    /// request of it reaches the same provider cache, and the top-level `cache_control`
+    /// Anthropic models need to cache at all. Off for a declarative endpoint, which
+    /// may refuse fields it does not know.
+    pub cache_hints: bool,
 }
 
 impl Service {
@@ -37,6 +42,7 @@ impl Service {
             engine: "escape-openrouter",
             prefix: "openrouter/",
             omit_unknown_output: false,
+            cache_hints: true,
         }
     }
 
@@ -64,6 +70,16 @@ pub struct Direct {
     failed: Option<EngineExit>,
     request_usage: TokenUsage,
     mode: PermissionMode,
+    /// This conversation's sticky routing key: random, it names nothing of the user.
+    session: String,
+}
+
+/// 128 random bits in hex: OpenRouter accepts up to 256 characters.
+fn session_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| format!("identifiant de session indisponible : {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 impl Direct {
@@ -103,6 +119,7 @@ impl Direct {
             failed: None,
             request_usage: TokenUsage::default(),
             mode: PermissionMode::Ask,
+            session: session_id()?,
         })
     }
 
@@ -135,6 +152,14 @@ impl Direct {
         if model.output > 0 || !self.service.omit_unknown_output {
             body["max_tokens"] = json!(model.output.min(32768));
         }
+        if self.service.cache_hints {
+            body["session_id"] = json!(self.session);
+            // Anthropic caches nothing without a breakpoint; the top-level one moves
+            // with the conversation. Other providers cache on their own.
+            if model.id.starts_with("anthropic/") {
+                body["cache_control"] = json!({"type":"ephemeral"});
+            }
+        }
         body
     }
 
@@ -148,9 +173,16 @@ impl Direct {
         self.usage.add(&delta);
         self.ready
             .push_back(EngineStep::Usage(vec![self.usage.clone()]));
+        // One event per request: the bench follows the prompt cache request by request.
+        let prompt = delta.input + delta.cache_read + delta.cache_write + delta.cache_write_long;
         self.ready.push_back(EngineStep::Event {
             kind: format!("{}.usage", self.service.id),
-            payload: json!({"usage":{"totalTokens":delta.total()}}),
+            payload: json!({"usage":{
+                "totalTokens": delta.total(),
+                "inputTokens": prompt,
+                "cachedInputTokens": delta.cache_read,
+                "cacheWriteTokens": delta.cache_write + delta.cache_write_long,
+            }}),
         });
     }
 
@@ -410,11 +442,13 @@ mod tests {
         assert!(engine.start_turn("retry without recap").is_err());
     }
     /// The request body exactly as 319c157 built it (`max_tokens` always present, `0`
-    /// included): the golden OpenRouter must keep producing byte for byte.
+    /// included), plus the prompt cache hints: the golden OpenRouter must keep producing
+    /// byte for byte.
     fn pinned_body(engine: &Direct) -> Value {
         let model = &engine.models[engine.selected];
         json!({"model":model.id,"messages":engine.history,"tools":engine.tools,"tool_choice":"auto","parallel_tool_calls":false,
-            "stream":true,"stream_options":{"include_usage":true},"max_tokens":model.output.min(32768)})
+            "stream":true,"stream_options":{"include_usage":true},"max_tokens":model.output.min(32768),
+            "session_id":engine.session})
     }
     #[test]
     fn openrouter_request_bodies_are_byte_identical_to_the_pinned_ones() {
@@ -467,6 +501,50 @@ mod tests {
         assert!(engine.request_body().get("max_tokens").is_none());
         engine.models[0].output = 4096;
         assert_eq!(engine.request_body()["max_tokens"], 4096);
+    }
+    #[test]
+    fn openrouter_conversations_are_sticky_and_anthropic_models_cache() {
+        let mut engine = engine();
+        let body = engine.request_body();
+        let session = body["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(session.len(), 32);
+        assert!(body.get("cache_control").is_none());
+        engine.models[0].id = "anthropic/claude-sonnet-5.5".into();
+        engine.history.push(json!({"role":"user","content":"next"}));
+        let body = engine.request_body();
+        // The same key for every request of the conversation, another for the next one.
+        assert_eq!(body["session_id"], session);
+        assert_eq!(body["cache_control"], json!({"type":"ephemeral"}));
+        assert_ne!(super::session_id().unwrap(), session);
+        // A declarative endpoint gets neither field.
+        engine.service.cache_hints = false;
+        let body = engine.request_body();
+        assert!(body.get("session_id").is_none() && body.get("cache_control").is_none());
+    }
+    #[test]
+    fn usage_event_reports_each_request_prompt_cache() {
+        let mut engine = engine();
+        engine.request_usage = TokenUsage::default();
+        engine.report_usage(TokenUsage {
+            model: Some("maker/model".into()),
+            input: 10,
+            cache_read: 900,
+            cache_write: 90,
+            output: 5,
+            ..Default::default()
+        });
+        let event = engine
+            .ready
+            .iter()
+            .find_map(|step| match step {
+                EngineStep::Event { payload, .. } => Some(payload.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            event["usage"],
+            json!({"totalTokens":1005,"inputTokens":1000,"cachedInputTokens":900,"cacheWriteTokens":90})
+        );
     }
     #[test]
     fn wrong_tool_result_fails_without_starting_another_request() {

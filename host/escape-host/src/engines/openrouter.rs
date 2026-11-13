@@ -130,6 +130,7 @@ pub(crate) fn compatible(
         engine: "escape-openai-compatible",
         prefix: "",
         omit_unknown_output: true,
+        cache_hints: false,
     };
     Ok(Box::new(direct::Direct::new(
         service,
