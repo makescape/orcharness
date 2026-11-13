@@ -65,6 +65,8 @@ pub const METHODS: &[Method] = &[
     reads("harness_opencode_settings"),
     works("harness_opencode_settings_save"),
     reads("harness_engines"),
+    // Switches an API driver (OpenRouter) on or off on the machine (13/11/2026).
+    works("harness_driver_enable"),
     reads("harness_provider_instances"),
     // Provider instances: an account, or a home and a key in the vault (`providers`).
     works("harness_provider_instance_add"),
@@ -259,6 +261,7 @@ mod tests {
             "harness_engine_account_add",
             "harness_engine_account_rename",
             "harness_engine_account_remove",
+            "harness_driver_enable",
             "harness_provider_instance_add",
             "harness_provider_instance_update",
             "harness_provider_instance_remove",

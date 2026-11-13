@@ -239,6 +239,15 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
         }
         // The registry of this machine: the engines its sessions can run on.
         "harness_engines" => host.engine_descriptors(),
+        "harness_driver_enable" => {
+            #[derive(Deserialize)]
+            struct Call {
+                driver: String,
+                enabled: bool,
+            }
+            let call: Call = args(params)?;
+            host.driver_enable(&call.driver, call.enabled)
+        }
         "harness_opencode_questions" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -675,6 +684,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_opencode_settings"
         | "harness_opencode_settings_save"
         | "harness_engines"
+        | "harness_driver_enable"
         | "harness_provider_instances"
         | "harness_provider_instance_add"
         | "harness_provider_instance_update"
@@ -851,6 +861,47 @@ mod tests {
             json!({ "engine": "gemini" }),
         );
         assert!(unknown.unwrap_err().contains("non branché"));
+    }
+
+    /// « Réglages → Fournisseurs »: OpenRouter switched off and on again by the
+    /// console's names, the registry answering each time; Codex is refused.
+    #[test]
+    fn an_api_driver_is_switched_off_and_on_by_the_console_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let openrouter = |engines: &Value| {
+            engines
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == "openrouter")
+                .unwrap()["enabled"]
+                .clone()
+        };
+        assert_eq!(
+            openrouter(&dispatch(&host, "harness_engines", json!({})).unwrap()),
+            true
+        );
+        let off = json!({ "driver": "openrouter", "enabled": false });
+        assert_eq!(
+            openrouter(&dispatch(&host, "harness_driver_enable", off).unwrap()),
+            false
+        );
+        assert_eq!(
+            openrouter(&dispatch(&host, "harness_engines", json!({})).unwrap()),
+            false
+        );
+        let on = json!({ "driver": "openrouter", "enabled": true });
+        assert_eq!(
+            openrouter(&dispatch(&host, "harness_driver_enable", on).unwrap()),
+            true
+        );
+        let codex = json!({ "driver": "codex", "enabled": false });
+        let refused = dispatch(&host, "harness_driver_enable", codex).unwrap_err();
+        assert!(refused.contains("ses connexions"), "{refused}");
+        let unknown = json!({ "driver": "gemini", "enabled": false });
+        assert!(dispatch(&host, "harness_driver_enable", unknown).is_err());
+        assert!(dispatch(&host, "harness_driver_enable", json!({})).is_err());
     }
 
     /// « Réglages → MCP » by the console's names: a server added, turned off,

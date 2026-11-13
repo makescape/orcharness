@@ -9,6 +9,7 @@
 //! speak of instances: the old account calls stay the way to create, rename and
 //! remove them, and the book follows. Nothing is moved, nothing is erased here.
 pub(crate) mod declarative;
+pub(crate) mod drivers;
 pub mod endpoint;
 mod env;
 mod identity;

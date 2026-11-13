@@ -43,6 +43,13 @@ impl Bound {
         if !self.entry.enabled {
             return Err(format!("instance {} désactivée", self.id));
         }
+        // Switched off since the session was bound: refused at its engine's next start.
+        if let Some(refused) = EngineChoice::parse_on(&self.entry.driver, data_dir)
+            .ok()
+            .and_then(|driver| super::drivers::refusal(data_dir, driver))
+        {
+            return Err(refused);
+        }
         let resolved = if self.entry.environment.is_empty() {
             Vec::new()
         } else {
@@ -126,6 +133,10 @@ pub(super) fn require_ready(
     id: &InstanceId,
     entry: &Instance,
 ) -> Result<(), String> {
+    // A driver switched off on the machine (`drivers`): none of its instances starts.
+    if let Some(refused) = super::drivers::refusal(data_dir, engine) {
+        return Err(refused);
+    }
     let default = *id == InstanceId::default_of(engine.id());
     match availability(data_dir, engine, default, entry) {
         Availability::Ready => Ok(()),
@@ -345,6 +356,38 @@ mod tests {
             .bind_instance(codex, Some(&id), &AccountId::default())
             .unwrap_err();
         assert!(refused.contains("Codex"), "{refused}");
+    }
+
+    /// An OpenRouter key stays ready while its driver is switched off on the machine,
+    /// but nothing starts on it until the driver is switched on again.
+    #[test]
+    fn an_instance_of_a_driver_switched_off_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let openrouter = EngineChoice::parse("openrouter").unwrap();
+        let id = host
+            .add_provider_instance(InstanceAdd {
+                driver: "openrouter".into(),
+                label: "Clé".into(),
+                auth: AuthMethod::ApiKey,
+                endpoint: None,
+                api_key: Some("sk-or-v1-launch-0123456789abcdef".into()),
+            })
+            .unwrap()
+            .id;
+        host.driver_enable("openrouter", false).unwrap();
+        let refused = host
+            .bind_instance(openrouter, Some(&id), &AccountId::default())
+            .unwrap_err();
+        assert!(refused.contains("OpenRouter désactivé"), "{refused}");
+        host.driver_enable("openrouter", true).unwrap();
+        let bound = host
+            .bind_instance(openrouter, Some(&id), &AccountId::default())
+            .unwrap();
+        // Switched off while a session runs on it: its engine's next start is refused.
+        host.driver_enable("openrouter", false).unwrap();
+        let refused = bound.identity(dir.path()).unwrap_err();
+        assert!(refused.contains("OpenRouter désactivé"), "{refused}");
     }
 
     /// An instance that is not ready is refused with its reason, never replaced.
