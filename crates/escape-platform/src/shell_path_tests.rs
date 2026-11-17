@@ -126,7 +126,9 @@ fn inherited_stdout_is_bounded(escape: bool) {
         "capture returned {result:?} after {elapsed:?}; before watchdog={returned_before_watchdog}"
     );
     let state = observed.expect("shell must exit and holder must handshake before deadline");
-    assert_eq!(state[1] == state[2], escape, "session escape control");
+    // The probe leads a session itself: a holder that stayed is in the shell's
+    // group, one that escaped leads its own.
+    assert_eq!(state[1] == state[0], escape, "session escape control");
     assert!(
         returned_before_watchdog,
         "capture exceeded its deadline after the shell exited"
@@ -155,6 +157,22 @@ fn an_exited_shell_with_inherited_stdout_is_still_bounded() {
 #[test]
 fn an_escaped_stdout_holder_cannot_extend_the_deadline() {
     inherited_stdout_is_bounded(true);
+}
+
+/// With only a group of its own, an interactive shell takes the foreground of the
+/// terminal the app was started from, and stops whoever reads it.
+#[test]
+fn the_probe_leads_a_session_without_a_controlling_terminal() {
+    let mut command = Command::new("python3");
+    command.args([
+        "-c",
+        "import os\ntry:\n    os.close(os.open('/dev/tty', os.O_RDWR))\n    tty = 'terminal'\nexcept OSError:\n    tty = 'none'\nprint(os.getpid(), os.getsid(0), tty)",
+    ]);
+    let output = output_within(command, SHELL_TIMEOUT).unwrap();
+    let fields: Vec<&str> = output.split_whitespace().collect();
+    assert_eq!(fields.len(), 3, "{output}");
+    assert_eq!(fields[0], fields[1], "pid and session: {output}");
+    assert_eq!(fields[2], "none", "{output}");
 }
 
 #[test]
