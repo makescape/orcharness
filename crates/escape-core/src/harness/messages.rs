@@ -17,6 +17,8 @@ pub(super) const INSTRUCTIONS: &str = "Only `run_code` can send your messages to
 /// built with the experimental loop only).
 #[cfg(feature = "orchestration")]
 pub(super) const CONTINUE_REVIEW_AFTER_FAILURE: &str = "An API error ended your last response before it finished (a response longer than the output limit, or an overloaded service). A cell that response was still writing never ran. Continue your review from what you have already observed, then send your report.";
+/// Sent once per turn, when the model first ends a turn in which it acted (`runtime.self_check`).
+pub(super) const SELF_CHECK: &str = "Before you finish, audit the current state against the user objective, requirement by requirement. Run fresh checks now rather than relying on earlier output: every file, path, format, name, number and constraint the objective states, and the edge cases they imply. Fix whatever fails or is missing. Then end your turn with your final answer and say which checks you ran.";
 pub(super) const CONTINUE_AFTER_FAILURE: &str = "An API error ended your last response before it finished (a response longer than the output limit, or an overloaded service). A tool call that response was still writing never ran. Check the current state of the files first, then continue the task; if the response was long, split large writes across several smaller cells.";
 
 pub(super) const REQUEST_FINAL: &str = "Your turn ended without a final message. Send the complete answer to the user's request now with `escape.say(text, final=True)` in a `run_code` cell. Ordinary assistant text will be ignored.";

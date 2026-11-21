@@ -859,6 +859,7 @@ fn connect_codex(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
 
 fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     let mut config = claude_identity_config(at.data_dir, at.identity)?;
+    config.refusal_fallback = at.flags.on(escape_core::flags::Flag::ClaudeRefusalFallback);
     if at.flags.on(escape_core::flags::Flag::ClaudeSdk) {
         config.sdk_bridge =
             Some(escape_engine_claude::sdk::program(at.data_dir).map_err(|e| e.to_string())?);

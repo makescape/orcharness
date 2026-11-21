@@ -6,7 +6,7 @@ mod completion;
 mod native;
 mod phases;
 mod tools;
-use super::messages::{ExplicitMessages, CONTINUE_AFTER_FAILURE, REQUEST_FINAL};
+use super::messages::{ExplicitMessages, CONTINUE_AFTER_FAILURE, REQUEST_FINAL, SELF_CHECK};
 use super::CompletionStatus;
 use crate::engine::{DeltaKind, Engine, EngineStep, ToolResult};
 use completion::ReviewLoop;
@@ -224,6 +224,9 @@ impl Harness {
             .then(ExplicitMessages::default);
         let mut requested_final = false;
         let mut continued = 0;
+        // Once per turn, and only for a turn that acted: a chat answer has nothing to check.
+        let mut self_check = !engine.uses_native_tools()
+            && self.config.flags.on(crate::flags::Flag::RuntimeSelfCheck);
         while stopped.is_none() {
             // Stopped from outside: the result of the last tool is not given to the
             // engine, which would go on from it (an interrupted cell run again).
@@ -328,6 +331,27 @@ impl Harness {
                             stopped = retry.err();
                             continue;
                         }
+                    }
+                    if self_check && executed > 0 {
+                        self_check = false;
+                        let audit = self.budget_left(task).and_then(|()| {
+                            self.check_runtime_room(task, SELF_CHECK)?;
+                            self.record(
+                                &task.id,
+                                Some(turn),
+                                "runtime.self_check",
+                                json!({"executed": executed}),
+                            )?;
+                            engine.start_turn(SELF_CHECK)?;
+                            task.spend.start_turn();
+                            Ok(())
+                        });
+                        // The answer given before the audit is not the turn's final one.
+                        if let Some(explicit) = explicit.as_mut() {
+                            explicit.final_message = None;
+                        }
+                        stopped = audit.err();
+                        continue;
                     }
                     if !verify {
                         break;

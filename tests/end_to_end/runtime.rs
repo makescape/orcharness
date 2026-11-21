@@ -140,6 +140,43 @@ impl Engine for CutOnce {
     }
 }
 
+/// `runtime.self_check`: a turn that acted gets one audit request before it ends, and only one;
+/// a turn that only answered gets none.
+#[test]
+fn a_turn_that_acted_audits_its_work_once_before_it_ends() {
+    if python().is_none() {
+        return;
+    }
+    for (cells, audits) in [(&["print(1)"][..], 1), (&[][..], 0)] {
+        let dir = tempdir();
+        let repo = repo(dir.path());
+        let h = crate::support::harness_with_flags(
+            dir.path(),
+            &["runtime.self_check"],
+            Arc::new(Collect::default()),
+        );
+        let mut t = h.create_task(&repo, "self-check", "HEAD").unwrap();
+        let mut e = Runtime::new("", cells);
+        let summary = h.run_turn(&mut t, "Write it", &mut e).unwrap();
+        // The scripted engine plays its cells again for the audit turn.
+        assert_eq!(summary.executed, cells.len() * (1 + audits));
+        let prompts = e.calls.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1 + audits, "{prompts:?}");
+        if audits == 1 {
+            assert!(prompts[1].starts_with("Before you finish, audit the current state"));
+        }
+        let events = h.journal().task_events(&t.id).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "runtime.self_check")
+                .count(),
+            audits
+        );
+        h.close_task(t).unwrap();
+    }
+}
+
 /// A review on every candidate, which is not the default (`on_failure`).
 fn review_always(h: &escape_harness::Harness, t: &escape_harness::Task) {
     h.configure_review(

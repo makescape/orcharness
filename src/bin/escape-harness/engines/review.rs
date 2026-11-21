@@ -101,6 +101,9 @@ pub(crate) fn configure(
     }
     let mut claude = review.then(|| options.claude()).transpose()?;
     if let Some(config) = claude.as_mut() {
+        config.refusal_fallback = options
+            .flags()?
+            .on(escape_core::flags::Flag::ClaudeRefusalFallback);
         if options.flags()?.on(escape_core::flags::Flag::ClaudeSdk) {
             config.sdk_bridge =
                 Some(claude::sdk::program(&options.data_dir()).map_err(|e| e.to_string())?);

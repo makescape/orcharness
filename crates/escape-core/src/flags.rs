@@ -17,8 +17,12 @@ pub const FLAGS_ENV: &str = "ESCAPE_FLAGS";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Flag {
     ClaudeSdk,
+    /// Claude Code's own refusal fallback: a refused answer is retried on another model.
+    ClaudeRefusalFallback,
     RuntimeContext,
     RuntimeVerify,
+    /// Before a turn ends, the model audits its own work against the objective once.
+    RuntimeSelfCheck,
     KernelRlm,
     KernelRlmState,
     KernelExplicitMessages,
@@ -100,10 +104,30 @@ pub const FLAGS: &[FlagSpec] = &[
                   binaire officiel et son propre login. Actif par défaut ; désactivé, escape pilote \
                   `claude -p` directement.",
     },
+    // Off by default so that a run is answered by the model under test and a refusal stays
+    // visible. On, Claude Code retries a refused answer on another model and keeps it for the
+    // session (`claude.refusal` with `fallback: true`); Harbor's Claude Code agent leaves it on,
+    // and Unharnessed's published Terminal-Bench run shows "Opus 5.5 → Opus 5" on tasks Opus 5.5
+    // refused (21/11/2026). A run that turns it on must say so.
+    FlagSpec {
+        flag: Flag::ClaudeRefusalFallback,
+        name: "claude.refusal_fallback",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Moteurs et comptes",
+        summary: "Quand le modèle refuse de répondre, Claude Code reprend sur un autre modèle et le \
+                  garde pour la session ; chaque bascule est journalisée (claude.refusal). Inactif, \
+                  un refus termine le tour.",
+    },
     FlagSpec { flag: Flag::RuntimeContext, name: "runtime.context", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
     FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Vérification indépendante et au plus deux corrections par tour." },
+    // The same model, with its whole context, checks its work before it ends a turn, as
+    // Unharnessed's goal mode asks on Terminal-Bench (21/11/2026); a separate reviewer starts
+    // from a summary and seldom asked for a correction.
+    FlagSpec { flag: Flag::RuntimeSelfCheck, name: "runtime.self_check", default: false, stage: Stage::Experimental,
+        block: "Boucle de tâche", summary: "Avant de finir un tour où il a agi, le modèle vérifie une fois son travail contre chaque exigence de la consigne, avec des contrôles refaits, et corrige." },
     FlagSpec { flag: Flag::KernelExplicitMessages, name: "kernel.explicit_messages", default: false, stage: Stage::Experimental,
         block: "Noyau", summary: "Les messages du modèle dans le chat passent par escape.say en mode Escape." },
     FlagSpec { flag: Flag::KernelRlm, name: "kernel.rlm", default: false, stage: Stage::Experimental,
@@ -539,7 +563,9 @@ mod tests {
                 "search.index": { "on": false, "source": "default" },
                 "kernel.python_env": { "on": true, "source": "default" },
                 "claude.sdk": { "on": true, "source": "default" },
+                "claude.refusal_fallback": { "on": false, "source": "default" },
                 "runtime.context": { "on": false, "source": "default" },
+                "runtime.self_check": { "on": false, "source": "default" },
                 "quota.fallback": { "on": false, "source": "default" },
                 "runtime.verify": { "on": false, "source": "default" },
                 "kernel.explicit_messages": { "on": false, "source": "default" },

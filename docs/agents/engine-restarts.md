@@ -81,6 +81,14 @@ returned left a session a new turn goes on from. Claude sets it (`events::contin
 response cut by the output limit and for an overloaded API only; a refusal, a login error, a usage limit or anything
 else stays fatal, and a refusal stays visible as before.
 
+A refusal ends the turn because escape turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,
+`ClaudeConfig::refusal_fallback`): a run is answered by the model under test. The flag `claude.refusal_fallback`
+(experimental, off) leaves Claude Code its fallback: a refused answer is retried on another model, kept for the session,
+and journaled as `engine.claude.refusal` with `fallback: true` and both models. Harbor's Claude Code agent leaves the
+fallback on, and Unharnessed's published Terminal-Bench run shows "Claude Opus 5.5 → Claude Opus 5" on tasks Opus 5.5
+refused (21/11/2026); a score measured with it on must say so. Test:
+`the_refusal_fallback_flag_leaves_claude_code_its_fallback`.
+
 The turn loop (`harness/turn/mod.rs`) then journals `runtime.turn_continued` (`error`, `attempt`, `max`) and starts a
 continuation turn in the same session with `CONTINUE_AFTER_FAILURE` (`harness/messages.rs`): the cut response never ran
 its tool call, so the model checks the files and redoes that step in smaller pieces. At most 2 per turn

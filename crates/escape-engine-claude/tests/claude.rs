@@ -704,6 +704,36 @@ fn continuations_stop_after_two_and_the_turn_fails() {
     assert_eq!(prompts(&fake).len(), 3);
 }
 
+/// `claude.refusal_fallback=on` leaves Claude Code its own refusal fallback: the variable that
+/// turns it off is no longer set for the agent process. Off by default (the test below).
+#[test]
+fn the_refusal_fallback_flag_leaves_claude_code_its_fallback() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    fake.config.refusal_fallback = true;
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-fallback", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    let agent = fake
+        .log()
+        .into_iter()
+        .find(|e| e["argv"][0] == "-p")
+        .unwrap();
+    assert!(agent["refusal_fallback_disabled"].is_null(), "{agent}");
+}
+
 #[test]
 fn a_refusal_ends_the_turn_and_is_never_continued() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

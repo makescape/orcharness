@@ -203,6 +203,9 @@ pub fn connect_engine_with(
         config.rules = rules;
         config.capabilities = capabilities(options, kind, task)?;
         config.sandbox = options.engine_sandbox(cwd)?;
+        config.refusal_fallback = options
+            .flags()?
+            .on(escape_core::flags::Flag::ClaudeRefusalFallback);
         if config.mode == claude::Mode::Escape
             && options.flags()?.on(escape_core::flags::Flag::ClaudeSdk)
         {
