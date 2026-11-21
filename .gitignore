@@ -1,3 +1,4 @@
 /target/
 /tools/srt/node_modules/
 tbench/__pycache__/
+/dist/

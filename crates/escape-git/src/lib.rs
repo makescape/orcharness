@@ -16,10 +16,14 @@ mod merge_tree;
 pub mod publish;
 mod rebase;
 mod remove;
+mod reset;
 mod restore;
 mod worktree;
 
-pub use apply::{apply_changes, ApplyError};
+pub use apply::{
+    apply_changes, matches_apply_image, pin_apply_commits, pin_apply_images, prepare_apply,
+    validate_apply_images, ApplyError, ApplyImages, AssemblyDeltaState,
+};
 pub use checkpoint::{read_history, Checkpoint, FileChange};
 pub use combine::{Change, Combination, CombineError, COMBINE_MIN_GIT};
 pub use command::forget_separate;
@@ -30,13 +34,35 @@ pub use rebase::{
     MERGE_TREE_MIN,
 };
 pub use remove::{remove_checkpoints, remove_task};
+pub use reset::reset_repository;
 pub use restore::Restored;
-pub use worktree::{common_dir, current_branch, has_commit, validate_task_id, Worktree};
+pub use worktree::{
+    common_dir, current_branch, has_commit, repository_root, validate_task_id, Worktree,
+};
 
 use crate::command::{command, failed, git, git_raw};
 use std::path::PathBuf;
 
 pub mod files;
+
+// U+017F (long s) case-folds to ASCII s on case-insensitive APFS. Git's
+// icase pathspec does not fold it, so enumerate both positions explicitly.
+// Keep this list fixed: discovering names from the worktree would race writers.
+pub(crate) const ATTACHMENT_NAMES: [&str; 4] = [
+    ".escape-attachments",
+    ".eſcape-attachments",
+    ".escape-attachmentſ",
+    ".eſcape-attachmentſ",
+];
+
+/// A host-owned attachment directory, independent of worktree ignore rules.
+pub fn is_attachment_path(path: &str) -> bool {
+    path.split('/').next().is_some_and(|part| {
+        ATTACHMENT_NAMES
+            .iter()
+            .any(|reserved| part.eq_ignore_ascii_case(reserved))
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -46,6 +72,8 @@ pub enum GitError {
     Failed { command: String, stderr: String },
     #[error("identifiant de tâche invalide : {0}")]
     InvalidTaskId(String),
+    #[error("le commit de départ suit .escape-attachments : retirer ces fichiers de l’index du projet avant de créer un checkpoint")]
+    TrackedAttachments,
     #[error("suppression de {0} : {1}")]
     Remove(PathBuf, std::io::Error),
 }

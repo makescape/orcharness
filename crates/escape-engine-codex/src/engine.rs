@@ -9,7 +9,8 @@ use super::client::{AppServer, Message};
 use super::tools::ToolSet;
 use super::{auth, CodexConfig, Mode, CODEX_VERSION};
 use escape_core::engine::{
-    compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, ToolResult,
+    compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, StoppedUsage,
+    ToolResult,
 };
 use escape_core::permissions::PermissionMode;
 use escape_core::usage::{self, TokenUsage, FAST_SUFFIX};
@@ -96,6 +97,7 @@ pub struct CodexEngine {
     turn_timeout: Duration,
     thread_id: Option<String>,
     turn_id: Option<String>,
+    turn_completed: bool,
     deadline: Option<Instant>,
     /// Server request waiting for the harness' tool result.
     pending_call: Option<Value>,
@@ -108,6 +110,11 @@ pub struct CodexEngine {
     plan: bool,
     /// The tokens of the running turn, for the task's budget.
     turn_tokens: Vec<TokenUsage>,
+    /// Absolute watermark of the active Codex thread, shared by live and
+    /// trailing reports. The harness turn counters reset independently.
+    thread_tokens: TokenUsage,
+    absolute_token_usage: bool,
+    last_request_tokens: Option<u64>,
     /// A step to give before reading the server again.
     queued: Option<EngineStep>,
     pub account: auth::Account,
@@ -124,8 +131,16 @@ impl CodexEngine {
     /// with the task worktree before the first turn. Without escape's sandbox
     /// nothing is spawned, not even `codex debug models`.
     pub fn connect(config: CodexConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
+        Self::connect_until(config, turn_timeout, None)
+    }
+
+    pub fn connect_until(
+        config: CodexConfig,
+        turn_timeout: Duration,
+        deadline: Option<escape_core::harness::AgentDeadline>,
+    ) -> Result<Self, EngineError> {
         escape_sandbox::require().map_err(err)?;
-        let (mut server, version) = config.connect_versioned().map_err(err)?;
+        let (mut server, version) = config.connect_versioned_until(deadline).map_err(err)?;
         if config.mode == Mode::Escape && !config.accepts(version.as_deref()) {
             return Err(EngineError(format!(
                 "Codex {} n'est pas une version qu'escape fait tourner ({}) : installer la \
@@ -149,11 +164,15 @@ impl CodexEngine {
             thread_model: None,
             plan: false,
             turn_tokens: Vec::new(),
+            thread_tokens: TokenUsage::default(),
+            absolute_token_usage: false,
+            last_request_tokens: None,
             queued: None,
             cwd: None,
             turn_timeout,
             thread_id: None,
             turn_id: None,
+            turn_completed: false,
             deadline: None,
             pending_call: None,
             tools: None,
@@ -203,6 +222,8 @@ impl CodexEngine {
             .and_then(Value::as_str)
             .map(PathBuf::from);
         self.thread_id = Some(id.clone());
+        self.thread_tokens = TokenUsage::default();
+        self.absolute_token_usage = false;
         Ok(id)
     }
 
@@ -214,6 +235,53 @@ impl CodexEngine {
                 Duration::from_secs(10),
             );
         }
+    }
+
+    fn usage_for_turn(&self, params: &Value) -> bool {
+        self.turn_id.is_some()
+            && params
+                .get("turnId")
+                .and_then(Value::as_str)
+                .is_none_or(|id| Some(id) == self.turn_id.as_deref())
+            && params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .is_none_or(|id| Some(id) == self.thread_id.as_deref())
+    }
+
+    fn account_token_usage(&mut self, params: &Value) -> bool {
+        let model = self.turn_model_name();
+        let last = params
+            .pointer("/tokenUsage/last")
+            .filter(|usage| usage.is_object())
+            .map(|usage| request_tokens(usage, model.clone()));
+        let delta = if let Some(total) = params
+            .pointer("/tokenUsage/total")
+            .filter(|usage| usage.is_object())
+        {
+            let total = request_tokens(total, model);
+            let delta = total.since(&self.thread_tokens);
+            self.absolute_token_usage = true;
+            // The notification can repeat when only rate limits change, and
+            // older notifications may already be queued during interruption.
+            // Keep each counter's high watermark across turns.
+            self.thread_tokens.add(&delta);
+            delta
+        } else {
+            // Older/synthetic streams may only supply a per-request increment.
+            // Once the absolute stream is seen, ignore reports without it.
+            let Some(last) = last.as_ref().filter(|_| !self.absolute_token_usage) else {
+                return false;
+            };
+            self.thread_tokens.add(last);
+            last.clone()
+        };
+        if delta.total() == 0 {
+            return false;
+        }
+        self.last_request_tokens = last.as_ref().map(TokenUsage::total);
+        usage::add_to(&mut self.turn_tokens, &delta);
+        true
     }
 
     /// Answers a Codex server request that is not our tool: always a refusal.
@@ -354,9 +422,10 @@ impl CodexEngine {
                     }
                 }
                 "thread/tokenUsage/updated" => {
-                    if let Some(last) = params.pointer("/tokenUsage/last") {
-                        let tokens = request_tokens(last, self.turn_model_name());
-                        usage::add_to(&mut self.turn_tokens, &tokens);
+                    if !self.usage_for_turn(&params) {
+                        return Ok(None);
+                    }
+                    if self.account_token_usage(&params) {
                         self.queued = Some(EngineStep::Usage(self.turn_tokens.clone()));
                     }
                     Some(EngineStep::Event {
@@ -382,7 +451,10 @@ impl CodexEngine {
                     self.turn_id = None;
                     self.deadline = None;
                     match turn.get("status").and_then(Value::as_str) {
-                        Some("completed") => Some(EngineStep::Done),
+                        Some("completed") => {
+                            self.turn_completed = true;
+                            Some(EngineStep::Done)
+                        }
                         Some("interrupted") => {
                             return Err(EngineError("tour Codex interrompu".into()))
                         }
@@ -538,6 +610,49 @@ impl Engine for CodexEngine {
         self.queued = None;
     }
 
+    fn stop_with_usage(&mut self, _reason: &str) -> StoppedUsage {
+        let mut report = Vec::new();
+        if let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) {
+            let limit = Instant::now() + Duration::from_secs(3);
+            let _ = self.server.request(
+                "turn/interrupt",
+                json!({ "threadId": thread, "turnId": turn }),
+                Duration::from_secs(2),
+            );
+            // Requests may already be queued when the crossing is detected. They
+            // are never answered here: that would let the model continue.
+            while let Some(remaining) = limit.checked_duration_since(Instant::now()) {
+                let (method, params) = match self.server.next_message(remaining) {
+                    Ok(Some(Message::Notification { method, params })) => (method, params),
+                    Ok(Some(Message::Request { .. })) => continue,
+                    Ok(None) | Err(_) => break,
+                };
+                match method.as_str() {
+                    "thread/tokenUsage/updated" if self.usage_for_turn(&params) => {
+                        self.account_token_usage(&params);
+                    }
+                    "turn/completed"
+                        if params.pointer("/turn/id").and_then(Value::as_str)
+                            == Some(turn.as_str()) =>
+                    {
+                        self.turn_completed =
+                            params.pointer("/turn/status").and_then(Value::as_str)
+                                == Some("completed");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            report.clone_from(&self.turn_tokens);
+        }
+        let complete = self.turn_completed && !self.turn_tokens.is_empty();
+        self.turn_id = None;
+        self.deadline = None;
+        self.pending_call = None;
+        self.queued = None;
+        StoppedUsage { report, complete }
+    }
+
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
         self.turn_model = choice.clone();
         Ok(())
@@ -549,6 +664,7 @@ impl Engine for CodexEngine {
     }
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.turn_completed = false;
         let thread = self.ensure_thread()?;
         let mut params =
             json!({ "threadId": thread, "input": [{ "type": "text", "text": consigne }] });
@@ -586,11 +702,33 @@ impl Engine for CodexEngine {
         self.turn_id = Some(turn.to_owned());
         self.deadline = Some(Instant::now() + self.turn_timeout);
         self.turn_tokens.clear();
+        self.last_request_tokens = None;
         self.queued = None;
         Ok(())
     }
 
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        self.next_guarded(last, &mut || Ok(()))
+    }
+
+    fn continuation_tokens(&self, result: &ToolResult) -> Option<u64> {
+        self.last_request_tokens.map(|previous| {
+            // The response joins the existing conversation. Use bytes so a large
+            // tool result cannot be admitted on a characters-per-token average.
+            // One request can still report after an interrupt. Leave room for
+            // that outstanding work as well as for the proposed continuation.
+            previous
+                .saturating_mul(2)
+                .saturating_add(tool_response(result).to_string().len() as u64)
+        })
+    }
+
+    fn next_guarded(
+        &mut self,
+        last: Option<ToolResult>,
+        guard: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<EngineStep, EngineError> {
+        guard()?;
         if let Some(result) = last {
             let id = self
                 .pending_call
@@ -603,6 +741,7 @@ impl Engine for CodexEngine {
                 .map_err(err)?;
         }
         loop {
+            guard()?;
             if let Some(step) = self.queued.take() {
                 return Ok(step);
             }

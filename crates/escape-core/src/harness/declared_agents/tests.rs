@@ -57,6 +57,7 @@ fn resolve(
     mcp: &[String],
 ) -> DeclaredAgents {
     DeclaredAgents::resolve(&Context {
+        system: None,
         root,
         trusted,
         user,

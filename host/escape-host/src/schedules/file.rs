@@ -10,7 +10,7 @@ use escape_core::permissions::PermissionMode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 
 pub const SCHEDULES_FILE: &str = "schedules.json";
@@ -20,6 +20,8 @@ const MAX_TIMES: usize = 24;
 pub(crate) const MIN_EVERY_MINUTES: u32 = 15;
 pub(crate) const MAX_EVERY_MINUTES: u32 = 720;
 const MAX_PROMPT: usize = 16 * 1024;
+// Allow all entries to contain fully escaped maximum-length prompts.
+pub(crate) const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +47,8 @@ struct Entry {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval: Option<escape_rpc::modules::ScheduleApproval>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,17 +76,34 @@ pub(crate) struct Schedule {
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) digest: String,
+    pub(crate) approved_digest: Option<String>,
+    pub(crate) approval: Option<escape_rpc::modules::ScheduleApproval>,
 }
 
 /// The schedules of the file; none when it is absent. `Err`: why nothing is scheduled.
 pub(crate) fn read(data_dir: &Path) -> Result<Vec<Schedule>, String> {
     let file = data_dir.join(SCHEDULES_FILE);
-    let data = match std::fs::read(&file) {
+    let data = match read_bytes(&file) {
         Ok(data) => data,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(unreadable(&file, &e.to_string())),
     };
     parse(&data).map_err(|reason| unreadable(&file, &reason))
+}
+
+fn read_bytes(file: &Path) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    std::fs::File::open(file)?
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > MAX_FILE_BYTES {
+        return Err(io::Error::new(ErrorKind::InvalidData, file_size_error()));
+    }
+    Ok(data)
+}
+
+fn file_size_error() -> String {
+    format!("le fichier dépasse {} Mio", MAX_FILE_BYTES / (1024 * 1024))
 }
 
 fn unreadable(file: &Path, reason: &str) -> String {
@@ -93,6 +114,9 @@ fn unreadable(file: &Path, reason: &str) -> String {
 }
 
 pub(crate) fn parse(data: &[u8]) -> Result<Vec<Schedule>, String> {
+    if data.len() > MAX_FILE_BYTES {
+        return Err(file_size_error());
+    }
     let parsed: SchedulesFile = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     if parsed.schedules.len() > MAX_SCHEDULES {
         return Err(format!("au plus {MAX_SCHEDULES} planifications"));
@@ -128,6 +152,14 @@ fn check(entry: Entry) -> Result<Schedule, String> {
         let canonical = serde_json::to_vec(&entry).map_err(|e| e.to_string())?;
         format!("{:x}", Sha256::digest(&canonical))
     };
+    let approved_digest = if entry.approval.is_some() {
+        let mut approved = entry.clone();
+        approved.enabled = true;
+        let canonical = serde_json::to_vec(&approved).map_err(|e| e.to_string())?;
+        Some(format!("{:x}", Sha256::digest(canonical)))
+    } else {
+        None
+    };
     let mode = match PermissionMode::parse(&entry.mode) {
         Some(PermissionMode::Full) => {
             return Err(
@@ -162,7 +194,42 @@ fn check(entry: Entry) -> Result<Schedule, String> {
         model: entry.model,
         effort: entry.effort,
         digest,
+        approved_digest,
+        approval: entry.approval,
     })
+}
+
+pub(super) fn proposal_rule(entry: &escape_rpc::modules::ScheduleEntry) -> Result<Rule, String> {
+    checked_entry(entry.clone()).map(|checked| checked.rule)
+}
+
+pub(super) fn checked_entry(entry: escape_rpc::modules::ScheduleEntry) -> Result<Schedule, String> {
+    let value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
+    check(serde_json::from_value(value).map_err(|error| error.to_string())?)
+}
+
+pub(super) fn append(
+    data_dir: &Path,
+    entry: escape_rpc::modules::ScheduleEntry,
+) -> Result<(), String> {
+    let current = view(data_dir);
+    if let Some(reason) = current.reason {
+        return Err(reason);
+    }
+    let mut entries: Vec<_> = current
+        .schedules
+        .into_iter()
+        .map(|item| item.entry)
+        .collect();
+    if entries.iter().any(|item| item.id == entry.id) {
+        return if entries.contains(&entry) {
+            Ok(())
+        } else {
+            Err("Identifiant de planification déjà utilisé".into())
+        };
+    }
+    entries.push(entry);
+    save(data_dir, &entries)
 }
 
 fn rule(entry: &RuleEntry) -> Result<Rule, String> {
@@ -242,7 +309,7 @@ fn time(text: &str) -> Result<NaiveTime, String> {
 pub(crate) fn view(data_dir: &Path) -> escape_rpc::modules::Schedules {
     use escape_rpc::modules::{FileState, ScheduleRun, ScheduleView, SchedulesSave};
     let file = data_dir.join(SCHEDULES_FILE);
-    let (state, reason, entries) = match std::fs::read(&file) {
+    let (mut state, mut reason, entries) = match read_bytes(&file) {
         Err(e) if e.kind() == ErrorKind::NotFound => (FileState::Absent, None, Vec::new()),
         Err(e) => (
             FileState::Refused,
@@ -270,20 +337,44 @@ pub(crate) fn view(data_dir: &Path) -> escape_rpc::modules::Schedules {
             },
         },
     };
+    if let Some(problem) = super::state::problem(data_dir) {
+        state = FileState::Refused;
+        reason = Some(problem);
+    }
     let kept = super::state::peek(data_dir).unwrap_or_default();
     let schedules = entries
         .into_iter()
         .map(|(entry, checked)| {
-            // A state of another digest is about an entry that changed since.
+            // An edited entry normally starts with fresh counters. Its old
+            // occurrence still blocks admission until reconciled, so never
+            // hide that occurrence while the scheduler has not observed the edit.
             let run = kept
                 .get(&entry.id)
-                .filter(|kept| kept.digest == checked.digest)
+                .filter(|kept| {
+                    kept.digest == checked.digest
+                        || kept.starting.is_some()
+                        || kept.start_reason.is_some()
+                        || kept
+                            .confirmed_task
+                            .as_ref()
+                            .is_some_and(|task| kept.finished_task.as_ref() != Some(task))
+                })
                 .map(|kept| ScheduleRun {
                     since_ms: kept.since.timestamp_millis(),
                     last_slot_ms: kept.last_slot.map(|slot| slot.timestamp_millis()),
                     last_task: kept.last_task.clone(),
-                    failures: kept.failures,
-                    disabled: kept.disabled.clone(),
+                    failures: if kept.digest == checked.digest {
+                        kept.failures
+                    } else {
+                        0
+                    },
+                    disabled: if kept.digest == checked.digest {
+                        kept.disabled.clone()
+                    } else {
+                        None
+                    },
+                    starting: kept.starting.clone(),
+                    start_reason: kept.start_reason.clone(),
                 });
             ScheduleView { entry, run }
         })
@@ -311,9 +402,9 @@ pub(crate) fn save(
         .map_err(|e| e.to_string())?;
     parse(&body)?;
     let file = data_dir.join(SCHEDULES_FILE);
-    let readable = match std::fs::read(&file) {
+    let readable = match read_bytes(&file) {
         Ok(data) => parse(&data).is_ok(),
-        Err(_) => true,
+        Err(error) => error.kind() != ErrorKind::InvalidData,
     };
     crate::modules::replace(&file, &body, readable)
 }

@@ -103,15 +103,23 @@ impl Native {
     fn path(&self, suffix: &str) -> String {
         format!("/api/session/{}{suffix}", self.session)
     }
+    fn finish_confirmed(&mut self) -> Result<(), EngineError> {
+        self.active = false;
+        self.active_flag
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.stream.take();
+        if !self.settings.server_url.is_empty() {
+            super::pending::clear(&self.data, &self.session).map_err(EngineError)?;
+        }
+        Ok(())
+    }
+
     fn advance(&mut self, mut last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         if self
             .stop_flag
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            self.active = false;
-            self.active_flag
-                .store(false, std::sync::atomic::Ordering::Release);
-            self.stream.take();
+            self.finish_confirmed()?;
             self.awaiting = None;
             last = None;
             self.ready
@@ -275,6 +283,15 @@ impl Engine for Native {
                 "tour OpenCode précédent encore actif ou interrompu".into(),
             ));
         }
+        if !self.settings.server_url.is_empty() {
+            super::pending::settle_previous(
+                &self.data,
+                &self.server,
+                &self.session,
+                Instant::now() + Duration::from_secs(20),
+            )
+            .map_err(EngineError)?;
+        }
         if let Some(model) = &self.model {
             self.server
                 .call(
@@ -341,6 +358,7 @@ impl Engine for Native {
             .map_err(EngineError)?;
         let steering = active["data"].get(&self.session).is_some();
         self.started = steering;
+        settings::record_pending(&self.data, &self.settings, &self.session).map_err(EngineError)?;
         let admitted = match self.server.call(
             reqwest::Method::POST,
             &self.path("/prompt"),
@@ -358,6 +376,13 @@ impl Engine for Native {
             .ok_or_else(|| EngineError("message natif admis sans identifiant".into()))?
             .to_owned();
         self.inbox = Some(id.clone());
+        super::pending::record(
+            &self.data,
+            &self.settings.server_url,
+            &self.session,
+            Some(&id),
+        )
+        .map_err(EngineError)?;
         if let Some(task) = &self.task_id {
             super::forms::admitted(&self.data, task, &id);
             if self.stop_flag.load(std::sync::atomic::Ordering::Acquire) {
@@ -385,18 +410,18 @@ impl Engine for Native {
         }
         let mut stopped = reason.to_owned();
         if self.active {
-            let interrupted = if let Some(task) = &self.task_id {
-                super::forms::interrupt(&self.data, task).map(|_| Value::Null)
-            } else {
-                self.server.call(
-                    reqwest::Method::POST,
-                    &self.path("/interrupt"),
-                    Some(json!({})),
-                )
-            };
+            let interrupted = self.server.stop_session(
+                &self.session,
+                self.inbox.as_deref(),
+                Instant::now() + Duration::from_secs(20),
+            );
             if let Err(error) = interrupted {
                 self.uncertain = true;
                 stopped=format!("Interruption du serveur OpenCode non confirmée : {error}. Vérifie le serveur avant de reprendre.");
+            } else if self.inbox.is_some() {
+                if let Err(error) = self.finish_confirmed() {
+                    stopped = format!("Arrêt OpenCode confirmé, registre non nettoyé : {error}");
+                }
             }
         }
         self.stream.take();

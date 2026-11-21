@@ -71,3 +71,26 @@ redacted), Claude timeout cap. `escape-core`: budget, window and cap, stderr red
 
 **Not verified**: in the real app (no turn with a model), a real Codex or Claude Code killed, Windows (signal does not exist
 there: only exit code), a real SSH machine.
+
+## Continuing after a turn error the session survives
+
+Finding (Terminal-Bench, 18/11/2026): Claude Code ended a turn with "API Error: Claude's response exceeded the 128000
+output token maximum"; the turn failed and the task with it, although the session was alive and the task passed 12 of
+its 14 tests. Since then `Engine::continuable_failure` (`escape-core`, default `false`) says that the error `next` just
+returned left a session a new turn goes on from. Claude sets it (`events::continuable` in `escape-engine-claude`) for a
+response cut by the output limit and for an overloaded API only; a refusal, a login error, a usage limit or anything
+else stays fatal, and a refusal stays visible as before.
+
+The turn loop (`harness/turn/mod.rs`) then journals `runtime.turn_continued` (`error`, `attempt`, `max`) and starts a
+continuation turn in the same session with `CONTINUE_AFTER_FAILURE` (`harness/messages.rs`): the cut response never ran
+its tool call, so the model checks the files and redoes that step in smaller pieces. At most 2 per turn
+(`MAX_CONTINUED`); past them the error fails the turn as any other. The budget and the runtime's room are checked first,
+as for the final-message request. Tests: `a_response_cut_by_the_output_limit_continues_in_the_same_turn` and
+`a_refusal_ends_the_turn_and_is_never_continued`, `continuations_stop_after_two_and_the_turn_fails`
+(`crates/escape-engine-claude/tests/claude.rs`, fake Claude Code `FAKE_TURN=cut_once`, `cut_always` and `refusal`).
+A stop requested meanwhile ends the turn before any continuation; only the engine's own error is continued (a pool or
+journal error never is); the failed request is measured before the next starts; Claude Code's "API Error" text is
+not passed on as an agent message. Each continuation opens a new engine turn timeout, as each tool result already does (the timeout bounds the
+engine's own time, not the turn's), so continuations add at most two; after an overloaded API, Claude Code has
+already spent its own retries. A reviewer's session is continued the same way, at most twice
+(`runtime.auxiliary_continued`, test `a_cut_review_answer_continues_and_still_gives_a_verdict`).

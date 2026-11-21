@@ -197,6 +197,245 @@ fn reason(result: Result<Published, HarnessError>) -> String {
     }
 }
 
+#[cfg(feature = "orchestration")]
+#[test]
+fn automatic_plan_publication_requires_accepted_steps_and_the_verified_tree() {
+    let f = Fixture::new(true);
+    let checkpoint = f.change("data.csv", "new data\n");
+    let declaration = f
+        .harness
+        .record(
+            TASK,
+            None,
+            "plan.declared",
+            json!({
+                "plan":"p1", "automatic":{"base":f.worktree.base,"mode":"auto","authority":"fixture","routes":{}},
+                "nodes":[{"id":"a","title":"a","prompt":"do a"}]
+            }),
+        )
+        .unwrap()
+        .seq;
+    assert!(reason(f.publish(&PublishRequest::default())).contains("checkpoint accepté"));
+    assert!(git_fails(
+        &f.bare,
+        &["rev-parse", "--verify", "refs/heads/escape/desk-42"]
+    ));
+
+    let intent = f
+        .harness
+        .record(
+            TASK,
+            None,
+            "plan.attempt_intent",
+            json!({
+                "plan":"p1", "node":"a", "attempt":1
+            }),
+        )
+        .unwrap()
+        .seq;
+    f.harness
+        .record(
+            TASK,
+            None,
+            "worker.spawned",
+            json!({
+                "plan":"p1", "node":"a", "task":"worker", "attempt":1, "intentSeq":intent
+            }),
+        )
+        .unwrap();
+    f.harness.record(TASK, None, "plan.node", json!({
+        "plan":"p1", "node":"a", "task":"worker", "state":"done",
+        "accepted":{"attempt":1,"intentSeq":intent,"turn":1,"base":f.worktree.base,"commit":checkpoint}
+    })).unwrap();
+    assert!(reason(f.publish(&PublishRequest::default())).contains("arbre exact"));
+    assert!(git_fails(
+        &f.bare,
+        &["rev-parse", "--verify", "refs/heads/escape/desk-42"]
+    ));
+
+    let tree = git(&f.repo, &["rev-parse", &format!("{checkpoint}^{{tree}}")]);
+    f.harness
+        .record(
+            TASK,
+            Some(1),
+            "verification.finished",
+            json!({
+                "status":"verified", "treeUnchanged":true, "tree":tree
+            }),
+        )
+        .unwrap();
+    // The right bytes and a verified tree do not alone establish that the
+    // accepted worker checkpoint was assembled.
+    assert!(reason(f.publish(&PublishRequest::default())).contains("filiation"));
+    assert!(git_fails(
+        &f.bare,
+        &["rev-parse", "--verify", "refs/heads/escape/desk-42"]
+    ));
+    let assembly = json!({
+        "plan":"p1", "declarationSeq":declaration, "base":f.worktree.base,
+        "commit":checkpoint, "tree":tree,
+        "inputs":[{"node":"a","task":"worker","intentSeq":intent,"base":f.worktree.base,"commit":checkpoint}],
+        "merged":[], "taintedWorkers":[]
+    });
+    let proposal = json!({"assembly":assembly,"before":f.worktree.base,"candidate":checkpoint,"paths":["data.csv"]});
+    f.harness
+        .record(TASK, None, "plan.assembly_prepared", assembly)
+        .unwrap();
+    f.harness
+        .record(TASK, None, "plan.assembly_proposed", proposal.clone())
+        .unwrap();
+    let assembly_intent = f
+        .harness
+        .record(
+            TASK,
+            None,
+            "plan.assembly_intent",
+            json!({"proposal":proposal,"expectedRef":""}),
+        )
+        .unwrap()
+        .seq;
+    f.harness
+        .record(
+            TASK,
+            None,
+            "checkpoint.created",
+            json!({"commit":checkpoint}),
+        )
+        .unwrap();
+    f.harness
+        .record(
+            TASK,
+            None,
+            "plan.assembly_materialized",
+            json!({"intentSeq":assembly_intent,"proposal":proposal,"checkpoint":checkpoint}),
+        )
+        .unwrap();
+    f.harness
+        .record(TASK, Some(2), "turn.started", json!({}))
+        .unwrap();
+    f.harness
+        .record(
+            TASK,
+            Some(2),
+            "verification.finished",
+            json!({"status":"verified","treeUnchanged":true,"tree":tree}),
+        )
+        .unwrap();
+    f.harness
+        .record(
+            TASK,
+            Some(2),
+            "checkpoint.created",
+            json!({"commit":checkpoint}),
+        )
+        .unwrap();
+    f.harness
+        .record(
+            TASK,
+            Some(2),
+            "turn.finished",
+            json!({"checkpoint":checkpoint,"completion":"verified"}),
+        )
+        .unwrap();
+    assert_eq!(
+        f.publish(&PublishRequest::default()).unwrap().checkpoint,
+        checkpoint
+    );
+}
+
+#[cfg(not(feature = "orchestration"))]
+#[test]
+fn automatic_plan_publication_is_held_without_orchestration() {
+    let f = Fixture::new(true);
+    f.change("data.csv", "new data\n");
+    f.harness
+        .record(
+            TASK,
+            None,
+            "plan.declared",
+            json!({
+                "plan":"p1", "automatic":{}, "nodes":[{"id":"a","title":"a","prompt":"do a"}]
+            }),
+        )
+        .unwrap();
+    assert!(reason(f.publish(&PublishRequest::default())).contains("orchestration"));
+    assert!(git_fails(
+        &f.bare,
+        &["rev-parse", "--verify", "refs/heads/escape/desk-42"]
+    ));
+}
+
+#[cfg(feature = "orchestration")]
+#[test]
+fn unaccepted_automatic_worker_cannot_publish() {
+    let f = Fixture::new(true);
+    f.change("data.csv", "new data\n");
+    f.harness
+        .record(
+            "worker",
+            None,
+            "task.created",
+            json!({
+                "repo":f.worktree.repo, "base":f.worktree.base,
+                "checkpointRef":f.worktree.checkpoint_ref, "inPlace":false,
+                "worker":{"coordinator":TASK,"plan":"p1","node":"a","intentSeq":42}
+            }),
+        )
+        .unwrap();
+    let result = f
+        .harness
+        .publish_changes_with("worker", &PublishRequest::default(), &f.tools());
+    assert!(reason(result).contains("accepté"));
+    assert!(git_fails(
+        &f.bare,
+        &["rev-parse", "--verify", "refs/heads/escape/worker"]
+    ));
+}
+
+#[test]
+fn a_checkpoint_containing_attachments_is_refused_before_publication() {
+    let f = Fixture::new(true);
+    let attachment = f.repo.join(".escape-attachments/batch");
+    std::fs::create_dir_all(&attachment).unwrap();
+    std::fs::write(attachment.join("private.txt"), "private").unwrap();
+    git(&f.repo, &["add", "-f", ".escape-attachments"]);
+    git(&f.repo, &["commit", "-q", "-m", "old checkpoint"]);
+    let commit = git(&f.repo, &["rev-parse", "HEAD"]);
+    git(
+        &f.repo,
+        &["update-ref", &f.worktree.checkpoint_ref, &commit],
+    );
+
+    let said = reason(f.publish(&PublishRequest::default()));
+    assert!(said.contains("pièces jointes"), "{said}");
+    assert!(git_fails(
+        &f.repo,
+        &["rev-parse", "--verify", "refs/heads/escape/desk-42"]
+    ));
+}
+
+#[test]
+fn a_checkpoint_containing_a_unicode_attachment_alias_is_refused_before_publication() {
+    let f = Fixture::new(true);
+    let name = ".EſCAPE-ATTACHMENTſ";
+    let attachment = f.repo.join(name).join("batch");
+    std::fs::create_dir_all(&attachment).unwrap();
+    std::fs::write(attachment.join("private.txt"), "private").unwrap();
+    git(&f.repo, &["add", "-f", "--", name]);
+    git(&f.repo, &["commit", "-q", "-m", "old alias"]);
+    let commit = git(&f.repo, &["rev-parse", "HEAD"]);
+    git(
+        &f.repo,
+        &["update-ref", &f.worktree.checkpoint_ref, &commit],
+    );
+    let said = reason(f.publish(&PublishRequest::default()));
+    assert!(said.contains("pièces jointes"), "{said}");
+    assert!(git_fails(
+        &f.repo,
+        &["rev-parse", "--verify", "refs/heads/escape/desk-42"]
+    ));
+}
+
 #[test]
 fn with_the_flag_off_nothing_is_done_or_journaled() {
     let f = Fixture::new(false);

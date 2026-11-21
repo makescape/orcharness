@@ -5,12 +5,16 @@ Every client message is logged to FAKE_LOG.
 FAKE_SIGNED_IN=1   auth status reports a Claude subscription
 FAKE_TOOLS=a,b     tools listed in system/init (default: mcp__kernel__run_code)
 FAKE_TURN=tool     turn: a permission request, one run_code call, a reply
+FAKE_TURN=auto_prompt  ask the host about run_code before invoking MCP
 FAKE_TURN=native   turn: Claude's own Bash tool and its result, a reply
 FAKE_TURN=auth     turn fails as signed out
 FAKE_TURN=hang     turn never completes (timeout test)
 interrupt          like Claude Code: answered with `still_queued`, and a running turn
                    ends at once with an `error_during_execution` result
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
+FAKE_TURN=cut_once the first turn ends on the output-token limit, later ones as `tool`
+FAKE_TURN=cut_always every turn ends on the output-token limit
+FAKE_TURN=refusal  every turn ends on a safeguards refusal
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
 """
@@ -27,6 +31,8 @@ waiting = {}
 turn_lock = threading.Lock()
 running = threading.Event()
 interrupted = threading.Event()
+permission_mode = "default"
+cut_done = False
 
 
 class Interrupted(Exception):
@@ -131,10 +137,23 @@ def start_turn(prompt):
 def run_turn(prompt):
     tools = os.environ.get("FAKE_TOOLS", "mcp__kernel__run_code").split(",")
     send({"type": "system", "subtype": "init", "session_id": "S1", "tools": tools, "model": "claude-fake",
-          "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": "default",
+          "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": permission_mode,
           "capabilities": ["interrupt_receipt_v1"],
           "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
     mode = os.environ.get("FAKE_TURN", "tool")
+    global cut_done
+    if mode == "cut_always" or (mode == "cut_once" and not cut_done):
+        cut_done = True
+        text = ("API Error: Claude's response exceeded the 128000 output token maximum. To configure this "
+                "behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.")
+        assistant([{"type": "text", "text": text}], error="unknown")
+        result(is_error=True, text=text)
+        return
+    if mode == "refusal":
+        text = "API Error: Opus 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup)."
+        assistant([{"type": "text", "text": text}], error="unknown")
+        result(is_error=True, text=text)
+        return
     if mode == "hang":
         return
     if mode == "crash":
@@ -158,11 +177,19 @@ def run_turn(prompt):
     permission = ask({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf /"},
                       "tool_use_id": "tu0"})
     log({"permission_answer": permission})
-    assistant([{"type": "tool_use", "id": "tu1", "name": "mcp__kernel__run_code", "input": {"code": "..."}}],
+    code = {"code": os.environ.get("FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")}
+    assistant([{"type": "tool_use", "id": "tu1", "name": "mcp__kernel__run_code", "input": code}],
               api=request(0, 500))
+    if mode == "auto_prompt":
+        approval = ask({"subtype": "can_use_tool", "tool_name": "mcp__kernel__run_code",
+                        "input": code, "tool_use_id": "tu1"})
+        log({"kernel_permission_answer": approval})
+        if approval["response"]["behavior"] != "allow":
+            assistant([{"type": "text", "text": "Permission denied."}])
+            result()
+            return
     tool = mcp({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
-        "name": "run_code", "arguments": {"code": os.environ.get(
-            "FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")},
+        "name": "run_code", "arguments": code,
         "_meta": {"claudecode/toolUseId": "tu1"}}})
     log({"tool_answer": tool})
     text = tool["response"]["mcp_response"]["result"]["content"][0]["text"]
@@ -186,12 +213,15 @@ def stream():
             request = message["request"]
 
             def answer(request_id=message["request_id"], request=request):
+                global permission_mode
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
                     log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                                                 "params": {"protocolVersion": "2025-11-25"}})})
                 reply, stopped = {}, False
                 if request["subtype"] == "interrupt":
                     reply, stopped = interrupt()
+                if request["subtype"] == "set_permission_mode":
+                    permission_mode = request["mode"]
                 if request["subtype"] == "get_context_usage":
                     reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": 5, "kind": "used"}],
                              "gridRows": [[{}]], "totalTokens": 5, "maxTokens": 100}
@@ -220,7 +250,8 @@ def main():
                           "subscriptionType": "max" if signed_in else None,
                           "configDirectory": os.environ.get("CLAUDE_CONFIG_DIR")}))
         return
-    if "-p" in args:
+    # `-p` from escape; the Agent SDK (bridge) starts the CLI in stream-json without it.
+    if "-p" in args or "--input-format" in args:
         stream()
 
 

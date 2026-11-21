@@ -15,6 +15,23 @@ pub fn remove_checkpoints(git_dir: &Path, task_id: &str) -> Result<(), GitError>
     if git_direct(git_dir, known, &[]).is_ok() {
         git_direct(git_dir, ["update-ref", "-d", &checkpoints], &[])?;
     }
+    for name in ["before", "after", "from", "to"] {
+        let reference = format!("refs/escape/apply/{task_id}/{name}");
+        git_direct(git_dir, ["update-ref", "-d", &reference], &[])?;
+    }
+    remove_plan_commits(git_dir, task_id)
+}
+
+/// Removes only plan commits owned by the given coordinator.
+pub(super) fn remove_plan_commits(repo: &Path, task_id: &str) -> Result<(), GitError> {
+    validate_task_id(task_id)?;
+    let prefix = format!("refs/escape/plans/{task_id}/");
+    let refs = git_direct(repo, ["for-each-ref", "--format=%(refname)", &prefix], &[])?;
+    for reference in refs.lines() {
+        if reference.starts_with(&prefix) {
+            git_direct(repo, ["update-ref", "--no-deref", "-d", reference], &[])?;
+        }
+    }
     Ok(())
 }
 
@@ -53,6 +70,11 @@ pub fn remove_task(repo: &Path, path: &Path, task_id: &str) -> Result<(), GitErr
         {
             git_direct(repo, ["update-ref", "-d", &checkpoints], &[])?;
         }
+        for name in ["before", "after", "from", "to"] {
+            let reference = format!("refs/escape/apply/{task_id}/{name}");
+            git_direct(repo, ["update-ref", "-d", &reference], &[])?;
+        }
+        remove_plan_commits(repo, task_id)?;
     }
     Ok(())
 }
@@ -65,6 +87,37 @@ mod tests {
     use crate::worktree::Worktree;
 
     #[test]
+    fn a_plan_pin_survives_pruning_and_only_its_owner_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let path = dir.path().join("wt");
+        let worktree = Worktree::create(&repo, &path, "plan-owner", "HEAD").unwrap();
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(path.join("only-in-plan.txt"), "frozen").unwrap();
+        let commit = worktree.freeze_now("plan base", &scratch).unwrap();
+        worktree.pin_plan_commit("plan-owner", &commit).unwrap();
+        worktree
+            .pin_plan_commit("plan-owner-other", &commit)
+            .unwrap();
+
+        git(&repo, ["gc", "--prune=now"], &[]).unwrap();
+        assert_eq!(worktree.commit_of(&commit).unwrap(), commit);
+        remove_task(&repo, &path, "plan-owner").unwrap();
+
+        let refs = git(
+            &repo,
+            ["for-each-ref", "--format=%(refname)", "refs/escape/plans"],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            refs.trim(),
+            format!("refs/escape/plans/plan-owner-other/{commit}")
+        );
+    }
+
+    #[test]
     fn a_removed_task_leaves_its_repository_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let repo = init_repo(dir.path());
@@ -74,6 +127,20 @@ mod tests {
         let scratch = dir.path().join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
         worktree.checkpoint("turn 1", &scratch).unwrap();
+        let images = crate::prepare_apply(
+            &repo,
+            &worktree.base,
+            &worktree.commit_of(&worktree.checkpoint_ref).unwrap(),
+        )
+        .unwrap();
+        crate::pin_apply_images(&repo, "t-1", &images).unwrap();
+        crate::pin_apply_commits(
+            &repo,
+            "t-1",
+            &worktree.base,
+            &worktree.commit_of(&worktree.checkpoint_ref).unwrap(),
+        )
+        .unwrap();
         let refs = || git(&repo, ["for-each-ref", "refs/escape"], &[]).unwrap();
         assert!(refs().contains("t-1"));
 

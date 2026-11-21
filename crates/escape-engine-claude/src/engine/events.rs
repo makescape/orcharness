@@ -1,5 +1,7 @@
 //! What Claude Code says during a turn, turned into engine steps.
-use super::usage::{request_tokens, request_usage, session_total, turn_tokens, usage_total};
+use super::usage::{
+    request_output, request_tokens, request_usage, session_total, turn_tokens, usage_total,
+};
 use super::{is_ours, ClaudeEngine, DELEGATE_ID, NOT_LOGGED_IN};
 use crate::Mode;
 use escape_core::engine::{DeltaKind, EngineError, EngineStep};
@@ -26,9 +28,39 @@ impl ClaudeEngine {
                 });
                 self.check_init(&message)?;
             }
+            Some("system")
+                if message["subtype"] == "status" && message["permissionMode"].is_string() =>
+            {
+                if message["permissionMode"] != self.permission_mode.wire() {
+                    // The requested mode still governs host prompts when Claude falls back.
+                    self.steps.push_back(EngineStep::Event {
+                        kind: "claude.permission_mode".into(),
+                        payload: json!({
+                            "requested": self.permission_mode.wire(),
+                            "effective": message["permissionMode"],
+                        }),
+                    });
+                }
+            }
             Some("assistant") => {
                 if message["error"] == "authentication_failed" {
                     self.auth_failed = true;
+                }
+                // Init, synthetic errors and a local transport write do not prove
+                // that the provider accepted this prompt.
+                if message["error"].is_null()
+                    && message["isApiErrorMessage"] != true
+                    && message["message"]["model"] != "<synthetic>"
+                    && message["message"]["content"].as_array().is_some_and(|b| {
+                        b.iter().any(|b| match b["type"].as_str() {
+                            Some("text") => b["text"].is_string(),
+                            Some("thinking") => b["thinking"].is_string(),
+                            Some("tool_use") => b["name"].is_string() && b["id"].is_string(),
+                            _ => false,
+                        })
+                    })
+                {
+                    self.prompt_accepted = true;
                 }
                 let model = message["message"]["model"].as_str().unwrap_or_default();
                 if !model.is_empty()
@@ -40,6 +72,10 @@ impl ClaudeEngine {
                         payload: json!({ "model": model, "previous": self.model, "parent": message["parent_tool_use_id"] }),
                     });
                     self.model = Some(model.to_owned());
+                }
+                if let Some((id, model, output)) = request_output(&message) {
+                    let known = self.request_output.entry(id).or_insert((model, 0));
+                    known.1 = known.1.max(output);
                 }
                 if let Some(payload) = request_usage(&message) {
                     let id = payload["id"].as_str().unwrap_or_default().to_owned();
@@ -85,12 +121,37 @@ impl ClaudeEngine {
                         _ => {}
                     }
                 }
-                if !text.trim().is_empty() && parent.is_null() {
+                // Claude Code's own error text ("API Error: …") is not the model's answer: it
+                // reaches the turn's failure, never the user's messages or a reviewer's candidates.
+                let api_error = !message["error"].is_null()
+                    || message["isApiErrorMessage"] == true
+                    || message["message"]["model"] == "<synthetic>";
+                if !text.trim().is_empty() && parent.is_null() && !api_error {
                     self.steps.push_back(EngineStep::Say { text });
                 }
             }
             // `--include-partial-messages`: the `assistant` message that follows is the real one.
             Some("stream_event") if message["parent_tool_use_id"].is_null() => {
+                let event = &message["event"];
+                let valid = match event["type"].as_str() {
+                    Some("message_start") => event["message"]["model"]
+                        .as_str()
+                        .is_some_and(|model| model != "<synthetic>"),
+                    Some("content_block_start") => matches!(
+                        event["content_block"]["type"].as_str(),
+                        Some("text" | "thinking" | "tool_use")
+                    ),
+                    Some("content_block_delta") => match event["delta"]["type"].as_str() {
+                        Some("text_delta") => event["delta"]["text"].is_string(),
+                        Some("thinking_delta") => event["delta"]["thinking"].is_string(),
+                        Some("input_json_delta") => event["delta"]["partial_json"].is_string(),
+                        _ => false,
+                    },
+                    Some("message_delta") => event["delta"].is_object(),
+                    Some("message_stop") => true,
+                    _ => false,
+                };
+                self.prompt_accepted |= valid;
                 // Writing the call takes the model many seconds: the window says so.
                 let block = &message["event"]["content_block"];
                 if block["type"] == "tool_use" && block["name"] == DELEGATE_ID {
@@ -158,6 +219,8 @@ impl ClaudeEngine {
                 // Before a failure too: what a failed turn used counts.
                 self.turn_tokens =
                     turn_tokens(&self.turn_tokens, &message["usage"], self.model.as_deref());
+                // The result counts the output: what the requests announced is no longer needed.
+                self.request_output.clear();
                 self.steps
                     .push_back(EngineStep::Usage(self.turn_tokens.clone()));
                 if message["is_error"] == true {
@@ -170,9 +233,11 @@ impl ClaudeEngine {
                     } else {
                         format!("tour Claude en échec : {detail}")
                     };
+                    self.continuable = !self.auth_failed && continuable(&detail);
                     self.failed = Some(text);
                     return Ok(());
                 }
+                self.prompt_accepted |= message["is_error"] == false;
                 self.steps.push_back(EngineStep::Done);
             }
             Some("system")
@@ -205,5 +270,33 @@ impl ClaudeEngine {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// A failed turn's `result` text after which the same session goes on: Claude Code ends
+/// the turn but keeps the conversation, and the model can redo the cut step in smaller
+/// pieces or once the API answers again. A refusal, a login or anything else stays fatal.
+/// Seen on Terminal-Bench (18/11/2026): "API Error: Claude's response exceeded the 128000
+/// output token maximum" ended a task that passed 12 of its 14 tests.
+pub(super) fn continuable(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    (detail.contains("exceeded the") && detail.contains("output token maximum"))
+        || detail.contains("overloaded")
+}
+
+#[cfg(test)]
+mod continuable_tests {
+    use super::continuable;
+
+    #[test]
+    fn only_a_cut_response_or_an_overloaded_api_lets_the_session_go_on() {
+        assert!(continuable("API Error: Claude's response exceeded the 128000 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable."));
+        assert!(continuable(
+            r#"API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+        ));
+        assert!(!continuable("API Error: Opus 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup)."));
+        assert!(!continuable("Not logged in · Please run /login"));
+        assert!(!continuable("Claude AI usage limit reached|1795041881"));
+        assert!(!continuable("prompt rejected"));
     }
 }

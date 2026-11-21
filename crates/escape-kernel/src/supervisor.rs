@@ -18,6 +18,7 @@ pub struct KernelSupervisor {
     pub config: KernelConfig,
     kernel: Option<Kernel>,
     crashes: VecDeque<Instant>,
+    lost: Option<(Option<Breach>, Option<String>)>,
     /// Shared with the UI; points to the live kernel's channel.
     interrupt: Arc<Mutex<Option<InterruptHandle>>>,
 }
@@ -50,6 +51,7 @@ impl KernelSupervisor {
             config,
             kernel: None,
             crashes: VecDeque::new(),
+            lost: None,
             interrupt: Arc::new(Mutex::new(None)),
         }
     }
@@ -64,26 +66,27 @@ impl KernelSupervisor {
         if self.kernel.as_ref().is_some_and(Kernel::is_alive) {
             return Ok(None);
         }
-        let previous = self.kernel.take();
-        let state_lost = previous.is_some();
-        let stopped_for = previous.as_ref().and_then(Kernel::stopped_for);
-        let notice = previous.as_ref().and_then(Kernel::unreported);
-        drop(previous);
-        if state_lost && stopped_for.is_none() {
-            let now = Instant::now();
-            self.crashes.push_back(now);
-            while self
-                .crashes
-                .front()
-                .is_some_and(|t| now.duration_since(*t) > RESTART_WINDOW)
-            {
-                self.crashes.pop_front();
-            }
-            if self.crashes.len() >= MAX_RESTARTS {
-                return Err(KernelError::CrashLoop);
+        let now = Instant::now();
+        if let Some(previous) = self.kernel.take() {
+            let stopped_for = previous.stopped_for();
+            self.lost = Some((stopped_for, previous.unreported()));
+            if stopped_for.is_none() {
+                self.crashes.push_back(now);
             }
         }
+        while self
+            .crashes
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= RESTART_WINDOW)
+        {
+            self.crashes.pop_front();
+        }
+        if self.crashes.len() >= MAX_RESTARTS {
+            return Err(KernelError::CrashLoop);
+        }
         let kernel = Kernel::spawn(&self.config)?;
+        let state_lost = self.lost.is_some();
+        let (stopped_for, notice) = self.lost.take().unwrap_or_default();
         let start = KernelStart {
             pid: kernel.pid,
             python: kernel.python_version.clone(),
@@ -123,6 +126,16 @@ impl KernelSupervisor {
         }
         if let Some(kernel) = self.kernel.take() {
             kernel.shutdown();
+        }
+    }
+
+    /// Kill the job kernel and its process group even if its cell returned normally.
+    pub fn terminate(&mut self) {
+        if let Ok(mut slot) = self.interrupt.lock() {
+            *slot = None;
+        }
+        if let Some(mut kernel) = self.kernel.take() {
+            kernel.kill();
         }
     }
 }

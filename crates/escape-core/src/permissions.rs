@@ -54,7 +54,7 @@ impl PermissionRequest {
 }
 
 /// Approval card shown to the human. Input is already redacted.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Card {
     pub id: String,
@@ -80,7 +80,7 @@ pub struct Card {
 /// human may give it on the card: their window keeps it in the vault
 /// (`harness_secret_value_set`), then allows. The value never passes through the card,
 /// its answer or the journal; allowed without one, the call is refused to the model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretRequest {
     pub identity: String,
@@ -164,6 +164,16 @@ impl PermissionMode {
         }
     }
 
+    pub fn narrowest(self, ceiling: Self) -> Self {
+        use PermissionMode::{Ask, Auto, Full, Plan};
+        match (self, ceiling) {
+            (Plan, _) | (_, Plan) => Plan,
+            (Ask, _) | (_, Ask) => Ask,
+            (Auto, _) | (_, Auto) => Auto,
+            (Full, Full) => Full,
+        }
+    }
+
     pub fn sandboxed(self) -> bool {
         self != Self::Full
     }
@@ -179,7 +189,7 @@ impl PermissionMode {
         match self {
             Self::Plan => "Permission mode: Plan. `run_code` runs without asking, and writing a file with `escape.write_file` is refused. Investigate, then answer with a plan of what you would do. A human reads it and switches to another mode to have it carried out.",
             Self::Ask => "Permission mode: Ask. `run_code` needs a human's approval.",
-            Self::Auto => "Permission mode: Auto. `run_code` runs without asking.",
+            Self::Auto => "Permission mode: Auto. The host runs routine kernel calls without asking. The engine can require its own checks or a human decision.",
             Self::Full => "Permission mode: Full access. Nobody approves your commands: stay within what the request calls for.",
         }
     }
@@ -219,7 +229,7 @@ impl PermissionMode {
         // A worker writes: none starts in a mode that writes nothing, nor any plan of them.
         let worker = matches!(
             request.key().as_str(),
-            "tool:spawn_task" | "tool:plan_tasks"
+            "tool:spawn_task" | "tool:plan_tasks" | "tool:send_task"
         );
         if self == Self::Plan && worker {
             return Evaluation::deny("plan mode is read-only: no worker starts".into());
@@ -229,7 +239,14 @@ impl PermissionMode {
             return evaluation;
         }
         // Both stay inside a sandbox: a sub-agent is read-only in every mode.
-        let confined = matches!(request.key().as_str(), "tool:run_code" | "tool:delegate");
+        let confined = matches!(
+            request.key().as_str(),
+            "tool:run_code"
+                | "tool:delegate"
+                | "host:rlm.job_start"
+                | "host:rlm.job_cancel"
+                | "host:rlm.state_save"
+        );
         // A worker runs in this same mode, with its own cards: Auto starts it as it runs code.
         // A plan's card covers its tasks: they start without one, as their dependencies end.
         let lifted = evaluation.rule == Rule::Ask
@@ -266,6 +283,11 @@ impl From<Decision> for Answer {
 
 /// Resolves cards. Implementations must fail closed (deny) on timeout or error.
 pub trait Approver: Send + Sync {
+    /// Interactive hosts can answer revision cards after the turn returns.
+    fn supports_durable_revision_cards(&self) -> bool {
+        false
+    }
+
     fn decide(&self, card: &Card) -> Answer;
 }
 
@@ -327,6 +349,10 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
     "mcp.tools",
     "skill.load",
     "image.show",
+    "chat.say",
+    "rlm.job_status",
+    "rlm.job_tail",
+    "rlm.state_load",
 ];
 /// Allowlist: any other method is refused before reaching the policy.
 /// `mcp.call` acts on a server outside the kernel: it goes through the policy (a card by default).
@@ -339,7 +365,14 @@ pub const HOST_METHODS: &[&str] = &[
     "mcp.call",
     "skill.load",
     "image.show",
+    "chat.say",
     "secret.call",
+    "rlm.job_start",
+    "rlm.job_status",
+    "rlm.job_tail",
+    "rlm.job_cancel",
+    "rlm.state_save",
+    "rlm.state_load",
 ];
 
 /// Requests asked card by card in every mode, whatever a rule or grant says, unless
@@ -414,10 +447,17 @@ impl Policy {
                 }
             }
         }
-        // They read what workers did and change nothing: no card, unless a rule refuses them.
+        // Reading workers and exchanging content questions need no card. Explicit
+        // policy refusals still apply; these tools never decide a permission card.
         let reads = request.kind == RequestKind::Tool
-            && [crate::engine::WAIT_TOOL, crate::engine::RESULT_TOOL]
-                .contains(&request.name.as_str());
+            && [
+                crate::engine::WAIT_TOOL,
+                crate::engine::RESULT_TOOL,
+                crate::engine::ASK_COORDINATOR_TOOL,
+                crate::engine::ANSWER_TOOL,
+                crate::engine_tools::LIST_WORKER_PROJECTS_TOOL,
+            ]
+            .contains(&request.name.as_str());
         Evaluation::rule(self.rules.get(&request.key()).copied().unwrap_or(if reads {
             Rule::Allow
         } else {
@@ -448,17 +488,81 @@ impl Policy {
 }
 
 fn starts_with_any(path: &str, prefixes: &[String]) -> bool {
-    // The file system of Windows ignores case: `.GIT` is `.git`.
-    let fold = |text: &str| {
-        if cfg!(windows) {
-            text.to_lowercase()
-        } else {
-            text.to_owned()
-        }
+    prefixes.iter().any(|prefix| {
+        let mut requested = Path::new(path).components();
+        Path::new(prefix).components().all(|protected| {
+            requested.next().is_some_and(|part| {
+                match (part.as_os_str().to_str(), protected.as_os_str().to_str()) {
+                    (Some(part), Some(protected)) => protected_component_eq(part, protected),
+                    _ => false,
+                }
+            })
+        })
+    })
+}
+
+/// Linux can mix case-sensitive and case-insensitive directories on the same
+/// volume. A policy has no trusted worktree at evaluation time, so matching is
+/// deliberately conservative on every platform, including for absent names.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn protected_component_eq(a: &str, b: &str) -> bool {
+    let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
+    let mapper = icu_casemap::CaseMapper::new();
+    let a_nfd = nfd.normalize(a);
+    let b_nfd = nfd.normalize(b);
+    let a_folded = mapper.fold_string(&a_nfd);
+    let b_folded = mapper.fold_string(&b_nfd);
+    if nfd.normalize(&a_folded) == nfd.normalize(&b_folded) {
+        return true;
+    }
+    // Some case-insensitive filesystems use a different mapping for dotted and
+    // dotless I. Treat either mapping as an alias, never as a policy bypass.
+    let a_turkic = mapper.fold_turkic_string(a);
+    let b_turkic = mapper.fold_turkic_string(b);
+    nfd.normalize(&a_turkic) == nfd.normalize(&b_turkic)
+}
+
+/// APFS treats canonically equivalent Unicode names as aliases even on a
+/// case-sensitive volume. Compare component by component before any file exists.
+#[cfg(target_os = "macos")]
+pub(crate) fn protected_component_eq(a: &str, b: &str) -> bool {
+    use core_foundation_sys::base::{kCFAllocatorDefault, CFComparisonResult, CFRelease};
+    use core_foundation_sys::string::{
+        kCFCompareCaseInsensitive, kCFCompareNonliteral, kCFStringEncodingUTF8, CFStringCompare,
+        CFStringCreateWithBytes,
     };
-    let path = fold(path);
-    let path = Path::new(&path);
-    prefixes.iter().any(|prefix| path.starts_with(fold(prefix)))
+    // SAFETY: the input slices live throughout creation; Core Foundation copies
+    // them. Each non-null owned string is released exactly once.
+    unsafe {
+        let make = |s: &str| {
+            CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                s.as_ptr(),
+                s.len() as isize,
+                kCFStringEncodingUTF8,
+                0,
+            )
+        };
+        let left = make(a);
+        let right = make(b);
+        let equal = if left.is_null() || right.is_null() {
+            // Allocation failure must not turn a protected alias into an allow.
+            true
+        } else {
+            CFStringCompare(
+                left,
+                right,
+                kCFCompareCaseInsensitive | kCFCompareNonliteral,
+            ) == CFComparisonResult::EqualTo
+        };
+        if !left.is_null() {
+            CFRelease(left.cast());
+        }
+        if !right.is_null() {
+            CFRelease(right.cast());
+        }
+        equal
+    }
 }
 
 /// Accepts only `a/b/c` style paths: no absolute path, `..`, `.` or empty part.
@@ -722,5 +826,72 @@ mod tests {
         let load = host("skill.load", json!({"name": "x"}));
         let plan = PermissionMode::Plan.apply(&load, policy.evaluate(&load));
         assert_eq!(plan.rule, Rule::Allow);
+    }
+
+    #[test]
+    fn case_aliases_keep_the_protected_path_decision() {
+        let policy = Policy::default();
+        for (path, expected) in [
+            (".GIT/config", Rule::Deny),
+            (".ENV", Rule::Ask),
+            (".GITHUB/workflows/check.yml", Rule::Ask),
+            ("CARGO.LOCK", Rule::Ask),
+            (".CLAUDE/SKILLS/review/SKILL.md", Rule::Ask),
+            ("nested/.AGENTS/SKILLS/review/SKILL.md", Rule::Ask),
+        ] {
+            assert_eq!(
+                policy
+                    .evaluate(&host("fs.write", json!({"path": path})))
+                    .rule,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_aliases_of_protected_components_are_not_allowed() {
+        let mut policy = Policy::default();
+        policy.protected_paths.push("RÉPERTOIRE/résumé".into());
+        for path in [
+            "re\u{301}pertoire/re\u{301}sume\u{301}",
+            "re\u{301}pertoire/re\u{301}sume\u{301}/absent",
+        ] {
+            assert_eq!(
+                policy
+                    .evaluate(&host("fs.write", json!({"path": path})))
+                    .rule,
+                Rule::Ask
+            );
+        }
+        policy.protected_paths.push("Straße/RÉSUMÉ".into());
+        assert_eq!(
+            policy
+                .evaluate(&host(
+                    "fs.write",
+                    json!({"path":"STRASSE/re\u{301}sume\u{301}"})
+                ))
+                .rule,
+            Rule::Ask
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn dotted_and_dotless_case_aliases_do_not_bypass_policy() {
+        let mut policy = Policy::default();
+        policy.protected_paths.push("Istanbul/secret".into());
+        assert_eq!(
+            policy
+                .evaluate(&host("fs.write", json!({"path":"ıSTANBUL/secret"})))
+                .rule,
+            Rule::Ask
+        );
+        policy.protected_paths.push("İzmir/secret".into());
+        assert_eq!(
+            policy
+                .evaluate(&host("fs.write", json!({"path":"izmir/secret"})))
+                .rule,
+            Rule::Ask
+        );
     }
 }

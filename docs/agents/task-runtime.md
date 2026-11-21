@@ -1,4 +1,6 @@
 Frozen since 12/11/2026 pending the decisive benchmark (`bench/decisive/`): no new behaviour here; bug fixes only.
+One exception decided by the owner on 19/11/2026: the reviewer's guidance on open choices ("Programmable review"),
+a weakness the benchmark found, fixed here rather than worked around in the bench tooling.
 
 # Experimental task loop (09/11/2026)
 
@@ -58,19 +60,45 @@ ESCAPE_CLAUDE_SDK=/absolute/path/escape-claude-sdk target/debug/escape-harness r
   --flag runtime.context=on --flag runtime.verify=on
 ```
 
+## Explicit chat messages
+
+Set `kernel.explicit_messages` to `true` in the harness data directory's `flags.json` or launch with
+`ESCAPE_FLAGS=kernel.explicit_messages=on`. The flag is experimental and defaults to off.
+
+In Escape mode, `escape.say(text)` publishes progress from a Python cell. `escape.say(text, final=True)` stages
+the answer from a successful cell. The harness publishes the final answer after configured verification and the Git
+checkpoint. Provider assistant text is ignored, and Python output appears in the execution activity. If the engine
+ends without staging an answer, the harness requests it once and reports an error if it is still missing.
+
 ## Programmable review
 
 `ReviewConfig` in `escape-core` belongs to the caller, never the model. It is validated then journaled
 (`verification.configured`) and read for each candidate, including after reopening. Fields: `trigger` (`always`;
 `on_failure`, default; `manual`), `reviewer` (`inherit`, default; `engine` with engine/model/effort; `agent` with
-declared name), `instructions`, `checks`, `maxCells` (0..32, default 8) and `maxCorrections` (0..2, default 2). If
+declared name), `instructions`, `checks`, `maxCells` (0..32, default 24: with 8, reviewers ran out before running the work) and `maxCorrections` (0..2, default 2). If
 `checks` is absent, previously declared criteria are kept; `[]` clears them. A more recent `set_verification_checks`
-replaces them.
+replaces them. The review prompt states the reviewer's cells and asks it to spend them on running the work
+before reading code. Past `maxCells`, each further cell is refused (`runtime.auxiliary_denied`) with a request for the
+report, so the reviewer can still give its verdict; a fourth call past the limit stops the session, and the turn with
+it, as does a report that is not the expected JSON. An API error the reviewer's session survives (a cut or overloaded
+answer) continues it, at most twice (`runtime.auxiliary_continued`).
 
 Deterministic checks still run even when policy skips review. `on_failure` runs the LLM only if a check fails. `manual`
 requires an explicit `request_review`, consumed once and kept across restart; corrections in the same turn are still
 reviewed. A skipped review remains `unverified`, even if checks pass. A refused check remains `needs_human`.
 `maxCorrections: 0` allows a review without automatic correction.
+
+What the reviewer is asked is escape's own (`REVIEW_GUIDANCE`, `review_prompt` in `runtime/verification.rs`), the
+caller's `instructions` coming on top: check each explicit requirement of the objective one by one (output files,
+formats, paths, numbers, constraints) and run the commands or tests it names; and when a result rests on a choice the
+objective leaves open, decide which reading the objective and its materials support, say why and state exactly what
+the agent must change, instead of listing alternatives. Found on Terminal-Bench (19/11/2026,
+`foodstuff-beta-activity`): a reviewer listed five readings of an unspecified correction formula, the agent kept its
+first choice, and the loop stopped on `no_progress` after one correction. The reviewer also looks for the defect
+rather than for confirmation: it assumes one remains until its own checks rule it out, re-derives key results by
+another route, tries edge cases and the exact formats the objective states, and never counts the agent's own tests
+or claims as evidence (Terminal-Bench, 21/11/2026: reviewers asked for no correction on 9 of the 11 reviewed candidates the benchmark
+then failed, mostly after re-running the agent's checks). Test: `the_reviewer_checks_each_requirement_and_decides_open_choices`.
 
 The reviewer can be `codex-review` or any declared and authorized agent already loaded, or a registry engine with an
 explicit model/effort. It uses the machine's agent source (existing identities), without provider fallback. The CLI has

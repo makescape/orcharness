@@ -192,6 +192,72 @@ out
     assert!(!dir.path().join("data/worktrees/hors.txt").exists());
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn broker_protects_case_aliases_for_existing_missing_and_linked_paths() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    std::fs::write(repo.join(".env"), "original").unwrap();
+    git(&repo, &["add", ".env"]);
+    git(&repo, &["commit", "-qm", "protected file"]);
+    let approver = Scripted::new(vec![
+        allow(Scope::Turn),
+        Decision::Deny {
+            reason: "protected".into(),
+        }
+        .into(),
+        Decision::Deny {
+            reason: "protected".into(),
+        }
+        .into(),
+        Decision::Deny {
+            reason: "protected".into(),
+        }
+        .into(),
+    ]);
+    let harness = harness(dir.path(), approver.clone(), Arc::new(Collect::default()));
+    let mut task = harness.create_task(&repo, "case-paths", "HEAD").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&repo, task.worktree.path.join("alias")).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(task.worktree.path.join("alias"))
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let code = r#"
+out = []
+for path in [".ENV", ".GITHUB/workflows/new.yml", ".CLAUDE/SKILLS/new/SKILL.md", ".GIT/config", "alias/new.txt"]:
+    try:
+        escape.write_file(path, "changed")
+        out.append((path, "written"))
+    except HostError:
+        out.append((path, "denied"))
+out
+"#;
+    let mut engine = ScriptedEngine::from_cells(&[code]);
+    harness
+        .run_turn(&mut task, "Check paths", &mut engine)
+        .unwrap();
+    let events = harness.journal().task_events("case-paths").unwrap();
+    let result = events.iter().find(|e| e.kind == "kernel.result").unwrap();
+    assert_eq!(result.payload["outcome"]["value"], "[('.ENV', 'denied'), ('.GITHUB/workflows/new.yml', 'denied'), ('.CLAUDE/SKILLS/new/SKILL.md', 'denied'), ('.GIT/config', 'denied'), ('alias/new.txt', 'denied')]");
+    assert_eq!(
+        std::fs::read_to_string(task.worktree.path.join(".env")).unwrap(),
+        "original"
+    );
+    let cards = approver.1.lock().unwrap();
+    assert_eq!(
+        cards.iter().filter(|card| card.name == "fs.write").count(),
+        3
+    );
+}
+
 /// What a cell tries on the protected paths of the policy without going through
 /// the host: `open()`, then a child process. Printed as JSON on the last line.
 const DIRECT_WRITES: &str = r#"

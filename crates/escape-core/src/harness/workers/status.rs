@@ -1,6 +1,6 @@
 //! Where a worker stands, from its journal and its session, and `wait`, which
 //! returns once none of the workers it waits for is working any more.
-use super::{Refusal, WorkerRecord, WorkerState};
+use super::{Refusal, WorkerRecord, WorkerReply, WorkerState};
 use crate::engine_tools::MAX_WAIT_SECS;
 use crate::harness::{Harness, Task};
 use crate::taint::TaintSource;
@@ -14,6 +14,7 @@ const POLL: Duration = Duration::from_millis(250);
 
 /// How a `wait` ends when the user interrupted the coordinator, during it or before.
 const INTERRUPTED: &str = "Interrupted by the user.";
+type WaitResult = (Vec<WorkerStatus>, WorkerReply);
 
 /// What a worker is doing, in the words of the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -202,7 +203,7 @@ impl Harness {
         turn: u32,
         tool_id: &str,
         input: &serde_json::Value,
-    ) -> Result<(String, Vec<TaintSource>), Refusal> {
+    ) -> Result<WorkerReply, Refusal> {
         let wait: Wait = serde_json::from_value(input.clone())
             .map_err(|e| Refusal::Model(format!("wait: invalid input: {e}")))?;
         // The user interrupted this turn before this call (between two tools, where
@@ -242,8 +243,19 @@ impl Harness {
             let statuses = self.worker_statuses(&records, source.as_ref())?;
             let mut text: Vec<String> = statuses.iter().map(WorkerStatus::line).collect();
             text.extend(plans.iter().map(crate::harness::PlanView::lines));
+            if self.plan_is_paused(&task.id)? {
+                text.push(
+                    "Plan admissions are paused by the user; resume the plan to continue.".into(),
+                );
+            }
             text.push(INTERRUPTED.to_owned());
-            return Ok((text.join("\n"), Vec::new()));
+            let (sources, read) = self.read_worker_ends(task, &statuses)?;
+            return Ok(WorkerReply {
+                text: text.join("\n"),
+                sources,
+                read,
+                ..WorkerReply::default()
+            });
         }
         let limit = Duration::from_secs(
             wait.timeout
@@ -258,12 +270,54 @@ impl Harness {
         let waited = self.wait_loop(
             task, turn, tool_id, &chosen, planned, &mut plans, limit, started,
         );
-        self.take_back_place(task, lent);
-        let (statuses, ending) = waited?;
+        if self.mail_enabled()
+            && !task.turn_control.interrupted()
+            && !task.agents_stop.load(Ordering::SeqCst)
+        {
+            match self.take_back_mail_place(task, lent.clone(), started + limit) {
+                Err(crate::harness::HarnessError::Stopped(_))
+                    if task.turn_control.stopped().is_none() =>
+                {
+                    self.take_back_place(task, lent)
+                }
+                result => result?,
+            }
+        } else {
+            self.take_back_place(task, lent);
+        }
+        let (statuses, mut reply) = waited?;
+        let (sources, read) = self.read_worker_ends(task, &statuses)?;
+        reply.sources.extend(sources);
+        reply.read.extend(read);
         let mut text: Vec<String> = statuses.iter().map(WorkerStatus::line).collect();
         text.extend(plans.iter().map(crate::harness::PlanView::lines));
-        text.extend(ending.map(str::to_owned));
-        Ok((text.join("\n"), Vec::new()))
+        if self.plan_is_paused(&task.id)? {
+            text.push(
+                "Plan admissions are paused by the user; resume the plan to continue.".into(),
+            );
+        }
+        if !reply.text.is_empty() {
+            text.push(reply.text);
+        }
+        reply.text = text.join("\n");
+        Ok(reply)
+    }
+
+    fn read_worker_ends(
+        &self,
+        task: &Task,
+        statuses: &[WorkerStatus],
+    ) -> Result<(Vec<TaintSource>, Vec<String>), Refusal> {
+        let mut sources = Vec::new();
+        let mut ids = Vec::new();
+        for status in statuses {
+            if !status.working() && !matches!(status.step, WorkerStep::WaitingForUser { .. }) {
+                let (taint, read) = self.read_finished_mail(&task.id, &status.task, status.turn)?;
+                sources.extend(taint);
+                ids.extend(read);
+            }
+        }
+        Ok((sources, ids))
     }
 
     /// Looks at the workers until none works, the time is up or the user interrupts.
@@ -278,7 +332,7 @@ impl Harness {
         plans: &mut Vec<crate::harness::PlanView>,
         limit: Duration,
         started: Instant,
-    ) -> Result<(Vec<WorkerStatus>, Option<&'static str>), Refusal> {
+    ) -> Result<WaitResult, Refusal> {
         let source = task.workers.clone().expect("checked by the turn");
         Ok(loop {
             // All of them: those the plan just started too.
@@ -287,6 +341,18 @@ impl Harness {
                 None => self.workers_of(&task.id)?,
             };
             let statuses = self.worker_statuses(&records, source.as_ref())?;
+            // Before the plan moves on: stopping the workers freed their places, and none
+            // of its next tasks may start in their stead (DEV-ESC-116).
+            if task.agents_stop.load(Ordering::SeqCst) || task.turn_control.interrupted() {
+                break (
+                    statuses,
+                    WorkerReply::from((INTERRUPTED.to_owned(), Vec::new())),
+                );
+            }
+            let questions = self.question_lines(&task.id)?;
+            if !questions.text.is_empty() {
+                break (statuses, questions);
+            }
             if !statuses.iter().any(WorkerStatus::working) {
                 // A task of the plan may have become ready since it was last looked at.
                 if planned {
@@ -295,19 +361,19 @@ impl Harness {
                         continue;
                     }
                 }
-                break (statuses, None);
-            }
-            if task.agents_stop.load(Ordering::SeqCst) {
-                break (statuses, Some(INTERRUPTED));
+                break (statuses, WorkerReply::default());
             }
             if started.elapsed() >= limit {
                 break (
                     statuses,
-                    Some("Time is up: some still work. Call `wait` again, or go on."),
+                    WorkerReply::from((
+                        "Time is up: some still work. Call `wait` again, or go on.".to_owned(),
+                        Vec::new(),
+                    )),
                 );
             }
             std::thread::sleep(POLL);
-            if planned {
+            if planned && !task.turn_control.interrupted() {
                 *plans = self.advance_plans(task, turn, tool_id)?;
             }
         })

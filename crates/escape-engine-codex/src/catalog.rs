@@ -6,10 +6,10 @@ use escape_core::permissions::PermissionMode;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-/// Model catalog written by escape in CODEX_HOME: Codex's own catalog with
-/// `multi_agent_version` disabled. `--disable multi_agent` leaves the
-/// `collaboration` tools (`spawn_agent`…) to every model the catalog marks v1/v2.
+/// Model catalog written in the engine's home with escape's tool restrictions.
 pub const MODEL_CATALOG_FILE: &str = "escape-model-catalog.json";
+
+pub(crate) const SEND_MESSAGE_TO_USER_ASYNC: &str = "send_message_to_user_async";
 
 /// Where the Codex CLI keeps the catalog of its account.
 const CLI_CATALOG_FILE: &str = "models_cache.json";
@@ -91,8 +91,7 @@ impl CodexConfig {
         usable.then_some(catalog)
     }
 
-    /// Writes Codex's own model catalog (`codex debug models`) with multi-agent
-    /// disabled for every model; the catalog is rewritten at each start.
+    /// Applies the tool restrictions to each model; the catalog is rewritten at each start.
     pub fn write_model_catalog(&self) -> std::io::Result<PathBuf> {
         let mut catalog = self.catalog()?;
         let models = catalog
@@ -106,6 +105,13 @@ impl CodexConfig {
             })?;
             model.insert("multi_agent_version".into(), json!("disabled"));
             model.remove("multi_agent_reasoning_effort");
+            // Codex advertises async messaging if either the feature or the model enables it.
+            if let Some(tools) = model
+                .get_mut("experimental_supported_tools")
+                .and_then(Value::as_array_mut)
+            {
+                tools.retain(|tool| tool.as_str() != Some(SEND_MESSAGE_TO_USER_ASYNC));
+            }
         }
         write_private(
             &self.codex_home.join(MODEL_CATALOG_FILE),
@@ -163,5 +169,45 @@ mod tests {
         assert_eq!(models[0].id, "a");
         assert_eq!(models[0].efforts, ["low"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn model_catalog_and_flags_both_disable_async_user_messaging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CodexConfig::isolated(dir.path());
+        std::fs::create_dir_all(&config.codex_home).unwrap();
+        let cli = dir.path().join("cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        config.cli_home = Some(cli.clone());
+        std::fs::write(
+            cli.join(CLI_CATALOG_FILE),
+            json!({
+                "client_version": CODEX_VERSION,
+                "models": [
+                    { "slug": "first", "experimental_supported_tools": [
+                        SEND_MESSAGE_TO_USER_ASYNC, "request_user_input_async", "unknown_tool"
+                    ] },
+                    { "slug": "second" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let overrides = config.overrides().unwrap();
+        assert!(overrides
+            .windows(2)
+            .any(|args| { args[0] == "--disable" && args[1] == SEND_MESSAGE_TO_USER_ASYNC }));
+        let catalog: Value = serde_json::from_slice(
+            &std::fs::read(config.codex_home.join(MODEL_CATALOG_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog["models"][0]["experimental_supported_tools"],
+            json!(["request_user_input_async", "unknown_tool"])
+        );
+        assert!(catalog["models"][1]
+            .get("experimental_supported_tools")
+            .is_none());
     }
 }

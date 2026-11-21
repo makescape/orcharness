@@ -185,3 +185,28 @@ pub fn start(data_dir: &Path) {
         }
     }
 }
+
+/// The host owns and joins this runner before factory reset moves its files.
+pub(crate) fn start_managed(
+    data_dir: &Path,
+    machine: &Arc<crate::reset::gate::Machine>,
+) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    let data_dir = data_dir.to_owned();
+    machine.spawn("model-catalog", move |machine| loop {
+        if machine.wait(std::time::Duration::ZERO) {
+            break;
+        }
+        for source in [Source::ModelsDev, Source::OpenRouter] {
+            if machine.wait(std::time::Duration::ZERO) {
+                break;
+            }
+            online::refresh(&data_dir, source);
+        }
+        if machine.wait(std::time::Duration::from_secs(3600)) {
+            break;
+        }
+    })
+}

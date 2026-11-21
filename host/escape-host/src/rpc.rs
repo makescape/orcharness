@@ -6,7 +6,7 @@ use crate::api::{
     answer, checkpoint, digests, dir_path, file_path, folder, project_path, task_id, turn,
     JournalEventView,
 };
-use crate::attachments::{AttachmentInput, Turn};
+use crate::attachments::{AttachmentInput, RequestIdentity, Turn};
 use crate::engines::EngineChoice;
 use crate::logins::{account_id, email};
 use crate::workspace::Placement;
@@ -15,6 +15,7 @@ use escape_core::permissions::PermissionMode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub use escape_rpc::envelope::{Request, Response};
 
@@ -87,6 +88,75 @@ fn json(value: impl Serialize) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
+pub(crate) fn request_identity(
+    method: &str,
+    params: &Value,
+) -> Result<Option<RequestIdentity>, String> {
+    let Some(value) = params.get("idempotencyKey") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let key = value
+        .as_str()
+        .filter(|key| !key.is_empty() && key.len() <= 256)
+        .ok_or("clé d’idempotence invalide : 1 à 256 octets attendus")?;
+    let mut request = params.clone();
+    request
+        .as_object_mut()
+        .ok_or("paramètres invalides")?
+        .remove("idempotencyKey");
+    let mut request_hash = Sha256::new();
+    request_hash.update(method.as_bytes());
+    request_hash.update([0]);
+    request_hash.update(serde_json::to_vec(&request).map_err(|error| error.to_string())?);
+    Ok(Some(RequestIdentity {
+        key_digest: format!("{:x}", Sha256::digest(key.as_bytes())),
+        request_digest: format!("{:x}", request_hash.finalize()),
+    }))
+}
+
+fn previous_resume(
+    host: &HarnessHost,
+    task: &str,
+    identity: &RequestIdentity,
+) -> Result<Option<(Value, bool)>, String> {
+    let ready = host.ready_ref()?;
+    let queue = crate::session::queue::Queue {
+        harness: std::sync::Arc::clone(&ready.harness),
+        dir: ready.data_dir.clone(),
+    };
+    let Some(event) = queue.lookup_event(task, identity)? else {
+        return Ok(None);
+    };
+    let response = event
+        .payload
+        .get("idempotentResponse")
+        .filter(|value| value.is_object())
+        .ok_or("réponse de reprise enregistrée illisible")?
+        .clone();
+    let id = event.payload["admissionId"]
+        .as_str()
+        .ok_or("admission sans identifiant")?;
+    let events = ready
+        .harness
+        .journal()
+        .task_events(task)
+        .map_err(|error| error.to_string())?;
+    let consumed = events.iter().any(|event| {
+        matches!(
+            event.kind.as_str(),
+            "turn.started" | "turn.admission_failed"
+        ) && event.payload["admissionId"] == id
+    });
+    let active = host
+        .sessions()?
+        .get(task)
+        .is_some_and(|session| session.view().state != crate::hub::TaskState::Closed);
+    Ok(Some((response, consumed || active)))
+}
+
 /// The life of a task: start, resume, send, interrupt, close, delete, answer a card.
 fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
@@ -108,6 +178,8 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 /// Workers on (mode dev `workers`); absent from an older window.
                 #[serde(default)]
                 workers: bool,
+                system: Option<String>,
+                system_digest: Option<String>,
                 #[serde(flatten)]
                 turn: TurnFields,
             }
@@ -117,7 +189,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 permission_mode: None,
                 ..call.turn
             };
-            json(host.start(
+            json(host.start_with_system(
                 task_id(&call.task_id)?,
                 &folder(&call.repo)?,
                 host.engine_named(&call.engine)?,
@@ -127,11 +199,24 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 call.permission_mode,
                 turn.into_turn()?,
                 call.workers,
+                call.system.as_deref(),
+                call.system_digest.as_deref(),
             )?)
         }
         "harness_apply_changes" => {
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
+        }
+        "harness_plan_assembly" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Call {
+                task_id: String,
+                #[serde(flatten)]
+                action: crate::assembly::AssemblyAction,
+            }
+            let call: Call = args(params)?;
+            json(host.plan_assembly(&task_id(&call.task_id)?, call.action)?)
         }
         "harness_restore_checkpoint" => {
             let call: CheckpointCall = args(params)?;
@@ -169,20 +254,45 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 #[serde(flatten)]
                 turn: TurnFields,
             }
+            let identity = request_identity(method, &params)?;
             let call: Call = args(params)?;
+            let task = task_id(&call.task_id)?;
+            if let Some(identity) = &identity {
+                if let Some((response, true)) = previous_resume(host, &task, identity)? {
+                    return Ok(response);
+                }
+            }
             let account = call
                 .account
                 .as_deref()
                 .map(|a| account_id(Some(a)))
                 .transpose()?;
-            json(host.resume_with_quota_fallback(
-                task_id(&call.task_id)?,
-                host.engine_named(&call.engine)?,
-                account,
-                instance_id(call.instance.as_deref())?,
-                call.turn.into_turn()?,
-                call.workers,
-            )?)
+            let engine = host.engine_named(&call.engine)?;
+            let instance = instance_id(call.instance.as_deref())?;
+            let turn = call.turn.into_turn()?;
+            if let Some(identity) = identity {
+                host.resume_with_quota_fallback_keyed(
+                    task.clone(),
+                    engine,
+                    account,
+                    instance,
+                    turn,
+                    call.workers,
+                    &identity,
+                )?;
+                let (response, _) = previous_resume(host, &task, &identity)?
+                    .ok_or("admission de reprise absente du journal")?;
+                Ok(response)
+            } else {
+                json(host.resume_with_quota_fallback(
+                    task,
+                    engine,
+                    account,
+                    instance,
+                    turn,
+                    call.workers,
+                )?)
+            }
         }
         "harness_send" => {
             #[derive(Deserialize)]
@@ -192,12 +302,43 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 #[serde(flatten)]
                 turn: TurnFields,
             }
+            let identity = request_identity(method, &params)?;
             let call: Call = args(params)?;
-            json(host.send_with_quota_fallback(&task_id(&call.task_id)?, call.turn.into_turn()?)?)
+            let task = task_id(&call.task_id)?;
+            if let Some(identity) = &identity {
+                let ready = host.ready_ref()?;
+                let queue = crate::session::queue::Queue {
+                    harness: std::sync::Arc::clone(&ready.harness),
+                    dir: ready.data_dir.clone(),
+                };
+                if queue.lookup(&task, identity)?.is_some() {
+                    return Ok(Value::Null);
+                }
+            }
+            let turn = call.turn.into_turn()?;
+            match identity {
+                Some(identity) => {
+                    json(host.send_with_quota_fallback_keyed(&task, turn, &identity)?)
+                }
+                None => json(host.send_with_quota_fallback(&task, turn)?),
+            }
         }
         "harness_interrupt" => {
             let call: TaskCall = args(params)?;
             json(host.interrupt(&task_id(&call.task_id)?)?)
+        }
+        "harness_wake_set" => {
+            let call: escape_rpc::session::WakeSet = args(params)?;
+            host.wake_set(&task_id(&call.task_id)?, call.on)?;
+            Ok(Value::Null)
+        }
+        "harness_plan_control" => {
+            let call: escape_rpc::session::PlanControl = args(params)?;
+            json(host.plan_control(&task_id(&call.task_id)?, call.action)?)
+        }
+        "harness_plan_state" => {
+            let call: TaskCall = args(params)?;
+            json(host.plan_state(&task_id(&call.task_id)?)?)
         }
         "harness_close" => {
             let call: TaskCall = args(params)?;
@@ -650,7 +791,24 @@ fn engine_setup(host: &HarnessHost, method: &str, params: Value) -> Result<Value
     match method {
         // The program this machine runs for the engine, its compatibility and escape's
         // copy (DEV-ESC-82): read here, on the machine of the session.
-        "harness_engine_maintenance" => json(host.engine_maintenance(engine)?),
+        "harness_engine_maintenance" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum Refresh {
+                Focus,
+                Manual,
+            }
+            #[derive(Deserialize)]
+            struct Call {
+                refresh: Option<Refresh>,
+            }
+            match args::<Call>(params)?.refresh {
+                Some(refresh) => {
+                    json(host.refresh_engine_program(engine, matches!(refresh, Refresh::Manual))?)
+                }
+                None => json(host.engine_maintenance(engine)?),
+            }
+        }
         "harness_engine_runtime_remove" => json(host.remove_engine_runtime(engine)?),
         "harness_engine_install" => json(host.install_engine(engine, |_, _| {})?),
         "harness_engine_login_terminal" => {
@@ -674,8 +832,168 @@ fn engine_setup(host: &HarnessHost, method: &str, params: Value) -> Result<Value
     }
 }
 
-pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn factory_reset(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
+        "harness_factory_reset" => json(host.factory_reset(args(params)?)?),
+        other => Err(format!("méthode inconnue : {other}")),
+    }
+}
+
+pub(crate) fn dispatch_client(
+    host: &HarnessHost,
+    method: &str,
+    params: Value,
+    client: &crate::reset::gate::Client,
+) -> Result<Value, String> {
+    if method == "harness_factory_reset" {
+        json(host.reset_from_client(args(params)?, Some(client))?)
+    } else {
+        dispatch(host, method, params)
+    }
+}
+
+fn worker_review(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+    match method {
+        "harness_review_remark" => {
+            use escape_core::harness::review_loop::Anchor;
+            use escape_rpc::orchestration_review::{ReviewAnchor, ReviewRemark};
+            let call: ReviewRemark = args(params)?;
+            let anchor = match call.anchor {
+                ReviewAnchor::Message { seq } => Anchor::Message { seq },
+                ReviewAnchor::Diff {
+                    checkpoint,
+                    path,
+                    line,
+                } => Anchor::Diff {
+                    checkpoint,
+                    path,
+                    line,
+                },
+            };
+            host.ready_ref()?
+                .harness
+                .add_worker_remark(&task_id(&call.task_id)?, anchor, &call.text)
+                .map_err(|error| error.to_string())
+        }
+        _ => unreachable!("dispatch only passes worker review methods"),
+    }
+}
+
+fn budgets(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+    let ready = host.ready_ref()?;
+    let pool = match method {
+        "harness_budget_pool" => {
+            let call: TaskCall = args(params)?;
+            ready.harness.coordinator_pool(&task_id(&call.task_id)?)
+        }
+        "harness_budget_set" => {
+            let call: escape_rpc::budget::BudgetSet = args(params)?;
+            if !call.shared {
+                return Err("Choisis le budget partagé du coordinateur".into());
+            }
+            let task = task_id(&call.task_id)?;
+            let _sessions = host.sessions()?;
+            host.refuse_held(&task)?;
+            ready.harness.set_coordinator_pool(
+                &task,
+                escape_core::harness::Budget {
+                    tokens: call.tokens,
+                    usd: call.usd,
+                },
+            )
+        }
+        _ => unreachable!("dispatch only passes budget methods"),
+    }
+    .map_err(|error| error.to_string())?;
+    json(escape_rpc::budget::PoolView {
+        tokens: pool.budget.tokens,
+        usd: pool.budget.usd,
+        known_tokens: pool.known_tokens,
+        known_usd: pool.known_usd,
+        tokens_complete: pool.tokens_complete,
+        usd_complete: pool.usd_complete,
+    })
+}
+
+fn systems(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+    match method {
+        "harness_system_import" => {
+            let call: escape_rpc::systems::SystemImport = args(params)?;
+            json(host.import_system(std::path::Path::new(&dir_path(&call.path)?))?)
+        }
+        "harness_systems" => json(host.systems()?),
+        "harness_system_inspect" => {
+            let call: escape_rpc::systems::SystemRef = args(params)?;
+            json(host.inspect_system(&call.id)?)
+        }
+        "harness_system_revoke" => {
+            let call: escape_rpc::systems::SystemRef = args(params)?;
+            json(host.revoke_system(&call.id)?)
+        }
+        _ => unreachable!("dispatch only passes catalog methods"),
+    }
+}
+
+fn worker_projects(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+    match method {
+        "harness_worker_projects" => json(
+            host.ready_ref()?
+                .harness
+                .worker_projects()
+                .map_err(|error| error.to_string())?,
+        ),
+        "harness_worker_project_allow" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Allow {
+                path: String,
+                mode: String,
+            }
+            let call: Allow = args(params)?;
+            let mode = escape_core::permissions::PermissionMode::parse(&call.mode)
+                .ok_or_else(|| "Mode de permission inconnu".to_owned())?;
+            let path = dir_path(&call.path)?;
+            json(
+                host.ready_ref()?
+                    .harness
+                    .allow_worker_project(std::path::Path::new(&path), mode)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
+        "harness_worker_project_revoke" => {
+            let call: escape_rpc::systems::SystemRef = args(params)?;
+            host.ready_ref()?
+                .harness
+                .revoke_worker_project(&call.id)
+                .map_err(|error| error.to_string())?;
+            Ok(Value::Null)
+        }
+        _ => unreachable!("dispatch only passes worker project methods"),
+    }
+}
+
+pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+    // Reads may own SQLite statements or start account helpers too: drain them
+    // before closing the journal. Reset alone reserves admission exclusively.
+    let _work = if method != "harness_factory_reset" {
+        host.ready_ref()
+            .ok()
+            .map(|ready| ready.reset.enter())
+            .transpose()?
+    } else {
+        None
+    };
+    match method {
+        "harness_factory_reset" => factory_reset(host, method, params),
+        "harness_budget_pool" | "harness_budget_set" => budgets(host, method, params),
+        "harness_review_remark" => worker_review(host, method, params),
+        "harness_system_import"
+        | "harness_systems"
+        | "harness_system_inspect"
+        | "harness_system_revoke" => systems(host, method, params),
+        "harness_worker_projects"
+        | "harness_worker_project_allow"
+        | "harness_worker_project_revoke" => worker_projects(host, method, params),
         "harness_status"
         | "harness_kernels"
         | "harness_activity"
@@ -702,11 +1020,15 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         "harness_start"
         | "harness_resume"
         | "harness_send"
+        | "harness_wake_set"
+        | "harness_plan_control"
+        | "harness_plan_state"
         | "harness_interrupt"
         | "harness_close"
         | "harness_delete"
         | "harness_answer"
         | "harness_apply_changes"
+        | "harness_plan_assembly"
         | "harness_restore_checkpoint"
         | "harness_fork_task" => sessions(host, method, params),
         "harness_account"
@@ -768,6 +1090,34 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn idempotency_fingerprints_include_the_complete_request_and_method() {
+        let params = json!({"taskId":"c", "consigne":"hello", "attachments":[], "idempotencyKey":"client-key"});
+        let a = request_identity("harness_send", &params).unwrap().unwrap();
+        let b = request_identity("harness_send", &params).unwrap().unwrap();
+        assert_eq!(a.key_digest, b.key_digest);
+        assert_eq!(a.request_digest, b.request_digest);
+        assert!(!a.key_digest.contains("client-key"));
+        let mut changed = params.clone();
+        changed["consigne"] = json!("different");
+        assert_ne!(
+            a.request_digest,
+            request_identity("harness_send", &changed)
+                .unwrap()
+                .unwrap()
+                .request_digest
+        );
+        assert_ne!(
+            a.request_digest,
+            request_identity("harness_resume", &params)
+                .unwrap()
+                .unwrap()
+                .request_digest
+        );
+        changed["idempotencyKey"] = json!("");
+        assert!(request_identity("harness_send", &changed).is_err());
+    }
 
     #[test]
     fn turn_fields_read_the_names_of_the_console() {
@@ -1213,5 +1563,193 @@ mod tests {
         ] {
             assert!(crate::daemon::STARTS_WORK.contains(&method), "{method}");
         }
+    }
+    #[cfg(feature = "orchestration")]
+    #[test]
+    fn plan_controls_are_durable_and_validate_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let journal = host.ready_ref().unwrap().harness.journal();
+        journal
+            .append("desk-plan", None, "task.created", json!({}))
+            .unwrap();
+        journal
+            .append(
+                "desk-plan",
+                Some(1),
+                "plan.declared",
+                json!({"plan":"p1","nodes":[{"id":"a","title":"a","prompt":"work"},{"id":"b","title":"b","prompt":"work"}]}),
+            )
+            .unwrap();
+        let call = |method, params| dispatch(&host, method, params).unwrap();
+        assert_eq!(call("harness_status", json!({}))["planControlProtocol"], 1);
+        journal
+            .append(
+                "desk-plan",
+                Some(1),
+                "plan.held",
+                json!({"plan":"p1", "node":"a", "reason":"budget incomplet"}),
+            )
+            .unwrap();
+        let held = call("harness_plan_state", json!({"taskId":"desk-plan"}));
+        assert_eq!(held["holds"][0]["reason"], "budget incomplet");
+        assert!(held["holds"][0]["action"]
+            .as_str()
+            .unwrap()
+            .contains("reprendre"));
+        assert_eq!(
+            call("harness_plan_state", json!({"taskId":"desk-plan"}))["paused"],
+            false
+        );
+        assert_eq!(
+            call(
+                "harness_plan_control",
+                json!({"taskId":"desk-plan", "action":"pause"})
+            )["paused"],
+            true
+        );
+        assert_eq!(
+            call("harness_plan_state", json!({"taskId":"desk-plan"}))["paused"],
+            true
+        );
+        assert_eq!(
+            call(
+                "harness_plan_control",
+                json!({"taskId":"desk-plan", "action":"resume"})
+            )["paused"],
+            false
+        );
+        assert_eq!(
+            call(
+                "harness_plan_control",
+                json!({"taskId":"desk-plan", "action":"stop"})
+            )["paused"],
+            true
+        );
+        assert!(dispatch(
+            &host,
+            "harness_plan_control",
+            json!({"taskId":"desk-plan", "action":"unknown"})
+        )
+        .is_err());
+        assert_eq!(
+            journal
+                .task_events("desk-plan")
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == "plan.paused")
+                .count(),
+            2
+        );
+        journal
+            .append(
+                "desk-plan",
+                Some(1),
+                "plan.attempt_intent",
+                json!({"plan":"p1", "node":"a", "attempt":1}),
+            )
+            .unwrap();
+        let uncertain = call("harness_plan_state", json!({"taskId":"desk-plan"}));
+        assert_eq!(uncertain["holds"][0]["state"], "uncertain");
+        assert!(uncertain["holds"][0]["action"]
+            .as_str()
+            .unwrap()
+            .contains("Réconcilier"));
+        journal
+            .append(
+                "desk-plan",
+                Some(1),
+                "plan.revision_held",
+                json!({"proposalId":"r1", "plan":"p1", "node":"b", "reason":"budget incomplet"}),
+            )
+            .unwrap();
+        let held = call("harness_plan_state", json!({"taskId":"desk-plan"}));
+        assert!(held["holds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |entry| entry["state"] == "revision_held" && entry["reason"] == "budget incomplet"
+            ));
+        journal
+            .append(
+                "desk-plan",
+                Some(1),
+                "plan.revised",
+                json!({"proposalId":"r1", "plan":"p1"}),
+            )
+            .unwrap();
+        let resolved = call("harness_plan_state", json!({"taskId":"desk-plan"}));
+        assert!(!resolved["holds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["state"] == "revision_held"));
+        journal
+            .append(
+                "desk-plan",
+                Some(1),
+                "plan.node",
+                json!({
+                    "plan":"p1", "node":"b", "state":"failed", "error":"conflit : src/file.rs",
+                    "conflict":{"paths":["src/file.rs"]}
+                }),
+            )
+            .unwrap();
+        let conflict = call("harness_plan_state", json!({"taskId":"desk-plan"}));
+        assert!(conflict["holds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["state"] == "conflict"
+                && entry["reason"].as_str().unwrap().contains("src/file.rs")));
+    }
+
+    #[cfg(all(feature = "orchestration", not(windows), not(feature = "server")))]
+    #[test]
+    fn stopping_a_plan_interrupts_a_worker_even_if_the_coordinator_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let host = HarnessHost::open(data.clone());
+        let ready = host.ready_ref().unwrap();
+        let journal = ready.harness.journal();
+        journal
+            .append("desk-parent", None, "task.created", json!({}))
+            .unwrap();
+        journal
+            .append(
+                "desk-parent",
+                Some(1),
+                "plan.declared",
+                json!({"plan":"p1","nodes":[{"id":"a","title":"a","prompt":"work"}]}),
+            )
+            .unwrap();
+        journal.append("desk-parent", Some(1), "worker.spawned", json!({"plan":"p1","node":"a","task":"desk-parent-w1","title":"a","engine":"codex"})).unwrap();
+        host.sessions().unwrap().insert(
+            "desk-parent-w1".into(),
+            crate::session::Session::reset_fixture(data, "desk-parent-w1", None),
+        );
+        dispatch(
+            &host,
+            "harness_plan_control",
+            json!({"taskId":"desk-parent", "action":"stop"}),
+        )
+        .unwrap();
+        assert!(ready.harness.plan_is_paused("desk-parent").unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if host.sessions().unwrap()["desk-parent-w1"].view().state
+                == escape_rpc::session::TaskState::Closed
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "worker did not stop");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(journal
+            .task_events("desk-parent")
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "worker.stopped"));
     }
 }

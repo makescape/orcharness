@@ -23,6 +23,7 @@
 //! - [`mcp`]: the machine's and its projects' MCP servers, for « Réglages → MCP »
 //! - [`places`]: how many turns of each engine run at once, for « Exécution et file »
 //! - [`schedules`]: ordinary tasks started at the times of `schedules.json` (flag `schedules`)
+//! - [`reset`]: factory reset admission, durable recovery, quarantine and purge
 //! - [`secret_identities`]: the values of the secret broker's identities, in the machine's vault
 //! - [`api`]: the DTOs and input checks of that surface
 //! - [`rpc`]: the same surface as JSON lines, for `escape-server` and `escaped`
@@ -48,6 +49,7 @@ pub mod accounts;
 pub mod activity;
 pub mod api;
 pub mod approver;
+mod assembly;
 pub mod attachments;
 pub mod browse;
 pub mod changes;
@@ -62,6 +64,7 @@ pub mod fallback;
 pub mod files;
 pub mod hub;
 pub mod install;
+mod mail;
 pub mod maintenance;
 pub mod mcp;
 pub mod model_catalog;
@@ -70,10 +73,12 @@ pub mod places;
 pub mod programs;
 pub mod providers;
 pub mod rebase;
+pub mod reset;
 pub mod rpc;
 pub mod schedules;
 pub mod secret_identities;
 pub mod session;
+mod systems;
 pub mod trust;
 pub mod workers;
 
@@ -91,6 +96,8 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 struct Ready {
+    reset: Arc<reset::gate::Machine>,
+    reset_data_dir: PathBuf,
     harness: Arc<Harness>,
     hub: Arc<Hub>,
     approver: Arc<UiApprover>,
@@ -100,7 +107,8 @@ struct Ready {
     sessions: workers::Sessions,
     /// Tasks being deleted, restored or forked: neither started, resumed nor sent to
     /// until it is over.
-    held: Mutex<HashMap<String, sessions::Hold>>,
+    held: Arc<Mutex<HashMap<String, sessions::Hold>>>,
+    postman: Arc<mail::Postman>,
     /// What runs on an account, by provider and account (`claude:travail-1`):
     /// one sign-in, sign-out or removal at a time (`logins::AccountOp`).
     logins: Mutex<HashMap<String, logins::AccountOp>>,
@@ -109,6 +117,8 @@ struct Ready {
     /// One installation at a time, and the request to stop it.
     installing: AtomicBool,
     install_cancelled: AtomicBool,
+    #[cfg(test)]
+    reset_login: Mutex<Option<logins::LoginRunner>>,
     /// The engine limits of the machine, as applied (DEV-ESC-45).
     limits: places::SharedLimits,
     /// The updates of the engines' programs running here (DEV-ESC-82): shared with the
@@ -125,6 +135,26 @@ impl HarnessHost {
     }
 
     fn ready(data_dir: PathBuf) -> Result<Ready, String> {
+        let opened_data_dir = data_dir.clone();
+        // Serialize opening against reset before recreating an original path.
+        if let Some(parent) = data_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let data_dir = reset::canonical_original(&data_dir)?;
+        let _opening_disk = reset::opening(&data_dir)?;
+        if reset::pending(&data_dir)? {
+            return Err("réinitialisation en attente : appelle reset::resume puis reset::finish avant d’ouvrir le harness".into());
+        }
+        reset::ownership::opening(&data_dir)?;
+        escape_platform::private_dir(&data_dir).map_err(|e| e.to_string())?;
+        let data_dir = escape_platform::canonicalize(data_dir).map_err(|e| e.to_string())?;
+        let reset_data_dir = data_dir;
+        let reset = reset::gate::machine(&reset_data_dir);
+        let _opening = reset.enter()?;
+        reset.attach(&reset_data_dir)?;
+        // Provider homes retain the spelling supplied by the caller. Reset alone
+        // uses canonical identity, so existing bindings and public paths stay stable.
+        let data_dir = opened_data_dir;
         let env = std::env::var(FLAGS_ENV).ok();
         let flags = Flags::load(&data_dir, env.as_deref(), &[]).map_err(|e| e.to_string())?;
         let hub = Arc::new(Hub::default());
@@ -150,26 +180,41 @@ impl HarnessHost {
         )));
         let harness =
             Harness::open(config, approver.clone(), hub.clone()).map_err(|e| e.to_string())?;
+        // Preseeded escape configuration now has its journal; claim it only after
+        // rechecking every top-level entry, before starting background writers.
+        reset::ownership::opening(&reset_data_dir)?;
         // The back office reads the journal through it. Without it the app works the same;
         // another launch, or `escape-harness api serve`, may already hold the socket.
-        if let Err(error) = escape_api::serve_in_background(&data_dir) {
+        if let Err(error) = Self::start_api(&data_dir, &reset) {
             eprintln!("[escape] API locale non démarrée : {error}");
         }
         // The compatibility manifest online, when an address is set: nothing waits for it.
-        compat::refresh_in_background(&data_dir);
-        model_catalog::start(&data_dir);
+        let path = data_dir.clone();
+        reset.spawn("escape-compat", move |_| {
+            compat::refresh(&path);
+        })?;
+        model_catalog::start_managed(&data_dir, &reset)?;
+        let harness = Arc::new(harness);
+        reset.register(&harness, &approver);
+        let held = Arc::new(Mutex::default());
+        let postman = mail::Postman::new(&harness, &reset.sessions, &reset, Arc::clone(&held));
         Ok(Ready {
-            harness: Arc::new(harness),
+            harness,
             hub,
             approver,
             data_dir,
             flags,
-            sessions: Arc::default(),
-            held: Mutex::default(),
+            sessions: Arc::clone(&reset.sessions),
+            reset,
+            reset_data_dir,
+            held,
+            postman,
             logins: Mutex::default(),
             providers: Mutex::default(),
             installing: AtomicBool::new(false),
             install_cancelled: AtomicBool::new(false),
+            #[cfg(test)]
+            reset_login: Mutex::default(),
             limits: std::sync::Mutex::new(limits),
             updates: Arc::default(),
         })
@@ -194,22 +239,23 @@ impl HarnessHost {
             return;
         };
         let harness = Arc::clone(&ready.harness);
-        let spawned = std::thread::Builder::new()
-            .name("python-env".into())
-            .spawn(move || match harness.prepare_python_env() {
-                Ok(escape_core::harness::PythonEnvOutcome::Ready(prepared))
-                    if prepared.installed =>
-                {
-                    eprintln!(
-                        "[escape] environnement Python du kernel prêt en {} s : {}",
-                        prepared.duration.as_secs(),
-                        prepared.env.dir.display()
-                    )
-                }
-                Ok(_) => {}
-                // Journaled (`python.env`): kernels keep the machine's Python.
-                Err(error) => eprintln!("[escape] {error}"),
-            });
+        let spawned =
+            ready
+                .reset
+                .spawn("python-env", move |_| match harness.prepare_python_env() {
+                    Ok(escape_core::harness::PythonEnvOutcome::Ready(prepared))
+                        if prepared.installed =>
+                    {
+                        eprintln!(
+                            "[escape] environnement Python du kernel prêt en {} s : {}",
+                            prepared.duration.as_secs(),
+                            prepared.env.dir.display()
+                        )
+                    }
+                    Ok(_) => {}
+                    // Journaled (`python.env`): kernels keep the machine's Python.
+                    Err(error) => eprintln!("[escape] {error}"),
+                });
         if let Err(error) = spawned {
             eprintln!("[escape] environnement Python non préparé : {error}");
         }

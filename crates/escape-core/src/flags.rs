@@ -19,6 +19,9 @@ pub enum Flag {
     ClaudeSdk,
     RuntimeContext,
     RuntimeVerify,
+    KernelRlm,
+    KernelRlmState,
+    KernelExplicitMessages,
     /// Engine processes (codex app-server, Claude Code) under their own sandbox profile.
     EngineSandbox,
     /// `escape.grep` in the kernel: the harness searches the worktree (phase 1).
@@ -42,6 +45,20 @@ pub enum Flag {
     /// A node of a plan may ask for `combine`: its worker starts with the changes of the
     /// nodes it comes after already applied (`harness::plan::combine`).
     PlanCombine,
+    /// The harness advances a declared plan without a coordinator turn.
+    PlanAutoAdvance,
+    /// One additive plan revision can be proposed for human approval.
+    PlanRevision,
+    /// Coordinator messages to workers, delivered at their next turn.
+    OrchestrationMail,
+    /// Completion news and bounded wakes, with a separate session opt-in.
+    OrchestrationWake,
+    /// Import and run declarative orchestration packages.
+    OrchestrationSystems,
+    OrchestrationPool,
+    CrossProjectWorkers,
+    ScheduleProposals,
+    ReviewLoop,
     /// A human publishes a task's change as one commit on a new branch pushed to `origin`,
     /// with a draft pull request (`harness::publish`).
     ChangesPublish,
@@ -87,6 +104,12 @@ pub const FLAGS: &[FlagSpec] = &[
         block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
     FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Vérification indépendante et au plus deux corrections par tour." },
+    FlagSpec { flag: Flag::KernelExplicitMessages, name: "kernel.explicit_messages", default: false, stage: Stage::Experimental,
+        block: "Noyau", summary: "Les messages du modèle dans le chat passent par escape.say en mode Escape." },
+    FlagSpec { flag: Flag::KernelRlm, name: "kernel.rlm", default: false, stage: Stage::Experimental,
+        block: "Noyau", summary: "Cellules Python asynchrones, commandes longues confinées et sous-appels." },
+    FlagSpec { flag: Flag::KernelRlmState, name: "kernel.rlm_state", default: false, stage: Stage::Experimental,
+        block: "Noyau", summary: "Sauvegarde explicite de données Python structurées par session." },
     FlagSpec {
         flag: Flag::EngineSandbox,
         name: "engine.sandbox",
@@ -197,6 +220,58 @@ pub const FLAGS: &[FlagSpec] = &[
                   trois voies, sans toucher aucune copie de travail), pour intégrer, tester et rendre \
                   un seul changement à appliquer. Un conflit fait échouer la tâche en nommant les \
                   fichiers. Coupé : le champ n'existe pas.",
+    },
+    FlagSpec {
+        flag: Flag::PlanAutoAdvance,
+        name: "plan.auto-advance",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Travailleurs et plans",
+        summary: "Les nouveaux plans avancent à la fin des travailleurs et à la réouverture du \
+                  coordinateur, sans réveiller son modèle.",
+    },
+    FlagSpec {
+        flag: Flag::PlanRevision,
+        name: "plan.revision",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Travailleurs et plans",
+        summary: "Le coordinateur propose un nœud supplémentaire à partir d’un résultat accepté ; chaque extension requiert l’accord de l’utilisateur.",
+    },
+    FlagSpec {
+        flag: Flag::OrchestrationMail, name: "orchestration.mail", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Le coordinateur envoie un message à un travailleur, livré à son prochain tour.",
+    },
+    FlagSpec {
+        flag: Flag::OrchestrationWake, name: "orchestration.wake", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Réveille un coordinateur inactif quand un travailleur finit, si sa session l’autorise.",
+    },
+    FlagSpec {
+        flag: Flag::OrchestrationSystems, name: "orchestration.systems", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Importe et utilise des systèmes d’orchestration déclaratifs.",
+    },
+    FlagSpec {
+        flag: Flag::OrchestrationPool, name: "orchestration.pool", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Partage un budget entre un coordinateur, ses travailleurs et leurs sous-agents.",
+    },
+    FlagSpec {
+        flag: Flag::CrossProjectWorkers, name: "orchestration.cross-project", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Propose des missions dans les projets explicitement autorisés.",
+    },
+    FlagSpec {
+        flag: Flag::ScheduleProposals, name: "orchestration.schedule-proposals", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Permet au coordinateur de proposer une planification à valider.",
+    },
+    FlagSpec {
+        flag: Flag::ReviewLoop, name: "review.loop", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Relit les missions avec les remarques de l’utilisateur et un nombre de révisions borné.",
     },
     FlagSpec {
         flag: Flag::ChangesPublish,
@@ -347,6 +422,19 @@ impl Flags {
         let map: Map<String, Value> = self
             .0
             .iter()
+            .filter(|(flag, (on, source))| {
+                !matches!(
+                    flag,
+                    Flag::PlanAutoAdvance
+                        | Flag::PlanRevision
+                        | Flag::OrchestrationSystems
+                        | Flag::OrchestrationPool
+                        | Flag::CrossProjectWorkers
+                        | Flag::ScheduleProposals
+                        | Flag::ReviewLoop
+                ) || *on
+                    || *source != Source::Default
+            })
             .map(|(flag, (on, source))| {
                 (
                     flag.name().to_owned(),
@@ -454,11 +542,16 @@ mod tests {
                 "runtime.context": { "on": false, "source": "default" },
                 "quota.fallback": { "on": false, "source": "default" },
                 "runtime.verify": { "on": false, "source": "default" },
+                "kernel.explicit_messages": { "on": false, "source": "default" },
+                "kernel.rlm": { "on": false, "source": "default" },
+                "kernel.rlm_state": { "on": false, "source": "default" },
                 "secrets.broker": { "on": false, "source": "default" },
                 "providers.declarative": { "on": false, "source": "default" },
                 "schedules": { "on": false, "source": "default" },
                 "changes.rebase": { "on": false, "source": "default" },
                 "plan.combine": { "on": false, "source": "default" },
+                "orchestration.mail": { "on": false, "source": "default" },
+                "orchestration.wake": { "on": false, "source": "default" },
                 "changes.publish": { "on": false, "source": "default" },
             })
         );

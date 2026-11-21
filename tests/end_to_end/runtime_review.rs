@@ -24,6 +24,277 @@ fn enable(h: &escape_harness::Harness, task: &mut escape_harness::Task) {
 }
 
 #[test]
+fn automatic_plan_coordinator_cannot_apply_a_candidate_changed_after_verification() {
+    use crate::workers::{coordinator, eventually, setup_with, tool, write};
+    use escape_harness::harness::{WorkerSource, WorkerState};
+    use serde_json::json;
+
+    let Some(at) = setup_with(|config| {
+        config.flags =
+            escape_harness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
+                .unwrap();
+    }) else {
+        return;
+    };
+    let id = "candidate-after-review";
+    let mut task = coordinator(&at, id);
+    let mut plan = ScriptedEngine::new(vec![tool(
+        "plan",
+        "plan_tasks",
+        json!({"tasks":[
+            {"id":"a", "title":"a", "prompt":write("one.txt", "one\n")}
+        ]}),
+    )]);
+    at.harness.run_turn(&mut task, "Plan", &mut plan).unwrap();
+    eventually("worker finished", || {
+        at.workers.state("candidate-after-review-w1") == WorkerState::Idle
+    });
+    at.harness.advance_automatic_plans(&task).unwrap();
+
+    enable(&at.harness, &mut task);
+    at.harness
+        .configure_review(
+            &task,
+            &ReviewConfig {
+                trigger: ReviewTrigger::Always,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut actor = Runtime::new(
+        r#"{"status":"ready","summary":"checked"}"#,
+        &["open('one.txt', 'w').write('one\\n')"],
+    );
+    assert_eq!(
+        at.harness
+            .run_turn(&mut task, "Integrate and verify", &mut actor)
+            .unwrap()
+            .completion,
+        Some(CompletionStatus::Verified)
+    );
+    // The same bytes and a valid verification do not establish that the
+    // accepted worker checkpoint was assembled.
+    assert!(at
+        .harness
+        .apply_changes(id)
+        .unwrap_err()
+        .to_string()
+        .contains("filiation"));
+    let proposal = at.harness.propose_plan_assembly(&mut task, "p1").unwrap();
+    at.harness
+        .materialize_plan_assembly(&mut task, &proposal)
+        .unwrap();
+    assert!(at
+        .harness
+        .apply_changes(id)
+        .unwrap_err()
+        .to_string()
+        .contains("filiation"));
+    let mut actor = Runtime::new(r#"{"status":"ready","summary":"verified assembly"}"#, &[]);
+    assert_eq!(
+        at.harness
+            .run_turn(&mut task, "Verify assembly", &mut actor)
+            .unwrap()
+            .completion,
+        Some(CompletionStatus::Verified)
+    );
+
+    at.harness
+        .configure_runtime(
+            &mut task,
+            RuntimeOptions {
+                verify: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    at.harness
+        .run_turn(
+            &mut task,
+            "Change after review",
+            &mut ScriptedEngine::from_cells(&["open('one.txt', 'w').write('changed\\n')"]),
+        )
+        .unwrap();
+    assert!(at
+        .harness
+        .apply_changes(id)
+        .unwrap_err()
+        .to_string()
+        .contains("arbre exact"));
+    assert!(!at.repo.join("one.txt").exists());
+
+    enable(&at.harness, &mut task);
+    let mut actor = Runtime::new(
+        r#"{"status":"ready","summary":"checked again"}"#,
+        &["open('one.txt', 'w').write('one\\n')"],
+    );
+    assert_eq!(
+        at.harness
+            .run_turn(&mut task, "Restore and verify", &mut actor)
+            .unwrap()
+            .completion,
+        Some(CompletionStatus::Verified)
+    );
+    at.harness.apply_changes(id).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(at.repo.join("one.txt")).unwrap(),
+        "one\n"
+    );
+    at.harness.close_task(task).unwrap();
+}
+
+#[test]
+fn sequential_plans_require_verification_of_the_complete_assembled_tree() {
+    use crate::workers::{coordinator, eventually, setup_with, tool, write};
+    use escape_harness::harness::{WorkerSource, WorkerState};
+    use serde_json::json;
+
+    let Some(at) = setup_with(|config| {
+        config.flags =
+            escape_harness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
+                .unwrap();
+    }) else {
+        return;
+    };
+    let id = "candidate-sequential-review";
+    let mut task = coordinator(&at, id);
+    for (node, file, number) in [("one", "one.txt", 1), ("two", "two.txt", 2)] {
+        let mut engine = ScriptedEngine::new(vec![tool(
+            node,
+            "plan_tasks",
+            json!({"tasks":[
+                {"id":node,"title":node,"prompt":write(file, node)}
+            ]}),
+        )]);
+        at.harness.run_turn(&mut task, "Plan", &mut engine).unwrap();
+        let worker = format!("{id}-w{number}");
+        eventually("worker finished", || {
+            at.workers.state(&worker) == WorkerState::Idle
+        });
+        at.harness.advance_automatic_plans(&task).unwrap();
+    }
+    let proposal = at.harness.propose_plan_assembly(&mut task, "p2").unwrap();
+    at.harness
+        .materialize_plan_assembly(&mut task, &proposal)
+        .unwrap();
+    assert!(at.harness.apply_changes(id).is_err());
+    enable(&at.harness, &mut task);
+    at.harness
+        .configure_review(
+            &task,
+            &ReviewConfig {
+                trigger: ReviewTrigger::Always,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut actor = Runtime::new(r#"{"status":"ready","summary":"verified assembly"}"#, &[]);
+    assert_eq!(
+        at.harness
+            .run_turn(&mut task, "Verify", &mut actor)
+            .unwrap()
+            .completion,
+        Some(CompletionStatus::Verified)
+    );
+    // A changed earlier accepted result invalidates the whole verified manifest.
+    let events = at.harness.journal().task_events(id).unwrap();
+    let first = events
+        .iter()
+        .find(|event| {
+            event.kind == "plan.node"
+                && event.payload["plan"] == "p1"
+                && event.payload["state"] == "done"
+        })
+        .unwrap();
+    let second = events
+        .iter()
+        .find(|event| {
+            event.kind == "plan.node"
+                && event.payload["plan"] == "p2"
+                && event.payload["state"] == "done"
+        })
+        .unwrap();
+    let mut changed = first.payload.clone();
+    changed["accepted"]["commit"] = second.payload["accepted"]["commit"].clone();
+    let db = rusqlite::Connection::open(at.data.join("journal.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE events SET payload = ?1 WHERE seq = ?2",
+        rusqlite::params![changed.to_string(), first.seq],
+    )
+    .unwrap();
+    assert!(at
+        .harness
+        .apply_changes(id)
+        .unwrap_err()
+        .to_string()
+        .contains("filiation"));
+    db.execute(
+        "UPDATE events SET payload = ?1 WHERE seq = ?2",
+        rusqlite::params![first.payload.to_string(), first.seq],
+    )
+    .unwrap();
+    at.harness.apply_changes(id).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(at.repo.join("one.txt")).unwrap(),
+        "one"
+    );
+    assert_eq!(
+        std::fs::read_to_string(at.repo.join("two.txt")).unwrap(),
+        "two"
+    );
+    at.workers.stop(&format!("{id}-w1"));
+    at.workers.stop(&format!("{id}-w2"));
+    at.harness.close_task(task).unwrap();
+}
+
+#[test]
+fn a_check_that_changes_the_tree_cannot_verify_the_candidate() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = h.create_task(&repo, "changing-check", "HEAD").unwrap();
+    enable(&h, &mut task);
+    h.set_verification_checks(
+        &task,
+        &[VerificationCheck {
+            name: "writes".into(),
+            code: "open('new.txt', 'w').write('changed') and True".into(),
+        }],
+    )
+    .unwrap();
+    h.configure_review(
+        &task,
+        &ReviewConfig {
+            trigger: ReviewTrigger::Always,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut actor = Runtime::new(r#"{"status":"ready","summary":"checked"}"#, &[]);
+    assert_eq!(
+        h.run_turn(&mut task, "Complete", &mut actor)
+            .unwrap()
+            .completion,
+        Some(CompletionStatus::Unverified)
+    );
+    let events = h.journal().task_events(&task.id).unwrap();
+    let result = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == "verification.finished")
+        .unwrap();
+    assert_eq!(result.payload["treeUnchanged"], false);
+    h.close_task(task).unwrap();
+}
+
+#[test]
 fn a_manual_request_survives_reopening_and_is_consumed_once() {
     if python().is_none() {
         return;
@@ -310,6 +581,9 @@ fn the_review_runs_on_a_failed_check_by_default() {
     assert_eq!(ReviewConfig::default().trigger, ReviewTrigger::OnFailure);
     let config: ReviewConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(config.trigger, ReviewTrigger::OnFailure);
+    // The bench sends the trigger alone: the reviewer gets the default 24 cells, not the former 8.
+    let config: ReviewConfig = serde_json::from_str(r#"{"trigger":"always"}"#).unwrap();
+    assert_eq!(config.max_cells, 24);
 }
 
 #[test]

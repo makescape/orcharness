@@ -12,6 +12,27 @@ pub const SUBSCRIBE: &str = "subscribe";
 pub const SERVER_VERSION: &str = "server_version";
 /// Ends the daemon, refused while agents work.
 pub const SERVER_SHUTDOWN: &str = "server_shutdown";
+/// Shutdown with the host's internal admissions reserved; unsupported by older daemons.
+pub const SERVER_SHUTDOWN_FOR_UPDATE: &str = "server_shutdown_for_update";
+/// [`METHODS`] as this daemon serves them (`[{name, startsWork, legacy}]`), so that a
+/// window that does not compile this table knows which calls start work.
+pub const SERVER_METHODS: &str = "server_methods";
+
+/// [`METHODS`] as [`SERVER_METHODS`] answers them.
+pub fn declared() -> serde_json::Value {
+    serde_json::Value::Array(
+        METHODS
+            .iter()
+            .map(|method| {
+                serde_json::json!({
+                    "name": method.name,
+                    "startsWork": method.starts_work,
+                    "legacy": method.legacy.map(|legacy| legacy.name),
+                })
+            })
+            .collect(),
+    )
+}
 
 /// One method of the harness surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +76,17 @@ const fn formerly(method: Method, name: &'static str, engine: &'static str) -> M
 }
 
 pub const METHODS: &[Method] = &[
+    works("harness_factory_reset"),
+    works("harness_system_import"),
+    reads("harness_systems"),
+    reads("harness_system_inspect"),
+    works("harness_system_revoke"),
+    reads("harness_worker_projects"),
+    works("harness_worker_project_allow"),
+    works("harness_worker_project_revoke"),
+    reads("harness_budget_pool"),
+    works("harness_budget_set"),
+    works("harness_review_remark"),
     // What a window reads: status, folders, journal, transcript, changes, models.
     reads("harness_status"),
     reads("harness_kernels"),
@@ -86,11 +118,15 @@ pub const METHODS: &[Method] = &[
     works("harness_start"),
     works("harness_resume"),
     works("harness_send"),
+    works("harness_wake_set"),
+    works("harness_plan_control"),
+    reads("harness_plan_state"),
     reads("harness_interrupt"),
     reads("harness_close"),
     works("harness_delete"),
     works("harness_answer"),
     works("harness_apply_changes"),
+    works("harness_plan_assembly"),
     // Rewrite the folder of a task, or make a new one from a checkpoint (DEV-ESC-81).
     works("harness_restore_checkpoint"),
     works("harness_fork_task"),
@@ -222,6 +258,22 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    /// What `server_methods` answers is the table itself, with the same work flags.
+    #[test]
+    fn the_declared_table_is_the_table() {
+        let declared = declared();
+        let declared = declared.as_array().unwrap();
+        assert_eq!(declared.len(), METHODS.len());
+        for (entry, method) in declared.iter().zip(METHODS) {
+            assert_eq!(entry["name"], method.name);
+            assert_eq!(entry["startsWork"], method.starts_work);
+            assert_eq!(
+                entry["legacy"],
+                serde_json::json!(method.legacy.map(|l| l.name))
+            );
+        }
+    }
+
     #[test]
     fn every_name_is_unique_and_a_harness_command() {
         let mut names = BTreeSet::new();
@@ -231,7 +283,14 @@ mod tests {
                 assert!(name.starts_with("harness_"), "{name}");
                 assert!(names.insert(name), "{name} deux fois");
             }
-            assert!(![SUBSCRIBE, SERVER_VERSION, SERVER_SHUTDOWN].contains(&method.name));
+            assert!(![
+                SUBSCRIBE,
+                SERVER_VERSION,
+                SERVER_SHUTDOWN,
+                SERVER_SHUTDOWN_FOR_UPDATE,
+                SERVER_METHODS
+            ]
+            .contains(&method.name));
         }
     }
 
@@ -240,14 +299,24 @@ mod tests {
     #[test]
     fn starts_work_is_the_list_the_daemon_kept() {
         let former: BTreeSet<&str> = [
+            "harness_factory_reset",
+            "harness_system_import",
+            "harness_system_revoke",
+            "harness_worker_project_allow",
+            "harness_worker_project_revoke",
+            "harness_budget_set",
+            "harness_review_remark",
             "harness_opencode_question_reply",
             "harness_opencode_settings_save",
             "harness_start",
             "harness_resume",
             "harness_send",
+            "harness_wake_set",
+            "harness_plan_control",
             "harness_answer",
             "harness_delete",
             "harness_apply_changes",
+            "harness_plan_assembly",
             "harness_restore_checkpoint",
             "harness_fork_task",
             "harness_install_codex",

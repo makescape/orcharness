@@ -7,7 +7,7 @@ use super::WorkerRecord;
 use crate::harness::PlanView;
 
 /// The record of the worker `name` designates, or what to tell the model.
-pub(super) fn named<'a>(
+pub(in crate::harness) fn named<'a>(
     tool: &str,
     name: &str,
     workers: &'a [WorkerRecord],

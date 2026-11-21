@@ -16,6 +16,12 @@ keep the names used at the time, which are still accepted by `--engine` and `--e
 | `claude-bypass` | `claude@bypass` |
 | `cursor` | `cursor@natif` |
 
+## Interactive Claude Code Mode and Escape (15/11/2026)
+
+The [Code Mode benchmark](bench/code-mode/README.md) runs the same read-only
+Markdown link audit with Code Mode off, Code Mode on, and the Escape harness
+via the Agent SDK. The first macOS arm64 reference run passed all nine trials.
+
 ## Native Claude Code versus kernel + Agent SDK, review policies: campaigns v4 and v5 (12/11/2026)
 
 Protocol v4, fixed before the campaign, Opus 5.5 **medium**, Claude Code 2.1.322, Agent SDK 0.3.318, Codex 0.167.1
@@ -91,7 +97,10 @@ ends `verified`, audit with no anomaly. This single run is not a comparative pri
 [data](bench/native-comparison/results/2026-11-09-opus-medium.json),
 [cross-review test](bench/native-comparison/results/2026-11-09-codex-review.json).
 The low-effort runs below remain historical. All new Claude benchmarks use Opus medium unless
-the user explicitly requests otherwise.
+the user explicitly requests otherwise. **Exception (owner's decision, 16/11/2026): Terminal-Bench runs
+Claude as `claude-opus-5-5` at `max` effort** on both Claude arms (`tbench/wave.sh` and `tbench/temoin-claude.sh`
+default to it; `bench/decisive` sets it with `corpora.tbench.claudeEffort`). The home bench and the
+modification corpus stay at medium.
 
 ## Agent SDK versus native Claude Code ×3, historical low (09/11/2026)
 

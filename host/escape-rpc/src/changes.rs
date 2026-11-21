@@ -42,6 +42,19 @@ pub enum ChangesState {
     FolderMissing,
 }
 
+/// An interrupted application whose outcome must be reconciled before another apply.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyRecovery {
+    /// `before`, `after`, or `uncertain`; observation only, no patch is applied.
+    #[cfg_attr(test, ts(type = r#""before" | "after" | "uncertain""#))]
+    pub state: String,
+    pub reason: String,
+    pub action: String,
+    pub checkpoint: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +66,13 @@ pub struct Changes {
     pub checkpoint: Option<String>,
     /// The last checkpoint brought into the repository, if any.
     pub applied: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub apply_recovery: Option<ApplyRecovery>,
+    /// An assembly intent without a durable outcome; reconcile before proceeding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub assembly_recovery: Option<ApplyRecovery>,
     pub files: Vec<FileChange>,
     pub truncated: bool,
 }

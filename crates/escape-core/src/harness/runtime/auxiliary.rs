@@ -1,4 +1,6 @@
 //! Auxiliary inference shares the task budget but never its writable kernel.
+use super::super::messages::CONTINUE_REVIEW_AFTER_FAILURE;
+use super::super::turn::MAX_CONTINUED;
 use super::super::{cell::engine_output, Harness, HarnessError, Task};
 use crate::engine::{Engine, EngineError, EngineStep, ToolResult};
 use crate::taint::TaintSource;
@@ -8,6 +10,8 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
 const OUTPUT_LIMIT: usize = 256 * 1024;
+/// Calls refused past the cell limit before the auxiliary session is stopped.
+const MAX_DENIED_AFTER_LIMIT: usize = 3;
 struct Reader {
     output: String,
 }
@@ -111,6 +115,7 @@ impl Harness {
         config.sandboxed = true;
         config.read_only = true;
         config.confined_in_container = true;
+        config.helpers.retain(|helper| helper != "say");
         let mut kernel = KernelSupervisor::new(config);
         self.record(
             &task.id,
@@ -121,6 +126,8 @@ impl Harness {
         let mut last = None;
         let mut said = None;
         let mut cells = 0;
+        let mut denied = 0;
+        let mut continued = 0;
         let different_engine = engine.id() != parent.id();
         // Lend before waiting on another driver: two cross-reviews must not hold
         // each other's last place. Restore on success, error and interruption.
@@ -129,6 +136,7 @@ impl Harness {
         } else {
             None
         };
+        let mut started = false;
         let outcome = (|| {
             if task.agents_stop.load(Ordering::SeqCst) {
                 return Err(EngineError("vérification interrompue".into()).into());
@@ -138,17 +146,49 @@ impl Harness {
             } else {
                 None
             };
+            self.budget_left(task)?;
             engine.start_turn(prompt)?;
+            started = true;
             task.spend.start_turn();
             loop {
                 if task.agents_stop.load(Ordering::SeqCst) {
-                    engine.abandon_turn("interrupted");
                     return Err(HarnessError::Engine(EngineError(
                         "vérification interrompue".into(),
                     )));
                 }
-                match engine.next(last.take())? {
-                    EngineStep::Done => break,
+                let step = match self.next_budgeted(
+                    task.coordinator().unwrap_or(&task.id),
+                    engine.as_mut(),
+                    last.take(),
+                ) {
+                    // A cut or overloaded answer leaves the session usable: the review goes on
+                    // instead of ending the turn without a verdict, at most as often as a turn.
+                    Err(HarnessError::Engine(error))
+                        if engine.continuable_failure() && continued < MAX_CONTINUED =>
+                    {
+                        self.turn_measured(task, task.turn, engine.name())?;
+                        self.budget_left(task)?;
+                        if task.agents_stop.load(Ordering::SeqCst) {
+                            return Err(EngineError("vérification interrompue".into()).into());
+                        }
+                        continued += 1;
+                        self.record(
+                            &task.id,
+                            Some(task.turn),
+                            "runtime.auxiliary_continued",
+                            json!({"role":role,"error":error.to_string(),"attempt":continued,"max":MAX_CONTINUED}),
+                        )?;
+                        engine.start_turn(CONTINUE_REVIEW_AFTER_FAILURE)?;
+                        task.spend.start_turn();
+                        continue;
+                    }
+                    step => step?,
+                };
+                match step {
+                    EngineStep::Done => {
+                        self.turn_measured(task, task.turn, engine.name())?;
+                        break;
+                    }
                     EngineStep::Say { text } => {
                         if text.len() > OUTPUT_LIMIT {
                             return Err(EngineError("rapport auxiliaire trop long".into()).into());
@@ -158,11 +198,9 @@ impl Harness {
                     EngineStep::Usage(usage) => {
                         let output_tokens: u64 = usage.iter().map(|u| u.output).sum();
                         if let Some(stop) = self.engine_usage(task, task.turn, &usage)? {
-                            engine.abandon_turn("budget");
                             return Err(stop);
                         }
                         if role == "summary" && output_tokens > 8000 {
-                            engine.abandon_turn("summary token limit");
                             return Err(EngineError("résumé au-delà de 8000 jetons".into()).into());
                         }
                     }
@@ -175,18 +213,36 @@ impl Harness {
                             json!({"role":role,"kind":kind,"payload":payload}),
                         )?;
                     }
-                    EngineStep::NativePermission { .. } | EngineStep::NativeTool { .. } => {
+                    EngineStep::ToolPermission { .. }
+                    | EngineStep::NativePermission { .. }
+                    | EngineStep::NativeTool { .. } => {
                         return Err(
                             EngineError("outil natif interdit en vérification".into()).into()
                         )
                     }
                     EngineStep::UseTool { id, name, input } => {
+                        // Past the limit the reviewer is asked for its report, as a sub-agent is:
+                        // ending the session there left the task without any review (Terminal-Bench,
+                        // 20/11/2026: 33 of 63 tasks). Only a reviewer that keeps calling is stopped.
                         if cells >= cells_limit {
-                            engine.abandon_turn("verification cell limit");
-                            return Err(EngineError(
-                                "limite de cellules de vérification atteinte".into(),
-                            )
-                            .into());
+                            denied += 1;
+                            if denied > MAX_DENIED_AFTER_LIMIT {
+                                return Err(EngineError(
+                                    "limite de cellules de vérification atteinte".into(),
+                                )
+                                .into());
+                            }
+                            let reason = format!(
+                                "limit of {cells_limit} verification cells reached: write your report now"
+                            );
+                            self.record(
+                                &task.id,
+                                Some(task.turn),
+                                "runtime.auxiliary_denied",
+                                json!({"role":role,"toolId":id,"reason":reason}),
+                            )?;
+                            last = Some(ToolResult::Denied { id, reason });
+                            continue;
                         }
                         cells += 1;
                         let code = input["code"]
@@ -235,7 +291,14 @@ impl Harness {
             said.ok_or_else(|| EngineError("aucun rapport auxiliaire".into()).into())
         })();
         kernel.shutdown();
+        let receipt = match &outcome {
+            Err(error) if started => {
+                self.settle_stopped_usage(task, engine.as_mut(), &error.to_string(), role)
+            }
+            _ => Ok(()),
+        };
         self.take_back_place(task, lent);
+        receipt?;
         self.record(
             &task.id,
             Some(task.turn),

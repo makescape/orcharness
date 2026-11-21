@@ -14,9 +14,12 @@ engine dependency. Tauri never enters this workspace. Only the host uses reqwest
 
 The Cargo feature `orchestration` of `escape-core` (on by default, forwarded by `escape-host` and the CLI) gates writing
 workers (`spawn_task`, `wait`, `result`), orchestration plans (`plan_tasks`) and the auxiliary engines of the experimental
-task loop (review, compaction summary). This layer is frozen pending the decisive benchmark. Without the feature the
+task loop (review, compaction summary). This layer remains experimental; general activation awaits the decisive benchmark. Without the feature the
 worker tools are never announced, `runtime.context` and `runtime.verify` are refused, `reviewProtocol` is 0, and past
 journal events stay readable; declared agents and `delegate` stay. Core alone: `cargo test -p escape-core --no-default-features`.
+Coordinator/worker messaging is separately gated:
+`orchestration.mail` gates `send_task` and ordinary delivery; `orchestration.wake` gates completion
+mail and idle coordinator wakes, with a separate per-session opt-in. Both default off; see [workers.md](workers.md#messaging).
 
 The compatibility digest includes this repository's lockfile, core execution environment, containment implementation
 and the relevant engine adapter and bridge sources. Removing the former desktop lockfile intentionally invalidates

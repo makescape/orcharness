@@ -1,15 +1,54 @@
 //! What a task changed: the diff between its base commit and its latest
 //! checkpoint, read from the user's repository. The worktree and the
 //! checkout are never touched; git runs without external diff or textconv.
-use escape_core::harness::last_applied;
+use escape_core::harness::{last_applied, pending_apply};
 use escape_git::GitError;
 use escape_store::journal::Journal;
 use std::path::Path;
 
-/// Lines kept for the whole diff; the file list stays complete beyond it.
-const MAX_LINES: usize = 4000;
+fn apply_recovery(repo: &Path, event: &escape_store::journal::Event) -> ApplyRecovery {
+    let observed =
+        serde_json::from_value::<escape_git::ApplyImages>(event.payload["images"].clone())
+            .ok()
+            .and_then(|images| {
+                let from = event.payload["from"].as_str()?;
+                let to = event.payload["to"].as_str()?;
+                escape_git::validate_apply_images(repo, from, to, &images).ok()?;
+                let after =
+                    escape_git::matches_apply_image(repo, &images.after, &images.paths).ok()?;
+                let before =
+                    escape_git::matches_apply_image(repo, &images.before, &images.paths).ok()?;
+                Some((before, after))
+            });
+    let (state, reason, action) = match observed {
+        Some((_, true)) => (
+            "after",
+            "Les fichiers correspondent au résultat attendu de l’application interrompue.",
+            "Demander à nouveau l’application pour enregistrer son reçu.",
+        ),
+        Some((true, false)) => (
+            "before",
+            "Les fichiers correspondent à l’état précédant l’application interrompue.",
+            "Demander à nouveau l’application pour réconcilier et poursuivre.",
+        ),
+        _ => (
+            "uncertain",
+            "Le résultat de l’application interrompue ne peut pas être déterminé.",
+            "Vérifier les fichiers du projet et résoudre les divergences avant de réessayer.",
+        ),
+    };
+    ApplyRecovery {
+        state: state.into(),
+        reason: reason.into(),
+        action: action.into(),
+        checkpoint: event.payload["to"].as_str().map(str::to_owned),
+    }
+}
 
-pub use escape_rpc::changes::{Changes, ChangesState, DiffLine, FileChange};
+/// Lines kept for the whole diff; the file list stays complete beyond it.
+pub(crate) const MAX_LINES: usize = 4000;
+
+pub use escape_rpc::changes::{ApplyRecovery, Changes, ChangesState, DiffLine, FileChange};
 
 /// `@@ -12,3 +12,4 @@` → (12, 12).
 fn hunk_start(header: &str) -> Option<(u32, u32)> {
@@ -100,6 +139,8 @@ fn empty(state: ChangesState, repo: String, base: String, applied: Option<String
         base,
         checkpoint: None,
         applied,
+        apply_recovery: None,
+        assembly_recovery: None,
         files: Vec::new(),
         truncated: false,
     }
@@ -127,9 +168,41 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
     // `task.created.base`, unless a rebase moved it since.
     let base = escape_core::harness::task_base(&events).unwrap_or_default();
     let applied = last_applied(&events).map(str::to_owned);
+    let recovery = match pending_apply(&events) {
+        Ok(Some(event)) => Some(apply_recovery(Path::new(&repo), event)),
+        Ok(None) => None,
+        Err(reason) => Some(ApplyRecovery {
+            state: "uncertain".into(),
+            reason: reason.into(),
+            action: "Vérifier le journal avant toute nouvelle application.".into(),
+            checkpoint: events
+                .iter()
+                .rev()
+                .find(|event| event.kind == "task.apply_intent")
+                .and_then(|event| event.payload["to"].as_str())
+                .map(str::to_owned),
+        }),
+    };
+    // A read must not mutate the worktree while an assembly may still be in
+    // progress. Only explicit reconciliation classifies the actual images.
+    let assembly_recovery =
+        escape_core::harness::assembly_recovery_needed(&events).then(|| ApplyRecovery {
+            state: "uncertain".into(),
+            reason: "L’état de l’assemblage est incertain ou son journal est incohérent.".into(),
+            action: "Réconcilier l’assemblage avant de continuer.".into(),
+            checkpoint: events
+                .iter()
+                .rev()
+                .find(|event| event.kind == "plan.assembly_intent")
+                .and_then(|event| event.payload["proposal"]["candidate"].as_str())
+                .map(str::to_owned),
+        });
     // git would fail on it at every read: `cannot change to …`.
     if matches!(std::fs::metadata(&repo), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(empty(ChangesState::FolderMissing, repo, base, applied));
+        let mut changes = empty(ChangesState::FolderMissing, repo, base, applied);
+        changes.apply_recovery = recovery;
+        changes.assembly_recovery = assembly_recovery;
+        return Ok(changes);
     }
     // A task without a worktree has its history in escape's data, not in its folder.
     let git_dir = created.payload["gitDir"].as_str().map(Path::new);
@@ -142,7 +215,10 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
         Err(error) => return Err(error.to_string()),
     };
     let Some(commit) = checkpoint.clone() else {
-        return Ok(empty(ChangesState::Ready, repo, base, applied));
+        let mut changes = empty(ChangesState::Ready, repo, base, applied);
+        changes.apply_recovery = recovery;
+        changes.assembly_recovery = assembly_recovery;
+        return Ok(changes);
     };
     let diff = read(&[
         "diff",
@@ -161,6 +237,8 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
         base,
         checkpoint,
         applied,
+        apply_recovery: recovery,
+        assembly_recovery,
         files,
         truncated,
     })
@@ -314,6 +392,170 @@ Binary files /dev/null and b/logo.png differ
         assert!(missing.files.is_empty());
         let json = serde_json::to_value(&missing).unwrap();
         assert_eq!(json["state"], "folderMissing");
+        assert!(json.get("applyRecovery").is_none());
+        journal
+            .append(
+                "desk-gone",
+                None,
+                "task.apply_intent",
+                serde_json::json!({"from":"base", "to": "abc"}),
+            )
+            .unwrap();
+        let recovery = task_changes(&journal, "desk-gone")
+            .unwrap()
+            .apply_recovery
+            .unwrap();
+        assert_eq!(recovery.checkpoint.as_deref(), Some("abc"));
+        assert_eq!(recovery.state, "uncertain");
+        assert!(!recovery.reason.is_empty() && !recovery.action.is_empty());
+        journal
+            .append(
+                "desk-gone",
+                None,
+                "task.apply_aborted",
+                serde_json::json!({"from":"base", "to":"abc"}),
+            )
+            .unwrap();
+        assert!(task_changes(&journal, "desk-gone")
+            .unwrap()
+            .apply_recovery
+            .is_none());
+    }
+
+    #[test]
+    fn interrupted_apply_view_distinguishes_before_after_and_diverged() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("file"), "before").unwrap();
+        git(&["add", "file"]);
+        git(&["commit", "-qm", "base"]);
+        let worktree =
+            escape_git::Worktree::create(&repo, &dir.path().join("wt"), "apply-view", "HEAD")
+                .unwrap();
+        std::fs::write(worktree.path.join("file"), "after").unwrap();
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let to = worktree.checkpoint("change", &scratch).unwrap().commit;
+        let images = escape_git::prepare_apply(&repo, &worktree.base, &to).unwrap();
+        let journal = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
+        let event = journal
+            .append(
+                "task",
+                None,
+                "task.apply_intent",
+                serde_json::json!({"from": worktree.base, "to": to, "images": images}),
+            )
+            .unwrap();
+        assert_eq!(apply_recovery(&repo, &event).state, "before");
+        let mut corrupted = event.clone();
+        corrupted.payload["images"]["paths"] = serde_json::json!([]);
+        assert_eq!(apply_recovery(&repo, &corrupted).state, "uncertain");
+        let mut corrupted = event.clone();
+        corrupted.payload["images"]["after"] = corrupted.payload["images"]["before"].clone();
+        assert_eq!(apply_recovery(&repo, &corrupted).state, "uncertain");
+        std::fs::write(repo.join("file"), "after").unwrap();
+        assert_eq!(apply_recovery(&repo, &event).state, "after");
+        std::fs::write(repo.join("file"), "other").unwrap();
+        assert_eq!(apply_recovery(&repo, &event).state, "uncertain");
+    }
+
+    #[test]
+    fn inconsistent_application_receipt_is_visible_as_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
+        journal.append("task", None, "task.created", serde_json::json!({
+            "repo":dir.path().join("missing"), "base":"base", "checkpointRef":"refs/escape/checkpoints/task"
+        })).unwrap();
+        journal
+            .append(
+                "task",
+                None,
+                "task.apply_intent",
+                serde_json::json!({
+                    "protocol":1,"from":"base","to":"candidate"
+                }),
+            )
+            .unwrap();
+        journal
+            .append(
+                "task",
+                None,
+                "task.changes_applied",
+                serde_json::json!({
+                    "intentSeq":999,"from":"base","to":"candidate"
+                }),
+            )
+            .unwrap();
+        let changes = task_changes(&journal, "task").unwrap();
+        let recovery = changes.apply_recovery.unwrap();
+        assert_eq!(recovery.state, "uncertain");
+        assert!(recovery.reason.contains("incohérent"));
+        assert!(recovery.action.contains("journal"));
+        assert_eq!(recovery.checkpoint.as_deref(), Some("candidate"));
+        assert!(changes.applied.is_none());
+    }
+
+    #[test]
+    fn changes_exposes_an_unresolved_or_inconsistent_assembly() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
+        journal.append("desk-assembly", None, "task.created", serde_json::json!({
+            "repo":dir.path().join("missing"), "base":"abc", "checkpointRef":"refs/escape/checkpoints/desk-assembly"
+        })).unwrap();
+        assert!(task_changes(&journal, "desk-assembly")
+            .unwrap()
+            .assembly_recovery
+            .is_none());
+        let intent = journal
+            .append(
+                "desk-assembly",
+                None,
+                "plan.assembly_intent",
+                serde_json::json!({"proposal":{"candidate":"abc"}}),
+            )
+            .unwrap();
+        let recovery = task_changes(&journal, "desk-assembly")
+            .unwrap()
+            .assembly_recovery
+            .unwrap();
+        assert_eq!(recovery.state, "uncertain");
+        assert_eq!(recovery.checkpoint.as_deref(), Some("abc"));
+        journal
+            .append(
+                "desk-assembly",
+                None,
+                "plan.assembly_materialized",
+                serde_json::json!({"intentSeq":intent.seq}),
+            )
+            .unwrap();
+        assert!(task_changes(&journal, "desk-assembly")
+            .unwrap()
+            .assembly_recovery
+            .is_none());
+        journal
+            .append(
+                "desk-assembly",
+                None,
+                "plan.assembly_aborted",
+                serde_json::json!({"intentSeq":intent.seq}),
+            )
+            .unwrap();
+        assert!(task_changes(&journal, "desk-assembly")
+            .unwrap()
+            .assembly_recovery
+            .is_some());
     }
 
     #[test]

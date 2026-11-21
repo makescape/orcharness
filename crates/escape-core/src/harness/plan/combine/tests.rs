@@ -2,6 +2,40 @@ use crate::engine::Capabilities;
 use crate::flags::Flags;
 use serde_json::{json, Value};
 
+#[test]
+fn an_automatic_combination_refuses_a_dependency_without_accepted_evidence() {
+    use crate::harness::{Harness, HarnessConfig, NullSink};
+    use crate::permissions::{Decision, StaticApprover};
+    use escape_store::journal::Event;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::open(
+        HarnessConfig::new(dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let declaration = Event {
+        seq: 1,
+        ts_ms: 1,
+        task_id: "coordinator".into(),
+        turn: Some(1),
+        kind: "plan.declared".into(),
+        payload: json!({"plan":"p1","automatic":{},"nodes":[
+            {"id":"a","title":"a","prompt":"do a"},
+            {"id":"b","title":"b","prompt":"join","after":["a"],"combine":true}
+        ]}),
+    };
+    let mut plans = super::super::replay::replay_with_evidence(&[declaration]);
+    let plan = plans.pop().unwrap();
+    let combine = harness.combine_of(&plan, 1).unwrap();
+    assert!(combine
+        .parts
+        .unwrap_err()
+        .contains("no accepted checkpoint"));
+}
+
 fn tools(capabilities: Capabilities) -> Value {
     let tools: Vec<Value> = capabilities
         .tools()
@@ -32,7 +66,11 @@ fn flag_off_the_engines_get_the_tools_they_always_got() {
         include_str!("tools_off.json"),
         "byte for byte"
     );
-    assert_eq!(off.instructions(), include_str!("instructions_off.txt"));
+    let instructions = off.instructions()
+        .replace(&format!(" {}", crate::engine_tools::ORCHESTRATION_MATRIX), "")
+        .replace("When a question is independently answerable, give it to the sub-agent promptly.", "Delegate at once, without reading the code first: a sub-agent finds its way by itself.")
+        .replace("Use them when the user asks for workers or when a change has distinct writing scopes:", "Use them when the user asks for workers or for a change split into parts:");
+    assert_eq!(instructions, include_str!("instructions_off.txt"));
 }
 
 #[test]

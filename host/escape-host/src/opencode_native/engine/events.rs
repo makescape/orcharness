@@ -121,26 +121,17 @@ impl Native {
                 });
             }
             "session.execution.succeeded" if self.started && self.delivered => {
-                self.active = false;
-                self.active_flag
-                    .store(false, std::sync::atomic::Ordering::Release);
-                self.stream.take();
+                self.finish_confirmed()?;
             }
             "session.execution.interrupted" if self.started && self.delivered => {
-                self.active = false;
-                self.active_flag
-                    .store(false, std::sync::atomic::Ordering::Release);
-                self.stream.take();
+                self.finish_confirmed()?;
                 self.ready.push_back(EngineStep::Event {
                     kind: "opencode.interrupted".into(),
                     payload: json!({"native":true}),
                 });
             }
             "session.execution.failed" if self.started && self.delivered => {
-                self.active = false;
-                self.active_flag
-                    .store(false, std::sync::atomic::Ordering::Release);
-                self.stream.take();
+                self.finish_confirmed()?;
                 self.ready.push_back(EngineStep::Event {
                     kind: "opencode.error".into(),
                     payload: data["error"].clone(),

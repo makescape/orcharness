@@ -2,7 +2,7 @@
 //! (`tests/fake_claude.py`): no network, no subscription used.
 #![cfg(unix)]
 use escape_core::engine::Engine;
-use escape_core::permissions::{Decision, StaticApprover};
+use escape_core::permissions::{Decision, PermissionMode, StaticApprover};
 use escape_core::{Harness, HarnessConfig, NullSink};
 use escape_engine_claude::engine::ClaudeEngine;
 use escape_engine_claude::{ClaudeConfig, Mode};
@@ -211,9 +211,7 @@ fn a_claude_turn_runs_the_tool_in_the_kernel_and_declines_claude_permissions() {
     let has = |pair: [&str; 2]| argv.windows(2).any(|w| w == pair);
     assert!(has(["--tools", ""]), "no Claude Code tool: {argv:?}");
     assert!(has(["--permission-prompt-tool", "stdio"]));
-    // Pre-approved: the tools of escape's server this session offers, `run_code` alone here;
-    // `delegate` and the worker tools join it when the task has them (`allowed_tools`).
-    assert!(has(["--allowedTools", "mcp__kernel__run_code"]));
+    assert!(!argv.iter().any(|a| a == "--allowedTools"), "{argv:?}");
     assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
     assert!(argv.iter().any(|a| a == "--setting-sources="));
     assert!(argv.iter().any(|a| a == "--safe-mode"));
@@ -274,6 +272,81 @@ fn a_claude_turn_runs_the_tool_in_the_kernel_and_declines_claude_permissions() {
             kinds.iter().any(|k| k == expected),
             "{expected} missing from {kinds:?}"
         );
+    }
+}
+
+#[test]
+fn claude_auto_keeps_its_human_prompt_and_runs_only_an_approved_cell() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    for allow in [false, true] {
+        let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "auto_prompt")]) else {
+            return;
+        };
+        let repo = repo(fake.dir.path());
+        let decision = if allow {
+            Decision::Allow
+        } else {
+            Decision::Deny {
+                reason: "Test refusal".into(),
+            }
+        };
+        let mut config = HarnessConfig::new(fake.dir.path().join("data"));
+        config.max_tool_calls = 1;
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(decision)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut task = harness.create_task(&repo, "claude-auto", "HEAD").unwrap();
+        harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+        engine.set_cwd(task.worktree.path.clone());
+
+        let summary = harness
+            .run_turn(&mut task, "Additionne", &mut engine)
+            .unwrap();
+        assert_eq!(
+            (summary.executed, summary.denied),
+            (usize::from(allow), usize::from(!allow))
+        );
+        let reply = fake.entry("kernel_permission_answer");
+        assert_eq!(reply["response"]["toolUseID"], "tu1");
+        assert_eq!(
+            reply["response"]["behavior"],
+            if allow { "allow" } else { "deny" }
+        );
+        let events = harness.journal().events("claude-auto", 0, 1000).unwrap();
+        let cards: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "permission.card")
+            .collect();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].payload["name"], "run_code");
+        assert_eq!(cards[0].payload["groupable"], false);
+        let init = events
+            .iter()
+            .find(|e| e.kind == "engine.claude.init")
+            .unwrap();
+        assert_eq!(init.payload["permissionMode"], "auto");
+        let ran_cell = events.iter().any(|e| e.kind == "kernel.exec");
+        assert_eq!(ran_cell, allow);
+
+        harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+        harness.run_turn(&mut task, "Explore", &mut engine).unwrap();
+        let configured: Vec<_> = fake
+            .log()
+            .into_iter()
+            .filter_map(|entry| {
+                let request = &entry["received"]["request"];
+                (request["subtype"] == "set_permission_mode").then(|| request["mode"].clone())
+            })
+            .collect();
+        assert_eq!(configured, ["auto", "plan"]);
     }
 }
 
@@ -429,6 +502,235 @@ fn a_claude_process_that_dies_during_a_turn_reports_its_exit() {
             .ends_with("out of memory, token [secret expurgé]"),
         "{exit:?}"
     );
+}
+
+/// The user messages Claude Code received, in order.
+fn prompts(fake: &Fake) -> Vec<String> {
+    fake.log()
+        .into_iter()
+        .filter_map(|e| {
+            let message = e.get("received")?;
+            (message["type"] == "user")
+                .then(|| message["message"]["content"].as_str().map(str::to_owned))?
+        })
+        .collect()
+}
+
+/// The fake CLI behind the Agent SDK bridge (`claude.sdk=on`, as on Terminal-Bench): the bridge
+/// needs one absolute executable, so a script runs the fake. Skipped without a built bridge.
+fn through_the_bridge(fake: &mut Fake) -> bool {
+    let bridge = std::env::var_os("ESCAPE_CLAUDE_SDK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../claude-sdk/dist/escape-claude-sdk")
+        });
+    if !bridge.is_file() {
+        escape_sandbox::testing::skip("pont SDK absent : `cd claude-sdk && bun run build`");
+        return false;
+    }
+    let cli = fake.dir.path().join("claude");
+    let program: Vec<String> = fake
+        .config
+        .program
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    std::fs::write(
+        &cli,
+        format!("#!/bin/sh\nexec '{}' '{}' \"$@\"\n", program[0], program[1]),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fake.config.program = vec![cli.into_os_string()];
+    fake.config.sdk_bridge = Some(bridge);
+    true
+}
+
+/// The continuation after a cut answer also holds through the SDK bridge: the bridge keeps its
+/// session after a failed result and runs the cell the cut answer never did.
+#[test]
+fn a_cut_response_continues_through_the_sdk_bridge() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "cut_once")]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-sdk-cut", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    let continued = harness
+        .journal()
+        .events("claude-sdk-cut", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "runtime.turn_continued")
+        .count();
+    assert_eq!(continued, 1);
+}
+
+/// A refused cell travels back through the SDK bridge as a tool result and the turn goes on to
+/// its answer: what a reviewer past its cell limit gets (`runtime.auxiliary_denied`).
+#[test]
+fn a_refused_cell_reaches_the_model_through_the_sdk_bridge() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Deny {
+            reason: "Test refusal".into(),
+        })),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task(&repo, "claude-sdk-deny", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!((summary.executed, summary.denied), (0, 1));
+    assert!(
+        summary.messages.iter().any(|m| m.contains("Additionne")),
+        "{:?}",
+        summary.messages
+    );
+}
+
+#[test]
+fn a_response_cut_by_the_output_limit_continues_in_the_same_turn() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "cut_once")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-cut", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    // The continuation ran the cell the cut response never did.
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    // Claude Code's error text is not an answer of the agent.
+    assert!(
+        summary.messages.iter().all(|m| !m.contains("API Error")),
+        "{:?}",
+        summary.messages
+    );
+    let continued: Vec<Value> = harness
+        .journal()
+        .events("claude-cut", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "runtime.turn_continued")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(continued.len(), 1, "{continued:?}");
+    assert!(continued[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("output token maximum"));
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], "Additionne");
+    assert!(
+        sent[1].contains("An API error ended your last response"),
+        "{sent:?}"
+    );
+    assert!(!kinds(&harness, "claude-cut").contains(&"turn.failed".to_string()));
+}
+
+#[test]
+fn continuations_stop_after_two_and_the_turn_fails() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "cut_always")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-cut-always", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("output token maximum"),
+        "{error}"
+    );
+    let kinds = kinds(&harness, "claude-cut-always");
+    let continued = kinds
+        .iter()
+        .filter(|k| *k == "runtime.turn_continued")
+        .count();
+    assert_eq!(continued, 2, "{kinds:?}");
+    assert!(kinds.contains(&"turn.failed".to_string()), "{kinds:?}");
+    // The first prompt, then exactly two continuations.
+    assert_eq!(prompts(&fake).len(), 3);
+}
+
+#[test]
+fn a_refusal_ends_the_turn_and_is_never_continued() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "refusal")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-refused", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap_err();
+    assert!(error.to_string().contains("safeguards"), "{error}");
+    let kinds = kinds(&harness, "claude-refused");
+    assert!(
+        !kinds.contains(&"runtime.turn_continued".to_string()),
+        "{kinds:?}"
+    );
+    assert!(kinds.contains(&"turn.failed".to_string()), "{kinds:?}");
+    assert_eq!(prompts(&fake), ["Additionne"]);
 }
 
 #[test]

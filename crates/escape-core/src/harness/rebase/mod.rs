@@ -134,7 +134,19 @@ impl Harness {
         with_conflicts: bool,
     ) -> Result<Rebased, HarnessError> {
         self.rebase_allowed()?;
+        let project = (task.worktree.repo != task.worktree.path).then_some(&task.worktree.repo);
+        let lock = project
+            .map(|repo| super::apply::project_lock(repo))
+            .transpose()?;
+        let _project = lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+        let _project_file = project
+            .map(|repo| super::apply::project_file_lock(repo))
+            .transpose()?;
         let events = self.journal.task_events(&task.id)?;
+        super::apply::ensure_apply_resolved(&events)?;
+        super::assembly_recovery::ensure_resolved(&events)?;
         if let Some(turn) = unfinished_turn(&events) {
             return Err(HarnessError::TurnRunning(turn));
         }
@@ -209,6 +221,7 @@ impl Harness {
             task.id,
             short(&head)
         );
+        self.stop_rlm_jobs(task)?;
         let laid = match task.worktree.lay_out(
             &merged.tree,
             &backup.commit,
@@ -257,7 +270,8 @@ impl Harness {
         payload["projectDirtyCount"] = json!(rebased.project_dirty.len());
         payload["kernelRestarted"] = json!(true);
         payload["note"] = json!(note);
-        self.record(&task.id, None, "task.rebased", payload)?;
+        let epoch = self.record(&task.id, None, "task.rebased", payload)?.seq;
+        self.invalidate_rlm_state(task, epoch)?;
         task.add_note(note);
         Ok(rebased)
     }
@@ -271,6 +285,8 @@ impl Harness {
     ) -> Result<Rebased, HarnessError> {
         self.rebase_allowed()?;
         let events = self.journal.task_events(task_id)?;
+        super::apply::ensure_apply_resolved(&events)?;
+        super::assembly_recovery::ensure_resolved(&events)?;
         // Before reopening, which would close that turn as interrupted.
         if let Some(turn) = unfinished_turn(&events) {
             return Err(HarnessError::TurnRunning(turn));

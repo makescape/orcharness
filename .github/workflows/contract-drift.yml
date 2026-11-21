@@ -11,6 +11,13 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      codex_version:
+        description: 'Codex à tester (x.y.z, vide pour la dernière version)'
+        type: string
+      claude_version:
+        description: 'Claude Code à tester (x.y.z, vide pour la dernière version)'
+        type: string
 
 permissions:
   contents: read
@@ -43,12 +50,20 @@ jobs:
           bun-version: latest
 
       # Pinned version read from the code, latest from the place the archive comes from.
-      - name: Dernière version publiée
+      - name: Version à tester
         id: resolve
         env:
           ENGINE: ${{ matrix.engine }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: bun scripts-contract-drift.ts resolve "$ENGINE"
+          CODEX_CANDIDATE: ${{ inputs.codex_version }}
+          CLAUDE_CANDIDATE: ${{ inputs.claude_version }}
+        run: |
+          case "$ENGINE" in
+            codex) candidate="$CODEX_CANDIDATE" ;;
+            claude) candidate="$CLAUDE_CANDIDATE" ;;
+            *) candidate="" ;;
+          esac
+          bun scripts-contract-drift.ts resolve "$ENGINE" "$candidate"
 
       # Same packages and commands as contracts.yml (Codex, Claude Code) and harness.yml
       # (OpenCode), at the latest version. Codex and OpenCode are checked against GitHub's

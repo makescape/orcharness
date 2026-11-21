@@ -36,6 +36,13 @@ Tauri continues to sign and bundle the native sidecar. End users need neither Bu
 are bundled in the executable.
 `dist/`, `node_modules/`, and Bun's temporary compilation files are generated artifacts.
 
+The Linux musl server payload is dynamically linked: it requires the architecture's musl ELF loader and a
+musl-compatible `libstdc++.so.6` on the remote machine. A glibc-only Debian installation may have neither; installing
+the musl loader alone does not make its glibc C++ library compatible. If the executable exists but startup reports
+`No such file or directory`, inspect its ELF interpreter and runtime libraries. This dependency is distinct from the
+bundled JavaScript packages; the current server delivery does not include these system libraries. Bun's upstream
+[static executable request](https://github.com/oven-sh/bun/issues/23910) tracks this limitation.
+
 ## Updates
 
 The SDK, Zod, and MCP dependencies are updated as part of an application/server release, not downloaded at session

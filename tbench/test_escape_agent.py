@@ -10,10 +10,13 @@ agent calls is there.
 import asyncio
 import json
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
+from contextlib import closing
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -56,6 +59,7 @@ def install_harbor_stubs() -> None:
 install_harbor_stubs()
 sys.path.insert(0, str(HERE))
 import escape_agent as agent  # noqa: E402
+import worktree_result  # noqa: E402
 
 KEY = "sk-ant-api03-FAKEFAKEFAKEFAKE0123456789"
 TOKEN = "sk-ant-oat01-FAKEFAKEFAKEFAKE0123456789"
@@ -63,7 +67,7 @@ TOKEN = "sk-ant-oat01-FAKEFAKEFAKEFAKE0123456789"
 
 def args(engine: str, **extra) -> list:
     return agent.harness_args(
-        engine, "Fix it", model=extra.pop("model", "m"), effort=extra.pop("effort", "medium"),
+        engine, agent.CONSIGNE, model=extra.pop("model", "m"), effort=extra.pop("effort", "medium"),
         flags=["search.grep"], turn_timeout=10, cell_timeout=5, max_tool_calls=7, mcp=[], **extra,
     )
 
@@ -71,7 +75,7 @@ def args(engine: str, **extra) -> list:
 class CommandConstruction(unittest.TestCase):
     def test_codex_command_is_the_one_of_before(self):
         self.assertEqual(args("codex", effort="xhigh"), [
-            str(agent.HARNESS), "run", "$dir", "Fix it", "--in-place", "--yes", "--grant", "task",
+            str(agent.HARNESS), "run", "$dir", "--consigne-file", str(agent.CONSIGNE), "--in-place", "--yes", "--grant", "task",
             "--engine", "escape", "--data", str(agent.DATA), "--codex-home", str(agent.CODEX_HOME),
             "--credentials", "file", "--turn-timeout", "10", "--cell-timeout", "5",
             "--max-tool-calls", "7", "--model", "m", "--effort", "xhigh", "--flag", "search.grep",
@@ -101,6 +105,16 @@ class CommandConstruction(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             args("gemini")
 
+    def test_workers_use_the_same_worktree_command_as_the_control(self):
+        control = args("codex", worktree=True)
+        self.assertNotIn("--in-place", control)
+        self.assertNotIn("--workers", control)
+        treatment = args("codex", worktree=True, workers=True)
+        treatment.remove("--workers")
+        self.assertEqual(treatment, control)
+        with self.assertRaisesRegex(ValueError, "require worktree"):
+            args("codex", workers=True)
+
     def test_claude_is_installed_as_harbor_installs_it(self):
         pinned = agent.claude_install_command("2.1.322")
         self.assertIn("bootstrap.sh | bash -s -- 2.1.322;", pinned)
@@ -111,6 +125,94 @@ class CommandConstruction(unittest.TestCase):
         self.assertIn("@anthropic-ai/claude-code;", latest)
         self.assertEqual(agent.claude_version_of("downloading…\n2.1.322 (Claude Code)\n"), "2.1.322")
         self.assertIsNone(agent.claude_version_of(""))
+
+
+class WorktreeResult(unittest.TestCase):
+    def test_binary_checkpoint_transfers_only_the_coordinator_and_refuses_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, worker, coordinator = (root / name for name in ("repo", "worker", "coordinator"))
+            repo.mkdir()
+            git = worktree_result.git
+            git(repo, "init", "-q")
+            git(repo, "config", "user.name", "fixture")
+            git(repo, "config", "user.email", "fixture@example.org")
+            (repo / "obsolete").write_text("old")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "base")
+            base = worktree_result.clean_head(repo)
+            for worktree in (worker, coordinator):
+                git(repo, "worktree", "add", "--detach", str(worktree), base)
+            (worker / "worker-only").write_text("do not transfer")
+            git(worker, "add", ".")
+            git(worker, "commit", "-qm", "worker")
+            (coordinator / "obsolete").unlink()
+            binary = b"\0\xff" * 100
+            (coordinator / "result.bin").write_bytes(binary)
+            git(coordinator, "add", "-A")
+            git(coordinator, "commit", "-qm", "coordinator")
+            final = git(coordinator, "rev-parse", "HEAD").decode().strip()
+            reference = "refs/escape/checkpoints/coordinator"
+            git(repo, "update-ref", reference, final)
+            journal = root / "journal.sqlite3"
+            with closing(sqlite3.connect(journal)) as db, db:
+                db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT)")
+                created = {"repo": str(repo), "base": base, "checkpointRef": reference}
+                db.executemany("INSERT INTO events(task_id, kind, payload) VALUES (?, ?, ?)", [
+                    ("coordinator", "task.created", json.dumps(created)),
+                    ("worker", "task.created", json.dumps({"worker": {"coordinator": "coordinator"}})),
+                    ("worker", "turn.started", "{}"),
+                    ("coordinator", "checkpoint.created", json.dumps({"commit": final})),
+                    ("worker", "checkpoint.created", json.dumps({"commit": git(worker, "rev-parse", "HEAD").decode().strip()})),
+                ])
+            (repo / "obsolete").write_text("concurrent edit")
+            with self.assertRaisesRegex(ValueError, "outside HEAD"):
+                worktree_result.transfer(repo, journal, base)
+            self.assertFalse((repo / "result.bin").exists())
+            self.assertEqual((repo / "obsolete").read_text(), "concurrent edit")
+            (repo / "obsolete").write_text("old")
+            with self.assertRaisesRegex(ValueError, "coordinator did not start"):
+                worktree_result.transfer(repo, journal, base)
+            with closing(sqlite3.connect(journal)) as db, db:
+                db.execute("INSERT INTO events(task_id, kind, payload) VALUES (?, ?, ?)",
+                           ("coordinator", "turn.started", "{}"))
+            git(repo, "update-ref", reference, base)
+            with self.assertRaisesRegex(ValueError, "differs from its Git ref"):
+                worktree_result.transfer(repo, journal, base)
+            git(repo, "update-ref", reference, final)
+            worktree_result.transfer(repo, journal, base)
+            self.assertEqual((repo / "result.bin").read_bytes(), binary)
+            self.assertFalse((repo / "obsolete").exists())
+            self.assertFalse((repo / "worker-only").exists())
+            self.assertEqual(git(repo, "rev-parse", "HEAD").decode().strip(), base)
+
+    def test_usage_and_workers_are_read_from_the_journal(self):
+        def request(tokens, total):
+            return {"tokenUsage": {
+                "last": {"inputTokens": tokens, "outputTokens": 10},
+                "total": {"inputTokens": total},
+            }}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            journal(logs / "journal.sqlite3", [
+                ("task.created", {"worker": {"coordinator": "root"}}),
+                ("task.created", {"runOptions": {"workers": True}}),
+                ("worker.spawned", {}),
+                ("engine.codex.usage", request(100, 100)),
+                ("engine.codex.usage", request(30, 30)),
+                ("engine.codex.usage", request(20, 120)),
+            ])
+            (logs / "worktree-status.txt").write_text("applied\n")
+            escape = agent.EscapeAgent(logs_dir=tmp, model_name="openai/m", worktree="on")
+            escape._request_cost = lambda last: last["inputTokens"] / 1000
+            context = types.SimpleNamespace(cost_usd=None)
+            escape.populate_context_post_run(context)
+            self.assertEqual(context.metadata["worktreeStatus"], "applied")
+            self.assertTrue(context.metadata["workersEnabled"])
+            self.assertEqual(context.metadata["workers"], 1)
+            self.assertEqual((context.n_input_tokens, context.n_output_tokens), (150, 30))
+            self.assertAlmostEqual(context.cost_usd, 0.15)
 
 
 class Credentials(unittest.TestCase):
@@ -167,7 +269,7 @@ class Credentials(unittest.TestCase):
 
 
 def journal(path: Path, events: list) -> None:
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, kind TEXT, payload TEXT)")
         for kind, payload in events:
             db.execute("INSERT INTO events (kind, payload) VALUES (?, ?)", (kind, json.dumps(payload)))
@@ -194,7 +296,7 @@ class LogsAndUsage(unittest.TestCase):
                 if path.is_file():
                     self.assertNotIn(KEY.encode(), path.read_bytes())
                     self.assertNotIn(TOKEN.encode(), path.read_bytes())
-            with sqlite3.connect(logs / "journal.sqlite3") as db:
+            with closing(sqlite3.connect(logs / "journal.sqlite3")) as db:
                 text = json.loads(db.execute("SELECT payload FROM events").fetchone()[0])["text"]
             self.assertEqual(text, "key=" + "*" * len(KEY))
             self.assertEqual(agent.scrub(logs, []), [])
@@ -203,21 +305,68 @@ class LogsAndUsage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "journal.sqlite3"
             journal(path, [usage(100, 900, 50, 20, 0.5), usage(10, 1000, 0, 30, 0.9)])
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 got = agent.claude_usage(db)
             self.assertEqual((got["input"], got["cached"], got["output"], got["cost"]), (2060, 1900, 50, 0.9))
             journal(Path(tmp) / "unpriced.sqlite3", [usage(1, 0, 0, 1, 0.1, priced=False)])
-            with sqlite3.connect(Path(tmp) / "unpriced.sqlite3") as db:
+            with closing(sqlite3.connect(Path(tmp) / "unpriced.sqlite3")) as db:
                 self.assertIsNone(agent.claude_usage(db)["cost"])
 
 
 class FakeEnvironment:
-    def __init__(self):
+    """Records the agent's commands and what it uploads; root's commands apart."""
+
+    def __init__(self, stdout="", agent_stdout=""):
         self.calls = []
+        self.root_calls = []
+        self.uploads = {}
+        self.stdout = stdout
+        self.agent_stdout = agent_stdout
 
     async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
-        self.calls.append({"command": command, "env": env})
-        return types.SimpleNamespace(return_code=0, stdout="", stderr="")
+        (self.root_calls if user == "root" else self.calls).append({"command": command, "env": env})
+        stdout = self.stdout if user == "root" else self.agent_stdout
+        return types.SimpleNamespace(return_code=0, stdout=stdout, stderr="")
+
+    async def upload_file(self, source_path, target_path):
+        self.uploads[target_path] = Path(source_path).read_text()
+
+
+def as_agent_and_root(escape):
+    """exec_as_agent / exec_as_root as Harbor's, on the fake environment."""
+    async def exec_as_agent(env_, command, env=None, **_):
+        return await env_.exec(command=command, env=env)
+
+    async def exec_as_root(env_, command, env=None, **_):
+        return await env_.exec(command=command, env=env, user="root")
+
+    escape.exec_as_agent = exec_as_agent
+    escape.exec_as_root = exec_as_root
+
+
+class CodexRun(unittest.TestCase):
+    def test_the_codex_login_is_removed_whatever_fails(self):
+        class FailingCopy(FakeEnvironment):
+            async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+                result = await super().exec(command, user, env, cwd, timeout_sec)
+                if user == "root" and command.startswith("chown"):
+                    raise RuntimeError("chown failed")
+                return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            auth = Path(tmp) / "auth.json"
+            auth.write_text("{}")
+            escape = agent.EscapeAgent(logs_dir=tmp, model_name="openai/m")
+            environment = FailingCopy()
+            as_agent_and_root(escape)
+            with mock.patch.dict(agent.os.environ, {"CODEX_AUTH_JSON_PATH": str(auth)}):
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(escape.run("Fix it", environment, types.SimpleNamespace()))
+            login = str(agent.CODEX_HOME / "auth.json")
+            self.assertIn(login, environment.uploads)
+            # The consigne went before the credential, and the credential is removed after the failure.
+            self.assertLess(list(environment.uploads).index(str(agent.CONSIGNE)), list(environment.uploads).index(login))
+            self.assertEqual(environment.root_calls[-1]["command"], f"rm -f {login}")
 
 
 class ClaudeRun(unittest.TestCase):
@@ -226,11 +375,7 @@ class ClaudeRun(unittest.TestCase):
             escape = agent.EscapeAgent(logs_dir=tmp, model_name="anthropic/claude-opus-5-5", engine="claude",
                                        effort="medium", extra_env={"ANTHROPIC_API_KEY": KEY})
             environment = FakeEnvironment()
-
-            async def exec_as_agent(env_, command, env=None, **_):
-                return await env_.exec(command=command, env=env)
-
-            escape.exec_as_agent = exec_as_agent
+            as_agent_and_root(escape)
             asyncio.run(escape.run("Fix it", environment, types.SimpleNamespace()))
             (call,) = environment.calls
             self.assertNotIn(KEY, call["command"])
@@ -238,6 +383,11 @@ class ClaudeRun(unittest.TestCase):
             self.assertIn("--engine claude@escape", call["command"])
             self.assertIn('ESCAPE_CLAUDE="$(command -v claude)"', call["command"])
             self.assertNotIn("auth.json", call["command"])
+            # The instruction is a file the harness reads, never part of a command line.
+            self.assertEqual(environment.uploads, {str(agent.CONSIGNE): "Fix it", str(agent.SKILLS): "\n"})
+            self.assertIn(f"--consigne-file {agent.CONSIGNE}", call["command"])
+            self.assertNotIn("Fix it", call["command"])
+            self.assertEqual(environment.root_calls[0]["command"], f"chmod 644 {agent.CONSIGNE} {agent.SKILLS}")
             # What the run left in /logs/agent: a log echoing the key, escape's journal.
             (Path(tmp) / "escape.txt").write_text(f"{KEY}\n")
             (Path(tmp) / "exit-code.txt").write_text("0\n")
@@ -258,11 +408,7 @@ class ClaudeRun(unittest.TestCase):
                                        claude_auth="oauth",
                                        extra_env={"ANTHROPIC_API_KEY": KEY, "CLAUDE_CODE_OAUTH_TOKEN": TOKEN})
             environment = FakeEnvironment()
-
-            async def exec_as_agent(env_, command, env=None, **_):
-                return await env_.exec(command=command, env=env)
-
-            escape.exec_as_agent = exec_as_agent
+            as_agent_and_root(escape)
             asyncio.run(escape.run("Fix it", environment, types.SimpleNamespace()))
             (call,) = environment.calls
             self.assertEqual(call["env"], {"CLAUDE_CODE_OAUTH_TOKEN": TOKEN})
@@ -315,7 +461,7 @@ class ReviewArm(unittest.TestCase):
         with self.assertRaises(ValueError):
             agent.review_config("sometimes", flags)
         escape = agent.EscapeAgent(logs_dir=None, review="always", flags=",".join(flags))
-        self.assertIn("--review-config", escape._args("Fix it"))
+        self.assertIn("--review-config", escape._args())
         # Refused at construction, before any container: no silent arm without review.
         with self.assertRaises(ValueError):
             agent.EscapeAgent(logs_dir=None, review="always")
@@ -327,25 +473,72 @@ class ReviewArm(unittest.TestCase):
         self.assertFalse(any(a.startswith("sk-ant") for a in line))
 
     def test_claude_keeps_the_cli_transport_unless_the_flags_name_one(self):
-        # The bridge is not in the container (gap G4), and claude.sdk is on by default.
+        # claude.sdk, on by default in the harness, is off here unless the flags name it: the bridge
+        # (gap G4) is installed only when asked for.
         self.assertEqual(agent.EscapeAgent(logs_dir=None, engine="claude").flags,
                          ["search.grep", "claude.sdk=off"])
         named = agent.EscapeAgent(logs_dir=None, engine="claude", flags="search.grep,claude.sdk=on")
         self.assertEqual(named.flags, ["search.grep", "claude.sdk=on"])
         self.assertEqual(agent.EscapeAgent(logs_dir=None).flags, ["search.grep"])
 
-    def test_a_claude_review_arm_is_refused_at_construction(self):
-        # Gap G4: the Claude review loop needs the Agent SDK bridge, absent from the container;
-        # refused before any container starts instead of failing in every trial.
-        flags = "search.grep,claude.sdk=on,runtime.context=on,runtime.verify=on"
+    def test_a_claude_review_arm_needs_the_sdk_transport(self):
+        # The Claude review loop runs through the Agent SDK only: without claude.sdk=on the arm
+        # is refused before any container starts instead of failing in every trial.
+        without_sdk = "search.grep,runtime.context=on,runtime.verify=on"
         for trigger in ("always", "on_failure", "manual"):
             with self.assertRaises(ValueError) as refused:
                 agent.EscapeAgent(logs_dir=None, engine="claude", claude_auth="oauth",
-                                  review=trigger, flags=flags)
-            self.assertIn("G4", str(refused.exception))
-        # Without a review policy the Claude agent is built as before, and Codex keeps its review arm.
-        agent.EscapeAgent(logs_dir=None, engine="claude", flags=flags)
-        agent.EscapeAgent(logs_dir=None, review="always", flags=flags)
+                                  review=trigger, flags=without_sdk)
+            self.assertIn("claude.sdk=on", str(refused.exception))
+        escape = agent.EscapeAgent(logs_dir=None, engine="claude", review="always",
+                                   flags=without_sdk + ",claude.sdk=on")
+        self.assertTrue(escape.sdk_bridge)
+        self.assertIn("--review-config", escape._args())
+        # Codex keeps its review arm.
+        agent.EscapeAgent(logs_dir=None, review="always", flags=without_sdk)
+
+    def test_flags_are_read_as_escape_harness_reads_them(self):
+        self.assertIs(agent.flag_on(["claude.sdk"], "claude.sdk"), True)
+        self.assertIs(agent.flag_on(["claude.sdk=true", "claude.sdk=0"], "claude.sdk"), False)
+        self.assertIsNone(agent.flag_on(["search.grep"], "claude.sdk"))
+        with self.assertRaises(ValueError):
+            agent.flag_on(["claude.sdk=maybe"], "claude.sdk")
+        bare = agent.EscapeAgent(logs_dir=None, engine="claude", flags="search.grep,claude.sdk")
+        self.assertTrue(bare.sdk_bridge)
+        self.assertNotIn("claude.sdk=off", bare.flags)
+        last_off = agent.EscapeAgent(logs_dir=None, engine="claude", flags="claude.sdk=on,claude.sdk=off")
+        self.assertFalse(last_off.sdk_bridge)
+        with self.assertRaises(ValueError):
+            agent.EscapeAgent(logs_dir=None, engine="claude", review="always",
+                              flags="runtime.verify=on,claude.sdk=on,claude.sdk=off")
+        self.assertEqual(json.loads(agent.review_config("always", ["runtime.verify"])), {"trigger": "always"})
+
+    def test_the_bridge_is_the_build_of_the_image_libc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for libc in ("gnu", "musl"):
+                (Path(tmp) / f"escape-claude-sdk-x86_64-unknown-linux-{libc}").write_text(f"bridge {libc}")
+            for libc in ("gnu", "musl"):
+                escape = agent.EscapeAgent(logs_dir=None, engine="claude", bin_dir=tmp,
+                                           flags="search.grep,claude.sdk=on")
+                environment = FakeEnvironment(stdout=f"{libc}\n", agent_stdout=f"Error: {agent.BRIDGE_USAGE}\n")
+                as_agent_and_root(escape)
+                asyncio.run(escape._install_bridge(environment))
+                self.assertEqual(environment.uploads, {str(agent.SDK_BRIDGE): f"bridge {libc}"})
+                self.assertEqual(environment.root_calls[-1]["command"], f"chmod 755 {agent.SDK_BRIDGE}")
+                self.assertEqual(escape._bridge_libc, libc)
+                # musl first: gcompat gives Alpine a glibc loader name too.
+                probe = environment.root_calls[0]["command"]
+                self.assertLess(probe.index("ld-musl"), probe.index("ld-linux"))
+            # A bridge the image cannot load is refused at install, not in every trial.
+            escape = agent.EscapeAgent(logs_dir=None, engine="claude", bin_dir=tmp, flags="claude.sdk=on")
+            as_agent_and_root(escape)
+            broken = FakeEnvironment(stdout="musl\n", agent_stdout="Error loading shared library libstdc++.so.6\n")
+            with self.assertRaises(RuntimeError) as refused:
+                asyncio.run(escape._install_bridge(broken))
+            self.assertIn("libstdc++", str(refused.exception))
+            escape = agent.EscapeAgent(logs_dir=None, engine="claude", bin_dir=tmp, flags="claude.sdk=on")
+            with self.assertRaises(RuntimeError):
+                asyncio.run(escape._install_bridge(FakeEnvironment(stdout="")))
 
     def test_the_journal_proves_the_reviewer_ran_and_its_requests_are_paid(self):
         def codex_usage(last_input, total_input):
@@ -360,6 +553,7 @@ class ReviewArm(unittest.TestCase):
                 ("runtime.auxiliary_started", {"role": "review", "reviewer": {"kind": "inherit"}}),
                 ("runtime.auxiliary_event", {"role": "review", "kind": "codex.usage", "payload": codex_usage(30, 30)}),
                 ("runtime.auxiliary_event", {"role": "review", "kind": "codex.item", "payload": {}}),
+                ("verification.finished", {"cycle": 0, "reviewed": True}),
                 ("runtime.auxiliary_started", {"role": "summary", "reviewer": {"kind": "inherit"}}),
                 ("verification.started", {"cycle": 1}),
             ])
@@ -369,7 +563,8 @@ class ReviewArm(unittest.TestCase):
             context = types.SimpleNamespace(cost_usd=None)
             escape.populate_context_post_run(context)
             meta = context.metadata
-            self.assertEqual((meta["reviewTrigger"], meta["verifications"], meta["reviews"]), ("always", 2, 1))
+            self.assertEqual((meta["reviewTrigger"], meta["verifications"], meta["reviews"], meta["reviewed"]),
+                             ("always", 2, 1, 1))
             self.assertEqual((meta["requests"], meta["auxiliaryRequests"]), (2, 1))
             # Main thread total (150) plus the reviewer's request (30); cost of all three requests.
             self.assertEqual((context.n_input_tokens, context.n_output_tokens), (180, 30))
@@ -384,9 +579,9 @@ class ReviewArm(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "journal.sqlite3"
             journal(path, [("verification.started", {"cycle": 0})])
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(agent.review_record(db),
-                                 {"reviewTrigger": None, "verifications": 1, "reviews": 0})
+                                 {"reviewTrigger": None, "verifications": 1, "reviews": 0, "reviewed": 0})
 
 
 if __name__ == "__main__":

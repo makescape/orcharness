@@ -18,6 +18,7 @@ impl Emit<'_> {
             ts_ms: self.event.ts_ms,
             turn: self.event.turn,
             role,
+            message: None,
             content,
         }
     }

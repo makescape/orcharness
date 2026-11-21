@@ -4,8 +4,9 @@
 //! repository is not touched.
 use base64::Engine as _;
 use escape_core::engine::ModelChoice;
-use escape_core::harness::write_attachment;
+use escape_core::harness::{write_attachment, write_attachment_new};
 use escape_core::permissions::PermissionMode;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
@@ -31,6 +32,13 @@ pub struct Attachment {
     bytes: Vec<u8>,
 }
 
+/// Digests of the caller's key and complete request, never the key itself.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestIdentity {
+    pub key_digest: String,
+    pub request_digest: String,
+}
+
 /// One turn as it waits for its task's thread, the only one that knows the worktree.
 #[derive(Debug)]
 pub struct Turn {
@@ -46,6 +54,104 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub(crate) fn persist_attachments(
+        &self,
+        root: &Path,
+        id: &str,
+    ) -> Result<serde_json::Value, String> {
+        let mut refs = Vec::new();
+        for (index, attachment) in self.attachments.iter().enumerate() {
+            let path = format!("queued-turns/{id}/{index}");
+            write_attachment(root, &path, &attachment.bytes).map_err(|e| e.to_string())?;
+            let file = std::fs::File::open(root.join(&path)).map_err(|e| e.to_string())?;
+            escape_platform::restrict_file(&root.join(&path)).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            refs.push(serde_json::json!({
+                "name": attachment.name,
+                "path": path,
+                "size": attachment.bytes.len(),
+                "sha256": format!("{:x}", Sha256::digest(&attachment.bytes)),
+            }));
+        }
+        // The journal may refer to these names as soon as admission commits.
+        // Flush each newly created directory entry before committing that reference.
+        #[cfg(unix)]
+        if !self.attachments.is_empty() {
+            for dir in [
+                root.join("queued-turns").join(id),
+                root.join("queued-turns"),
+                root.to_path_buf(),
+            ] {
+                std::fs::File::open(dir)
+                    .and_then(|directory| directory.sync_all())
+                    .map_err(|e| e.to_string())?;
+            }
+            for dir in root.ancestors().skip(1).take(2) {
+                std::fs::File::open(dir)
+                    .and_then(|directory| directory.sync_all())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(serde_json::json!(refs))
+    }
+
+    pub(crate) fn recover_attachments(
+        root: &Path,
+        refs: &serde_json::Value,
+    ) -> Result<Vec<Attachment>, String> {
+        let refs = refs
+            .as_array()
+            .ok_or("références des pièces jointes illisibles")?;
+        let mut attachments = Vec::new();
+        let mut total = 0;
+        if refs.len() > MAX_FILES {
+            return Err("trop de pièces jointes en attente".into());
+        }
+        for reference in refs {
+            let path = reference["path"]
+                .as_str()
+                .ok_or("pièce jointe sans référence")?;
+            let name = reference["name"].as_str().ok_or("pièce jointe sans nom")?;
+            let (bytes, cut) = escape_core::harness::read_beneath(root, path, MAX_BYTES as u64)
+                .map_err(|e| format!("pièce jointe en attente {path} : {e}"))?;
+            total += bytes.len();
+            if cut || total > MAX_BYTES {
+                return Err("pièces jointes en attente trop grandes".into());
+            }
+            // Old admissions predate integrity metadata and remain readable.
+            // A partially written or malformed new record must never bypass it.
+            match (reference.get("size"), reference.get("sha256")) {
+                (None, None) => {}
+                (Some(size), Some(hash)) => {
+                    let valid_size = size.as_u64() == Some(bytes.len() as u64);
+                    let valid_hash =
+                        hash.as_str() == Some(format!("{:x}", Sha256::digest(&bytes)).as_str());
+                    if !valid_size || !valid_hash {
+                        return Err(format!("pièce jointe en attente altérée : {path}"));
+                    }
+                }
+                _ => return Err(format!("vérification de pièce jointe incomplète : {path}")),
+            }
+            attachments.push(Attachment {
+                name: safe_name(name),
+                bytes,
+            });
+        }
+        Ok(attachments)
+    }
+
+    pub(crate) fn mail() -> Self {
+        Self {
+            runtime: None,
+            review: None,
+            request_review: false,
+            consigne: String::new(),
+            attachments: Vec::new(),
+            model: None,
+            permission_mode: None,
+        }
+    }
+
     pub fn with_review(
         mut self,
         config: Option<escape_core::harness::ReviewConfig>,
@@ -166,10 +272,25 @@ fn store(worktree: &Path, attachments: &[Attachment]) -> io::Result<Vec<String>>
     let mut taken = HashSet::new();
     let mut paths = Vec::with_capacity(attachments.len());
     for attachment in attachments {
-        let name = free_name(&mut taken, &attachment.name);
-        let path = format!("{DIR}/{batch}/{name}");
-        write_attachment(worktree, &path, &attachment.bytes)?;
-        paths.push(path);
+        let mut saved = None;
+        for _ in 0..1024 {
+            let name = free_name(&mut taken, &attachment.name);
+            let path = format!("{DIR}/{batch}/{name}");
+            match write_attachment_new(worktree, &path, &attachment.bytes) {
+                Ok(()) => {
+                    saved = Some(path);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        paths.push(saved.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "trop de noms de pièces jointes déjà occupés",
+            )
+        })?);
     }
     Ok(paths)
 }
@@ -273,6 +394,72 @@ mod tests {
         assert!(paths[1].ends_with("/2-a.txt"));
         assert_eq!(fs::read(dir.path().join(paths[0])).unwrap(), b"hi");
         assert_eq!(fs::read(dir.path().join(paths[1])).unwrap(), b"yo");
+    }
+
+    #[test]
+    fn unicode_aliases_cannot_overwrite_another_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = turn(
+            "test",
+            vec![
+                input("caſ.txt", "data:text/plain;base64,b25l"),
+                input("cas.txt", "data:text/plain;base64,dHdv"),
+                input("é.txt", "data:text/plain;base64,dGhyZWU="),
+                input("e\u{301}.txt", "data:text/plain;base64,Zm91cg=="),
+            ],
+        )
+        .into_prompt(dir.path())
+        .unwrap();
+        let paths: Vec<_> = prompt
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .collect();
+        assert_eq!(paths.len(), 4);
+        for (path, expected) in paths.iter().zip(["one", "two", "three", "four"]) {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(path)).unwrap(),
+                expected,
+                "{path}"
+            );
+        }
+        assert_eq!(paths.iter().collect::<HashSet<_>>().len(), 4);
+    }
+
+    #[test]
+    fn staged_attachments_detect_corruption_and_keep_legacy_records_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = turn("x", vec![input("a.txt", "data:text/plain;base64,aGk=")]);
+        let refs = staged.persist_attachments(dir.path(), "admission").unwrap();
+        assert_eq!(
+            Turn::recover_attachments(dir.path(), &refs).unwrap(),
+            staged.attachments
+        );
+
+        let path = dir.path().join("queued-turns/admission/0");
+        fs::write(&path, b"no").unwrap();
+        assert!(Turn::recover_attachments(dir.path(), &refs)
+            .unwrap_err()
+            .contains("altérée"));
+        fs::write(&path, b"h").unwrap();
+        assert!(Turn::recover_attachments(dir.path(), &refs)
+            .unwrap_err()
+            .contains("altérée"));
+        fs::write(&path, b"hi").unwrap();
+
+        let mut incomplete = refs.clone();
+        incomplete[0].as_object_mut().unwrap().remove("sha256");
+        assert!(Turn::recover_attachments(dir.path(), &incomplete)
+            .unwrap_err()
+            .contains("incomplète"));
+        incomplete[0]["sha256"] = serde_json::json!(null);
+        assert!(Turn::recover_attachments(dir.path(), &incomplete).is_err());
+        let mut legacy = refs;
+        legacy[0].as_object_mut().unwrap().remove("size");
+        legacy[0].as_object_mut().unwrap().remove("sha256");
+        assert_eq!(
+            Turn::recover_attachments(dir.path(), &legacy).unwrap(),
+            staged.attachments
+        );
     }
 
     #[test]

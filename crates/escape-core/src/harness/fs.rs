@@ -17,22 +17,46 @@ pub fn write_beneath(root: &Path, relative: &str, data: &[u8]) -> std::io::Resul
             "fichier de plus de {MAX_WRITE_BYTES} octets"
         )));
     }
-    write_checked(root, relative, data)
+    write_checked(root, relative, data, false)
 }
 
 /// Same guarantees for a file the user joined to a message, whatever its size:
 /// the limit above is for what the kernel asks to write.
 pub fn write_attachment(root: &Path, relative: &str, data: &[u8]) -> std::io::Result<()> {
     permissions::validate_relative_path(relative).map_err(std::io::Error::other)?;
-    write_checked(root, relative, data)
+    write_checked(root, relative, data, false)
+}
+
+/// Creates an attachment only if no file or filesystem alias already exists.
+pub fn write_attachment_new(root: &Path, relative: &str, data: &[u8]) -> std::io::Result<()> {
+    permissions::validate_relative_path(relative).map_err(std::io::Error::other)?;
+    write_checked(root, relative, data, true)
 }
 
 /// At most `limit` bytes of `relative` under `root`, and whether more follow.
 /// The same walk as a write: a link, even one swapped in meanwhile, is never followed.
 pub fn read_beneath(root: &Path, relative: &str, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    read_file_beneath(root, relative, limit, false)
+}
+
+/// A package cannot bring in bytes through hard links to another directory.
+pub(super) fn read_package_file(
+    root: &Path,
+    relative: &str,
+    limit: u64,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    read_file_beneath(root, relative, limit, true)
+}
+
+fn read_file_beneath(
+    root: &Path,
+    relative: &str,
+    limit: u64,
+    reject_hard_links: bool,
+) -> std::io::Result<(Vec<u8>, bool)> {
     permissions::validate_relative_path(relative).map_err(std::io::Error::other)?;
     let mut data = Vec::new();
-    open_checked(root, relative)?
+    open_checked(root, relative, reject_hard_links)?
         .take(limit + 1)
         .read_to_end(&mut data)?;
     let cut = data.len() as u64 > limit;
@@ -103,12 +127,17 @@ fn list_checked(root: &Path, relative: &str, limit: usize) -> std::io::Result<(V
 }
 
 #[cfg(windows)]
-fn open_checked(root: &Path, relative: &str) -> std::io::Result<std::fs::File> {
+fn open_checked(
+    root: &Path,
+    relative: &str,
+    reject_hard_links: bool,
+) -> std::io::Result<std::fs::File> {
     use escape_platform::beneath::link_state;
     let parts: Vec<&str> = relative.split('/').collect();
     let (file_name, dirs) = parts.split_last().expect("validated path is not empty");
     let file = dir_beneath(root, dirs)?.open_read(file_name)?;
-    if link_state(&file)?.1 {
+    let (links, reparse) = link_state(&file)?;
+    if reparse || (reject_hard_links && links != 1) {
         return Err(std::io::Error::other("target is a link: refused"));
     }
     Ok(file)
@@ -255,7 +284,11 @@ fn list_checked(root: &Path, relative: &str, limit: usize) -> std::io::Result<(V
 }
 
 #[cfg(unix)]
-fn open_checked(root: &Path, relative: &str) -> std::io::Result<std::fs::File> {
+fn open_checked(
+    root: &Path,
+    relative: &str,
+    reject_hard_links: bool,
+) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let parts = c_parts(relative)?;
     let (file_name, dirs) = parts.split_last().expect("validated path is not empty");
@@ -279,12 +312,15 @@ fn open_checked(root: &Path, relative: &str) -> std::io::Result<std::fs::File> {
         if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(std::io::Error::other("target is not a regular file"));
         }
+        if reject_hard_links && stat.st_nlink != 1 {
+            return Err(std::io::Error::other("target is a hard link: refused"));
+        }
         Ok(std::fs::File::from(file))
     }
 }
 
 #[cfg(windows)]
-fn write_checked(root: &Path, relative: &str, data: &[u8]) -> std::io::Result<()> {
+fn write_checked(root: &Path, relative: &str, data: &[u8], exclusive: bool) -> std::io::Result<()> {
     use escape_platform::beneath::{link_state, Dir};
     let parts: Vec<&str> = Path::new(relative)
         .components()
@@ -300,7 +336,11 @@ fn write_checked(root: &Path, relative: &str, data: &[u8]) -> std::io::Result<()
     for name in dirs {
         dir = dir.child(name, true)?;
     }
-    let mut file = dir.open_write(file_name)?;
+    let mut file = if exclusive {
+        dir.create_new(file_name)?
+    } else {
+        dir.open_write(file_name)?
+    };
     let (links, reparse) = link_state(&file)?;
     if links > 1 || reparse {
         return Err(std::io::Error::other(
@@ -318,7 +358,7 @@ fn errno() -> std::io::Error {
 }
 
 #[cfg(unix)]
-fn write_checked(root: &Path, relative: &str, data: &[u8]) -> std::io::Result<()> {
+fn write_checked(root: &Path, relative: &str, data: &[u8], exclusive: bool) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -364,7 +404,12 @@ fn write_checked(root: &Path, relative: &str, data: &[u8]) -> std::io::Result<()
         let fd = libc::openat(
             raw,
             file_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | libc::O_NONBLOCK
+                | if exclusive { libc::O_EXCL } else { 0 },
             0o644 as libc::c_uint,
         );
         if fd < 0 {
@@ -406,6 +451,48 @@ fn write_checked(root: &Path, relative: &str, data: &[u8]) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusive_attachment_creation_preserves_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_attachment_new(dir.path(), "batch/file", b"first").unwrap();
+        let error = write_attachment_new(dir.path(), "batch/file", b"second").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(dir.path().join("batch/file")).unwrap(),
+            b"first"
+        );
+    }
+
+    #[test]
+    fn concurrent_exclusive_attachment_creations_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("batch")).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let outcomes = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                write_attachment_new(dir.path(), "batch/file", b"first")
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                write_attachment_new(dir.path(), "batch/file", b"second")
+            });
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter_map(|result| result.as_ref().err())
+                .next()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let saved = std::fs::read(dir.path().join("batch/file")).unwrap();
+        assert!(saved == b"first" || saved == b"second");
+    }
 
     #[cfg(windows)]
     #[test]

@@ -90,6 +90,9 @@ fn refuse_borrowed(account: &AccountId) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) type LoginRunner = fn(&Path, &accounts::Login) -> Result<LoginEnd, String>;
+
 impl HarnessHost {
     /// Accounts are read through app-server and Claude Code: never without the sandbox.
     /// One account at a time: ChatGPT starts app-server, Claude answers sooner.
@@ -178,7 +181,7 @@ impl HarnessHost {
         on_url: impl Fn(&str) + Send + 'static,
     ) -> Result<LoginEnd, String> {
         let ready = self.ready_ref()?;
-        escape_sandbox::require().map_err(|e| e.to_string())?;
+        let _work = ready.reset.enter()?;
         let provider = self::provider(provider)?;
         refuse_borrowed(account)?;
         let (login, codes) = accounts::Login::new();
@@ -189,12 +192,22 @@ impl HarnessHost {
             seen.set_url(url);
             on_url(url);
         };
-        let result = if provider == "chatgpt" {
-            accounts::login_chatgpt(&ready.data_dir, account, &login, on_url)
-                .map(|()| LoginEnd::Connected)
-        } else {
-            accounts::login_claude(&ready.data_dir, account, email, &login, &codes, on_url)
+        let run = || {
+            escape_sandbox::require().map_err(|e| e.to_string())?;
+            if provider == "chatgpt" {
+                accounts::login_chatgpt(&ready.data_dir, account, &login, on_url)
+                    .map(|()| LoginEnd::Connected)
+            } else {
+                accounts::login_claude(&ready.data_dir, account, email, &login, &codes, on_url)
+            }
         };
+        #[cfg(test)]
+        let result = match *ready.reset_login.lock().unwrap() {
+            Some(runner) => runner(&ready.data_dir, &login),
+            None => run(),
+        };
+        #[cfg(not(test))]
+        let result = run();
         // ChatGPT's sign-in has no cancel of its own: a cancelled one ends in some error.
         let end = match result {
             Err(_) if login.is_cancelled() => Ok(LoginEnd::Cancelled),

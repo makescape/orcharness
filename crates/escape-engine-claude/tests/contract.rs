@@ -1,7 +1,13 @@
-//! Contract with the installed Claude Code (`ESCAPE_CLAUDE`, else the expected
-//! version kept by the native installer, else the machine's current one): validated version, the session escape
-//! mode really opens (its `system/init` lists `mcp__kernel__run_code` and nothing else), and
-//! every control request escape sends.
+//! Contract with the installed Claude Code (`ESCAPE_CLAUDE`, else the validated
+//! version kept by the native installer, else the machine's current one): the version
+//! under contract, the session escape mode really opens (its `system/init` lists
+//! `mcp__kernel__run_code` and nothing else), and every control request escape sends.
+//!
+//! The version under contract is the one the program reports itself: Claude Code
+//! updates itself and escape runs the machine's current one, so a version newer than
+//! `CLAUDE_VERSION` is checked as it is, not failed for its number. No version is
+//! required: `ESCAPE_CLAUDE_CONTRACT_VERSION` names an exact one only for a caller
+//! that sets it (the nightly drift and `validate-engine`, on the program they chose).
 //!
 //! No quota: the session runs in an empty CLAUDE_CONFIG_DIR, so Claude Code
 //! is signed out and stops at "Not logged in" before calling a model. The
@@ -13,61 +19,90 @@ use escape_engine_claude::engine::{mcp_reply, TOOL_ID};
 use escape_engine_claude::stream::ClaudeProcess;
 use escape_engine_claude::{ClaudeConfig, CLAUDE_VERSION, MCP_SERVER};
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-fn expected_version() -> String {
-    std::env::var("ESCAPE_CLAUDE_CONTRACT_VERSION").unwrap_or_else(|_| CLAUDE_VERSION.into())
+/// The exact version a caller named with `ESCAPE_CLAUDE_CONTRACT_VERSION`, if any.
+fn asked_version() -> Option<String> {
+    std::env::var("ESCAPE_CLAUDE_CONTRACT_VERSION")
+        .ok()
+        .filter(|version| !version.is_empty())
+}
+
+/// `2.1.327 (Claude Code)` -> `2.1.327`.
+fn version_of(output: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(output)
+        .split_whitespace()
+        .next()
+        .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        .map(str::to_owned)
 }
 
 /// The isolated config on the program under contract: `ESCAPE_CLAUDE`, else the
-/// expected version kept by the native installer, else the one escape would run.
+/// asked or validated version kept by the native installer, else the one escape
+/// would run.
 fn contract_config(dir: &Path) -> ClaudeConfig {
     let mut config = ClaudeConfig::isolated(dir);
     if std::env::var_os("ESCAPE_CLAUDE").is_none() {
-        if let Some(kept) = escape_engine_claude::native_installer_version(&expected_version()) {
+        let preferred = asked_version().unwrap_or_else(|| CLAUDE_VERSION.into());
+        if let Some(kept) = escape_engine_claude::native_installer_version(&preferred) {
             config.program = vec![kept.into_os_string()];
         }
     }
     config
 }
 
+/// The program under contract and its version: the asked one, else the one it
+/// reports. `None` once the calling test is skipped: no Claude Code here.
 #[track_caller]
-fn claude(dir: &Path) -> Option<ClaudeConfig> {
+fn claude(dir: &Path) -> Option<(ClaudeConfig, String)> {
     let config = contract_config(dir);
     let program = config.program.first()?.clone();
-    let found = Command::new(&program)
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !found {
+    let output = Command::new(&program).arg("--version").output();
+    let Some(output) = output.ok().filter(|o| o.status.success()) else {
         escape_sandbox::testing::skip(format_args!(
             "Claude Code introuvable ({program:?}) ; le donner par ESCAPE_CLAUDE"
         ));
         return None;
-    }
-    Some(config)
+    };
+    let reported = version_of(&output.stdout).unwrap_or_else(|| {
+        panic!(
+            "version de Claude Code illisible ({program:?}) : {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    Some((config, asked_version().unwrap_or(reported)))
 }
 
 #[test]
-fn the_installed_claude_code_is_the_pinned_version() {
+fn the_installed_claude_code_reports_the_version_under_contract() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(config) = claude(dir.path()) else {
+    let Some((config, expected)) = claude(dir.path()) else {
         return;
     };
+    // As escape starts it: isolated config dir, cleaned environment.
     let output = config
         .base_command()
         .unwrap()
         .arg("--version")
         .output()
         .unwrap();
-    let version = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
-        version.split_whitespace().next(),
-        Some(expected_version().as_str()),
-        "{version}"
+        version_of(&output.stdout).as_deref(),
+        Some(expected.as_str()),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
+    if expected != CLAUDE_VERSION {
+        // Passing here says nothing about the pin: name the version that was checked.
+        // One write past libtest's capture, as `escape_sandbox::testing::skip` does.
+        let line = format!(
+            "CONTRAT Claude Code {expected} vérifié, pas la version validée {CLAUDE_VERSION}\n"
+        );
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }
 }
 
 /// Answers the MCP handshake of escape's `sdk` server, like the engine does.
@@ -89,10 +124,10 @@ fn answer(
 #[test]
 fn an_escape_session_exposes_run_code_only() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(config) = claude(dir.path()) else {
+    let Some((config, expected)) = claude(dir.path()) else {
         return;
     };
-    escape_session(config, dir.path());
+    escape_session(config, &expected, dir.path());
 }
 
 #[test]
@@ -101,17 +136,17 @@ fn an_escape_session_starts_under_the_engine_sandbox() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let Some(mut config) = claude(dir.path()) else {
+    let Some((mut config, expected)) = claude(dir.path()) else {
         return;
     };
     config.sandbox = Some(escape_engine_claude::EngineSandbox {
         writable: Vec::new(),
         readable: vec![dir.path().join("worktree")],
     });
-    escape_session(config, dir.path());
+    escape_session(config, &expected, dir.path());
 }
 
-fn escape_session(config: ClaudeConfig, dir: &Path) {
+fn escape_session(config: ClaudeConfig, expected: &str, dir: &Path) {
     let cwd = dir.join("worktree");
     std::fs::create_dir_all(&cwd).unwrap();
     let command = config.agent_command(&cwd, Duration::from_secs(30)).unwrap();
@@ -128,7 +163,7 @@ fn escape_session(config: ClaudeConfig, dir: &Path) {
         "the contract session must be signed out, otherwise it would use quota: {}",
         init["account"]
     );
-    assert_eq!(init["claude_code_version"], expected_version());
+    assert_eq!(init["claude_code_version"], expected);
 
     process
         .send(&json!({ "type": "user", "message": { "role": "user", "content": "ok" } }))
@@ -161,7 +196,7 @@ fn escape_session(config: ClaudeConfig, dir: &Path) {
         system["tools"]
     );
     assert_eq!(system["tools"], json!([TOOL_ID]));
-    assert_eq!(system["claude_code_version"], expected_version());
+    assert_eq!(system["claude_code_version"], expected);
     assert_eq!(system["apiKeySource"], "none");
     let servers: Vec<&str> = system["mcp_servers"]
         .as_array()

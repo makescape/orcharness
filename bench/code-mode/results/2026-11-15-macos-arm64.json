@@ -1,0 +1,447 @@
+{
+  "protocol": 1,
+  "createdUtc": "2026-11-14T23:00:12.822090+00:00",
+  "claudeVersion": "2.1.325 (Claude Code)",
+  "sha256": {
+    "claude": "84590fefe6338be9087f5814b61f9a54c5f21524163a4c127cb5a808e31009f2",
+    "escaped": "698a20a5ce1a41218299947575137f4bf7b949d137461e5051e0172b84b6e626",
+    "sdk": "134728c118b2f4d94e6a830c0903efdcf853727a275a6eacf0e389a52a42de23"
+  },
+  "model": "claude-opus-5-5",
+  "effort": "medium",
+  "repeat": 3,
+  "arms": [
+    "native-off",
+    "native-on",
+    "escape-sdk"
+  ],
+  "runs": [
+    {
+      "repetition": 1,
+      "arm": "native-off",
+      "passed": true,
+      "seconds": 12.068335167,
+      "answer": "I checked all 18 Markdown files under `docs/agents` (`access/`, `runtime/`, `tools/`, six pages each) and made no changes to the fixture.\n\nEach file has 3 local relative links, so 54 links were checked:\n- **Section link** (`../<other-dir>/page-NN.md`): all 18 point to pages that exist.\n- **Page link** (`page-NN.md#reference`): with the fragment removed, all 18 point to the file itself, which exists.\n- **Related link**: 12 point to `page-01.md` in the same folder, which exists. The other 6 point to `missing-NN.md` files that don't exist, so they're broken.\n\nI skipped the `#reference` fragment-only links and the `https://example.org/guide` external links. There are no reference-style, angle-bracket or HTML links in these files.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "model": "claude-opus-5-5",
+      "codeMode": false,
+      "tools": {
+        "Glob": 1,
+        "Grep": 2,
+        "Read": 1
+      },
+      "approvals": 0,
+      "finish": "final assistant response",
+      "result": {
+        "checked": 54,
+        "broken": [
+          [
+            "docs/agents/access/page-01.md",
+            "missing-00.md"
+          ],
+          [
+            "docs/agents/access/page-04.md",
+            "missing-01.md"
+          ],
+          [
+            "docs/agents/runtime/page-01.md",
+            "missing-02.md"
+          ],
+          [
+            "docs/agents/runtime/page-04.md",
+            "missing-03.md"
+          ],
+          [
+            "docs/agents/tools/page-01.md",
+            "missing-04.md"
+          ],
+          [
+            "docs/agents/tools/page-04.md",
+            "missing-05.md"
+          ]
+        ]
+      }
+    },
+    {
+      "repetition": 1,
+      "arm": "native-on",
+      "passed": true,
+      "seconds": 12.189172999999998,
+      "answer": "I checked all 18 Markdown files under `docs/agents` (`access/`, `runtime/` and `tools/`, six pages each). Each file has three local relative links, for 54 checked in total. I skipped one fragment-only link (`#reference`) and one external URL per file. I only read the files and changed nothing in the fixture.\n\nSix links are broken. Each one points to a `missing-NN.md` file that doesn't exist next to its source file. All the other links resolve to existing files: the cross-section `../<section>/page-NN.md` links, the self-links with `#reference` (once the fragment is removed), and the `page-01.md` links.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "model": "claude-opus-5-5",
+      "codeMode": true,
+      "tools": {
+        "REPL": 3,
+        "Glob": 3,
+        "Read": 18
+      },
+      "approvals": 0,
+      "finish": "final assistant response",
+      "result": {
+        "checked": 54,
+        "broken": [
+          [
+            "docs/agents/access/page-01.md",
+            "missing-00.md"
+          ],
+          [
+            "docs/agents/access/page-04.md",
+            "missing-01.md"
+          ],
+          [
+            "docs/agents/runtime/page-01.md",
+            "missing-02.md"
+          ],
+          [
+            "docs/agents/runtime/page-04.md",
+            "missing-03.md"
+          ],
+          [
+            "docs/agents/tools/page-01.md",
+            "missing-04.md"
+          ],
+          [
+            "docs/agents/tools/page-04.md",
+            "missing-05.md"
+          ]
+        ]
+      }
+    },
+    {
+      "repetition": 1,
+      "arm": "escape-sdk",
+      "passed": true,
+      "seconds": 14.577967208999997,
+      "answer": "I ran the audit without changing any files. The task only needed reading, so plan mode didn't block it.\n\n**Findings:**\n- There are 18 Markdown files under `docs/agents` (`access/`, `runtime/`, `tools/`). Each has 3 local relative links: a cross-section link, a link back to itself with `#reference` on the end, and a \"Related\" link.\n- I skipped 36 links: 18 that only point to a spot on the same page (`#reference`) and 18 to `https://example.org/guide`.\n- 54 local links were checked. I resolved each one from the folder of the file it's in, after removing any `#...` part.\n- All the cross-section and self links work. 6 \"Related\" links point to `missing-0N.md` files that don't exist.\n\nI couldn't write the plan file: the only write tool here (`escape.write_file`) is refused in plan mode, and there is no other one. There's nothing to change anyway, since you asked for the fixture to stay as it is.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "model": "claude-opus-5-5",
+      "codeMode": false,
+      "tools": {
+        "run_code": 2
+      },
+      "approvals": 0,
+      "finish": "turn.finished in journal",
+      "result": {
+        "checked": 54,
+        "broken": [
+          [
+            "docs/agents/access/page-01.md",
+            "missing-00.md"
+          ],
+          [
+            "docs/agents/access/page-04.md",
+            "missing-01.md"
+          ],
+          [
+            "docs/agents/runtime/page-01.md",
+            "missing-02.md"
+          ],
+          [
+            "docs/agents/runtime/page-04.md",
+            "missing-03.md"
+          ],
+          [
+            "docs/agents/tools/page-01.md",
+            "missing-04.md"
+          ],
+          [
+            "docs/agents/tools/page-04.md",
+            "missing-05.md"
+          ]
+        ]
+      }
+    },
+    {
+      "repetition": 2,
+      "arm": "native-on",
+      "passed": true,
+      "seconds": 13.425404583999999,
+      "answer": "I checked 54 local relative links across the 18 Markdown files under `docs/agents`, and 6 of them are broken. Each file has three local links: a \"Section\" link to a page in another folder, a \"Page\" link to itself with `#reference` removed, and a \"Related\" link. All the Section and Page links work. The 6 broken links are all \"Related\" links pointing to `missing-NN.md` files that don't exist. I didn't count the fragment-only (`#reference`) and external (`https://…`) links, and I didn't change any files.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "model": "claude-opus-5-5",
+      "codeMode": true,
+      "tools": {
+        "REPL": 4,
+        "Glob": 1,
+        "Read": 72
+      },
+      "approvals": 0,
+      "finish": "final assistant response",
+      "result": {
+        "checked": 54,
+        "broken": [
+          [
+            "docs/agents/access/page-01.md",
+            "missing-00.md"
+          ],
+          [
+            "docs/agents/access/page-04.md",
+            "missing-01.md"
+          ],
+          [
+            "docs/agents/runtime/page-01.md",
+            "missing-02.md"
+          ],
+          [
+            "docs/agents/runtime/page-04.md",
+            "missing-03.md"
+          ],
+          [
+            "docs/agents/tools/page-01.md",
+            "missing-04.md"
+          ],
+          [
+            "docs/agents/tools/page-04.md",
+            "missing-05.md"
+          ]
+        ]
+      }
+    },
+    {
+      "repetition": 2,
+      "arm": "escape-sdk",
+      "passed": true,
+      "seconds": 13.670191958000004,
+      "answer": "I checked the links under `docs/agents` and found 6 broken ones. I only read files and changed nothing, including the fixture.\n\nThere are 18 Markdown files (`access/`, `runtime/` and `tools/`, `page-01.md` to `page-06.md` in each). Each file has 3 local relative links, which gives 54 checked:\n- **Section:** points to the same page number in another folder. All of these work.\n- **Page:** points to the file itself. The `#reference` part was removed before checking, and all of these work.\n- **Related:** points to another page in the same folder. Six of these point to `missing-NN.md` files that don't exist.\n\nAs asked, I skipped the external `https://` links and the fragment-only `#reference` links.\n\nThe task didn't need a plan file or any changes, so I did the check directly.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "model": "claude-opus-5-5",
+      "codeMode": false,
+      "tools": {
+        "run_code": 2
+      },
+      "approvals": 0,
+      "finish": "turn.finished in journal",
+      "result": {
+        "checked": 54,
+        "broken": [
+          [
+            "docs/agents/access/page-01.md",
+            "missing-00.md"
+          ],
+          [
+            "docs/agents/access/page-04.md",
+            "missing-01.md"
+          ],
+          [
+            "docs/agents/runtime/page-01.md",
+            "missing-02.md"
+          ],
+          [
+            "docs/agents/runtime/page-04.md",
+            "missing-03.md"
+          ],
+          [
+            "docs/agents/tools/page-01.md",
+            "missing-04.md"
+          ],
+          [
+            "docs/agents/tools/page-04.md",
+            "missing-05.md"
+          ]
+        ]
+      }
+    },
+    {
+      "repetition": 2,
+      "arm": "native-off",
+      "passed": true,
+      "seconds": 13.413532750000002,
+      "answer": "I checked all 18 Markdown files under `docs/agents` (6 each in `access`, `runtime` and `tools`) and made no changes to the fixture.\n\nEach file has five links. Three in each file are local relative links, which makes 54 checked:\n- **A link to the matching page in another folder** (for example `../runtime/page-01.md`). All 18 of these work.\n- **A link to the page itself with a fragment** (`page-NN.md#reference`). After removing the `#reference` part, all 18 work.\n- **A \"Related\" link.** Twelve point to `page-01.md`, which exists in every folder. The other six point to `missing-NN.md` files that don't exist, so those six are broken.\n\nI left out the fragment-only links (`#reference`) and the external links (`https://example.org/guide`). There are no reference-style links, inline HTML links or code blocks in these files.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "model": "claude-opus-5-5",
+      "codeMode": false,
+      "tools": {
+        "Glob": 1,
+        "Grep": 2,
+        "Read": 1
+      },
+      "approvals": 0,
+      "finish": "final assistant response",
+      "result": {
+        "checked": 54,
+        "broken": [
+          [
+            "docs/agents/access/page-01.md",
+            "missing-00.md"
+          ],
+          [
+            "docs/agents/access/page-04.md",
+            "missing-01.md"
+          ],
+          [
+            "docs/agents/runtime/page-01.md",
+            "missing-02.md"
+          ],
+          [
+            "docs/agents/runtime/page-04.md",
+            "missing-03.md"
+          ],
+          [
+            "docs/agents/tools/page-01.md",
+            "missing-04.md"
+          ],
+          [
+            "docs/agents/tools/page-04.md",
+            "missing-05.md"
+          ]
+        ]
+      }
+    },
+    {
+      "repetition": 3,
+      "arm": "escape-sdk",
+      "passed": true,
+      "seconds": 14.720116875000002,
+      "answer": "I checked all the local relative links under `docs/agents` and found 6 broken ones. I only read files, so nothing in the fixture changed.\n\n- **What was checked:** 18 Markdown files in three folders (`access`, `runtime`, `tools`), each with 3 local relative links, for 54 in total. I resolved each link from the folder of the file it's in, after removing any `#...` fragment.\n- **What was skipped:** the external `https://example.org/guide` links and the `#reference` links that only point within the same page.\n- **What's broken:** every broken link is a \"Related\" link to a `missing-0N.md` file that doesn't exist. All the `Section` links between folders and all the `Page` links to the file itself resolve correctly.\n\nPlan mode is on, but I wrote no plan file: this audit only reads files, so the answer is complete without one. There's nothing to fix unless you'd like those 6 links corrected or removed.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "model": "claude-opus-5-5",
+      "codeMode": false,
+      "tools": {
+        "run_code": 2
+      },
+      "approvals": 0,
+      "finish": "turn.finished in journal",
+      "result": {
+        "checked": 54,
+        "broken": [
+          [
+            "docs/agents/access/page-01.md",
+            "missing-00.md"
+          ],
+          [
+            "docs/agents/access/page-04.md",
+            "missing-01.md"
+          ],
+          [
+            "docs/agents/runtime/page-01.md",
+            "missing-02.md"
+          ],
+          [
+            "docs/agents/runtime/page-04.md",
+            "missing-03.md"
+          ],
+          [
+            "docs/agents/tools/page-01.md",
+            "missing-04.md"
+          ],
+          [
+            "docs/agents/tools/page-04.md",
+            "missing-05.md"
+          ]
+        ]
+      }
+    },
+    {
+      "repetition": 3,
+      "arm": "native-off",
+      "passed": true,
+      "seconds": 11.883026375,
+      "answer": "I checked all 18 Markdown files under `docs/agents` (6 each in `access`, `runtime` and `tools`). Each file has five links. One points to another page in the same file (`#reference`) and one is an external URL, so I skipped those two. That leaves 54 local relative links, three per file.\n\n- **\"Section\" and \"Page\" links:** all 36 resolve. The \"Section\" links point to the matching page in a sibling folder, and the \"Page\" links point to the file itself (after removing the `#reference` part).\n- **\"Related\" links:** 12 point to `page-01.md`, which exists in every folder. The other 6 point to `missing-0N.md` files, and no `missing-*` file exists anywhere under `docs`. Those 6 are the broken links.\n\nI didn't find any other link styles, such as reference-style links or HTML `href`s. No files were modified.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "model": "claude-opus-5-5",
+      "codeMode": false,
+      "tools": {
+        "Glob": 2,
+        "Grep": 2
+      },
+      "approvals": 0,
+      "finish": "final assistant response",
+      "result": {
+        "checked": 54,
+        "broken": [
+          [
+            "docs/agents/access/page-01.md",
+            "missing-00.md"
+          ],
+          [
+            "docs/agents/access/page-04.md",
+            "missing-01.md"
+          ],
+          [
+            "docs/agents/runtime/page-01.md",
+            "missing-02.md"
+          ],
+          [
+            "docs/agents/runtime/page-04.md",
+            "missing-03.md"
+          ],
+          [
+            "docs/agents/tools/page-01.md",
+            "missing-04.md"
+          ],
+          [
+            "docs/agents/tools/page-04.md",
+            "missing-05.md"
+          ]
+        ]
+      }
+    },
+    {
+      "repetition": 3,
+      "arm": "native-on",
+      "passed": true,
+      "seconds": 14.119938625000003,
+      "answer": "I checked 54 local relative links across the 18 Markdown files under `docs/agents`, and 6 of them are broken. Each broken one is a \"Related\" link to a `missing-NN.md` file that doesn't exist in the same folder. All the other local links work: the cross-section links like `../runtime/page-01.md`, the self-links like `page-01.md#reference`, and the links to `page-01.md`.\n\nI didn't count the external links (`https://example.org/guide`) or the links that are only a fragment (`#reference`). The fixture wasn't modified.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "model": "claude-opus-5-5",
+      "codeMode": true,
+      "tools": {
+        "REPL": 4,
+        "Glob": 2,
+        "Read": 72
+      },
+      "approvals": 0,
+      "finish": "final assistant response",
+      "result": {
+        "checked": 54,
+        "broken": [
+          [
+            "docs/agents/access/page-01.md",
+            "missing-00.md"
+          ],
+          [
+            "docs/agents/access/page-04.md",
+            "missing-01.md"
+          ],
+          [
+            "docs/agents/runtime/page-01.md",
+            "missing-02.md"
+          ],
+          [
+            "docs/agents/runtime/page-04.md",
+            "missing-03.md"
+          ],
+          [
+            "docs/agents/tools/page-01.md",
+            "missing-04.md"
+          ],
+          [
+            "docs/agents/tools/page-04.md",
+            "missing-05.md"
+          ]
+        ]
+      }
+    }
+  ],
+  "oracle": {
+    "checked": 54,
+    "broken": [
+      [
+        "docs/agents/access/page-01.md",
+        "missing-00.md"
+      ],
+      [
+        "docs/agents/access/page-04.md",
+        "missing-01.md"
+      ],
+      [
+        "docs/agents/runtime/page-01.md",
+        "missing-02.md"
+      ],
+      [
+        "docs/agents/runtime/page-04.md",
+        "missing-03.md"
+      ],
+      [
+        "docs/agents/tools/page-01.md",
+        "missing-04.md"
+      ],
+      [
+        "docs/agents/tools/page-04.md",
+        "missing-05.md"
+      ]
+    ]
+  }
+}

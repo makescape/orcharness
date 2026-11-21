@@ -20,7 +20,9 @@ OpenAI-compatible HTTPS endpoint, so adding a provider of that family is an entr
   neither: it may refuse fields it does not know. Cache writes (`prompt_tokens_details.cache_write_tokens`)
   are counted apart from the input, as 5 minute writes. Each `usage` event carries the request's
   `inputTokens`, `cachedInputTokens` and `cacheWriteTokens` for the bench.
-  Events are `openai-compatible.usage` and `openai-compatible.reasoning`.
+  Events are `openai-compatible.usage` and `openai-compatible.reasoning`. The compatible driver
+  replays streamed `reasoning_content` (for example DeepSeek and Kimi) and Gemini tool-call
+  thought signatures with the original assistant message when continuing with tool results.
 - HTTPS only: `baseUrl` must be `https://` with a host and no credentials, query or fragment; the client
   is built with `https_only(true)` (rustls, platform verification) whatever the URL says.
 - The key is the instance's single secret variable `OPENAI_COMPATIBLE_API_KEY`, a reference to the

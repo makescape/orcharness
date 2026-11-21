@@ -43,9 +43,15 @@ pub fn lock(data: &Path) -> PathBuf {
     data.join(LOCK)
 }
 
-/// The build of this executable: its version, size and date. A window and the daemon
-/// it started are the same file, so a different answer means another build.
+/// The build of this executable. A harness package bakes it in (`ESCAPE_BUILD_ID` at
+/// compile time, the same string as its manifest's `version`), so the window that
+/// installed the package recognizes its daemon whatever the file's copy date. Otherwise
+/// its version, size and date: a window and the daemon it started are the same file,
+/// so a different answer means another build.
 pub fn build_id() -> String {
+    if let Some(baked) = option_env!("ESCAPE_BUILD_ID").filter(|id| !id.is_empty()) {
+        return baked.to_owned();
+    }
     let stamp = std::env::current_exe()
         .and_then(std::fs::metadata)
         .map(|meta| {
@@ -91,6 +97,59 @@ fn data_dir(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, String>
         }
     }
     Ok(data.unwrap_or_else(crate::default_data_dir))
+}
+
+/// `escaped --factory-reset <resume|finish> [--completed] --data <dossier>`: the offline
+/// half of a factory reset, for a window whose harness is an installed package and no
+/// longer in its own process. Answers JSON on stdout: `resume` the report (and, when no
+/// phase ran yet and `--completed` is absent, the reset itself), `finish` `null`.
+pub const RESET_ARG: &str = "--factory-reset";
+
+pub fn factory_reset_command(args: &[OsString]) -> Result<Value, String> {
+    let mut args = args.iter();
+    let step = args
+        .next()
+        .and_then(|a| a.to_str())
+        .ok_or("--factory-reset attend resume ou finish")?
+        .to_owned();
+    let (mut completed, mut data) = (false, None);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--completed") => completed = true,
+            Some("--data") => {
+                let dir = PathBuf::from(args.next().ok_or("--data attend un dossier")?);
+                if !dir.is_absolute() {
+                    return Err(format!(
+                        "--data attend un chemin absolu : {}",
+                        dir.display()
+                    ));
+                }
+                data = Some(dir);
+            }
+            _ => return Err(format!("argument inconnu : {arg:?}")),
+        }
+    }
+    // Never a default here: a reset names the data it erases.
+    let data = data.ok_or("--factory-reset attend --data <dossier>")?;
+    match step.as_str() {
+        "resume" => {
+            let report = crate::reset::resume(&data)?;
+            let report = if report.phases_done.is_empty() && !completed {
+                crate::HarnessHost::open(data.clone()).factory_reset(
+                    escape_rpc::reset::FactoryReset {
+                        data_dir: data.display().to_string(),
+                    },
+                )?
+            } else {
+                report
+            };
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "finish" => crate::reset::finish(&data).map(|()| Value::Null),
+        other => Err(format!(
+            "--factory-reset attend resume ou finish, pas {other}"
+        )),
+    }
 }
 
 /// The daemon itself, until the process ends: `args` without the program name.
@@ -222,6 +281,7 @@ impl Connection {
         on_event: impl FnMut(Value) + Send + 'static,
         on_end: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
+        super::widen_buffers(&stream);
         let input = stream.try_clone().map_err(|e| e.to_string())?;
         let output = stream.try_clone().map_err(|e| e.to_string())?;
         let client = Arc::new(Client::new(input, PEER));
@@ -235,6 +295,15 @@ impl Connection {
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.client.call(method, params, CALL_LIMIT)
+    }
+
+    /// The answer's JSON text, for a window that hands it to its WebView as is.
+    pub fn call_raw(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Box<serde_json::value::RawValue>, String> {
+        self.client.call_raw(method, params, CALL_LIMIT)
     }
 
     /// Ends this connection only: the daemon and its agents go on.
@@ -315,6 +384,29 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    /// A reset names the data it erases: no default folder, no relative path, no
+    /// unknown step, and nothing is touched before the arguments read.
+    #[test]
+    fn a_factory_reset_command_refuses_unclear_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let data = data.to_str().unwrap();
+        for (given, refusal) in [
+            (vec![], "attend resume ou finish"),
+            (vec!["resume"], "attend --data"),
+            (vec!["resume", "--data", "relative"], "chemin absolu"),
+            (vec!["purge", "--data", data], "pas purge"),
+            (
+                vec!["finish", "--data", data, "--force"],
+                "argument inconnu",
+            ),
+        ] {
+            let error = factory_reset_command(&args(&given)).unwrap_err();
+            assert!(error.contains(refusal), "{given:?}: {error}");
+        }
+        assert!(!root.path().join("data").exists());
     }
 
     #[test]

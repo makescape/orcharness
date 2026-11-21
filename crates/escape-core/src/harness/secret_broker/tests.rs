@@ -1331,7 +1331,12 @@ fn engine_view(flags: &crate::flags::Flags) -> Value {
             .collect();
         out.push(json!({
             "grep": caps.grep, "mcp": caps.mcp, "agents": caps.agents, "workers": caps.workers,
-            "instructions": caps.instructions(),
+            // Matrix guidance is an intentional addition independent of the
+            // secrets flag; compare the remaining historical contract.
+            "instructions": caps.instructions()
+                .replace(&format!(" {}", crate::engine_tools::ORCHESTRATION_MATRIX), "")
+                .replace("When a question is independently answerable, give it to the sub-agent promptly.", "Delegate at once, without reading the code first: a sub-agent finds its way by itself.")
+                .replace("Use them when the user asks for workers or when a change has distinct writing scopes:", "Use them when the user asks for workers or for a change split into parts:"),
             "toolDescription": caps.tool_description(),
             "tools": tools,
         }));

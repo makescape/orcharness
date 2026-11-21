@@ -71,6 +71,21 @@ pub(crate) fn latest_slot(
         .max()
 }
 
+pub(super) fn next_slot(
+    rule: &Rule,
+    zone: &impl Zone,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let today = zone.to_local(now).date();
+    (0..=LOOKBACK_DAYS)
+        .filter_map(|ahead| today.checked_add_signed(Duration::days(ahead)))
+        .filter(|date| rule.days[date.weekday().num_days_from_monday() as usize])
+        .flat_map(|date| rule.times.iter().map(move |time| date.and_time(*time)))
+        .filter_map(|local| instant(zone, local))
+        .filter(|at| *at > now)
+        .min()
+}
+
 /// What the scheduler does with a schedule now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {

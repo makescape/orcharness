@@ -23,6 +23,16 @@ pub enum JournalError {
     FutureSchema(i64),
     #[error("verrou du journal empoisonné")]
     Lock,
+    #[error("le journal est fermé : redémarre escape")]
+    Closed,
+    #[error("la clé d’idempotence a déjà servi pour une autre demande")]
+    IdempotencyConflict,
+    #[error("la tâche démarre encore ou a été supprimée")]
+    TaskMissing,
+    #[error("intention de plan invalide")]
+    InvalidPlanIntent,
+    #[error("événement de planification invalide")]
+    InvalidScheduleEvent,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -36,7 +46,22 @@ pub struct Event {
     pub payload: Value,
 }
 
-pub struct Journal(Mutex<Connection>);
+pub struct Journal(Mutex<Option<Connection>>);
+
+struct OpenConnection<'a>(std::sync::MutexGuard<'a, Option<Connection>>);
+
+impl std::ops::Deref for OpenConnection<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.0.as_ref().expect("checked under lock")
+    }
+}
+
+impl std::ops::DerefMut for OpenConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.0.as_mut().expect("checked under lock")
+    }
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -70,6 +95,26 @@ fn searchable(kind: &str, payload: &Value) -> String {
 }
 
 impl Journal {
+    fn connection(&self) -> Result<OpenConnection<'_>, JournalError> {
+        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        if connection.is_none() {
+            return Err(JournalError::Closed);
+        }
+        Ok(OpenConnection(connection))
+    }
+
+    /// Releases SQLite and its WAL before a factory reset moves the data directory.
+    /// All future access fails explicitly. A failed close keeps the connection usable.
+    pub fn close(&self) -> Result<(), JournalError> {
+        let mut guard = self.0.lock().map_err(|_| JournalError::Lock)?;
+        if let Some(connection) = guard.take() {
+            if let Err((connection, error)) = connection.close() {
+                *guard = Some(connection);
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
         let path = path.as_ref();
         // Create the file 0600 before SQLite does, so it is never world-readable.
@@ -105,7 +150,7 @@ impl Journal {
             sidecar.push(suffix);
             restrict(Path::new(&sidecar))?;
         }
-        Ok(Self(Mutex::new(connection)))
+        Ok(Self(Mutex::new(Some(connection))))
     }
 
     /// Opens an existing journal for reading only: `query_only` makes SQLite
@@ -128,7 +173,7 @@ impl Journal {
             return Err(JournalError::FutureSchema(version));
         }
         connection.pragma_update(None, "query_only", true)?;
-        Ok(Self(Mutex::new(connection)))
+        Ok(Self(Mutex::new(Some(connection))))
     }
 
     /// Redacts then commits. The returned event is what may be published.
@@ -137,13 +182,122 @@ impl Journal {
         task_id: &str,
         turn: Option<u32>,
         kind: &str,
-        mut payload: Value,
+        payload: Value,
     ) -> Result<Event, JournalError> {
+        let mut events = self.append_batch([(task_id, turn, kind, payload)])?;
+        Ok(events.remove(0))
+    }
+
+    /// Atomically admit a keyed user turn once, even across journal connections.
+    /// The caller passes digests so the key and original request are not stored.
+    pub fn append_idempotent_turn(
+        &self,
+        task_id: &str,
+        key_digest: &str,
+        request_digest: &str,
+        mut payload: Value,
+    ) -> Result<(Event, bool), JournalError> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE task_id = ?1 AND kind = 'task.created')",
+            params![task_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(JournalError::TaskMissing);
+        }
+        let existing = tx
+            .query_row(
+                "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+             WHERE task_id = ?1 AND kind = 'turn.queued_by_user'
+             AND json_extract(payload, '$.idempotencyKeyDigest') = ?2 ORDER BY seq LIMIT 1",
+                params![task_id, key_digest],
+                Self::row,
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            let event = Self::decode(existing)?;
+            if event.payload["requestDigest"].as_str() != Some(request_digest) {
+                return Err(JournalError::IdempotencyConflict);
+            }
+            tx.commit()?;
+            return Ok((event, false));
+        }
         redact::strip_images(&mut payload);
         redact::redact_value(&mut payload);
+        payload["idempotencyKeyDigest"] = key_digest.into();
+        payload["requestDigest"] = request_digest.into();
+        let kind = "turn.queued_by_user";
         let ts_ms = now_ms();
-        let mut connection = self.0.lock().map_err(|_| JournalError::Lock)?;
-        let tx = connection.transaction()?;
+        tx.execute(
+            "INSERT INTO events (ts_ms, task_id, turn, kind, payload) VALUES (?1, ?2, NULL, ?3, ?4)",
+            params![ts_ms, task_id, kind, serde_json::to_string(&payload)?],
+        )?;
+        let seq = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO events_fts (rowid, body) VALUES (?1, ?2)",
+            params![seq, searchable(kind, &payload)],
+        )?;
+        tx.commit()?;
+        Ok((
+            Event {
+                seq,
+                ts_ms,
+                task_id: task_id.into(),
+                turn: None,
+                kind: kind.into(),
+                payload,
+            },
+            true,
+        ))
+    }
+
+    /// Atomically reserve the first attempt of a plan node across journal connections.
+    /// A pre-existing reservation must be reconciled before any replacement starts.
+    pub fn claim_plan_node(
+        &self,
+        task_id: &str,
+        turn: u32,
+        claim_digest: &str,
+        mut payload: Value,
+    ) -> Result<(Event, bool), JournalError> {
+        if !payload.is_object()
+            || claim_digest.len() != 64
+            || !claim_digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(JournalError::InvalidPlanIntent);
+        }
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE task_id = ?1 AND kind = 'task.created')",
+            params![task_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(JournalError::TaskMissing);
+        }
+        let existing = tx
+            .query_row(
+                "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+             WHERE task_id = ?1 AND kind = 'plan.attempt_intent'
+             AND json_extract(payload, '$.claimDigest') = ?2
+             ORDER BY seq LIMIT 1",
+                params![task_id, claim_digest],
+                Self::row,
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            let event = Self::decode(existing)?;
+            tx.commit()?;
+            return Ok((event, false));
+        }
+        let kind = "plan.attempt_intent";
+        redact::strip_images(&mut payload);
+        redact::redact_value(&mut payload);
+        payload["claimDigest"] = claim_digest.into();
+        let ts_ms = now_ms();
         tx.execute(
             "INSERT INTO events (ts_ms, task_id, turn, kind, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![ts_ms, task_id, turn, kind, serde_json::to_string(&payload)?],
@@ -154,19 +308,123 @@ impl Journal {
             params![seq, searchable(kind, &payload)],
         )?;
         tx.commit()?;
-        Ok(Event {
-            seq,
-            ts_ms,
-            task_id: task_id.into(),
-            turn,
-            kind: kind.into(),
-            payload,
-        })
+        Ok((
+            Event {
+                seq,
+                ts_ms,
+                task_id: task_id.into(),
+                turn: Some(turn),
+                kind: kind.into(),
+                payload,
+            },
+            true,
+        ))
+    }
+
+    /// Records a lifecycle transition once for a scheduled task, even if the
+    /// scheduler crashes after the journal commit and before its state write.
+    pub fn append_schedule_lifecycle(
+        &self,
+        kind: &str,
+        digest: &str,
+        mut payload: Value,
+    ) -> Result<(Event, bool), JournalError> {
+        if !matches!(
+            kind,
+            "schedule.admitted"
+                | "schedule.started"
+                | "schedule.start_failed"
+                | "schedule.finished"
+        ) || digest.len() != 64
+            || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(JournalError::InvalidScheduleEvent);
+        }
+        let schedule = payload["schedule"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(JournalError::InvalidScheduleEvent)?
+            .to_owned();
+        let task = payload["taskId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(JournalError::InvalidScheduleEvent)?
+            .to_owned();
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = tx.query_row(
+            "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+             WHERE task_id = '' AND kind = ?1 AND (json_extract(payload, '$.lifecycleDigest') = ?2
+             OR (json_extract(payload, '$.lifecycleDigest') IS NULL AND json_extract(payload, '$.schedule') = ?3
+             AND json_extract(payload, '$.taskId') = ?4)) ORDER BY seq LIMIT 1",
+            params![kind, digest, schedule, task], Self::row,
+        ).optional()?;
+        if let Some(existing) = existing {
+            let event = Self::decode(existing)?;
+            tx.commit()?;
+            return Ok((event, false));
+        }
+        redact::strip_images(&mut payload);
+        redact::redact_value(&mut payload);
+        payload["lifecycleDigest"] = digest.into();
+        let ts_ms = now_ms();
+        tx.execute("INSERT INTO events (ts_ms, task_id, turn, kind, payload) VALUES (?1, '', NULL, ?2, ?3)", params![ts_ms, kind, serde_json::to_string(&payload)?])?;
+        let seq = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO events_fts (rowid, body) VALUES (?1, ?2)",
+            params![seq, searchable(kind, &payload)],
+        )?;
+        tx.commit()?;
+        Ok((
+            Event {
+                seq,
+                ts_ms,
+                task_id: String::new(),
+                turn: None,
+                kind: kind.into(),
+                payload,
+            },
+            true,
+        ))
+    }
+
+    /// Commits related events together, including their search index entries.
+    pub fn append_batch<'a>(
+        &self,
+        records: impl IntoIterator<Item = (&'a str, Option<u32>, &'a str, Value)>,
+    ) -> Result<Vec<Event>, JournalError> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        let ts_ms = now_ms();
+        let mut events = Vec::new();
+        for (task_id, turn, kind, mut payload) in records {
+            redact::strip_images(&mut payload);
+            redact::redact_value(&mut payload);
+            tx.execute(
+                "INSERT INTO events (ts_ms, task_id, turn, kind, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![ts_ms, task_id, turn, kind, serde_json::to_string(&payload)?],
+            )?;
+            let seq = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO events_fts (rowid, body) VALUES (?1, ?2)",
+                params![seq, searchable(kind, &payload)],
+            )?;
+            events.push(Event {
+                seq,
+                ts_ms,
+                task_id: task_id.into(),
+                turn,
+                kind: kind.into(),
+                payload,
+            });
+        }
+        tx.commit()?;
+        Ok(events)
     }
 
     /// Removes every event of a task, on the user's request. `seq` keeps growing.
     pub fn delete_task(&self, task_id: &str) -> Result<(), JournalError> {
-        let mut connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        let mut connection = self.connection()?;
         let tx = connection.transaction()?;
         tx.execute(
             "DELETE FROM events_fts WHERE rowid IN (SELECT seq FROM events WHERE task_id = ?1)",
@@ -183,7 +441,7 @@ impl Journal {
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<Event>, JournalError> {
-        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        let connection = self.connection()?;
         let mut query = connection.prepare(
             "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
              WHERE task_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
@@ -197,9 +455,24 @@ impl Journal {
         self.events(task_id, 0, u32::MAX)
     }
 
+    /// A task's events whose kind matches a SQLite glob, in journal order.
+    pub fn task_events_matching(
+        &self,
+        task_id: &str,
+        kind: &str,
+    ) -> Result<Vec<Event>, JournalError> {
+        let connection = self.connection()?;
+        let mut query = connection.prepare(
+            "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+             WHERE task_id = ?1 AND kind GLOB ?2 ORDER BY seq",
+        )?;
+        let rows = query.query_map(params![task_id, kind], Self::row)?;
+        rows.map(|row| Self::decode(row?)).collect()
+    }
+
     /// Events of every task after `after_seq`, by `seq`: what to follow live.
     pub fn events_after(&self, after_seq: i64, limit: u32) -> Result<Vec<Event>, JournalError> {
-        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        let connection = self.connection()?;
         let mut query = connection.prepare(
             "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
              WHERE seq > ?1 ORDER BY seq LIMIT ?2",
@@ -210,7 +483,7 @@ impl Journal {
 
     /// Every event of every task recorded at or after `since_ms`, by `seq`.
     pub fn events_since(&self, since_ms: i64) -> Result<Vec<Event>, JournalError> {
-        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        let connection = self.connection()?;
         let mut query = connection.prepare(
             "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
              WHERE ts_ms >= ?1 ORDER BY seq",
@@ -221,7 +494,7 @@ impl Journal {
 
     /// Events of these kinds recorded at or after `since_ms`, by `seq`.
     pub fn kinds_since(&self, since_ms: i64, kinds: &[&str]) -> Result<Vec<Event>, JournalError> {
-        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        let connection = self.connection()?;
         let marks = vec!["?"; kinds.len()].join(", ");
         let mut query = connection.prepare(&format!(
             "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
@@ -236,7 +509,7 @@ impl Journal {
     /// The `limit` latest events of every task, newest first; with
     /// `before_seq`, only those older than it (paging back).
     pub fn recent(&self, limit: u32, before_seq: Option<i64>) -> Result<Vec<Event>, JournalError> {
-        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        let connection = self.connection()?;
         let mut query = connection.prepare(
             "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
              WHERE seq < ?1 ORDER BY seq DESC LIMIT ?2",
@@ -247,7 +520,7 @@ impl Journal {
 
     /// The `limit` latest events of one kind, newest first.
     pub fn latest_of_kind(&self, kind: &str, limit: u32) -> Result<Vec<Event>, JournalError> {
-        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        let connection = self.connection()?;
         let mut query = connection.prepare(
             "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
              WHERE kind = ?1 ORDER BY seq DESC LIMIT ?2",
@@ -258,7 +531,7 @@ impl Journal {
 
     /// FTS5 query syntax; the query is passed as a bound parameter.
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<Event>, JournalError> {
-        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT e.seq, e.ts_ms, e.task_id, e.turn, e.kind, e.payload
              FROM events_fts f JOIN events e ON e.seq = f.rowid
@@ -269,7 +542,7 @@ impl Journal {
     }
 
     pub fn last_seq(&self) -> Result<Option<i64>, JournalError> {
-        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
+        let connection = self.connection()?;
         Ok(connection
             .query_row("SELECT MAX(seq) FROM events", [], |r| {
                 r.get::<_, Option<i64>>(0)
@@ -307,6 +580,172 @@ type RawEvent = (i64, i64, String, Option<u32>, String, String);
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn keyed_turn_admission_is_atomic_across_journal_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let first = std::sync::Arc::new(Journal::open(&path).unwrap());
+        let second = std::sync::Arc::new(Journal::open(&path).unwrap());
+        first
+            .append("task", None, "task.created", json!({}))
+            .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [first.clone(), second.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(index, journal)| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    journal
+                        .append_idempotent_turn(
+                            "task",
+                            "keyhash",
+                            "requesthash",
+                            json!({"admissionId": format!("candidate-{index}")}),
+                        )
+                        .unwrap()
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|(_, created)| *created).count(), 1);
+        assert_eq!(results[0].0.seq, results[1].0.seq);
+        assert!(matches!(
+            first.append_idempotent_turn("task", "keyhash", "different", json!({})),
+            Err(JournalError::IdempotencyConflict)
+        ));
+        assert_eq!(first.task_events("task").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn plan_attempt_claim_is_atomic_across_journal_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let first = std::sync::Arc::new(Journal::open(&path).unwrap());
+        let second = std::sync::Arc::new(Journal::open(&path).unwrap());
+        assert!(matches!(
+            first.claim_plan_node("missing", 1, &"a".repeat(64), json!({})),
+            Err(JournalError::TaskMissing)
+        ));
+        assert!(matches!(
+            first.claim_plan_node("task", 1, "bad", Value::Null),
+            Err(JournalError::InvalidPlanIntent)
+        ));
+        first
+            .append("task", None, "task.created", json!({}))
+            .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [first.clone(), second]
+            .into_iter()
+            .map(|journal| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    journal
+                        .claim_plan_node(
+                            "task",
+                            1,
+                            &"a".repeat(64),
+                            json!({"plan":"p1","node":"a","attempt":1}),
+                        )
+                        .unwrap()
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|(_, created)| *created).count(), 1);
+        assert_eq!(results[0].0.seq, results[1].0.seq);
+        assert!(
+            first
+                .claim_plan_node("task", 1, &"b".repeat(64), json!({}))
+                .unwrap()
+                .1
+        );
+        drop(first);
+        let reopened = Journal::open(path).unwrap();
+        let (original, created) = reopened
+            .claim_plan_node("task", 2, &"a".repeat(64), json!({}))
+            .unwrap();
+        assert!(!created);
+        assert_eq!(original.seq, results[0].0.seq);
+    }
+
+    #[test]
+    fn schedule_lifecycle_is_deduplicated_across_connections_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let first = std::sync::Arc::new(Journal::open(&path).unwrap());
+        let second = std::sync::Arc::new(Journal::open(&path).unwrap());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [first.clone(), second]
+            .into_iter()
+            .map(|journal| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    journal
+                        .append_schedule_lifecycle(
+                            "schedule.admitted",
+                            &"a".repeat(64),
+                            json!({"schedule":"nightly","taskId":"desk-sched-nightly-1"}),
+                        )
+                        .unwrap()
+                })
+            })
+            .collect();
+        let events: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(events.iter().filter(|(_, created)| *created).count(), 1);
+        assert_eq!(events[0].0.seq, events[1].0.seq);
+        drop(first);
+        let reopened = Journal::open(path).unwrap();
+        assert!(
+            !reopened
+                .append_schedule_lifecycle(
+                    "schedule.admitted",
+                    &"a".repeat(64),
+                    json!({"schedule":"nightly","taskId":"desk-sched-nightly-1"})
+                )
+                .unwrap()
+                .1
+        );
+        assert!(
+            reopened
+                .append_schedule_lifecycle(
+                    "schedule.started",
+                    &"a".repeat(64),
+                    json!({"schedule":"nightly","taskId":"desk-sched-nightly-1"})
+                )
+                .unwrap()
+                .1
+        );
+        reopened
+            .append(
+                "",
+                None,
+                "schedule.finished",
+                json!({"schedule":"nightly", "taskId":"desk-sched-nightly-1"}),
+            )
+            .unwrap();
+        assert!(
+            !reopened
+                .append_schedule_lifecycle(
+                    "schedule.finished",
+                    &"a".repeat(64),
+                    json!({"schedule":"nightly", "taskId":"desk-sched-nightly-1"})
+                )
+                .unwrap()
+                .1
+        );
+        assert!(matches!(
+            reopened.append_schedule_lifecycle("other", &"a".repeat(64), json!({})),
+            Err(JournalError::InvalidScheduleEvent)
+        ));
+    }
 
     #[test]
     fn recent_and_latest_of_kind_read_newest_first() {
@@ -448,5 +887,24 @@ mod tests {
             Journal::open(&path),
             Err(JournalError::FutureSchema(9))
         ));
+    }
+
+    #[test]
+    fn close_releases_sqlite_and_refuses_all_further_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let journal = Journal::open(&path).unwrap();
+        journal.append("task", None, "test", json!({})).unwrap();
+        journal.close().unwrap();
+        journal.close().unwrap();
+        assert!(matches!(journal.last_seq(), Err(JournalError::Closed)));
+        assert!(matches!(
+            journal.append("task", None, "late", json!({})),
+            Err(JournalError::Closed)
+        ));
+        let renamed = dir.path().join("quarantine.sqlite3");
+        std::fs::rename(&path, &renamed).unwrap();
+        let reopened = Journal::open_query_only(renamed).unwrap();
+        assert_eq!(reopened.task_events("task").unwrap().len(), 1);
     }
 }

@@ -11,8 +11,11 @@ is gone and the kernel exits immediately.
 
 import _thread
 import ast
+import asyncio
 import base64
+import codecs
 import importlib.machinery
+import inspect
 import io
 import json
 import json as _json_module
@@ -20,6 +23,7 @@ import os
 import queue
 import signal
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -641,6 +645,67 @@ def _prepare_images(host):
     sys.meta_path.insert(0, _PyplotShow())
 
 
+def _say(self, text, *, final=False):
+    self.call("chat.say", text=text, final=final)
+
+
+class JobHandle:
+    def __init__(self, host, job_id):
+        self._host = host
+        self.id = job_id
+
+    def status(self):
+        return self._host.call("rlm.job_status", id=self.id)
+
+    def tail(self, lines=50):
+        return self._host.call("rlm.job_tail", id=self.id, lines=lines)
+
+    def cancel(self):
+        return self._host.call("rlm.job_cancel", id=self.id)
+
+    def __repr__(self):
+        return f"JobHandle({self.id!r})"
+
+
+def _start_job(self, argv, *, timeout=600):
+    if not isinstance(argv, (list, tuple)):
+        raise TypeError("argv must be a list or tuple of arguments")
+    result = self.call("rlm.job_start", argv=list(argv), timeout=timeout)
+    return JobHandle(self, result["id"])
+
+
+def _job(self, job_id):
+    return JobHandle(self, job_id)
+
+
+def _run_job(encoded):
+    env = dict(os.environ, ESCAPE_JOB_SCRATCH=os.environ["HOME"])
+    proc = subprocess.Popen(json.loads(encoded), env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    decode = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    with proc.stdout:
+        while chunk := proc.stdout.read1(8192):
+            sys.stdout.write(decode.decode(chunk))
+            sys.stdout.flush()
+        sys.stdout.write(decode.decode(b"", final=True))
+    return proc.wait()
+
+
+class SavedState:
+    def __init__(self, host):
+        self._host = host
+
+    def save(self, name, value):
+        return self._host.call("rlm.state_save", name=name, value=value)
+
+    def load(self, name):
+        return self._host.call("rlm.state_load", name=name)
+
+
+def _llm_query(self, prompt, *, context=None, agent=None):
+    return self.call("rlm.llm_query", prompt=prompt, context=context, agent=agent)
+
+
 def _short_repr(value):
     try:
         text = repr(value)
@@ -673,10 +738,65 @@ def _execute(code, namespace):
     return _short_repr(value)
 
 
-def _execute_cell(code, namespace):
+async def _evaluate_async(code, namespace):
+    tree = ast.parse(code, CELL, "exec")
+    last = None
+    if tree.body and isinstance(tree.body[-1], ast.Expr):
+        last = ast.Expression(tree.body.pop().value)
+    flags = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
+    body = compile(tree, CELL, "exec", flags)
+    pending = eval(body, namespace)
+    if body.co_flags & inspect.CO_COROUTINE:
+        await pending
+    if last is None:
+        return None
+    expression = compile(last, CELL, "eval", flags)
+    value = eval(expression, namespace)
+    if expression.co_flags & inspect.CO_COROUTINE:
+        value = await value
+    if value is not None:
+        namespace["_"] = value
+        return _short_repr(value)
+    return None
+
+
+async def _cancel_cell_tasks():
+    owner = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 0.5
+    while pending := asyncio.all_tasks() - {owner}:
+        for task in pending:
+            task.cancel()
+        done, pending = await asyncio.wait(pending, timeout=max(0, deadline - loop.time()))
+        for task in done:
+            if not task.cancelled():
+                task.exception()
+        if pending or loop.time() >= deadline and asyncio.all_tasks() - {owner}:
+            break
+    else:
+        await loop.shutdown_asyncgens()
+        return
+    # No later cell may observe code still running from the previous one.
+    # The Rust supervisor observes EOF and kills the process group on Unix.
+    os._exit(3)
+
+
+def _execute_async(code, namespace):
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(_evaluate_async(code, namespace))
+    finally:
+        try:
+            loop.run_until_complete(_cancel_cell_tasks())
+        finally:
+            loop.close()
+
+
+def _execute_cell(code, namespace, asynchronous):
     """The cell, then the figures it left open, even when it failed; not when interrupted."""
     try:
-        value = _execute(code, namespace)
+        execute = _execute_async if asynchronous else _execute
+        value = execute(code, namespace)
     except KeyboardInterrupt:
         raise
     except BaseException:
@@ -686,7 +806,7 @@ def _execute_cell(code, namespace):
     return value
 
 
-def _run(message, namespace):
+def _run(message, namespace, asynchronous):
     exec_id = message["id"]
     started = time.monotonic()
     status, value, error = "ok", None, None
@@ -694,7 +814,7 @@ def _run(message, namespace):
         with _state_lock:
             _state.update(exec_id=exec_id, interrupt=None, output_bytes=0, truncated=False)
         try:
-            value = _execute_cell(message.get("code", ""), namespace)
+            value = _execute_cell(message.get("code", ""), namespace, asynchronous)
         finally:
             with _state_lock:
                 # The cell's code is over: a pending interrupt is no longer sent nor raised.
@@ -795,11 +915,23 @@ def main():
     # container the environment is cleared, so there is none.
     extra = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
     sys.path[1:1] = [entry for entry in extra if entry not in sys.path]
-    if "service" in (init.get("helpers") or ()):
+    helpers = init.get("helpers") or ()
+    if "service" in helpers:
         Host.service = _service
     host = Host()
+    if "say" in helpers:
+        Host.say = _say
+    if "rlm" in helpers:
+        Host.llm_query = _llm_query
+    if "rlm_jobs" in helpers:
+        Host.start_job = _start_job
+        Host.job = _job
+    if "rlm_state" in helpers:
+        host.state = SavedState(host)
     _prepare_images(host)
     namespace = {"__name__": "__main__", "escape": host, "HostError": HostError}
+    if "job_runner" in helpers:
+        namespace["_escape_run_job"] = _run_job
     sys.stdout = _Output("stdout")
     sys.stderr = _Output("stderr")
     execs = queue.Queue()
@@ -841,7 +973,7 @@ def main():
             message = execs.get()
         except KeyboardInterrupt:
             continue
-        send(_run(message, namespace))
+        send(_run(message, namespace, "rlm" in helpers))
 
 
 if __name__ == "__main__":

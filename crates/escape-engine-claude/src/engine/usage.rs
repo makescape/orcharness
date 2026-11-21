@@ -37,6 +37,17 @@ pub(super) fn request_tokens(message: &Value) -> Option<TokenUsage> {
     })
 }
 
+/// The output Claude Code has announced so far for one API request: its id, its model and
+/// the largest `output_tokens` among the request's content blocks. A lower bound, used only
+/// when the turn is stopped before its result. `None` for a made-up message (`<synthetic>`).
+pub(super) fn request_output(message: &Value) -> Option<(String, String, u64)> {
+    let inner = &message["message"];
+    let model = inner["model"].as_str().filter(|m| *m != "<synthetic>")?;
+    let id = inner["id"].as_str()?;
+    let output = inner.get("usage")?["output_tokens"].as_u64()?;
+    Some((id.to_owned(), model.to_owned(), output))
+}
+
 /// The turn's tokens once its result came: the requests seen, per model, and what
 /// the result counts beyond them (the output, a request never seen) for `model`,
 /// the model of the turn.

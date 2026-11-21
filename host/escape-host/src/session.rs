@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
+pub(crate) mod queue;
 mod review;
 
 /// What the folder of a task came back to, or why it did not.
@@ -27,11 +28,18 @@ pub type Restored = Result<CheckpointRestored, String>;
 pub type Rebase = Result<Rebased, String>;
 
 enum Command {
-    Turn(Turn),
+    Turn(Turn, bool, Option<String>),
+    /// Reconcile automatic plans on the owning thread without waking the model.
+    AdvancePlan,
     /// Back to a checkpoint between two turns: the thread owns the task (DEV-ESC-81).
     Restore(String, Sender<Restored>),
     /// Replayed on the project's current commit between two turns (`changes.rebase`).
     Rebase(bool, Sender<Rebase>),
+    #[cfg(feature = "orchestration")]
+    Assembly(
+        crate::assembly::AssemblyAction,
+        Sender<Result<serde_json::Value, String>>,
+    ),
     Close,
 }
 
@@ -67,10 +75,12 @@ pub struct Spec {
     pub permission_mode: PermissionMode,
     /// For [`Origin::Worker`]: its task.
     pub worker: Option<Worker>,
+    pub system: Option<escape_core::harness::systems::BoundSystem>,
     /// Where its workers run, when the window turned them on (mode dev `workers`): the
     /// engine then gets `spawn_task`, `wait` and `result`, unless the task cannot have
     /// any (no worktree, or a worker itself).
     pub workers: Option<Arc<HostWorkers>>,
+    pub(crate) postman: Option<Arc<crate::mail::Postman>>,
     /// The engines' programs being updated: a restart of this one waits for its own.
     pub updates: Arc<crate::maintenance::Updates>,
 }
@@ -108,9 +118,76 @@ struct Shared {
     /// Tells the running turn that the user interrupted, or ends it.
     turn_control: Mutex<Option<escape_core::harness::TurnControl>>,
     hub: Arc<Hub>,
+    admission: Mutex<Admission>,
+}
+
+#[derive(Default)]
+struct Admission {
+    queued: usize,
+    mail_queued: bool,
+    closing: bool,
+    enabled: bool,
+    rlm_enabled: bool,
+    plans_enabled: bool,
+    plan_queued: bool,
+    plan_resumed: bool,
 }
 
 impl Shared {
+    /// A worker's task exists before its thread: its controls are installed now, so a
+    /// stop that comes before the thread reaches its engine still holds (DEV-ESC-116).
+    /// Other tasks get theirs once opened.
+    fn new(view: TaskView, hub: Arc<Hub>, worker: Option<&Task>) -> Self {
+        Self {
+            view: Mutex::new(view),
+            interrupter: Mutex::default(),
+            agents_stop: Mutex::new(worker.map(Task::agents_stop)),
+            turn_control: Mutex::new(worker.map(Task::turn_control)),
+            hub,
+            admission: Mutex::default(),
+        }
+    }
+
+    fn take_turn(&self, harness: &Harness, task_id: &str, mail: bool) -> bool {
+        {
+            let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+            admission.queued = admission.queued.saturating_sub(1);
+            if mail {
+                admission.mail_queued = false;
+            }
+            if admission.closing {
+                return false;
+            }
+            if mail && harness.rlm_enabled() && admission.queued > 0 {
+                // A queued human turn can consume the completion without another inference.
+                return false;
+            }
+        }
+        if mail {
+            match harness.admit_mail_turn(task_id) {
+                Ok(true) => {}
+                allowed => {
+                    self.end_turn(allowed.err().map(|e| e.to_string()));
+                    return false;
+                }
+            }
+        }
+        self.set(TaskState::Running, None);
+        true
+    }
+
+    fn end_turn(&self, error: Option<String>) {
+        let admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        self.set(
+            if admission.queued == 0 {
+                TaskState::Idle
+            } else {
+                TaskState::Running
+            },
+            error,
+        );
+    }
+
     fn view(&self) -> MutexGuard<'_, TaskView> {
         self.view.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -133,69 +210,310 @@ impl Shared {
 pub struct Session {
     commands: Sender<Command>,
     shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    queue: Option<queue::Queue>,
+    pub(crate) system_id: Option<String>,
+    pub(crate) coordinator_id: Option<String>,
+    pub(crate) coordinator_repo: Option<PathBuf>,
 }
 
 impl Session {
+    #[cfg(all(test, not(windows), not(feature = "server")))]
+    pub(crate) fn reset_fixture(data: PathBuf, task_id: &str, wait: Option<Receiver<()>>) -> Self {
+        let view = TaskView {
+            task_id: task_id.into(),
+            repo: data.display().to_string(),
+            engine: "codex",
+            account: None,
+            instance: "codex".into(),
+            isolation: engines::Isolation::Kernel,
+            state: TaskState::Running,
+            error: None,
+        };
+        let shared = Arc::new(Shared::new(view, Arc::default(), None));
+        let worker = Arc::clone(&shared);
+        let (commands, inbox) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            while let Ok(command) = inbox.recv() {
+                if matches!(command, Command::Close) {
+                    break;
+                }
+            }
+            if let Some(wait) = wait {
+                wait.recv().unwrap();
+            }
+            assert!(data.exists(), "data moved before the session joined");
+            worker.set(TaskState::Closed, None);
+        });
+        Self {
+            commands,
+            shared,
+            thread: Some(thread),
+            queue: None,
+            system_id: None,
+            coordinator_id: None,
+            coordinator_repo: None,
+        }
+    }
+
     pub fn spawn(
+        harness: Arc<Harness>,
+        hub: Arc<Hub>,
+        spec: Spec,
+        first: Turn,
+    ) -> Result<Self, String> {
+        Self::spawn_keyed(harness, hub, spec, first, None)
+    }
+
+    pub(crate) fn spawn_keyed(
         harness: Arc<Harness>,
         hub: Arc<Hub>,
         mut spec: Spec,
         first: Turn,
+        identity: Option<&crate::attachments::RequestIdentity>,
     ) -> Result<Self, String> {
         if let Some(options) = &first.runtime {
             spec.flags = spec.flags.with_runtime(options);
         }
-        let shared = Arc::new(Shared {
-            view: Mutex::new(TaskView {
-                task_id: spec.task_id.clone(),
-                repo: spec.repo.display().to_string(),
-                engine: spec.engine.id(),
-                account: spec.journaled_account(),
-                instance: spec.instance().to_string(),
-                isolation: spec.engine.isolation(),
-                state: TaskState::Starting,
-                error: None,
-            }),
-            interrupter: Mutex::default(),
-            agents_stop: Mutex::default(),
-            turn_control: Mutex::default(),
-            hub,
+        let view = TaskView {
+            task_id: spec.task_id.clone(),
+            repo: spec.repo.display().to_string(),
+            engine: spec.engine.id(),
+            account: spec.journaled_account(),
+            instance: spec.instance().to_string(),
+            isolation: spec.engine.isolation(),
+            state: TaskState::Starting,
+            error: None,
+        };
+        let response = serde_json::to_value(&view).map_err(|error| error.to_string())?;
+        let worker = spec.worker.as_ref().map(|w| &w.task);
+        let coordinator_id = match spec.origin {
+            Origin::Worker => worker.and_then(Task::coordinator).map(str::to_owned),
+            Origin::Reopen => harness
+                .journal()
+                .task_events(&spec.task_id)
+                .map_err(|error| error.to_string())?
+                .iter()
+                .find(|event| event.kind == "task.created")
+                .and_then(|event| {
+                    event.payload["worker"]["coordinator"]
+                        .as_str()
+                        .map(str::to_owned)
+                }),
+            Origin::New => None,
+        };
+        let coordinator_repo = match &coordinator_id {
+            Some(id) => harness
+                .journal()
+                .task_events(id)
+                .map_err(|error| error.to_string())?
+                .iter()
+                .find(|event| event.kind == "task.created")
+                .and_then(|event| event.payload["repo"].as_str().map(PathBuf::from)),
+            None => None,
+        };
+        let system_id = match spec.origin {
+            Origin::New => spec
+                .system
+                .as_ref()
+                .map(|system| system.binding().id.clone()),
+            Origin::Worker => worker
+                .and_then(Task::system_binding)
+                .map(|system| system.id.clone()),
+            Origin::Reopen => harness
+                .task_system_binding(&spec.task_id)
+                .map_err(|error| error.to_string())?
+                .map(|system| system.id),
+        };
+        let shared = Arc::new(Shared::new(view, hub, worker));
+        {
+            let mut admission = shared.admission.lock().unwrap_or_else(|p| p.into_inner());
+            admission.enabled =
+                harness.mail_enabled() || harness.wake_enabled() || harness.rlm_enabled();
+            admission.rlm_enabled = harness.rlm_enabled();
+            admission.plans_enabled = harness.plan_auto_advance_enabled() && spec.workers.is_some();
+            admission.queued = 1;
+        }
+        let queue = Some(queue::Queue {
+            harness: Arc::clone(&harness),
+            dir: spec.data_dir.clone(),
         });
+        let initial = match (&queue, spec.origin) {
+            (Some(queue), Origin::Reopen) if identity.is_some() => queue
+                .reopen_keyed(&spec.task_id, first, identity.expect("checked"), &response)?
+                .into_iter()
+                .map(|(turn, id)| (turn, Some(id)))
+                .collect(),
+            (Some(queue), Origin::Reopen)
+                if harness.mail_enabled() || harness.wake_enabled() || harness.rlm_enabled() =>
+            {
+                queue
+                    .reopen(&spec.task_id, first)?
+                    .into_iter()
+                    .map(|(turn, id)| (turn, Some(id)))
+                    .collect()
+            }
+            (Some(queue), Origin::Reopen) => {
+                let mut pending: Vec<_> = queue
+                    .recover(&spec.task_id)?
+                    .into_iter()
+                    .map(|(turn, id)| (turn, Some(id)))
+                    .collect();
+                pending.push((first, None));
+                pending
+            }
+            _ => vec![(first, None)],
+        };
         let (commands, inbox) = mpsc::channel();
-        commands
-            .send(Command::Turn(first))
-            .map_err(|e| e.to_string())?;
+        shared
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .queued = initial.len();
+        if spec.origin == Origin::Reopen
+            && spec.workers.is_some()
+            && harness.plan_auto_advance_enabled()
+            && initial
+                .iter()
+                .all(|(turn, _)| turn.permission_mode.is_none() && turn.model.is_none())
+        {
+            shared
+                .admission
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .plan_queued = true;
+            commands
+                .send(Command::AdvancePlan)
+                .map_err(|e| e.to_string())?;
+        }
+        for (turn, id) in initial {
+            commands
+                .send(Command::Turn(turn, false, id))
+                .map_err(|e| e.to_string())?;
+        }
         let worker = Arc::clone(&shared);
-        std::thread::Builder::new()
+        let task_id = spec.task_id.clone();
+        let plan_postman = spec
+            .postman
+            .clone()
+            .filter(|_| harness.plan_auto_advance_enabled());
+        let thread = std::thread::Builder::new()
             .name(format!("escape-task-{}", spec.task_id))
             .spawn(move || {
                 guarded(&worker, || run(&harness, &worker, spec, inbox));
+                if worker.view().state == TaskState::Failed {
+                    if let Err(error) = harness.journal().append(
+                        &task_id,
+                        None,
+                        "session.start_failed",
+                        serde_json::json!({}),
+                    ) {
+                        eprintln!("[escape] échec de démarrage non journalisé : {error}");
+                    }
+                }
+                if let Some(postman) = plan_postman {
+                    match harness.mail_coordinator(&task_id) {
+                        Ok(Some(coordinator)) => postman.queue_plan(&coordinator, false),
+                        Ok(None) => {}
+                        Err(error) => eprintln!("[escape] plan de {task_id} : {error}"),
+                    }
+                }
             })
             .map_err(|e| format!("tâche non démarrée : {e}"))?;
-        Ok(Self { commands, shared })
+        Ok(Self {
+            commands,
+            shared,
+            thread: Some(thread),
+            queue,
+            system_id,
+            coordinator_id,
+            coordinator_repo,
+        })
     }
 
     pub fn view(&self) -> TaskView {
         self.shared.view().clone()
     }
 
-    /// One turn at a time: a consigne sent while the task works is refused.
+    /// Human and automatic turns share this admission lock. With mail disabled,
+    /// the old refusal while running is preserved.
     pub fn send(&self, turn: Turn) -> Result<(), String> {
-        {
-            let mut view = self.shared.view();
-            if view.state != TaskState::Idle {
-                return Err(match view.state {
-                    TaskState::Failed | TaskState::Closed => "la tâche est terminée".into(),
-                    _ => "la tâche travaille déjà".into(),
-                });
+        self.enqueue(turn, false, None)
+    }
+
+    pub(crate) fn send_keyed(
+        &self,
+        turn: Turn,
+        identity: &crate::attachments::RequestIdentity,
+    ) -> Result<(), String> {
+        self.enqueue(turn, false, Some(identity))
+    }
+
+    pub(crate) fn deliver(&self) -> Result<(), String> {
+        self.enqueue(Turn::mail(), true, None)
+    }
+
+    fn enqueue(
+        &self,
+        turn: Turn,
+        mail: bool,
+        identity: Option<&crate::attachments::RequestIdentity>,
+    ) -> Result<(), String> {
+        let mut admission = self
+            .shared
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut view = self.shared.view();
+        if let Some(identity) = identity {
+            let queue = self.queue.as_ref().ok_or("file durable indisponible")?;
+            if queue.lookup(&view.task_id, identity)?.is_some() {
+                return Ok(());
             }
-            // Marked before the thread picks it up, so a second send is refused.
-            view.state = TaskState::Running;
-            view.error = None;
         }
+        if admission.closing || matches!(view.state, TaskState::Failed | TaskState::Closed) {
+            return Err("la tâche est terminée".into());
+        }
+        if mail {
+            if !admission.enabled || admission.mail_queued || view.state != TaskState::Idle {
+                return Ok(());
+            }
+        } else if !admission.enabled && view.state != TaskState::Idle {
+            return Err("la tâche travaille déjà".into());
+        }
+        let id = if !mail && (admission.enabled || identity.is_some()) {
+            let queue = self.queue.as_ref().ok_or("file durable indisponible")?;
+            let (id, created) = queue.accept_keyed(&view.task_id, &turn, identity, None)?;
+            if !created {
+                return Ok(());
+            }
+            Some(id)
+        } else {
+            None
+        };
         self.commands
-            .send(Command::Turn(turn))
-            .map_err(|_| "la tâche est terminée".to_string())
+            .send(Command::Turn(turn, mail, id))
+            .map_err(|_| "la tâche est terminée".to_string())?;
+        admission.queued += 1;
+        admission.mail_queued |= mail;
+        view.state = TaskState::Running;
+        view.error = None;
+        Ok(())
+    }
+
+    pub(crate) fn advance_plan(&self, resumed: bool) {
+        let mut admission = self
+            .shared
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !admission.plans_enabled || admission.closing {
+            return;
+        }
+        admission.plan_resumed |= resumed;
+        if !admission.plan_queued && self.commands.send(Command::AdvancePlan).is_ok() {
+            admission.plan_queued = true;
+        }
     }
 
     /// Stops the running cell and sub-agents, if any. The engine's turn itself goes on,
@@ -229,6 +547,22 @@ impl Session {
         }
     }
 
+    /// Rechecked under the host's sessions lock immediately before an
+    /// automatic worker can enter the host.
+    pub(crate) fn blocks_plan_admission(&self) -> bool {
+        let closing = self
+            .shared
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .closing;
+        closing
+            || self
+                .turn_control()
+                .as_ref()
+                .is_some_and(|control| control.blocks_admission())
+    }
+
     fn turn_control(&self) -> MutexGuard<'_, Option<escape_core::harness::TurnControl>> {
         self.shared
             .turn_control
@@ -247,6 +581,22 @@ impl Session {
     }
 
     pub fn close(&self) {
+        let mut admission = self
+            .shared
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if admission.enabled || admission.plans_enabled {
+            admission.closing = true;
+        }
+        let stop_admission = admission.plans_enabled || admission.rlm_enabled;
+        drop(admission);
+        if stop_admission {
+            if let Some(control) = &*self.turn_control() {
+                control.stop("la session a été fermée");
+                control.interrupt();
+            }
+        }
         let _ = self.commands.send(Command::Close);
     }
 
@@ -270,12 +620,41 @@ impl Session {
         Ok(answered)
     }
 
+    #[cfg(feature = "orchestration")]
+    pub(crate) fn assembly(
+        &self,
+        action: crate::assembly::AssemblyAction,
+    ) -> Result<Receiver<Result<serde_json::Value, String>>, String> {
+        let (answer, answered) = mpsc::channel();
+        self.commands
+            .send(Command::Assembly(action, answer))
+            .map_err(|_| "la tâche est terminée".to_owned())?;
+        Ok(answered)
+    }
+
     /// The thread of the task is over: nothing of it runs or writes any more.
     pub fn stopped(&self) -> bool {
         matches!(
             self.shared.view().state,
             TaskState::Closed | TaskState::Failed
         )
+    }
+
+    /// Unlike a projected Closed status, a joined thread cannot write any more.
+    pub(crate) fn join_if_finished(&mut self) -> Result<bool, String> {
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+        {
+            return Ok(false);
+        }
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| format!("session {} : arrêt en échec", self.view().task_id))?;
+        }
+        Ok(true)
     }
 }
 
@@ -338,15 +717,22 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
     let mut worker_notes = None;
     let opened = match spec.origin {
         Origin::New if spec.placement == Placement::Folder => harness
-            .create_task_in_folder_as(&spec.repo, &spec.task_id, spec.permission_mode, identity)
+            .create_folder_with_system(
+                &spec.repo,
+                &spec.task_id,
+                spec.permission_mode,
+                identity,
+                spec.system.take(),
+            )
             .map(|task| (task, None)),
         Origin::New => harness
-            .create_task_as(
+            .create_task_with_system(
                 &spec.repo,
                 &spec.task_id,
                 "HEAD",
                 spec.permission_mode,
                 identity,
+                spec.system.take(),
             )
             .map(|task| (task, None)),
         // The engine starts a new conversation: the recap tells it what came before.
@@ -453,10 +839,81 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
             return shared.set(state_after_engine_failure(spec.origin), Some(error));
         }
     };
+    if let Err(error) = harness.journal().append(
+        &task.id,
+        None,
+        "session.engine_ready",
+        serde_json::json!({}),
+    ) {
+        drop(engine);
+        let _ = harness.close_task(task);
+        return shared.set(
+            state_after_engine_failure(spec.origin),
+            Some(error.to_string()),
+        );
+    }
     // The window closing ends the channel: the task closes like on `Close`.
+    let mut admission_error = None;
     loop {
-        let mut turn = match inbox.recv() {
-            Ok(Command::Turn(turn)) => turn,
+        match harness.collect_rlm_jobs(&mut task) {
+            Ok(true) => {
+                if let Some(postman) = &spec.postman {
+                    postman.notify(&task.id);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                admission_error = Some(error.to_string());
+                break;
+            }
+        }
+        let command = if task.has_rlm_jobs() {
+            match inbox.recv_timeout(std::time::Duration::from_millis(200)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(command) => Ok(command),
+            }
+        } else {
+            inbox.recv()
+        };
+        let (mut turn, mail, admission_id) = match command {
+            Ok(Command::Turn(turn, mail, id)) => (turn, mail, id),
+            Ok(Command::AdvancePlan) => {
+                let mut admission = shared.admission.lock().unwrap_or_else(|p| p.into_inner());
+                admission.plan_queued = false;
+                let resumed = std::mem::take(&mut admission.plan_resumed);
+                let allowed = !admission.closing;
+                drop(admission);
+                #[cfg(feature = "orchestration")]
+                if allowed {
+                    let machine = crate::reset::gate::machine(&spec.data_dir);
+                    loop {
+                        match machine.enter() {
+                            Ok(_work) => {
+                                let result = if resumed {
+                                    harness.resume_automatic_plans(&task)
+                                } else {
+                                    harness.advance_automatic_plans(&task)
+                                };
+                                if let Err(error) = result {
+                                    eprintln!("[escape] plan de {} : {error}", task.id);
+                                }
+                                break;
+                            }
+                            Err(error) if error == crate::reset::gate::UPDATING => {
+                                let Some(postman) = &spec.postman else { break };
+                                if postman.defer_plan(&task.id, resumed) {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                #[cfg(not(feature = "orchestration"))]
+                let _ = (resumed, allowed);
+                continue;
+            }
             // Between two turns, here or nowhere: the task is this thread's. The kernel
             // stops, and the engine reads why with its next message.
             Ok(Command::Restore(checkpoint, answer)) => {
@@ -473,9 +930,17 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
                 let _ = answer.send(rebased);
                 continue;
             }
+            #[cfg(feature = "orchestration")]
+            Ok(Command::Assembly(action, answer)) => {
+                let result = crate::assembly::execute(harness, &mut task, action);
+                let _ = answer.send(result);
+                continue;
+            }
             Ok(Command::Close) | Err(_) => break,
         };
-        shared.set(TaskState::Running, None);
+        if !shared.take_turn(harness, &task.id, mail) {
+            continue;
+        }
         let moved = match turn.permission_mode.take() {
             Some(mode) => harness.set_mode(&mut task, mode).map_err(|e| e.to_string()),
             None => Ok(()),
@@ -497,7 +962,16 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
             .and_then(|()| match turn.model.take() {
                 // Kept by the task too: its workers and sub-agents on this engine
                 // run on the same model and effort unless they name another.
-                Some(choice) => engine.set_model(&choice).map(|()| task.set_model(&choice)),
+                Some(choice) => {
+                    engine.set_model(&choice)?;
+                    task.set_model(&choice);
+                    if harness.mail_enabled() || harness.wake_enabled() || harness.plan_auto_advance_enabled() {
+                        harness.journal().append(&task.id, None, "task.model_selected",
+                            serde_json::json!({"engine": spec.engine.id(), "model": choice.model, "effort": choice.effort, "fast": choice.fast}))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                },
                 None => Ok(()),
             });
         // The journal already holds `turn.failed`; the task stays usable.
@@ -505,7 +979,7 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
             Ok(prompt) => {
                 let ran = engine.ready(harness, &mut task).and_then(|ready| {
                     harness
-                        .run_turn(&mut task, &prompt, ready)
+                        .run_admitted_turn(&mut task, &prompt, ready, admission_id.as_deref())
                         .map_err(|e| e.to_string())
                 });
                 ran.err()
@@ -513,16 +987,50 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
             }
             Err(error) => Some(error),
         };
-        shared.set(TaskState::Idle, error);
+        let error = match (admission_id.as_deref(), error) {
+            (Some(id), Some(error)) => match harness.fail_queued_turn(&task.id, id, &error) {
+                Ok(()) => Some(error),
+                Err(journal) => {
+                    // Continuing would allow an unresolved failed admission to replay.
+                    admission_error = Some(format!("{error} ; {journal}"));
+                    break;
+                }
+            },
+            (_, error) => error,
+        };
+        let failed = error.is_some();
+        shared.end_turn(error);
+        if let Some(postman) = &spec.postman {
+            postman.turn_ended(&task.id, task.coordinator(), failed);
+        }
     }
     drop(engine);
     let error = harness.close_task(task).err().map(|e| e.to_string());
+    let error = admission_error.or(error);
     *shared.interrupter.lock().unwrap_or_else(|p| p.into_inner()) = None;
     shared.set(TaskState::Closed, error);
 }
 
+#[cfg(all(test, feature = "orchestration"))]
+mod mail_tests;
+
 #[cfg(test)]
 mod tests {
+    #[cfg(all(not(windows), not(feature = "server")))]
+    #[test]
+    fn closing_an_automatic_coordinator_blocks_worker_admission_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = super::Session::reset_fixture(dir.path().into(), "coordinator", None);
+        session.shared.admission.lock().unwrap().plans_enabled = true;
+        assert!(!session.blocks_plan_admission());
+        session.close();
+        assert!(session.blocks_plan_admission());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !session.join_if_finished().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
     use super::*;
 
     #[test]
@@ -558,11 +1066,91 @@ mod tests {
             agents_stop: Mutex::default(),
             turn_control: Mutex::default(),
             hub: Arc::new(Hub::default()),
+            admission: Mutex::default(),
         };
         guarded(&shared, || panic!("boom"));
         let view = shared.view().clone();
         assert_eq!(view.state, TaskState::Failed);
         assert!(view.error.unwrap().contains("boom"));
+    }
+
+    /// DEV-ESC-116: a worker stopped by its coordinator before its session's thread got
+    /// to its engine (the stop comes right after `Session::spawn`) runs nothing of its
+    /// first turn; a session without those early controls would run it whole.
+    #[test]
+    fn a_worker_stopped_before_its_thread_starts_runs_nothing() {
+        if escape_kernel::find_python().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        ] {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+        let harness = Harness::open(
+            escape_core::HarnessConfig::new(dir.path().join("data")),
+            Arc::new(escape_core::permissions::StaticApprover(
+                escape_core::permissions::Decision::Allow,
+            )),
+            Arc::new(escape_core::NullSink),
+        )
+        .unwrap();
+        let view = |id: &str| TaskView {
+            task_id: id.into(),
+            repo: repo.display().to_string(),
+            engine: "codex",
+            account: None,
+            instance: "codex".into(),
+            isolation: engines::Isolation::Kernel,
+            state: TaskState::Starting,
+            error: None,
+        };
+        let write = |file: &str| {
+            escape_core::engine::ScriptedEngine::from_cells(&[&format!(
+                "open({file:?}, 'w').write('x')"
+            )])
+        };
+        for (id, early) in [("early-w1", true), ("late-w1", false)] {
+            let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+            let worker = early.then_some(&task);
+            let shared = Shared::new(view(id), Arc::new(Hub::default()), worker);
+            let session = Session {
+                thread: None,
+                commands: mpsc::channel().0,
+                shared: Arc::new(shared),
+                queue: None,
+                system_id: None,
+                coordinator_id: None,
+                coordinator_repo: None,
+            };
+            session.stop_turn("la session qui a lancé ce travailleur a été arrêtée");
+            let _ = harness.run_turn(&mut task, "Écris", &mut write("written.txt"));
+            let written = task.worktree.path.join("written.txt").exists();
+            assert_eq!(written, !early, "{id}");
+            harness.close_task(task).unwrap();
+        }
     }
 
     #[test]

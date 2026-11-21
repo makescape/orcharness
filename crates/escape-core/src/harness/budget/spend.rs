@@ -143,7 +143,9 @@ impl Spend {
 
     /// The engine's report of the turn so far: what it adds since its last one.
     pub fn report(&mut self, report: &[TokenUsage]) -> Vec<TokenUsage> {
-        self.measured = true;
+        // An empty provider report contains no measurement, unlike an
+        // explicit zero-valued usage record.
+        self.measured |= !report.is_empty();
         let added = report
             .iter()
             .map(|now| {
@@ -287,6 +289,15 @@ mod tests {
             tokens: Some(n),
             usd: None,
         }
+    }
+
+    #[test]
+    fn an_empty_report_is_not_a_measurement_but_an_explicit_zero_is() {
+        let mut spend = Spend::new(Budget::default());
+        assert!(spend.report(&[]).is_empty());
+        assert!(!spend.measured());
+        assert!(spend.report(&[usage(Some("model"), 0, 0)]).is_empty());
+        assert!(spend.measured());
     }
 
     #[test]

@@ -3,11 +3,12 @@ use super::server::Server;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, LazyLock, Mutex, Weak,
     },
+    time::{Duration, Instant},
 };
 struct Link {
     session: String,
@@ -17,9 +18,14 @@ struct Link {
     inbox: Option<String>,
     forms: HashMap<String, Value>,
 }
-static LINKS: LazyLock<Mutex<HashMap<String, Link>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-fn key(data: &Path, task: &str) -> String {
-    format!("{}|{task}", data.display())
+type LinkKey = (PathBuf, String);
+static LINKS: LazyLock<Mutex<HashMap<LinkKey, Link>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+fn key(data: &Path, task: &str) -> LinkKey {
+    (
+        escape_platform::canonicalize(data).unwrap_or_else(|_| data.to_owned()),
+        task.to_owned(),
+    )
 }
 pub fn bind(
     data: &Path,
@@ -171,17 +177,10 @@ pub fn interrupt(data: &Path, task: &str) -> Result<bool, String> {
             })
     };
     if let Some((server, session, inbox, stop)) = target {
-        if let Some(id) = inbox {
-            server.call(
-                reqwest::Method::DELETE,
-                &format!("/api/session/{session}/inbox/{id}"),
-                None,
-            )?;
-        }
-        server.call(
-            reqwest::Method::POST,
-            &format!("/api/session/{session}/interrupt"),
-            Some(json!({})),
+        server.stop_session(
+            &session,
+            inbox.as_deref(),
+            Instant::now() + Duration::from_secs(20),
         )?;
         stop.store(true, Ordering::Release);
         Ok(true)

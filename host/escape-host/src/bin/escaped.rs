@@ -8,7 +8,21 @@
 fn main() {
     // Children of the daemon are started through it, as from the app.
     escape_sandbox::run_launcher_if_asked();
-    if let Err(error) = escape_host::daemon::local::run(std::env::args_os().skip(1)) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|a| a == escape_host::daemon::local::RESET_ARG)
+    {
+        match escape_host::daemon::local::factory_reset_command(&args[1..]) {
+            Ok(answer) => println!("{answer}"),
+            Err(error) => {
+                eprintln!("escaped : {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Err(error) = escape_host::daemon::local::run(args) {
         eprintln!("escaped : {error}");
         std::process::exit(1);
     }

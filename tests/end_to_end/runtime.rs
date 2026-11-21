@@ -18,6 +18,10 @@ struct Runtime {
     review_write: bool,
     /// Cells the reviewer runs before its report.
     review_cells: Vec<String>,
+    /// The reviewer goes on after a refused cell, as a model does, instead of stopping.
+    review_persists: bool,
+    /// The reviewer's first answer is cut by an API error the session survives.
+    review_cut_once: bool,
 }
 impl Runtime {
     fn new(review: &str, cells: &[&str]) -> Self {
@@ -29,6 +33,8 @@ impl Runtime {
             drop_result: false,
             review_write: false,
             review_cells: Vec::new(),
+            review_persists: false,
+            review_cut_once: false,
         }
     }
 }
@@ -79,7 +85,58 @@ impl Engine for Runtime {
             });
         }
         steps.push(EngineStep::Say { text: report });
+        if self.review_cut_once {
+            return Ok(Box::new(CutOnce {
+                steps: steps.into(),
+                cut: false,
+                prompts: Arc::clone(&self.calls),
+            }));
+        }
+        if self.review_persists {
+            return Ok(Box::new(Persistent(steps.into())));
+        }
         Ok(Box::new(ScriptedEngine::new(steps)))
+    }
+}
+
+/// A reviewer that plays its steps whatever the harness answers, refusals included.
+struct Persistent(std::collections::VecDeque<EngineStep>);
+impl Engine for Persistent {
+    fn name(&self) -> &str {
+        "persistent-review"
+    }
+    fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        Ok(self.0.pop_front().unwrap_or(EngineStep::Done))
+    }
+}
+
+/// A reviewer whose first answer an API error ends, as an overloaded service or the output
+/// limit does; the session survives and the next turn goes on.
+struct CutOnce {
+    steps: std::collections::VecDeque<EngineStep>,
+    cut: bool,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+impl Engine for CutOnce {
+    fn name(&self) -> &str {
+        "cut-review"
+    }
+    fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+        self.prompts.lock().unwrap().push(prompt.into());
+        Ok(())
+    }
+    fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if !self.cut {
+            self.cut = true;
+            return Err(EngineError("API Error: overloaded".into()));
+        }
+        Ok(self.steps.pop_front().unwrap_or(EngineStep::Done))
+    }
+    fn continuable_failure(&self) -> bool {
+        self.cut && self.steps.len() > 1
     }
 }
 
@@ -139,6 +196,172 @@ fn by_default_verification_reviews_only_when_a_check_fails() {
     assert_eq!(finished.payload["reviewed"], false);
     assert_eq!(finished.payload["trigger"], "on_failure");
     assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
+    h.close_task(t).unwrap();
+}
+
+/// A review limited to `max_cells` cells.
+fn review_with_cells(h: &escape_harness::Harness, t: &escape_harness::Task, max_cells: u8) {
+    h.configure_review(
+        t,
+        &ReviewConfig {
+            trigger: ReviewTrigger::Always,
+            max_cells,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+/// Past its cell limit the reviewer is refused and asked for its report: the review still
+/// ends with a verdict (Terminal-Bench, 20/11/2026: the limit ended 33 of 63 tasks instead).
+#[test]
+fn a_reviewer_past_its_cell_limit_is_asked_for_its_report() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h
+        .create_task(&repo, "runtime-review-limit", "HEAD")
+        .unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    review_with_cells(&h, &t, 2);
+    let mut e = Runtime::new(r#"{"status":"ready","summary":"inspected"}"#, &[]);
+    e.review_persists = true;
+    e.review_cells = ["print(1)", "print(2)", "print(3)", "print(4)"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        h.run_turn(&mut t, "Review work", &mut e)
+            .unwrap()
+            .completion,
+        Some(CompletionStatus::Unverified)
+    );
+    let events = h.journal().task_events(&t.id).unwrap();
+    let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+    assert_eq!(count("runtime.auxiliary_cell"), 2);
+    assert_eq!(count("runtime.auxiliary_denied"), 2);
+    let denied = events
+        .iter()
+        .find(|e| e.kind == "runtime.auxiliary_denied")
+        .unwrap();
+    assert!(denied.payload["reason"]
+        .as_str()
+        .unwrap()
+        .contains("write your report"));
+    let finished = events
+        .iter()
+        .find(|e| e.kind == "verification.finished")
+        .unwrap();
+    assert_eq!(finished.payload["reviewed"], true);
+    assert_eq!(finished.payload["summary"], "inspected");
+    h.close_task(t).unwrap();
+}
+
+/// An API error the session survives does not end the review: the reviewer goes on and the
+/// verdict is recorded (it ended the turn without a verdict before, Codex review 21/11/2026).
+#[test]
+fn a_cut_review_answer_continues_and_still_gives_a_verdict() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h.create_task(&repo, "runtime-review-cut", "HEAD").unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    review_always(&h, &t);
+    let mut e = Runtime::new(r#"{"status":"ready","summary":"inspected"}"#, &[]);
+    e.review_cut_once = true;
+    e.review_cells = vec!["print(1)".to_string()];
+    h.run_turn(&mut t, "Review work", &mut e).unwrap();
+    let events = h.journal().task_events(&t.id).unwrap();
+    let continued: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "runtime.auxiliary_continued")
+        .collect();
+    assert_eq!(continued.len(), 1);
+    assert_eq!(continued[0].payload["role"], "review");
+    assert!(e
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.starts_with("An API error ended your last response") && p.contains("review")));
+    let finished = events
+        .iter()
+        .find(|e| e.kind == "verification.finished")
+        .unwrap();
+    assert_eq!(finished.payload["summary"], "inspected");
+    h.close_task(t).unwrap();
+}
+
+/// A reviewer that keeps calling after being refused is stopped, so it cannot spend without end.
+#[test]
+fn a_reviewer_that_keeps_calling_past_its_limit_is_stopped() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h
+        .create_task(&repo, "runtime-review-runaway", "HEAD")
+        .unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    review_with_cells(&h, &t, 2);
+    let mut e = Runtime::new(r#"{"status":"ready","summary":"too late"}"#, &[]);
+    e.review_persists = true;
+    e.review_cells = vec!["print(0)".to_string(); 6];
+    let error = h.run_turn(&mut t, "Review work", &mut e).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("limite de cellules de vérification"),
+        "{error}"
+    );
+    let events = h.journal().task_events(&t.id).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "runtime.auxiliary_denied")
+            .count(),
+        3
+    );
     h.close_task(t).unwrap();
 }
 

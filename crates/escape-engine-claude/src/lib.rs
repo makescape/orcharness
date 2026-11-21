@@ -38,9 +38,11 @@ use std::time::Duration;
 /// written before the 07/11/2026 name it `escape` (`mcp__escape__run_code`).
 pub const MCP_SERVER: &str = "kernel";
 
-/// The Claude Code version validated by the contract test (`tests/contract.rs`):
-/// preferred when installed and offered to install, never required. Bump it after
-/// that test passes.
+/// The Claude Code version validated by the contract test (`tests/contract.rs`) in CI,
+/// which installs this one; the test itself checks whatever version is installed.
+/// The contract tests prefer it when the native installer kept it; escape itself
+/// runs the machine's current version and offers to install the latest, so this
+/// one is never required. Bump it after that test passes.
 pub const CLAUDE_VERSION: &str = "2.1.319";
 
 /// The model-free suites that validate an installed Claude Code (`tests/contract.rs`,
@@ -62,6 +64,7 @@ pub static CONTRACT: escape_core::compat::validation::Contract =
             escape_core::contract_source!("src/engine/events.rs"),
             escape_core::contract_source!("src/engine/mcp.rs"),
             escape_core::contract_source!("src/engine/mod.rs"),
+            escape_core::contract_source!("src/engine/tests.rs"),
             escape_core::contract_source!("src/engine/usage.rs"),
             escape_core::contract_source!("src/lib.rs"),
             escape_core::contract_source!("src/stream.rs"),
@@ -568,9 +571,11 @@ impl ClaudeConfig {
                     .arg("--setting-sources=")
                     .arg("--safe-mode")
                     .args(["--permission-mode", "default"])
-                    .args(["--permission-prompt-tool", "stdio"])
-                    .arg("--allowedTools")
-                    .arg(engine::allowed_tools(self.capabilities));
+                    .args(["--permission-prompt-tool", "stdio"]);
+                let allowed = engine::allowed_tools(self.capabilities);
+                if !allowed.is_empty() {
+                    command.args(["--allowedTools", &allowed]);
+                }
             }
             Mode::Native | Mode::Bypass => {
                 if self.mode == Mode::Bypass {

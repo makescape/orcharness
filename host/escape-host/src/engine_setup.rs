@@ -26,6 +26,7 @@ impl HarnessHost {
     ) -> Result<(), String> {
         let engine = engine.runtime();
         let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
         if ready.installing.swap(true, Ordering::SeqCst) {
             return Err("installation déjà en cours".into());
         }

@@ -101,6 +101,38 @@ fn put(vault: &Vault, value: String, created: &mut Vec<String>) -> Result<String
     created.push(reference.clone());
     Ok(reference)
 }
+pub(super) fn check_server_url(value: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(value).map_err(|_| "URL de serveur invalide")?;
+    if !["https", "http"].contains(&url.scheme())
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("URL de serveur HTTP(S) attendue, sans identifiants ni paramètres".into());
+    }
+    Ok(())
+}
+
+pub(super) fn record_pending(
+    data: &Path,
+    settings: &Settings,
+    session: &str,
+) -> Result<(), String> {
+    if settings.server_url.is_empty() {
+        return Ok(());
+    }
+    let _write = WRITE
+        .lock()
+        .map_err(|_| "configuration OpenCode verrouillée")?;
+    let current = load(data)?;
+    if settings.server_url != current.server_url || settings.password_ref != current.password_ref {
+        return Err("le serveur OpenCode a changé avant le tour".into());
+    }
+    super::pending::record(data, &settings.server_url, session, None)
+}
+
 fn validate(update: &Update) -> Result<(), String> {
     if update.label.trim().is_empty()
         || update.label.len() > 128
@@ -110,17 +142,7 @@ fn validate(update: &Update) -> Result<(), String> {
         return Err("nom ou chemin du binaire OpenCode invalide".into());
     }
     if !update.server_url.trim().is_empty() {
-        let url =
-            reqwest::Url::parse(update.server_url.trim()).map_err(|_| "URL de serveur invalide")?;
-        if !["https", "http"].contains(&url.scheme())
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err("URL de serveur HTTP(S) attendue, sans identifiants ni paramètres".into());
-        }
+        check_server_url(update.server_url.trim())?;
     }
     let mut names = HashSet::new();
     if update.environment.len() > 64 || update.custom_models.len() > 256 {
@@ -160,6 +182,10 @@ pub fn save(data: &Path, update: Update) -> Result<View, String> {
         .lock()
         .map_err(|_| "configuration OpenCode verrouillée")?;
     let old = load(data)?;
+    let server_url = update.server_url.trim().trim_end_matches('/');
+    if server_url != old.server_url {
+        super::pending::check_endpoint(data, server_url)?;
+    }
     let vault = Vault::for_machine(data);
     let mut created = Vec::new();
     let result = (|| {
@@ -189,7 +215,7 @@ pub fn save(data: &Path, update: Update) -> Result<View, String> {
             enabled: update.enabled,
             label: update.label.trim().into(),
             binary_path: update.binary_path.trim().into(),
-            server_url: update.server_url.trim().trim_end_matches('/').into(),
+            server_url: server_url.into(),
             password_ref,
             environment,
             custom_models: update.custom_models,

@@ -112,6 +112,35 @@ impl Harness {
         self.choose_python(true)
     }
 
+    /// The interpreter a task opened now would most likely run, for `harness_status`:
+    /// the managed environment as its manifest records it, without the digest of what
+    /// it holds (a stat per file, about 15 ms) nor a rebuild. Opening a task still
+    /// checks it through [`Self::kernel_python`], and falls back on the machine's
+    /// interpreter if it was altered.
+    pub fn shown_python(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.config.python {
+            return Some(path.clone());
+        }
+        match escape_kernel::locate_python()? {
+            Located::Explicit(path) | Located::Environment(path) | Located::Container(path) => {
+                Some(path)
+            }
+            Located::Machine(base) => {
+                let managed = python_env::probe(&base)
+                    .ok()
+                    .filter(|_| self.config.flags.on(Flag::PythonEnv))
+                    .and_then(|probe| {
+                        python_env::recorded(
+                            &self.config.data_dir,
+                            &probe,
+                            self.config.python_env.lock,
+                        )
+                    });
+                Some(managed.unwrap_or(base))
+            }
+        }
+    }
+
     fn choose_python(&self, rebuild: bool) -> Result<KernelPython, HarnessError> {
         if let Some(path) = &self.config.python {
             return Ok(self.described(path.clone(), PythonSource::Configured, None));

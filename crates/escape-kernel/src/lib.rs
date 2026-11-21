@@ -129,6 +129,11 @@ pub trait ExecHandler {
     fn on_output(&mut self, stream: Stream, text: &str);
     fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String>;
 
+    /// A stopped execution may kill its kernel without waiting for Python to unwind.
+    fn cancelled(&self) -> bool {
+        false
+    }
+
     /// How long until [`Self::on_wake`] when no frame comes first: output the
     /// handler keeps back for a moment. `None`: nothing waits.
     fn wake_in(&self) -> Option<Duration> {

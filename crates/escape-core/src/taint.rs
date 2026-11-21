@@ -107,10 +107,10 @@ pub enum TaintSource {
         file: String,
         form: Form,
     },
-    /// The worker `task` was tainted when its coordinator read its result (`result`).
+    /// The worker `task` was tainted when its coordinator read its result or mail.
     Worker { task: String },
-    /// The coordinator `task` was tainted when it started this worker: its prompt may
-    /// carry what it saw.
+    /// The coordinator `task` was tainted when it started or messaged this worker:
+    /// its prompt or mail may carry what it saw.
     Coordinator { task: String },
     /// An image went to the model from a secret context, `file` when one is known.
     /// Never its bytes: an image is neither redacted nor read.

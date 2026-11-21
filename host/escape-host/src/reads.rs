@@ -34,6 +34,16 @@ impl HarnessHost {
                 api::StatusView {
                     runtime_protocol: 1,
                     review_protocol: REVIEW_PROTOCOL,
+                    idempotency_protocol: Some(1),
+                    plan_control_protocol: cfg!(feature = "orchestration").then_some(1),
+                    systems_protocol: (cfg!(feature = "orchestration")
+                        && ready.flags.on(Flag::OrchestrationSystems))
+                    .then_some(1),
+                    pool_protocol: ready.harness.pool_enabled().then_some(1),
+                    worker_review_protocol: ready.harness.review_loop_enabled().then_some(1),
+                    worker_projects_protocol: (cfg!(feature = "orchestration")
+                        && ready.flags.on(Flag::CrossProjectWorkers))
+                    .then_some(1),
                     rpc_protocol: escape_rpc::PROTOCOL_VERSION,
                     available: true,
                     reason: None,
@@ -49,6 +59,12 @@ impl HarnessHost {
             Err(reason) => api::StatusView {
                 runtime_protocol: 1,
                 review_protocol: REVIEW_PROTOCOL,
+                idempotency_protocol: None,
+                plan_control_protocol: None,
+                systems_protocol: None,
+                pool_protocol: None,
+                worker_review_protocol: None,
+                worker_projects_protocol: None,
                 rpc_protocol: escape_rpc::PROTOCOL_VERSION,
                 available: false,
                 reason: Some(reason),
@@ -113,10 +129,14 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         ready.hub.subscribe(channel);
         let tasks = self.sessions()?.values().map(Session::view).collect();
-        Ok(api::Snapshot {
-            tasks,
-            cards: ready.approver.waiting(),
-        })
+        let mut cards = ready.approver.waiting();
+        cards.extend(
+            ready
+                .harness
+                .pending_plan_revision_cards()
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(api::Snapshot { tasks, cards })
     }
 
     /// The models `engine` offers now, in its own order.

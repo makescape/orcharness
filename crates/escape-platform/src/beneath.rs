@@ -12,8 +12,8 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-    FILE_SYNCHRONOUS_IO_NONALERT,
+    NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_NO_MORE_FILES, HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
@@ -226,6 +226,18 @@ impl Dir {
             name,
             FILE_GENERIC_READ | FILE_GENERIC_WRITE,
             FILE_OPEN_IF,
+            FILE_NON_DIRECTORY_FILE,
+        )
+        .map(File::from)
+    }
+
+    /// Creates a new file without replacing an existing name or its aliases.
+    pub fn create_new(&self, name: &str) -> io::Result<File> {
+        open_at(
+            self.raw(),
+            name,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_CREATE,
             FILE_NON_DIRECTORY_FILE,
         )
         .map(File::from)

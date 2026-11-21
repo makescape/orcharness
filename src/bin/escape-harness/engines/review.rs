@@ -5,7 +5,7 @@ use escape_harness::harness::AgentSource;
 use std::sync::Arc;
 
 struct ReviewAgents {
-    claude: claude::ClaudeConfig,
+    claude: Option<claude::ClaudeConfig>,
     codex: escape_harness::codex::CodexConfig,
     timeout: std::time::Duration,
     home: &'static str,
@@ -15,8 +15,39 @@ impl AgentSource for ReviewAgents {
     fn home_engine(&self) -> &str {
         self.home
     }
+    fn supports_rlm(&self, engine: &str) -> bool {
+        engine == "codex" && self.codex.sandbox.is_some()
+    }
+
+    fn connect_rlm(
+        &self,
+        engine: &str,
+        worktree: &Path,
+        notes: &str,
+        rules: Option<&str>,
+        deadline: escape_harness::harness::AgentDeadline,
+    ) -> Result<Box<dyn Engine>, String> {
+        if !self.supports_rlm(engine) {
+            return Err("ce moteur ne prend pas en charge les sous-appels RLM bornés".into());
+        }
+        let mut config = self.codex.clone();
+        config.mode = Mode::Escape;
+        config.capabilities = Capabilities::default();
+        config.extra_instructions = Some(notes.into());
+        config.rules = rules.map(str::to_owned);
+        let timeout = deadline.remaining()?;
+        let mut engine = CodexEngine::connect_until(config, timeout, Some(deadline))
+            .map_err(|e| e.to_string())?;
+        engine.set_cwd(worktree.into());
+        Ok(Box::new(engine))
+    }
+
     fn engines(&self) -> Vec<String> {
-        vec!["claude".into(), "codex".into()]
+        if self.claude.is_some() {
+            vec!["claude".into(), "codex".into()]
+        } else {
+            vec!["codex".into()]
+        }
     }
     fn connect(
         &self,
@@ -27,7 +58,10 @@ impl AgentSource for ReviewAgents {
     ) -> Result<Box<dyn Engine>, String> {
         match engine {
             "claude" => {
-                let mut config = self.claude.clone();
+                let mut config = self
+                    .claude
+                    .clone()
+                    .ok_or("Claude n’est pas configuré comme relecteur")?;
                 config.mode = claude::Mode::Escape;
                 config.capabilities = Capabilities::default();
                 config.extra_instructions = Some(notes.into());
@@ -58,20 +92,34 @@ pub(crate) fn configure(
     harness: &escape_harness::Harness,
     task: &mut Task,
 ) -> Result<(), String> {
-    if options.review_config.is_none() && !options.request_review {
+    let review = options.review_config.is_some() || options.request_review;
+    if !review && !harness.rlm_enabled() {
         return Ok(());
     }
-    if !options.flags()?.on(escape_core::flags::Flag::RuntimeVerify) {
+    if review && !options.flags()?.on(escape_core::flags::Flag::RuntimeVerify) {
         return Err("--review-config et --request-review exigent --flag runtime.verify=on".into());
     }
-    let mut claude = options.claude()?;
-    if options.flags()?.on(escape_core::flags::Flag::ClaudeSdk) {
-        claude.sdk_bridge =
-            Some(claude::sdk::program(&options.data_dir()).map_err(|e| e.to_string())?);
+    let mut claude = review.then(|| options.claude()).transpose()?;
+    if let Some(config) = claude.as_mut() {
+        if options.flags()?.on(escape_core::flags::Flag::ClaudeSdk) {
+            config.sdk_bridge =
+                Some(claude::sdk::program(&options.data_dir()).map_err(|e| e.to_string())?);
+        }
+    }
+    let mut codex = options.codex()?;
+    if harness.rlm_enabled() {
+        codex.sandbox = options.engine_sandbox(Some(&task.worktree.path))?;
+        if !options.kind()?.is_claude() {
+            task.set_model(&escape_harness::engine::ModelChoice {
+                model: codex.model.clone(),
+                effort: codex.reasoning_effort.clone(),
+                fast: None,
+            });
+        }
     }
     let source = ReviewAgents {
         claude,
-        codex: options.codex()?,
+        codex,
         timeout: options.turn_timeout(),
         home: if options.kind()?.is_claude() {
             "claude"

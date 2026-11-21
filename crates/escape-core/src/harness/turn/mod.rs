@@ -6,12 +6,18 @@ mod completion;
 mod native;
 mod phases;
 mod tools;
+use super::messages::{ExplicitMessages, CONTINUE_AFTER_FAILURE, REQUEST_FINAL};
 use super::CompletionStatus;
-use crate::engine::{Engine, EngineStep, ToolResult};
+use crate::engine::{DeltaKind, Engine, EngineStep, ToolResult};
 use completion::ReviewLoop;
 use escape_git::Checkpoint;
 use serde::Serialize;
 use serde_json::{json, Value};
+
+/// Continuation turns after engine errors the session survives, per turn: past this, the
+/// error ends the turn as any other (an API that stays overloaded, a model that keeps
+/// writing past its output limit). Each continuation opens a full engine turn timeout.
+pub(super) const MAX_CONTINUED: u32 = 2;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,17 +39,61 @@ impl Harness {
         consigne: &str,
         engine: &mut dyn Engine,
     ) -> Result<TurnSummary, HarnessError> {
+        self.run_admitted_turn(task, consigne, engine, None)
+    }
+
+    /// Like `run_turn`, with the durable host admission consumed by this attempt.
+    pub fn run_admitted_turn(
+        &self,
+        task: &mut Task,
+        consigne: &str,
+        engine: &mut dyn Engine,
+        admission_id: Option<&str>,
+    ) -> Result<TurnSummary, HarnessError> {
+        super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;
+        if task.worker_project.is_some() {
+            self.set_mode(task, task.mode())?;
+        }
+        if task.system.is_some() {
+            if engine.uses_native_tools() || escape_sandbox::host_reason().is_some() {
+                return Err(HarnessError::System("Ce moteur ou cette machine ne peut pas appliquer les restrictions du système d’orchestration".into()));
+            }
+            self.set_mode(task, task.mode())?;
+            self.settle_trust(task)?;
+            self.refresh_mcp(task)?;
+        }
         // Before the message it applies to, like a change of mode.
         self.refresh_rules(task, engine.takes_rules())?;
         self.refresh_skills(task, engine.takes_rules())?;
         self.refresh_agents(task, engine.takes_rules())?;
         // The kernel may have written a secret file since: found before the turn's first cell.
         self.refresh_secrets(task, super::secrets::Look::Walk)?;
+        self.collect_rlm_jobs(task)?;
         task.turn += 1;
         let turn = task.turn;
         // An interruption of an earlier turn does not count for this one.
         task.turn_control.reset();
+        task.agents_stop
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (mut prompt, mail) = self.deliver_mail(task, consigne)?;
+        let (jobs, job_note) = if engine.uses_native_tools() {
+            (Vec::new(), String::new())
+        } else {
+            self.rlm_job_prompt(&task.id)?
+        };
+        if !job_note.is_empty() {
+            prompt = format!("{job_note}\n{prompt}");
+        }
         let mut started = json!({ "consigne": consigne, "engine": engine.name() });
+        if !jobs.is_empty() {
+            started["rlmJobs"] = json!(jobs);
+        }
+        if !mail.is_empty() {
+            started["mail"] = json!(mail);
+        }
+        if let Some(id) = admission_id {
+            started["admissionId"] = json!(id);
+        }
         // Their names only, never a value (DEV-ESC-97).
         let withheld = engine.withheld_env();
         if !withheld.is_empty() {
@@ -51,9 +101,18 @@ impl Harness {
         }
         self.record(&task.id, Some(turn), "turn.started", started)?;
         // A turn waits for a place of its engine; it holds it to its end.
+        let mut accepted = false;
         let ran = self.budget_left(task).and_then(|()| {
             let _place = self.take_place(task, turn, engine.id())?;
-            self.drive(task, turn, consigne, engine)
+            self.pool_left(task.coordinator().unwrap_or(&task.id))?;
+            // Admission may have waited while the coordinator narrowed its mode.
+            if !mail.is_empty() {
+                self.enforce_mail_ceiling(task)?;
+            }
+            if task.system.is_some() || task.worker_project.is_some() {
+                self.set_mode(task, task.mode())?;
+            }
+            self.drive(task, turn, &prompt, engine, &mut accepted)
         });
         match ran {
             Ok(summary) => {
@@ -67,11 +126,19 @@ impl Harness {
                         "completion": summary.completion,
                     }),
                 )?;
+                self.finish_rlm_state(task, &summary.checkpoint.commit)?;
+                self.finish_mail_turn(task, &mail)?;
                 Ok(summary)
             }
             Err(error) => {
+                self.discard_staged_rlm_state(task);
+                if accepted {
+                    self.settle_stopped_usage(task, engine, &error.to_string(), "main")?;
+                }
                 if engine.uses_native_tools() {
-                    engine.abandon_turn(&error.to_string());
+                    if !accepted {
+                        engine.abandon_turn(&error.to_string());
+                    }
                     if engine.execution_confirmed_stopped() {
                         match task.worktree.checkpoint(
                             &format!("native {} · interrupted turn {turn}", task.id),
@@ -108,7 +175,12 @@ impl Harness {
                     failed["reason"] = json!(reason);
                 }
                 // Best effort: the journal itself may be the failing part.
-                let _ = self.record(&task.id, Some(turn), "turn.failed", failed);
+                if self
+                    .record(&task.id, Some(turn), "turn.failed", failed)
+                    .is_ok()
+                {
+                    self.finish_mail_turn(task, if accepted { &mail } else { &[] })?;
+                }
                 Err(error)
             }
         }
@@ -120,13 +192,26 @@ impl Harness {
         turn: u32,
         consigne: &str,
         engine: &mut dyn Engine,
+        accepted: &mut bool,
     ) -> Result<TurnSummary, HarnessError> {
         // Stopped before it began (a worker stopped right after its spawn): the engine
         // is not even given the message.
         if let Some(reason) = task.turn_control.stopped() {
             return Err(HarnessError::Stopped(reason));
         }
+        self.check_task_system(task)?;
         self.start_runtime_turn(task, consigne, engine)?;
+        if engine.prompt_accepted() {
+            if self.mail_enabled()
+                || self.wake_enabled()
+                || self.pool_enabled()
+                || self.plan_auto_advance_enabled()
+                || self.rlm_enabled()
+            {
+                self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
+            }
+            *accepted = true;
+        }
         let (mut executed, mut denied, mut messages) = (0, 0, Vec::new());
         let mut last = None;
         let mut tool_calls = 0;
@@ -135,6 +220,10 @@ impl Harness {
         let verify =
             task.runtime.verify && engine.supports_runtime() && !engine.uses_native_tools();
         let mut review = ReviewLoop::default();
+        let mut explicit = (!engine.uses_native_tools() && self.explicit_messages_enabled())
+            .then(ExplicitMessages::default);
+        let mut requested_final = false;
+        let mut continued = 0;
         while stopped.is_none() {
             // Stopped from outside: the result of the last tool is not given to the
             // engine, which would go on from it (an interrupted cell run again).
@@ -142,12 +231,69 @@ impl Harness {
                 stopped = Some(HarnessError::Stopped(reason));
                 break;
             }
-            let step = engine.next(last.take())?;
+            self.check_task_system(task)?;
+            let step =
+                self.next_budgeted(task.coordinator().unwrap_or(&task.id), engine, last.take());
+            self.check_task_system(task)?;
+            // A deferred engine may accept the prompt, then fail in this same call.
+            // Preserve that boundary before propagating the error.
+            if !*accepted && engine.prompt_accepted() {
+                if self.mail_enabled()
+                    || self.wake_enabled()
+                    || self.pool_enabled()
+                    || self.plan_auto_advance_enabled()
+                    || self.rlm_enabled()
+                {
+                    self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
+                }
+                *accepted = true;
+            }
+            let step = match step {
+                // Only the engine's own error: a pool or journal error is never the session's to
+                // continue from, even when the engine flagged its last failure as continuable.
+                Err(HarnessError::Engine(error))
+                    if engine.continuable_failure() && continued < MAX_CONTINUED =>
+                {
+                    // Stopped meanwhile: no new request for a task the user ended.
+                    if let Some(reason) = task.turn_control.stopped() {
+                        stopped = Some(HarnessError::Stopped(reason));
+                        break;
+                    }
+                    // The failed request's measure is settled first: a shared budget admits the
+                    // next request only on a complete measure. Every check passes before the
+                    // event, so the journal never shows a continuation that was not sent.
+                    let resumed = self
+                        .turn_measured(task, turn, engine.name())
+                        .and_then(|()| self.budget_left(task))
+                        .and_then(|()| self.check_runtime_room(task, CONTINUE_AFTER_FAILURE))
+                        .and_then(|()| match task.turn_control.stopped() {
+                            Some(reason) => Err(HarnessError::Stopped(reason)),
+                            None => Ok(()),
+                        })
+                        .and_then(|()| {
+                            continued += 1;
+                            self.record(
+                                &task.id,
+                                Some(turn),
+                                "runtime.turn_continued",
+                                json!({"error": error.to_string(), "attempt": continued, "max": MAX_CONTINUED}),
+                            )?;
+                            engine.start_turn(CONTINUE_AFTER_FAILURE)?;
+                            task.spend.start_turn();
+                            Ok(())
+                        });
+                    stopped = resumed.err();
+                    continue;
+                }
+                step => step?,
+            };
             self.save_runtime(task, engine, false)?;
             // Asked while the engine was thinking: what it wants next is not run.
             let acts = matches!(
                 step,
-                EngineStep::UseTool { .. } | EngineStep::NativePermission { .. }
+                EngineStep::UseTool { .. }
+                    | EngineStep::ToolPermission { .. }
+                    | EngineStep::NativePermission { .. }
             );
             if let Some(reason) = task.turn_control.stopped().filter(|_| acts) {
                 stopped = Some(HarnessError::Stopped(reason));
@@ -155,11 +301,46 @@ impl Harness {
             }
             match step {
                 EngineStep::Done => {
+                    self.turn_measured(task, turn, engine.name())?;
+                    if let Some(explicit) = explicit.as_ref() {
+                        if let Some(reason) = task.turn_control.stopped() {
+                            stopped = Some(HarnessError::Stopped(reason));
+                            break;
+                        }
+                        if explicit.final_message.is_none() {
+                            if requested_final {
+                                stopped = Some(HarnessError::MissingFinalMessage);
+                                break;
+                            }
+                            requested_final = true;
+                            let retry = self.budget_left(task).and_then(|()| {
+                                self.check_runtime_room(task, REQUEST_FINAL)?;
+                                self.record(
+                                    &task.id,
+                                    Some(turn),
+                                    "runtime.final_requested",
+                                    json!({}),
+                                )?;
+                                engine.start_turn(REQUEST_FINAL)?;
+                                task.spend.start_turn();
+                                Ok(())
+                            });
+                            stopped = retry.err();
+                            continue;
+                        }
+                    }
                     if !verify {
                         break;
                     }
-                    match self.review_cycle(task, engine, consigne, &messages, &mut review) {
-                        Ok(true) => {}
+                    let answers = explicit.as_ref().map_or(messages.as_slice(), |explicit| {
+                        explicit.final_message.as_slice()
+                    });
+                    match self.review_cycle(task, engine, consigne, answers, &mut review) {
+                        Ok(true) => {
+                            if let Some(explicit) = explicit.as_mut() {
+                                explicit.final_message = None;
+                            }
+                        }
                         Ok(false) => break,
                         Err(error) => {
                             stopped = Some(error);
@@ -167,7 +348,13 @@ impl Harness {
                         }
                     }
                 }
-                EngineStep::Delta { kind, text } => self.sink.delta(&task.id, kind, &text),
+                EngineStep::Delta { kind, text } => {
+                    if explicit.is_none() || kind != DeltaKind::Text {
+                        self.sink.delta(&task.id, kind, &text);
+                    }
+                }
+                // Only the host can create a chat message in explicit mode.
+                EngineStep::Event { kind, .. } if explicit.is_some() && kind == "message" => {}
                 EngineStep::Event { kind, payload } => {
                     self.record(&task.id, Some(turn), &format!("engine.{kind}"), payload)?;
                 }
@@ -187,6 +374,7 @@ impl Harness {
                 EngineStep::Usage(report) => {
                     stopped = self.engine_usage(task, turn, &report)?;
                 }
+                EngineStep::Say { .. } if explicit.is_some() => {}
                 EngineStep::Say { text } => {
                     self.record(
                         &task.id,
@@ -215,12 +403,33 @@ impl Harness {
                     last =
                         Some(self.native_permission(task, id, name, input, exit, &mut denied)?);
                 }
+                EngineStep::ToolPermission { id, name, input } => {
+                    if tool_calls >= self.config.max_tool_calls {
+                        stopped = Some(HarnessError::StepLimit(self.config.max_tool_calls));
+                        continue;
+                    }
+                    match self.tool_permission(task, id, name, input, &mut denied) {
+                        Ok(result) => {
+                            // An approved call counts when it arrives as UseTool.
+                            if matches!(result, ToolResult::Denied { .. }) {
+                                tool_calls += 1;
+                            }
+                            last = Some(result);
+                        }
+                        Err(error) => stopped = Some(error),
+                    }
+                }
                 EngineStep::UseTool { id, name, input } => {
                     tool_calls += 1;
                     if tool_calls > self.config.max_tool_calls {
                         return Err(HarnessError::StepLimit(self.config.max_tool_calls));
                     }
-                    let (result, stop) = self.turn_tool(task, turn, id, name, input)?;
+                    let mode = task.mode;
+                    let (result, stop) =
+                        self.turn_tool(task, id, name, input, explicit.as_mut())?;
+                    if task.mode != mode {
+                        engine.set_mode(task.mode)?;
+                    }
                     stopped = stop.or(stopped);
                     match &result {
                         ToolResult::Denied { id, reason } => {
@@ -250,12 +459,28 @@ impl Harness {
                 }
             }
         }
-        self.finish_runtime_turn(
+        let final_message = explicit.and_then(|explicit| {
+            messages = explicit.progress;
+            explicit.final_message
+        });
+        let mut summary = self.finish_runtime_turn(
             task,
             engine,
             (executed, denied, messages),
             stopped,
             review.status,
-        )
+        )?;
+        if let Some(text) = final_message {
+            let event = self.record(
+                &task.id,
+                Some(turn),
+                "engine.message",
+                json!({"text": text, "source": "escape.say", "final": true}),
+            )?;
+            if let Some(text) = event.payload["text"].as_str() {
+                summary.messages.push(text.to_owned());
+            }
+        }
+        Ok(summary)
     }
 }

@@ -536,6 +536,22 @@ impl EngineChoice {
         ))
     }
 
+    pub(crate) fn program_reading(
+        self,
+        data_dir: &Path,
+        read: impl Fn(&Path) -> Result<Option<String>, String>,
+    ) -> Option<Choice> {
+        let runtime = self.runtime();
+        let spec = runtime.0.program.as_ref()?;
+        Some(programs::choose_reading(
+            runtime.id(),
+            runtime.name(),
+            spec,
+            data_dir,
+            read,
+        ))
+    }
+
     /// escape installs a copy of its validated version (Codex, an ACP agent's release).
     pub fn has_managed_program(self) -> bool {
         self.runtime()
@@ -698,10 +714,34 @@ pub fn connect(
     mcp: bool,
     program: Option<Choice>,
 ) -> Result<Box<dyn Engine>, String> {
+    connect_with_ask(
+        choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, false, mcp,
+        program,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn connect_with_ask(
+    choice: EngineChoice,
+    identity: &EngineIdentity,
+    data_dir: &Path,
+    flags: &Flags,
+    worktree: &Path,
+    notes: Option<String>,
+    rules: Option<String>,
+    delegates: bool,
+    workers: bool,
+    ask: bool,
+    mcp: bool,
+    program: Option<Choice>,
+) -> Result<Box<dyn Engine>, String> {
     escape_sandbox::require().map_err(|e| e.to_string())?;
     let capabilities = Capabilities {
         agents: delegates,
         workers,
+        ask: ask
+            && cfg!(feature = "orchestration")
+            && flags.on(escape_core::flags::Flag::OrchestrationMail),
         mcp,
         // A kernel-isolated session is never offered a native engine.
         agent_engines: choice.agent_engines(),
@@ -897,6 +937,40 @@ impl AgentSource for Agents {
         self.engine.id()
     }
 
+    fn supports_rlm(&self, engine: &str) -> bool {
+        engine == "codex" && self.engine.agent_engines().contains(&engine)
+    }
+
+    fn connect_rlm(
+        &self,
+        engine: &str,
+        worktree: &Path,
+        notes: &str,
+        rules: Option<&str>,
+        deadline: escape_core::harness::AgentDeadline,
+    ) -> Result<Box<dyn Engine>, String> {
+        if !self.supports_rlm(engine) {
+            return Err("ce moteur ne prend pas en charge les sous-appels RLM bornés".into());
+        }
+        let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
+        let identity = self.identity_for(choice)?;
+        let program = choice.program(&self.data_dir);
+        let sandbox = engine_sandbox(&self.data_dir, &self.flags, Some(worktree))
+            .map_err(|error| error.to_string())?
+            .ok_or("un sous-appel RLM exige le confinement du moteur")?;
+        let mut config = codex_identity_config(&self.data_dir, &identity, program.as_ref())?;
+        config.mode = CodexMode::Escape;
+        config.capabilities = Capabilities::default();
+        config.sandbox = Some(sandbox);
+        config.extra_instructions = Some(notes.into());
+        config.rules = rules.map(str::to_owned);
+        let timeout = deadline.remaining()?;
+        let mut engine = CodexEngine::connect_until(config, timeout, Some(deadline))
+            .map_err(|error| error.to_string())?;
+        engine.set_cwd(worktree.into());
+        Ok(Box::new(engine))
+    }
+
     fn engines(&self) -> Vec<String> {
         let offered = self.engine.agent_engines();
         offered.iter().map(|id| (*id).to_owned()).collect()
@@ -1032,6 +1106,19 @@ fn claude_models(identity: &EngineIdentity, data_dir: &Path) -> Result<Vec<Model
     let mut config = claude_identity_config(data_dir, identity)?;
     config.mode = ClaudeMode::Escape;
     escape_engine_claude::engine::models(config, data_dir).map_err(|e| e.to_string())
+}
+
+/// A real install entry point with a deterministic, offline installer.
+#[cfg(test)]
+pub(crate) fn reset_installer(install: Installer) -> EngineChoice {
+    let mut entry = acp::entry(&escape_engine_acp::AGENTS[0]);
+    entry.id = "reset-installer";
+    entry.driver = Driver::Native {
+        connect: |_| unreachable!("install fixture cannot run turns"),
+        models: |_, _| unreachable!("install fixture has no catalog"),
+        install: Some(install),
+    };
+    EngineChoice(Box::leak(Box::new(entry)))
 }
 
 #[cfg(test)]

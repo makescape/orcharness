@@ -82,7 +82,7 @@ impl EventSink for Terminal {
                     .map(|s| format!(" {s}"))
                     .unwrap_or_default();
                 let summary = &p["summary"];
-                if p["ok"] == true && summary.is_object() {
+                if p["ok"] == true && p["method"] == "search.grep" && summary.is_object() {
                     let stats = &summary["stats"];
                     let mut line = format!(
                         "  ↳ {} : {} ligne(s) dans {} fichier(s) · {} · {} candidat(s) · {} ms",

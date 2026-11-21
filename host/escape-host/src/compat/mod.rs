@@ -126,11 +126,14 @@ mod tests {
             assert_eq!((found.status, found.message), (Status::Supported, None));
         }
         // Nothing else is said: never a version made up as broken.
-        let other = manifest.resolve("codex", "Codex", Some("0.165.0"));
+        let pinned = escape_engine_codex::CODEX_VERSION;
+        let (prefix, patch) = pinned.rsplit_once('.').unwrap();
+        let newer = format!("{prefix}.{}", patch.parse::<u64>().unwrap() + 1);
+        let other = manifest.resolve("codex", "Codex", Some(&newer));
         assert_eq!(other.status, Status::Unknown);
         assert_eq!(
-            other.message.as_deref(),
-            Some("Codex 0.165.0 n’a pas été vérifié avec cette version d’escape. Version recommandée : 0.164.0.")
+            other.message,
+            Some(format!("Codex {newer} n’a pas été vérifié avec cette version d’escape. Version recommandée : {pinned}."))
         );
         assert_eq!(
             manifest.resolve("gemini", "Gemini", Some("1.0.0")).status,

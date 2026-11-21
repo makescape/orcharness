@@ -84,7 +84,21 @@ fn real_opencode_native_catalog_and_stream_without_a_paid_provider() {
                 .unwrap();
             let mut reader = BufReader::new(socket.try_clone().unwrap());
             let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
+            match reader.read_line(&mut line) {
+                Ok(0) => continue,
+                // A client may open a pooled connection before it has a request.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) && line.is_empty() =>
+                {
+                    continue;
+                }
+                result => {
+                    result.unwrap();
+                }
+            }
             let mut length = 0;
             loop {
                 let mut header = String::new();
@@ -436,37 +450,62 @@ fn external_server_uses_authentication_and_is_not_owned_or_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}");
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(1);
     let endpoint = std::thread::spawn(move || {
+        let mut first = true;
+        let mut idle_timed_out = false;
         for expected in [
             "Basic b3BlbmNvZGU6cHJpdmF0ZQ==",
             "Basic b3BlbmNvZGU6d3Jvbmc=",
             "Basic b3BlbmNvZGU6cHJpdmF0ZQ==",
         ] {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut socket = loop {
-                if let Ok((socket, _)) = listener.accept() {
-                    break socket;
-                }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let (mut socket, request) = loop {
                 assert!(
                     Instant::now() < deadline,
                     "external server was never contacted"
                 );
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = BufReader::new(socket.try_clone().unwrap());
-            let mut request = String::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line.is_empty() {
-                    break;
+                let Ok((socket, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                if first {
+                    first = false;
+                    accepted_tx.send(()).unwrap();
                 }
-                request.push_str(&line);
-            }
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut request = String::new();
+                match reader.read_line(&mut request) {
+                    Ok(0) => continue,
+                    Err(error)
+                        if request.is_empty()
+                            && matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                    {
+                        idle_timed_out = true;
+                        continue;
+                    }
+                    result => {
+                        result.unwrap();
+                    }
+                }
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                break (socket, request);
+            };
             assert!(request.contains(expected));
             let (status, body) = if expected.contains("d3Jvbmc=") {
                 ("401 Unauthorized", "private response must not leak")
@@ -480,13 +519,22 @@ fn external_server_uses_authentication_and_is_not_owned_or_stopped() {
             )
             .unwrap();
         }
+        assert!(
+            idle_timed_out,
+            "the idle connection did not exercise the timeout path"
+        );
     });
     let mut value = update();
+    // Reproduce the idle pooled connection that previously timed out the mock
+    // before it read the real authenticated request.
+    let idle = std::net::TcpStream::connect(address).unwrap();
+    accepted_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     value.binary_path = "/nonexistent/program".into();
     value.server_url = url;
     value.server_password = Some("private".into());
     settings::save(dir.path(), value.clone()).unwrap();
     drop(server::Server::acquire(dir.path(), &settings::load(dir.path()).unwrap()).unwrap());
+    drop(idle);
     value.server_password = Some("wrong".into());
     settings::save(dir.path(), value.clone()).unwrap();
     let error = server::Server::acquire(dir.path(), &settings::load(dir.path()).unwrap())
@@ -497,6 +545,72 @@ fn external_server_uses_authentication_and_is_not_owned_or_stopped() {
     settings::save(dir.path(), value).unwrap();
     drop(server::Server::acquire(dir.path(), &settings::load(dir.path()).unwrap()).unwrap());
     endpoint.join().unwrap();
+}
+
+#[test]
+fn an_unresponsive_external_server_does_not_block_another_instance() {
+    fn read_request(socket: &std::net::TcpStream) {
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.is_empty() || line == "\r\n" {
+                break;
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let slow_dir = dir.path().join("slow");
+    let fast_dir = dir.path().join("fast");
+    std::fs::create_dir_all(&slow_dir).unwrap();
+    std::fs::create_dir_all(&fast_dir).unwrap();
+    let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fast_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut slow = update();
+    slow.server_url = format!("http://{}", slow_listener.local_addr().unwrap());
+    let mut fast = update();
+    fast.server_url = format!("http://{}", fast_listener.local_addr().unwrap());
+    settings::save(&slow_dir, slow).unwrap();
+    settings::save(&fast_dir, fast).unwrap();
+    let slow = settings::load(&slow_dir).unwrap();
+    let fast = settings::load(&fast_dir).unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let slow_endpoint = std::thread::spawn(move || {
+        let (mut socket, _) = slow_listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        read_request(&socket);
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(25)).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{{\"version\":\"2.2.6\"}}").unwrap();
+    });
+    let fast_endpoint = std::thread::spawn(move || {
+        let (mut socket, _) = fast_listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        read_request(&socket);
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{{\"version\":\"2.2.6\"}}").unwrap();
+    });
+    let slow_start =
+        std::thread::spawn(move || server::Server::acquire(&slow_dir, &slow).map(drop));
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let fast_start = std::thread::spawn(move || {
+        let result = server::Server::acquire(&fast_dir, &fast).map(drop);
+        let _ = done_tx.send(result);
+    });
+    let result = done_rx.recv_timeout(Duration::from_secs(10));
+    release_tx.send(()).unwrap();
+    slow_start.join().unwrap().unwrap();
+    fast_start.join().unwrap();
+    slow_endpoint.join().unwrap();
+    fast_endpoint.join().unwrap();
+    result
+        .expect("an unrelated start waited for the slow server")
+        .unwrap();
 }
 
 /// The driver names what each tool event shows, in OpenCode 2.2.6's shapes: the path

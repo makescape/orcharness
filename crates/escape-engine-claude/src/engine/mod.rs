@@ -30,12 +30,12 @@ use crate::stream::ClaudeProcess;
 use crate::{auth, context, ClaudeConfig, Mode, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
 use escape_core::engine::{
-    Engine, EngineError, EngineExit, EngineStep, ModelChoice, TokenUsage, ToolResult,
+    Engine, EngineError, EngineExit, EngineStep, ModelChoice, StoppedUsage, TokenUsage, ToolResult,
 };
 use escape_core::permissions::PermissionMode;
 use mcp::{answer_outside_turn, tool_result};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -52,11 +52,12 @@ pub fn is_ours(capabilities: escape_core::engine::Capabilities, id: &str) -> boo
         .is_some_and(|name| capabilities.offers(name))
 }
 
-/// `--allowedTools`: every tool of escape's server the session offers.
+/// `--allowedTools`: leave run_code for Claude's Auto classifier on every turn.
 pub fn allowed_tools(capabilities: escape_core::engine::Capabilities) -> String {
-    std::iter::once(TOOL_NAME)
-        .chain(capabilities.tools().iter().map(|tool| tool.name))
-        .map(|name| format!("mcp__{}__{name}", crate::MCP_SERVER))
+    capabilities
+        .tools()
+        .iter()
+        .map(|tool| format!("mcp__{}__{}", crate::MCP_SERVER, tool.name))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -68,14 +69,43 @@ const CLI_NOT_LOGGED_IN: &str =
 const NOT_LOGGED_IN: &str =
     "aucun compte Claude connecté : se connecter dans Forfait et usage, ou lancer `escape-harness login --engine claude`";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaudePermissionMode {
+    Default,
+    Plan,
+    Auto,
+}
+
+impl ClaudePermissionMode {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+enum PendingCall {
+    Tool {
+        request_id: Value,
+        rpc_id: Value,
+    },
+    Permission {
+        request_id: Value,
+        tool_use_id: String,
+        input: Value,
+    },
+}
+
 pub struct ClaudeEngine {
     config: ClaudeConfig,
     process: Option<ClaudeProcess>,
     cwd: Option<PathBuf>,
     turn_timeout: Duration,
     deadline: Option<Instant>,
-    /// `control_request` id and JSON-RPC id of the `tools/call` waiting for the harness.
-    pending_call: Option<(Value, Value)>,
+    prompt_accepted: bool,
+    pending_call: Option<PendingCall>,
     steps: VecDeque<EngineStep>,
     session_id: Option<String>,
     /// `total_cost_usd` of the last result: Claude Code reports the running
@@ -91,15 +121,19 @@ pub struct ClaudeEngine {
     requests: HashSet<String>,
     /// The tokens of the running turn, per model, for the task's budget.
     turn_tokens: Vec<TokenUsage>,
+    /// Per request of the running turn: its model and the output announced so far, until the
+    /// result counts it ([`usage::request_output`]).
+    request_output: HashMap<String, (String, u64)>,
     /// Set once the process is stopped mid-turn: its late messages would leak into the next turn.
     stopped: Option<String>,
     /// How the process ended, once it has: a stop, or its own end (DEV-ESC-100).
     exit: Option<EngineExit>,
     /// Failed turn: returned once the events queued before it (usage, refusal) are journaled.
     failed: Option<String>,
-    /// Plan mode asked for, and as Claude Code knows it.
-    plan: bool,
-    plan_applied: bool,
+    /// The failed turn left a session a new turn goes on from (`events::continuable`).
+    continuable: bool,
+    permission_mode: ClaudePermissionMode,
+    applied_permission_mode: Option<ClaudePermissionMode>,
     pub account: auth::Status,
 }
 
@@ -127,6 +161,7 @@ impl ClaudeEngine {
             cwd: None,
             turn_timeout,
             deadline: None,
+            prompt_accepted: false,
             pending_call: None,
             steps: VecDeque::new(),
             session_id: None,
@@ -136,11 +171,13 @@ impl ClaudeEngine {
             model: None,
             requests: HashSet::new(),
             turn_tokens: Vec::new(),
+            request_output: HashMap::new(),
             stopped: None,
             exit: None,
             failed: None,
-            plan: false,
-            plan_applied: false,
+            continuable: false,
+            permission_mode: ClaudePermissionMode::Default,
+            applied_permission_mode: Some(ClaudePermissionMode::Default),
             account,
         })
     }
@@ -329,6 +366,7 @@ impl Engine for ClaudeEngine {
             return Err(EngineError("appel d'outil encore en attente".into()));
         }
         self.process = None;
+        self.applied_permission_mode = Some(ClaudePermissionMode::Default);
         self.session_id = None;
         self.config.resume_session = None;
         self.config.requested_session = None;
@@ -359,6 +397,28 @@ impl Engine for ClaudeEngine {
         self.stop(reason, true);
     }
 
+    /// Claude Code counts a turn's output only in its result, which a stopped turn never
+    /// sends: the report adds what each request announced, a lower bound, and stays
+    /// incomplete. Without it a reviewer stopped by the harness cost only its input.
+    fn stop_with_usage(&mut self, reason: &str) -> StoppedUsage {
+        let mut report = self.turn_tokens.clone();
+        for (model, output) in self.request_output.values() {
+            let announced = TokenUsage {
+                model: Some(model.clone()),
+                output: *output,
+                ..Default::default()
+            };
+            escape_core::usage::add_to(&mut report, &announced);
+        }
+        report.retain(|u| u.total() > 0);
+        self.request_output.clear();
+        self.abandon_turn(reason);
+        StoppedUsage {
+            report,
+            complete: false,
+        }
+    }
+
     fn exited(&mut self) -> Option<EngineExit> {
         if self.exit.is_none() {
             self.exit = self.process.as_mut().and_then(ClaudeProcess::exit);
@@ -379,6 +439,10 @@ impl Engine for ClaudeEngine {
                 process
                     .control(request, timeout, &mut answer_outside_turn(capabilities))
                     .map_err(err)?;
+                // Claude can leave Auto when the selected model changes.
+                if self.applied_permission_mode == Some(ClaudePermissionMode::Auto) {
+                    self.applied_permission_mode = None;
+                }
             }
             if choice.effort != self.config.effort {
                 let settings = json!({ "effortLevel": choice.effort });
@@ -402,28 +466,33 @@ impl Engine for ClaudeEngine {
     }
 
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
-        self.plan = mode == PermissionMode::Plan;
+        self.permission_mode = match mode {
+            PermissionMode::Plan => ClaudePermissionMode::Plan,
+            PermissionMode::Auto if self.config.mode == Mode::Escape => ClaudePermissionMode::Auto,
+            _ => ClaudePermissionMode::Default,
+        };
         Ok(())
     }
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.prompt_accepted = false;
+        self.continuable = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("session Claude arrêtée : {reason}")));
         }
         let session = self.session_id.clone().unwrap_or_default();
-        let (plan, applied) = (self.plan, self.plan_applied);
+        let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
         let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
         let process = self.ensure_process()?;
-        if plan != applied {
-            let mode = if plan { "plan" } else { "default" };
+        if Some(mode) != applied {
             process
                 .control(
-                    json!({ "subtype": "set_permission_mode", "mode": mode }),
+                    json!({ "subtype": "set_permission_mode", "mode": mode.wire() }),
                     timeout,
                     &mut answer_outside_turn(capabilities),
                 )
                 .map_err(err)?;
-            self.plan_applied = plan;
+            self.applied_permission_mode = Some(mode);
         }
         let process = self.ensure_process()?;
         process
@@ -436,25 +505,61 @@ impl Engine for ClaudeEngine {
             .map_err(err)?;
         self.steps.clear();
         self.turn_tokens.clear();
+        self.request_output.clear();
         self.context_read = false;
         self.deadline = Some(Instant::now() + self.turn_timeout);
         Ok(())
     }
 
+    fn prompt_accepted(&self) -> bool {
+        self.prompt_accepted
+    }
+
+    fn continuable_failure(&self) -> bool {
+        self.continuable
+    }
+
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         if let Some(result) = last {
-            let (request_id, rpc_id) = self
+            let pending = self
                 .pending_call
                 .take()
                 .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
             self.deadline = Some(Instant::now() + self.turn_timeout);
-            let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": tool_result(&result) });
-            self.process
+            let process = self
+                .process
                 .as_mut()
-                .ok_or_else(|| EngineError("Claude Code non démarré".into()))?
-                .respond(&request_id, json!({ "mcp_response": reply }))
-                .map_err(err)?;
+                .ok_or_else(|| EngineError("Claude Code non démarré".into()))?;
+            match pending {
+                PendingCall::Tool { request_id, rpc_id } => {
+                    let reply =
+                        json!({ "jsonrpc": "2.0", "id": rpc_id, "result": tool_result(&result) });
+                    process
+                        .respond(&request_id, json!({ "mcp_response": reply }))
+                        .map_err(err)?;
+                }
+                PendingCall::Permission {
+                    request_id,
+                    tool_use_id,
+                    input,
+                } => {
+                    let reply = match result {
+                        ToolResult::Completed { id, .. } if id == tool_use_id => json!({
+                            "behavior": "allow", "updatedInput": input, "toolUseID": tool_use_id,
+                        }),
+                        ToolResult::Denied { id, reason } if id == tool_use_id => json!({
+                            "behavior": "deny", "message": reason, "toolUseID": tool_use_id,
+                        }),
+                        _ => {
+                            return Err(EngineError(
+                                "réponse à une autre demande d’autorisation Claude".into(),
+                            ))
+                        }
+                    };
+                    process.respond(&request_id, reply).map_err(err)?;
+                }
+            }
         }
         loop {
             if let Some(step) = self.steps.pop_front() {
@@ -505,3 +610,6 @@ impl Engine for ClaudeEngine {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;

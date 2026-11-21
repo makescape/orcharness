@@ -78,6 +78,8 @@ pub struct Options {
     pub flags: Vec<String>,
     pub toolchains: Vec<PathBuf>,
     pub review_config: Option<PathBuf>,
+    /// `run`: consignes read from files, after those of the command line.
+    pub consigne_files: Vec<PathBuf>,
     pub request_review: bool,
     pub mcp: Vec<ServerSpec>,
     pub since: Option<String>,
@@ -117,6 +119,9 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--flag" => options.flags.push(value("--flag")?),
             "--toolchain" => options.toolchains.push(value("--toolchain")?.into()),
             "--review-config" => options.review_config = Some(value("--review-config")?.into()),
+            "--consigne-file" => options
+                .consigne_files
+                .push(value("--consigne-file")?.into()),
             "--request-review" => options.request_review = true,
             "--mcp" => {
                 let spec = ServerSpec::parse(&value("--mcp")?)?;
@@ -233,6 +238,11 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             flag if flag.starts_with("--") => return Err(format!("option inconnue : {flag}")),
             _ => options.positional.push(arg),
         }
+    }
+    if !options.consigne_files.is_empty()
+        && options.positional.first().map(String::as_str) != Some("run")
+    {
+        return Err("--consigne-file ne sert qu'avec run".into());
     }
     if options.grant.is_some() && !options.yes {
         return Err("--grant ne sert qu'avec --yes (sinon, répondre t ou T à la carte)".into());
@@ -761,6 +771,30 @@ mod tests {
             claude_oauth_token_env: Some(name.into()),
             ..Options::default()
         }
+    }
+
+    #[test]
+    fn a_consigne_file_is_for_run_only() {
+        let parse = |args: &[&str]| parse_from(args.iter().map(|a| a.to_string()));
+        let options = parse(&[
+            "run",
+            "/repo",
+            "--consigne-file",
+            "/tmp/a.md",
+            "--consigne-file",
+            "/tmp/b.md",
+        ])
+        .unwrap();
+        assert_eq!(
+            options.consigne_files,
+            [PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.md")]
+        );
+        assert_eq!(options.positional, ["run", "/repo"]);
+        let Err(error) = parse(&["usecase", "bug", "--consigne-file", "/tmp/a.md"]) else {
+            panic!("--consigne-file accepted outside run");
+        };
+        assert!(error.contains("qu'avec run"), "{error}");
+        assert!(parse(&["run", "/repo", "--consigne-file"]).is_err());
     }
 
     /// The product rule holds in a build for the user: the option is refused before

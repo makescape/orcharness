@@ -74,6 +74,10 @@ fn deny(reason: &str) -> Answer {
 }
 
 impl Approver for UiApprover {
+    fn supports_durable_revision_cards(&self) -> bool {
+        true
+    }
+
     fn decide(&self, card: &Card) -> Answer {
         let (reply, answer) = mpsc::channel();
         self.pending().insert(

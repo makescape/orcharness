@@ -23,6 +23,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+
+static TRUST_WRITES: Mutex<()> = Mutex::new(());
 
 /// Where a session stands with its project's declarations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -108,12 +111,14 @@ impl Harness {
     /// or MCP servers the user has not trusted as they are, a card asks, and the caller
     /// waits for the answer. Nothing is started here; the driver starts the engine after.
     pub fn settle_trust(&self, task: &mut Task) -> Result<Settled, HarnessError> {
+        self.check_task_system(task)?;
+        task.system_ready = false;
         if self.declined(task)? {
             task.trust = TaskTrust::Declined;
-            return Ok(Settled::Declined);
+            return settle_declined(task);
         }
         task.trust = TaskTrust::Open;
-        let found = Declarations::read_down(&task.worktree.path, &task.rules.dir);
+        let found = task_declarations(task);
         if found.is_empty() {
             return Ok(Settled::Nothing);
         }
@@ -123,6 +128,7 @@ impl Harness {
             .as_ref()
             .is_some_and(|r| found.covered_by(&r.declarations))
         {
+            task.system_ready = task.system.is_some();
             return Ok(Settled::Trusted);
         }
         let card = trust_card(
@@ -137,6 +143,7 @@ impl Harness {
         self.record(&task.id, None, "project.trust_asked", asked)?;
         match self.approver.decide(&card).decision {
             Decision::Allow => {
+                self.check_task_system(task)?;
                 self.keep_trust(&project, &found)?;
                 self.record(
                     &task.id,
@@ -144,6 +151,7 @@ impl Harness {
                     "project.trusted",
                     json!({ "project": project, "cardId": card.id, "declarations": found.items }),
                 )?;
+                task.system_ready = task.system.is_some();
                 Ok(Settled::Trusted)
             }
             Decision::Deny { reason } => {
@@ -154,7 +162,7 @@ impl Harness {
                     "project.trust_declined",
                     json!({ "project": project, "cardId": card.id, "reason": reason, "declarations": found.items }),
                 )?;
-                Ok(Settled::Declined)
+                settle_declined(task)
             }
         }
     }
@@ -167,7 +175,7 @@ impl Harness {
         if self.declined(task)? {
             return Ok(Vec::new());
         }
-        let found = Declarations::read_down(&task.worktree.path, &task.rules.dir);
+        let found = task_declarations(task);
         if found.is_empty() {
             return Ok(Vec::new());
         }
@@ -220,6 +228,9 @@ impl Harness {
                 project.display()
             )));
         }
+        let _write = TRUST_WRITES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let removed = store::remove(&self.config.data_dir, project)?;
         if removed {
             let payload = json!({ "project": project });
@@ -241,15 +252,18 @@ impl Harness {
     /// project, read by its own sessions, stay trusted. A declaration read again replaces
     /// its earlier content.
     fn keep_trust(&self, project: &Path, found: &Declarations) -> Result<(), HarnessError> {
+        let _write = TRUST_WRITES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let earlier = store::read(&self.config.data_dir, project)?;
         let kept = earlier
             .into_iter()
             .flat_map(|r| r.declarations)
             .filter(|old| {
-                !found
-                    .items
-                    .iter()
-                    .any(|d| (d.kind, &d.source, &d.name) == (old.kind, &old.source, &old.name))
+                !found.items.iter().any(|d| {
+                    (d.kind, &d.source, &d.name) == (old.kind, &old.source, &old.name)
+                        && (d.kind != DeclarationKind::System || d.sha256 == old.sha256)
+                })
             });
         let record = TrustRecord {
             project: project.to_path_buf(),
@@ -279,6 +293,24 @@ impl Harness {
     }
 }
 
+fn task_declarations(task: &Task) -> Declarations {
+    let mut found = Declarations::read_down(&task.worktree.path, &task.rules.dir);
+    if let Some(system) = &task.system {
+        found.items.push(system.declaration());
+    }
+    found
+}
+
+fn settle_declined(task: &mut Task) -> Result<Settled, HarnessError> {
+    if task.system.is_some() {
+        task.mcp.take();
+        return Err(HarnessError::System(
+            "La confiance du système a été refusée pour cette session".into(),
+        ));
+    }
+    Ok(Settled::Declined)
+}
+
 fn trust_card(
     id: String,
     task: &Task,
@@ -289,6 +321,7 @@ fn trust_card(
     let count = |kind| found.items.iter().filter(|d| d.kind == kind).count();
     let (servers, skills) = (count(DeclarationKind::Mcp), count(DeclarationKind::Skill));
     let agents = count(DeclarationKind::Agent);
+    let systems = count(DeclarationKind::System);
     let plural = |n: usize, one: &str, many: &str| match n {
         1 => format!("1 {one}"),
         n => format!("{n} {many}"),
@@ -297,6 +330,13 @@ fn trust_card(
         (servers > 0).then(|| plural(servers, "serveur MCP", "serveurs MCP")),
         (skills > 0).then(|| plural(skills, "skill", "skills")),
         (agents > 0).then(|| plural(agents, "agent", "agents")),
+        (systems > 0).then(|| {
+            plural(
+                systems,
+                "système d’orchestration",
+                "systèmes d’orchestration",
+            )
+        }),
     ]
     .into_iter()
     .flatten()

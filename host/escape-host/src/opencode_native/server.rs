@@ -12,6 +12,22 @@ use std::{
 };
 static SERVERS: LazyLock<Mutex<HashMap<String, Weak<Server>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static START_LOCKS: LazyLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn start_lock(key: &str) -> Result<Arc<Mutex<()>>, String> {
+    let mut locks = START_LOCKS
+        .lock()
+        .map_err(|_| "registre des démarrages OpenCode verrouillé")?;
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key.to_owned(), Arc::downgrade(&lock));
+    Ok(lock)
+}
+
 pub struct Server {
     data: PathBuf,
     ledger: Option<(PathBuf, String)>,
@@ -27,42 +43,39 @@ impl Server {
             return Err("OpenCode est désactivé dans Fournisseurs".into());
         }
         let key = format!("{}:{}", data.display(), settings::profile(s)?);
+        let key_lock = start_lock(&key)?;
+        let _starting = key_lock
+            .lock()
+            .map_err(|_| "démarrage OpenCode verrouillé")?;
+        {
+            let mut servers = SERVERS
+                .lock()
+                .map_err(|_| "registre des serveurs OpenCode verrouillé")?;
+            servers.retain(|_, v| v.strong_count() > 0);
+            if let Some(server) = servers.get(&key).and_then(Weak::upgrade) {
+                if server.running() {
+                    return Ok(server);
+                }
+            }
+        }
+        // Starting or probing a server can take seconds. It must not retain the
+        // registry lock and delay unrelated server instances.
+        let server = Arc::new(Self::start(data, s)?);
         let mut servers = SERVERS
             .lock()
             .map_err(|_| "registre des serveurs OpenCode verrouillé")?;
-        servers.retain(|_, v| v.strong_count() > 0);
-        if let Some(server) = servers.get(&key).and_then(Weak::upgrade) {
-            if server.running() {
-                return Ok(server);
-            }
-        }
-        let server = Arc::new(Self::start(data, s)?);
         servers.insert(key, Arc::downgrade(&server));
         Ok(server)
     }
     fn start(data: &Path, s: &Settings) -> Result<Self, String> {
-        let password = settings::secret(data, s.password_ref.as_deref())?
-            .unwrap_or(SecretValue::new(settings::random()?));
-        let client = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|_| "client HTTP OpenCode indisponible")?;
         if !s.server_url.is_empty() {
-            let server = Self {
-                data: data.into(),
-                ledger: None,
-                owned_pid: None,
-                base: s.server_url.clone(),
-                password: settings::secret(data, s.password_ref.as_deref())?
-                    .unwrap_or(SecretValue::new(String::new())),
-                client,
-                child: Mutex::new(None),
-            };
+            let server = Self::external(data, s)?;
             server.verify()?;
             return Ok(server);
         }
+        let password = settings::secret(data, s.password_ref.as_deref())?
+            .unwrap_or(SecretValue::new(settings::random()?));
+        let client = Self::client()?;
         if let Some((record, path)) = super::ledger::read(data, s)? {
             let saved = settings::secret(data, Some(&record.password_ref))?
                 .ok_or("mot de passe du serveur OpenCode absent")?;
@@ -148,6 +161,28 @@ impl Server {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    fn client() -> Result<reqwest::blocking::Client, String> {
+        reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| "client HTTP OpenCode indisponible".into())
+    }
+
+    pub(super) fn external(data: &Path, settings: &Settings) -> Result<Self, String> {
+        settings::check_server_url(&settings.server_url)?;
+        Ok(Self {
+            data: data.into(),
+            ledger: None,
+            owned_pid: None,
+            base: settings.server_url.clone(),
+            password: settings::secret(data, settings.password_ref.as_deref())?
+                .unwrap_or(SecretValue::new(String::new())),
+            client: Self::client()?,
+            child: Mutex::new(None),
+        })
+    }
     pub fn running(&self) -> bool {
         let Ok(mut child) = self.child.lock() else {
             return false;
@@ -157,7 +192,11 @@ impl Server {
             .is_none_or(|child| matches!(child.try_wait(), Ok(None)))
     }
     fn verify(&self) -> Result<(), String> {
-        let info = self.call(reqwest::Method::GET, "/api/info", None)?;
+        self.verify_with_timeout(Duration::from_secs(20))
+    }
+
+    pub(super) fn verify_with_timeout(&self, timeout: Duration) -> Result<(), String> {
+        let info = self.call_with_timeout(reqwest::Method::GET, "/api/info", None, timeout)?;
         let version = info["version"]
             .as_str()
             .ok_or("serveur sans version OpenCode")?;
@@ -172,9 +211,20 @@ impl Server {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
+        self.call_with_timeout(method, path, body, Duration::from_secs(20))
+    }
+
+    fn call_with_timeout(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let mut request = self
             .client
             .request(method.clone(), format!("{}{path}", self.base))
+            .timeout(timeout.min(Duration::from_secs(20)))
             .basic_auth("opencode", Some(self.password.expose()));
         if let Some(body) = body {
             request = request
@@ -208,6 +258,65 @@ impl Server {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&bytes).map_err(|_| "réponse JSON OpenCode illisible".into())
+    }
+
+    pub(super) fn stop_session(
+        &self,
+        session: &str,
+        inbox: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let call = |method, path: &str, body| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("délai d’arrêt OpenCode dépassé".into());
+            }
+            match self.call_with_timeout(method, path, body, left) {
+                Ok(_) => Ok(()),
+                Err(error) if error.ends_with("HTTP 404") => Ok(()),
+                Err(error) => Err(error),
+            }
+        };
+        let cancellation = if let Some(id) = inbox {
+            call(
+                reqwest::Method::DELETE,
+                &format!("/api/session/{session}/inbox/{id}"),
+                None,
+            )
+        } else {
+            Ok(())
+        };
+        let interruption = call(
+            reqwest::Method::POST,
+            &format!("/api/session/{session}/interrupt?resume=false"),
+            Some(serde_json::json!({})),
+        );
+        cancellation.and(interruption)
+    }
+
+    pub(super) fn confirm_empty_inbox(
+        &self,
+        session: &str,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("délai d’arrêt OpenCode dépassé".into());
+        }
+        match self.call_with_timeout(
+            reqwest::Method::GET,
+            &format!("/api/session/{session}/inbox"),
+            None,
+            left,
+        ) {
+            Ok(value) if value["data"].as_array().is_some_and(Vec::is_empty) => Ok(()),
+            Ok(value) if value["data"].is_array() => {
+                Err("annule les entrées encore en attente dans OpenCode avant de réessayer".into())
+            }
+            Ok(_) => Err("file OpenCode illisible".into()),
+            Err(error) if error.ends_with("HTTP 404") => Ok(()),
+            Err(error) => Err(error),
+        }
     }
     pub fn location(path: &str, cwd: &Path) -> String {
         let query = reqwest::Url::parse_with_params(
@@ -276,5 +385,22 @@ impl Drop for Server {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod start_lock_tests {
+    use super::*;
+
+    #[test]
+    fn starts_for_the_same_instance_serialize_without_blocking_other_instances() {
+        let first = start_lock("test-same-instance").unwrap();
+        let second = start_lock("test-same-instance").unwrap();
+        let other = start_lock("test-other-instance").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &other));
+        let _guard = first.lock().unwrap();
+        assert!(second.try_lock().is_err());
+        assert!(other.try_lock().is_ok());
     }
 }

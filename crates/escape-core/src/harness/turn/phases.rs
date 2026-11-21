@@ -61,18 +61,38 @@ impl Harness {
             request,
             grouping,
             exit,
+            false,
         )?;
-        Ok(match decision {
-            Decision::Allow => ToolResult::Completed {
-                id,
-                output: json!({"allowed":true}),
-                images: Vec::new(),
-            },
-            Decision::Deny { reason } => {
-                *denied += 1;
-                ToolResult::Denied { id, reason }
-            }
-        })
+        Ok(permission_result(id, decision, denied))
+    }
+    pub(super) fn tool_permission(
+        &self,
+        task: &mut Task,
+        id: String,
+        name: String,
+        input: Value,
+        denied: &mut usize,
+    ) -> Result<ToolResult, HarnessError> {
+        let request = PermissionRequest {
+            kind: RequestKind::Tool,
+            name,
+            input,
+        };
+        let decision = self.authorize_grouped(
+            &task.id,
+            task.turn,
+            task.mode,
+            task.taint.sources(),
+            request,
+            None,
+            false,
+            true,
+        )?;
+        self.check_task_system(task)?;
+        if let Some(reason) = task.turn_control.stopped() {
+            return Err(HarnessError::Stopped(reason));
+        }
+        Ok(permission_result(id, decision, denied))
     }
     pub(super) fn finish_runtime_turn(
         &self,
@@ -84,10 +104,9 @@ impl Harness {
     ) -> Result<TurnSummary, HarnessError> {
         let (executed, denied, messages) = stats;
         if let Some(error) = &stopped {
-            engine.abandon_turn(&error.to_string());
+            self.settle_stopped_usage(task, engine, &error.to_string(), "main")?;
         }
         let turn = task.turn;
-        self.turn_measured(task, turn, engine.name())?;
         let checkpoint = task
             .worktree
             .checkpoint(&format!("escape {} · tour {turn}", task.id), &task.scratch)?;
@@ -110,6 +129,20 @@ impl Harness {
             checkpoint,
             completion,
         })
+    }
+}
+
+fn permission_result(id: String, decision: Decision, denied: &mut usize) -> ToolResult {
+    match decision {
+        Decision::Allow => ToolResult::Completed {
+            id,
+            output: json!({"allowed":true}),
+            images: Vec::new(),
+        },
+        Decision::Deny { reason } => {
+            *denied += 1;
+            ToolResult::Denied { id, reason }
+        }
     }
 }
 

@@ -68,15 +68,19 @@ impl RuntimeView {
         }
     }
 
-    /// The official installer takes a version, and links it from `~/.local/bin/claude`,
-    /// where `escape_engine_claude::default_program` looks first.
+    /// The official installer, without a version: it installs the latest, which is what
+    /// Claude Code updates itself to anyway and what escape runs, and links it from
+    /// `~/.local/bin/claude`, where `escape_engine_claude::default_program` looks first.
     pub(super) fn with_claude_command(mut self) -> Self {
         if self.state != "ready" {
-            self.install_command = Some(if cfg!(windows) {
-                format!("& ([scriptblock]::Create((irm https://claude.ai/install.ps1))) {CLAUDE_VERSION}")
-            } else {
-                format!("curl -fsSL https://claude.ai/install.sh | bash -s {CLAUDE_VERSION}")
-            });
+            self.install_command = Some(
+                if cfg!(windows) {
+                    "irm https://claude.ai/install.ps1 | iex"
+                } else {
+                    "curl -fsSL https://claude.ai/install.sh | bash"
+                }
+                .into(),
+            );
         }
         self
     }
@@ -102,7 +106,12 @@ mod tests {
         let other = RuntimeView::any_version(Some("9.9.9".into()));
         assert_eq!(other.state, "ready");
         assert_eq!(other.with_claude_command().install_command, None);
-        let missing = RuntimeView::missing(CLAUDE_VERSION).with_claude_command();
-        assert!(missing.install_command.unwrap().contains(CLAUDE_VERSION));
+        let command = RuntimeView::missing(CLAUDE_VERSION)
+            .with_claude_command()
+            .install_command
+            .unwrap();
+        assert!(command.starts_with(if cfg!(windows) { "irm " } else { "curl " }));
+        // The latest, never a version that Claude Code has since left behind.
+        assert!(!command.contains(|c: char| c.is_ascii_digit()), "{command}");
     }
 }

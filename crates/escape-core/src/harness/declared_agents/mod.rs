@@ -37,6 +37,14 @@ pub fn user_agents_path() -> Option<PathBuf> {
     Some(user_config_dir()?.join("agents"))
 }
 
+pub(super) fn validate_system_agent(text: &str, name: &str) -> Result<(), String> {
+    let parsed = file::parse(text, file::Format::Escape)?;
+    if parsed.name != name || !parsed.notes.is_empty() {
+        return Err("nom ou paramètres invalides".into());
+    }
+    Ok(())
+}
+
 impl Harness {
     /// The agents of `task` as they are now; none without a source of sub-agents, as
     /// in the CLI and the bench, which cannot delegate.
@@ -57,6 +65,7 @@ impl Harness {
             skills: &task.skills,
             mcp: &mcp,
             source,
+            system: task.system.as_ref().filter(|_| task.system_ready),
         }))
     }
 

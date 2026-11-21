@@ -112,6 +112,22 @@ pub struct ScheduleEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub approval: Option<ScheduleApproval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScheduleApproval {
+    pub coordinator: String,
+    pub common_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub directory_identity: Option<String>,
+    pub system: Option<String>,
+    pub system_digest: Option<String>,
 }
 
 /// What the host kept of a schedule's runs (`schedules-state.json`).
@@ -127,6 +143,14 @@ pub struct ScheduleRun {
     pub failures: u32,
     /// Why the host stopped this schedule; changing its entry starts it again.
     pub disabled: Option<String>,
+    /// A run still being admitted or requiring reconciliation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub starting: Option<String>,
+    /// Why admission cannot be reconciled automatically.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub start_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

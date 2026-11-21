@@ -288,37 +288,68 @@ pub enum Lookup {
 /// its interpreter, and the digest of what it holds (a stat per file, 20 to
 /// 40 ms for the real lock, once per task opened).
 pub fn find(data_dir: &Path, probe: &Probe, lock: &str) -> Lookup {
+    let (dir, python, manifest) = match sealed(data_dir, probe, lock) {
+        Ok(sealed) => sealed,
+        Err(lookup) => return lookup,
+    };
+    let expected = manifest.contents.as_deref().unwrap_or_default();
+    match integrity::digest(&dir) {
+        Ok(found) if found == expected => Lookup::Ready(Box::new(ManagedEnv {
+            dir,
+            python,
+            manifest,
+        })),
+        Ok(_) => Lookup::Altered {
+            dir,
+            reason: "contenu changé depuis la préparation (paquet ajouté, retiré ou modifié)"
+                .into(),
+        },
+        Err(error) => Lookup::Altered {
+            dir,
+            reason: format!("contenu illisible : {error}"),
+        },
+    }
+}
+
+/// The interpreter of that environment as its manifest records it, without the
+/// digest of what it holds: for what is only shown (`harness_status`), at no
+/// cost per call. Never a licence to run it: only [`find`] says a kernel may.
+pub fn recorded(data_dir: &Path, probe: &Probe, lock: &str) -> Option<PathBuf> {
+    sealed(data_dir, probe, lock)
+        .ok()
+        .map(|(_, python, _)| python)
+}
+
+/// Everything [`find`] checks but the digest: the folder, a manifest of this
+/// fingerprint that holds a digest, and its interpreter.
+fn sealed(
+    data_dir: &Path,
+    probe: &Probe,
+    lock: &str,
+) -> Result<(PathBuf, PathBuf, Manifest), Lookup> {
     let fingerprint = fingerprint(probe, lock);
     let dir = root(data_dir).join(&fingerprint);
     if !dir.is_dir() {
-        return Lookup::Absent;
+        return Err(Lookup::Absent);
     }
     let altered = |reason: &str| Lookup::Altered {
         dir: dir.clone(),
         reason: reason.to_owned(),
     };
     let Some(manifest) = read_manifest(&dir) else {
-        return altered("manifeste absent ou illisible");
+        return Err(altered("manifeste absent ou illisible"));
     };
     let python = interpreter(&dir);
     if manifest.fingerprint != fingerprint {
-        return altered("manifeste d'une autre empreinte");
+        return Err(altered("manifeste d'une autre empreinte"));
     }
     if !python.is_file() {
-        return altered("interpréteur absent");
+        return Err(altered("interpréteur absent"));
     }
-    let Some(expected) = &manifest.contents else {
-        return altered("préparé avant le contrôle d'intégrité");
-    };
-    match integrity::digest(&dir) {
-        Ok(found) if &found == expected => Lookup::Ready(Box::new(ManagedEnv {
-            dir,
-            python,
-            manifest,
-        })),
-        Ok(_) => altered("contenu changé depuis la préparation (paquet ajouté, retiré ou modifié)"),
-        Err(error) => altered(&format!("contenu illisible : {error}")),
+    if manifest.contents.is_none() {
+        return Err(altered("préparé avant le contrôle d'intégrité"));
     }
+    Ok((dir, python, manifest))
 }
 
 /// Ends an environment: the manifest, with the digest of what `dir` holds, then

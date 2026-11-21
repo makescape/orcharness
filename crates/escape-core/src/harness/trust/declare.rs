@@ -47,6 +47,7 @@ pub enum DeclarationKind {
     Skill,
     /// An agent file (DEV-ESC-70), [`crate::harness::declared_agents`].
     Agent,
+    System,
 }
 
 /// One MCP server or one skill, as the project declares it now.

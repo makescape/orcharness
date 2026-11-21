@@ -23,7 +23,7 @@
 //! What a start needs is read from the journals when the node is ready, and used only
 //! if its task is created then: a node whose task exists already is never combined
 //! again.
-use super::replay::PlanView;
+use super::replay::ReplayedPlan;
 use crate::harness::{Harness, HarnessError};
 use escape_git::{Change, Combination, CombineError, Worktree, COMBINE_MIN_GIT};
 use escape_store::journal::Event;
@@ -111,6 +111,7 @@ needed. Tell the user to update git, then to start this task again",
                 format!("combine: the commit {commit} of {node} is not in the repository any more")
             }
             CombineError::Git(error) => format!("combine: git failed: {error}"),
+            CombineError::Attachments => "combine: a change contains harness attachment files".into(),
         })?;
         let (commit, applied) = match combination {
             Combination::Combined { commit, applied } => (commit, applied),
@@ -188,10 +189,36 @@ holds theirs and yours.",
 }
 
 impl Harness {
+    /// All accepted changes of an automatic plan, with shared dependencies once.
+    pub(super) fn combine_all(&self, plan: &ReplayedPlan) -> Result<Combine, HarnessError> {
+        let mut parts = Vec::new();
+        let mut tainted = Vec::new();
+        let mut seen = HashSet::new();
+        let mut walk = Walk {
+            harness: self,
+            plan,
+            parts: &mut parts,
+            tainted: &mut tainted,
+            seen: &mut seen,
+        };
+        let mut failure = None;
+        for index in 0..plan.view.nodes.len() {
+            if let Err(reason) = walk.node(index)? {
+                failure = Some(reason);
+                break;
+            }
+        }
+        Ok(Combine {
+            parts: failure.map_or(Ok(parts), Err),
+            tainted,
+            conflict: RefCell::default(),
+        })
+    }
+
     /// What node `i` of `plan` combines, from the journals of the workers it comes after.
-    pub(in crate::harness) fn combine_of(
+    pub(super) fn combine_of(
         &self,
-        plan: &PlanView,
+        plan: &ReplayedPlan,
         i: usize,
     ) -> Result<Combine, HarnessError> {
         let mut parts = Vec::new();
@@ -220,7 +247,7 @@ impl Harness {
 /// The parts of a combining node, each dependency once.
 struct Walk<'a> {
     harness: &'a Harness,
-    plan: &'a PlanView,
+    plan: &'a ReplayedPlan,
     parts: &'a mut Vec<Part>,
     tainted: &'a mut Vec<String>,
     seen: &'a mut HashSet<String>,
@@ -232,8 +259,8 @@ impl Walk<'_> {
     /// The dependencies of node `i`, in the order the plan declares them.
     fn after(&mut self, i: usize) -> Walked {
         let plan = self.plan;
-        let after = &plan.nodes[i].node.after;
-        for (j, view) in plan.nodes.iter().enumerate() {
+        let after = &plan.view.nodes[i].node.after;
+        for (j, view) in plan.view.nodes.iter().enumerate() {
             if after.contains(&view.node.id) {
                 if let Err(reason) = self.node(j)? {
                     return Ok(Err(reason));
@@ -245,8 +272,13 @@ impl Walk<'_> {
 
     fn node(&mut self, j: usize) -> Walked {
         let plan = self.plan;
-        let view = &plan.nodes[j];
+        let view = &plan.view.nodes[j];
         let id = &view.node.id;
+        if plan.automatic.is_some() && !plan.accepted.contains_key(id) {
+            return Ok(Err(format!(
+                "combine: `{id}` has no accepted checkpoint for this automatic plan"
+            )));
+        }
         if !self.seen.insert(id.clone()) {
             return Ok(Ok(()));
         }
@@ -264,13 +296,20 @@ impl Walk<'_> {
         };
         // Its current base, as its `result` reads it: `task.created.base`, unless a
         // rebase (or a restore across one) moved it since.
-        let Some(base) = crate::harness::rebase::task_base(&events) else {
+        let base = match plan.accepted.get(id) {
+            Some(accepted) => Some(accepted.base.clone()),
+            None => crate::harness::rebase::task_base(&events),
+        };
+        let Some(base) = base else {
             return Ok(Err(format!(
                 "combine: the worker {task} of `{id}` has no base"
             )));
         };
         let rebased = created.payload["base"].as_str() != Some(base.as_str());
-        let last = last_checkpoint(&events);
+        let last = match plan.accepted.get(id) {
+            Some(accepted) => Some(accepted.commit.clone()),
+            None => last_checkpoint(&events),
+        };
         // Nothing to apply, as its own `result` and apply show: journaled, a no-op.
         let Some(last) = last.filter(|last| *last != base) else {
             self.parts.push(Part {

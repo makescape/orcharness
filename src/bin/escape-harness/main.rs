@@ -120,6 +120,8 @@ Moteurs (--engine, --engines), nommés fournisseur@harnais
 
 Options
   --review-config <JSON> Politique de revue (déclenchement, relecteur, contrôles et limites), avec runtime.verify=on
+  --consigne-file <f>   run : une consigne lue dans un fichier, après celles de la ligne de commande
+                        (répétable) ; son texte n'apparaît pas dans la liste des processus
   --request-review      Demande une revue au prochain candidat, même avec une politique manuelle
   --flag <nom>[=on|off] Active ou coupe un feature flag pour cette commande (répétable ;
                         aussi ESCAPE_FLAGS=nom=on,autre=off ; ordre : défaut < fichier < env < option)
@@ -203,6 +205,10 @@ Options
                         AAAA-MM-JJ_HH-MM-SS.md par bench, lu par l'inspecteur, page Benchmarks)";
 
 fn main() -> ExitCode {
+    if std::env::args().skip(1).eq(["--version".to_owned()]) {
+        println!("escape-harness {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     escape_sandbox::run_launcher_if_asked();
     let options = match cli::parse() {
         Ok(options) => options,

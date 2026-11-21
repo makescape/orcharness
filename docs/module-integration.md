@@ -81,6 +81,28 @@ combine) and B (fallback, broker, providers, schedules).
 - `cargo test --workspace`: exit 0; 63 test binaries, 1117 passed, 0 failed, 11 ignored (1086 + 16 from A + 14 from
   B + 1 interaction test). The flaky `opencode_native::tests::real_opencode_native_catalog_and_stream_without_a_paid_provider`
   passed in this run.
+- Follow-up 16/11/2026: the same OpenCode test source passed once through `cargo test` and 10 consecutive direct
+  repetitions on macOS with OpenCode 2.2.6 and its local fake provider. These runs used the isolated updater prototype;
+  they did not reproduce or explain the earlier intermittent failure and do not establish that it is fixed.
+- Later on 16/11, after integrating the updater gate, `cargo fmt --all --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` passed on macOS. `cargo test --workspace` stopped at
+  `escape-search`: `a_write_is_found_by_the_very_next_search`,
+  `changes_from_before_during_and_after_the_baseline_are_all_seen`, and
+  `the_index_gives_the_scan_reply_through_every_kind_of_change` failed, including on a serial rerun. The failures
+  concern watcher startup or reliance on its Git fallback; the test assertions observed did not show incorrect
+  search results. A separate temporary Git worktree probe did start and prime the watcher, so the cause remains
+  unconfirmed. `cargo test -p escape-store` passed independently after the workspace stopped. The test expecting
+  Matplotlib, Linux-container-only tests, and several Codex contracts skipped their checks in this environment.
+  The latter contracts passed separately for the installed Codex 0.169.0, not the pinned 0.164.0. The Claude SDK
+  signed-out contract passed separately with `ESCAPE_CLAUDE_SDK` set to the locally built bridge.
+- After the target directory was cleaned and the development profiles changed, a fresh serial
+  `cargo test -p escape-search --test search -- --test-threads=1` passed all seven tests. A fresh
+  `cargo test --workspace` also exited successfully on macOS, including those seven tests. The earlier failures
+  and the different behavior of the copied test executable remain unexplained; neither run proves their root cause.
+- A locked `cargo check --target x86_64-pc-windows-msvc --tests` passed for `escape-sandbox`, `escape-platform`,
+  `escape-git`, `escape-search`, and `escape-rpc` from macOS. The full workspace cross-check stopped in the
+  C toolchain because the Windows SDK headers were unavailable (`ring` reported `assert.h` missing).
+  The AppContainer tests still need execution on Windows. The latest published run for `bbf973b` covered macOS only.
 - With `ESCAPE_GIT_MERGE_BASE=synthetic`: `cargo test -p escape-git` (43 passed); `cargo test -p escape-core --lib --
   harness::rebase:: harness::plan:: harness::publish::` (47); `cargo test --test end_to_end -- plan_combine::
   publish_rebase::` (12); `cargo test -p escape-host -- rebase` (2).

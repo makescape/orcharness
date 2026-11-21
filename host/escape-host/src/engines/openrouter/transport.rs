@@ -95,11 +95,20 @@ impl Request {
     }
     #[cfg(test)]
     pub fn scripted(chunks: Vec<Value>) -> Self {
-        let (sender, receiver) = mpsc::sync_channel(chunks.len() + 1);
-        for chunk in chunks {
-            sender.send(Wire::Chunk(chunk)).ok();
+        Self::scripted_wire(
+            chunks
+                .into_iter()
+                .map(Wire::Chunk)
+                .chain([Wire::Done])
+                .collect(),
+        )
+    }
+    #[cfg(test)]
+    pub fn scripted_wire(events: Vec<Wire>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(events.len());
+        for event in events {
+            sender.send(event).unwrap();
         }
-        sender.send(Wire::Done).ok();
         Self {
             receiver,
             cancel: Arc::new(AtomicBool::new(false)),

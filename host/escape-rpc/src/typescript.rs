@@ -13,8 +13,8 @@ use ts_rs::{Config, TS};
 
 use crate::methods::{SERVER_SHUTDOWN, SERVER_VERSION, SUBSCRIBE};
 use crate::{
-    accounts, activity, changes, envelope, files, models, modules, opencode, programs, providers,
-    session, METHODS, PROTOCOL_VERSION,
+    accounts, activity, budget, changes, envelope, files, models, modules, opencode,
+    orchestration_review, programs, providers, reset, session, systems, METHODS, PROTOCOL_VERSION,
 };
 
 /// Set to write the file instead of comparing it.
@@ -93,9 +93,26 @@ fn contract() -> String {
     ));
 
     section(&mut out, "session");
+    declare::<session::Idempotency>(&cfg, &mut out);
+    declare::<reset::FactoryReset>(&cfg, &mut out);
+    declare::<reset::ResetReport>(&cfg, &mut out);
+    declare::<systems::SystemImport>(&cfg, &mut out);
+    declare::<systems::SystemRef>(&cfg, &mut out);
+    declare::<systems::SystemView>(&cfg, &mut out);
+    declare::<budget::BudgetSet>(&cfg, &mut out);
+    declare::<budget::PoolView>(&cfg, &mut out);
+    declare::<orchestration_review::ReviewAnchor>(&cfg, &mut out);
+    declare::<orchestration_review::ReviewRemark>(&cfg, &mut out);
     declare::<session::TaskState>(&cfg, &mut out);
     declare::<session::Isolation>(&cfg, &mut out);
     declare::<session::TaskView>(&cfg, &mut out);
+    declare::<session::WakeSet>(&cfg, &mut out);
+    declare::<session::PlanAction>(&cfg, &mut out);
+    declare::<session::PlanAssemblyAction>(&cfg, &mut out);
+    declare::<session::PlanAssemblyProposalView>(&cfg, &mut out);
+    declare::<session::PlanHold>(&cfg, &mut out);
+    declare::<session::PlanControl>(&cfg, &mut out);
+    declare::<session::PlanControlState>(&cfg, &mut out);
     declare::<session::ForkView>(&cfg, &mut out);
     declare::<session::AttachmentInput>(&cfg, &mut out);
 
@@ -111,6 +128,7 @@ fn contract() -> String {
     declare::<changes::DiffLine>(&cfg, &mut out);
     declare::<changes::FileChange>(&cfg, &mut out);
     declare::<changes::ChangesState>(&cfg, &mut out);
+    declare::<changes::ApplyRecovery>(&cfg, &mut out);
     declare::<changes::Changes>(&cfg, &mut out);
 
     section(&mut out, "accounts");
@@ -135,6 +153,7 @@ fn contract() -> String {
     declare::<modules::QuotaFallbacks>(&cfg, &mut out);
     declare::<modules::QuotaFallbacksSave>(&cfg, &mut out);
     declare::<modules::ScheduleRule>(&cfg, &mut out);
+    declare::<modules::ScheduleApproval>(&cfg, &mut out);
     declare::<modules::ScheduleEntry>(&cfg, &mut out);
     declare::<modules::ScheduleRun>(&cfg, &mut out);
     declare::<modules::ScheduleView>(&cfg, &mut out);

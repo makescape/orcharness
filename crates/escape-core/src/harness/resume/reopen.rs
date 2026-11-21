@@ -28,6 +28,7 @@ impl Harness {
             .find(|e| e.kind == "task.created")
             .ok_or_else(|| HarnessError::Reopen(format!("{task_id} est absente du journal")))?;
         let p = &created.payload;
+        let system = self.reopen_system(task_id, p)?;
         let git_dir = p["gitDir"].as_str().filter(|v| !v.is_empty());
         if p["inPlace"].as_bool() == Some(true) && git_dir.is_none() {
             return Err(HarnessError::Reopen(
@@ -72,7 +73,8 @@ impl Harness {
             )?;
         }
         // Journaled as given to the engine: the journal says what the model was told.
-        let recap = recap(&events);
+        self.recover_rlm_jobs(task_id, &events)?;
+        let mut recap = recap(&events);
         self.record(
             task_id,
             None,
@@ -86,17 +88,31 @@ impl Harness {
             self.record(task_id, None, "task.rules_changed", rules.journal())?;
         }
         let mode = journaled_mode(&events);
+        let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         let mut task = self.build_task(worktree, scratch, task_id, python, turn, mode)?;
         task.rules = rules;
+        task.system = system;
         // What the earlier turns read stays in the recap and the worktree.
         task.taint = crate::harness::taint::Taint::journaled(&events);
         // Its budget and what it spent go on from where they were.
         task.spend = crate::harness::budget::Spend::journaled(&events);
+        task.rlm.query_unmeasured = super::super::rlm::unknown_query_usage(&events);
         // A worker stays one, so it never starts workers of its own.
         task.coordinator = super::super::workers::journaled_coordinator(p);
+        task.worker_project = super::super::worker_projects::project_id(&p["worker"]);
+        if task.worker_project.is_some() {
+            self.set_mode(&mut task, mode)?;
+        }
+        if self.pool_enabled() || self.plan_auto_advance_enabled() {
+            self.recover_pool_measurement(&task, &self.journal.task_events(task_id)?)?;
+        }
         self.guard_skills(&mut task);
         // Resolved again, against what the engine of the session last got.
         self.take_skills(&mut task, journaled_skills(&events), false)?;
+        if let Some(note) = self.recover_rlm_state(&mut task, &events)? {
+            recap.push_str("\n\n");
+            recap.push_str(&note);
+        }
         Ok(Reopened { task, recap })
     }
 }
@@ -247,7 +263,7 @@ fn journaled_rules(events: &[Event]) -> &serde_json::Value {
 }
 
 /// The last turn started with no `turn.finished`, `turn.failed` or `turn.interrupted` after it.
-pub(in crate::harness) fn unfinished_turn(events: &[Event]) -> Option<u32> {
+pub fn unfinished_turn(events: &[Event]) -> Option<u32> {
     let mut open = None;
     for event in events {
         match event.kind.as_str() {

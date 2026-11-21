@@ -37,6 +37,7 @@ pub enum SkillOrigin {
     User,
     /// The task's folder, trusted by the user (DEV-ESC-62).
     Project,
+    System,
 }
 
 /// One skill as the model and the journal know it.
@@ -55,6 +56,8 @@ pub struct Skill {
     root: PathBuf,
     #[serde(skip)]
     folder: String,
+    #[serde(skip)]
+    captured: Option<(String, Vec<(String, String)>)>,
 }
 
 /// A skill there but not loaded, and why, for the user.
@@ -131,6 +134,44 @@ impl Skills {
             skills.push(skill);
         }
         Self::assemble(skills, warnings)
+    }
+
+    pub(super) fn with_system(
+        self,
+        system: &crate::harness::systems::BoundSystem,
+    ) -> Result<Self, String> {
+        let mut skills = Vec::new();
+        for name in &system.manifest.skills {
+            let folder = format!("skills/{name}");
+            let prefix = format!("{folder}/");
+            let text = system.snapshot.text(&format!("{folder}/SKILL.md"))?;
+            let front = frontmatter::parse(text, name)?;
+            let files: Vec<_> = system
+                .snapshot
+                .files()
+                .filter_map(|(path, bytes)| {
+                    path.strip_prefix(&prefix)
+                        .map(|path| (path.to_owned(), sha256(bytes)))
+                })
+                .collect();
+            skills.push(Skill {
+                name: front.name,
+                description: front.description,
+                path: format!("system:{}/{folder}", system.binding.id),
+                origin: SkillOrigin::System,
+                sha256: listing_digest(&files),
+                files: files.len(),
+                root: PathBuf::new(),
+                folder,
+                captured: Some((text.to_owned(), files)),
+            });
+        }
+        skills.extend(
+            self.skills
+                .into_iter()
+                .filter(|skill| !system.manifest.skills.contains(&skill.name)),
+        );
+        Ok(Self::assemble(skills, self.warnings))
     }
 
     fn assemble(skills: Vec<Skill>, warnings: Vec<SkillWarning>) -> Self {
@@ -233,12 +274,18 @@ impl Skills {
             origin: skill.origin,
             sha256: skill.sha256.clone(),
         };
-        let Read { text, files, .. } = read(&candidate).map_err(|_| {
+        let (text, files) = match &skill.captured {
+            Some((text, files)) => (text.clone(), files.clone()),
+            None => {
+                let Read { text, files, .. } = read(&candidate).map_err(|_| {
             format!(
                 "the skill `{name}` changed since it was loaded: it is not given until your next message, \
 and only if it is still allowed"
             )
-        })?;
+                })?;
+                (text, files)
+            }
+        };
         let cut = floor_char_boundary(&text, CONTENT_LIMIT);
         let files: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
         let summary = json!({
@@ -331,6 +378,7 @@ fn read(candidate: &Candidate) -> Result<Read, String> {
         files: files.len(),
         root: root.clone(),
         folder: folder.clone(),
+        captured: None,
     };
     Ok(Read { skill, text, files })
 }

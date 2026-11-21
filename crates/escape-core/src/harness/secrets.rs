@@ -294,6 +294,39 @@ pub(super) struct Walked {
 /// The secret files of `root`, breadth first, the folders listed, and whether
 /// the walk stopped at its bounds.
 pub(super) fn walk(root: &Path) -> Walked {
+    walk_with(root, false).expect("only a strict walk fails")
+}
+
+/// The values of every secret file of `root`, for a task that is not open here (a
+/// worker of an earlier launch, DEV-ESC-115): a folder that cannot be listed, or a
+/// secret file that cannot be read whole, is an error, never a value left unmasked.
+/// Within the same bounds as an open task's walk.
+#[cfg(feature = "orchestration")]
+pub(super) fn values_strict(root: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
+    let walked = walk_with(root, true)?;
+    walked
+        .files
+        .iter()
+        .map(|path| {
+            let (bytes, cut) = read_beneath(root, path, MAX_FILE_BYTES)
+                .map_err(|e| format!("{path} cannot be read: {e}"))?;
+            if cut {
+                return Err(format!(
+                    "{path} is over {MAX_FILE_BYTES} bytes and cannot be read whole"
+                ));
+            }
+            let values = match std::str::from_utf8(&bytes) {
+                Ok(text) => parse::values_of(path, text),
+                Err(_) => Vec::new(),
+            };
+            Ok((path.clone(), values))
+        })
+        .collect()
+}
+
+/// [`walk`]; `strict`, a folder that cannot be listed stops it with an error instead
+/// of being passed over.
+fn walk_with(root: &Path, strict: bool) -> Result<Walked, String> {
     let mut walked = Walked {
         files: Vec::new(),
         dirs: Vec::new(),
@@ -305,8 +338,12 @@ pub(super) fn walk(root: &Path) -> Walked {
         // Before the listing: what changes after it changes the stamp too.
         let stamped = stamp(root, &folder);
         // A folder that cannot be listed (a link swapped in, rights) is passed over.
-        let Ok((mut entries, more)) = list_beneath(root, &folder, MAX_ENTRIES - listed) else {
-            continue;
+        let (mut entries, more) = match list_beneath(root, &folder, MAX_ENTRIES - listed) {
+            Ok(listed) => listed,
+            Err(error) if strict => {
+                return Err(format!("the folder `{folder}` cannot be listed: {error}"))
+            }
+            Err(_) => continue,
         };
         walked.dirs.push((folder.clone(), depth, stamped));
         listed += entries.len();
@@ -319,7 +356,7 @@ pub(super) fn walk(root: &Path) -> Walked {
             match entry.kind {
                 EntryKind::File if is_secret_path(&path) => {
                     if walked.files.len() == MAX_FILES {
-                        return walked;
+                        return Ok(walked);
                     }
                     walked.files.push(path);
                 }
@@ -330,11 +367,11 @@ pub(super) fn walk(root: &Path) -> Walked {
             }
         }
         if more || listed >= MAX_ENTRIES {
-            return walked;
+            return Ok(walked);
         }
     }
     walked.cut = false;
-    walked
+    Ok(walked)
 }
 
 /// The sha256 of `path` and its values; `None` when it is gone, a link or unreadable.

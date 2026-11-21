@@ -6,11 +6,21 @@
 name: contracts
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - crates/**
+      - claude-sdk/**
+      - host/escape-host/src/compat/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/contracts.yml
   push:
     branches: [main]
     paths:
       - crates/**
       - claude-sdk/**
+      - host/escape-host/src/compat/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/contracts.yml
@@ -131,3 +141,6 @@ jobs:
         env:
           ESCAPE_CONTRACT_REQUIRED: '1'
         run: cargo test -p escape-engine-claude --test contract --test sdk_contract
+
+      - name: Vérifier les versions déclarées dans le manifeste embarqué
+        run: cargo test --locked -p escape-host --lib the_embedded_manifest_supports_the_validated_versions_only

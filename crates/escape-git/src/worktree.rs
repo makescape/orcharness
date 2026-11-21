@@ -86,6 +86,11 @@ pub fn common_dir(repo: &Path) -> Result<PathBuf, GitError> {
     Ok(resolved(dir))
 }
 
+/// The actual root of the repository containing this directory.
+pub fn repository_root(repo: &Path) -> Result<PathBuf, GitError> {
+    git_direct(repo, ["rev-parse", "--show-toplevel"], &[]).map(resolved)
+}
+
 /// The branch checked out in `dir`, if any.
 pub fn current_branch(dir: &Path) -> Result<Option<String>, GitError> {
     match git_direct(dir, ["symbolic-ref", "--short", "-q", "HEAD"], &[]) {

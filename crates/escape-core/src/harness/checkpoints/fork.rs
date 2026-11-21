@@ -49,6 +49,17 @@ impl Harness {
         let until = known.journal_until(&events);
         let recap = fork_recap(&until, source, &known.named());
         let account = journaled_account(&events);
+        let mut system = self.reopen_system(source, &created.payload)?;
+        if let (Some(system), Some(coordinator)) = (
+            &mut system,
+            crate::harness::workers::journaled_coordinator(&created.payload),
+        ) {
+            let events = self.journal.task_events(&coordinator)?;
+            if !events.iter().any(|event| event.kind == "task.created") {
+                return Err(HarnessError::Fork("coordinateur introuvable".into()));
+            }
+            system.inherited_mode = Some(system.mode(journaled_mode(&events)));
+        }
         let start = Start {
             mode: journaled_mode(&events),
             // The source's instance as journaled; none for an older one, resolved by
@@ -62,6 +73,7 @@ impl Harness {
             })),
             // A fork answers to the user, never to the coordinator of its source.
             worker: None,
+            system,
         };
         let p = &created.payload;
         // The base the checkpoint was made on: a rebase may have moved it since.

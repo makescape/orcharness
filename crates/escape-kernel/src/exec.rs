@@ -94,6 +94,16 @@ impl Kernel {
         self.next_exec += 1;
         let id = self.next_exec;
         let started = Instant::now();
+        if handler.cancelled() {
+            self.kill();
+            return Ok(ExecOutcome {
+                status: Outcome::Interrupted,
+                value: None,
+                error: None,
+                duration_ms: 0,
+                limit: None,
+            });
+        }
         if let Err(error) = self.send(&ToKernel::Exec {
             id,
             code: code.to_owned(),
@@ -148,9 +158,24 @@ impl Kernel {
         let mut over_cpu: Option<Breach> = None;
         let elapsed = || started.elapsed().as_millis() as u64;
         loop {
+            if handler.cancelled() {
+                self.kill();
+                return Ok(ExecOutcome {
+                    status: Outcome::Interrupted,
+                    value: None,
+                    error: None,
+                    duration_ms: elapsed(),
+                    limit: None,
+                });
+            }
             let wait = deadline.saturating_duration_since(Instant::now());
             let wake = handler.wake_in().filter(|wake| *wake < wait);
-            match self.events.recv_timeout(wake.unwrap_or(wait)) {
+            let event = if wait.is_zero() {
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                self.events.recv_timeout(wake.unwrap_or(wait))
+            };
+            match event {
                 Ok(Event::Frame(FromKernel::Output {
                     exec_id,
                     stream,

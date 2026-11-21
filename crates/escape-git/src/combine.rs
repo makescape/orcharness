@@ -48,6 +48,8 @@ pub enum CombineError {
     /// A commit of a change, or the base, is not in the repository (any more).
     #[error("{0} n'est pas un commit de ce dépôt")]
     Missing(String),
+    #[error("le changement contient des pièces jointes réservées au harness")]
+    Attachments,
 }
 
 /// Only a full object id reaches git as a commit: nothing that reads as an option,
@@ -68,6 +70,15 @@ impl Worktree {
         };
         for commit in std::iter::once(base).chain(changes.iter().flat_map(|c| [&*c.from, &*c.to])) {
             self.check_commit(commit)?;
+        }
+        for change in changes {
+            if self
+                .diff(&change.from, &change.to)?
+                .iter()
+                .any(|entry| crate::is_attachment_path(&entry.path))
+            {
+                return Err(CombineError::Attachments);
+            }
         }
         // A driver is a command of the configuration, which may run a file of a work
         // tree: `false` makes git count its file as a conflict, and run nothing else.
@@ -263,6 +274,51 @@ mod tests {
             )
             .unwrap()
         }
+    }
+
+    #[test]
+    fn combining_an_old_checkpoint_with_attachments_is_refused() {
+        let f = fixture();
+        let attachments = f.repo.join(".escape-attachments/batch");
+        std::fs::create_dir_all(&attachments).unwrap();
+        std::fs::write(attachments.join("private"), "private").unwrap();
+        git_direct(&f.repo, ["add", "-f", ".escape-attachments"], &[]).unwrap();
+        let identity: Vec<(&str, &OsStr)> =
+            IDENTITY.iter().map(|(k, v)| (*k, OsStr::new(*v))).collect();
+        git_direct(&f.repo, ["commit", "-q", "-m", "old checkpoint"], &identity).unwrap();
+        let to = git_direct(&f.repo, ["rev-parse", "HEAD"], &[]).unwrap();
+        let change = Change {
+            from: f.base.clone(),
+            to,
+            message: "combine".into(),
+        };
+        assert!(matches!(
+            f.coordinator.combine(&f.base, &[change]),
+            Err(CombineError::Attachments)
+        ));
+    }
+
+    #[test]
+    fn combining_a_unicode_attachment_alias_is_refused() {
+        let f = fixture();
+        let name = ".EſCAPE-ATTACHMENTſ";
+        let attachments = f.repo.join(name).join("batch");
+        std::fs::create_dir_all(&attachments).unwrap();
+        std::fs::write(attachments.join("private"), "private").unwrap();
+        git_direct(&f.repo, ["add", "-f", "--", name], &[]).unwrap();
+        let identity: Vec<(&str, &OsStr)> =
+            IDENTITY.iter().map(|(k, v)| (*k, OsStr::new(*v))).collect();
+        git_direct(&f.repo, ["commit", "-q", "-m", "old alias"], &identity).unwrap();
+        let to = git_direct(&f.repo, ["rev-parse", "HEAD"], &[]).unwrap();
+        let change = Change {
+            from: f.base.clone(),
+            to,
+            message: "combine".into(),
+        };
+        assert!(matches!(
+            f.coordinator.combine(&f.base, &[change]),
+            Err(CombineError::Attachments)
+        ));
     }
 
     #[test]

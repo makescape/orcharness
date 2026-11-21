@@ -34,7 +34,7 @@ revision: never modify a consumer application to make this workspace compile or 
   On Linux, the Landlock backend requires kernel 6.7+ and user namespaces: without them, any test that launches an engine
   or a kernel is skipped. In Docker, launch the container with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`
   (never `--privileged`), and run tests as a non-root user. Only contracts for missing CLIs are then skipped; on macOS, none are.
-- Contract tests (`crates/escape-engine-*/tests`) launch installed Codex and Claude Code offline: no subscription is used. If they fail on the version, read `CODEX_VERSION` / `CLAUDE_VERSION` before fixing anything else.
+- Contract tests (`crates/escape-engine-*/tests`) launch installed Codex and Claude Code offline: no subscription is used. A Codex or OpenCode that is not the pinned version is skipped (`SAUTÉ`); the Claude contract checks the installed version whatever it is and prints a `CONTRAT … pas la version validée` line when it is not `CLAUDE_VERSION`. Only `ESCAPE_<ENGINE>_CONTRACT_VERSION`, when someone sets it (nightly drift, `validate-engine`), requires an exact version: if a test fails on it, read that variable and `CODEX_VERSION` / `CLAUDE_VERSION` before fixing anything else.
 - A `bench` run whose control (`"control": true`) fails is invalid: do not derive a score from it.
 
 ## When it fails at runtime

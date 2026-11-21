@@ -14,6 +14,7 @@
 
 pub mod accounts;
 pub mod activity;
+pub mod budget;
 pub mod changes;
 pub mod envelope;
 pub mod files;
@@ -21,9 +22,12 @@ pub mod methods;
 pub mod models;
 pub mod modules;
 pub mod opencode;
+pub mod orchestration_review;
 pub mod programs;
 pub mod providers;
+pub mod reset;
 pub mod session;
+pub mod systems;
 #[cfg(test)]
 mod typescript;
 

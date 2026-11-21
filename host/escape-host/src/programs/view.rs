@@ -9,7 +9,10 @@ use crate::engines::EngineChoice;
 use crate::hub::TaskState;
 use crate::HarnessHost;
 use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 pub use escape_rpc::programs::{ManagedView, ManifestView, ProgramView};
 
@@ -31,6 +34,10 @@ pub struct EngineMaintenance {
     /// The update of the machine's program (`maintenance/`): who installed it, its last
     /// version, the command escape runs. `None` when the machine has none of its own.
     pub update: Option<crate::maintenance::UpdateView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updating: Option<bool>,
 }
 
 fn program_view(program: &Program) -> ProgramView {
@@ -83,6 +90,8 @@ impl EngineMaintenance {
                 origin: manifest.origin,
             },
             update: None,
+            machine_error: None,
+            updating: None,
         }
     }
 }
@@ -105,6 +114,80 @@ impl HarnessHost {
                 Some(&machine.path),
                 machine.version.as_deref(),
             )?);
+        }
+        Ok(view)
+    }
+
+    /// Refresh local discovery without waiting for published-version or manifest requests.
+    /// Explicit refresh also rereads the login shell when an older CLI is still available.
+    pub(crate) fn refresh_engine_program(
+        &self,
+        engine: EngineChoice,
+        reload_path: bool,
+    ) -> Result<EngineMaintenance, String> {
+        let ready = self.ready_ref()?;
+        let data_dir = &ready.data_dir;
+        if reload_path {
+            escape_platform::shell_path::refresh_login_path();
+        }
+        let refresh_data = data_dir.clone();
+        if let Err(error) = ready.reset.spawn("escape-compat", move |_| {
+            compat::refresh(&refresh_data);
+        }) {
+            eprintln!("[escape] manifeste de compatibilité non relu : {error}");
+        }
+        let engine = engine.runtime();
+        let manifest = compat::current(data_dir);
+        let scratch = super::scratch(data_dir);
+        let reads =
+            std::cell::RefCell::new(HashMap::<PathBuf, Result<Option<String>, String>>::new());
+        let read = |path: &Path| {
+            let key = escape_platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            reads
+                .borrow_mut()
+                .entry(key)
+                .or_insert_with(|| super::version::read_version(path, &scratch, true))
+                .clone()
+        };
+        let mut choice = engine
+            .program_reading(data_dir, read)
+            .ok_or_else(|| format!("{} n’a pas de programme qu’escape lise", engine.name()))?;
+        let needs_path = !choice.named
+            && choice.machine.as_ref().is_none_or(|program| {
+                engine.id() == "codex"
+                    && escape_engine_codex::standalone_program().as_ref() == Some(&program.path)
+            });
+        if !reload_path && needs_path {
+            escape_platform::shell_path::refresh_login_path();
+            if let Some(rechecked) = engine.program_reading(data_dir, read) {
+                choice = rechecked;
+            }
+        }
+        let error = match crate::maintenance::program::for_refresh(engine, &choice, data_dir, read)
+        {
+            Ok(machine) => {
+                choice.machine = machine;
+                None
+            }
+            Err(error) => Some(error),
+        };
+        let mut view = EngineMaintenance::of(&choice, &manifest);
+        view.machine_error = error;
+        view.updating = Some(ready.updates.updating(engine.id()));
+        if let (None, Some(machine)) = (&view.machine_error, &choice.machine) {
+            let mut update = self.read_engine_update(
+                engine,
+                Some(&machine.path),
+                machine.version.as_deref(),
+                Duration::ZERO,
+            )?;
+            if update.latest_version.is_none() {
+                update.can_update = false;
+                update.update_command = None;
+                update.manual_command = None;
+            }
+            view.updating = Some(update.updating);
+            view.update = Some(update);
         }
         Ok(view)
     }
