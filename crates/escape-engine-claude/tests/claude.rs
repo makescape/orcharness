@@ -734,6 +734,42 @@ fn the_refusal_fallback_flag_leaves_claude_code_its_fallback() {
     assert!(agent["refusal_fallback_disabled"].is_null(), "{agent}");
 }
 
+/// With the fallback on, a refusal Claude Code answered on another model does not end the
+/// turn: the cell runs, the turn ends normally, and the switch is journaled with both models.
+#[test]
+fn a_refusal_answered_on_the_fallback_model_goes_on_and_is_journaled() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "refusal_fallback")])
+    else {
+        return;
+    };
+    fake.config.refusal_fallback = true;
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-fallback-turn", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    let refusal = harness
+        .journal()
+        .events("claude-fallback-turn", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "engine.claude.refusal")
+        .unwrap();
+    assert_eq!(refusal.payload["fallback"], true);
+    assert_eq!(refusal.payload["originalModel"], "claude-opus-5-5");
+    assert_eq!(refusal.payload["fallbackModel"], "claude-opus-5");
+}
+
 #[test]
 fn a_refusal_ends_the_turn_and_is_never_continued() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

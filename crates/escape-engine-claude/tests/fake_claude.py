@@ -15,6 +15,7 @@ FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
 FAKE_TURN=cut_once the first turn ends on the output-token limit, later ones as `tool`
 FAKE_TURN=cut_always every turn ends on the output-token limit
 FAKE_TURN=refusal  every turn ends on a safeguards refusal
+FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
 """
@@ -154,6 +155,10 @@ def run_turn(prompt):
         assistant([{"type": "text", "text": text}], error="unknown")
         result(is_error=True, text=text)
         return
+    if mode == "refusal_fallback":
+        send({"type": "system", "subtype": "model_refusal_fallback", "original_model": "claude-opus-5-5",
+              "fallback_model": "claude-opus-5", "api_refusal_category": "bio", "api_refusal_explanation": None,
+              "scope": "session", "session_id": "S1", "uuid": "u-fallback"})
     if mode == "hang":
         return
     if mode == "crash":
