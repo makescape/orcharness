@@ -15,15 +15,10 @@ pub use verification::{CompletionStatus, VerificationCheck};
 use super::{Harness, HarnessError, Task};
 use crate::engine::{Engine, EngineError};
 use crate::flags::Flag;
-pub(super) use context::context_measurement;
 use context::{boundary, digest, project, Saved, MAX_CHECKPOINT_CHARS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
-
-pub(super) fn prompt_room((used, max): (u64, u64)) -> usize {
-    usize::try_from((max.saturating_mul(80) / 100).saturating_sub(used)).unwrap_or(usize::MAX)
-}
 
 pub fn runtime_session_key(task_id: &str) -> String {
     format!("escape-task-{}", digest(task_id))
@@ -197,20 +192,8 @@ impl Harness {
             return Ok(());
         }
         let events = self.journal.task_events(&task.id)?;
-        self.check_measured_room(task, prompt, context::context_usage(&events))
-    }
-
-    pub(super) fn check_measured_room(
-        &self,
-        task: &Task,
-        prompt: &str,
-        measurement: Option<(u64, u64)>,
-    ) -> Result<(), HarnessError> {
-        if !task.runtime.context {
-            return Ok(());
-        }
-        if let Some(measurement) = measurement {
-            if prompt.len() > prompt_room(measurement) {
+        if let Some((used, max)) = context::context_usage(&events) {
+            if used.saturating_add(prompt.len() as u64) > max.saturating_mul(80) / 100 {
                 return Err(EngineError("réserve de contexte de 20 % insuffisante : raccourcir le message ou ouvrir une nouvelle tâche".into()).into());
             }
         } else {

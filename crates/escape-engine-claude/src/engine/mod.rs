@@ -127,15 +127,13 @@ pub struct ClaudeEngine {
     deadline: Option<Instant>,
     /// Foreground progress, or when escape last gave Claude Code a prompt or tool result.
     last_progress: Instant,
-    /// The reasoning text of the main thread's request in flight (`--thinking-display
-    /// summarized`), and whether that request has begun text or a tool call.
-    reasoning: String,
-    answered: bool,
-    /// That request ended on the output limit while still reasoning: `next` interrupts
+    /// A main-thread response in escape mode has started without a text or tool block.
+    awaiting_answer: bool,
+    /// That response hit the output limit before producing an answer: `next` interrupts
     /// Claude Code, which would otherwise retry with the reasoning dropped.
     reasoning_cut: bool,
-    /// The reasoning handed to the continuation (`Engine::cut_reasoning`).
-    cut_reasoning: Option<String>,
+    /// The cut left the session usable and calls for the short continuation.
+    output_cut_before_answer: bool,
     prompt_accepted: bool,
     pending_call: Option<PendingCall>,
     steps: VecDeque<EngineStep>,
@@ -195,10 +193,9 @@ impl ClaudeEngine {
             turn_timeout,
             deadline: None,
             last_progress: Instant::now(),
-            reasoning: String::new(),
-            answered: false,
+            awaiting_answer: false,
             reasoning_cut: false,
-            cut_reasoning: None,
+            output_cut_before_answer: false,
             prompt_accepted: false,
             pending_call: None,
             steps: VecDeque::new(),
@@ -303,12 +300,8 @@ impl ClaudeEngine {
 }
 
 impl ClaudeEngine {
-    fn recover_request(
-        &mut self,
-        reason: &str,
-        reasoning: Option<String>,
-    ) -> Result<(), EngineError> {
-        match self.interrupt_request(reason, reasoning) {
+    fn recover_request(&mut self, reason: &str) -> Result<(), EngineError> {
+        match self.interrupt_request(reason) {
             Ok(true) => Ok(()),
             Ok(false) => {
                 self.stop(reason, true);
@@ -322,11 +315,7 @@ impl ClaudeEngine {
     }
 
     /// A receipt acknowledges the command. Only the active prompt's terminal result settles it.
-    fn interrupt_request(
-        &mut self,
-        reason: &str,
-        reasoning: Option<String>,
-    ) -> Result<bool, EngineError> {
+    fn interrupt_request(&mut self, reason: &str) -> Result<bool, EngineError> {
         let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
         let until = (Instant::now() + timeout).min(self.deadline.expect("active request"));
         let mut answer = answer_during_interrupt(capabilities);
@@ -366,9 +355,6 @@ impl ClaudeEngine {
                 if aborted && confirmed && !self.auth_failed {
                     self.continuable = true;
                     self.failed = Some(reason.to_owned());
-                }
-                if self.continuable {
-                    self.cut_reasoning = reasoning;
                 }
                 return Ok(true);
             }
@@ -603,8 +589,9 @@ impl Engine for ClaudeEngine {
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.prompt_accepted = false;
         self.continuable = false;
-        self.cut_reasoning = None;
+        self.awaiting_answer = false;
         self.reasoning_cut = false;
+        self.output_cut_before_answer = false;
         self.auth_failed = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("session Claude arrêtée : {reason}")));
@@ -653,8 +640,8 @@ impl Engine for ClaudeEngine {
         self.continuable
     }
 
-    fn cut_reasoning(&self) -> Option<String> {
-        self.cut_reasoning.clone().filter(|_| self.continuable)
+    fn output_cut_before_answer(&self) -> bool {
+        self.output_cut_before_answer
     }
 
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
@@ -759,12 +746,9 @@ impl Engine for ClaudeEngine {
                     return Err(error);
                 }
                 if std::mem::take(&mut self.reasoning_cut) {
-                    // Claude Code drops a reasoning cut at the output limit and retries from
-                    // scratch; the model then reasons the same ground again. Stop it here and let
-                    // the harness continue the turn with that reasoning.
-                    let reasoning = std::mem::take(&mut self.reasoning);
-                    let reason = "réflexion coupée par la limite de sortie : reprise avec elle";
-                    self.recover_request(reason, Some(reasoning))?;
+                    // Interrupt Claude Code's retry and settle usage before the harness continues.
+                    self.recover_request("réflexion coupée par la limite de sortie")?;
+                    self.output_cut_before_answer = self.continuable;
                     continue;
                 }
             }
@@ -779,7 +763,7 @@ impl Engine for ClaudeEngine {
                     "requête Claude figée : aucune progression depuis {} min",
                     self.config.stall_timeout.as_secs() / 60
                 );
-                self.recover_request(&reason, None)?;
+                self.recover_request(&reason)?;
             }
         }
     }

@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 #[path = "runtime_review.rs"]
 mod review_policy;
 
+const REVIEW_REASONING_MARKER: &str = "Preserve finding R7.";
+
 struct Runtime {
     actor: ScriptedEngine,
     review: String,
@@ -22,7 +24,7 @@ struct Runtime {
     review_persists: bool,
     /// The reviewer's first answer is cut by an API error the session survives.
     review_cut_once: bool,
-    review_reasoning: Option<String>,
+    review_output_cut: bool,
 }
 impl Runtime {
     fn new(review: &str, cells: &[&str]) -> Self {
@@ -36,7 +38,7 @@ impl Runtime {
             review_cells: Vec::new(),
             review_persists: false,
             review_cut_once: false,
-            review_reasoning: None,
+            review_output_cut: false,
         }
     }
 }
@@ -91,8 +93,8 @@ impl Engine for Runtime {
             return Ok(Box::new(CutOnce {
                 steps: steps.into(),
                 cut: false,
-                context_sent: false,
-                reasoning: self.review_reasoning.clone(),
+                marker_sent: false,
+                output_cut: self.review_output_cut,
                 prompts: Arc::clone(&self.calls),
             }));
         }
@@ -122,8 +124,8 @@ impl Engine for Persistent {
 struct CutOnce {
     steps: std::collections::VecDeque<EngineStep>,
     cut: bool,
-    context_sent: bool,
-    reasoning: Option<String>,
+    marker_sent: bool,
+    output_cut: bool,
     prompts: Arc<Mutex<Vec<String>>>,
 }
 impl Engine for CutOnce {
@@ -136,11 +138,11 @@ impl Engine for CutOnce {
     }
     fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         if !self.cut {
-            if self.reasoning.is_some() && !self.context_sent {
-                self.context_sent = true;
+            if self.output_cut && !self.marker_sent {
+                self.marker_sent = true;
                 return Ok(EngineStep::Event {
-                    kind: "claude.context".into(),
-                    payload: serde_json::json!({"usedTokens": 99_250, "maxTokens": 125_000}),
+                    kind: "claude.reasoning".into(),
+                    payload: serde_json::json!({"text": REVIEW_REASONING_MARKER}),
                 });
             }
             self.cut = true;
@@ -151,8 +153,8 @@ impl Engine for CutOnce {
     fn continuable_failure(&self) -> bool {
         self.cut
     }
-    fn cut_reasoning(&self) -> Option<String> {
-        self.reasoning.clone()
+    fn output_cut_before_answer(&self) -> bool {
+        self.cut && self.output_cut
     }
 }
 
@@ -373,7 +375,7 @@ fn a_cut_review_answer_continues_and_still_gives_a_verdict() {
 }
 
 #[test]
-fn a_reasoning_cut_in_review_resumes_with_a_bounded_read_only_prompt() {
+fn a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt() {
     let dir = tempdir();
     let repo = repo(dir.path());
     let h = harness(
@@ -398,19 +400,27 @@ fn a_reasoning_cut_in_review_resumes_with_a_bounded_read_only_prompt() {
         &[],
     );
     engine.review_cut_once = true;
-    engine.review_reasoning = Some(format!(
-        "{}\nPreserve finding R7.",
-        "Old note. ".repeat(500)
-    ));
+    engine.review_output_cut = true;
     h.run_turn(&mut task, "Review work", &mut engine).unwrap();
     let calls = engine.calls.lock().unwrap();
-    let continuation = calls.last().unwrap();
-    assert!(continuation.contains("Preserve finding R7.\n</previous_reasoning>"));
-    assert!(
-        continuation.contains("Resume your read-only review") && continuation.contains("verdict")
+    assert!(calls.iter().all(|p| !p.contains(REVIEW_REASONING_MARKER)));
+    assert_eq!(
+        calls.last().unwrap(),
+        "Your response hit the output limit and was cut off. Continue your read-only review in small steps. Inspect any missing evidence with the read-only kernel, then return the requested verdict and report."
     );
-    assert!(continuation.len() <= 750);
     let events = h.journal().task_events(&task.id).unwrap();
+    assert!(events.iter().any(|e| e.kind == "runtime.auxiliary_event"
+        && e.payload["kind"] == "claude.reasoning"
+        && e.payload["payload"]["text"] == REVIEW_REASONING_MARKER));
+    let continued: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "runtime.auxiliary_continued")
+        .collect();
+    assert_eq!(continued.len(), 1);
+    assert_eq!(
+        continued[0].payload,
+        serde_json::json!({"role":"review","error":"moteur : API Error: response cut","attempt":1,"max":4}),
+    );
     assert!(events.iter().any(|e| e.kind == "verification.finished"
         && e.payload["summary"] == "verified from the retained evidence"));
     h.close_task(task).unwrap();

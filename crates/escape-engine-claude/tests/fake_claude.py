@@ -17,12 +17,12 @@ FAKE_TURN=cut_always every turn ends on the output-token limit
 FAKE_TURN=refusal  every turn ends on a safeguards refusal
 FAKE_TURN=stall_once the first turn's request never answers (until interrupted), later ones as `tool`
 FAKE_TURN=ping_once as stall_once, but the stalled stream continues to send pings
-FAKE_TURN=reasoning_cut_once the first turn's response reasons up to the output-token limit (streamed
-                   reasoning, no text nor tool call), then Claude Code retries and never answers until
-                   interrupted; later turns as `tool`
+FAKE_TURN=reasoning_cut_once the first response hits the output-token limit with thinking text omitted
+                   and no text or tool block; the retry hangs until interrupted; later turns as `tool`
+FAKE_TURN=reasoning_cut_with_marker as reasoning_cut_once, with thinking text visible in the stream
+FAKE_CUT_FOLLOWUP=text answer the continuation with text instead of a cell
 FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests during interruption
 FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
-FAKE_TURN=reasoning_large / reasoning_unmeasured a long cut with little or unreported context room
 FAKE_TURN=stall_success / stall_auth a natural result arrives before the interrupt receipt
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
 FAKE_CLAUDE_VERSION=x  version announced in system/init
@@ -162,30 +162,32 @@ def run_turn(prompt):
           "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
     mode = os.environ.get("FAKE_TURN", "tool")
     global cut_done, stall_done, reasoning_cut_done
-    context_fixture = mode in ("reasoning_large", "reasoning_unmeasured")
-    if context_fixture and (prompt == "Warm up" or reasoning_cut_done):
-        assistant([{"type": "text", "text": "Done without tools."}])
-        result()
-        return
-    if (context_fixture or mode in ("reasoning_cut_once", "reasoning_retry_tool", "reasoning_stream_usage")) and not reasoning_cut_done:
+    if mode in ("reasoning_cut_once", "reasoning_cut_with_marker", "reasoning_retry_tool",
+                "reasoning_stream_usage") and not reasoning_cut_done:
         reasoning_cut_done = True
-        reasoning = "OLD-START " + "界" * 60000 + " RECENT-END" if context_fixture else REASONING
+        reasoning = REASONING if mode == "reasoning_cut_with_marker" else ""
+
         def event(e):
             send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
                   "uuid": str(uuid.uuid4())})
+
         event({"type": "message_start", "message": {"id": "msg_cut", "model": "claude-opus-5-5", "role": "assistant",
                                                     "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}})
         event({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
-        for piece in (reasoning[:20], reasoning[20:]):
-            event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": piece}})
+        if reasoning:
+            event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": reasoning}})
+        event({"type": "content_block_stop", "index": 0})
         event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
         event({"type": "message_stop"})
-        if not context_fixture:
-            assistant([{"type": "thinking", "thinking": reasoning}],
-                      api={"id": "msg_cut", "model": "claude-opus-5-5",
-                           "usage": {"input_tokens": 5,
-                                     "output_tokens": 3 if mode == "reasoning_stream_usage" else 128000}})
+        assistant([{"type": "thinking", "thinking": reasoning}],
+                  api={"id": "msg_cut", "model": "claude-opus-5-5",
+                       "usage": {"input_tokens": 5,
+                                 "output_tokens": 3 if mode == "reasoning_stream_usage" else 128000}})
         return  # Claude Code's own retry, from scratch: it hangs until interrupted
+    if reasoning_cut_done and os.environ.get("FAKE_CUT_FOLLOWUP") == "text":
+        assistant([{"type": "text", "text": "Answer after the output limit."}])
+        result()
+        return
     if mode in ("stall_once", "ping_once", "stall_success", "stall_auth") and not stall_done:
         stall_done = True
         if mode == "ping_once":
@@ -296,12 +298,9 @@ def stream():
                 if request["subtype"] == "set_permission_mode":
                     permission_mode = request["mode"]
                 if request["subtype"] == "get_context_usage":
-                    used = 159141 if reasoning_cut_done and os.environ.get("FAKE_TURN") == "reasoning_large" else 5
                     maximum = 200000 if os.environ.get("FAKE_TURN", "").startswith("reasoning_") else 100
-                    reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": used, "kind": "used"}],
-                             "gridRows": [[{}]], "totalTokens": used, "maxTokens": maximum}
-                    if reasoning_cut_done and os.environ.get("FAKE_TURN") == "reasoning_unmeasured":
-                        reply = {}
+                    reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": 5, "kind": "used"}],
+                             "gridRows": [[{}]], "totalTokens": 5, "maxTokens": maximum}
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
                                                                "response": reply}})
                 if stopped:

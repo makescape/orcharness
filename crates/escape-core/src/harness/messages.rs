@@ -23,32 +23,11 @@ pub(super) const CONTINUE_SUMMARY_AFTER_FAILURE: &str = "An API error ended your
 pub(super) const SELF_CHECK: &str = "Before you finish, audit the current state against the user objective, requirement by requirement. Run fresh checks now rather than relying on earlier output: every file, path, format, name, number and constraint the objective states, and the edge cases they imply. Fix whatever fails or is missing. Then end your turn with your final answer and say which checks you ran.";
 pub(super) const CONTINUE_AFTER_FAILURE: &str = "An API error ended your last response before it finished (a response longer than the output limit, or an overloaded service). A tool call that response was still writing never ran. Check the current state of the files first, then continue the task; if the response was long, split large writes across several smaller cells.";
 
-/// Fit the reasoning and its instructions using the same conservative bound as the runtime.
-pub(super) fn continue_after_cut_reasoning(
-    reasoning: &str,
-    room: Option<usize>,
-    next: &str,
-) -> Option<(String, usize)> {
-    const PREFIX: &str = "Your last response reached the output limit while you were still reasoning, before any \
-         text or tool call, so nothing ran. Here is that reasoning, so you do not redo it:\n\n<previous_reasoning>\n";
-    const END_TAG: &str = "\n</previous_reasoning>\n\n";
-    let room = room?.checked_sub(PREFIX.len() + END_TAG.len() + next.len())?;
-    let reasoning =
-        &reasoning[reasoning.ceil_char_boundary(reasoning.len().saturating_sub(room))..];
-    if reasoning.trim().is_empty() {
-        return None;
-    }
-    Some((
-        format!("{PREFIX}{reasoning}{END_TAG}{next}"),
-        reasoning.chars().count(),
-    ))
-}
-
-pub(super) const CONTINUE_TASK_AFTER_CUT: &str = "Act on it now: make your next tool call, reason briefly between steps, and work in small verified steps rather than planning the whole solution at once.";
+pub(super) const CONTINUE_TASK_AFTER_CUT: &str = "Your response hit the output limit and was cut off. Nothing ran in that response. Continue the task now with `run_code` in small, verified steps.";
 #[cfg(feature = "orchestration")]
-pub(super) const CONTINUE_REVIEW_AFTER_CUT: &str = "Resume your read-only review from this reasoning. Inspect any missing evidence using the read-only kernel and return the originally requested verdict and report.";
+pub(super) const CONTINUE_REVIEW_AFTER_CUT: &str = "Your response hit the output limit and was cut off. Continue your read-only review in small steps. Inspect any missing evidence with the read-only kernel, then return the requested verdict and report.";
 #[cfg(feature = "orchestration")]
-pub(super) const CONTINUE_SUMMARY_AFTER_CUT: &str = "Resume the historical summary from this reasoning and return it under the original requirements.";
+pub(super) const CONTINUE_SUMMARY_AFTER_CUT: &str = "Your response hit the output limit and was cut off. Continue the historical summary in smaller steps and return it under the original requirements.";
 
 pub(super) const REQUEST_FINAL: &str = "Your turn ended without a final message. Send the complete answer to the user's request now with `escape.say(text, final=True)` in a `run_code` cell. Ordinary assistant text will be ignored.";
 

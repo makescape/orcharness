@@ -8,9 +8,6 @@ use crate::Mode;
 use escape_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
 use serde_json::{json, Value};
 
-/// Bytes kept for a continuation. Keep the most recent reasoning within this bound.
-const REASONING_BYTES: usize = 160_000;
-
 pub(super) fn foreground_progress(message: &Value) -> bool {
     match message["type"].as_str() {
         Some("assistant") => {
@@ -54,46 +51,6 @@ impl ClaudeEngine {
             .entry(id.to_owned())
             .and_modify(|known| merge_request(known, &tokens))
             .or_insert(tokens);
-    }
-
-    /// The main thread's request in flight: its reasoning text, whether it began an answer, and
-    /// whether it ended on the output limit before any (`reasoning_cut`).
-    fn track_reasoning(&mut self, event: &Value) {
-        match event["type"].as_str() {
-            Some("message_start") => {
-                self.reasoning.clear();
-                self.answered = false;
-            }
-            Some("content_block_start") => {
-                if matches!(
-                    event["content_block"]["type"].as_str(),
-                    Some("text" | "tool_use")
-                ) {
-                    self.answered = true;
-                }
-            }
-            Some("content_block_delta") if event["delta"]["type"] == "thinking_delta" => {
-                if let Some(text) = event["delta"]["thinking"].as_str() {
-                    let text = &text
-                        [text.ceil_char_boundary(text.len().saturating_sub(REASONING_BYTES))..];
-                    let cut = self
-                        .reasoning
-                        .len()
-                        .saturating_sub(REASONING_BYTES - text.len());
-                    self.reasoning
-                        .drain(..self.reasoning.ceil_char_boundary(cut));
-                    self.reasoning.push_str(text);
-                }
-            }
-            Some("message_delta")
-                if event["delta"]["stop_reason"] == "max_tokens"
-                    && !self.answered
-                    && !self.reasoning.trim().is_empty() =>
-            {
-                self.reasoning_cut = true;
-            }
-            _ => {}
-        }
     }
 
     pub(super) fn handle(&mut self, message: Value) -> Result<(), EngineError> {
@@ -219,10 +176,19 @@ impl ClaudeEngine {
                 let event = &message["event"];
                 match event["type"].as_str() {
                     Some("message_start") => {
+                        self.awaiting_answer = self.config.mode == Mode::Escape;
                         self.streaming_request = request_tokens(event).map(|(id, tokens)| {
                             self.observe_usage(id, tokens);
                             id.to_owned()
                         });
+                    }
+                    Some("content_block_start")
+                        if matches!(
+                            event["content_block"]["type"].as_str(),
+                            Some("text" | "tool_use")
+                        ) =>
+                    {
+                        self.awaiting_answer = false;
                     }
                     Some("message_delta") => {
                         if let Some(known) = self
@@ -232,11 +198,16 @@ impl ClaudeEngine {
                         {
                             merge_stream_delta(known, &event["usage"]);
                         }
+                        if self.awaiting_answer && event["delta"]["stop_reason"] == "max_tokens" {
+                            self.reasoning_cut = true;
+                        }
                     }
-                    Some("message_stop") => self.streaming_request = None,
+                    Some("message_stop") => {
+                        self.streaming_request = None;
+                        self.awaiting_answer = false;
+                    }
                     _ => {}
                 }
-                self.track_reasoning(event);
                 let valid = match event["type"].as_str() {
                     Some("message_start") => event["message"]["model"]
                         .as_str()

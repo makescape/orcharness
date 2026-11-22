@@ -257,10 +257,7 @@ pub(super) fn context_usage(events: &[Event]) -> Option<(u64, u64)> {
         .find_map(|e| context_measurement(e.kind.strip_prefix("engine.")?, &e.payload))
 }
 
-pub(in crate::harness) fn context_measurement(
-    kind: &str,
-    p: &serde_json::Value,
-) -> Option<(u64, u64)> {
+fn context_measurement(kind: &str, p: &serde_json::Value) -> Option<(u64, u64)> {
     let (used, max) = match kind {
         "claude.context" => (
             p["usedTokens"]

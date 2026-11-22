@@ -53,7 +53,7 @@ async function initialize() {
     sessionId: args.values.get('--escape-sdk-session'),
     model: args.values.get('--model'),
     // A display flag alone preserves Claude Code's configured thinking mode.
-    extraArgs: args.extraArgs,
+    extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },
     systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
     canUseTool: async (name, input, { toolUseID, signal }) => {
       if (!tools.some(t => name === `mcp__kernel__${t.name}`))

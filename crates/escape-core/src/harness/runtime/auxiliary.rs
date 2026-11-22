@@ -1,11 +1,10 @@
 //! Auxiliary inference shares the task budget but never its writable kernel.
 use super::super::messages::{
-    continue_after_cut_reasoning, CONTINUE_REVIEW_AFTER_CUT, CONTINUE_REVIEW_AFTER_FAILURE,
-    CONTINUE_SUMMARY_AFTER_CUT, CONTINUE_SUMMARY_AFTER_FAILURE,
+    CONTINUE_REVIEW_AFTER_CUT, CONTINUE_REVIEW_AFTER_FAILURE, CONTINUE_SUMMARY_AFTER_CUT,
+    CONTINUE_SUMMARY_AFTER_FAILURE,
 };
 use super::super::turn::MAX_CONTINUED;
 use super::super::{cell::engine_output, Harness, HarnessError, Task};
-use super::{context_measurement, prompt_room};
 use crate::engine::{Engine, EngineError, EngineStep, ToolResult};
 use crate::taint::TaintSource;
 use escape_kernel::{ExecHandler, KernelSupervisor};
@@ -132,7 +131,6 @@ impl Harness {
         let mut cells = 0;
         let mut denied = 0;
         let mut continued = 0;
-        let mut room = None;
         let different_engine = engine.id() != parent.id();
         // Lend before waiting on another driver: two cross-reviews must not hold
         // each other's last place. Restore on success, error and interruption.
@@ -176,26 +174,18 @@ impl Harness {
                         if task.agents_stop.load(Ordering::SeqCst) {
                             return Err(EngineError("vérification interrompue".into()).into());
                         }
-                        let (next, fallback) = if role == "summary" {
-                            (CONTINUE_SUMMARY_AFTER_CUT, CONTINUE_SUMMARY_AFTER_FAILURE)
-                        } else {
-                            (CONTINUE_REVIEW_AFTER_CUT, CONTINUE_REVIEW_AFTER_FAILURE)
+                        let prompt = match (role, engine.output_cut_before_answer()) {
+                            ("summary", true) => CONTINUE_SUMMARY_AFTER_CUT,
+                            ("summary", false) => CONTINUE_SUMMARY_AFTER_FAILURE,
+                            (_, true) => CONTINUE_REVIEW_AFTER_CUT,
+                            (_, false) => CONTINUE_REVIEW_AFTER_FAILURE,
                         };
-                        let available = room.take();
-                        let handback = engine.cut_reasoning().and_then(|reasoning| {
-                            continue_after_cut_reasoning(&reasoning, available, next)
-                        });
-                        let (prompt, reasoning_chars) = handback
-                            .as_ref()
-                            .map_or((fallback, None), |(prompt, chars)| {
-                                (prompt.as_str(), Some(chars))
-                            });
                         continued += 1;
                         self.record(
                             &task.id,
                             Some(task.turn),
                             "runtime.auxiliary_continued",
-                            json!({"role":role,"error":error.to_string(),"attempt":continued,"max":MAX_CONTINUED,"reasoningChars":reasoning_chars}),
+                            json!({"role":role,"error":error.to_string(),"attempt":continued,"max":MAX_CONTINUED}),
                         )?;
                         engine.start_turn(prompt)?;
                         task.spend.start_turn();
@@ -225,9 +215,6 @@ impl Harness {
                     }
                     EngineStep::Delta { .. } => {}
                     EngineStep::Event { kind, payload } => {
-                        if let Some(measurement) = context_measurement(&kind, &payload) {
-                            room = Some(prompt_room(measurement));
-                        }
                         self.record(
                             &task.id,
                             Some(task.turn),

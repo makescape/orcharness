@@ -23,10 +23,9 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         turn_timeout,
         deadline: None,
         last_progress: Instant::now(),
-        reasoning: String::new(),
-        answered: false,
+        awaiting_answer: false,
         reasoning_cut: false,
-        cut_reasoning: None,
+        output_cut_before_answer: false,
         prompt_accepted: false,
         pending_call: None,
         steps: VecDeque::new(),
@@ -48,6 +47,41 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         applied_permission_mode: Some(ClaudePermissionMode::Default),
         account,
     })
+}
+
+#[test]
+fn only_an_unanswered_main_thread_output_cut_in_escape_mode_triggers_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    for (mode, parent, block, stop, expected) in [
+        (Mode::Escape, None, "thinking", "max_tokens", true),
+        (Mode::Escape, None, "text", "max_tokens", false),
+        (Mode::Escape, None, "tool_use", "max_tokens", false),
+        (Mode::Escape, None, "thinking", "end_turn", false),
+        (
+            Mode::Escape,
+            Some("parent"),
+            "thinking",
+            "max_tokens",
+            false,
+        ),
+        (Mode::Native, None, "thinking", "max_tokens", false),
+    ] {
+        engine.config.mode = mode;
+        for event in [
+            json!({"type":"message_start", "message":{"model":"claude-fake"}}),
+            json!({"type":"content_block_start", "content_block":{"type":block}}),
+            json!({"type":"message_delta", "delta":{"stop_reason":stop}}),
+            json!({"type":"message_stop"}),
+        ] {
+            engine
+                .handle(json!({"type":"stream_event", "parent_tool_use_id":parent, "event":event}))
+                .unwrap();
+        }
+        assert_eq!(std::mem::take(&mut engine.reasoning_cut), expected);
+    }
 }
 
 /// A turn the harness stops before its result: the output each request announced is reported

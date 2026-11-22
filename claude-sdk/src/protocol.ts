@@ -22,8 +22,7 @@ export function argumentsFor(args: string[]) {
     '--setting-sources=', '--safe-mode'])
   const pairs = new Set(['--escape-sdk-cli', '--output-format', '--input-format', '--model', '--effort',
     '--fast-mode', '--append-system-prompt', '--tools', '--mcp-config', '--permission-mode',
-    '--permission-prompt-tool', '--allowedTools', '--escape-sdk-resume', '--escape-sdk-session',
-    '--thinking-display'])
+    '--permission-prompt-tool', '--allowedTools', '--escape-sdk-resume', '--escape-sdk-session'])
   for (let i = 0; i < args.length; i++) {
     const key = args[i]
     if (switches.has(key)) continue
@@ -35,12 +34,7 @@ export function argumentsFor(args: string[]) {
     throw new Error('An absolute Claude Code executable is required')
   }
   if (values.get('--tools') !== '') throw new Error('Built-in tools must be disabled')
-  const display = z.enum(['summarized', 'omitted']).optional().parse(values.get('--thinking-display'))
-  const extraArgs = {
-    'safe-mode': null, 'disable-slash-commands': null,
-    ...(display === undefined ? {} : { 'thinking-display': display }),
-  }
-  return { executable, values, extraArgs, persistent: !args.includes('--no-session-persistence') }
+  return { executable, values, persistent: !args.includes('--no-session-persistence') }
 }
 
 /** A queue preserves user messages while a previous turn awaits tool results. */

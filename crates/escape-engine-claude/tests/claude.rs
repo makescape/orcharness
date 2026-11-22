@@ -35,6 +35,7 @@ impl Fake {
         std::env::set_var("FAKE_LOG", dir.path().join("fake.log"));
         std::env::remove_var("FAKE_TOOLS");
         std::env::remove_var("FAKE_CODE");
+        std::env::remove_var("FAKE_CUT_FOLLOWUP");
         std::env::set_var("FAKE_CLAUDE_VERSION", escape_engine_claude::CLAUDE_VERSION);
         for (key, value) in env {
             std::env::set_var(key, value);
@@ -585,88 +586,97 @@ fn a_cut_response_continues_through_the_sdk_bridge() {
     assert_eq!(continued, 1);
 }
 
-/// A response that reasons up to the output limit, with no text nor tool call: Claude Code would
-/// drop that reasoning and retry from scratch (the model then reasons the same ground again, 20
-/// minutes a time on Terminal-Bench, 22/11/2026). The engine stops it and the continuation hands
-/// the reasoning back, as Unharnessed keeps it; the turn then acts.
-fn a_reasoning_cut_at_the_output_limit_is_handed_back(bridge: bool) {
+/// The stream cut is detected with or without visible thinking, before the watchdog fires.
+fn a_reasoning_cut_at_the_output_limit_continues(bridge: bool, run_cell: bool) {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    if escape_sandbox::testing::backend_or_skip().is_none() {
+    if run_cell && escape_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
-    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "reasoning_cut_once")])
-    else {
-        return;
-    };
-    if bridge && !through_the_bridge(&mut fake) {
-        return;
-    }
-    let repo = repo(fake.dir.path());
-    let harness = harness(&fake);
-    let id = if bridge {
-        "claude-sdk-reasoning-cut"
-    } else {
-        "claude-reasoning-cut"
-    };
-    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
-    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
-    engine.set_cwd(task.worktree.path.clone());
-    let started = std::time::Instant::now();
-    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
-    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
-    assert_eq!((summary.executed, summary.denied), (1, 0));
-    // Well before `stall_timeout`: the cut is seen in the stream, not waited for.
-    assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "{:?}",
-        started.elapsed()
-    );
-    let prompts = prompts(&fake);
-    assert_eq!(prompts.len(), 2, "{prompts:?}");
-    assert!(prompts[1].contains("<previous_reasoning>\nPLAN-7: route the nets along the west corridor, then verify clearance.\n</previous_reasoning>"), "{}", prompts[1]);
-    let continued: Vec<Value> = harness
-        .journal()
-        .events(id, 0, 1000)
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.kind == "runtime.turn_continued")
-        .map(|e| e.payload)
-        .collect();
-    assert_eq!(continued.len(), 1, "{continued:?}");
-    assert_eq!(continued[0]["reasoningChars"], 70);
-    assert_thinking_display(&fake);
-}
-
-fn assert_thinking_display(fake: &Fake) {
-    // Inspect what the CLI actually received across either transport.
-    let argv: Vec<String> = fake
-        .log()
-        .into_iter()
-        .filter_map(|e| serde_json::from_value::<Vec<String>>(e.get("argv")?.clone()).ok())
-        .find(|argv| argv.iter().any(|a| a == "--output-format"))
-        .unwrap();
-    assert!(
-        argv.windows(2)
-            .any(|w| w == ["--thinking-display", "summarized"])
-            || argv.iter().any(|a| a == "--thinking-display=summarized"),
-        "{argv:?}"
-    );
-    assert!(
-        !argv
+    for mode in ["reasoning_cut_once", "reasoning_cut_with_marker"] {
+        let followup = if run_cell { "cell" } else { "text" };
+        let Some(mut fake) = Fake::new(&[
+            ("FAKE_SIGNED_IN", "1"),
+            ("FAKE_TURN", mode),
+            ("FAKE_CUT_FOLLOWUP", followup),
+        ]) else {
+            return;
+        };
+        if bridge && !through_the_bridge(&mut fake) {
+            return;
+        }
+        let repo = repo(fake.dir.path());
+        let harness = harness(&fake);
+        let id = "claude-reasoning-cut";
+        let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+        engine.set_cwd(task.worktree.path.clone());
+        let started = std::time::Instant::now();
+        let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+        assert!(fake.received("interrupt"));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        let prompts = prompts(&fake);
+        assert!(prompts.iter().all(|p| !p.contains("PLAN-7")), "{prompts:?}");
+        assert_eq!(
+            prompts,
+            [
+                "Additionne",
+                "Your response hit the output limit and was cut off. Nothing ran in that response. Continue the task now with `run_code` in small, verified steps.",
+            ]
+        );
+        if bridge {
+            assert!(fake
+                .log()
+                .iter()
+                .filter(|entry| entry["received"]["type"] == "user")
+                .all(|entry| entry["received"]["uuid"].is_string()));
+        }
+        let events = harness.journal().events(id, 0, 1000).unwrap();
+        assert_eq!(
+            events.iter().any(|e| e.kind == "engine.claude.reasoning"
+                && e.payload["text"].as_str().unwrap().contains("PLAN-7")),
+            mode == "reasoning_cut_with_marker",
+        );
+        let continued: Vec<_> = events
             .iter()
-            .any(|arg| arg == "--thinking" || arg.starts_with("--thinking=")),
-        "{argv:?}"
-    );
+            .filter(|e| e.kind == "runtime.turn_continued")
+            .collect();
+        assert_eq!(continued.len(), 1, "{continued:?}");
+        assert_eq!(
+            continued[0].payload,
+            serde_json::json!({
+                "error": "moteur : réflexion coupée par la limite de sortie",
+                "attempt": 1,
+                "max": 4,
+            }),
+        );
+        let summary = summary.unwrap();
+        if run_cell {
+            assert_eq!((summary.executed, summary.denied), (1, 0));
+        } else {
+            assert_eq!(summary.messages, ["Answer after the output limit."]);
+        }
+    }
 }
 
 #[test]
-fn a_reasoning_cut_at_the_output_limit_continues_with_it() {
-    a_reasoning_cut_at_the_output_limit_is_handed_back(false);
+fn a_reasoning_cut_continues_with_a_short_prompt() {
+    a_reasoning_cut_at_the_output_limit_continues(false, true);
 }
 
 #[test]
-fn a_reasoning_cut_at_the_output_limit_continues_with_it_through_the_sdk_bridge() {
-    a_reasoning_cut_at_the_output_limit_is_handed_back(true);
+fn a_reasoning_cut_continues_with_a_short_prompt_through_the_sdk_bridge() {
+    a_reasoning_cut_at_the_output_limit_continues(true, true);
+}
+
+#[test]
+fn the_reasoning_cut_prompt_contains_no_thinking_across_both_transports() {
+    a_reasoning_cut_at_the_output_limit_continues(false, false);
+    a_reasoning_cut_at_the_output_limit_continues(true, false);
 }
 
 #[test]
@@ -705,79 +715,6 @@ fn interrupted_stream_usage_exhausts_the_budget_before_another_prompt() {
     assert!(!kinds(&harness, id)
         .iter()
         .any(|k| k == "runtime.turn_continued"));
-}
-
-#[test]
-fn a_cut_uses_fresh_context_room_and_falls_back_when_it_is_unmeasured() {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let id = "claude-cut-room";
-    for (mode, bridge) in [
-        ("reasoning_large", false),
-        ("reasoning_unmeasured", false),
-        ("reasoning_large", true),
-    ] {
-        let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", mode)]) else {
-            return;
-        };
-        if bridge && !through_the_bridge(&mut fake) {
-            continue;
-        }
-        let repo = repo(fake.dir.path());
-        let harness = harness(&fake);
-        let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
-        let mut engine =
-            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
-        engine.set_cwd(task.worktree.path.clone());
-        harness.run_turn(&mut task, "Warm up", &mut engine).unwrap();
-        harness
-            .run_turn(&mut task, "Reason on a long task", &mut engine)
-            .unwrap();
-        let sent = prompts(&fake);
-        assert_eq!(sent.len(), 3);
-        let prompt = &sent[2];
-        let events = harness.journal().task_events(id).unwrap();
-        let continued = events
-            .iter()
-            .find(|e| e.kind == "runtime.turn_continued")
-            .unwrap();
-        let context = events
-            .iter()
-            .rfind(|e| e.kind == "engine.claude.context" && e.seq < continued.seq)
-            .unwrap();
-        if mode == "reasoning_large" {
-            assert!(
-                prompt.len() <= 859 && prompt.len() > 856,
-                "{}",
-                prompt.len()
-            );
-            assert!(
-                prompt.contains("<previous_reasoning>\n界")
-                    && prompt.contains("RECENT-END\n</previous_reasoning>")
-            );
-            assert!(!prompt.contains("OLD-START"));
-            assert_eq!(context.turn, Some(2));
-            assert_eq!(context.payload["totalTokens"], 159141);
-            let suffix = prompt
-                .split_once("<previous_reasoning>\n")
-                .unwrap()
-                .1
-                .split_once("\n</previous_reasoning>")
-                .unwrap()
-                .0;
-            assert_eq!(continued.payload["reasoningChars"], suffix.chars().count());
-        } else {
-            assert!(prompt.starts_with("An API error ended"));
-            assert!(!prompt.contains("<previous_reasoning>"));
-            assert_eq!(context.turn, Some(1));
-            assert!(continued.payload["reasoningChars"].is_null());
-        }
-        if bridge {
-            assert_thinking_display(&fake);
-            assert!(fake.log().iter().any(|entry| {
-                entry["received"]["type"] == "user" && entry["received"]["uuid"].is_string()
-            }));
-        }
-    }
 }
 
 #[test]
