@@ -200,8 +200,10 @@ pub struct ClaudeConfig {
     pub request_timeout: Duration,
     /// Longest silence of Claude Code while escape waits for the model (escape mode only,
     /// where every tool runs in the harness): past it, the request is taken for stalled,
-    /// interrupted, and the turn continues. A Terminal-Bench task waited 80 minutes on an
-    /// API stream that never answered (photonic-waveguide-routing, 22/11/2026).
+    /// interrupted, and the turn continues. A Terminal-Bench task waited over two hours on
+    /// an API stream that never answered (photonic-waveguide-routing, 22/11/2026). Claude
+    /// Code sends nothing while the model thinks: Opus 5.5 at max effort was measured
+    /// thinking 19.5 silent minutes before one answer, hence 45 minutes, not less.
     pub stall_timeout: Duration,
     /// Flag `engine.sandbox`: Claude Code itself runs under Seatbelt (escape
     /// mode only; native mode starts its own Bash sandbox, which cannot be nested).
@@ -388,7 +390,7 @@ impl ClaudeConfig {
             fast: false,
             refusal_fallback: false,
             request_timeout: Duration::from_secs(30),
-            stall_timeout: Duration::from_secs(20 * 60),
+            stall_timeout: Duration::from_secs(45 * 60),
             sandbox: None,
             prompt_cache_ttl: None,
             secret_env: Default::default(),
