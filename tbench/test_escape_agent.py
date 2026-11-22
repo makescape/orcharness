@@ -370,6 +370,24 @@ class CodexRun(unittest.TestCase):
 
 
 class ClaudeRun(unittest.TestCase):
+    def test_the_journal_is_copied_while_the_harness_runs(self):
+        # A cancelled trial never reaches the copy after the run: one every minute stays in the logs.
+        with tempfile.TemporaryDirectory() as tmp:
+            escape = agent.EscapeAgent(logs_dir=tmp, model_name="anthropic/claude-opus-5-5", engine="claude",
+                                       effort="medium", extra_env={"ANTHROPIC_API_KEY": KEY})
+            environment = FakeEnvironment()
+            as_agent_and_root(escape)
+            asyncio.run(escape.run("Fix it", environment, types.SimpleNamespace()))
+            (call,) = environment.calls
+            script = call["command"]
+            loop = script.index("while sleep 60; do cp")
+            run = script.index("> /logs/agent/escape.txt")
+            stop = script.index('kill "$snapshots"')
+            final = script.rindex("cp /installed-agent/escape/data/journal.sqlite3*")
+            self.assertLess(loop, run)
+            self.assertLess(run, stop)
+            self.assertLess(stop, final)
+
     def test_run_and_post_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             escape = agent.EscapeAgent(logs_dir=tmp, model_name="anthropic/claude-opus-5-5", engine="claude",

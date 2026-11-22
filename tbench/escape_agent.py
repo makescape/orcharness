@@ -421,6 +421,13 @@ def claude_usage(db: sqlite3.Connection) -> dict:
     return usage
 
 
+# The journal copied to the logs every minute while the harness runs: a trial Harbor cancels or
+# cuts never reaches the copy after the run, and its journal was lost (Terminal-Bench, 22/11/2026).
+# The logs folder is mounted live, so the last copy stays. Stopped before the final copy.
+JOURNAL_SNAPSHOTS = f"""( while sleep 60; do cp {DATA}/journal.sqlite3* {LOGS}/ 2>/dev/null; done ) &
+snapshots=$!"""
+
+
 class EscapeAgent(BaseInstalledAgent):
     # Skills are listed in the instruction (name, description, SKILL.md path),
     # as Codex lists them in its context; the model reads them with Python.
@@ -624,9 +631,11 @@ fi
 dir="$PWD"
 mkdir -p {LOGS}
 cp {SKILLS} {LOGS}/skills.txt
+{JOURNAL_SNAPSHOTS}
 {{ {launch}
 }} > {LOGS}/escape.txt 2>&1
 echo "$?" > {LOGS}/exit-code.txt
+kill "$snapshots" 2>/dev/null
 cp {DATA}/journal.sqlite3* {LOGS}/ 2>/dev/null
 rm -f {auth}
 exit 0
@@ -679,8 +688,10 @@ dir="$PWD"
 mkdir -p {LOGS}
 cp {SKILLS} {LOGS}/skills.txt
 export PATH="$HOME/.local/bin:$PATH"
+{JOURNAL_SNAPSHOTS}
 ESCAPE_SANDBOX=container ESCAPE_CLAUDE="$(command -v claude)" {command} > {LOGS}/escape.txt 2>&1
 echo "$?" > {LOGS}/exit-code.txt
+kill "$snapshots" 2>/dev/null
 cp {DATA}/journal.sqlite3* {LOGS}/ 2>/dev/null
 exit 0
 """
