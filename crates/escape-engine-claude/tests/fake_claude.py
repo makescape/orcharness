@@ -16,9 +16,14 @@ FAKE_TURN=cut_once the first turn ends on the output-token limit, later ones as 
 FAKE_TURN=cut_always every turn ends on the output-token limit
 FAKE_TURN=refusal  every turn ends on a safeguards refusal
 FAKE_TURN=stall_once the first turn's request never answers (until interrupted), later ones as `tool`
+FAKE_TURN=ping_once as stall_once, but the stalled stream continues to send pings
 FAKE_TURN=reasoning_cut_once the first turn's response reasons up to the output-token limit (streamed
                    reasoning, no text nor tool call), then Claude Code retries and never answers until
                    interrupted; later turns as `tool`
+FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests during interruption
+FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
+FAKE_TURN=reasoning_large / reasoning_unmeasured a long cut with little or unreported context room
+FAKE_TURN=stall_success / stall_auth a natural result arrives before the interrupt receipt
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
@@ -27,6 +32,7 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 
 LOG = os.environ["FAKE_LOG"]
@@ -40,6 +46,7 @@ permission_mode = "default"
 cut_done = False
 stall_done = False
 reasoning_cut_done = False
+prompt_id = None
 REASONING = "PLAN-7: route the nets along the west corridor, then verify clearance."
 
 
@@ -58,7 +65,7 @@ def send(message):
         sys.stdout.flush()
 
 
-def ask(request):
+def ask(request, observe_interrupt=True):
     """CLI → host control request; blocks until the host answers."""
     request_id = str(uuid.uuid4())
     event = threading.Event()
@@ -67,7 +74,7 @@ def ask(request):
     for _ in range(600):
         if event.wait(0.05):
             return waiting.pop(request_id)[1]
-        if interrupted.is_set():
+        if observe_interrupt and interrupted.is_set():
             waiting.pop(request_id, None)
             raise Interrupted
     raise SystemExit(f"no answer to {request['subtype']}")
@@ -108,6 +115,7 @@ def result(is_error=False, text="done"):
     # Like Claude Code: total_cost_usd is the running total of the session, 0.01 per turn here.
     session_cost[0] = round(session_cost[0] + 0.01, 6)
     send({"type": "result", "subtype": "success", "is_error": is_error, "result": text, "session_id": "S1",
+          "user_message_uuid": prompt_id,
           "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0],
           "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 1000,
                     "output_tokens": 5}})
@@ -121,19 +129,23 @@ def interrupt():
         running.clear()
         if stopped:
             interrupted.set()
-    log({"interrupt": "stopped" if stopped else "idle"})
+    log({"interrupt": "stopped" if stopped else "idle", "interrupt_at": time.monotonic()})
     return {"still_queued": []}, stopped
 
 
 def interrupted_result():
+    output = 128000 if os.environ.get("FAKE_TURN") == "reasoning_retry_tool" else 0
     send({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": "S1",
+          "user_message_uuid": prompt_id, "terminal_reason": "aborted_streaming",
           "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0], "errors": [],
           "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
-                    "output_tokens": 0}})
+                    "output_tokens": output}})
 
 
-def start_turn(prompt):
+def start_turn(prompt, user_uuid):
+    global prompt_id
     with turn_lock:
+        prompt_id = user_uuid
         interrupted.clear()
         running.set()
     try:
@@ -150,22 +162,42 @@ def run_turn(prompt):
           "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
     mode = os.environ.get("FAKE_TURN", "tool")
     global cut_done, stall_done, reasoning_cut_done
-    if mode == "reasoning_cut_once" and not reasoning_cut_done:
+    context_fixture = mode in ("reasoning_large", "reasoning_unmeasured")
+    if context_fixture and (prompt == "Warm up" or reasoning_cut_done):
+        assistant([{"type": "text", "text": "Done without tools."}])
+        result()
+        return
+    if (context_fixture or mode in ("reasoning_cut_once", "reasoning_retry_tool", "reasoning_stream_usage")) and not reasoning_cut_done:
         reasoning_cut_done = True
+        reasoning = "OLD-START " + "界" * 60000 + " RECENT-END" if context_fixture else REASONING
         def event(e):
             send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
                   "uuid": str(uuid.uuid4())})
         event({"type": "message_start", "message": {"id": "msg_cut", "model": "claude-opus-5-5", "role": "assistant",
                                                     "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}})
         event({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
-        for piece in (REASONING[:20], REASONING[20:]):
+        for piece in (reasoning[:20], reasoning[20:]):
             event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": piece}})
         event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
         event({"type": "message_stop"})
+        if not context_fixture:
+            assistant([{"type": "thinking", "thinking": reasoning}],
+                      api={"id": "msg_cut", "model": "claude-opus-5-5",
+                           "usage": {"input_tokens": 5,
+                                     "output_tokens": 3 if mode == "reasoning_stream_usage" else 128000}})
         return  # Claude Code's own retry, from scratch: it hangs until interrupted
-    if mode == "stall_once" and not stall_done:
+    if mode in ("stall_once", "ping_once", "stall_success", "stall_auth") and not stall_done:
         stall_done = True
+        if mode == "ping_once":
+            log({"pings_started_at": time.monotonic()})
+            while not interrupted.wait(0.04):
+                send({"type": "stream_event", "event": {"type": "ping"},
+                      "parent_tool_use_id": None, "session_id": "S1", "uuid": str(uuid.uuid4())})
         return  # the request hangs: only an interrupt ends the turn
+    if mode == "ping_once":
+        assistant([{"type": "text", "text": "Answer after the pings."}])
+        result()
+        return
     if mode == "cut_always" or (mode == "cut_once" and not cut_done):
         cut_done = True
         text = ("API Error: Claude's response exceeded the 128000 output token maximum. To configure this "
@@ -247,15 +279,36 @@ def stream():
                                                 "params": {"protocolVersion": "2025-11-25"}})})
                 reply, stopped = {}, False
                 if request["subtype"] == "interrupt":
+                    mode = os.environ.get("FAKE_TURN")
+                    if running.is_set() and mode == "stall_success":
+                        assistant([{"type": "text", "text": "Natural answer before the receipt."}])
+                        result()
+                    if running.is_set() and mode == "stall_auth":
+                        assistant([{"type": "text", "text": "Please run /login"}], error="authentication_failed")
+                        result(is_error=True, text="Please run /login")
+                    if running.is_set() and mode == "reasoning_retry_tool":
+                        send({"type": "result", "subtype": "success", "is_error": False,
+                              "user_message_uuid": str(uuid.uuid4()), "session_id": "S1"})
+                        log({"obsolete_mcp": mcp({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+                            "name": "run_code", "arguments": {"code": "raise AssertionError('obsolete retry ran')"},
+                            "_meta": {"claudecode/toolUseId": "obsolete"}}})})
                     reply, stopped = interrupt()
                 if request["subtype"] == "set_permission_mode":
                     permission_mode = request["mode"]
                 if request["subtype"] == "get_context_usage":
-                    reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": 5, "kind": "used"}],
-                             "gridRows": [[{}]], "totalTokens": 5, "maxTokens": 100}
+                    used = 159141 if reasoning_cut_done and os.environ.get("FAKE_TURN") == "reasoning_large" else 5
+                    maximum = 200000 if os.environ.get("FAKE_TURN", "").startswith("reasoning_") else 100
+                    reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": used, "kind": "used"}],
+                             "gridRows": [[{}]], "totalTokens": used, "maxTokens": maximum}
+                    if reasoning_cut_done and os.environ.get("FAKE_TURN") == "reasoning_unmeasured":
+                        reply = {}
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
                                                                "response": reply}})
                 if stopped:
+                    if os.environ.get("FAKE_TURN") == "reasoning_retry_tool":
+                        log({"obsolete_permission": ask({"subtype": "can_use_tool",
+                             "tool_name": "mcp__kernel__run_code", "input": {}, "tool_use_id": "obsolete"},
+                             observe_interrupt=False)})
                     interrupted_result()
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
                     mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -263,7 +316,8 @@ def stream():
 
             threading.Thread(target=answer, daemon=True).start()
         elif kind == "user":
-            threading.Thread(target=start_turn, args=(message["message"]["content"],), daemon=True).start()
+            threading.Thread(target=start_turn, args=(message["message"]["content"], message.get("uuid")),
+                             daemon=True).start()
 
 
 def main():

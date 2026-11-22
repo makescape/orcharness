@@ -52,7 +52,7 @@ Events (task-scoped, `turn` set when the event belongs to one):
 
 | Event | Payload |
 |---|---|
-| `goal.created` | `id`, `objective` (≤ 4000 chars), `checks` (commands, ≤ 8), `limits` (`continuations`, `seconds`, `tokens?`) |
+| `goal.created` | `id`, full `objective`, `checks` (commands, ≤ 8), `limits` (`continuations`, `seconds`, `tokens?`) |
 | `goal.continued` | `id`, `n`, `reason` (`turn_ended`, `checks_failed`, `jobs_finished`, `resumed`, `quota_reset`) |
 | `goal.claimed` | `id`, `summary` (model's text, ≤ 2000 chars) |
 | `goal.checked` | `id`, `results` (`command`, `exitCode`, `durationMs`, output tail ≤ 6000 chars), `tree` (worktree digest) |
@@ -137,8 +137,9 @@ do not claim completion unless it is complete.
   the blocked or error reason. Not in this repository.
 - **CLI**: `run --goal` (the consigne becomes the objective), `--goal-check <command>` (repeatable),
   `--goal-max-continuations`, `--goal-max-minutes`, `--goal-max-tokens`. Exit 0 only for `completed`; 3 for
-  `blocked`, `budget_limited` (2 already means a usage error); 1 for `error`, `paused` and failures. The bench passes `--goal` and the task's test command if
-  the task declares one: configuration of a product flag, not bench behaviour.
+  `blocked`, `budget_limited` (2 already means a usage error); 1 for `error`, `paused` and failures.
+  Terminal-Bench passes the full instruction as the objective and supplies the goal's time limit. A completion
+  claim can finish the goal before Harbor runs its separate verifier. Harbor determines the benchmark result.
 - **Flag**: `runtime.goal` (experimental, off) gates the RPC, the CLI options and `escape.goal`; `run --goal` turns
   it on, recorded with the task. A run with it on says so in its score. `harness_status` announces `goalProtocol: 1`.
 

@@ -212,6 +212,12 @@ impl ClaudeProcess {
         let deadline = Instant::now() + timeout;
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(StreamError::Timeout {
+                    what,
+                    seconds: timeout.as_secs(),
+                });
+            }
             let message = match self.incoming.recv_timeout(wait) {
                 Ok(Incoming::Line(message)) => message,
                 Ok(Incoming::Closed(reason)) => {
@@ -250,7 +256,7 @@ impl ClaudeProcess {
 
     /// Next message; `Ok(None)` on timeout.
     pub fn next(&mut self, timeout: Duration) -> Result<Option<Value>, StreamError> {
-        if let Some(message) = self.queued.pop_front() {
+        if let Some(message) = self.next_queued() {
             return Ok(Some(message));
         }
         if let Some(reason) = &self.closed {
@@ -265,6 +271,11 @@ impl ClaudeProcess {
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(self.closed_error("lecteur arrêté")),
         }
+    }
+
+    /// Frames already read while waiting for a control response.
+    pub fn next_queued(&mut self) -> Option<Value> {
+        self.queued.pop_front()
     }
 }
 

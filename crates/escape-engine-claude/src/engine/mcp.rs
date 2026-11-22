@@ -63,6 +63,30 @@ pub(super) fn answer_outside_turn(
     move |process, message| answer_mcp(process, message, capabilities)
 }
 
+pub(super) fn answer_during_interrupt(
+    capabilities: Capabilities,
+) -> impl FnMut(&mut ClaudeProcess, &Value) -> Result<bool, StreamError> {
+    move |process, message| {
+        if answer_mcp(process, message, capabilities)? {
+            return Ok(true);
+        }
+        let request = &message["request"];
+        let id = &message["request_id"];
+        let reason = "Le tour Claude a été interrompu.";
+        match request["subtype"].as_str() {
+            Some("mcp_message") => process.respond(id, json!({
+                "mcp_response": { "jsonrpc": "2.0", "id": request["message"]["id"],
+                    "result": { "isError": true, "content": [{ "type": "text", "text": reason }] } }
+            }))?,
+            Some("can_use_tool") => process.respond(id, json!({
+                "behavior": "deny", "message": reason, "toolUseID": request["tool_use_id"],
+            }))?,
+            _ => process.respond_error(id, reason)?,
+        }
+        Ok(true)
+    }
+}
+
 fn answer_mcp(
     process: &mut ClaudeProcess,
     message: &Value,

@@ -103,9 +103,6 @@ pub static CONTRACT: escape_core::compat::validation::Contract =
         ],
     );
 
-/// `CLAUDE_STREAM_IDLE_TIMEOUT_MS` given to Claude Code in escape mode (see `agent_command`).
-const STREAM_IDLE_TIMEOUT_MS: &str = "180000";
-
 /// Lifetime of Claude Code's prompt-cache writes (`CLAUDE_CODE_PROMPT_CACHE_TTL`).
 /// A 5-minute write costs 1.25× the input price, a 1-hour write 2×; a read
 /// costs the same. With a subscription Claude Code writes for 1 hour.
@@ -556,12 +553,6 @@ impl ClaudeConfig {
         if let (Some(ttl), Mode::Escape) = (self.prompt_cache_ttl, self.mode) {
             command.env("CLAUDE_CODE_PROMPT_CACHE_TTL", ttl.as_str());
         }
-        if self.mode == Mode::Escape {
-            // Claude Code's own watchdog on the API stream (bytes, keep-alives included, so a
-            // model that thinks keeps it fed): a stalled stream is retried after 3 minutes
-            // instead of its default, before `stall_timeout` has to interrupt the request.
-            command.env("CLAUDE_STREAM_IDLE_TIMEOUT_MS", STREAM_IDLE_TIMEOUT_MS);
-        }
         // The same rules block as every engine gets; native Claude Code reads the
         // project's CLAUDE.md itself, as shipped.
         let (base, rules) = match self.mode {
@@ -822,12 +813,8 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
-        let idle = env("CLAUDE_STREAM_IDLE_TIMEOUT_MS");
-        assert_eq!(
-            idle.as_deref(),
-            (mode == Mode::Escape).then_some(STREAM_IDLE_TIMEOUT_MS),
-            "the stream watchdog is shortened in escape mode only"
-        );
+        assert_eq!(env("CLAUDE_STREAM_IDLE_TIMEOUT_MS"), None);
+        assert_eq!(env("CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS"), None);
         (args, env("CLAUDE_CODE_PROMPT_CACHE_TTL"))
     }
 

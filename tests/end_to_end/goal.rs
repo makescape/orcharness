@@ -97,6 +97,41 @@ fn kinds(h: &Harness, t: &Task, kind: &str) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn a_long_benchmark_objective_reaches_every_goal_turn_in_full() {
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &["runtime.goal"], Arc::default());
+    let root = repo(directory.path());
+    let mut task = h.create_task(&root, "long-goal", "HEAD").unwrap();
+    let objective = format!(
+        "{}\nVerify the final deliverable.",
+        "Benchmark requirement.\n".repeat(240)
+    );
+    assert!(objective.chars().count() > 5300);
+    assert_eq!(
+        h.set_goal(&task.id, spec(&objective, &[]))
+            .unwrap()
+            .objective,
+        objective
+    );
+    let (mut engine, prompts) = Turns::new(vec![
+        vec![say("Still working.")],
+        vec![say("Ready for the next check.")],
+    ]);
+    for _ in 0..2 {
+        let GoalStep::Continue(prompt) = h.goal_next(&mut task).unwrap() else {
+            panic!("the goal should continue");
+        };
+        h.run_turn(&mut task, &prompt, &mut engine).unwrap();
+    }
+    let prompts = prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    for prompt in prompts.iter() {
+        assert!(prompt.contains(&format!("<objective>\n{objective}\n</objective>")));
+    }
+    h.close_task(task).unwrap();
+}
+
+#[test]
 fn a_claim_is_accepted_only_once_the_checks_pass() {
     let Some(_) = python() else { return };
     let directory = tempdir();

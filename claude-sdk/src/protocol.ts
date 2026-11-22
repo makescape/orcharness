@@ -35,7 +35,12 @@ export function argumentsFor(args: string[]) {
     throw new Error('An absolute Claude Code executable is required')
   }
   if (values.get('--tools') !== '') throw new Error('Built-in tools must be disabled')
-  return { executable, values, persistent: !args.includes('--no-session-persistence') }
+  const display = z.enum(['summarized', 'omitted']).optional().parse(values.get('--thinking-display'))
+  const extraArgs = {
+    'safe-mode': null, 'disable-slash-commands': null,
+    ...(display === undefined ? {} : { 'thinking-display': display }),
+  }
+  return { executable, values, extraArgs, persistent: !args.includes('--no-session-persistence') }
 }
 
 /** A queue preserves user messages while a previous turn awaits tool results. */

@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -59,6 +60,7 @@ def install_harbor_stubs() -> None:
 install_harbor_stubs()
 sys.path.insert(0, str(HERE))
 import escape_agent as agent  # noqa: E402
+import journal_snapshot  # noqa: E402
 import worktree_result  # noqa: E402
 
 KEY = "sk-ant-api03-FAKEFAKEFAKEFAKE0123456789"
@@ -82,12 +84,16 @@ class CommandConstruction(unittest.TestCase):
         ])
 
     def test_the_goal_loop_is_asked_with_its_time_limit(self):
-        line = args("claude", model="claude-opus-5-5", goal_minutes=140)
-        self.assertEqual(line[line.index("--goal") + 1:line.index("--goal") + 3], ["--goal-max-minutes", "140"])
-        self.assertNotIn("--goal", args("claude", model="claude-opus-5-5"))
-        with self.assertRaises(ValueError):
-            agent.EscapeAgent(logs_dir="/tmp", model_name="anthropic/claude-opus-5-5", engine="claude",
-                              goal_minutes="0")
+        settings = {"model_name": "anthropic/claude-opus-5-5", "engine": "claude"}
+        for value in (140, "140"):
+            line = agent.EscapeAgent(goal_minutes=value, **settings)._args()
+            self.assertEqual(line[line.index("--goal") + 1:line.index("--goal") + 3],
+                             ["--goal-max-minutes", "140"])
+            self.assertNotIn("--goal-check", line)
+        self.assertNotIn("--goal", agent.EscapeAgent(**settings)._args())
+        for value in (0, "0"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "goal_minutes must be a positive"):
+                agent.EscapeAgent(goal_minutes=value, **settings)._args()
 
     def test_claude_command_names_the_key_variable_never_its_value(self):
         line = args("claude", model="claude-opus-5-5")
@@ -377,9 +383,91 @@ class CodexRun(unittest.TestCase):
             self.assertEqual(environment.root_calls[-1]["command"], f"rm -f {login}")
 
 
+class JournalSnapshots(unittest.TestCase):
+    def test_periodic_snapshot_reads_committed_wal_while_a_writer_is_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "live.sqlite3"
+            published = Path(tmp) / "journal.sqlite3"
+
+            def wait_for_rows(expected):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if published.exists():
+                        with closing(sqlite3.connect(published)) as db:
+                            count = db.execute("SELECT count(*) FROM events").fetchone()[0]
+                            self.assertEqual(count % 2, 0, "published half a transaction")
+                            if count == expected:
+                                self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                                return
+                    time.sleep(0.01)
+                self.fail(f"the periodic snapshot never published {expected} committed rows")
+
+            with closing(sqlite3.connect(source)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                with writer:
+                    writer.execute("CREATE TABLE events (payload TEXT)")
+                    writer.executemany("INSERT INTO events VALUES (?)", [("first",), ("second",)])
+                writer.execute("INSERT INTO events VALUES ('uncommitted')")
+                worker = subprocess.Popen([sys.executable, journal_snapshot.__file__,
+                                           source, published, "--interval", "0.02"])
+                try:
+                    wait_for_rows(2)
+                    writer.execute("INSERT INTO events VALUES ('paired')")
+                    writer.commit()
+                    writer.execute("INSERT INTO events VALUES ('still uncommitted')")
+                    wait_for_rows(4)
+                finally:
+                    worker.terminate()
+                    worker.wait(timeout=5)
+                writer.rollback()
+                with writer:
+                    writer.executemany("INSERT INTO events VALUES (?)", [("final",), ("pair",)])
+                journal_snapshot.snapshot(source, published)
+            with closing(sqlite3.connect(published)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (6,))
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+            self.assertFalse(published.with_name("journal.sqlite3-wal").exists())
+
+    def test_cancelling_an_in_progress_backup_keeps_the_published_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "live.sqlite3"
+            published = Path(tmp) / "journal.sqlite3"
+            with closing(sqlite3.connect(source)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                with writer:
+                    writer.execute("CREATE TABLE events (payload TEXT)")
+                    writer.execute("INSERT INTO events VALUES ('previous snapshot')")
+                journal_snapshot.snapshot(source, published)
+                with writer:
+                    writer.executemany("INSERT INTO events VALUES (?)", [("x" * 4096,)] * 40)
+                before = published.read_bytes()
+                interrupted_copy = """
+import functools, os, runpy, signal, sqlite3, sys
+
+class InterruptibleConnection(sqlite3.Connection):
+    def backup(self, target, **kwargs):
+        def interrupt(status, remaining, total):
+            assert remaining > 0
+            print("backup entered", flush=True)
+            os.kill(os.getpid(), signal.SIGTERM)
+        super().backup(target, pages=1, progress=interrupt)
+
+sqlite3.connect = functools.partial(sqlite3.connect, factory=InterruptibleConnection)
+runpy.run_path(sys.argv.pop(1), run_name="__main__")
+"""
+                run = subprocess.run([sys.executable, "-c", interrupted_copy, journal_snapshot.__file__,
+                                      source, published, "--interval", "0.01"],
+                                     capture_output=True, text=True, check=True, timeout=5)
+                self.assertEqual(run.stdout.strip(), "backup entered")
+                self.assertEqual(published.read_bytes(), before)
+                self.assertEqual(list(Path(tmp).glob(".journal-*")), [])
+                with closing(sqlite3.connect(published)) as db:
+                    self.assertEqual(db.execute("SELECT payload FROM events").fetchall(), [("previous snapshot",)])
+
+
 class ClaudeRun(unittest.TestCase):
-    def test_the_journal_is_copied_while_the_harness_runs(self):
-        # A cancelled trial never reaches the copy after the run: one every minute stays in the logs.
+    def test_the_final_snapshot_starts_after_the_periodic_worker_is_joined(self):
         with tempfile.TemporaryDirectory() as tmp:
             escape = agent.EscapeAgent(logs_dir=tmp, model_name="anthropic/claude-opus-5-5", engine="claude",
                                        effort="medium", extra_env={"ANTHROPIC_API_KEY": KEY})
@@ -388,13 +476,15 @@ class ClaudeRun(unittest.TestCase):
             asyncio.run(escape.run("Fix it", environment, types.SimpleNamespace()))
             (call,) = environment.calls
             script = call["command"]
-            loop = script.index("while sleep 60; do cp")
+            loop = script.index(f"{agent.JOURNAL_SNAPSHOT} --interval 60 &")
             run = script.index("> /logs/agent/escape.txt")
-            stop = script.index('kill "$snapshots"')
-            final = script.rindex("cp /installed-agent/escape/data/journal.sqlite3*")
+            stop = script.index("\nstop_journal_snapshots\n")
+            final = script.rindex(agent.JOURNAL_SNAPSHOT)
+            self.assertLess(script.index('wait "$snapshots"'), loop)
             self.assertLess(loop, run)
             self.assertLess(run, stop)
             self.assertLess(stop, final)
+            subprocess.run(["sh", "-n"], input=script, text=True, check=True)
 
     def test_run_and_post_run(self):
         with tempfile.TemporaryDirectory() as tmp:

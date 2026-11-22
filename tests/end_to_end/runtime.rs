@@ -22,6 +22,7 @@ struct Runtime {
     review_persists: bool,
     /// The reviewer's first answer is cut by an API error the session survives.
     review_cut_once: bool,
+    review_reasoning: Option<String>,
 }
 impl Runtime {
     fn new(review: &str, cells: &[&str]) -> Self {
@@ -35,6 +36,7 @@ impl Runtime {
             review_cells: Vec::new(),
             review_persists: false,
             review_cut_once: false,
+            review_reasoning: None,
         }
     }
 }
@@ -89,6 +91,8 @@ impl Engine for Runtime {
             return Ok(Box::new(CutOnce {
                 steps: steps.into(),
                 cut: false,
+                context_sent: false,
+                reasoning: self.review_reasoning.clone(),
                 prompts: Arc::clone(&self.calls),
             }));
         }
@@ -118,6 +122,8 @@ impl Engine for Persistent {
 struct CutOnce {
     steps: std::collections::VecDeque<EngineStep>,
     cut: bool,
+    context_sent: bool,
+    reasoning: Option<String>,
     prompts: Arc<Mutex<Vec<String>>>,
 }
 impl Engine for CutOnce {
@@ -130,13 +136,23 @@ impl Engine for CutOnce {
     }
     fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         if !self.cut {
+            if self.reasoning.is_some() && !self.context_sent {
+                self.context_sent = true;
+                return Ok(EngineStep::Event {
+                    kind: "claude.context".into(),
+                    payload: serde_json::json!({"usedTokens": 99_250, "maxTokens": 125_000}),
+                });
+            }
             self.cut = true;
-            return Err(EngineError("API Error: overloaded".into()));
+            return Err(EngineError("API Error: response cut".into()));
         }
         Ok(self.steps.pop_front().unwrap_or(EngineStep::Done))
     }
     fn continuable_failure(&self) -> bool {
-        self.cut && self.steps.len() > 1
+        self.cut
+    }
+    fn cut_reasoning(&self) -> Option<String> {
+        self.reasoning.clone()
     }
 }
 
@@ -354,6 +370,50 @@ fn a_cut_review_answer_continues_and_still_gives_a_verdict() {
         .unwrap();
     assert_eq!(finished.payload["summary"], "inspected");
     h.close_task(t).unwrap();
+}
+
+#[test]
+fn a_reasoning_cut_in_review_resumes_with_a_bounded_read_only_prompt() {
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = h
+        .create_task(&repo, "review-reasoning-cut", "HEAD")
+        .unwrap();
+    h.configure_runtime(
+        &mut task,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    review_always(&h, &task);
+    let mut engine = Runtime::new(
+        r#"{"status":"ready","summary":"verified from the retained evidence"}"#,
+        &[],
+    );
+    engine.review_cut_once = true;
+    engine.review_reasoning = Some(format!(
+        "{}\nPreserve finding R7.",
+        "Old note. ".repeat(500)
+    ));
+    h.run_turn(&mut task, "Review work", &mut engine).unwrap();
+    let calls = engine.calls.lock().unwrap();
+    let continuation = calls.last().unwrap();
+    assert!(continuation.contains("Preserve finding R7.\n</previous_reasoning>"));
+    assert!(
+        continuation.contains("Resume your read-only review") && continuation.contains("verdict")
+    );
+    assert!(continuation.len() <= 750);
+    let events = h.journal().task_events(&task.id).unwrap();
+    assert!(events.iter().any(|e| e.kind == "verification.finished"
+        && e.payload["summary"] == "verified from the retained evidence"));
+    h.close_task(task).unwrap();
 }
 
 /// A reviewer that keeps calling after being refused is stopped, so it cannot spend without end.

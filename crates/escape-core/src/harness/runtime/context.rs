@@ -254,23 +254,27 @@ pub(super) fn context_usage(events: &[Event]) -> Option<(u64, u64)> {
     events
         .iter()
         .rev()
-        .find_map(|e| {
-            let p = &e.payload;
-            match e.kind.as_str() {
-                "engine.claude.context" => Some((
-                    p["usedTokens"]
-                        .as_u64()
-                        .or_else(|| p["totalTokens"].as_u64())?,
-                    p["maxTokens"].as_u64()?,
-                )),
-                "engine.codex.usage" => Some((
-                    p.pointer("/tokenUsage/last/totalTokens")?.as_u64()?,
-                    p.pointer("/tokenUsage/modelContextWindow")?.as_u64()?,
-                )),
-                _ => None,
-            }
-        })
-        .filter(|(_, max)| *max > 0)
+        .find_map(|e| context_measurement(e.kind.strip_prefix("engine.")?, &e.payload))
+}
+
+pub(in crate::harness) fn context_measurement(
+    kind: &str,
+    p: &serde_json::Value,
+) -> Option<(u64, u64)> {
+    let (used, max) = match kind {
+        "claude.context" => (
+            p["usedTokens"]
+                .as_u64()
+                .or_else(|| p["totalTokens"].as_u64())?,
+            p["maxTokens"].as_u64()?,
+        ),
+        "codex.usage" => (
+            p.pointer("/tokenUsage/last/totalTokens")?.as_u64()?,
+            p.pointer("/tokenUsage/modelContextWindow")?.as_u64()?,
+        ),
+        _ => return None,
+    };
+    (max > 0).then_some((used, max))
 }
 
 #[cfg(test)]

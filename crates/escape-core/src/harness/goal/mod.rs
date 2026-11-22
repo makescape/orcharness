@@ -13,8 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// Characters of an objective.
-pub const MAX_OBJECTIVE_CHARS: usize = 4000;
 /// Commands a goal may declare as its checks.
 pub const MAX_CHECKS: usize = 8;
 /// Identical idle or empty turns in a row before the goal stops.
@@ -380,14 +378,8 @@ impl Harness {
                 "la boucle d’objectif est désactivée (runtime.goal)",
             ));
         }
-        let objective = spec.objective.trim();
-        if objective.is_empty() {
+        if spec.objective.trim().is_empty() {
             return Err(goal_error("objectif vide"));
-        }
-        if objective.chars().count() > MAX_OBJECTIVE_CHARS {
-            return Err(goal_error(&format!(
-                "objectif trop long : {MAX_OBJECTIVE_CHARS} caractères au plus"
-            )));
         }
         if spec.checks.len() > MAX_CHECKS || spec.checks.iter().any(|c| c.trim().is_empty()) {
             return Err(goal_error(&format!(
@@ -410,7 +402,7 @@ impl Harness {
             )));
         }
         let spec = GoalSpec {
-            objective: objective.to_owned(),
+            objective: spec.objective,
             checks: spec.checks.iter().map(|c| c.trim().to_owned()).collect(),
             limits: Some(spec.limits.unwrap_or_default()),
         };

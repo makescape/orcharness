@@ -98,6 +98,7 @@ DATA = REMOTE / "data"
 CODEX_HOME = REMOTE / "codex-home"
 LOGS = PurePosixPath("/logs/agent")
 WORKTREE_RESULT = REMOTE / "worktree_result.py"
+SNAPSHOT_PROGRAM = REMOTE / "journal_snapshot.py"
 ENGINES = {"codex": "escape", "claude": "claude@escape"}
 # Harbor's claude-code agent reads the same variable (ModelConnectionSpec, api_key_destination).
 API_KEY_ENV = "ANTHROPIC_API_KEY"
@@ -311,7 +312,7 @@ def harness_args(
         args += ["--flag", flag]
     if review:
         args += ["--review-config", str(REVIEW_CONFIG)]
-    if goal_minutes:
+    if goal_minutes is not None:
         # The task's instruction becomes the goal's objective (`runtime.goal`, docs/agents/goal-loop.md):
         # the harness continues the turn until the model claims it done, telling it the time used.
         args += ["--goal", "--goal-max-minutes", str(goal_minutes)]
@@ -426,12 +427,22 @@ def claude_usage(db: sqlite3.Connection) -> dict:
     return usage
 
 
-# The journal copied to the logs every minute while the harness runs: a trial Harbor cancels or
-# cuts never reaches the copy after the run, and its journal was lost (Terminal-Bench, 22/11/2026).
-# Harbor collects the logs folder when a trial ends, cancelled ones included, so the last copy
-# comes back. Stopped before the final copy.
-JOURNAL_SNAPSHOTS = f"""( while sleep 60; do cp {DATA}/journal.sqlite3* {LOGS}/ 2>/dev/null; done ) &
-snapshots=$!"""
+# Harbor collects the logs of cancelled trials too. The last published copy survives cancellation.
+JOURNAL_SNAPSHOT = f"python3 {SNAPSHOT_PROGRAM} {DATA}/journal.sqlite3 {LOGS}/journal.sqlite3"
+JOURNAL_SNAPSHOTS = f"""
+stop_journal_snapshots() {{
+    [ -n "${{snapshots:-}}" ] || return 0
+    kill "$snapshots" 2>/dev/null || true
+    wait "$snapshots" 2>/dev/null || true
+    snapshots=
+}}
+{JOURNAL_SNAPSHOT} --interval 60 &
+snapshots=$!
+trap stop_journal_snapshots EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"""
 
 
 class EscapeAgent(BaseInstalledAgent):
@@ -472,7 +483,7 @@ class EscapeAgent(BaseInstalledAgent):
             raise ValueError("escape agent: workers require worktree mode")
         if self.worktree and engine != "codex":
             raise ValueError("escape agent: worktree mode is registered for Codex")
-        self.goal_minutes = int(goal_minutes) if goal_minutes else None
+        self.goal_minutes = int(goal_minutes) if goal_minutes is not None else None
         if self.goal_minutes is not None and self.goal_minutes <= 0:
             raise ValueError("escape agent: goal_minutes must be a positive number of minutes")
         self.claude_version = claude_version or None
@@ -543,6 +554,7 @@ class EscapeAgent(BaseInstalledAgent):
             await self.exec_as_root(environment, command=install)
         await self.exec_as_root(environment, command=f"mkdir -p {REMOTE}")
         await environment.upload_file(self._binary("escape-harness"), str(HARNESS))
+        await environment.upload_file(Path(__file__).with_name("journal_snapshot.py"), str(SNAPSHOT_PROGRAM))
         if self.worktree:
             await environment.upload_file(Path(__file__).with_name("worktree_result.py"), str(WORKTREE_RESULT))
         if self.engine == "codex":
@@ -645,8 +657,8 @@ cp {SKILLS} {LOGS}/skills.txt
 {{ {launch}
 }} > {LOGS}/escape.txt 2>&1
 echo "$?" > {LOGS}/exit-code.txt
-kill "$snapshots" 2>/dev/null
-cp {DATA}/journal.sqlite3* {LOGS}/ 2>/dev/null
+stop_journal_snapshots
+{JOURNAL_SNAPSHOT} || true
 rm -f {auth}
 exit 0
 """
@@ -701,8 +713,8 @@ export PATH="$HOME/.local/bin:$PATH"
 {JOURNAL_SNAPSHOTS}
 ESCAPE_SANDBOX=container ESCAPE_CLAUDE="$(command -v claude)" {command} > {LOGS}/escape.txt 2>&1
 echo "$?" > {LOGS}/exit-code.txt
-kill "$snapshots" 2>/dev/null
-cp {DATA}/journal.sqlite3* {LOGS}/ 2>/dev/null
+stop_journal_snapshots
+{JOURNAL_SNAPSHOT} || true
 exit 0
 """
         await self.exec_as_agent(environment, command=script, env=env)

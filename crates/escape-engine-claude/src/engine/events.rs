@@ -1,18 +1,61 @@
 //! What Claude Code says during a turn, turned into engine steps.
 use super::usage::{
-    request_output, request_tokens, request_usage, session_total, turn_tokens, usage_total,
+    merge_request, merge_stream_delta, request_tokens, request_usage, session_total, turn_tokens,
+    usage_total,
 };
 use super::{is_ours, ClaudeEngine, DELEGATE_ID, NOT_LOGGED_IN};
 use crate::Mode;
-use escape_core::engine::{DeltaKind, EngineError, EngineStep};
-use escape_core::usage;
+use escape_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
 use serde_json::{json, Value};
 
-/// The reasoning kept for a continuation, in characters: Unharnessed's 128k-token reasoning,
-/// summarised, came to about 122,000. Past it the oldest part goes, the conclusions stay.
-const REASONING_CHARS: usize = 160_000;
+/// Bytes kept for a continuation. Keep the most recent reasoning within this bound.
+const REASONING_BYTES: usize = 160_000;
+
+pub(super) fn foreground_progress(message: &Value) -> bool {
+    match message["type"].as_str() {
+        Some("assistant") => {
+            message["parent_tool_use_id"].is_null()
+                && message["error"].is_null()
+                && message["isApiErrorMessage"] != true
+                && message["message"]["model"] != "<synthetic>"
+        }
+        Some("stream_event") => {
+            message["parent_tool_use_id"].is_null()
+                && matches!(
+                    message["event"]["type"].as_str(),
+                    Some(
+                        "message_start"
+                            | "content_block_start"
+                            | "content_block_delta"
+                            | "content_block_stop"
+                            | "message_delta"
+                            | "message_stop"
+                    )
+                )
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn was_interrupted(message: &Value) -> bool {
+    matches!(
+        message["terminal_reason"].as_str(),
+        Some("aborted_streaming" | "aborted_tools")
+    ) || (message["terminal_reason"].is_null()
+        && message["subtype"] == "error_during_execution"
+        && message["is_error"] == true
+        && message["result"].is_null()
+        && message["errors"].as_array().is_some_and(Vec::is_empty))
+}
 
 impl ClaudeEngine {
+    fn observe_usage(&mut self, id: &str, tokens: TokenUsage) {
+        self.request_usage
+            .entry(id.to_owned())
+            .and_modify(|known| merge_request(known, &tokens))
+            .or_insert(tokens);
+    }
+
     /// The main thread's request in flight: its reasoning text, whether it began an answer, and
     /// whether it ended on the output limit before any (`reasoning_cut`).
     fn track_reasoning(&mut self, event: &Value) {
@@ -31,14 +74,15 @@ impl ClaudeEngine {
             }
             Some("content_block_delta") if event["delta"]["type"] == "thinking_delta" => {
                 if let Some(text) = event["delta"]["thinking"].as_str() {
+                    let text = &text
+                        [text.ceil_char_boundary(text.len().saturating_sub(REASONING_BYTES))..];
+                    let cut = self
+                        .reasoning
+                        .len()
+                        .saturating_sub(REASONING_BYTES - text.len());
+                    self.reasoning
+                        .drain(..self.reasoning.ceil_char_boundary(cut));
                     self.reasoning.push_str(text);
-                    if self.reasoning.len() > REASONING_CHARS + REASONING_CHARS / 8 {
-                        let mut cut = self.reasoning.len() - REASONING_CHARS;
-                        while !self.reasoning.is_char_boundary(cut) {
-                            cut += 1;
-                        }
-                        self.reasoning.drain(..cut);
-                    }
                 }
             }
             Some("message_delta")
@@ -116,10 +160,8 @@ impl ClaudeEngine {
                     });
                     self.model = Some(model.to_owned());
                 }
-                if let Some((id, model, output)) = request_output(&message) {
-                    let known = self.request_output.entry(id).or_insert((model, 0));
-                    known.1 = known.1.max(output);
-                }
+                let tokens =
+                    request_tokens(&message).map(|(id, tokens)| self.observe_usage(id, tokens));
                 if let Some(payload) = request_usage(&message) {
                     let id = payload["id"].as_str().unwrap_or_default().to_owned();
                     if self.requests.insert(id) {
@@ -127,10 +169,9 @@ impl ClaudeEngine {
                             kind: "claude.request".into(),
                             payload,
                         });
-                        if let Some(tokens) = request_tokens(&message) {
-                            usage::add_to(&mut self.turn_tokens, &tokens);
+                        if tokens.is_some() {
                             self.steps
-                                .push_back(EngineStep::Usage(self.turn_tokens.clone()));
+                                .push_back(EngineStep::Usage(self.announced_usage()));
                         }
                     }
                 }
@@ -176,6 +217,25 @@ impl ClaudeEngine {
             // `--include-partial-messages`: the `assistant` message that follows is the real one.
             Some("stream_event") if message["parent_tool_use_id"].is_null() => {
                 let event = &message["event"];
+                match event["type"].as_str() {
+                    Some("message_start") => {
+                        self.streaming_request = request_tokens(event).map(|(id, tokens)| {
+                            self.observe_usage(id, tokens);
+                            id.to_owned()
+                        });
+                    }
+                    Some("message_delta") => {
+                        if let Some(known) = self
+                            .streaming_request
+                            .as_ref()
+                            .and_then(|id| self.request_usage.get_mut(id))
+                        {
+                            merge_stream_delta(known, &event["usage"]);
+                        }
+                    }
+                    Some("message_stop") => self.streaming_request = None,
+                    _ => {}
+                }
                 self.track_reasoning(event);
                 let valid = match event["type"].as_str() {
                     Some("message_start") => event["message"]["model"]
@@ -261,12 +321,14 @@ impl ClaudeEngine {
                     }),
                 });
                 // Before a failure too: what a failed turn used counts.
-                self.turn_tokens =
-                    turn_tokens(&self.turn_tokens, &message["usage"], self.model.as_deref());
-                // The result counts the output: what the requests announced is no longer needed.
-                self.request_output.clear();
-                self.steps
-                    .push_back(EngineStep::Usage(self.turn_tokens.clone()));
+                let usage = turn_tokens(
+                    &self.announced_usage(),
+                    &message["usage"],
+                    self.model.as_deref(),
+                );
+                self.request_usage.clear();
+                self.steps.push_back(EngineStep::Usage(usage.clone()));
+                self.turn_tokens = Some(usage);
                 if message["is_error"] == true {
                     let detail = message["result"]
                         .as_str()

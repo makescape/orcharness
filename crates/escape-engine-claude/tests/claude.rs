@@ -1,7 +1,8 @@
 //! Claude engine and sign-in check against a fake Claude Code CLI
 //! (`tests/fake_claude.py`): no network, no subscription used.
 #![cfg(unix)]
-use escape_core::engine::Engine;
+use escape_core::engine::{Engine, EngineStep};
+use escape_core::harness::Budget;
 use escape_core::permissions::{Decision, PermissionMode, StaticApprover};
 use escape_core::{Harness, HarnessConfig, NullSink};
 use escape_engine_claude::engine::ClaudeEngine;
@@ -633,22 +634,29 @@ fn a_reasoning_cut_at_the_output_limit_is_handed_back(bridge: bool) {
         .collect();
     assert_eq!(continued.len(), 1, "{continued:?}");
     assert_eq!(continued[0]["reasoningChars"], 70);
-    // The reasoning is asked for, on either transport.
+    assert_thinking_display(&fake);
+}
+
+fn assert_thinking_display(fake: &Fake) {
+    // Inspect what the CLI actually received across either transport.
     let argv: Vec<String> = fake
         .log()
         .into_iter()
         .filter_map(|e| serde_json::from_value::<Vec<String>>(e.get("argv")?.clone()).ok())
         .find(|argv| argv.iter().any(|a| a == "--output-format"))
         .unwrap();
-    {
-        // The SDK bridge gets it as an option and hands Claude Code the same flag.
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["--thinking-display", "summarized"])
-                || argv.iter().any(|a| a == "--thinking-display=summarized"),
-            "{argv:?}"
-        );
-    }
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--thinking-display", "summarized"])
+            || argv.iter().any(|a| a == "--thinking-display=summarized"),
+        "{argv:?}"
+    );
+    assert!(
+        !argv
+            .iter()
+            .any(|arg| arg == "--thinking" || arg.starts_with("--thinking=")),
+        "{argv:?}"
+    );
 }
 
 #[test]
@@ -661,32 +669,213 @@ fn a_reasoning_cut_at_the_output_limit_continues_with_it_through_the_sdk_bridge(
     a_reasoning_cut_at_the_output_limit_is_handed_back(true);
 }
 
+#[test]
+fn interrupted_stream_usage_exhausts_the_budget_before_another_prompt() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "reasoning_stream_usage"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-interrupt-budget";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    harness
+        .set_budget(
+            &mut task,
+            Budget {
+                tokens: Some(128_005),
+                usd: None,
+            },
+        )
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Use exactly the budget", &mut engine)
+        .unwrap_err();
+    assert!(
+        matches!(error, escape_core::HarnessError::Budget(_)),
+        "{error}"
+    );
+    assert_eq!(task.spend().tokens(), 128_005);
+    assert_eq!(prompts(&fake), ["Use exactly the budget"]);
+    assert!(!kinds(&harness, id)
+        .iter()
+        .any(|k| k == "runtime.turn_continued"));
+}
+
+#[test]
+fn a_cut_uses_fresh_context_room_and_falls_back_when_it_is_unmeasured() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let id = "claude-cut-room";
+    for (mode, bridge) in [
+        ("reasoning_large", false),
+        ("reasoning_unmeasured", false),
+        ("reasoning_large", true),
+    ] {
+        let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", mode)]) else {
+            return;
+        };
+        if bridge && !through_the_bridge(&mut fake) {
+            continue;
+        }
+        let repo = repo(fake.dir.path());
+        let harness = harness(&fake);
+        let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+        engine.set_cwd(task.worktree.path.clone());
+        harness.run_turn(&mut task, "Warm up", &mut engine).unwrap();
+        harness
+            .run_turn(&mut task, "Reason on a long task", &mut engine)
+            .unwrap();
+        let sent = prompts(&fake);
+        assert_eq!(sent.len(), 3);
+        let prompt = &sent[2];
+        let events = harness.journal().task_events(id).unwrap();
+        let continued = events
+            .iter()
+            .find(|e| e.kind == "runtime.turn_continued")
+            .unwrap();
+        let context = events
+            .iter()
+            .rfind(|e| e.kind == "engine.claude.context" && e.seq < continued.seq)
+            .unwrap();
+        if mode == "reasoning_large" {
+            assert!(
+                prompt.len() <= 859 && prompt.len() > 856,
+                "{}",
+                prompt.len()
+            );
+            assert!(
+                prompt.contains("<previous_reasoning>\n界")
+                    && prompt.contains("RECENT-END\n</previous_reasoning>")
+            );
+            assert!(!prompt.contains("OLD-START"));
+            assert_eq!(context.turn, Some(2));
+            assert_eq!(context.payload["totalTokens"], 159141);
+            let suffix = prompt
+                .split_once("<previous_reasoning>\n")
+                .unwrap()
+                .1
+                .split_once("\n</previous_reasoning>")
+                .unwrap()
+                .0;
+            assert_eq!(continued.payload["reasoningChars"], suffix.chars().count());
+        } else {
+            assert!(prompt.starts_with("An API error ended"));
+            assert!(!prompt.contains("<previous_reasoning>"));
+            assert_eq!(context.turn, Some(1));
+            assert!(continued.payload["reasoningChars"].is_null());
+        }
+        if bridge {
+            assert_thinking_display(&fake);
+            assert!(fake.log().iter().any(|entry| {
+                entry["received"]["type"] == "user" && entry["received"]["uuid"].is_string()
+            }));
+        }
+    }
+}
+
+#[test]
+fn a_natural_result_before_the_interrupt_receipt_keeps_its_outcome() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for mode in ["stall_success", "stall_auth"] {
+        let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", mode)]) else {
+            return;
+        };
+        fake.config.stall_timeout = Duration::from_millis(300);
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(8)).unwrap();
+        engine.set_cwd(fake.dir.path().to_path_buf());
+        engine.start_turn("Wait for the race").unwrap();
+        let mut said = false;
+        loop {
+            match engine.next(None) {
+                Ok(EngineStep::Say { text }) => said |= text.contains("Natural answer"),
+                Ok(EngineStep::Done) => {
+                    assert_eq!(mode, "stall_success");
+                    assert!(said);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    assert_eq!(mode, "stall_auth", "{error}");
+                    assert!(error.0.contains("Please run /login"), "{error}");
+                    break;
+                }
+            }
+        }
+        assert!(!engine.continuable_failure());
+        assert!(fake.received("interrupt"));
+        assert_eq!(prompts(&fake), ["Wait for the race"]);
+    }
+}
+
+#[test]
+fn interrupt_rejects_retry_requests_and_waits_for_its_own_result() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "reasoning_retry_tool"),
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(15)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Cut the reasoning").unwrap();
+    let mut output = 0;
+    loop {
+        match engine.next(None) {
+            Ok(EngineStep::Usage(report)) => output = report.iter().map(|u| u.output).sum::<u64>(),
+            Ok(
+                EngineStep::Done | EngineStep::UseTool { .. } | EngineStep::ToolPermission { .. },
+            ) => {
+                panic!("a foreign result or an obsolete retry reached the active turn")
+            }
+            Ok(_) => {}
+            Err(error) => {
+                assert!(error.0.contains("réflexion coupée"), "{error}");
+                assert!(engine.continuable_failure());
+                break;
+            }
+        }
+    }
+    let mcp = fake.entry("obsolete_mcp");
+    assert_eq!(mcp["response"]["mcp_response"]["result"]["isError"], true);
+    let permission = fake.entry("obsolete_permission");
+    assert_eq!(permission["response"]["behavior"], "deny");
+    assert_eq!(permission["response"]["toolUseID"], "obsolete");
+    assert_eq!(output, 128_000);
+}
+
 /// A request that never answers is interrupted after `stall_timeout` of silence, and the turn
-/// continues in the same session: the cell runs and the turn ends (photonic-waveguide-routing
+/// continues in the same session and the turn ends (photonic-waveguide-routing
 /// waited 80 minutes on such a request, Terminal-Bench 22/11/2026).
 #[test]
 fn a_stalled_request_is_interrupted_and_the_turn_continues() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    if escape_sandbox::testing::backend_or_skip().is_none() {
-        return;
-    }
-    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "stall_once")]) else {
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "ping_once")]) else {
         return;
     };
     fake.config.stall_timeout = Duration::from_secs(2);
     let repo = repo(fake.dir.path());
     let harness = harness(&fake);
     let mut task = harness.create_task(&repo, "claude-stall", "HEAD").unwrap();
-    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(8)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let started = std::time::Instant::now();
     let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
     let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
-    assert_eq!((summary.executed, summary.denied), (1, 0));
+    assert_eq!(summary.messages, ["Answer after the pings."]);
+    let elapsed = fake.entry("interrupt_at").as_f64().unwrap()
+        - fake.entry("pings_started_at").as_f64().unwrap();
+    // The fake can start reading slightly after the host sent the prompt.
     assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "{:?}",
-        started.elapsed()
+        elapsed >= fake.config.stall_timeout.as_secs_f64() - 0.2,
+        "{elapsed}s"
     );
     let continued: Vec<Value> = harness
         .journal()
@@ -698,6 +887,32 @@ fn a_stalled_request_is_interrupted_and_the_turn_continues() {
         .collect();
     assert_eq!(continued.len(), 1, "{continued:?}");
     assert!(continued[0]["error"].as_str().unwrap().contains("figée"));
+}
+
+#[test]
+fn the_hard_turn_deadline_takes_priority_over_the_stall_watchdog() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "stall_once")]) else {
+        return;
+    };
+    fake.config.stall_timeout = Duration::from_millis(500);
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), fake.config.stall_timeout).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Wait for both deadlines").unwrap();
+    // Both clocks must already be due when the engine chooses which one to enforce.
+    std::thread::sleep(fake.config.stall_timeout + Duration::from_millis(100));
+    loop {
+        match engine.next(None) {
+            Ok(EngineStep::Done) => panic!("the request hung"),
+            Ok(_) => {}
+            Err(error) => {
+                assert!(error.0.contains("tour Claude de plus de"), "{error}");
+                assert!(!engine.continuable_failure());
+                break;
+            }
+        }
+    }
+    assert_eq!(prompts(&fake).len(), 1);
 }
 
 /// The same through the SDK bridge, as on Terminal-Bench: the bridge forwards the interrupt and

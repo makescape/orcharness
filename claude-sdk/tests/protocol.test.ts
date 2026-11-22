@@ -8,6 +8,17 @@ describe('SDK transport boundaries', () => {
     expect(() => argumentsFor(['--escape-sdk-cli', '/bin/claude', '--tools', '', '--settings', 'x'])).toThrow()
     expect(() => argumentsFor(['--escape-sdk-cli', 'claude', '--tools', ''])).toThrow()
   })
+  test('forwards only a validated thinking display', () => {
+    const required = ['--escape-sdk-cli', '/bin/claude', '--tools', '']
+    const base = { 'safe-mode': null, 'disable-slash-commands': null }
+    expect(argumentsFor(required).extraArgs).toEqual(base)
+    for (const display of ['summarized', 'omitted'] as const) {
+      const parsed = argumentsFor([...required, '--thinking-display', display])
+      expect(parsed.extraArgs).toEqual({ ...base, 'thinking-display': display })
+    }
+    expect(() => argumentsFor([...required, '--thinking-display', 'adaptive'])).toThrow()
+    expect(() => argumentsFor([...required, '--thinking', 'adaptive'])).toThrow()
+  })
   test('preserves messages queued during a tool call and closes', async () => {
     const queue = new InputQueue<string>()
     queue.push('first'); queue.push('second'); queue.close()

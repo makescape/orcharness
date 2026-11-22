@@ -1,5 +1,5 @@
 //! What the model reads of its goal: English, like every instruction it gets.
-use super::{GoalState, MAX_OBJECTIVE_CHARS};
+use super::GoalState;
 
 /// After a failed check whose worktree did not change since the same failure.
 pub const GOAL_CHECK_UNCHANGED: &str = "The goal's checks were not run again: the worktree has not changed \
@@ -17,8 +17,8 @@ pub const GOAL_CHECK_FAILED: &str = "You claimed the goal done, but one of its c
 
 fn objective(goal: &GoalState) -> String {
     // The objective is data the user typed: escaped so it cannot close its own tag.
-    let text: String = goal.objective.chars().take(MAX_OBJECTIVE_CHARS).collect();
-    text.replace('&', "&amp;")
+    goal.objective
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }

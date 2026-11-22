@@ -33,9 +33,9 @@ use escape_core::engine::{
     Engine, EngineError, EngineExit, EngineStep, ModelChoice, StoppedUsage, TokenUsage, ToolResult,
 };
 use escape_core::permissions::PermissionMode;
-use mcp::{answer_outside_turn, tool_result};
+use mcp::{answer_during_interrupt, answer_outside_turn, tool_result};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,27 @@ pub fn allowed_tools(capabilities: escape_core::engine::Capabilities) -> String 
 }
 
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn client_uuid() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let seed = format!(
+        "{:?}:{}:{}",
+        std::time::SystemTime::now(),
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    );
+    let hash = escape_core::harness::runtime_session_key(&seed);
+    let h = &hash[12..];
+    format!(
+        "{}-{}-4{}-a{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[13..16],
+        &h[17..20],
+        &h[20..32]
+    )
+}
 
 const CLI_NOT_LOGGED_IN: &str =
     "le Claude Code de la machine n’est plus connecté : `claude auth login` dans un terminal, ou choisis un autre compte";
@@ -104,9 +125,8 @@ pub struct ClaudeEngine {
     cwd: Option<PathBuf>,
     turn_timeout: Duration,
     deadline: Option<Instant>,
-    /// The last message Claude Code sent, or the last thing escape sent it: the silence
-    /// `ClaudeConfig::stall_timeout` measures.
-    last_seen: Instant,
+    /// Foreground progress, or when escape last gave Claude Code a prompt or tool result.
+    last_progress: Instant,
     /// The reasoning text of the main thread's request in flight (`--thinking-display
     /// summarized`), and whether that request has begun text or a tool call.
     reasoning: String,
@@ -120,6 +140,7 @@ pub struct ClaudeEngine {
     pending_call: Option<PendingCall>,
     steps: VecDeque<EngineStep>,
     session_id: Option<String>,
+    prompt_id: Option<String>,
     /// `total_cost_usd` of the last result: Claude Code reports the running
     /// total of the session, the journal gets each turn's share.
     session_cost_usd: Option<f64>,
@@ -131,11 +152,11 @@ pub struct ClaudeEngine {
     /// API requests already journaled: Claude Code repeats a request's id
     /// and usage on each of its content blocks.
     requests: HashSet<String>,
-    /// The tokens of the running turn, per model, for the task's budget.
-    turn_tokens: Vec<TokenUsage>,
-    /// Per request of the running turn: its model and the output announced so far, until the
-    /// result counts it ([`usage::request_output`]).
-    request_output: HashMap<String, (String, u64)>,
+    /// The settled tokens of the turn, per model, for the task's budget.
+    turn_tokens: Option<Vec<TokenUsage>>,
+    /// Cumulative tokens announced by each request until the terminal usage is settled.
+    request_usage: BTreeMap<String, TokenUsage>,
+    streaming_request: Option<String>,
     /// Set once the process is stopped mid-turn: its late messages would leak into the next turn.
     stopped: Option<String>,
     /// How the process ended, once it has: a stop, or its own end (DEV-ESC-100).
@@ -173,7 +194,7 @@ impl ClaudeEngine {
             cwd: None,
             turn_timeout,
             deadline: None,
-            last_seen: Instant::now(),
+            last_progress: Instant::now(),
             reasoning: String::new(),
             answered: false,
             reasoning_cut: false,
@@ -182,13 +203,15 @@ impl ClaudeEngine {
             pending_call: None,
             steps: VecDeque::new(),
             session_id: None,
+            prompt_id: None,
             session_cost_usd: None,
             context_read: false,
             auth_failed: false,
             model: None,
             requests: HashSet::new(),
-            turn_tokens: Vec::new(),
-            request_output: HashMap::new(),
+            turn_tokens: None,
+            request_usage: BTreeMap::new(),
+            streaming_request: None,
             stopped: None,
             exit: None,
             failed: None,
@@ -266,7 +289,7 @@ impl ClaudeEngine {
                 let _ = process.control(
                     json!({ "subtype": "interrupt" }),
                     Duration::from_secs(10),
-                    &mut answer_outside_turn(self.config.capabilities),
+                    &mut answer_during_interrupt(self.config.capabilities),
                 );
             }
         }
@@ -280,45 +303,101 @@ impl ClaudeEngine {
 }
 
 impl ClaudeEngine {
-    /// Interrupts a request that stalled and reads its end (its result, usage included), so
-    /// that the same session takes the next turn. False when Claude Code does not confirm
-    /// the interrupt or never ends the request: the caller then stops the process.
-    fn interrupt_stalled(&mut self) -> bool {
-        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
-        let Some(process) = self.process.as_mut() else {
-            return false;
-        };
-        if process
-            .control(
-                json!({ "subtype": "interrupt" }),
-                timeout,
-                &mut answer_outside_turn(capabilities),
-            )
-            .is_err()
-        {
-            return false;
-        }
-        let until = Instant::now() + timeout;
-        while Instant::now() < until {
-            let Some(process) = self.process.as_mut() else {
-                return false;
-            };
-            let message = match process.next(Duration::from_secs(1)) {
-                Ok(Some(message)) => message,
-                Ok(None) => continue,
-                Err(_) => return false,
-            };
-            let ended = message["type"] == "result";
-            // What the interrupted request used still counts; its failure is not the turn's.
-            let _ = self.handle(message);
-            if ended {
-                self.failed = None;
-                self.pending_call = None;
-                self.deadline = None;
-                return true;
+    fn recover_request(
+        &mut self,
+        reason: &str,
+        reasoning: Option<String>,
+    ) -> Result<(), EngineError> {
+        match self.interrupt_request(reason, reasoning) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                self.stop(reason, true);
+                Err(EngineError(reason.to_owned()))
+            }
+            Err(error) => {
+                self.stop(&error.0, false);
+                Err(error)
             }
         }
-        false
+    }
+
+    /// A receipt acknowledges the command. Only the active prompt's terminal result settles it.
+    fn interrupt_request(
+        &mut self,
+        reason: &str,
+        reasoning: Option<String>,
+    ) -> Result<bool, EngineError> {
+        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
+        let until = (Instant::now() + timeout).min(self.deadline.expect("active request"));
+        let mut answer = answer_during_interrupt(capabilities);
+        let confirmed = self
+            .process
+            .as_mut()
+            .expect("active process")
+            .control(
+                json!({ "subtype": "interrupt" }),
+                until.saturating_duration_since(Instant::now()),
+                &mut answer,
+            )
+            .is_ok();
+        loop {
+            let process = self.process.as_mut().expect("active process");
+            let wait = until.saturating_duration_since(Instant::now());
+            let message = if confirmed && !wait.is_zero() {
+                process.next(wait).ok().flatten()
+            } else {
+                // Preserve a natural result buffered before a late or failed receipt.
+                process.next_queued()
+            };
+            let Some(message) = message else {
+                return Ok(false);
+            };
+            if message["type"] == "control_request" {
+                answer(process, &message).map_err(err)?;
+                continue;
+            }
+            if !self.matches_active_turn(&message) {
+                continue;
+            }
+            let ended = message["type"] == "result";
+            let aborted = ended && events::was_interrupted(&message);
+            self.handle(message)?;
+            if ended {
+                if aborted && confirmed && !self.auth_failed {
+                    self.continuable = true;
+                    self.failed = Some(reason.to_owned());
+                }
+                if self.continuable {
+                    self.cut_reasoning = reasoning;
+                }
+                return Ok(true);
+            }
+        }
+    }
+
+    fn matches_active_turn(&self, message: &Value) -> bool {
+        if message["type"] == "result" && !message["parent_tool_use_id"].is_null() {
+            return false;
+        }
+        if let Some(id) = self.prompt_id.as_deref() {
+            if let Some(ids) = message["user_message_uuids"]
+                .as_array()
+                .filter(|ids| !ids.is_empty())
+            {
+                return ids.iter().any(|value| value == id);
+            }
+            if let Some(echo) = message["user_message_uuid"].as_str() {
+                return echo == id;
+            }
+        }
+        // Older CLIs omit the prompt echo. Escape submits only one prompt at a time.
+        message["type"] != "result"
+            || (matches!(message["origin"]["kind"].as_str(), None | Some("human"))
+                && self
+                    .session_id
+                    .as_deref()
+                    .zip(message["session_id"].as_str())
+                    .is_none_or(|(active, reported)| active == reported))
     }
 
     /// Between two turns Claude Code is idle, so this costs a few milliseconds.
@@ -341,6 +420,18 @@ impl ClaudeEngine {
             kind: "claude.context".into(),
             payload: context::snapshot(report)?,
         })
+    }
+
+    fn announced_usage(&self) -> Vec<TokenUsage> {
+        let mut report = Vec::new();
+        for usage in self
+            .request_usage
+            .values()
+            .filter(|usage| usage.total() > 0)
+        {
+            escape_core::usage::add_to(&mut report, usage);
+        }
+        report
     }
 }
 
@@ -383,23 +474,7 @@ impl Engine for ClaudeEngine {
             self.session_id = Some(id.clone());
             return Ok(());
         }
-        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seed = format!(
-            "{:?}:{}:{}",
-            std::time::SystemTime::now(),
-            std::process::id(),
-            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let hash = escape_core::harness::runtime_session_key(&seed);
-        let h = &hash[12..];
-        let id = format!(
-            "{}-{}-4{}-a{}-{}",
-            &h[..8],
-            &h[8..12],
-            &h[13..16],
-            &h[17..20],
-            &h[20..32]
-        );
+        let id = client_uuid();
         self.config.requested_session = Some(id.clone());
         self.session_id = Some(id);
         Ok(())
@@ -455,26 +530,19 @@ impl Engine for ClaudeEngine {
         self.stop(reason, true);
     }
 
-    /// Claude Code counts a turn's output only in its result, which a stopped turn never
-    /// sends: the report adds what each request announced, a lower bound, and stays
-    /// incomplete. Without it a reviewer stopped by the harness cost only its input.
+    /// A stopped turn may never send a result. Report at least what its requests announced.
     fn stop_with_usage(&mut self, reason: &str) -> StoppedUsage {
-        let mut report = self.turn_tokens.clone();
-        for (model, output) in self.request_output.values() {
-            let announced = TokenUsage {
-                model: Some(model.clone()),
-                output: *output,
-                ..Default::default()
-            };
+        let complete = self
+            .turn_tokens
+            .as_ref()
+            .is_some_and(|usage| !usage.is_empty());
+        let mut report = self.turn_tokens.clone().unwrap_or_default();
+        for announced in self.announced_usage() {
             escape_core::usage::add_to(&mut report, &announced);
         }
-        report.retain(|u| u.total() > 0);
-        self.request_output.clear();
+        self.request_usage.clear();
         self.abandon_turn(reason);
-        StoppedUsage {
-            report,
-            complete: false,
-        }
+        StoppedUsage { report, complete }
     }
 
     fn exited(&mut self) -> Option<EngineExit> {
@@ -537,6 +605,7 @@ impl Engine for ClaudeEngine {
         self.continuable = false;
         self.cut_reasoning = None;
         self.reasoning_cut = false;
+        self.auth_failed = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("session Claude arrêtée : {reason}")));
         }
@@ -554,6 +623,7 @@ impl Engine for ClaudeEngine {
                 .map_err(err)?;
             self.applied_permission_mode = Some(mode);
         }
+        let prompt_id = client_uuid();
         let process = self.ensure_process()?;
         process
             .send(&json!({
@@ -561,14 +631,17 @@ impl Engine for ClaudeEngine {
                 "message": { "role": "user", "content": consigne },
                 "parent_tool_use_id": null,
                 "session_id": session,
+                "uuid": prompt_id,
             }))
             .map_err(err)?;
         self.steps.clear();
-        self.turn_tokens.clear();
-        self.request_output.clear();
+        self.prompt_id = Some(prompt_id);
+        self.turn_tokens = None;
+        self.request_usage.clear();
+        self.streaming_request = None;
         self.context_read = false;
-        self.deadline = Some(Instant::now() + self.turn_timeout);
-        self.last_seen = Instant::now();
+        self.last_progress = Instant::now();
+        self.deadline = Some(self.last_progress + self.turn_timeout);
         Ok(())
     }
 
@@ -591,8 +664,8 @@ impl Engine for ClaudeEngine {
                 .take()
                 .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
-            self.deadline = Some(Instant::now() + self.turn_timeout);
-            self.last_seen = Instant::now();
+            self.last_progress = Instant::now();
+            self.deadline = Some(self.last_progress + self.turn_timeout);
             let process = self
                 .process
                 .as_mut()
@@ -650,23 +723,6 @@ impl Engine for ClaudeEngine {
                 return Ok(EngineStep::Done);
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
-            // Escape mode runs every tool in the harness: a Claude Code that says nothing
-            // for this long is waiting on a request that will not answer.
-            if self.config.mode == Mode::Escape
-                && self.pending_call.is_none()
-                && self.last_seen.elapsed() >= self.config.stall_timeout
-            {
-                let reason = format!(
-                    "requête Claude figée : rien reçu de Claude Code depuis {} min",
-                    self.config.stall_timeout.as_secs() / 60
-                );
-                // The session survives an interrupt: the harness continues the turn.
-                self.continuable = self.interrupt_stalled();
-                if !self.continuable {
-                    self.stop(&reason, true);
-                }
-                return Err(EngineError(reason));
-            }
             if remaining.is_zero() {
                 let reason = format!(
                     "tour Claude de plus de {} s : interrompu",
@@ -675,14 +731,26 @@ impl Engine for ClaudeEngine {
                 self.stop(&reason, true);
                 return Err(EngineError(reason));
             }
+            let watch_stall = self.config.mode == Mode::Escape && self.pending_call.is_none();
+            let wait = if watch_stall {
+                remaining.min(
+                    self.config
+                        .stall_timeout
+                        .saturating_sub(self.last_progress.elapsed()),
+                )
+            } else {
+                remaining
+            };
             let message = self
                 .process
                 .as_mut()
                 .ok_or_else(|| EngineError("Claude Code non démarré".into()))?
-                .next(remaining.min(Duration::from_secs(1)))
+                .next(wait)
                 .map_err(err)?;
-            if let Some(message) = message {
-                self.last_seen = Instant::now();
+            if let Some(message) = message.filter(|message| self.matches_active_turn(message)) {
+                if events::foreground_progress(&message) {
+                    self.last_progress = Instant::now();
+                }
                 if let Err(error) = self.handle(message) {
                     // A refused session must not keep running.
                     if self.deadline.is_some() {
@@ -696,14 +764,22 @@ impl Engine for ClaudeEngine {
                     // the harness continue the turn with that reasoning.
                     let reasoning = std::mem::take(&mut self.reasoning);
                     let reason = "réflexion coupée par la limite de sortie : reprise avec elle";
-                    self.continuable = self.interrupt_stalled();
-                    if self.continuable {
-                        self.cut_reasoning = Some(reasoning);
-                    } else {
-                        self.stop(reason, true);
-                    }
-                    return Err(EngineError(reason.into()));
+                    self.recover_request(reason, Some(reasoning))?;
+                    continue;
                 }
+            }
+            // Give ready progress a chance to reset the timer, and the hard deadline priority.
+            if watch_stall
+                && self.deadline.is_some()
+                && self.pending_call.is_none()
+                && Instant::now() < deadline
+                && self.last_progress.elapsed() >= self.config.stall_timeout
+            {
+                let reason = format!(
+                    "requête Claude figée : aucune progression depuis {} min",
+                    self.config.stall_timeout.as_secs() / 60
+                );
+                self.recover_request(&reason, None)?;
             }
         }
     }

@@ -85,25 +85,27 @@ A response cut at the output limit while the model is still reasoning, before an
 with that reasoning. Claude Code would drop it: a non-interactive session gets the reasoning as `omitted`, and its own
 recovery tells the model "That reasoning was not kept ... reason much more briefly" and retries from scratch; Opus 5.5
 at max effort then reasons the same ground again, up to the limit again (20 minutes a time, no cell run, on
-Terminal-Bench, 22/11/2026). Escape mode asks for the reasoning's text (`--thinking-display summarized`, the bridge's
-`thinking: {type: "adaptive", display: "summarized"}`); `ClaudeEngine::track_reasoning` keeps the main thread's
-reasoning of the request in flight (at most 160,000 characters, the oldest dropped), and a `message_delta` with
+Terminal-Bench, 22/11/2026). Escape mode and the SDK bridge both ask for the reasoning's text with
+`--thinking-display summarized`, preserving the configured thinking mode. `ClaudeEngine::track_reasoning` keeps
+the most recent 160,000 UTF-8 bytes of the main thread's reasoning, and a `message_delta` with
 `stop_reason: max_tokens` and no text nor tool call marks it cut. The engine then interrupts Claude Code before its
 retry, reports a continuable error (`réflexion coupée par la limite de sortie`) and hands the reasoning back through
-`Engine::cut_reasoning`; the turn loop continues with `continue_after_cut_reasoning` (`harness/messages.rs`), the
-reasoning inside `<previous_reasoning>`, and journals its length (`reasoningChars`). Unharnessed, which keeps such a
+`Engine::cut_reasoning`. After the terminal result the engine refreshes the context measurement. The turn loop fits
+the most recent complete UTF-8 characters and the `<previous_reasoning>` wrapper within 80% of the measured window,
+including context already used, and journals the number of reasoning characters actually sent (`reasoningChars`).
+When that room is unknown or the wrapper and a nonblank suffix cannot fit, it uses the short continuation. Unharnessed, which keeps such a
 reasoning in context, passed the task this lost (photonic-waveguide-routing, 14/14 on our server). Tests:
 `a_reasoning_cut_at_the_output_limit_continues_with_it` and its SDK bridge twin (fake Claude Code
 `FAKE_TURN=reasoning_cut_once`).
 
-A request that stalls is continued the same way. In escape mode every tool runs in the harness, so a Claude Code that
-sends nothing for `ClaudeConfig::stall_timeout` (6 minutes) while escape waits for the model is waiting on a request
-that will not answer: the engine interrupts it, reads its end (usage included) and reports the error as continuable
-(`requête Claude figée`); the harness then continues the turn in the same session. If Claude Code does not confirm the
-interrupt or never ends the request, the process is stopped and the turn fails. Native mode is left out: Claude Code's
-own tools may run long without a message. Escape mode also gives Claude Code `CLAUDE_STREAM_IDLE_TIMEOUT_MS=180000`,
-its own watchdog on the API stream (bytes and keep-alives, so a model that thinks keeps it fed), which retries a dead
-stream sooner than its default. Measured on Terminal-Bench (22/11/2026): 27 silences of 7 to 20 minutes across the run
+A request that stalls can also continue. In escape mode the watchdog measures the absence of foreground progress
+for `ClaudeConfig::stall_timeout` (6 minutes) while escape waits for the model. Pings do not reset it, and the hard
+turn deadline takes precedence. The engine interrupts the request and waits for the active prompt's terminal result.
+It preserves a natural success or failure, refuses tool and permission requests during cancellation, and reports a
+confirmed abort as continuable (`requête Claude figée`). Stream usage and terminal usage are reconciled before any
+continuation. If Claude Code does not confirm the interrupt or the active request never ends, the turn fails.
+Native mode leaves Escape's stall watchdog disabled because Claude Code's own tools can run silently. Claude Code
+keeps its own API stream watchdog configuration. Measured on Terminal-Bench (22/11/2026): 27 silences of 7 to 20 minutes across the run
 produced almost nothing (the next request's input grew by 62 to 1,163 tokens), the API stream having stalled
 (anthropics/claude-code#54434); no long silence produced more than 9,400 tokens, so no genuine thinking lasted near
 6 minutes. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`,
@@ -126,7 +128,8 @@ as for the final-message request. Tests: `a_response_cut_by_the_output_limit_con
 (`crates/escape-engine-claude/tests/claude.rs`, fake Claude Code `FAKE_TURN=cut_once`, `cut_always` and `refusal`).
 A stop requested meanwhile ends the turn before any continuation; only the engine's own error is continued (a pool or
 journal error never is); the failed request is measured before the next starts; Claude Code's "API Error" text is
-not passed on as an agent message. Each continuation opens a new engine turn timeout, as each tool result already does (the timeout bounds the
-engine's own time, not the turn's), so continuations add at most two; after an overloaded API, Claude Code has
-already spent its own retries. A reviewer's session is continued the same way, at most twice
-(`runtime.auxiliary_continued`, test `a_cut_review_answer_continues_and_still_gives_a_verdict`).
+not passed on as an agent message. Each continuation opens a new engine timeout, as each tool result already does,
+and at most four continuations can open one. After an overloaded API, Claude Code has already spent its own retries.
+A reviewer's session can also continue at most four times. Its continuation preserves the read-only review and
+verdict instructions (`runtime.auxiliary_continued`, tests `a_cut_review_answer_continues_and_still_gives_a_verdict`
+and `a_reasoning_cut_in_review_resumes_with_a_bounded_read_only_prompt`).

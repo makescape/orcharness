@@ -7,9 +7,10 @@ mod native;
 mod phases;
 mod tools;
 use super::messages::{
-    continue_after_cut_reasoning, ExplicitMessages, CONTINUE_AFTER_FAILURE, REQUEST_FINAL,
-    SELF_CHECK,
+    continue_after_cut_reasoning, ExplicitMessages, CONTINUE_AFTER_FAILURE,
+    CONTINUE_TASK_AFTER_CUT, REQUEST_FINAL, SELF_CHECK,
 };
+use super::runtime::{context_measurement, prompt_room};
 use super::CompletionStatus;
 use crate::engine::{DeltaKind, Engine, EngineStep, ToolResult};
 use completion::ReviewLoop;
@@ -232,6 +233,7 @@ impl Harness {
             .then(ExplicitMessages::default);
         let mut requested_final = false;
         let mut continued = 0;
+        let mut context_measure = None;
         // Once per turn, and only for a turn that acted: a chat answer has nothing to check.
         // A goal's continuation already asks the same audit.
         let mut self_check = !engine.uses_native_tools()
@@ -279,14 +281,29 @@ impl Harness {
                     // A reasoning cut at the output limit goes back to the model: without it, the
                     // model reasons the same ground again and can hit the limit again.
                     let reasoning = engine.cut_reasoning();
-                    let prompt = reasoning
-                        .as_deref()
-                        .map(continue_after_cut_reasoning)
-                        .unwrap_or_else(|| CONTINUE_AFTER_FAILURE.to_owned());
+                    let measurement = context_measure.take();
+                    let handback = reasoning.as_deref().and_then(|text| {
+                        continue_after_cut_reasoning(
+                            text,
+                            measurement.map(prompt_room),
+                            CONTINUE_TASK_AFTER_CUT,
+                        )
+                    });
+                    let (prompt, reasoning_chars) = handback
+                        .as_ref()
+                        .map_or((CONTINUE_AFTER_FAILURE, None), |(prompt, chars)| {
+                            (prompt.as_str(), Some(chars))
+                        });
                     let resumed = self
                         .turn_measured(task, turn, engine.name())
                         .and_then(|()| self.budget_left(task))
-                        .and_then(|()| self.check_runtime_room(task, &prompt))
+                        .and_then(|()| {
+                            if reasoning.is_some() {
+                                self.check_measured_room(task, prompt, measurement)
+                            } else {
+                                self.check_runtime_room(task, prompt)
+                            }
+                        })
                         .and_then(|()| match task.turn_control.stopped() {
                             Some(reason) => Err(HarnessError::Stopped(reason)),
                             None => Ok(()),
@@ -301,10 +318,10 @@ impl Harness {
                                     "error": error.to_string(),
                                     "attempt": continued,
                                     "max": MAX_CONTINUED,
-                                    "reasoningChars": reasoning.as_ref().map(|r| r.chars().count()),
+                                    "reasoningChars": reasoning_chars,
                                 }),
                             )?;
-                            engine.start_turn(&prompt)?;
+                            engine.start_turn(prompt)?;
                             task.spend.start_turn();
                             Ok(())
                         });
@@ -327,6 +344,7 @@ impl Harness {
             }
             match step {
                 EngineStep::Done => {
+                    context_measure = None;
                     self.turn_measured(task, turn, engine.name())?;
                     if let Some(explicit) = explicit.as_ref() {
                         if let Some(reason) = task.turn_control.stopped() {
@@ -403,6 +421,9 @@ impl Harness {
                 // Only the host can create a chat message in explicit mode.
                 EngineStep::Event { kind, .. } if explicit.is_some() && kind == "message" => {}
                 EngineStep::Event { kind, payload } => {
+                    if let Some(measurement) = context_measurement(&kind, &payload) {
+                        context_measure = Some(measurement);
+                    }
                     self.record(&task.id, Some(turn), &format!("engine.{kind}"), payload)?;
                 }
                 EngineStep::NativeTool {
@@ -529,5 +550,28 @@ impl Harness {
             }
         }
         Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_handback_fits_the_whole_prompt_and_keeps_complete_suffix_characters() {
+        let text = "ab🌍é";
+        let (full, _) =
+            continue_after_cut_reasoning(text, Some(1000), CONTINUE_TASK_AFTER_CUT).unwrap();
+        let wrapper = full.len() - text.len();
+        let (prompt, characters) =
+            continue_after_cut_reasoning(text, Some(wrapper + 5), CONTINUE_TASK_AFTER_CUT).unwrap();
+        assert!(prompt.contains("<previous_reasoning>\né\n</previous_reasoning>"));
+        assert_eq!(characters, 1);
+        assert_eq!(prompt.len(), wrapper + 2);
+        assert!(
+            continue_after_cut_reasoning(text, Some(wrapper + 1), CONTINUE_TASK_AFTER_CUT)
+                .is_none()
+        );
+        assert!(continue_after_cut_reasoning(text, None, CONTINUE_TASK_AFTER_CUT).is_none());
     }
 }

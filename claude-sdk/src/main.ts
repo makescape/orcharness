@@ -52,11 +52,8 @@ async function initialize() {
     resume: args.values.get('--escape-sdk-resume'),
     sessionId: args.values.get('--escape-sdk-session'),
     model: args.values.get('--model'),
-    // Claude Code omits the reasoning text of a non-interactive session unless the display is explicit.
-    ...(args.values.has('--thinking-display')
-      ? { thinking: { type: 'adaptive' as const, display: z.enum(['summarized', 'omitted']).parse(args.values.get('--thinking-display')) } }
-      : {}),
-    extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },
+    // A display flag alone preserves Claude Code's configured thinking mode.
+    extraArgs: args.extraArgs,
     systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
     canUseTool: async (name, input, { toolUseID, signal }) => {
       if (!tools.some(t => name === `mcp__kernel__${t.name}`))
@@ -137,7 +134,9 @@ reader.on('line', line => {
       close(); reader.close()
     } else if (frame.type === 'user') {
       const user = z.object({ role: z.literal('user'), content: z.string() }).parse(frame.message)
-      input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '' })
+      const uuid = z.custom<NonNullable<SDKUserMessage['uuid']>>(value => z.uuid().safeParse(value).success)
+        .optional().parse(frame.uuid)
+      input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '', uuid })
     } else if (frame.type === 'control_request') {
       void control(frame).catch(error => {
         send({ type: 'control_response', response: { subtype: 'error', request_id: frame.request_id,
