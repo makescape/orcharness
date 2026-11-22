@@ -4,7 +4,7 @@
 use crate::usage::TokenUsage;
 
 /// When the prices below were read, journaled with every cost (`pricesAsOf`).
-pub const PRICES_AS_OF: &str = "2026-11-13";
+pub const PRICES_AS_OF: &str = "2026-11-22";
 
 /// Dollars per million tokens. `None`: the provider bills no such tokens, or the
 /// price is not known; tokens of that kind then leave the cost unknown.
@@ -21,7 +21,8 @@ pub struct Price {
 
 /// Sources: Anthropic first-party API prices (the pricing page of the Claude
 /// platform documentation, read 2026-11-13: every Claude row below, cache reads
-/// included; cache writes at 1.25× the input for 5 minutes and 2× for one hour,
+/// included; Claude Opus 5 added 2026-11-22, the model Claude Code falls back to
+/// after an Opus 5.5 refusal with `claude.refusal_fallback`; cache writes at 1.25× the input for 5 minutes and 2× for one hour,
 /// which the costs Claude Code journaled confirm for Opus 5.5 in `BENCH.md`),
 /// OpenAI through LiteLLM as Harbor counts Codex (`BENCH.md`, Terminal-Bench).
 /// Claude Haiku 5.5 is left out: its price depends on the size of each prompt,
@@ -35,6 +36,16 @@ const PRICES: &[(&str, Price)] = &[
             cache_write: Some(5.0),
             cache_write_long: Some(8.0),
             output: 20.0,
+        },
+    ),
+    (
+        "claude-opus-5",
+        Price {
+            input: 5.0,
+            cache_read: 0.50,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
         },
     ),
     (
@@ -128,6 +139,10 @@ mod tests {
         assert!((opus - 32.2).abs() < 1e-9, "{opus}");
         let prefixed = cost(&usage(Some("anthropic/claude-opus-5-5"))).unwrap();
         assert!((prefixed - opus).abs() < 1e-9);
+        // 5 + 0.50 + 10 + 25: Opus 5, which answers after an Opus 5.5 refusal, is priced too
+        // (a whole Terminal-Bench task had no cost without it, 22/11/2026).
+        let fallback = cost(&usage(Some("claude-opus-5"))).unwrap();
+        assert!((fallback - 40.5).abs() < 1e-9, "{fallback}");
         // 8 + 0.20 + 16 + 40: workers and sub-agents of a Fable session are priced too.
         let fable = cost(&usage(Some("claude-fable-5-2"))).unwrap();
         assert!((fable - 64.2).abs() < 1e-9, "{fable}");

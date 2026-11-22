@@ -584,6 +584,72 @@ fn a_cut_response_continues_through_the_sdk_bridge() {
     assert_eq!(continued, 1);
 }
 
+/// A request that never answers is interrupted after `stall_timeout` of silence, and the turn
+/// continues in the same session: the cell runs and the turn ends (photonic-waveguide-routing
+/// waited 80 minutes on such a request, Terminal-Bench 22/11/2026).
+#[test]
+fn a_stalled_request_is_interrupted_and_the_turn_continues() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "stall_once")]) else {
+        return;
+    };
+    fake.config.stall_timeout = Duration::from_secs(2);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-stall", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let started = std::time::Instant::now();
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    let continued: Vec<Value> = harness
+        .journal()
+        .events("claude-stall", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "runtime.turn_continued")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(continued.len(), 1, "{continued:?}");
+    assert!(continued[0]["error"].as_str().unwrap().contains("figée"));
+}
+
+/// The same through the SDK bridge, as on Terminal-Bench: the bridge forwards the interrupt and
+/// its session takes the next turn.
+#[test]
+fn a_stalled_request_is_interrupted_through_the_sdk_bridge() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "stall_once")]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    fake.config.stall_timeout = Duration::from_secs(2);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-sdk-stall", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+}
+
 /// A refused cell travels back through the SDK bridge as a tool result and the turn goes on to
 /// its answer: what a reviewer past its cell limit gets (`runtime.auxiliary_denied`).
 #[test]

@@ -81,6 +81,16 @@ returned left a session a new turn goes on from. Claude sets it (`events::contin
 response cut by the output limit and for an overloaded API only; a refusal, a login error, a usage limit or anything
 else stays fatal, and a refusal stays visible as before.
 
+A request that stalls is continued the same way. In escape mode every tool runs in the harness, so a Claude Code that
+sends nothing for `ClaudeConfig::stall_timeout` (20 minutes) while escape waits for the model is waiting on a request
+that will not answer: the engine interrupts it, reads its end (usage included) and reports the error as continuable
+(`requête Claude figée`); the harness then continues the turn in the same session. If Claude Code does not confirm the
+interrupt or never ends the request, the process is stopped and the turn fails. Native mode is left out: Claude Code's
+own tools may run long without a message. Found on Terminal-Bench (22/11/2026): photonic-waveguide-routing waited
+80 minutes on an open API connection, its turn timeout being the benchmark's 8 hours. Tests:
+`a_stalled_request_is_interrupted_and_the_turn_continues`, `a_stalled_request_is_interrupted_through_the_sdk_bridge`
+(fake Claude Code `FAKE_TURN=stall_once`).
+
 A refusal ends the turn because escape turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,
 `ClaudeConfig::refusal_fallback`): a run is answered by the model under test. The flag `claude.refusal_fallback`
 (experimental, off) leaves Claude Code its fallback: a refused answer is retried on another model, kept for the session,

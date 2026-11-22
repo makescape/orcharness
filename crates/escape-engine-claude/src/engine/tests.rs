@@ -22,6 +22,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         cwd: None,
         turn_timeout,
         deadline: None,
+        last_seen: Instant::now(),
         prompt_accepted: false,
         pending_call: None,
         steps: VecDeque::new(),

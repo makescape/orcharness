@@ -104,6 +104,9 @@ pub struct ClaudeEngine {
     cwd: Option<PathBuf>,
     turn_timeout: Duration,
     deadline: Option<Instant>,
+    /// The last message Claude Code sent, or the last thing escape sent it: the silence
+    /// `ClaudeConfig::stall_timeout` measures.
+    last_seen: Instant,
     prompt_accepted: bool,
     pending_call: Option<PendingCall>,
     steps: VecDeque<EngineStep>,
@@ -161,6 +164,7 @@ impl ClaudeEngine {
             cwd: None,
             turn_timeout,
             deadline: None,
+            last_seen: Instant::now(),
             prompt_accepted: false,
             pending_call: None,
             steps: VecDeque::new(),
@@ -263,6 +267,47 @@ impl ClaudeEngine {
 }
 
 impl ClaudeEngine {
+    /// Interrupts a request that stalled and reads its end (its result, usage included), so
+    /// that the same session takes the next turn. False when Claude Code does not confirm
+    /// the interrupt or never ends the request: the caller then stops the process.
+    fn interrupt_stalled(&mut self) -> bool {
+        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
+        let Some(process) = self.process.as_mut() else {
+            return false;
+        };
+        if process
+            .control(
+                json!({ "subtype": "interrupt" }),
+                timeout,
+                &mut answer_outside_turn(capabilities),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let until = Instant::now() + timeout;
+        while Instant::now() < until {
+            let Some(process) = self.process.as_mut() else {
+                return false;
+            };
+            let message = match process.next(Duration::from_secs(1)) {
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
+                Err(_) => return false,
+            };
+            let ended = message["type"] == "result";
+            // What the interrupted request used still counts; its failure is not the turn's.
+            let _ = self.handle(message);
+            if ended {
+                self.failed = None;
+                self.pending_call = None;
+                self.deadline = None;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Between two turns Claude Code is idle, so this costs a few milliseconds.
     /// The turn is over: a failure here only leaves the breakdown out.
     fn read_context(&mut self) -> Option<EngineStep> {
@@ -508,6 +553,7 @@ impl Engine for ClaudeEngine {
         self.request_output.clear();
         self.context_read = false;
         self.deadline = Some(Instant::now() + self.turn_timeout);
+        self.last_seen = Instant::now();
         Ok(())
     }
 
@@ -527,6 +573,7 @@ impl Engine for ClaudeEngine {
                 .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
             self.deadline = Some(Instant::now() + self.turn_timeout);
+            self.last_seen = Instant::now();
             let process = self
                 .process
                 .as_mut()
@@ -584,6 +631,23 @@ impl Engine for ClaudeEngine {
                 return Ok(EngineStep::Done);
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
+            // Escape mode runs every tool in the harness: a Claude Code that says nothing
+            // for this long is waiting on a request that will not answer.
+            if self.config.mode == Mode::Escape
+                && self.pending_call.is_none()
+                && self.last_seen.elapsed() >= self.config.stall_timeout
+            {
+                let reason = format!(
+                    "requête Claude figée : rien reçu de Claude Code depuis {} min",
+                    self.config.stall_timeout.as_secs() / 60
+                );
+                // The session survives an interrupt: the harness continues the turn.
+                self.continuable = self.interrupt_stalled();
+                if !self.continuable {
+                    self.stop(&reason, true);
+                }
+                return Err(EngineError(reason));
+            }
             if remaining.is_zero() {
                 let reason = format!(
                     "tour Claude de plus de {} s : interrompu",
@@ -599,6 +663,7 @@ impl Engine for ClaudeEngine {
                 .next(remaining.min(Duration::from_secs(1)))
                 .map_err(err)?;
             if let Some(message) = message {
+                self.last_seen = Instant::now();
                 if let Err(error) = self.handle(message) {
                     // A refused session must not keep running.
                     if self.deadline.is_some() {

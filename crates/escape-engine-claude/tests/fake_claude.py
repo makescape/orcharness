@@ -15,6 +15,7 @@ FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
 FAKE_TURN=cut_once the first turn ends on the output-token limit, later ones as `tool`
 FAKE_TURN=cut_always every turn ends on the output-token limit
 FAKE_TURN=refusal  every turn ends on a safeguards refusal
+FAKE_TURN=stall_once the first turn's request never answers (until interrupted), later ones as `tool`
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
@@ -34,6 +35,7 @@ running = threading.Event()
 interrupted = threading.Event()
 permission_mode = "default"
 cut_done = False
+stall_done = False
 
 
 class Interrupted(Exception):
@@ -142,7 +144,10 @@ def run_turn(prompt):
           "capabilities": ["interrupt_receipt_v1"],
           "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
     mode = os.environ.get("FAKE_TURN", "tool")
-    global cut_done
+    global cut_done, stall_done
+    if mode == "stall_once" and not stall_done:
+        stall_done = True
+        return  # the request hangs: only an interrupt ends the turn
     if mode == "cut_always" or (mode == "cut_once" and not cut_done):
         cut_done = True
         text = ("API Error: Claude's response exceeded the 128000 output token maximum. To configure this "
