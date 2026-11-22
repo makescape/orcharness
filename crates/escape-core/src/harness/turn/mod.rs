@@ -16,8 +16,9 @@ use serde_json::{json, Value};
 
 /// Continuation turns after engine errors the session survives, per turn: past this, the
 /// error ends the turn as any other (an API that stays overloaded, a model that keeps
-/// writing past its output limit). Each continuation opens a full engine turn timeout.
-pub(super) const MAX_CONTINUED: u32 = 2;
+/// writing past its output limit). Each continuation opens a full engine turn timeout. Four:
+/// one Terminal-Bench turn met five stalled API streams (freight-dispatch-shift, 22/11/2026).
+pub(super) const MAX_CONTINUED: u32 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

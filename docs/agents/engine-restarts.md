@@ -82,16 +82,17 @@ response cut by the output limit and for an overloaded API only; a refusal, a lo
 else stays fatal, and a refusal stays visible as before.
 
 A request that stalls is continued the same way. In escape mode every tool runs in the harness, so a Claude Code that
-sends nothing for `ClaudeConfig::stall_timeout` (45 minutes) while escape waits for the model is waiting on a request
+sends nothing for `ClaudeConfig::stall_timeout` (6 minutes) while escape waits for the model is waiting on a request
 that will not answer: the engine interrupts it, reads its end (usage included) and reports the error as continuable
 (`requête Claude figée`); the harness then continues the turn in the same session. If Claude Code does not confirm the
 interrupt or never ends the request, the process is stopped and the turn fails. Native mode is left out: Claude Code's
-own tools may run long without a message. Found on Terminal-Bench (22/11/2026): photonic-waveguide-routing waited
-over two hours on an open API connection, its turn timeout being the benchmark's 8 hours. Claude Code sends nothing
-while the model thinks either: the next run of the same task thought 19.5 silent minutes before one answer at max
-effort, so a shorter limit would cut a sound turn. Tests:
-`a_stalled_request_is_interrupted_and_the_turn_continues`, `a_stalled_request_is_interrupted_through_the_sdk_bridge`
-(fake Claude Code `FAKE_TURN=stall_once`).
+own tools may run long without a message. Escape mode also gives Claude Code `CLAUDE_STREAM_IDLE_TIMEOUT_MS=180000`,
+its own watchdog on the API stream (bytes and keep-alives, so a model that thinks keeps it fed), which retries a dead
+stream sooner than its default. Measured on Terminal-Bench (22/11/2026): 27 silences of 7 to 20 minutes across the run
+produced almost nothing (the next request's input grew by 62 to 1,163 tokens), the API stream having stalled
+(anthropics/claude-code#54434); no long silence produced more than 9,400 tokens, so no genuine thinking lasted near
+6 minutes. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`,
+`a_stalled_request_is_interrupted_through_the_sdk_bridge` (fake Claude Code `FAKE_TURN=stall_once`).
 
 A refusal ends the turn because escape turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,
 `ClaudeConfig::refusal_fallback`): a run is answered by the model under test. The flag `claude.refusal_fallback`
@@ -103,10 +104,10 @@ refused (21/11/2026); a score measured with it on must say so. Test:
 
 The turn loop (`harness/turn/mod.rs`) then journals `runtime.turn_continued` (`error`, `attempt`, `max`) and starts a
 continuation turn in the same session with `CONTINUE_AFTER_FAILURE` (`harness/messages.rs`): the cut response never ran
-its tool call, so the model checks the files and redoes that step in smaller pieces. At most 2 per turn
-(`MAX_CONTINUED`); past them the error fails the turn as any other. The budget and the runtime's room are checked first,
+its tool call, so the model checks the files and redoes that step in smaller pieces. At most 4 per turn
+(`MAX_CONTINUED`; one Terminal-Bench turn met five stalled streams); past them the error fails the turn as any other. The budget and the runtime's room are checked first,
 as for the final-message request. Tests: `a_response_cut_by_the_output_limit_continues_in_the_same_turn` and
-`a_refusal_ends_the_turn_and_is_never_continued`, `continuations_stop_after_two_and_the_turn_fails`
+`a_refusal_ends_the_turn_and_is_never_continued`, `continuations_stop_after_four_and_the_turn_fails`
 (`crates/escape-engine-claude/tests/claude.rs`, fake Claude Code `FAKE_TURN=cut_once`, `cut_always` and `refusal`).
 A stop requested meanwhile ends the turn before any continuation; only the engine's own error is continued (a pool or
 journal error never is); the failed request is measured before the next starts; Claude Code's "API Error" text is

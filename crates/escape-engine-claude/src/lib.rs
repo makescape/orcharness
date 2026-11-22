@@ -103,6 +103,9 @@ pub static CONTRACT: escape_core::compat::validation::Contract =
         ],
     );
 
+/// `CLAUDE_STREAM_IDLE_TIMEOUT_MS` given to Claude Code in escape mode (see `agent_command`).
+const STREAM_IDLE_TIMEOUT_MS: &str = "180000";
+
 /// Lifetime of Claude Code's prompt-cache writes (`CLAUDE_CODE_PROMPT_CACHE_TTL`).
 /// A 5-minute write costs 1.25× the input price, a 1-hour write 2×; a read
 /// costs the same. With a subscription Claude Code writes for 1 hour.
@@ -200,10 +203,11 @@ pub struct ClaudeConfig {
     pub request_timeout: Duration,
     /// Longest silence of Claude Code while escape waits for the model (escape mode only,
     /// where every tool runs in the harness): past it, the request is taken for stalled,
-    /// interrupted, and the turn continues. A Terminal-Bench task waited over two hours on
-    /// an API stream that never answered (photonic-waveguide-routing, 22/11/2026). Claude
-    /// Code sends nothing while the model thinks: Opus 5.5 at max effort was measured
-    /// thinking 19.5 silent minutes before one answer, hence 45 minutes, not less.
+    /// interrupted, and the turn continues. On Terminal-Bench (22/11/2026) 27 silences of 7
+    /// to 20 minutes produced almost nothing (the next request's input grew by 62 to 1163
+    /// tokens): the API stream had stalled, which Claude Code resumes only after its own
+    /// watchdog. No long silence of the whole run produced more than 9,400 tokens, so no
+    /// genuine thinking lasted near 6 minutes.
     pub stall_timeout: Duration,
     /// Flag `engine.sandbox`: Claude Code itself runs under Seatbelt (escape
     /// mode only; native mode starts its own Bash sandbox, which cannot be nested).
@@ -390,7 +394,7 @@ impl ClaudeConfig {
             fast: false,
             refusal_fallback: false,
             request_timeout: Duration::from_secs(30),
-            stall_timeout: Duration::from_secs(45 * 60),
+            stall_timeout: Duration::from_secs(6 * 60),
             sandbox: None,
             prompt_cache_ttl: None,
             secret_env: Default::default(),
@@ -548,6 +552,12 @@ impl ClaudeConfig {
         }
         if let (Some(ttl), Mode::Escape) = (self.prompt_cache_ttl, self.mode) {
             command.env("CLAUDE_CODE_PROMPT_CACHE_TTL", ttl.as_str());
+        }
+        if self.mode == Mode::Escape {
+            // Claude Code's own watchdog on the API stream (bytes, keep-alives included, so a
+            // model that thinks keeps it fed): a stalled stream is retried after 3 minutes
+            // instead of its default, before `stall_timeout` has to interrupt the request.
+            command.env("CLAUDE_STREAM_IDLE_TIMEOUT_MS", STREAM_IDLE_TIMEOUT_MS);
         }
         // The same rules block as every engine gets; native Claude Code reads the
         // project's CLAUDE.md itself, as shipped.
@@ -803,11 +813,19 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let ttl = command
-            .get_envs()
-            .find(|(key, _)| *key == "CLAUDE_CODE_PROMPT_CACHE_TTL")
-            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
-        (args, ttl)
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        let idle = env("CLAUDE_STREAM_IDLE_TIMEOUT_MS");
+        assert_eq!(
+            idle.as_deref(),
+            (mode == Mode::Escape).then_some(STREAM_IDLE_TIMEOUT_MS),
+            "the stream watchdog is shortened in escape mode only"
+        );
+        (args, env("CLAUDE_CODE_PROMPT_CACHE_TTL"))
     }
 
     /// The CLI's login runs on Claude Code's default configuration, with the same

@@ -737,7 +737,7 @@ fn a_response_cut_by_the_output_limit_continues_in_the_same_turn() {
 }
 
 #[test]
-fn continuations_stop_after_two_and_the_turn_fails() {
+fn continuations_stop_after_four_and_the_turn_fails() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if escape_sandbox::testing::backend_or_skip().is_none() {
         return;
@@ -764,10 +764,10 @@ fn continuations_stop_after_two_and_the_turn_fails() {
         .iter()
         .filter(|k| *k == "runtime.turn_continued")
         .count();
-    assert_eq!(continued, 2, "{kinds:?}");
+    assert_eq!(continued, 4, "{kinds:?}");
     assert!(kinds.contains(&"turn.failed".to_string()), "{kinds:?}");
-    // The first prompt, then exactly two continuations.
-    assert_eq!(prompts(&fake).len(), 3);
+    // The first prompt, then exactly four continuations.
+    assert_eq!(prompts(&fake).len(), 5);
 }
 
 /// `claude.refusal_fallback=on` leaves Claude Code its own refusal fallback: the variable that

@@ -15,6 +15,8 @@
 # G5 worktree pairs set WORKTREE=on with WORKERS=off or on.
 # AGENT_TIMEOUT scales every task's agent time limit (Harbor's --agent-timeout-multiplier), for a run with a time budget;
 # SETUP scales the agent's setup time limit (--agent-setup-timeout-multiplier), which many parallel installs exceed.
+# HARBOR_ENV picks Harbor's environment type (-e, docker by default), e.g. modal for the GPU tasks;
+# HARBOR_APP names the Modal app the sandboxes are grouped under (tbench-escape by default).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 job=$1; shift
@@ -86,6 +88,11 @@ fi
 limits=()
 if [ -n "${AGENT_TIMEOUT:-}" ]; then limits+=(--agent-timeout-multiplier "$AGENT_TIMEOUT"); fi
 if [ -n "${SETUP:-}" ]; then limits+=(--agent-setup-timeout-multiplier "$SETUP"); fi
+case ${HARBOR_ENV:-docker} in
+  docker) ;;
+  modal) limits+=(-e modal --ek "app_name=${HARBOR_APP:-tbench-escape}") ;;
+  *) echo "wave.sh : HARBOR_ENV docker ou modal, pas ${HARBOR_ENV}" >&2; exit 2 ;;
+esac
 exec harbor run -y -q -d "$dataset" "${filters[@]}" \
   -a escape_agent:EscapeAgent "${engine[@]}" ${agent[@]+"${agent[@]}"} ${limits[@]+"${limits[@]}"} \
   --ak "bin_dir=${BIN:-poc-testing-tmp/tbench/bin}" \
