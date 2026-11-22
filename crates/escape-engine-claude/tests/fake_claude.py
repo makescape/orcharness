@@ -16,6 +16,9 @@ FAKE_TURN=cut_once the first turn ends on the output-token limit, later ones as 
 FAKE_TURN=cut_always every turn ends on the output-token limit
 FAKE_TURN=refusal  every turn ends on a safeguards refusal
 FAKE_TURN=stall_once the first turn's request never answers (until interrupted), later ones as `tool`
+FAKE_TURN=reasoning_cut_once the first turn's response reasons up to the output-token limit (streamed
+                   reasoning, no text nor tool call), then Claude Code retries and never answers until
+                   interrupted; later turns as `tool`
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
@@ -36,6 +39,8 @@ interrupted = threading.Event()
 permission_mode = "default"
 cut_done = False
 stall_done = False
+reasoning_cut_done = False
+REASONING = "PLAN-7: route the nets along the west corridor, then verify clearance."
 
 
 class Interrupted(Exception):
@@ -144,7 +149,20 @@ def run_turn(prompt):
           "capabilities": ["interrupt_receipt_v1"],
           "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
     mode = os.environ.get("FAKE_TURN", "tool")
-    global cut_done, stall_done
+    global cut_done, stall_done, reasoning_cut_done
+    if mode == "reasoning_cut_once" and not reasoning_cut_done:
+        reasoning_cut_done = True
+        def event(e):
+            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+                  "uuid": str(uuid.uuid4())})
+        event({"type": "message_start", "message": {"id": "msg_cut", "model": "claude-opus-5-5", "role": "assistant",
+                                                    "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}})
+        event({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
+        for piece in (REASONING[:20], REASONING[20:]):
+            event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": piece}})
+        event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
+        event({"type": "message_stop"})
+        return  # Claude Code's own retry, from scratch: it hangs until interrupted
     if mode == "stall_once" and not stall_done:
         stall_done = True
         return  # the request hangs: only an interrupt ends the turn

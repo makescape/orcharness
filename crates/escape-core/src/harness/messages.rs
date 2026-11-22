@@ -21,6 +21,18 @@ pub(super) const CONTINUE_REVIEW_AFTER_FAILURE: &str = "An API error ended your 
 pub(super) const SELF_CHECK: &str = "Before you finish, audit the current state against the user objective, requirement by requirement. Run fresh checks now rather than relying on earlier output: every file, path, format, name, number and constraint the objective states, and the edge cases they imply. Fix whatever fails or is missing. Then end your turn with your final answer and say which checks you ran.";
 pub(super) const CONTINUE_AFTER_FAILURE: &str = "An API error ended your last response before it finished (a response longer than the output limit, or an overloaded service). A tool call that response was still writing never ran. Check the current state of the files first, then continue the task; if the response was long, split large writes across several smaller cells.";
 
+/// The continuation of a response cut at the output limit while the model was still reasoning:
+/// its reasoning (as the provider summarised it), so that it acts on it instead of starting over.
+pub(super) fn continue_after_cut_reasoning(reasoning: &str) -> String {
+    format!(
+        "Your last response reached the output limit while you were still reasoning, before any \
+         text or tool call, so nothing ran. Here is that reasoning, so you do not redo it:\n\n\
+         <previous_reasoning>\n{reasoning}\n</previous_reasoning>\n\nAct on it now: make your \
+         next tool call, reason briefly between steps, and work in small verified steps rather \
+         than planning the whole solution at once."
+    )
+}
+
 pub(super) const REQUEST_FINAL: &str = "Your turn ended without a final message. Send the complete answer to the user's request now with `escape.say(text, final=True)` in a `run_code` cell. Ordinary assistant text will be ignored.";
 
 #[derive(Default)]

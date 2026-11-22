@@ -52,6 +52,10 @@ async function initialize() {
     resume: args.values.get('--escape-sdk-resume'),
     sessionId: args.values.get('--escape-sdk-session'),
     model: args.values.get('--model'),
+    // Claude Code omits the reasoning text of a non-interactive session unless the display is explicit.
+    ...(args.values.has('--thinking-display')
+      ? { thinking: { type: 'adaptive' as const, display: z.enum(['summarized', 'omitted']).parse(args.values.get('--thinking-display')) } }
+      : {}),
     extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },
     systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
     canUseTool: async (name, input, { toolUseID, signal }) => {

@@ -81,6 +81,21 @@ returned left a session a new turn goes on from. Claude sets it (`events::contin
 response cut by the output limit and for an overloaded API only; a refusal, a login error, a usage limit or anything
 else stays fatal, and a refusal stays visible as before.
 
+A response cut at the output limit while the model is still reasoning, before any text or tool call, is continued
+with that reasoning. Claude Code would drop it: a non-interactive session gets the reasoning as `omitted`, and its own
+recovery tells the model "That reasoning was not kept ... reason much more briefly" and retries from scratch; Opus 5.5
+at max effort then reasons the same ground again, up to the limit again (20 minutes a time, no cell run, on
+Terminal-Bench, 22/11/2026). Escape mode asks for the reasoning's text (`--thinking-display summarized`, the bridge's
+`thinking: {type: "adaptive", display: "summarized"}`); `ClaudeEngine::track_reasoning` keeps the main thread's
+reasoning of the request in flight (at most 160,000 characters, the oldest dropped), and a `message_delta` with
+`stop_reason: max_tokens` and no text nor tool call marks it cut. The engine then interrupts Claude Code before its
+retry, reports a continuable error (`réflexion coupée par la limite de sortie`) and hands the reasoning back through
+`Engine::cut_reasoning`; the turn loop continues with `continue_after_cut_reasoning` (`harness/messages.rs`), the
+reasoning inside `<previous_reasoning>`, and journals its length (`reasoningChars`). Unharnessed, which keeps such a
+reasoning in context, passed the task this lost (photonic-waveguide-routing, 14/14 on our server). Tests:
+`a_reasoning_cut_at_the_output_limit_continues_with_it` and its SDK bridge twin (fake Claude Code
+`FAKE_TURN=reasoning_cut_once`).
+
 A request that stalls is continued the same way. In escape mode every tool runs in the harness, so a Claude Code that
 sends nothing for `ClaudeConfig::stall_timeout` (6 minutes) while escape waits for the model is waiting on a request
 that will not answer: the engine interrupts it, reads its end (usage included) and reports the error as continuable

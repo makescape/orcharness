@@ -584,6 +584,83 @@ fn a_cut_response_continues_through_the_sdk_bridge() {
     assert_eq!(continued, 1);
 }
 
+/// A response that reasons up to the output limit, with no text nor tool call: Claude Code would
+/// drop that reasoning and retry from scratch (the model then reasons the same ground again, 20
+/// minutes a time on Terminal-Bench, 22/11/2026). The engine stops it and the continuation hands
+/// the reasoning back, as Unharnessed keeps it; the turn then acts.
+fn a_reasoning_cut_at_the_output_limit_is_handed_back(bridge: bool) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "reasoning_cut_once")])
+    else {
+        return;
+    };
+    if bridge && !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = if bridge {
+        "claude-sdk-reasoning-cut"
+    } else {
+        "claude-reasoning-cut"
+    };
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let started = std::time::Instant::now();
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    // Well before `stall_timeout`: the cut is seen in the stream, not waited for.
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    let prompts = prompts(&fake);
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("<previous_reasoning>\nPLAN-7: route the nets along the west corridor, then verify clearance.\n</previous_reasoning>"), "{}", prompts[1]);
+    let continued: Vec<Value> = harness
+        .journal()
+        .events(id, 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "runtime.turn_continued")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(continued.len(), 1, "{continued:?}");
+    assert_eq!(continued[0]["reasoningChars"], 70);
+    // The reasoning is asked for, on either transport.
+    let argv: Vec<String> = fake
+        .log()
+        .into_iter()
+        .filter_map(|e| serde_json::from_value::<Vec<String>>(e.get("argv")?.clone()).ok())
+        .find(|argv| argv.iter().any(|a| a == "--output-format"))
+        .unwrap();
+    {
+        // The SDK bridge gets it as an option and hands Claude Code the same flag.
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--thinking-display", "summarized"])
+                || argv.iter().any(|a| a == "--thinking-display=summarized"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reasoning_cut_at_the_output_limit_continues_with_it() {
+    a_reasoning_cut_at_the_output_limit_is_handed_back(false);
+}
+
+#[test]
+fn a_reasoning_cut_at_the_output_limit_continues_with_it_through_the_sdk_bridge() {
+    a_reasoning_cut_at_the_output_limit_is_handed_back(true);
+}
+
 /// A request that never answers is interrupted after `stall_timeout` of silence, and the turn
 /// continues in the same session: the cell runs and the turn ends (photonic-waveguide-routing
 /// waited 80 minutes on such a request, Terminal-Bench 22/11/2026).

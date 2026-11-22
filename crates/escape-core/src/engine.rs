@@ -593,6 +593,13 @@ pub trait Engine: Send {
     fn continuable_failure(&self) -> bool {
         false
     }
+    /// The model's reasoning when that continuable failure is a response cut at the output limit
+    /// while the model was still reasoning, before any text or tool call: the continuation hands
+    /// it back, so the model goes on from it instead of reasoning the same ground again. `None`
+    /// otherwise. Reset for each new turn.
+    fn cut_reasoning(&self) -> Option<String> {
+        None
+    }
     /// `last` answers the previous tool call or permission request, if any.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError>;
     /// Drivers with a bounded receive loop also check the guard while waiting.

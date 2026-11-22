@@ -8,7 +8,50 @@ use escape_core::engine::{DeltaKind, EngineError, EngineStep};
 use escape_core::usage;
 use serde_json::{json, Value};
 
+/// The reasoning kept for a continuation, in characters: Unharnessed's 128k-token reasoning,
+/// summarised, came to about 122,000. Past it the oldest part goes, the conclusions stay.
+const REASONING_CHARS: usize = 160_000;
+
 impl ClaudeEngine {
+    /// The main thread's request in flight: its reasoning text, whether it began an answer, and
+    /// whether it ended on the output limit before any (`reasoning_cut`).
+    fn track_reasoning(&mut self, event: &Value) {
+        match event["type"].as_str() {
+            Some("message_start") => {
+                self.reasoning.clear();
+                self.answered = false;
+            }
+            Some("content_block_start") => {
+                if matches!(
+                    event["content_block"]["type"].as_str(),
+                    Some("text" | "tool_use")
+                ) {
+                    self.answered = true;
+                }
+            }
+            Some("content_block_delta") if event["delta"]["type"] == "thinking_delta" => {
+                if let Some(text) = event["delta"]["thinking"].as_str() {
+                    self.reasoning.push_str(text);
+                    if self.reasoning.len() > REASONING_CHARS + REASONING_CHARS / 8 {
+                        let mut cut = self.reasoning.len() - REASONING_CHARS;
+                        while !self.reasoning.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        self.reasoning.drain(..cut);
+                    }
+                }
+            }
+            Some("message_delta")
+                if event["delta"]["stop_reason"] == "max_tokens"
+                    && !self.answered
+                    && !self.reasoning.trim().is_empty() =>
+            {
+                self.reasoning_cut = true;
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn handle(&mut self, message: Value) -> Result<(), EngineError> {
         match message["type"].as_str() {
             Some("control_request") => self.handle_request(&message)?,
@@ -133,6 +176,7 @@ impl ClaudeEngine {
             // `--include-partial-messages`: the `assistant` message that follows is the real one.
             Some("stream_event") if message["parent_tool_use_id"].is_null() => {
                 let event = &message["event"];
+                self.track_reasoning(event);
                 let valid = match event["type"].as_str() {
                     Some("message_start") => event["message"]["model"]
                         .as_str()

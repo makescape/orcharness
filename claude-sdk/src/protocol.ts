@@ -22,7 +22,8 @@ export function argumentsFor(args: string[]) {
     '--setting-sources=', '--safe-mode'])
   const pairs = new Set(['--escape-sdk-cli', '--output-format', '--input-format', '--model', '--effort',
     '--fast-mode', '--append-system-prompt', '--tools', '--mcp-config', '--permission-mode',
-    '--permission-prompt-tool', '--allowedTools', '--escape-sdk-resume', '--escape-sdk-session'])
+    '--permission-prompt-tool', '--allowedTools', '--escape-sdk-resume', '--escape-sdk-session',
+    '--thinking-display'])
   for (let i = 0; i < args.length; i++) {
     const key = args[i]
     if (switches.has(key)) continue

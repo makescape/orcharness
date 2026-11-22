@@ -540,6 +540,9 @@ impl ClaudeConfig {
         if self.mode == Mode::Escape {
             // Text as it is written, for the window: `stream_event`.
             command.arg("--include-partial-messages");
+            // The reasoning's text too: a non-interactive Claude Code omits it unless asked, and a
+            // reasoning cut at the output limit is then lost (see `ClaudeEngine::cut_reasoning`).
+            command.args(["--thinking-display", "summarized"]);
         }
         if let Some(model) = &self.model {
             command.arg("--model").arg(model);

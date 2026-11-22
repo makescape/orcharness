@@ -6,7 +6,10 @@ mod completion;
 mod native;
 mod phases;
 mod tools;
-use super::messages::{ExplicitMessages, CONTINUE_AFTER_FAILURE, REQUEST_FINAL, SELF_CHECK};
+use super::messages::{
+    continue_after_cut_reasoning, ExplicitMessages, CONTINUE_AFTER_FAILURE, REQUEST_FINAL,
+    SELF_CHECK,
+};
 use super::CompletionStatus;
 use crate::engine::{DeltaKind, Engine, EngineStep, ToolResult};
 use completion::ReviewLoop;
@@ -273,10 +276,17 @@ impl Harness {
                     // The failed request's measure is settled first: a shared budget admits the
                     // next request only on a complete measure. Every check passes before the
                     // event, so the journal never shows a continuation that was not sent.
+                    // A reasoning cut at the output limit goes back to the model: without it, the
+                    // model reasons the same ground again and can hit the limit again.
+                    let reasoning = engine.cut_reasoning();
+                    let prompt = reasoning
+                        .as_deref()
+                        .map(continue_after_cut_reasoning)
+                        .unwrap_or_else(|| CONTINUE_AFTER_FAILURE.to_owned());
                     let resumed = self
                         .turn_measured(task, turn, engine.name())
                         .and_then(|()| self.budget_left(task))
-                        .and_then(|()| self.check_runtime_room(task, CONTINUE_AFTER_FAILURE))
+                        .and_then(|()| self.check_runtime_room(task, &prompt))
                         .and_then(|()| match task.turn_control.stopped() {
                             Some(reason) => Err(HarnessError::Stopped(reason)),
                             None => Ok(()),
@@ -287,9 +297,14 @@ impl Harness {
                                 &task.id,
                                 Some(turn),
                                 "runtime.turn_continued",
-                                json!({"error": error.to_string(), "attempt": continued, "max": MAX_CONTINUED}),
+                                json!({
+                                    "error": error.to_string(),
+                                    "attempt": continued,
+                                    "max": MAX_CONTINUED,
+                                    "reasoningChars": reasoning.as_ref().map(|r| r.chars().count()),
+                                }),
                             )?;
-                            engine.start_turn(CONTINUE_AFTER_FAILURE)?;
+                            engine.start_turn(&prompt)?;
                             task.spend.start_turn();
                             Ok(())
                         });

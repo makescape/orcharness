@@ -107,6 +107,15 @@ pub struct ClaudeEngine {
     /// The last message Claude Code sent, or the last thing escape sent it: the silence
     /// `ClaudeConfig::stall_timeout` measures.
     last_seen: Instant,
+    /// The reasoning text of the main thread's request in flight (`--thinking-display
+    /// summarized`), and whether that request has begun text or a tool call.
+    reasoning: String,
+    answered: bool,
+    /// That request ended on the output limit while still reasoning: `next` interrupts
+    /// Claude Code, which would otherwise retry with the reasoning dropped.
+    reasoning_cut: bool,
+    /// The reasoning handed to the continuation (`Engine::cut_reasoning`).
+    cut_reasoning: Option<String>,
     prompt_accepted: bool,
     pending_call: Option<PendingCall>,
     steps: VecDeque<EngineStep>,
@@ -165,6 +174,10 @@ impl ClaudeEngine {
             turn_timeout,
             deadline: None,
             last_seen: Instant::now(),
+            reasoning: String::new(),
+            answered: false,
+            reasoning_cut: false,
+            cut_reasoning: None,
             prompt_accepted: false,
             pending_call: None,
             steps: VecDeque::new(),
@@ -522,6 +535,8 @@ impl Engine for ClaudeEngine {
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.prompt_accepted = false;
         self.continuable = false;
+        self.cut_reasoning = None;
+        self.reasoning_cut = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("session Claude arrêtée : {reason}")));
         }
@@ -563,6 +578,10 @@ impl Engine for ClaudeEngine {
 
     fn continuable_failure(&self) -> bool {
         self.continuable
+    }
+
+    fn cut_reasoning(&self) -> Option<String> {
+        self.cut_reasoning.clone().filter(|_| self.continuable)
     }
 
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
@@ -670,6 +689,20 @@ impl Engine for ClaudeEngine {
                         self.stop(&error.0, false);
                     }
                     return Err(error);
+                }
+                if std::mem::take(&mut self.reasoning_cut) {
+                    // Claude Code drops a reasoning cut at the output limit and retries from
+                    // scratch; the model then reasons the same ground again. Stop it here and let
+                    // the harness continue the turn with that reasoning.
+                    let reasoning = std::mem::take(&mut self.reasoning);
+                    let reason = "réflexion coupée par la limite de sortie : reprise avec elle";
+                    self.continuable = self.interrupt_stalled();
+                    if self.continuable {
+                        self.cut_reasoning = Some(reasoning);
+                    } else {
+                        self.stop(reason, true);
+                    }
+                    return Err(EngineError(reason.into()));
                 }
             }
         }
