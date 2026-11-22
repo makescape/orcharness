@@ -107,6 +107,10 @@ fn contract() -> String {
     declare::<session::Isolation>(&cfg, &mut out);
     declare::<session::TaskView>(&cfg, &mut out);
     declare::<session::WakeSet>(&cfg, &mut out);
+    declare::<session::GoalSet>(&cfg, &mut out);
+    declare::<session::GoalLimits>(&cfg, &mut out);
+    declare::<session::GoalControl>(&cfg, &mut out);
+    declare::<session::GoalAction>(&cfg, &mut out);
     declare::<session::PlanAction>(&cfg, &mut out);
     declare::<session::PlanAssemblyAction>(&cfg, &mut out);
     declare::<session::PlanAssemblyProposalView>(&cfg, &mut out);

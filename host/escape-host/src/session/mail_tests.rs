@@ -598,6 +598,46 @@ fn mail_wake_and_human_send_are_accepted_in_both_orders_without_an_empty_turn() 
 }
 
 #[test]
+fn finished_commands_wake_an_idle_session_without_the_mail_queue() {
+    // Mail and wake flags off; `kernel.jobs` on by default, as the session sets it up.
+    let mut f = Fixture::new(false);
+    if !f.harness.jobs_enabled() {
+        return; // A backend without background commands.
+    }
+    f.shared.admission.lock().unwrap().job_wakes = true;
+    let finished = |f: &Fixture, id: &str| {
+        f.harness
+            .journal()
+            .append(
+                "c",
+                Some(1),
+                "kernel.job_finished",
+                json!({"id": id, "status": "succeeded", "exitCode": 0, "durationMs": 9}),
+            )
+            .unwrap();
+        f.postman.notify("c");
+    };
+    finished(&f, "1-1");
+    // Grouped for two seconds, then one automatic turn.
+    assert!(f.consume(Duration::from_secs(4)).is_some());
+    assert_eq!(f.turns, 1);
+    let events = f.harness.journal().task_events("c").unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "mail.wake" && e.payload["rlmJobs"] == json!(["1-1"])));
+    // Human turns keep the old busy refusal: no durable queue came with the wakes.
+    f.shared.end_turn(None);
+    f.human("First").unwrap();
+    assert_eq!(f.human("Second").unwrap_err(), "la tâche travaille déjà");
+    // Turned off by the session: a finished command no longer starts a turn.
+    let _ = f.consume(Duration::from_millis(200));
+    f.shared.end_turn(None);
+    f.harness.set_wake("c", false).unwrap();
+    finished(&f, "2-1");
+    assert!(f.consume(Duration::from_secs(3)).is_none());
+}
+
+#[test]
 fn mail_human_turns_queue_while_running_and_close_seals_admission() {
     let f = Fixture::new(true);
     f.human("First").unwrap();

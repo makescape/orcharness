@@ -248,9 +248,26 @@ pub struct Task {
     pub(super) secrets: super::secrets::SecretFiles,
     /// What the engine is told of the kernel's Python (DEV-ESC-83), from the one chosen.
     pub(super) python_note: Option<String>,
+    /// Set by [`Harness::goal_next`]: the next turn is the goal's, and `turn.started` says so.
+    pub(super) goal_turn: Option<Value>,
 }
 
+/// What the model is told of background commands (`kernel.jobs`).
+const JOBS_NOTE: &str = "Run builds, test suites, servers and any program that may take more than a few seconds \
+with `escape.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
+rights of this kernel. It returns a handle at once; `handle.wait(timeout)` blocks the cell until the command ends \
+(the cell's own time limit still applies), `handle.status()`, `handle.tail(lines=50)`, `handle.output()` and \
+`handle.cancel()` work at any time, and `escape.job(id)` finds a handle again. When a command ends you are told with \
+the next tool result, or at the next turn, which starts by itself when the session is idle: end your turn instead of \
+waiting with `sleep`. Up to 8 commands run at once, each up to `timeout` seconds (`None`: 24 h). Each command has its \
+own scratch directory in `ESCAPE_JOB_SCRATCH`.";
+
 impl Task {
+    /// The next turn is not the goal's after all (a human turn went first).
+    pub fn clear_goal_turn(&mut self) {
+        self.goal_turn = None;
+    }
+
     pub fn turn(&self) -> u32 {
         self.turn
     }
@@ -320,8 +337,9 @@ impl Task {
             python,
             helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
             helpers.iter().any(|helper| helper == "rlm").then_some("You can use top-level `await`. Keep large data in Python, and call `escape.llm_query(prompt, context=selected_data, agent=None)` to analyze selected data in a read-only sub-agent when a supported engine and token budget are available. Its result stays in Python until returned or printed."),
-            helpers.iter().any(|helper| helper == "rlm_jobs").then_some("For a long read-only command, call `escape.start_job(argv, timeout=600)` and keep the returned handle. Write artifacts under `ESCAPE_JOB_SCRATCH`. Use `status()`, `tail()` or `cancel()`; a completion notice carries the ID for `escape.job(id)`."),
+            helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
             helpers.iter().any(|helper| helper == "rlm_state").then_some("Use `escape.state.save(name, value)` for explicit JSON data saved on a successful checkpoint; reload with `escape.state.load(name)`."),
+            helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `escape.goal.get()` returns it (or `None`); `escape.goal.complete(summary)` claims it done, `escape.goal.block(reason)` says only the user can lift what stops it."),
             self.system
                 .as_ref()
                 .filter(|_| self.system_ready && self.coordinator.is_none())
@@ -899,11 +917,14 @@ impl Harness {
         if self.rlm_enabled() {
             helpers.push("rlm".into());
         }
-        if self.rlm_jobs_enabled() {
+        if self.jobs_enabled() {
             helpers.push("rlm_jobs".into());
         }
         if self.rlm_state_enabled() {
             helpers.push("rlm_state".into());
+        }
+        if self.goal_enabled() {
+            helpers.push("goal".into());
         }
         let kernel = KernelSupervisor::new(KernelConfig {
             python: python.path,
@@ -960,6 +981,7 @@ impl Harness {
             spend: Default::default(),
             secrets: Default::default(),
             python_note,
+            goal_turn: None,
         };
         self.refresh_secrets(&mut task, super::secrets::Look::Walk)?;
         Ok(task)

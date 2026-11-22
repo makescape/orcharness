@@ -52,6 +52,8 @@ pub enum HarnessError {
     Plan(String),
     #[error("messagerie : {0}")]
     Mail(String),
+    #[error("objectif : {0}")]
+    Goal(String),
     #[error("mail_place_timeout : aucune place du moteur {0} reprise avant le délai ; le tour est arrêté")]
     MailPlaceTimeout(String),
     #[error("publication refusée : {0}")]

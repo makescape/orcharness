@@ -48,6 +48,7 @@ mod declared_agents;
 mod delete;
 mod engine_restart;
 mod fs;
+mod goal;
 mod grants;
 mod host;
 mod images;
@@ -95,6 +96,7 @@ pub use fs::{
     list_beneath, read_beneath, write_attachment, write_attachment_new, write_beneath, Entry,
     EntryKind,
 };
+pub use goal::{GoalAction, GoalLimits, GoalMessage, GoalSpec, GoalState, GoalStatus, GoalStep};
 pub use mcp_servers::{
     McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
     ProjectMcpServers,

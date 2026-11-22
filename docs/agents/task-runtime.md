@@ -1,6 +1,7 @@
 Frozen since 12/11/2026 pending the decisive benchmark (`bench/decisive/`): no new behaviour here; bug fixes only.
 One exception decided by the owner on 19/11/2026: the reviewer's guidance on open choices ("Programmable review"),
 a weakness the benchmark found, fixed here rather than worked around in the bench tooling.
+A second exception, granted on 21/11/2026: the goal loop, designed in [goal-loop.md](goal-loop.md).
 
 # Experimental task loop (09/11/2026)
 

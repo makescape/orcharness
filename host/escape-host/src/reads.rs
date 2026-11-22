@@ -44,6 +44,7 @@ impl HarnessHost {
                     worker_projects_protocol: (cfg!(feature = "orchestration")
                         && ready.flags.on(Flag::CrossProjectWorkers))
                     .then_some(1),
+                    goal_protocol: ready.harness.goal_enabled().then_some(1),
                     rpc_protocol: escape_rpc::PROTOCOL_VERSION,
                     available: true,
                     reason: None,
@@ -65,6 +66,7 @@ impl HarnessHost {
                 pool_protocol: None,
                 worker_review_protocol: None,
                 worker_projects_protocol: None,
+                goal_protocol: None,
                 rpc_protocol: escape_rpc::PROTOCOL_VERSION,
                 available: false,
                 reason: Some(reason),

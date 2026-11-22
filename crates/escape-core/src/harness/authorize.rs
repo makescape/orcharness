@@ -247,13 +247,20 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             "Écrire {} dans le worktree",
             input.get("path").and_then(Value::as_str).unwrap_or("?")
         ),
-        (RequestKind::HostCall, "rlm.job_start") => format!(
-            "Lancer {} en arrière-plan en lecture seule",
-            input["argv"]
-                .get(0)
-                .and_then(Value::as_str)
-                .unwrap_or("la commande")
-        ),
+        (RequestKind::HostCall, "rlm.job_start") => {
+            let command = super::rlm::shown_command(input);
+            let short: String = command.chars().take(120).collect();
+            let more = if short.len() < command.len() {
+                "…"
+            } else {
+                ""
+            };
+            if short.is_empty() {
+                "Lancer une commande en arrière-plan".into()
+            } else {
+                format!("Lancer en arrière-plan : {short}{more}")
+            }
+        }
         (RequestKind::HostCall, "mcp.call") => format!(
             "Appeler l'outil MCP {} du serveur {}",
             input.get("tool").and_then(Value::as_str).unwrap_or("?"),

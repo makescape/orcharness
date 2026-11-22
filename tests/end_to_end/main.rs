@@ -6,6 +6,7 @@ mod budget;
 mod checkpoints;
 mod declared_agents;
 mod explicit_messages;
+mod goal;
 mod image_taint;
 mod images;
 mod journal;

@@ -132,6 +132,55 @@ pub struct WakeSet {
     pub on: bool,
 }
 
+/// A goal for the session (`runtime.goal`): the harness starts turns until it is reached.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoalSet {
+    pub task_id: String,
+    pub objective: String,
+    /// Commands run when the model claims the goal done; it ends only if they pass.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub checks: Option<Vec<String>>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub limits: Option<GoalLimits>,
+}
+
+/// Every field absent takes the harness's default (40 continuations, 4 hours, no token cap).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoalLimits {
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub continuations: Option<u32>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub seconds: Option<u64>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoalControl {
+    pub task_id: String,
+    pub action: GoalAction,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum GoalAction {
+    Pause,
+    Resume,
+    Clear,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -1,16 +1,56 @@
 # Experimental Python runtime
 
-Set `kernel.rlm=on` for top-level `await`, background commands on supported sandboxes and bounded model subcalls. Set `kernel.rlm_state=on` independently for explicit JSON persistence. Both flags default off. Reopen the session after changing machine flags.
+Set `kernel.rlm=on` for top-level `await` and bounded model subcalls; it includes background commands. Set
+`kernel.rlm_state=on` independently for explicit JSON persistence. Both flags default off. Background commands have
+their own flag, `kernel.jobs`, on by default since 21/11/2026. Reopen the session after changing machine flags.
 
-## Cells and jobs
+## Cells
 
-The Python namespace stays live between cells and normal turns, including compaction. Async cells get an event loop scoped to the cell. Escape cancels unfinished tasks at the boundary and restarts a kernel that cannot drain them. Use a job for shell work that needs to outlive a cell.
+The Python namespace stays live between cells and normal turns, including compaction. Async cells get an event loop
+scoped to the cell. Escape cancels unfinished tasks at the boundary and restarts a kernel that cannot drain them: no
+later cell may observe code still running from an earlier one. Work that must outlive a cell is a background command.
+A cell still stops at its time limit (60 s on the desktop): long work belongs to background commands, not to longer
+cells, so that the model keeps the hand.
 
-`escape.start_job([program, *args], timeout=600)` takes an argument vector. Each job runs with a dedicated read-only worktree profile and its own writable `ESCAPE_JOB_SCRATCH`. The resolved arguments are evaluated by the host policy. Ask mode requires a separate job approval. Four jobs may run at once, and timeouts range from 1 to 3600 seconds. `status()`, `tail(lines=50)` and `cancel()` use the job's session-local ID. `escape.job(id)` reconstructs a handle. The job keeps at most 1 MiB of combined output. `tail()` caps individual replies at 16 KiB and masks detected credentials before returning. The last 32 job records retain their output in memory while the session is open. The journal keeps terminal status and duration across reopen.
+## Background commands
 
-The timeout includes startup and output drainage. Close, sandbox profile changes, Git restore, rebase and task revocation cancel active jobs. Reopen reconciles unfinished job entries to interrupted without replaying them. On macOS, cleanup covers the process group. A program that deliberately calls `setsid` can escape process-group cleanup while remaining sandboxed. Linux Landlock uses the normal PID-namespace launcher, which also bounds detached descendants. Jobs are refused on the unconfined host and bench-container backends and on Windows pending AppContainer validation.
+`escape.run(command, timeout=600)` starts a command and returns a handle at once. `command` is a shell command line
+(run as `/bin/sh -c command`) or a list of arguments; `escape.start_job(argv, timeout=600)` remains for argument
+lists. The handle has `id`, `running`, `status()`, `tail(lines=50)`, `output()` (the last 200 lines retained),
+`wait(timeout=None)` (blocks the cell until the command ends or the timeout passes; the cell's own limit still
+applies) and `cancel()`. `escape.job(id)` rebuilds a handle.
 
-Completed jobs produce a transcript notice and appear in the next model turn. The existing `harness_wake_set {taskId, on}` opt-in lets an open, idle session react automatically. The host groups completions under the existing wake admission and ceiling. Queued human turns take priority. The next human turn can still pick up news after a wake that failed before the prompt reached the engine. The one-shot CLI closes its task after its prompts and therefore cancels outstanding jobs.
+**Rights.** A command runs in its own kernel process with the task kernel's profile: the same sandbox, the worktree
+writable as it is to a cell, read-only in Plan mode, protected paths denied, unconfined in Full access like the
+kernel. It can do nothing a cell could not, so it needs no extra confinement; in Ask mode its start is a card of its
+own (« Lancer en arrière-plan : … »). Its `HOME` is its own scratch directory, also in `ESCAPE_JOB_SCRATCH`. Before
+21/11/2026 a job was always read-only: a build or a test run that writes could not run as one.
+
+**Limits.** Eight commands at once; a timeout from 1 s to 24 h (`timeout=None`); at most 1 MiB of combined output
+kept, `tail()` replies capped at 16 KiB with detected credentials masked; the last 32 records keep their output in
+memory while the session is open, and the journal keeps status, exit code and duration across reopen. The timeout
+covers startup and output drainage. Backends: Seatbelt, Landlock and the bench container (whose process-group
+cleanup is the kernel's own). Windows waits for AppContainer validation and the SSH host fallback for its own.
+
+**Ending.** Close, a mode change (profile change), Git restore, rebase, plan materialization and task revocation
+cancel running commands. Reopen reconciles unfinished entries to interrupted without replaying them. On macOS, cleanup
+covers the process group; a program that deliberately calls `setsid` can escape it while remaining sandboxed. Linux
+Landlock uses the normal PID-namespace launcher, which also bounds detached descendants.
+
+**Telling the model.** The journal has `kernel.job_started` (`id`, `command` cut at 2000 characters, `timeout`) and
+`kernel.job_finished` (`id`, `status`, `exitCode`, `durationMs`). A command that ended before or during a cell is
+told with that cell's result (`[escape] Background commands finished:` and one line per command), recorded as
+`kernel.jobs_noticed`; the others open the next turn's prompt (`[Escape background commands finished]`, `rlmJobs` of
+`turn.started`). Each is told once.
+
+**Wakes.** An idle session takes a turn by itself when its commands end: on by default for the task's own commands,
+turned off by `harness_wake_set {taskId, on: false}`. The host groups completions under the existing wake admission
+and ceiling, without enabling the durable queue of human turns. Queued human turns take priority, and a human turn
+hears of finished commands too. The one-shot CLI `run` waits after its last consigne for commands left running, at
+most `--background-wait` minutes (30 by default, 0 for none), and gives the model a turn when they end (up to 20 such
+turns, completions within a minute grouped); past the wait, closing the task stops what still runs.
+
+The model reads the same rules in its instructions (`JOBS_NOTE` of `harness/task.rs`).
 
 ## Model subcalls
 

@@ -443,7 +443,7 @@ impl Harness {
     }
 
     pub fn set_wake(&self, task_id: &str, on: bool) -> Result<(), HarnessError> {
-        if !self.wake_enabled() && !self.rlm_enabled() {
+        if !self.wake_enabled() && !self.rlm_enabled() && !self.jobs_enabled() {
             return Err(HarnessError::Mail(
                 "les réveils sont désactivés sur cette machine".into(),
             ));
@@ -476,6 +476,25 @@ impl Harness {
         }
     }
 
+    /// Whether the task's own background commands may wake it. On unless the session
+    /// turned wakes off (`task.wake_set`): the commands are the task's own work, which it
+    /// started and asked to hear about, unlike a coordinator's mail.
+    pub fn job_wake_allowed(&self, task_id: &str) -> Result<bool, HarnessError> {
+        let events = self.journal.task_events(task_id)?;
+        let refused = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "task.wake_set")
+            .is_some_and(|e| e.payload["on"] == false);
+        if refused {
+            return Ok(false);
+        }
+        match events.iter().find(|e| e.kind == "task.created") {
+            Some(created) => self.system_wake_allowed(&created.payload),
+            None => Ok(false),
+        }
+    }
+
     /// Called by the recipient thread immediately before taking an automatic turn.
     /// Worker delivery is uncapped; coordinator wake decisions survive host restarts.
     pub fn admit_mail_turn(&self, task: &str) -> Result<bool, HarnessError> {
@@ -491,7 +510,8 @@ impl Harness {
         let question = self.mail_enabled()
             && self.wake_enabled()
             && messages.iter().any(|m| m.kind == "question");
-        if !question && !self.wake_allowed(task)? {
+        // `rlm` already holds the task's own wake setting for its commands.
+        if !question && !rlm && !self.wake_allowed(task)? {
             return Ok(false);
         }
         if let Err(error) = self.pool_left(task) {

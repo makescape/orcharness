@@ -377,6 +377,16 @@ impl TurnHandler<'_> {
                     journal: Some(json!({"id": params["id"]})),
                 })
             }
+            "goal.get" | "goal.complete" | "goal.block" if self.harness.goal_enabled() => self
+                .harness
+                .goal_call(
+                    &self.task_id,
+                    self.turn,
+                    self.mode.read_only(),
+                    method,
+                    params,
+                )
+                .map(Reply::from),
             "rlm.state_save" if self.harness.rlm_state_enabled() => {
                 if !self.taint.sources().is_empty()
                     || sensitive_state(params, self.secrets.values())

@@ -353,6 +353,9 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
     "rlm.job_status",
     "rlm.job_tail",
     "rlm.state_load",
+    "goal.get",
+    "goal.complete",
+    "goal.block",
 ];
 /// Allowlist: any other method is refused before reaching the policy.
 /// `mcp.call` acts on a server outside the kernel: it goes through the policy (a card by default).
@@ -373,6 +376,9 @@ pub const HOST_METHODS: &[&str] = &[
     "rlm.job_cancel",
     "rlm.state_save",
     "rlm.state_load",
+    "goal.get",
+    "goal.complete",
+    "goal.block",
 ];
 
 /// Requests asked card by card in every mode, whatever a rule or grant says, unless

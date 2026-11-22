@@ -187,7 +187,8 @@ fn the_eleventh_wake_is_held_across_restarts() {
 #[test]
 fn flags_off_leave_the_journal_and_tools_unchanged() {
     let dir = tempfile::tempdir().unwrap();
-    let h = harness(dir.path(), &[]);
+    // `kernel.jobs` lets a session turn its command wakes off: off too here.
+    let h = harness(dir.path(), &["kernel.jobs=off"]);
     finished(&h, 1);
     let before = h.journal.last_seq().unwrap();
     h.finished_mail("w").unwrap();

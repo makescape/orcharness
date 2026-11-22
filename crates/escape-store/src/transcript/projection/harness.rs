@@ -39,7 +39,19 @@ impl Turn {
         let p = &emit.event.payload;
         Some(match emit.event.kind.as_str() {
             "turn.started" if str_of(p, "consigne").is_empty() && p["mail"].is_array() => vec![],
+            "turn.started" if p["goal"].is_object() => vec![emit.notice(goal_turn(&p["goal"]))],
             "turn.started" => vec![emit.text(Role::User, str_of(p, "consigne"))],
+            // What the user sent: it opens the goal's turns in the thread, as a message would.
+            "goal.created" => vec![emit.text(Role::User, &format!("/goal {}", p["spec"]["objective"].as_str().unwrap_or_default()))],
+            "goal.claimed" => vec![emit.notice("Objectif déclaré atteint par le modèle.".into())],
+            "goal.checked" if p["skipped"] == true => vec![emit.notice("Vérifications de l’objectif non relancées : worktree inchangé.".into())],
+            "goal.checked" if p["ok"] == true => vec![emit.notice("Vérifications de l’objectif réussies.".into())],
+            "goal.checked" => vec![emit.notice("Vérifications de l’objectif en échec.".into())],
+            "goal.status" if p["message"].is_string() => vec![
+                emit.text(Role::User, str_of(p, "message")),
+                emit.notice(goal_status(p)),
+            ],
+            "goal.status" => vec![emit.notice(goal_status(p))],
             "kernel.job_finished" => vec![emit.notice(format!("Commande {} terminée ({})", str_of(p, "id"), match p["status"].as_str() {
                 Some("succeeded") => "succès", Some("timed_out") => "délai dépassé", Some("interrupted") => "interruption", _ => "échec",
             }))],
@@ -443,6 +455,34 @@ pub(super) fn declarations(p: &Value) -> String {
         })
         .unwrap_or_default();
     named.join(", ")
+}
+
+fn goal_turn(goal: &serde_json::Value) -> String {
+    let n = goal["n"].as_u64().unwrap_or(0);
+    match goal["reason"].as_str() {
+        Some("started") => "Objectif : premier tour.".into(),
+        Some("checks_failed") => format!("Objectif : relance {n}, vérifications en échec."),
+        Some("checks_unchanged") => format!("Objectif : relance {n}, worktree inchangé."),
+        Some("wrap_up") => format!("Objectif : relance {n}, limite atteinte, bilan demandé."),
+        _ => format!("Objectif : relance {n}."),
+    }
+}
+
+fn goal_status(p: &serde_json::Value) -> String {
+    let status = match p["status"].as_str().unwrap_or_default() {
+        "active" => "actif",
+        "paused" => "en pause",
+        "blocked" => "bloqué",
+        "budget_limited" => "limite atteinte",
+        "completed" => "atteint",
+        "error" => "en erreur",
+        "cleared" => "effacé",
+        other => other,
+    };
+    match p["reason"].as_str() {
+        Some(reason) => format!("Objectif {status} : {reason}"),
+        None => format!("Objectif {status}."),
+    }
 }
 
 #[cfg(test)]

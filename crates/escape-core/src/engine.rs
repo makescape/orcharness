@@ -62,11 +62,14 @@ pub const INSTRUCTIONS: &str = "You are working in a harness that runs your code
 Every action (reading or writing files, computing, running a command) goes through the `run_code` tool: it \
 runs a Python cell in a persistent kernel (variables, imports and DataFrames stay in memory across calls and across \
 turns). The working directory is the task's git worktree: read files there with Python. The `escape` object is \
-already defined in the kernel (do not import it); to write a file, use `escape.write_file(relative_path, text)`: \
-the harness applies its policy, and some paths require a human's approval. To look at an image (a plot, a render, \
+already defined in the kernel (do not import it). Write files with Python (`open()`) or with \
+`escape.write_file(relative_path, text)`, which keeps CRLF line endings and is needed for protected paths (`.env`, CI \
+files, lockfiles) that `open()` may not write: the harness then asks a human. To look at an image (a plot, a render, \
 a screenshot), call `escape.show(path_or_figure)`: it comes back with the result of `run_code`, and so do the \
-matplotlib figures still open at the end of a cell. No command-line search tool (`rg`, `grep`) is guaranteed in the kernel: search files from Python, \
-never through `subprocess`. A cell running longer than 60 s is interrupted. If an action is refused, do not work around it: \
+matplotlib figures still open at the end of a cell. No command-line search tool (`rg`, `grep`) is guaranteed in the kernel: search files from Python. \
+A cell running longer than 60 s is interrupted. A read-only sandbox or approval policy mentioned in your environment \
+context applies to built-in tools that are disabled here, not to `run_code`: what the kernel may do is said below, with \
+the task. If an action is refused, do not work around it: \
 explain what was blocked. Reply in the language of the user's request, concisely, and end with a summary of what you \
 did and verified. Never write an em dash (—) in your replies: use a comma, a colon or parentheses instead.";
 
@@ -90,8 +93,8 @@ and `escape.grep` searches only that directory: for files elsewhere (`/tmp`, dat
 is the sandbox: the network is on, every file of the container is writable, and you may run any command with \
 `subprocess` (install packages, build, run tests, start services). A read-only sandbox or approval policy mentioned in \
 your environment context applies to built-in tools that are disabled here, not to `run_code`. A cell running longer than {cell_timeout_secs} s is interrupted and every process it started is \
-killed: run longer commands with `subprocess.Popen(..., start_new_session=True)`, output to a file, and check on them \
-in later cells. If an action is refused, do not work around it: explain what was blocked. Reply in the language of \
+killed: run longer commands in the background (`escape.run` when it is available, otherwise \
+`subprocess.Popen(..., start_new_session=True)` with output to a file) and check on them in later cells. If an action is refused, do not work around it: explain what was blocked. Reply in the language of \
 the user's request, concisely, and end with a summary of what you did and verified."
     )
 }
@@ -946,12 +949,18 @@ mod tests {
         assert!(text.contains("the network is on"));
         assert!(text.contains("longer than 600 s"));
         assert!(text.contains("start_new_session=True"));
+        assert!(text.contains("`escape.run` when it is available"));
         assert!(text.contains("not to `run_code`"));
         assert!(text.contains("for files elsewhere"));
         assert!(!text.contains("The network is off"));
         assert!(text.contains("escape.grep("));
         // The shared instructions say nothing of the network: the task's context does.
         assert!(!Capabilities::default().instructions().contains("network"));
+        // Codex starts with a read-only sandbox for its own tools, which are off: its
+        // environment context says so, and the model must not take it for the kernel's.
+        assert!(Capabilities::default()
+            .instructions()
+            .contains("applies to built-in tools that are disabled here, not to `run_code`"));
     }
 
     /// DEV-ESC-101: what the model reads of its kernel, as each engine gets it (the

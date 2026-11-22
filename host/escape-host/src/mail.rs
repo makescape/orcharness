@@ -128,7 +128,11 @@ impl Postman {
         let Some(harness) = self.harness.upgrade() else {
             return Ok(());
         };
-        if !harness.mail_enabled() && !harness.wake_enabled() && !harness.rlm_enabled() {
+        if !harness.mail_enabled()
+            && !harness.wake_enabled()
+            && !harness.rlm_enabled()
+            && !harness.jobs_enabled()
+        {
             return Ok(());
         }
         let Some(machine) = self.machine.upgrade() else {
@@ -136,11 +140,11 @@ impl Postman {
         };
         let _work = machine.enter()?;
         let messages = harness.pending_mail(task).map_err(|e| e.to_string())?;
-        if messages.is_empty()
-            && !harness
-                .rlm_wake_pending(task)
-                .map_err(|error| error.to_string())?
-        {
+        // Finished commands of the task, which its own wake setting already allows.
+        let jobs = harness
+            .rlm_wake_pending(task)
+            .map_err(|error| error.to_string())?;
+        if messages.is_empty() && !jobs {
             return Ok(());
         }
         let worker = harness
@@ -148,7 +152,11 @@ impl Postman {
             .map_err(|e| e.to_string())?
             .is_some();
         let question = harness.wake_enabled() && messages.iter().any(|m| m.kind == "question");
-        if !worker && !question && !harness.wake_allowed(task).map_err(|e| e.to_string())? {
+        if !worker
+            && !question
+            && !jobs
+            && !harness.wake_allowed(task).map_err(|e| e.to_string())?
+        {
             return Ok(());
         }
         let Some(sessions) = self.sessions.upgrade() else {

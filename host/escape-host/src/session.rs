@@ -40,6 +40,8 @@ enum Command {
         crate::assembly::AssemblyAction,
         Sender<Result<serde_json::Value, String>>,
     ),
+    /// Ask the goal loop what comes next (a goal was set or resumed).
+    Goal,
     Close,
 }
 
@@ -128,6 +130,9 @@ struct Admission {
     closing: bool,
     enabled: bool,
     rlm_enabled: bool,
+    /// Automatic turns for the task's finished background commands (`kernel.jobs`), without
+    /// the durable queue of human turns that `enabled` brings.
+    job_wakes: bool,
     plans_enabled: bool,
     plan_queued: bool,
     plan_resumed: bool,
@@ -172,6 +177,18 @@ impl Shared {
                 }
             }
         }
+        self.set(TaskState::Running, None);
+        true
+    }
+
+    /// Admission of a turn the goal loop starts, like a human's: refused once closing.
+    fn admit_goal_turn(&self) -> bool {
+        let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if admission.closing {
+            return false;
+        }
+        admission.queued += 1;
+        drop(admission);
         self.set(TaskState::Running, None);
         true
     }
@@ -331,6 +348,7 @@ impl Session {
             admission.enabled =
                 harness.mail_enabled() || harness.wake_enabled() || harness.rlm_enabled();
             admission.rlm_enabled = harness.rlm_enabled();
+            admission.job_wakes = harness.jobs_enabled();
             admission.plans_enabled = harness.plan_auto_advance_enabled() && spec.workers.is_some();
             admission.queued = 1;
         }
@@ -475,7 +493,10 @@ impl Session {
             return Err("la tâche est terminée".into());
         }
         if mail {
-            if !admission.enabled || admission.mail_queued || view.state != TaskState::Idle {
+            if !(admission.enabled || admission.job_wakes)
+                || admission.mail_queued
+                || view.state != TaskState::Idle
+            {
                 return Ok(());
             }
         } else if !admission.enabled && view.state != TaskState::Idle {
@@ -499,6 +520,18 @@ impl Session {
         view.state = TaskState::Running;
         view.error = None;
         Ok(())
+    }
+
+    /// A goal was set or resumed: the thread asks the goal loop between two turns.
+    pub(crate) fn advance_goal(&self) {
+        let admission = self
+            .shared
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !admission.closing {
+            let _ = self.commands.send(Command::Goal);
+        }
     }
 
     pub(crate) fn advance_plan(&self, resumed: bool) {
@@ -586,7 +619,8 @@ impl Session {
             .admission
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if admission.enabled || admission.plans_enabled {
+        // A wake already queued must not run a turn ahead of the close.
+        if admission.enabled || admission.plans_enabled || admission.job_wakes {
             admission.closing = true;
         }
         let stop_admission = admission.plans_enabled || admission.rlm_enabled;
@@ -854,6 +888,16 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
     }
     // The window closing ends the channel: the task closes like on `Close`.
     let mut admission_error = None;
+    // The goal loop (`runtime.goal`): the turn its last decision asked for, and how long to
+    // wait before asking again (`Some(None)`: until no background command runs).
+    let mut goal_prompt: Option<String> = None;
+    let mut goal_wait: Option<Option<std::time::Instant>> = None;
+    if spec.origin == Origin::Reopen {
+        // Never spends by itself when a session is opened again: the user resumes it.
+        if let Err(error) = harness.goal_reopened(&task.id) {
+            eprintln!("[escape] objectif de {} : {error}", task.id);
+        }
+    }
     loop {
         match harness.collect_rlm_jobs(&mut task) {
             Ok(true) => {
@@ -867,7 +911,43 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
                 break;
             }
         }
-        let command = if task.has_rlm_jobs() {
+        let command = if let Some(prompt) = goal_prompt.take() {
+            match inbox.try_recv() {
+                Ok(command) => {
+                    // What the user sent goes first; the goal loop is asked again after it.
+                    if matches!(command, Command::Turn(..)) {
+                        task.clear_goal_turn();
+                    } else {
+                        goal_prompt = Some(prompt);
+                    }
+                    Ok(command)
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if !shared.admit_goal_turn() {
+                        task.clear_goal_turn();
+                        continue;
+                    }
+                    Ok(Command::Turn(Turn::goal(prompt), false, None))
+                }
+            }
+        } else if let Some(until) = goal_wait {
+            match inbox.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(command) => Ok(command),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let over = match until {
+                        Some(at) => std::time::Instant::now() >= at,
+                        None => !task.has_rlm_jobs(),
+                    };
+                    if over {
+                        goal_wait = None;
+                        goal_step(harness, &mut task, &mut goal_prompt, &mut goal_wait);
+                    }
+                    continue;
+                }
+            }
+        } else if task.has_rlm_jobs() {
             match inbox.recv_timeout(std::time::Duration::from_millis(200)) {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -936,6 +1016,11 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
                 let _ = answer.send(result);
                 continue;
             }
+            Ok(Command::Goal) => {
+                goal_wait = None;
+                goal_step(harness, &mut task, &mut goal_prompt, &mut goal_wait);
+                continue;
+            }
             Ok(Command::Close) | Err(_) => break,
         };
         if !shared.take_turn(harness, &task.id, mail) {
@@ -974,9 +1059,29 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
                 },
                 None => Ok(()),
             });
+        // `/goal …` (`runtime.goal`): the goal's first turn replaces this one; a control
+        // runs none.
+        let run = chosen.and_then(|()| goal_message(harness, &mut task, &mut turn));
+        if let (Ok(false), Some(id)) = (&run, admission_id.as_deref()) {
+            // Settled without a turn: never replayed from the durable queue.
+            if let Err(error) =
+                harness.fail_queued_turn(&task.id, id, "commande /goal appliquée sans tour")
+            {
+                admission_error = Some(error.to_string());
+                break;
+            }
+        }
         // The journal already holds `turn.failed`; the task stays usable.
-        let error = match chosen.and_then(|()| turn.into_prompt(&task.worktree.path)) {
-            Ok(prompt) => {
+        let prompt = run.and_then(|run| {
+            if run {
+                turn.into_prompt(&task.worktree.path).map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        let error = match prompt {
+            Ok(None) => None,
+            Ok(Some(prompt)) => {
                 let ran = engine.ready(harness, &mut task).and_then(|ready| {
                     harness
                         .run_admitted_turn(&mut task, &prompt, ready, admission_id.as_deref())
@@ -1003,12 +1108,73 @@ fn run(harness: &Harness, shared: &Shared, mut spec: Spec, inbox: Receiver<Comma
         if let Some(postman) = &spec.postman {
             postman.turn_ended(&task.id, task.coordinator(), failed);
         }
+        goal_step(harness, &mut task, &mut goal_prompt, &mut goal_wait);
     }
     drop(engine);
     let error = harness.close_task(task).err().map(|e| e.to_string());
     let error = admission_error.or(error);
     *shared.interrupter.lock().unwrap_or_else(|p| p.into_inner()) = None;
     shared.set(TaskState::Closed, error);
+}
+
+/// A message `/goal …` with `runtime.goal` on: `Ok(true)` runs the turn, whose consigne is
+/// then the goal's first continuation; `Ok(false)` runs none (a pause, a clear, a goal that
+/// waits). Any other message runs as it is.
+fn goal_message(harness: &Harness, task: &mut Task, turn: &mut Turn) -> Result<bool, String> {
+    use escape_core::harness::{GoalAction, GoalMessage, GoalSpec, GoalStep};
+    if !harness.goal_enabled() {
+        return Ok(true);
+    }
+    let Some(message) = GoalMessage::parse(&turn.consigne) else {
+        return Ok(true);
+    };
+    match message {
+        GoalMessage::Set(objective) => {
+            let spec = GoalSpec {
+                objective,
+                checks: Vec::new(),
+                limits: None,
+            };
+            harness
+                .set_goal(&task.id, spec)
+                .map_err(|e| e.to_string())?;
+        }
+        GoalMessage::Control(action) => {
+            harness
+                .control_goal_said(&task.id, action, Some(&turn.consigne))
+                .map_err(|e| e.to_string())?;
+            if action != GoalAction::Resume {
+                return Ok(false);
+            }
+        }
+    }
+    match harness.goal_next(task).map_err(|e| e.to_string())? {
+        GoalStep::Continue(prompt) => {
+            turn.consigne = prompt;
+            Ok(true)
+        }
+        GoalStep::Wait(_) | GoalStep::Idle => Ok(false),
+    }
+}
+
+/// Asks the goal loop what follows, between two turns of the task's own thread.
+fn goal_step(
+    harness: &Harness,
+    task: &mut Task,
+    prompt: &mut Option<String>,
+    wait: &mut Option<Option<std::time::Instant>>,
+) {
+    match harness.goal_next(task) {
+        Ok(escape_core::harness::GoalStep::Continue(next)) => {
+            *prompt = Some(next);
+            *wait = None;
+        }
+        Ok(escape_core::harness::GoalStep::Wait(delay)) => {
+            *wait = Some(delay.map(|delay| std::time::Instant::now() + delay));
+        }
+        Ok(escape_core::harness::GoalStep::Idle) => *wait = None,
+        Err(error) => eprintln!("[escape] objectif de {} : {error}", task.id),
+    }
 }
 
 #[cfg(all(test, feature = "orchestration"))]

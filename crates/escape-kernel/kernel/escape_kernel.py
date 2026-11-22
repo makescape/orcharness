@@ -650,6 +650,8 @@ def _say(self, text, *, final=False):
 
 
 class JobHandle:
+    """A background command of the task: it runs with the kernel's rights, in the worktree."""
+
     def __init__(self, host, job_id):
         self._host = host
         self.id = job_id
@@ -657,8 +659,30 @@ class JobHandle:
     def status(self):
         return self._host.call("rlm.job_status", id=self.id)
 
+    @property
+    def running(self):
+        return self.status()["status"] == "running"
+
     def tail(self, lines=50):
         return self._host.call("rlm.job_tail", id=self.id, lines=lines)
+
+    def output(self):
+        """The last 200 lines retained (16 KiB at most), as text."""
+        return self.tail(200)["text"]
+
+    def wait(self, timeout=None):
+        """Blocks this cell until the command ends or `timeout` seconds pass; returns its status.
+
+        The cell's own time limit still applies: for a long command, end the turn and
+        wait for the completion notice instead."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        status = self.status()
+        while status["status"] == "running":
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+            status = self.status()
+        return status
 
     def cancel(self):
         return self._host.call("rlm.job_cancel", id=self.id)
@@ -671,6 +695,22 @@ def _start_job(self, argv, *, timeout=600):
     if not isinstance(argv, (list, tuple)):
         raise TypeError("argv must be a list or tuple of arguments")
     result = self.call("rlm.job_start", argv=list(argv), timeout=timeout)
+    return JobHandle(self, result["id"])
+
+
+def _run_command(self, command, *, timeout=600):
+    """Starts `command` in the background and returns its handle at once.
+
+    `command` is a shell command line (run by /bin/sh) or a list of arguments; `timeout=None`
+    is the longest limit the harness allows (24 h)."""
+    if timeout is None:
+        timeout = 86400
+    if isinstance(command, str):
+        result = self.call("rlm.job_start", command=command, timeout=timeout)
+    elif isinstance(command, (list, tuple)):
+        result = self.call("rlm.job_start", argv=list(command), timeout=timeout)
+    else:
+        raise TypeError("command must be a string or a list of arguments")
     return JobHandle(self, result["id"])
 
 
@@ -689,6 +729,25 @@ def _run_job(encoded):
             sys.stdout.flush()
         sys.stdout.write(decode.decode(b"", final=True))
     return proc.wait()
+
+
+class Goal:
+    """The task's goal: `get()`, `complete(summary)` to claim it done, `block(reason)`."""
+
+    def __init__(self, host):
+        self._host = host
+
+    def get(self):
+        return self._host.call("goal.get")
+
+    def complete(self, summary):
+        return self._host.call("goal.complete", summary=summary)
+
+    def block(self, reason):
+        return self._host.call("goal.block", reason=reason)
+
+    def __repr__(self):
+        return "escape.goal"
 
 
 class SavedState:
@@ -924,10 +983,13 @@ def main():
     if "rlm" in helpers:
         Host.llm_query = _llm_query
     if "rlm_jobs" in helpers:
+        Host.run = _run_command
         Host.start_job = _start_job
         Host.job = _job
     if "rlm_state" in helpers:
         host.state = SavedState(host)
+    if "goal" in helpers:
+        host.goal = Goal(host)
     _prepare_images(host)
     namespace = {"__name__": "__main__", "escape": host, "HostError": HostError}
     if "job_runner" in helpers:

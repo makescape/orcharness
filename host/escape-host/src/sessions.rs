@@ -296,6 +296,72 @@ impl HarnessHost {
         Err("orchestration indisponible sur cette machine".into())
     }
 
+    /// A goal for an open session; its thread starts the first turn when idle.
+    pub fn goal_set(
+        &self,
+        call: escape_rpc::session::GoalSet,
+    ) -> Result<escape_core::harness::GoalState, String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let defaults = escape_core::harness::GoalLimits::default();
+        let limits = call.limits.map(|l| escape_core::harness::GoalLimits {
+            continuations: l.continuations.unwrap_or(defaults.continuations),
+            seconds: l.seconds.unwrap_or(defaults.seconds),
+            tokens: l.tokens,
+        });
+        // Refused before anything is journaled when the window has no such session.
+        self.with_session(&call.task_id, |_| ())?;
+        let goal = ready
+            .harness
+            .set_goal(
+                &call.task_id,
+                escape_core::harness::GoalSpec {
+                    objective: call.objective,
+                    checks: call.checks.unwrap_or_default(),
+                    limits,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        self.with_session(&call.task_id, Session::advance_goal)?;
+        Ok(goal)
+    }
+
+    pub fn goal_control(
+        &self,
+        task_id: &str,
+        action: escape_rpc::session::GoalAction,
+    ) -> Result<escape_core::harness::GoalState, String> {
+        use escape_core::harness::GoalAction;
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let action = match action {
+            escape_rpc::session::GoalAction::Pause => GoalAction::Pause,
+            escape_rpc::session::GoalAction::Resume => GoalAction::Resume,
+            escape_rpc::session::GoalAction::Clear => GoalAction::Clear,
+        };
+        if action == GoalAction::Resume {
+            self.with_session(task_id, |_| ())?;
+        }
+        let goal = ready
+            .harness
+            .control_goal(task_id, action)
+            .map_err(|e| e.to_string())?;
+        if action == GoalAction::Resume {
+            self.with_session(task_id, Session::advance_goal)?;
+        }
+        Ok(goal)
+    }
+
+    pub fn goal_get(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<escape_core::harness::GoalState>, String> {
+        self.ready_ref()?
+            .harness
+            .goal(task_id)
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn sessions(&self) -> Result<MutexGuard<'_, HashMap<String, Session>>, String> {
         Ok(self
             .ready_ref()?

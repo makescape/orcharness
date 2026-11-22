@@ -4,9 +4,11 @@ use crate::cli::Options;
 use crate::engines::{check_accounts, connect_engine, require_sandbox};
 use crate::term::{paint, Prompt, Terminal, AMBER, DIM};
 use escape_harness::engine::ScriptedEngine;
+use escape_harness::harness::{GoalLimits, GoalSpec, GoalStatus, GoalStep};
 use escape_harness::{Harness, HarnessConfig, Task};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub fn harness(options: &Options) -> Result<Harness, String> {
     let mut config = HarnessConfig::new(options.data_dir());
@@ -99,7 +101,80 @@ fn all_consignes(given: &[String], files: &[std::path::PathBuf]) -> Result<Vec<S
     Ok(consignes)
 }
 
-pub fn run(options: &Options, repo: &str, consignes: &[String]) -> Result<(), String> {
+/// `run --goal`: 0 reached, 3 stopped by a guard or a limit, 1 otherwise.
+pub fn goal_exit(status: GoalStatus) -> std::process::ExitCode {
+    let (code, text) = match status {
+        GoalStatus::Completed => (0, "objectif atteint"),
+        GoalStatus::Blocked => (3, "objectif bloqué"),
+        GoalStatus::BudgetLimited => (3, "limite de l'objectif atteinte"),
+        GoalStatus::Error => (1, "objectif en erreur"),
+        GoalStatus::Paused => (1, "objectif en pause"),
+        GoalStatus::Active | GoalStatus::Cleared => (1, "objectif inachevé"),
+    };
+    println!("{}", paint(if code == 0 { DIM } else { AMBER }, text));
+    std::process::ExitCode::from(code)
+}
+
+/// The goal loop of the CLI: the same decision as the desktop's, turn after turn.
+fn goal_loop(
+    options: &Options,
+    harness: &Harness,
+    task: &mut Task,
+    engine: &mut dyn escape_harness::engine::Engine,
+    consignes: &[String],
+) -> Result<GoalStatus, String> {
+    let defaults = GoalLimits::default();
+    let limits = GoalLimits {
+        continuations: options
+            .goal_max_continuations
+            .unwrap_or(defaults.continuations),
+        seconds: options
+            .goal_max_minutes
+            .map_or(defaults.seconds, |minutes| minutes * 60),
+        tokens: options.goal_max_tokens,
+    };
+    let spec = GoalSpec {
+        objective: consignes.join("\n\n"),
+        checks: options.goal_checks.clone(),
+        limits: Some(limits),
+    };
+    harness
+        .set_goal(&task.id, spec)
+        .map_err(|e| e.to_string())?;
+    loop {
+        match harness.goal_next(task).map_err(|e| e.to_string())? {
+            GoalStep::Continue(prompt) => {
+                // A failed turn pauses the goal at the next decision, with its reason.
+                if let Err(error) = harness.run_turn(task, &prompt, engine) {
+                    eprintln!("{} {error}", paint(AMBER, "tour en échec :"));
+                }
+            }
+            GoalStep::Wait(Some(delay)) => std::thread::sleep(delay),
+            GoalStep::Wait(None) => {
+                while task.has_rlm_jobs() {
+                    harness.collect_rlm_jobs(task).map_err(|e| e.to_string())?;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+            GoalStep::Idle => break,
+        }
+    }
+    let goal = harness
+        .goal(&task.id)
+        .map_err(|e| e.to_string())?
+        .ok_or("objectif introuvable")?;
+    if let Some(reason) = &goal.reason {
+        println!("{}", paint(DIM, &format!("objectif : {reason}")));
+    }
+    Ok(goal.status)
+}
+
+/// `Some` with the goal's status for `run --goal`.
+pub fn run(
+    options: &Options,
+    repo: &str,
+    consignes: &[String],
+) -> Result<Option<GoalStatus>, String> {
     let consignes = all_consignes(consignes, &options.consigne_files)?;
     if consignes.is_empty() {
         return Err("run <dépôt> <consigne>… : au moins une consigne (ou --consigne-file)".into());
@@ -120,7 +195,12 @@ pub fn run(options: &Options, repo: &str, consignes: &[String]) -> Result<(), St
     );
     let mut engine = connect_engine(options, kind, None, Some((&harness, &task)))?;
     let mut outcome = Ok(());
-    for consigne in &consignes {
+    let mut goal = None;
+    if options.goal {
+        outcome = goal_loop(options, &harness, &mut task, engine.as_mut(), &consignes)
+            .map(|status| goal = Some(status));
+    }
+    for consigne in consignes.iter().filter(|_| !options.goal) {
         outcome = harness
             .run_turn(&mut task, consigne, engine.as_mut())
             .map(drop)
@@ -128,6 +208,10 @@ pub fn run(options: &Options, repo: &str, consignes: &[String]) -> Result<(), St
         if outcome.is_err() {
             break;
         }
+    }
+    if outcome.is_ok() && !options.goal {
+        let wait = Duration::from_secs(60 * options.background_wait.unwrap_or(30));
+        outcome = background(&harness, &mut task, engine.as_mut(), wait);
     }
     // The workers end before the command: none is left running behind it.
     let finished = workers.as_ref().map_or(Ok(()), |workers| {
@@ -139,6 +223,68 @@ pub fn run(options: &Options, repo: &str, consignes: &[String]) -> Result<(), St
     warn_transcripts(&harness);
     if !options.in_place {
         println!("\nWorktree gardé : {}", path.display());
+    }
+    Ok(goal)
+}
+
+/// The consigne of a turn that a finished background command opens: the harness puts
+/// the list of finished commands before it.
+const BACKGROUND_DONE: &str = "Background commands you started have finished (listed above). Continue the task from where you stopped.";
+/// Turns the finished commands may open after the last consigne.
+const MAX_BACKGROUND_TURNS: usize = 20;
+/// Once one command has finished, how long the others are given to finish too, so that
+/// a single turn hears of them together.
+const BACKGROUND_GROUPING: Duration = Duration::from_secs(60);
+
+/// After the last consigne: while the model left commands running, wait for them (at
+/// most `limit` in all) and give it a turn when they end, as the desktop does for an idle
+/// session. Past the limit, closing the task stops what still runs.
+fn background(
+    harness: &Harness,
+    task: &mut Task,
+    engine: &mut dyn escape_harness::engine::Engine,
+    limit: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + limit;
+    for _ in 0..MAX_BACKGROUND_TURNS {
+        let mut finished_at = None;
+        loop {
+            harness.collect_rlm_jobs(task).map_err(|e| e.to_string())?;
+            let finished = harness
+                .rlm_wake_pending(&task.id)
+                .map_err(|e| e.to_string())?;
+            let running = task.has_rlm_jobs();
+            if finished {
+                let first = *finished_at.get_or_insert_with(Instant::now);
+                if !running || first.elapsed() >= BACKGROUND_GROUPING {
+                    break;
+                }
+            } else if !running {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                if running {
+                    println!(
+                        "{}",
+                        paint(
+                            AMBER,
+                            "attente des commandes en arrière-plan écoulée : elles sont arrêtées"
+                        )
+                    );
+                }
+                if !finished {
+                    return Ok(());
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        harness
+            .run_turn(task, BACKGROUND_DONE, engine)
+            .map_err(|e| e.to_string())?;
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -181,6 +327,122 @@ pub fn warn_transcripts(harness: &Harness) {
 #[cfg(test)]
 mod tests {
     use super::all_consignes;
+    use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+    use escape_harness::permissions::{Decision, StaticApprover};
+    use escape_harness::{Harness, HarnessConfig};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// Runs `cells` in its first turn, answers nothing after, and keeps every prompt.
+    struct FirstTurn(ScriptedEngine, Arc<Mutex<Vec<String>>>);
+    impl Engine for FirstTurn {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+            let mut prompts = self.1.lock().unwrap();
+            prompts.push(prompt.to_owned());
+            if prompts.len() == 1 {
+                self.0.start_turn(prompt)
+            } else {
+                Ok(())
+            }
+        }
+        fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+            if self.1.lock().unwrap().len() == 1 {
+                self.0.next(last)
+            } else {
+                Ok(EngineStep::Done)
+            }
+        }
+    }
+
+    fn task(dir: &std::path::Path) -> Option<(Harness, escape_harness::Task)> {
+        escape_harness::sandbox::testing::backend_or_skip()?;
+        escape_harness::kernel::find_python()?;
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let harness = Harness::open(
+            HarnessConfig::new(dir.join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(escape_harness::NullSink),
+        )
+        .unwrap();
+        let task = harness.create_task(&repo, "cli", "HEAD").unwrap();
+        Some((harness, task))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_command_left_running_opens_one_more_turn_when_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((harness, mut task)) = task(dir.path()) else {
+            return;
+        };
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = FirstTurn(
+            ScriptedEngine::from_cells(&["escape.run('sleep 0.5')"]),
+            Arc::clone(&prompts),
+        );
+        harness.run_turn(&mut task, "Build", &mut engine).unwrap();
+        super::background(&harness, &mut task, &mut engine, Duration::from_secs(30)).unwrap();
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert!(
+            prompts[1].contains("[Escape background commands finished]"),
+            "{}",
+            prompts[1]
+        );
+        assert!(
+            prompts[1].contains("1-1: succeeded (exit 0)"),
+            "{}",
+            prompts[1]
+        );
+        assert!(
+            prompts[1].ends_with(super::BACKGROUND_DONE),
+            "{}",
+            prompts[1]
+        );
+        drop(prompts);
+        harness.close_task(task).unwrap();
+    }
+
+    #[test]
+    fn without_a_running_command_the_run_ends_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((harness, mut task)) = task(dir.path()) else {
+            return;
+        };
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = FirstTurn(ScriptedEngine::from_cells(&["1"]), Arc::clone(&prompts));
+        harness.run_turn(&mut task, "Answer", &mut engine).unwrap();
+        let started = std::time::Instant::now();
+        super::background(&harness, &mut task, &mut engine, Duration::from_secs(30)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+        harness.close_task(task).unwrap();
+    }
 
     #[test]
     fn a_consigne_file_is_read_whole_after_the_command_line_ones() {

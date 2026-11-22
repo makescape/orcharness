@@ -31,6 +31,9 @@ pub struct StatusView {
     pub worker_review_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_projects_protocol: Option<u32>,
+    /// `harness_goal_set`, `harness_goal_control`, `harness_goal_get` (`runtime.goal`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_protocol: Option<u32>,
     /// The version of the wire this machine speaks (`escape_rpc::PROTOCOL_VERSION`).
     /// Absent from an older machine; announced only, nothing refuses another version.
     pub rpc_protocol: u32,

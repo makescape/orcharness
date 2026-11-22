@@ -140,6 +140,14 @@ impl Turn {
         Ok(attachments)
     }
 
+    /// A turn the goal loop starts: its consigne is the continuation, nothing else.
+    pub(crate) fn goal(consigne: String) -> Self {
+        Self {
+            consigne,
+            ..Self::mail()
+        }
+    }
+
     pub(crate) fn mail() -> Self {
         Self {
             runtime: None,

@@ -203,13 +203,20 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     harness.run_turn(&mut task, "Délègue", &mut engine).unwrap();
     let mut heard = agents.0.lock().unwrap().clone();
     heard.sort();
-    // Only the kernel differs: theirs is read-only (DEV-ESC-101).
-    let shown = context.replacen(
-        "The kernel is isolated: the network is off and the home directory is unreadable.",
-        "The kernel is isolated and read-only: the network is off, the home directory is \
-         unreadable and no file of the working directory can change.",
-        1,
-    );
+    // Only the kernel differs: theirs is read-only (DEV-ESC-101), and has no background
+    // commands, so no paragraph about `escape.run` (`kernel.jobs`).
+    let jobs = context
+        .split("\n\n")
+        .find(|paragraph| paragraph.starts_with("Run builds, test suites"))
+        .expect("the task's own kernel has background commands");
+    let shown = context
+        .replacen(
+            "The kernel is isolated: the network is off and the home directory is unreadable.",
+            "The kernel is isolated and read-only: the network is off, the home directory is \
+             unreadable and no file of the working directory can change.",
+            1,
+        )
+        .replacen(&format!("{jobs}\n\n"), "", 1);
     assert_ne!(shown, context);
     assert_eq!(
         heard,

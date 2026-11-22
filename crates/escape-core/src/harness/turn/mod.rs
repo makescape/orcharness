@@ -85,6 +85,9 @@ impl Harness {
             prompt = format!("{job_note}\n{prompt}");
         }
         let mut started = json!({ "consigne": consigne, "engine": engine.name() });
+        if let Some(goal) = task.goal_turn.take() {
+            started["goal"] = goal;
+        }
         if !jobs.is_empty() {
             started["rlmJobs"] = json!(jobs);
         }
@@ -207,6 +210,7 @@ impl Harness {
                 || self.pool_enabled()
                 || self.plan_auto_advance_enabled()
                 || self.rlm_enabled()
+                || self.jobs_enabled()
             {
                 self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
             }
@@ -225,8 +229,10 @@ impl Harness {
         let mut requested_final = false;
         let mut continued = 0;
         // Once per turn, and only for a turn that acted: a chat answer has nothing to check.
+        // A goal's continuation already asks the same audit.
         let mut self_check = !engine.uses_native_tools()
-            && self.config.flags.on(crate::flags::Flag::RuntimeSelfCheck);
+            && self.config.flags.on(crate::flags::Flag::RuntimeSelfCheck)
+            && !self.goal_active(&task.id)?;
         while stopped.is_none() {
             // Stopped from outside: the result of the last tool is not given to the
             // engine, which would go on from it (an interrupted cell run again).
@@ -246,6 +252,7 @@ impl Harness {
                     || self.pool_enabled()
                     || self.plan_auto_advance_enabled()
                     || self.rlm_enabled()
+                    || self.jobs_enabled()
                 {
                     self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
                 }

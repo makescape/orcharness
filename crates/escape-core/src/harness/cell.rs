@@ -52,7 +52,7 @@ impl Harness {
         // The kernel may have rewritten a secret file since the last cell.
         self.refresh_secrets(task, Look::Known)?;
         self.collect_rlm_jobs(task)?;
-        let job_config = self.rlm_jobs_enabled().then(|| task.kernel.config.clone());
+        let job_config = self.jobs_enabled().then(|| task.kernel.config.clone());
         let query = if self.rlm_enabled() {
             super::agents::QueryLaunches::new(task)
                 .zip(task.agents.as_deref())
@@ -124,6 +124,9 @@ impl Harness {
             json!({ "toolId": tool_id, "outcome": outcome }),
         )?;
         let mut changed = self.record_files(task, turn, tool_id)?;
+        // Commands that ended before or during this cell: told with its result.
+        self.collect_rlm_jobs(task)?;
+        let jobs_note = self.rlm_job_notices(&task.id, turn)?;
         // A secret file this cell wrote: its values are masked from what follows.
         // `kernel.files` does not list an ignored `.env`; the watch saw it.
         changed.extend(touched);
@@ -145,7 +148,7 @@ impl Harness {
             cell_images.added(&source);
             self.taint(&task.id, turn, &mut task.taint, source, tool_id)?;
         }
-        if let Some(note) = cell_images.note() {
+        for note in cell_images.note().into_iter().chain(jobs_note) {
             let stdout = output["stdout"].as_str().unwrap_or_default();
             let separator = if stdout.is_empty() || stdout.ends_with('\n') {
                 ""

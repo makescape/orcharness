@@ -332,6 +332,19 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             host.wake_set(&task_id(&call.task_id)?, call.on)?;
             Ok(Value::Null)
         }
+        "harness_goal_set" => {
+            let mut call: escape_rpc::session::GoalSet = args(params)?;
+            call.task_id = task_id(&call.task_id)?;
+            json(host.goal_set(call)?)
+        }
+        "harness_goal_control" => {
+            let call: escape_rpc::session::GoalControl = args(params)?;
+            json(host.goal_control(&task_id(&call.task_id)?, call.action)?)
+        }
+        "harness_goal_get" => {
+            let call: TaskCall = args(params)?;
+            json(host.goal_get(&task_id(&call.task_id)?)?)
+        }
         "harness_plan_control" => {
             let call: escape_rpc::session::PlanControl = args(params)?;
             json(host.plan_control(&task_id(&call.task_id)?, call.action)?)
@@ -1021,6 +1034,9 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_resume"
         | "harness_send"
         | "harness_wake_set"
+        | "harness_goal_set"
+        | "harness_goal_control"
+        | "harness_goal_get"
         | "harness_plan_control"
         | "harness_plan_state"
         | "harness_interrupt"
