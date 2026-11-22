@@ -21,8 +21,9 @@ pub struct Price {
 
 /// Sources: Anthropic first-party API prices (the pricing page of the Claude
 /// platform documentation, read 2026-11-13: every Claude row below, cache reads
-/// included; Claude Opus 5 added 2026-11-22, the model Claude Code falls back to
-/// after an Opus 5.5 refusal with `claude.refusal_fallback`; cache writes at 1.25× the input for 5 minutes and 2× for one hour,
+/// included; Claude Opus 5 and Claude Opus 4.8 added 2026-11-22, the models Claude
+/// Code fell back to after Opus 5.5 refusals with `claude.refusal_fallback` (Opus 4.8
+/// for a `cyber` refusal); cache writes at 1.25× the input for 5 minutes and 2× for one hour,
 /// which the costs Claude Code journaled confirm for Opus 5.5 in `BENCH.md`),
 /// OpenAI through LiteLLM as Harbor counts Codex (`BENCH.md`, Terminal-Bench).
 /// Claude Haiku 5.5 is left out: its price depends on the size of each prompt,
@@ -40,6 +41,16 @@ const PRICES: &[(&str, Price)] = &[
     ),
     (
         "claude-opus-5",
+        Price {
+            input: 5.0,
+            cache_read: 0.50,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
+        },
+    ),
+    (
+        "claude-opus-4-8",
         Price {
             input: 5.0,
             cache_read: 0.50,
@@ -143,6 +154,9 @@ mod tests {
         // (a whole Terminal-Bench task had no cost without it, 22/11/2026).
         let fallback = cost(&usage(Some("claude-opus-5"))).unwrap();
         assert!((fallback - 40.5).abs() < 1e-9, "{fallback}");
+        // Same prices for Opus 4.8, the fallback of a `cyber` refusal.
+        let cyber = cost(&usage(Some("claude-opus-4-8"))).unwrap();
+        assert!((cyber - 40.5).abs() < 1e-9, "{cyber}");
         // 8 + 0.20 + 16 + 40: workers and sub-agents of a Fable session are priced too.
         let fable = cost(&usage(Some("claude-fable-5-2"))).unwrap();
         assert!((fable - 64.2).abs() < 1e-9, "{fable}");

@@ -423,7 +423,8 @@ def claude_usage(db: sqlite3.Connection) -> dict:
 
 # The journal copied to the logs every minute while the harness runs: a trial Harbor cancels or
 # cuts never reaches the copy after the run, and its journal was lost (Terminal-Bench, 22/11/2026).
-# The logs folder is mounted live, so the last copy stays. Stopped before the final copy.
+# Harbor collects the logs folder when a trial ends, cancelled ones included, so the last copy
+# comes back. Stopped before the final copy.
 JOURNAL_SNAPSHOTS = f"""( while sleep 60; do cp {DATA}/journal.sqlite3* {LOGS}/ 2>/dev/null; done ) &
 snapshots=$!"""
 
