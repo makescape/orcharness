@@ -68,6 +68,8 @@ fi
 agent=()
 if [ -n "${FLAGS:-}" ]; then agent+=(--ak "flags=$FLAGS"); fi
 if [ -n "${REVIEW:-}" ]; then agent+=(--ak "review=$REVIEW"); fi
+# GOAL=<minutes>: escape's goal loop (`run --goal`), the task's instruction as its objective.
+if [ -n "${GOAL:-}" ]; then agent+=(--ak "goal_minutes=$GOAL"); fi
 if [ "${WORKTREE:-off}" = on ]; then
   platform=$(docker info --format '{{.OSType}}/{{.Architecture}}')
   case $platform in

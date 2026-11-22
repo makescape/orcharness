@@ -273,6 +273,7 @@ def harness_args(
     review: str | None = None,
     worktree: bool = False,
     workers: bool = False,
+    goal_minutes: int | None = None,
 ) -> list[str]:
     """`escape-harness run` in the task directory (`$dir`), for one engine."""
     if engine not in ENGINES:
@@ -310,6 +311,10 @@ def harness_args(
         args += ["--flag", flag]
     if review:
         args += ["--review-config", str(REVIEW_CONFIG)]
+    if goal_minutes:
+        # The task's instruction becomes the goal's objective (`runtime.goal`, docs/agents/goal-loop.md):
+        # the harness continues the turn until the model claims it done, telling it the time used.
+        args += ["--goal", "--goal-max-minutes", str(goal_minutes)]
     return args + mcp
 
 
@@ -450,6 +455,7 @@ class EscapeAgent(BaseInstalledAgent):
         review: str | None = None,
         worktree: str = "off",
         workers: str = "off",
+        goal_minutes: int | str | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -466,6 +472,9 @@ class EscapeAgent(BaseInstalledAgent):
             raise ValueError("escape agent: workers require worktree mode")
         if self.worktree and engine != "codex":
             raise ValueError("escape agent: worktree mode is registered for Codex")
+        self.goal_minutes = int(goal_minutes) if goal_minutes else None
+        if self.goal_minutes is not None and self.goal_minutes <= 0:
+            raise ValueError("escape agent: goal_minutes must be a positive number of minutes")
         self.claude_version = claude_version or None
         self.api_key_env = api_key_env
         self.claude_auth = claude_auth or None
@@ -668,7 +677,7 @@ exit 0
             cell_timeout=self.cell_timeout, max_tool_calls=self.max_tool_calls,
             mcp=self._mcp_args(), key_env=self.api_key_env, review=self.review,
             auth=getattr(self, "_claude_auth", "api-key"),
-            worktree=self.worktree, workers=self.workers,
+            worktree=self.worktree, workers=self.workers, goal_minutes=self.goal_minutes,
         )
 
     async def _run_claude(self, instruction: str, environment: BaseEnvironment) -> None:

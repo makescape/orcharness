@@ -81,6 +81,14 @@ class CommandConstruction(unittest.TestCase):
             "--max-tool-calls", "7", "--model", "m", "--effort", "xhigh", "--flag", "search.grep",
         ])
 
+    def test_the_goal_loop_is_asked_with_its_time_limit(self):
+        line = args("claude", model="claude-opus-5-5", goal_minutes=140)
+        self.assertEqual(line[line.index("--goal") + 1:line.index("--goal") + 3], ["--goal-max-minutes", "140"])
+        self.assertNotIn("--goal", args("claude", model="claude-opus-5-5"))
+        with self.assertRaises(ValueError):
+            agent.EscapeAgent(logs_dir="/tmp", model_name="anthropic/claude-opus-5-5", engine="claude",
+                              goal_minutes="0")
+
     def test_claude_command_names_the_key_variable_never_its_value(self):
         line = args("claude", model="claude-opus-5-5")
         self.assertEqual(line[line.index("--engine") + 1], "claude@escape")
