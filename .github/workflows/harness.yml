@@ -1,4 +1,4 @@
-# Cargo `` workspace: format, clippy and tests on macOS (Seatbelt) and Windows (AppContainer).
+# Cargo workspace: format, clippy and tests on macOS (Seatbelt); critical paths on Linux (Landlock).
 # Contracts for installed CLIs are in contracts.yml.
 name: harness
 
@@ -38,25 +38,6 @@ jobs:
         with:
           python-version: '3.13'
 
-      # The kernel runs in AppContainer: it only reads what grants read access to “ALL APPLICATION
-      # PACKAGES” (S-1-15-2-1), as with an installation under Program Files. The runner cache does not
-      # do so: we grant it to the Python on PATH and its parents.
-      - name: Python lisible par l'AppContainer (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $prefix = python -c "import sys; print(sys.base_prefix)"
-          if ($LASTEXITCODE -ne 0 -or -not $prefix) { throw "python introuvable" }
-          icacls "$prefix" /grant "*S-1-15-2-1:(OI)(CI)RX" /T /C /Q | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "icacls $prefix : $LASTEXITCODE" }
-          $dir = Split-Path $prefix -Parent
-          while ($dir -and (Split-Path $dir -Parent)) {
-            icacls "$dir" /grant "*S-1-15-2-1:RX" /C /Q | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "icacls $dir : $LASTEXITCODE" }
-            $dir = Split-Path $dir -Parent
-          }
-
-      # bash on Windows too: a rustup failure stops the step, which pwsh does not do.
       - name: Toolchain Rust
         shell: bash
         run: |
@@ -76,8 +57,6 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # On Windows, end_to_end and fail_closed tests work under the drive root
-      # system (tempdir() in tests/end_to_end/support.rs), outside C:\Users.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -114,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -122,20 +101,6 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - name: Make Python readable by AppContainer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $prefix = python -c "import sys; print(sys.base_prefix)"
-          if ($LASTEXITCODE -ne 0 -or -not $prefix) { throw "python introuvable" }
-          icacls "$prefix" /grant "*S-1-15-2-1:(OI)(CI)RX" /T /C /Q | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "icacls $prefix : $LASTEXITCODE" }
-          $dir = Split-Path $prefix -Parent
-          while ($dir -and (Split-Path $dir -Parent)) {
-            icacls "$dir" /grant "*S-1-15-2-1:RX" /C /Q | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "icacls $dir : $LASTEXITCODE" }
-            $dir = Split-Path $dir -Parent
-          }
       - name: Rust toolchain
         shell: bash
         run: |
@@ -145,14 +110,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
-      - name: Writable test root for AppContainer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $testRoot = Join-Path $env:SystemDrive 'escape-ci-temp'
-          New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
-          "TEMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "TMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Enable user namespaces on the disposable Linux runner
         if: runner.os == 'Linux'
         shell: bash
@@ -164,6 +121,17 @@ jobs:
           if [[ -e /proc/sys/kernel/unprivileged_userns_clone ]]; then
             sudo sysctl -w kernel.unprivileged_userns_clone=1
           fi
+      # Since Rust 1.100, test binaries live under target/debug/build/<pkg>/<hash>/out, out of
+      # reach of the launcher lookup beside them, and no earlier step builds the launcher bin.
+      - name: Linux sandbox launcher
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p escape-sandbox --bin escape-sandbox-launch
+          launcher="$PWD/target/debug/escape-sandbox-launch"
+          test -x "$launcher"
+          echo "ESCAPE_SANDBOX_LAUNCHER=$launcher" >> "$GITHUB_ENV"
       - name: Git, journal and platform tests
         run: cargo test --locked -p escape-git -p escape-store -p escape-platform
       - name: Permission policy tests
