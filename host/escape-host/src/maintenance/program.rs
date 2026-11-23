@@ -11,32 +11,73 @@ pub(crate) fn for_update(
     with_cli(engine, choice, super::machine_program(engine), data_dir)
 }
 
+pub(crate) fn for_refresh(
+    engine: EngineChoice,
+    choice: &Choice,
+    data_dir: &Path,
+    read_version: impl FnOnce(&Path) -> Result<Option<String>, String>,
+) -> Result<Option<Program>, String> {
+    with_cli_reading(
+        engine,
+        choice,
+        super::machine_program(engine),
+        data_dir,
+        read_version,
+    )
+}
+
 fn with_cli(
     engine: EngineChoice,
     choice: &Choice,
     cli: Option<std::path::PathBuf>,
     data_dir: &Path,
 ) -> Result<Option<Program>, String> {
+    with_cli_reading(engine, choice, cli, data_dir, |path| {
+        crate::programs::version::read(path, &data_dir.join("programs"))
+    })
+}
+
+fn with_cli_reading(
+    engine: EngineChoice,
+    choice: &Choice,
+    cli: Option<std::path::PathBuf>,
+    data_dir: &Path,
+    read_version: impl FnOnce(&Path) -> Result<Option<String>, String>,
+) -> Result<Option<Program>, String> {
     let path = if choice.named {
         choice.machine.as_ref().map(|program| program.path.clone())
     } else {
         cli.or_else(|| choice.machine.as_ref().map(|program| program.path.clone()))
     };
-    path.map(|path| read(engine, &path, data_dir)).transpose()
+    path.map(|path| {
+        let version = read_version(&path)?;
+        Ok(describe(engine, &path, data_dir, version))
+    })
+    .transpose()
 }
 
+#[cfg(all(test, unix))]
 fn read(engine: EngineChoice, path: &Path, data_dir: &Path) -> Result<Program, String> {
     let version = crate::programs::version::read(path, &data_dir.join("programs"))?;
+    Ok(describe(engine, path, data_dir, version))
+}
+
+fn describe(
+    engine: EngineChoice,
+    path: &Path,
+    data_dir: &Path,
+    version: Option<String>,
+) -> Program {
     let compatibility = crate::compat::current(data_dir).manifest.resolve(
         engine.id(),
         engine.name(),
         version.as_deref(),
     );
-    Ok(Program {
+    Program {
         path: path.to_path_buf(),
         version,
         compatibility,
-    })
+    }
 }
 
 #[cfg(all(test, unix))]

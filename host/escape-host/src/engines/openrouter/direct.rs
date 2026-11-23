@@ -67,6 +67,7 @@ pub struct Direct {
     images: Vec<ToolImage>,
     usage: TokenUsage,
     active: bool,
+    prompt_accepted: bool,
     failed: Option<EngineExit>,
     request_usage: TokenUsage,
     mode: PermissionMode,
@@ -99,7 +100,10 @@ impl Direct {
         ];
         tools.extend(capabilities.tools().into_iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.input_schema}})));
         let instructions = compose_instructions(&capabilities.instructions(), rules, notes);
-        let response = Response::new(service.name());
+        let response = Response::new(
+            service.name(),
+            service.id == crate::providers::declarative::DRIVER,
+        );
         Ok(Self {
             service,
             key,
@@ -116,6 +120,7 @@ impl Direct {
             images: Vec::new(),
             usage: TokenUsage::default(),
             active: false,
+            prompt_accepted: false,
             failed: None,
             request_usage: TokenUsage::default(),
             mode: PermissionMode::Ask,
@@ -233,6 +238,7 @@ impl Direct {
             match wire {
                 Ok(Wire::Chunk(value)) => {
                     self.ready.extend(self.response.chunk(value)?);
+                    self.prompt_accepted = true;
                     if let Some(usage) = self.response.usage(&self.models[self.selected].id) {
                         self.report_usage(usage);
                     }
@@ -242,7 +248,10 @@ impl Direct {
                 }
                 Ok(Wire::Done) => {
                     self.request.take();
-                    let fresh = Response::new(self.service.name());
+                    let fresh = Response::new(
+                        self.service.name(),
+                        self.service.id == crate::providers::declarative::DRIVER,
+                    );
                     let response = std::mem::replace(&mut self.response, fresh)
                         .finish(self.capabilities, &self.models[self.selected].id)?;
                     self.history.push(response.message);
@@ -328,11 +337,15 @@ impl Engine for Direct {
             ));
         }
         self.usage = TokenUsage::default();
+        self.prompt_accepted = false;
         self.history.push(
             json!({"role":"user","content":format!("{}\n\n{}",self.mode.engine_note(),prompt)}),
         );
         self.active = true;
         Ok(())
+    }
+    fn prompt_accepted(&self) -> bool {
+        self.prompt_accepted
     }
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         let result = self.advance(last);
@@ -359,6 +372,47 @@ impl Engine for Direct {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mail_prompt_acceptance_waits_for_a_valid_provider_event_and_survives_stream_failure() {
+        for (events, accepted) in [
+            (vec![Wire::Error("connection refused".into())], false),
+            (vec![Wire::Error("HTTP 401".into())], false),
+            (vec![Wire::Chunk(json!({"error":{"code":403}}))], false),
+            (
+                vec![
+                    Wire::Chunk(json!({"choices":[]})),
+                    Wire::Error("stream disconnected".into()),
+                ],
+                true,
+            ),
+        ] {
+            let mut engine = engine();
+            engine.start_turn("Read this mail").unwrap();
+            assert!(
+                !engine.prompt_accepted(),
+                "local preparation is not acceptance"
+            );
+            engine.request = Some(Request::scripted_wire(events));
+            assert!(engine.next(None).is_err());
+            assert_eq!(engine.prompt_accepted(), accepted);
+        }
+        let mut engine = engine();
+        engine.start_turn("First").unwrap();
+        engine.request = Some(Request::scripted(vec![
+            json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+        ]));
+        assert!(matches!(
+            engine.next(None).unwrap(),
+            EngineStep::Delta { .. }
+        ));
+        assert!(engine.prompt_accepted());
+        while !matches!(engine.next(None).unwrap(), EngineStep::Done) {}
+        engine.start_turn("Second").unwrap();
+        assert!(
+            !engine.prompt_accepted(),
+            "acceptance resets for each prompt"
+        );
+    }
     fn engine() -> Direct {
         Direct::new(
             Service::openrouter(),
@@ -376,6 +430,38 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn mail_is_listed_only_when_offered() {
+        for mail in [false, true] {
+            let mut engine = engine();
+            let caps = Capabilities {
+                workers: true,
+                mail,
+                ..Default::default()
+            };
+            // Rebuild with the same provider and models, only changing capabilities.
+            engine = Direct::new(
+                engine.service.clone(),
+                engine.key.clone(),
+                engine.models.clone(),
+                caps,
+                None,
+                None,
+            )
+            .unwrap();
+            let body = engine.request_body();
+            assert_eq!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "send_task"),
+                mail
+            );
+            assert_eq!(engine.capabilities.offers("send_task"), mail);
+        }
+    }
+
     #[test]
     fn direct_tool_round_trip_keeps_history_and_reports_cumulative_usage() {
         let mut engine = engine();
@@ -502,6 +588,46 @@ mod tests {
         engine.models[0].output = 4096;
         assert_eq!(engine.request_body()["max_tokens"], 4096);
     }
+    #[test]
+    fn compatible_tool_continuation_preserves_reasoning_and_gemini_signatures() {
+        let mut engine = engine();
+        engine.service.id = crate::providers::declarative::DRIVER;
+        engine.response = Response::new("Compatible endpoint", true);
+        engine.start_turn("inspect").unwrap();
+        engine.request = Some(Request::scripted(vec![
+            json!({"choices":[{"delta":{"reasoning_content":"first "}}]}),
+            json!({"choices":[{"delta":{"reasoning_content":"second","tool_calls":[{"index":0,"id":"call1","extra_content":{"google":{"thought_signature":"opaque"}},"function":{"name":"run_code","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+        ]));
+        loop {
+            if let EngineStep::UseTool { id, .. } = engine.next(None).unwrap() {
+                assert_eq!(id, "call1");
+                break;
+            }
+        }
+        engine.request = Some(Request::scripted(vec![
+            json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+        ]));
+        engine
+            .next(Some(ToolResult::Denied {
+                id: "call1".into(),
+                reason: "read only".into(),
+            }))
+            .unwrap();
+        let body = engine.request_body();
+        assert_eq!(body["messages"][2]["reasoning_content"], "first second");
+        assert_eq!(
+            body["messages"][2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "opaque"
+        );
+        assert_eq!(body["messages"][3]["tool_call_id"], "call1");
+        loop {
+            if let EngineStep::Done = engine.next(None).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(engine.history[4]["content"], "done");
+    }
+
     #[test]
     fn openrouter_conversations_are_sticky_and_anthropic_models_cache() {
         let mut engine = engine();

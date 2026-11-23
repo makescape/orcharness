@@ -134,6 +134,62 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
+/// The kernel can see a different PID inside its Linux PID namespace. Resolve
+/// it only within the launcher tree named by the daemon's journal.
+#[cfg(target_os = "linux")]
+fn host_kernel_pid(data: &Path, task: &str, inner: &str) -> Option<String> {
+    let journal =
+        escape_store::journal::Journal::open_query_only(data.join("journal.sqlite3")).ok()?;
+    let launcher = journal
+        .task_events(task)
+        .ok()?
+        .into_iter()
+        .rev()
+        .find(|event| event.kind == "kernel.started")?
+        .payload["pid"]
+        .as_u64()?;
+    let mut pending = vec![launcher];
+    let mut visited = std::collections::HashSet::new();
+    let mut found: Option<(usize, u64)> = None;
+    let mut ambiguous = false;
+    while let Some(pid) = pending.pop() {
+        if !visited.insert(pid) || visited.len() > 8192 {
+            return None;
+        }
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let namespace_pids = status
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())?;
+        if namespace_pids.last().copied() == Some(inner.trim()) {
+            match found {
+                Some((depth, _)) if depth == namespace_pids.len() => ambiguous = true,
+                Some((depth, _)) if depth > namespace_pids.len() => {}
+                _ => {
+                    found = Some((namespace_pids.len(), pid));
+                    ambiguous = false;
+                }
+            }
+        }
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+        for thread in tasks.flatten() {
+            if let Ok(children) = std::fs::read_to_string(thread.path().join("children")) {
+                pending.extend(
+                    children
+                        .split_whitespace()
+                        .filter_map(|child| child.parse::<u64>().ok()),
+                );
+            }
+        }
+    }
+    (!ambiguous).then_some(found?.1.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_kernel_pid(_data: &Path, _task: &str, inner: &str) -> Option<String> {
+    Some(inner.to_owned())
+}
+
 /// The data of a daemon under test: `escaped` prepares escape's Python environment when
 /// it opens (DEV-ESC-83), a download a test never makes. The scripted agent is a script
 /// of a temporary folder running one of this repository, which the engine profile cannot
@@ -191,7 +247,9 @@ fn a_turn_goes_on_without_a_window_and_the_next_one_reads_it_back() {
     assert!(transcript.to_string().contains("Libéré."), "{transcript}");
 
     // Nobody works now: a shutdown is honoured, and the socket goes with the daemon.
-    second.call("server_shutdown", Value::Null).unwrap();
+    second
+        .call("server_shutdown_for_update", Value::Null)
+        .unwrap();
     let status = daemon.0.wait().unwrap();
     assert!(status.success(), "{status}");
     assert!(!local::socket(&data).exists());
@@ -215,9 +273,20 @@ fn killing_escaped_ends_its_kernels_and_engines_and_it_listens_on_no_port() {
     until("le kernel n’a pas démarré sa cellule", || {
         std::fs::read_to_string(&kernel_pid).is_ok_and(|p| !p.is_empty())
     });
-    let kernel = std::fs::read_to_string(&kernel_pid).unwrap();
+    let mut kernel = None;
+    until(
+        "le PID du kernel n’est pas visible depuis l’hôte",
+        || {
+            kernel = std::fs::read_to_string(&kernel_pid)
+                .ok()
+                .and_then(|inner| host_kernel_pid(&data, task, &inner));
+            kernel.is_some()
+        },
+    );
+    let kernel = kernel.unwrap();
     let engine = std::fs::read_to_string(&agent_pid).unwrap();
-    assert!(alive(&kernel) && alive(&engine));
+    assert!(alive(&kernel), "kernel {kernel} is not running");
+    assert!(alive(&engine), "engine {engine} is not running");
 
     // A socket in the data directory, private, and no TCP port, even during a turn.
     let socket = std::fs::metadata(local::socket(&data)).unwrap();
@@ -238,7 +307,7 @@ fn killing_escaped_ends_its_kernels_and_engines_and_it_listens_on_no_port() {
     }
 
     // Sessions work: neither a shutdown nor another build replaces it.
-    let refused = window.call("server_shutdown", Value::Null);
+    let refused = window.call("server_shutdown_for_update", Value::Null);
     assert!(refused.is_err(), "{refused:?}");
     let (other, build) = local::reach_current(Path::new(ESCAPED), &data).unwrap();
     assert_eq!(build, Build::Older);

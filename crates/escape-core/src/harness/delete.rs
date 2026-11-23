@@ -22,11 +22,43 @@ impl Harness {
     /// failed halfway can be asked again, and asking twice changes nothing.
     pub fn delete_task(&self, task_id: &str) -> Result<(), HarnessError> {
         git::validate_task_id(task_id)?;
+        let initial = self.journal.task_events(task_id)?;
+        let original = initial.iter().find(|event| event.kind == "task.created");
+        // A concurrent application in another host uses this same project lock.
+        // Folder sessions and repositories that no longer exist retain their
+        // existing deletion path; they cannot start a project application.
+        let project = original
+            .filter(|event| event.payload["inPlace"].as_bool() != Some(true))
+            .filter(|event| event.payload["gitDir"].as_str().is_none_or(str::is_empty))
+            .and_then(|event| event.payload["repo"].as_str())
+            .map(Path::new)
+            .filter(|repo| git::common_dir(repo).is_ok());
+        let lock = project.map(super::apply::project_lock).transpose()?;
+        let _project = lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+        let _project_file = project.map(super::apply::project_file_lock).transpose()?;
+        let _mail = self.mail.lock().unwrap_or_else(|p| p.into_inner());
+        let events = self.journal.task_events(task_id)?;
+        let current = events.iter().find(|event| event.kind == "task.created");
+        if original.map(|event| event.seq) != current.map(|event| event.seq) {
+            return Err(HarnessError::Apply(
+                "la tâche a changé pendant la suppression ; réessaie".into(),
+            ));
+        }
+        super::assembly_recovery::ensure_resolved(&events)?;
+        match super::apply::pending_apply(&events) {
+            Ok(Some(_)) => return Err(HarnessError::Apply(
+                "application interrompue : réconcilier les fichiers avant de supprimer la tâche"
+                    .into(),
+            )),
+            Err(reason) => return Err(HarnessError::Apply(reason.into())),
+            Ok(None) => {}
+        }
         self.delete_runtime(task_id)?;
         self.forget_secrets(task_id);
         let data = &self.config.data_dir;
         let worktree = data.join("worktrees").join(task_id);
-        let events = self.journal.task_events(task_id)?;
         let created = events.iter().find(|e| e.kind == "task.created");
         let repo = created
             .filter(|e| e.payload["inPlace"].as_bool() != Some(true))

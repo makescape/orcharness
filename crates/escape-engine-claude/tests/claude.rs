@@ -1,8 +1,9 @@
 //! Claude engine and sign-in check against a fake Claude Code CLI
 //! (`tests/fake_claude.py`): no network, no subscription used.
 #![cfg(unix)]
-use escape_core::engine::Engine;
-use escape_core::permissions::{Decision, StaticApprover};
+use escape_core::engine::{Engine, EngineStep};
+use escape_core::harness::Budget;
+use escape_core::permissions::{Decision, PermissionMode, StaticApprover};
 use escape_core::{Harness, HarnessConfig, NullSink};
 use escape_engine_claude::engine::ClaudeEngine;
 use escape_engine_claude::{ClaudeConfig, Mode};
@@ -34,6 +35,7 @@ impl Fake {
         std::env::set_var("FAKE_LOG", dir.path().join("fake.log"));
         std::env::remove_var("FAKE_TOOLS");
         std::env::remove_var("FAKE_CODE");
+        std::env::remove_var("FAKE_CUT_FOLLOWUP");
         std::env::set_var("FAKE_CLAUDE_VERSION", escape_engine_claude::CLAUDE_VERSION);
         for (key, value) in env {
             std::env::set_var(key, value);
@@ -211,9 +213,7 @@ fn a_claude_turn_runs_the_tool_in_the_kernel_and_declines_claude_permissions() {
     let has = |pair: [&str; 2]| argv.windows(2).any(|w| w == pair);
     assert!(has(["--tools", ""]), "no Claude Code tool: {argv:?}");
     assert!(has(["--permission-prompt-tool", "stdio"]));
-    // Pre-approved: the tools of escape's server this session offers, `run_code` alone here;
-    // `delegate` and the worker tools join it when the task has them (`allowed_tools`).
-    assert!(has(["--allowedTools", "mcp__kernel__run_code"]));
+    assert!(!argv.iter().any(|a| a == "--allowedTools"), "{argv:?}");
     assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
     assert!(argv.iter().any(|a| a == "--setting-sources="));
     assert!(argv.iter().any(|a| a == "--safe-mode"));
@@ -274,6 +274,81 @@ fn a_claude_turn_runs_the_tool_in_the_kernel_and_declines_claude_permissions() {
             kinds.iter().any(|k| k == expected),
             "{expected} missing from {kinds:?}"
         );
+    }
+}
+
+#[test]
+fn claude_auto_keeps_its_human_prompt_and_runs_only_an_approved_cell() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    for allow in [false, true] {
+        let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "auto_prompt")]) else {
+            return;
+        };
+        let repo = repo(fake.dir.path());
+        let decision = if allow {
+            Decision::Allow
+        } else {
+            Decision::Deny {
+                reason: "Test refusal".into(),
+            }
+        };
+        let mut config = HarnessConfig::new(fake.dir.path().join("data"));
+        config.max_tool_calls = 1;
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(decision)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut task = harness.create_task(&repo, "claude-auto", "HEAD").unwrap();
+        harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+        engine.set_cwd(task.worktree.path.clone());
+
+        let summary = harness
+            .run_turn(&mut task, "Additionne", &mut engine)
+            .unwrap();
+        assert_eq!(
+            (summary.executed, summary.denied),
+            (usize::from(allow), usize::from(!allow))
+        );
+        let reply = fake.entry("kernel_permission_answer");
+        assert_eq!(reply["response"]["toolUseID"], "tu1");
+        assert_eq!(
+            reply["response"]["behavior"],
+            if allow { "allow" } else { "deny" }
+        );
+        let events = harness.journal().events("claude-auto", 0, 1000).unwrap();
+        let cards: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "permission.card")
+            .collect();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].payload["name"], "run_code");
+        assert_eq!(cards[0].payload["groupable"], false);
+        let init = events
+            .iter()
+            .find(|e| e.kind == "engine.claude.init")
+            .unwrap();
+        assert_eq!(init.payload["permissionMode"], "auto");
+        let ran_cell = events.iter().any(|e| e.kind == "kernel.exec");
+        assert_eq!(ran_cell, allow);
+
+        harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+        harness.run_turn(&mut task, "Explore", &mut engine).unwrap();
+        let configured: Vec<_> = fake
+            .log()
+            .into_iter()
+            .filter_map(|entry| {
+                let request = &entry["received"]["request"];
+                (request["subtype"] == "set_permission_mode").then(|| request["mode"].clone())
+            })
+            .collect();
+        assert_eq!(configured, ["auto", "plan"]);
     }
 }
 
@@ -429,6 +504,594 @@ fn a_claude_process_that_dies_during_a_turn_reports_its_exit() {
             .ends_with("out of memory, token [secret expurgé]"),
         "{exit:?}"
     );
+}
+
+/// The user messages Claude Code received, in order.
+fn prompts(fake: &Fake) -> Vec<String> {
+    fake.log()
+        .into_iter()
+        .filter_map(|e| {
+            let message = e.get("received")?;
+            (message["type"] == "user")
+                .then(|| message["message"]["content"].as_str().map(str::to_owned))?
+        })
+        .collect()
+}
+
+/// The fake CLI behind the Agent SDK bridge (`claude.sdk=on`, as on Terminal-Bench): the bridge
+/// needs one absolute executable, so a script runs the fake. Skipped without a built bridge.
+fn through_the_bridge(fake: &mut Fake) -> bool {
+    let bridge = std::env::var_os("ESCAPE_CLAUDE_SDK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../claude-sdk/dist/escape-claude-sdk")
+        });
+    if !bridge.is_file() {
+        escape_sandbox::testing::skip("pont SDK absent : `cd claude-sdk && bun run build`");
+        return false;
+    }
+    let cli = fake.dir.path().join("claude");
+    let program: Vec<String> = fake
+        .config
+        .program
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    std::fs::write(
+        &cli,
+        format!("#!/bin/sh\nexec '{}' '{}' \"$@\"\n", program[0], program[1]),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fake.config.program = vec![cli.into_os_string()];
+    fake.config.sdk_bridge = Some(bridge);
+    true
+}
+
+/// The continuation after a cut answer also holds through the SDK bridge: the bridge keeps its
+/// session after a failed result and runs the cell the cut answer never did.
+#[test]
+fn a_cut_response_continues_through_the_sdk_bridge() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "cut_once")]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-sdk-cut", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    let continued = harness
+        .journal()
+        .events("claude-sdk-cut", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "runtime.turn_continued")
+        .count();
+    assert_eq!(continued, 1);
+}
+
+/// The stream cut is detected with or without visible thinking, before the watchdog fires.
+fn a_reasoning_cut_at_the_output_limit_continues(bridge: bool, run_cell: bool) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if run_cell && escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    for mode in ["reasoning_cut_once", "reasoning_cut_with_marker"] {
+        let followup = if run_cell { "cell" } else { "text" };
+        let Some(mut fake) = Fake::new(&[
+            ("FAKE_SIGNED_IN", "1"),
+            ("FAKE_TURN", mode),
+            ("FAKE_CUT_FOLLOWUP", followup),
+        ]) else {
+            return;
+        };
+        if bridge && !through_the_bridge(&mut fake) {
+            return;
+        }
+        let repo = repo(fake.dir.path());
+        let harness = harness(&fake);
+        let id = "claude-reasoning-cut";
+        let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+        engine.set_cwd(task.worktree.path.clone());
+        let started = std::time::Instant::now();
+        let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+        assert!(fake.received("interrupt"));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        let prompts = prompts(&fake);
+        assert!(prompts.iter().all(|p| !p.contains("PLAN-7")), "{prompts:?}");
+        assert_eq!(
+            prompts,
+            [
+                "Additionne",
+                "Your response hit the output limit and was cut off. Nothing ran in that response. Continue the task now with `run_code` in small, verified steps.",
+            ]
+        );
+        if bridge {
+            assert!(fake
+                .log()
+                .iter()
+                .filter(|entry| entry["received"]["type"] == "user")
+                .all(|entry| entry["received"]["uuid"].is_string()));
+        }
+        let events = harness.journal().events(id, 0, 1000).unwrap();
+        assert_eq!(
+            events.iter().any(|e| e.kind == "engine.claude.reasoning"
+                && e.payload["text"].as_str().unwrap().contains("PLAN-7")),
+            mode == "reasoning_cut_with_marker",
+        );
+        let continued: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "runtime.turn_continued")
+            .collect();
+        assert_eq!(continued.len(), 1, "{continued:?}");
+        assert_eq!(
+            continued[0].payload,
+            serde_json::json!({
+                "error": "moteur : réflexion coupée par la limite de sortie",
+                "attempt": 1,
+                "max": 4,
+            }),
+        );
+        let summary = summary.unwrap();
+        if run_cell {
+            assert_eq!((summary.executed, summary.denied), (1, 0));
+        } else {
+            assert_eq!(summary.messages, ["Answer after the output limit."]);
+        }
+    }
+}
+
+#[test]
+fn a_reasoning_cut_continues_with_a_short_prompt() {
+    a_reasoning_cut_at_the_output_limit_continues(false, true);
+}
+
+#[test]
+fn a_reasoning_cut_continues_with_a_short_prompt_through_the_sdk_bridge() {
+    a_reasoning_cut_at_the_output_limit_continues(true, true);
+}
+
+#[test]
+fn the_reasoning_cut_prompt_contains_no_thinking_across_both_transports() {
+    a_reasoning_cut_at_the_output_limit_continues(false, false);
+    a_reasoning_cut_at_the_output_limit_continues(true, false);
+}
+
+#[test]
+fn interrupted_stream_usage_exhausts_the_budget_before_another_prompt() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "reasoning_stream_usage"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-interrupt-budget";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    harness
+        .set_budget(
+            &mut task,
+            Budget {
+                tokens: Some(128_005),
+                usd: None,
+            },
+        )
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Use exactly the budget", &mut engine)
+        .unwrap_err();
+    assert!(
+        matches!(error, escape_core::HarnessError::Budget(_)),
+        "{error}"
+    );
+    assert_eq!(task.spend().tokens(), 128_005);
+    assert_eq!(prompts(&fake), ["Use exactly the budget"]);
+    assert!(!kinds(&harness, id)
+        .iter()
+        .any(|k| k == "runtime.turn_continued"));
+}
+
+#[test]
+fn a_natural_result_before_the_interrupt_receipt_keeps_its_outcome() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for mode in ["stall_success", "stall_auth"] {
+        let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", mode)]) else {
+            return;
+        };
+        fake.config.stall_timeout = Duration::from_millis(300);
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(8)).unwrap();
+        engine.set_cwd(fake.dir.path().to_path_buf());
+        engine.start_turn("Wait for the race").unwrap();
+        let mut said = false;
+        loop {
+            match engine.next(None) {
+                Ok(EngineStep::Say { text }) => said |= text.contains("Natural answer"),
+                Ok(EngineStep::Done) => {
+                    assert_eq!(mode, "stall_success");
+                    assert!(said);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    assert_eq!(mode, "stall_auth", "{error}");
+                    assert!(error.0.contains("Please run /login"), "{error}");
+                    break;
+                }
+            }
+        }
+        assert!(!engine.continuable_failure());
+        assert!(fake.received("interrupt"));
+        assert_eq!(prompts(&fake), ["Wait for the race"]);
+    }
+}
+
+#[test]
+fn interrupt_rejects_retry_requests_and_waits_for_its_own_result() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "reasoning_retry_tool"),
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(15)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Cut the reasoning").unwrap();
+    let mut output = 0;
+    loop {
+        match engine.next(None) {
+            Ok(EngineStep::Usage(report)) => output = report.iter().map(|u| u.output).sum::<u64>(),
+            Ok(
+                EngineStep::Done | EngineStep::UseTool { .. } | EngineStep::ToolPermission { .. },
+            ) => {
+                panic!("a foreign result or an obsolete retry reached the active turn")
+            }
+            Ok(_) => {}
+            Err(error) => {
+                assert!(error.0.contains("réflexion coupée"), "{error}");
+                assert!(engine.continuable_failure());
+                break;
+            }
+        }
+    }
+    let mcp = fake.entry("obsolete_mcp");
+    assert_eq!(mcp["response"]["mcp_response"]["result"]["isError"], true);
+    let permission = fake.entry("obsolete_permission");
+    assert_eq!(permission["response"]["behavior"], "deny");
+    assert_eq!(permission["response"]["toolUseID"], "obsolete");
+    assert_eq!(output, 128_000);
+}
+
+/// A request that never answers is interrupted after `stall_timeout` of silence, and the turn
+/// continues in the same session and the turn ends (photonic-waveguide-routing
+/// waited 80 minutes on such a request, Terminal-Bench 22/11/2026).
+#[test]
+fn a_stalled_request_is_interrupted_and_the_turn_continues() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "ping_once")]) else {
+        return;
+    };
+    fake.config.stall_timeout = Duration::from_secs(2);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-stall", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(8)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!(summary.messages, ["Answer after the pings."]);
+    let elapsed = fake.entry("interrupt_at").as_f64().unwrap()
+        - fake.entry("pings_started_at").as_f64().unwrap();
+    // The fake can start reading slightly after the host sent the prompt.
+    assert!(
+        elapsed >= fake.config.stall_timeout.as_secs_f64() - 0.2,
+        "{elapsed}s"
+    );
+    let continued: Vec<Value> = harness
+        .journal()
+        .events("claude-stall", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "runtime.turn_continued")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(continued.len(), 1, "{continued:?}");
+    assert!(continued[0]["error"].as_str().unwrap().contains("figée"));
+}
+
+#[test]
+fn the_hard_turn_deadline_takes_priority_over_the_stall_watchdog() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "stall_once")]) else {
+        return;
+    };
+    fake.config.stall_timeout = Duration::from_millis(500);
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), fake.config.stall_timeout).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Wait for both deadlines").unwrap();
+    // Both clocks must already be due when the engine chooses which one to enforce.
+    std::thread::sleep(fake.config.stall_timeout + Duration::from_millis(100));
+    loop {
+        match engine.next(None) {
+            Ok(EngineStep::Done) => panic!("the request hung"),
+            Ok(_) => {}
+            Err(error) => {
+                assert!(error.0.contains("tour Claude de plus de"), "{error}");
+                assert!(!engine.continuable_failure());
+                break;
+            }
+        }
+    }
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
+/// The same through the SDK bridge, as on Terminal-Bench: the bridge forwards the interrupt and
+/// its session takes the next turn.
+#[test]
+fn a_stalled_request_is_interrupted_through_the_sdk_bridge() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "stall_once")]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    fake.config.stall_timeout = Duration::from_secs(2);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-sdk-stall", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+}
+
+/// A refused cell travels back through the SDK bridge as a tool result and the turn goes on to
+/// its answer: what a reviewer past its cell limit gets (`runtime.auxiliary_denied`).
+#[test]
+fn a_refused_cell_reaches_the_model_through_the_sdk_bridge() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Deny {
+            reason: "Test refusal".into(),
+        })),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task(&repo, "claude-sdk-deny", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!((summary.executed, summary.denied), (0, 1));
+    assert!(
+        summary.messages.iter().any(|m| m.contains("Additionne")),
+        "{:?}",
+        summary.messages
+    );
+}
+
+#[test]
+fn a_response_cut_by_the_output_limit_continues_in_the_same_turn() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "cut_once")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-cut", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    // The continuation ran the cell the cut response never did.
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    // Claude Code's error text is not an answer of the agent.
+    assert!(
+        summary.messages.iter().all(|m| !m.contains("API Error")),
+        "{:?}",
+        summary.messages
+    );
+    let continued: Vec<Value> = harness
+        .journal()
+        .events("claude-cut", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "runtime.turn_continued")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(continued.len(), 1, "{continued:?}");
+    assert!(continued[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("output token maximum"));
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], "Additionne");
+    assert!(
+        sent[1].contains("An API error ended your last response"),
+        "{sent:?}"
+    );
+    assert!(!kinds(&harness, "claude-cut").contains(&"turn.failed".to_string()));
+}
+
+#[test]
+fn continuations_stop_after_four_and_the_turn_fails() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "cut_always")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-cut-always", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("output token maximum"),
+        "{error}"
+    );
+    let kinds = kinds(&harness, "claude-cut-always");
+    let continued = kinds
+        .iter()
+        .filter(|k| *k == "runtime.turn_continued")
+        .count();
+    assert_eq!(continued, 4, "{kinds:?}");
+    assert!(kinds.contains(&"turn.failed".to_string()), "{kinds:?}");
+    // The first prompt, then exactly four continuations.
+    assert_eq!(prompts(&fake).len(), 5);
+}
+
+/// `claude.refusal_fallback=on` leaves Claude Code its own refusal fallback: the variable that
+/// turns it off is no longer set for the agent process. Off by default (the test below).
+#[test]
+fn the_refusal_fallback_flag_leaves_claude_code_its_fallback() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    fake.config.refusal_fallback = true;
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-fallback", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    let agent = fake
+        .log()
+        .into_iter()
+        .find(|e| e["argv"][0] == "-p")
+        .unwrap();
+    assert!(agent["refusal_fallback_disabled"].is_null(), "{agent}");
+}
+
+/// With the fallback on, a refusal Claude Code answered on another model does not end the
+/// turn: the cell runs, the turn ends normally, and the switch is journaled with both models.
+#[test]
+fn a_refusal_answered_on_the_fallback_model_goes_on_and_is_journaled() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "refusal_fallback")])
+    else {
+        return;
+    };
+    fake.config.refusal_fallback = true;
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-fallback-turn", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    let refusal = harness
+        .journal()
+        .events("claude-fallback-turn", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "engine.claude.refusal")
+        .unwrap();
+    assert_eq!(refusal.payload["fallback"], true);
+    assert_eq!(refusal.payload["originalModel"], "claude-opus-5-5");
+    assert_eq!(refusal.payload["fallbackModel"], "claude-opus-5");
+}
+
+#[test]
+fn a_refusal_ends_the_turn_and_is_never_continued() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "refusal")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-refused", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap_err();
+    assert!(error.to_string().contains("safeguards"), "{error}");
+    let kinds = kinds(&harness, "claude-refused");
+    assert!(
+        !kinds.contains(&"runtime.turn_continued".to_string()),
+        "{kinds:?}"
+    );
+    assert!(kinds.contains(&"turn.failed".to_string()), "{kinds:?}");
+    assert_eq!(prompts(&fake), ["Additionne"]);
 }
 
 #[test]

@@ -20,7 +20,7 @@ mod action;
 mod latest;
 mod owner;
 mod probe;
-mod process;
+pub(crate) mod process;
 mod products;
 pub(crate) mod program;
 mod run;
@@ -174,6 +174,16 @@ impl HarnessHost {
         program: Option<&Path>,
         installed: Option<&str>,
     ) -> Result<UpdateView, String> {
+        self.read_engine_update(engine, program, installed, latest::LATEST_TIMEOUT)
+    }
+
+    pub(crate) fn read_engine_update(
+        &self,
+        engine: EngineChoice,
+        program: Option<&Path>,
+        installed: Option<&str>,
+        wait: Duration,
+    ) -> Result<UpdateView, String> {
         let ready = self.ready_ref()?;
         let program = program
             .map(Path::to_path_buf)
@@ -181,10 +191,12 @@ impl HarnessHost {
         let owner = owner_of(engine, program.as_deref(), &ready.data_dir);
         let product = products::of(engine.id());
         let sources = latest::sources(&owner, &product, latest::machine_claude_channel);
-        let latest_version = LATEST.of(&sources, latest::LATEST_TIMEOUT);
+        let latest_version = LATEST.of(&sources, wait);
         let installed = match installed {
             Some(version) => Some(version.to_owned()),
-            None if owner != Owner::Missing => program.as_deref().and_then(run::installed_version),
+            None if owner != Owner::Missing && !wait.is_zero() => {
+                program.as_deref().and_then(run::installed_version)
+            }
             None => None,
         };
         let os = Os::current();
@@ -238,12 +250,11 @@ impl HarnessHost {
         timeout: Duration,
     ) -> Result<(), String> {
         let job = self.prepare_update(engine, program, confirmed)?;
-        std::thread::Builder::new()
-            .name(format!("escape-update-{}", engine.id()))
-            .spawn(move || {
+        self.ready_ref()?
+            .reset
+            .spawn(&format!("escape-update-{}", engine.id()), move |_| {
                 job.run(timeout);
             })
-            .map(drop)
             .map_err(|e| format!("mise à jour non lancée : {e}"))
     }
 

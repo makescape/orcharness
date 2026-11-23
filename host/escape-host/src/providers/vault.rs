@@ -91,6 +91,24 @@ fn check_value(reference: &str, value: &SecretValue) -> Result<(), String> {
     Ok(())
 }
 
+/// Freeze the original canonical path's scope before quarantine. Do not resolve
+/// it again: a different directory could subsequently appear at that location.
+pub(crate) fn reset_account(original: &Path, reference: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(original.to_string_lossy().as_bytes());
+    let scope: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{reference}.{scope}")
+}
+
+pub(crate) fn remove_reset_keychain(original: &Path, reference: &str) -> Result<(), String> {
+    check_reference(reference)?;
+    // File-backed credentials move with data; tests never call the real keychain.
+    if cfg!(all(target_os = "macos", not(test))) {
+        keychain::remove(&reset_account(original, reference), reference)?;
+    }
+    Ok(())
+}
+
 impl Vault {
     /// The vault of this build on this machine: the keychain on macOS, private files
     /// elsewhere. Unit tests always get the file backend: they never write the user's
@@ -170,12 +188,9 @@ impl Vault {
     /// serves, so that two data directories of one user (the app's, a test's, a dev
     /// one) never share or remove each other's secrets.
     fn account(&self, reference: &str) -> String {
-        use sha2::{Digest, Sha256};
         let dir =
             escape_platform::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
-        let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
-        let scope: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        format!("{reference}.{scope}")
+        reset_account(&dir, reference)
     }
 }
 

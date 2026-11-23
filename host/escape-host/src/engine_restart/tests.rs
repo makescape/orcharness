@@ -53,6 +53,51 @@ fn turn(consigne: &str) -> Turn {
     }
 }
 
+#[test]
+fn keyed_send_runs_once_and_journals_its_admission_without_mail() {
+    let Some(bench) = Bench::start("desk-keyed-run", "text") else {
+        return;
+    };
+    let identity = crate::attachments::RequestIdentity {
+        key_digest: "a".repeat(64),
+        request_digest: "b".repeat(64),
+    };
+    bench
+        .host
+        .send_keyed(bench.task, turn("keyed"), &identity)
+        .unwrap();
+    bench
+        .host
+        .send_keyed(bench.task, turn("keyed"), &identity)
+        .unwrap();
+    assert!(bench.idle().is_none());
+    let events = bench.events();
+    let admitted = events
+        .iter()
+        .find(|e| e.kind == "turn.queued_by_user")
+        .unwrap();
+    let id = admitted.payload["admissionId"].as_str().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "turn.started" && e.payload["admissionId"] == id)
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "turn.queued_by_user")
+            .count(),
+        1
+    );
+    bench
+        .host
+        .send_keyed(bench.task, turn("keyed"), &identity)
+        .unwrap();
+    assert_eq!(bench.count("turn.queued_by_user"), 1);
+}
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {

@@ -244,6 +244,45 @@ impl HarnessHost {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resume_with_quota_fallback_keyed(
+        &self,
+        task_id: String,
+        engine: EngineChoice,
+        account: Option<AccountId>,
+        instance: Option<InstanceId>,
+        turn: Turn,
+        workers: bool,
+        identity: &crate::attachments::RequestIdentity,
+    ) -> Result<TaskView, String> {
+        if !self.quota_fallback_on() {
+            return self.resume_keyed(
+                task_id,
+                engine,
+                account,
+                instance,
+                turn,
+                workers,
+                Some(identity),
+            );
+        }
+        let views = self.provider_instances();
+        let mut observe = |id: &InstanceId| self.observe_instance(&views, id);
+        let (engine, account, instance, turn) =
+            self.plan_resume(&task_id, engine, account, instance, turn, &mut observe)?;
+        let id = task_id.clone();
+        self.resume_keyed(
+            task_id,
+            engine,
+            account,
+            instance,
+            turn,
+            workers,
+            Some(identity),
+        )
+        .inspect_err(|error| self.switch_failed(&id, engine.id(), error))
+    }
+
     /// [`Self::resume_with_quota_fallback`] with the flag on, usage read by `observe`.
     // One argument per thing `resume` takes, and the reading.
     #[allow(clippy::too_many_arguments)]
@@ -379,6 +418,16 @@ impl HarnessHost {
         turn: Turn,
         observe: &mut dyn FnMut(&InstanceId) -> Observed,
     ) -> Result<Option<Turn>, String> {
+        self.switch_before_send_keyed(task_id, turn, observe, None)
+    }
+
+    fn switch_before_send_keyed(
+        &self,
+        task_id: &str,
+        turn: Turn,
+        observe: &mut dyn FnMut(&InstanceId) -> Observed,
+        identity: Option<&crate::attachments::RequestIdentity>,
+    ) -> Result<Option<Turn>, String> {
         let Some(view) = self.sessions()?.get(task_id).map(|s| s.view()) else {
             return Ok(Some(turn));
         };
@@ -447,7 +496,7 @@ impl HarnessHost {
         self.journal_decision(task_id, view.engine, &decision)
             .map_err(|e| format!("{e} ; la session est fermée, reprends-la"))?;
         let turn = turn_for(turn, view.engine, target);
-        self.resume(task_id.to_owned(), target, None, Some(to.clone()), turn, false)
+        self.resume_keyed(task_id.to_owned(), target, None, Some(to.clone()), turn, false, identity)
             .map(drop)
             .inspect_err(|error| self.switch_failed(task_id, view.engine, error))
             .map_err(|error| {
@@ -456,6 +505,31 @@ impl HarnessHost {
                 )
             })?;
         Ok(None)
+    }
+
+    pub(crate) fn send_with_quota_fallback_keyed(
+        &self,
+        task_id: &str,
+        turn: Turn,
+        identity: &crate::attachments::RequestIdentity,
+    ) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let queue = crate::session::queue::Queue {
+            harness: std::sync::Arc::clone(&ready.harness),
+            dir: ready.data_dir.clone(),
+        };
+        if queue.lookup(task_id, identity)?.is_some() {
+            return Ok(());
+        }
+        if !self.quota_fallback_on() {
+            return self.send_keyed(task_id, turn, identity);
+        }
+        let views = self.provider_instances();
+        let mut observe = |id: &InstanceId| self.observe_instance(&views, id);
+        match self.switch_before_send_keyed(task_id, turn, &mut observe, Some(identity))? {
+            Some(turn) => self.send_keyed(task_id, turn, identity),
+            None => Ok(()),
+        }
     }
 
     /// A coordinator's workers are reached through the window's choice, which a send does

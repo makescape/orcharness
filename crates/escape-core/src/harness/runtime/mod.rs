@@ -19,6 +19,7 @@ use context::{boundary, digest, project, Saved, MAX_CHECKPOINT_CHARS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
+
 pub fn runtime_session_key(task_id: &str) -> String {
     format!("escape-task-{}", digest(task_id))
 }
@@ -302,9 +303,7 @@ impl Harness {
             .filter(|e| e.kind == "turn.started")
             .nth(1)
             .map_or(i64::MAX, |e| e.seq);
-        let older: Vec<_> = old.iter().filter(|e| e.seq < split).cloned().collect();
-        let recent: Vec<_> = old.iter().filter(|e| e.seq >= split).cloned().collect();
-        let mut history = project(&older, after);
+        let mut history = context::project_range(&old, after, split);
         if let Some(last) = old.iter().rev().find(|e| e.kind == "runtime.compacted") {
             history = format!(
                 "Previous summary: {}\nPrevious retained exchanges: {}\n{history}",
@@ -327,7 +326,7 @@ impl Harness {
         if summary.chars().count() > 32_000 {
             return Err(EngineError("résumé trop grand".into()).into());
         }
-        let recent = project(&recent, after);
+        let recent = project(&old, after.max(split.saturating_sub(1)));
         if recent.len() > MAX_CHECKPOINT_CHARS {
             return Err(EngineError("échanges récents trop grands".into()).into());
         }

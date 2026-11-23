@@ -93,8 +93,20 @@ fn output_within(mut command: Command, timeout: Duration) -> Option<String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    // A session of its own, not only a group: an interactive shell that still has
+    // a controlling terminal makes itself its foreground group, and whatever was
+    // reading that terminal (the CLI or dev server this app was started from) is
+    // then stopped by SIGTTIN. Its PID is its PGID all the same, for `stop_probe`.
+    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = command.spawn().ok()?;
     let output = capture_until(&mut child, deadline);
     if output.is_none() {
@@ -175,7 +187,7 @@ fn probe_exited(pid: u32) -> std::io::Result<bool> {
 #[cfg(unix)]
 fn stop_probe(mut child: std::process::Child, reap: std::sync::mpsc::Sender<std::process::Child>) {
     // Kill the group before reaping its leader, so its PGID cannot be reused.
-    // SAFETY: the child was launched in a new group with its own PID as PGID.
+    // SAFETY: the child leads a new session, so its own PID is also its PGID.
     if unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) } < 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {

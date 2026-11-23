@@ -1,6 +1,7 @@
 //! The contamination of a task ([`crate::taint`]): what made it tainted, kept
 //! for its whole life, reopening and change of engine included. Each new
-//! source is journaled (`task.tainted`) before it counts.
+//! source is journaled (`task.tainted`) before it counts. Mail restores its recorded
+//! provenance in the recipient turn thread before the engine receives the prompt.
 use super::{Harness, HarnessError};
 use crate::taint::{TaintSource, MAX_SOURCES};
 use escape_store::journal::Event;

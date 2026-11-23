@@ -74,7 +74,11 @@ def run_turn(thread_id, turn_id, prompt):
         tools_sent = True
         send({"method": "rawResponseItem/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": tool_list()}})
     mode = os.environ.get("FAKE_TURN", "tool")
-    if mode == "hang":
+    if mode == "settle-cumulative":
+        send_usage(thread_id, turn_id, 12, 3, 12, 3)
+        send_usage(thread_id, turn_id, 12, 3, 12, 3)
+        return
+    if mode in ("hang", "settle-completed", "settle-interrupted"):
         return
     if mode == "crash":
         sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")
@@ -91,6 +95,15 @@ def run_turn(thread_id, turn_id, prompt):
     send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
           "item": {"type": "agentMessage", "id": "m1", "text": f"Consigne « {prompt} ». J'ai obtenu :\n{text}"}}})
     send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed", "items": []}}})
+
+
+def send_usage(thread_id, turn_id, total_input, total_output, last_input, last_output):
+    send({"method": "thread/tokenUsage/updated", "params": {
+        "threadId": thread_id, "turnId": turn_id, "tokenUsage": {
+            "total": {"inputTokens": total_input, "outputTokens": total_output},
+            "last": {"inputTokens": last_input, "outputTokens": last_output},
+        },
+    }})
 
 
 def debug_models():
@@ -140,7 +153,18 @@ def main():
             threading.Thread(target=run_turn, args=("T1", "U1", prompt), daemon=True).start()
         elif method == "turn/interrupt":
             send({"id": request_id, "result": {}})
-            send({"method": "turn/completed", "params": {"threadId": "T1", "turn": {"id": "U1", "status": "interrupted", "items": []}}})
+            mode = os.environ.get("FAKE_TURN")
+            if mode in ("settle-completed", "settle-interrupted"):
+                for turn, tokens in (("older-turn", 1000), ("U1", 12)):
+                    send({"method": "thread/tokenUsage/updated", "params": {
+                        "threadId": "T1", "turnId": turn, "tokenUsage": {
+                            "last": {"inputTokens": tokens, "outputTokens": 3}}}})
+            if mode == "settle-cumulative":
+                send_usage("T1", "U1", 20, 5, 8, 2)
+                send_usage("T1", "U1", 12, 3, 12, 3)
+                send_usage("T1", "U1", 20, 5, 8, 2)
+            terminal = "completed" if mode in ("settle-completed", "settle-cumulative") else "interrupted"
+            send({"method": "turn/completed", "params": {"threadId": "T1", "turn": {"id": "U1", "status": terminal, "items": []}}})
         else:
             send({"id": request_id, "error": {"code": -32601, "message": f"unknown {method}"}})
 

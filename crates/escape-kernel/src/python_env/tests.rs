@@ -180,6 +180,12 @@ fn an_altered_environment_is_seen_set_aside_and_made_again() {
     };
     let env = prepared.env;
     let probe = probe(&python).unwrap();
+    assert_eq!(
+        recorded(&data, &probe, recipe.lock),
+        Some(env.python.clone())
+    );
+    let elsewhere = dir.path().join("elsewhere");
+    assert_eq!(recorded(&elsewhere, &probe, recipe.lock), None);
     let intruder = site(&env).join("intrus.py");
     #[cfg(unix)]
     {
@@ -202,6 +208,11 @@ fn an_altered_environment_is_seen_set_aside_and_made_again() {
         }
         other => panic!("modifié mais pris : {other:?}"),
     }
+    // Shown as recorded, without the digest: only `find` lets a kernel take it.
+    assert_eq!(
+        recorded(&data, &probe, recipe.lock),
+        Some(env.python.clone())
+    );
     let again = prepare(&data, &python, &recipe).unwrap();
     assert!(again.installed);
     assert!(again.replaced.unwrap().contains("contenu changé"));
@@ -227,6 +238,7 @@ fn an_altered_environment_is_seen_set_aside_and_made_again() {
         find(&data, &probe, recipe.lock),
         Lookup::Altered { reason, .. } if reason.contains("avant le contrôle")
     ));
+    assert_eq!(recorded(&data, &probe, recipe.lock), None);
     remove(&again.env.dir).unwrap();
 }
 

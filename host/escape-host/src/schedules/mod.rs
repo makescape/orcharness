@@ -11,9 +11,10 @@
 //! Auto. A missed slot fires once on return, never a burst; a slot whose previous run
 //! still works is skipped; three failed starts in a row stop the schedule until its entry
 //! changes. Each decision is journaled on the machine (task id `""`): `schedule.fired`,
-//! `schedule.skipped`, `schedule.disabled`, `schedules.refused`, `schedules.state_reset`.
+//! `schedule.skipped`, `schedule.disabled`, `schedules.refused`, `schedules.state_refused`.
 //! A task started here has the id `desk-sched-<schedule>-<slot in Unix seconds>`.
 mod file;
+pub(crate) mod proposals;
 mod rule;
 mod state;
 
@@ -43,6 +44,10 @@ pub trait Place: Send + Sync + 'static {
     fn host(&self) -> &HarnessHost;
     /// `harness_start` with these parameters, as a call of the window reaches it here.
     fn start_task(&self, params: Value) -> Result<Value, String>;
+    /// Enclose the whole tick, including its durable slot mark, in the host's admission gate.
+    fn tick(&self, run: &mut dyn FnMut()) {
+        run();
+    }
 }
 
 impl Place for HarnessHost {
@@ -65,16 +70,25 @@ pub fn spawn<P: Place>(place: Arc<P>) -> bool {
         return false;
     }
     let data_dir = ready.data_dir.clone();
-    let spawned = std::thread::Builder::new()
-        .name("schedules".into())
-        .spawn(move || {
-            let runner = HostRunner(place.as_ref());
-            let mut scheduler = Scheduler::open(data_dir, &runner, Utc::now());
-            loop {
-                scheduler.tick(&runner, &chrono::Local, Utc::now());
-                std::thread::sleep(TICK);
+    let machine = Arc::clone(&ready.reset);
+    let spawned = machine.spawn("schedules", move |machine| {
+        let runner = HostRunner(place.as_ref());
+        if let Ok(ready) = place.host().ready_ref() {
+            if let Err(error) = proposals::recover(&ready.harness, &ready.flags, &data_dir) {
+                eprintln!("[escape] reprise des propositions : {error}");
             }
-        });
+        }
+        let mut scheduler = Scheduler::open(data_dir, &runner, Utc::now());
+        loop {
+            if machine.wait(Duration::ZERO) {
+                break;
+            }
+            place.tick(&mut || scheduler.tick(&runner, &chrono::Local, Utc::now()));
+            if machine.wait(TICK) {
+                break;
+            }
+        }
+    });
     match spawned {
         Ok(_) => true,
         Err(error) => {
@@ -99,6 +113,30 @@ impl HarnessHost {
     ) -> Result<escape_rpc::modules::Schedules, String> {
         let ready = self.ready_ref()?;
         crate::modules::require(&ready.flags, Flag::Schedules, "planifications")?;
+        let _edit = proposals::edit();
+        let old = file::view(&ready.data_dir);
+        for entry in save
+            .schedules
+            .iter()
+            .filter(|entry| entry.approval.is_some())
+        {
+            let checked = file::checked_entry(entry.clone())?;
+            proposals::check_saved(&ready.harness, &checked)?;
+        }
+        for previous in old
+            .schedules
+            .into_iter()
+            .map(|view| view.entry)
+            .filter(|entry| entry.approval.is_some())
+        {
+            if let Some(next) = save.schedules.iter().find(|entry| entry.id == previous.id) {
+                let mut expected = previous;
+                expected.enabled = next.enabled;
+                if next != &expected {
+                    return Err("Une planification approuvée peut être activée, suspendue ou supprimée. Pour en modifier les paramètres, propose une autre planification.".into());
+                }
+            }
+        }
         file::save(&ready.data_dir, &save.schedules)?;
         Ok(file::view(&ready.data_dir))
     }
@@ -111,38 +149,157 @@ pub(crate) struct Launch<'a> {
 }
 
 /// What the scheduler needs of a host; tests give it one of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Starting,
+    Ready,
+    Finished(String),
+    Failed(String),
+    Uncertain(String),
+}
+
 pub(crate) trait Runner {
+    fn check(&self, _schedule: &file::Schedule) -> Result<(), String> {
+        Ok(())
+    }
     fn start(&self, launch: &Launch) -> Result<(), String>;
     /// The task is starting or in a turn here.
     fn working(&self, task_id: &str) -> bool;
+    fn approved_working(&self, task_id: &str) -> bool {
+        self.working(task_id)
+    }
     /// The journal already has events of the task.
     fn known(&self, task_id: &str) -> Result<bool, String>;
+    fn progress(&self, task_id: &str) -> Progress {
+        match self.known(task_id) {
+            Ok(true) => Progress::Ready,
+            Ok(false) => Progress::Uncertain("démarrage interrompu avant sa confirmation".into()),
+            Err(error) => Progress::Uncertain(format!("journal illisible : {error}")),
+        }
+    }
     fn record(&self, kind: &str, payload: Value);
+    fn record_once(&self, kind: &str, payload: Value) -> Result<(), String> {
+        self.record(kind, payload);
+        Ok(())
+    }
 }
 
 struct HostRunner<'a, P: Place>(&'a P);
 
 impl<P: Place> Runner for HostRunner<'_, P> {
+    fn record_once(&self, kind: &str, payload: Value) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        let schedule = payload["schedule"]
+            .as_str()
+            .ok_or("événement sans planification")?;
+        let task = payload["taskId"].as_str().ok_or("événement sans tâche")?;
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(format!("{schedule}\0{task}").as_bytes())
+        );
+        self.0
+            .host()
+            .ready_ref()?
+            .harness
+            .journal()
+            .append_schedule_lifecycle(kind, &digest, payload)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    fn progress(&self, task_id: &str) -> Progress {
+        let view = match self.0.host().sessions() {
+            Ok(sessions) => sessions.get(task_id).map(|session| session.view()),
+            Err(error) => return Progress::Uncertain(format!("sessions indisponibles : {error}")),
+        };
+        let events = match self.0.host().ready_ref().and_then(|ready| {
+            ready
+                .harness
+                .journal()
+                .task_events(task_id)
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(events) => events,
+            Err(error) => return Progress::Uncertain(format!("journal illisible : {error}")),
+        };
+        if events
+            .iter()
+            .any(|event| event.kind == "session.engine_ready")
+        {
+            if let Some(started) = events.iter().find(|event| event.kind == "turn.started") {
+                if let Some(done) = events.iter().find(|event| {
+                    event.turn == started.turn
+                        && matches!(
+                            event.kind.as_str(),
+                            "turn.finished" | "turn.failed" | "turn.interrupted"
+                        )
+                }) {
+                    return Progress::Finished(done.kind.clone());
+                }
+            }
+            return if view.as_ref().is_some_and(|view| {
+                matches!(
+                    view.state,
+                    TaskState::Starting | TaskState::Running | TaskState::Idle
+                )
+            }) {
+                Progress::Ready
+            } else {
+                Progress::Uncertain(
+                    "moteur démarré, résultat inconnu après interruption ; vérifier la tâche"
+                        .into(),
+                )
+            };
+        }
+        if let Some(view) = &view {
+            if view.state == TaskState::Failed {
+                return Progress::Failed("démarrage échoué ; voir l’état de la tâche".into());
+            }
+            return Progress::Starting;
+        }
+        if events
+            .iter()
+            .any(|event| event.kind == "session.start_failed")
+        {
+            return Progress::Failed("démarrage échoué avant le lancement du moteur".into());
+        }
+        Progress::Uncertain("démarrage interrompu avant sa confirmation".into())
+    }
+    fn check(&self, schedule: &file::Schedule) -> Result<(), String> {
+        let Some(approval) = &schedule.approval else {
+            return Ok(());
+        };
+        let ready = self.0.host().ready_ref()?;
+        proposals::check_saved(&ready.harness, schedule)?;
+        proposals::verify(&ready.harness, &ready.flags, &schedule.project, approval)
+    }
+
     fn start(&self, launch: &Launch) -> Result<(), String> {
         let ready = self.0.host().ready_ref()?;
         let schedule = launch.schedule;
+        self.check(schedule)?;
         // What a window asks of the folder before it starts: `harness_start` checks it again.
         let folder = crate::api::folder(&schedule.project)?;
         let placement = workspace::placement(&ready.data_dir, &folder)?;
-        self.0
-            .start_task(json!({
-                "taskId": launch.task_id,
-                "repo": folder.display().to_string(),
-                "engine": schedule.engine.id(),
-                "instance": schedule.instance,
-                "placement": placement,
-                "permissionMode": schedule.mode,
-                "consigne": schedule.prompt,
-                "attachments": [],
-                "model": schedule.model,
-                "effort": schedule.effort,
-            }))
-            .map(drop)
+        let mut params = json!({
+            "taskId": launch.task_id,
+            "repo": folder.display().to_string(),
+            "engine": schedule.engine.id(),
+            "instance": schedule.instance,
+            "placement": placement,
+            "permissionMode": schedule.mode,
+            "consigne": schedule.prompt,
+            "attachments": [],
+            "model": schedule.model,
+            "effort": schedule.effort,
+        });
+        if let Some(approval) = &schedule.approval {
+            if let Some(system) = &approval.system {
+                params["system"] = json!(system);
+                params["systemDigest"] = json!(approval.system_digest);
+            }
+            params["workers"] = json!(true);
+        }
+        self.0.start_task(params).map(drop)
     }
 
     fn working(&self, task_id: &str) -> bool {
@@ -154,6 +311,19 @@ impl<P: Place> Runner for HostRunner<'_, P> {
                 )
             })
         })
+    }
+
+    fn approved_working(&self, task_id: &str) -> bool {
+        if self.working(task_id) {
+            return true;
+        }
+        let Ok(ready) = self.0.host().ready_ref() else {
+            return true;
+        };
+        let Ok(workers) = ready.harness.workers_of(task_id) else {
+            return true;
+        };
+        workers.iter().any(|worker| self.working(&worker.task))
     }
 
     fn known(&self, task_id: &str) -> Result<bool, String> {
@@ -191,57 +361,133 @@ pub(crate) struct Scheduler {
     kept: BTreeMap<String, Kept>,
     /// The reason the file was last refused, journaled once until it changes.
     refused: Option<String>,
+    state_failure: Option<String>,
 }
 
 impl Scheduler {
     pub(crate) fn open(data_dir: PathBuf, runner: &impl Runner, now: DateTime<Utc>) -> Self {
-        let kept = match state::read(&data_dir) {
-            Ok(kept) => kept,
+        let (kept, state_failure) = match state::read(&data_dir) {
+            Ok(kept) => (kept, None),
             Err(reason) => {
                 eprintln!("[escape] {reason}");
                 runner.record(
-                    "schedules.state_reset",
+                    "schedules.state_refused",
                     json!({ "file": state::path(&data_dir).display().to_string(), "reason": reason, "at": at(now) }),
                 );
-                BTreeMap::new()
+                (BTreeMap::new(), Some(reason))
             }
         };
         let mut scheduler = Self {
             data_dir,
             kept,
             refused: None,
+            state_failure,
         };
         scheduler.settle_interrupted(runner, now);
         scheduler
     }
 
-    /// Starts the last run of the host left half done: the journal knows the task (it
-    /// started), or it does not and never will (the host died before `task.created`).
-    /// Either way the slot was handled: never started a second time under its id.
+    /// Reconcile admitted runs without starting a replacement for an uncertain one.
     fn settle_interrupted(&mut self, runner: &impl Runner, now: DateTime<Utc>) {
         let mut changed = false;
         for (id, kept) in &mut self.kept {
-            let Some(task) = kept.starting.take() else {
-                continue;
-            };
-            changed = true;
-            match runner.known(&task) {
-                Ok(true) => {
-                    kept.last_task = Some(task);
-                    kept.failures = 0;
-                }
-                known => {
-                    let mut payload = json!({
-                        "schedule": id,
-                        "slot": kept.last_slot.map(at),
-                        "taskId": task,
-                        "reason": "start_interrupted",
-                        "at": at(now),
-                    });
-                    if let Err(error) = known {
-                        payload["error"] = json!(format!("journal illisible : {error}"));
+            if let Some(task) = kept.starting.clone() {
+                let progress = runner.progress(&task);
+                let admitted = matches!(
+                    progress,
+                    Progress::Ready | Progress::Finished(_) | Progress::Failed(_)
+                ) || matches!(runner.known(&task), Ok(true));
+                if admitted {
+                    if let Err(error) = runner.record_once(
+                        "schedule.admitted",
+                        json!({"schedule": id, "taskId": task, "at": at(now)}),
+                    ) {
+                        let reason = format!("admission non journalisée : {error}");
+                        if kept.start_reason.as_deref() != Some(reason.as_str()) {
+                            kept.start_reason = Some(reason);
+                            changed = true;
+                        }
+                        continue;
                     }
-                    runner.record("schedule.skipped", payload);
+                }
+                match progress {
+                    Progress::Starting => {}
+                    Progress::Ready | Progress::Finished(_) => {
+                        if let Err(error) = runner.record_once(
+                            "schedule.started",
+                            json!({"schedule": id, "taskId": task, "at": at(now)}),
+                        ) {
+                            kept.start_reason = Some(format!("démarrage non journalisé : {error}"));
+                            changed = true;
+                            continue;
+                        }
+                        kept.starting = None;
+                        kept.start_reason = None;
+                        kept.last_task = Some(task.clone());
+                        kept.confirmed_task = Some(task.clone());
+                        kept.failures = 0;
+                        changed = true;
+                    }
+                    Progress::Failed(error) => {
+                        let failures = kept.failures.saturating_add(1);
+                        if let Err(journal_error) = runner.record_once("schedule.start_failed", json!({"schedule": id, "taskId": task, "error": error, "failures": failures, "at": at(now)})) {
+                            kept.start_reason = Some(format!("échec de démarrage non journalisé : {journal_error}"));
+                            changed = true;
+                            continue;
+                        }
+                        kept.starting = None;
+                        kept.start_reason = None;
+                        kept.failures = failures;
+                        kept.finished_task = Some(task.clone());
+                        changed = true;
+                        if kept.failures >= MAX_FAILURES {
+                            let reason = format!(
+                                "{} démarrages échoués de suite, le dernier : {error}",
+                                kept.failures
+                            );
+                            runner.record("schedule.disabled", json!({"schedule": id, "failures": kept.failures, "reason": reason, "at": at(now)}));
+                            kept.disabled = Some(reason);
+                        }
+                    }
+                    Progress::Uncertain(reason) => {
+                        if kept.start_reason.as_deref() != Some(reason.as_str()) {
+                            kept.start_reason = Some(reason.clone());
+                            changed = true;
+                            runner.record("schedule.start_uncertain", json!({"schedule": id, "taskId": task, "reason": reason, "at": at(now)}));
+                        }
+                    }
+                }
+            }
+            if kept.starting.is_none() {
+                if let Some(task) = kept
+                    .confirmed_task
+                    .as_ref()
+                    .filter(|task| kept.finished_task.as_ref() != Some(*task))
+                {
+                    match runner.progress(task) {
+                        Progress::Finished(result) => {
+                            if let Err(error) = runner.record_once("schedule.finished", json!({"schedule": id, "taskId": task, "result": result, "at": at(now)})) {
+                                kept.start_reason = Some(format!("fin non journalisée : {error}"));
+                                changed = true;
+                                continue;
+                            }
+                            kept.finished_task = Some(task.clone());
+                            kept.start_reason = None;
+                            changed = true;
+                        }
+                        Progress::Uncertain(reason)
+                            if kept.start_reason.as_deref() != Some(reason.as_str()) =>
+                        {
+                            runner.record("schedule.start_uncertain", json!({"schedule": id, "taskId": task, "reason": reason, "at": at(now)}));
+                            kept.start_reason = Some(reason);
+                            changed = true;
+                        }
+                        Progress::Ready if kept.start_reason.is_some() => {
+                            kept.start_reason = None;
+                            changed = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -261,6 +507,17 @@ impl Scheduler {
         zone: &impl rule::Zone,
         now: DateTime<Utc>,
     ) {
+        if self.state_failure.is_some() {
+            match state::read(&self.data_dir) {
+                Ok(kept) => {
+                    self.kept = kept;
+                    self.state_failure = None;
+                    runner.record("schedules.state_recovered", json!({"at": at(now)}));
+                }
+                Err(_) => return,
+            }
+        }
+        self.settle_interrupted(runner, now);
         let schedules = match file::read(&self.data_dir) {
             Ok(schedules) => {
                 self.refused = None;
@@ -283,7 +540,17 @@ impl Scheduler {
         };
         let ids: BTreeSet<&str> = schedules.iter().map(|s| s.id.as_str()).collect();
         let before = self.kept.len();
-        self.kept.retain(|id, _| ids.contains(id.as_str()));
+        // Deleting the rule must not erase an occurrence whose outcome is
+        // unknown: the same identifier may be created again after a restart.
+        self.kept.retain(|id, kept| {
+            ids.contains(id.as_str())
+                || kept.starting.is_some()
+                || kept.start_reason.is_some()
+                || kept
+                    .confirmed_task
+                    .as_ref()
+                    .is_some_and(|task| kept.finished_task.as_ref() != Some(task))
+        });
         let mut changed = self.kept.len() != before;
         for schedule in &schedules {
             let kept = self
@@ -292,10 +559,25 @@ impl Scheduler {
                 .or_insert_with(|| Kept::new("", now));
             if kept.digest != schedule.digest {
                 // A new or edited entry: no slot before now, failures forgotten.
+                // The previous run still owns this schedule until it ends.
+                let last_task = kept.last_task.take();
+                let starting = kept.starting.take();
+                let start_reason = kept.start_reason.take();
+                let confirmed_task = kept.confirmed_task.take();
+                let finished_task = kept.finished_task.take();
                 *kept = Kept::new(&schedule.digest, now);
+                kept.last_task = last_task;
+                kept.starting = starting;
+                kept.start_reason = start_reason;
+                kept.confirmed_task = confirmed_task;
+                kept.finished_task = finished_task;
                 changed = true;
             }
-            if !schedule.enabled || kept.disabled.is_some() {
+            if !schedule.enabled
+                || kept.disabled.is_some()
+                || kept.starting.is_some()
+                || kept.start_reason.is_some()
+            {
                 continue;
             }
             match rule::decide(&schedule.rule, zone, kept.anchor(), now) {
@@ -315,6 +597,15 @@ impl Scheduler {
                     changed = true;
                 }
                 rule::Decision::Fire(slot) => {
+                    if let Err(reason) = runner.check(schedule) {
+                        kept.disabled = Some(reason.clone());
+                        runner.record(
+                            "schedule.disabled",
+                            json!({"schedule": schedule.id, "reason": reason, "at": at(now)}),
+                        );
+                        changed = true;
+                        continue;
+                    }
                     // Handled, and the task named, on disk before it starts: a host that
                     // dies in the start never starts that id again ([`Self::open`]).
                     kept.last_slot = Some(slot);
@@ -322,7 +613,9 @@ impl Scheduler {
                     let marked = state::write(&self.data_dir, &self.kept);
                     let kept = self.kept.get_mut(&schedule.id).expect("kept above");
                     fire(runner, schedule, kept, slot, now, marked);
-                    kept.starting = None;
+                    if kept.last_task.as_deref() != kept.starting.as_deref() {
+                        kept.starting = None;
+                    }
                     changed = true;
                 }
             }
@@ -337,6 +630,7 @@ impl Scheduler {
                 );
             }
         }
+        self.settle_interrupted(runner, now);
     }
 }
 
@@ -364,7 +658,13 @@ fn fire(
         }
         runner.record("schedule.skipped", payload);
     };
-    if let Some(previous) = kept.last_task.as_deref().filter(|t| runner.working(t)) {
+    if let Some(previous) = kept.last_task.as_deref().filter(|t| {
+        if schedule.approval.is_some() {
+            runner.approved_working(t)
+        } else {
+            runner.working(t)
+        }
+    }) {
         skipped("previous_running", json!({ "previousTask": previous }));
         return;
     }
@@ -374,7 +674,6 @@ fn fire(
         (Ok(true), _) => {
             skipped("already_started", Value::Null);
             kept.last_task = Some(task_id.clone());
-            kept.failures = 0;
             return;
         }
         // Without its mark on disk, a start could happen twice after a restart.
@@ -390,7 +689,6 @@ fn fire(
     };
     match started {
         Ok(()) => {
-            kept.failures = 0;
             kept.last_task = Some(task_id.clone());
             runner.record(
                 "schedule.fired",
@@ -406,6 +704,12 @@ fn fire(
                     "project": schedule.project,
                 }),
             );
+            if let Err(error) = runner.record_once(
+                "schedule.admitted",
+                json!({"schedule": schedule.id, "taskId": task_id, "at": at(now)}),
+            ) {
+                kept.start_reason = Some(format!("admission non journalisée : {error}"));
+            }
         }
         Err(error) => {
             kept.failures += 1;
@@ -413,6 +717,19 @@ fn fire(
                 "start_failed",
                 json!({ "error": error, "failures": kept.failures }),
             );
+            if let Err(journal_error) = runner.record_once(
+                "schedule.start_failed",
+                json!({
+                    "schedule": schedule.id, "taskId": task_id, "error": error,
+                    "failures": kept.failures, "at": at(now)
+                }),
+            ) {
+                kept.last_task = Some(task_id.clone());
+                kept.start_reason = Some(format!(
+                    "échec de démarrage non journalisé : {journal_error}"
+                ));
+                return;
+            }
             if kept.failures >= MAX_FAILURES {
                 let reason = format!(
                     "{} démarrages échoués de suite, le dernier : {error}",

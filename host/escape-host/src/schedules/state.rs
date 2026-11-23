@@ -1,7 +1,6 @@
 //! `schedules-state.json`: what the host did with each schedule, so a restart neither
 //! fires a slot again nor forgets one. Written whole or not at all. A state that does
-//! not read is set aside and every schedule starts over from now: a run may be lost,
-//! never fired in a burst.
+//! not read is set aside and admissions stop until the state is restored or explicitly reset.
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +33,15 @@ pub(crate) struct Kept {
     /// back after a restart, it is a start the host may have died in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) starting: Option<String>,
+    /// Why a start cannot be reconciled without an operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) start_reason: Option<String>,
+    /// Last run for which a terminal result was recorded by the scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finished_task: Option<String>,
+    /// Run whose engine start was confirmed and whose outcome must be reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) confirmed_task: Option<String>,
 }
 
 impl Kept {
@@ -68,7 +76,13 @@ pub(crate) fn read(data_dir: &Path) -> Result<BTreeMap<String, Kept>, String> {
     let file = path(data_dir);
     let data = match std::fs::read(&file) {
         Ok(data) => data,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let aside = file.with_extension("json.illisible");
+            if aside.exists() {
+                return Err(format!("état des planifications à réconcilier : {} ; restaurer un état vérifié avant de reprendre", aside.display()));
+            }
+            return Ok(BTreeMap::new());
+        }
         Err(e) => return Err(set_aside(&file, &e.to_string())),
     };
     match serde_json::from_slice::<StateFile>(&data) {
@@ -89,14 +103,45 @@ pub(crate) fn peek(data_dir: &Path) -> Option<BTreeMap<String, Kept>> {
     (state.version == VERSION).then_some(state.schedules)
 }
 
+/// Read-only diagnosis for the window. Never moves or resets the state file.
+pub(crate) fn problem(data_dir: &Path) -> Option<String> {
+    let file = path(data_dir);
+    match std::fs::read(&file) {
+        Ok(data) => match serde_json::from_slice::<StateFile>(&data) {
+            Ok(state) if state.version == VERSION => None,
+            _ => Some(format!("État des planifications illisible : {}. Restaurer un état vérifié avant de reprendre.", file.display())),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let aside = file.with_extension("json.illisible");
+            aside.exists().then(|| format!("État des planifications à réconcilier : {}. Restaurer un état vérifié avant de reprendre.", aside.display()))
+        }
+        Err(error) => Some(format!("État des planifications illisible : {error}")),
+    }
+}
+
 fn set_aside(file: &Path, reason: &str) -> String {
     let aside = file.with_extension("json.illisible");
-    let moved = match std::fs::rename(file, &aside) {
-        Ok(()) => format!("mis de côté dans {}", aside.display()),
-        Err(e) => format!("non déplacé : {e}"),
+    let copied = (|| -> std::io::Result<()> {
+        let mut source = std::fs::File::open(file)?;
+        let mut target =
+            escape_platform::private_file(std::fs::OpenOptions::new().write(true).create_new(true))
+                .open(&aside)?;
+        let result = std::io::copy(&mut source, &mut target).and_then(|_| target.sync_all());
+        drop(target);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&aside);
+        }
+        result?;
+        #[cfg(unix)]
+        std::fs::File::open(file.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+        Ok(())
+    })();
+    let moved = match copied {
+        Ok(()) => format!("copié dans {}", aside.display()),
+        Err(e) => format!("copie indisponible : {e}"),
     };
     format!(
-        "{} illisible ({reason}, {moved}) : chaque planification repart de maintenant",
+        "{} illisible ({reason}, {moved}) : planifications suspendues jusqu’à réconciliation",
         file.display()
     )
 }
@@ -121,7 +166,10 @@ pub(crate) fn write(data_dir: &Path, schedules: &BTreeMap<String, Kept>) -> std:
         out.write_all(&body)?;
         out.sync_all()?;
         drop(out);
-        std::fs::rename(&partial, &file)
+        std::fs::rename(&partial, &file)?;
+        #[cfg(unix)]
+        std::fs::File::open(data_dir)?.sync_all()?;
+        Ok(())
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);

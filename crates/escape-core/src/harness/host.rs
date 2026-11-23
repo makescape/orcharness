@@ -58,6 +58,15 @@ pub(super) struct TurnHandler<'a> {
     pub secrets: CellSecrets<'a>,
     /// The end of the output that may still be the start of a value.
     pub stream: StreamMasker,
+    pub rlm: &'a mut super::rlm::Runtime,
+    pub scratch: &'a std::path::Path,
+    pub job_config: Option<escape_kernel::KernelConfig>,
+    pub query: Option<super::agents::QueryCell<'a>>,
+    pub spend: &'a mut super::budget::Spend,
+    pub coordinator: Option<&'a str>,
+    pub turn_control: &'a super::TurnControl,
+    pub messages: Option<&'a mut super::messages::ExplicitMessages>,
+    pub cell_final: Option<String>,
 }
 
 /// What a host method returns to the kernel, and what the journal keeps of
@@ -77,6 +86,103 @@ impl From<Value> for Reply {
 }
 
 impl TurnHandler<'_> {
+    fn query_request(&self, params: &Value) -> Result<super::agents::QueryRequest, String> {
+        let adapter = self
+            .query
+            .as_ref()
+            .ok_or("RLM subcalls are unavailable in this session")?;
+        if self.spend.budget().tokens.is_none() {
+            return Err("configure a token budget before making RLM subcalls".into());
+        }
+        if self.rlm.query_unmeasured {
+            return Err("an earlier RLM subcall has unknown usage".into());
+        }
+        if self.rlm.query_turn == self.turn && self.rlm.query_count >= 4 {
+            return Err("four RLM subcalls have already been attempted in this turn".into());
+        }
+        if let Some(crossing) = self.spend.exceeded() {
+            return Err(crossing.describe());
+        }
+        self.harness
+            .pool_left(self.coordinator.unwrap_or(&self.task_id))
+            .map_err(|e| e.to_string())?;
+        if sensitive_state(params, self.secrets.values()) {
+            return Err("the RLM subcall contains sensitive data".into());
+        }
+        if self.turn_control.interrupted() || self.turn_control.stopped().is_some() {
+            return Err("the task was interrupted".into());
+        }
+        let query = super::agents::QueryRequest::parse(params)?;
+        adapter.validate(&query)?;
+        Ok(query)
+    }
+
+    fn execute_query(&mut self, params: &Value) -> Result<Reply, String> {
+        let query = self.query_request(params)?;
+        if self.rlm.query_turn != self.turn {
+            self.rlm.query_turn = self.turn;
+            self.rlm.query_count = 0;
+        }
+        self.rlm.query_count += 1;
+        let id = format!("{}-rlm-{}", self.tool_id, self.rlm.query_count);
+        let mut result = self
+            .query
+            .as_ref()
+            .ok_or("RLM subcalls are unavailable")?
+            .run(
+                self.harness,
+                (&self.task_id, self.turn, &id),
+                query,
+                self.secrets.values(),
+            )
+            .map_err(|error| {
+                self.failure = Some(error);
+                "could not record the RLM subcall".to_owned()
+            })?;
+        for source in result.sources {
+            self.taint(source);
+        }
+        for (_, usage) in &mut result.usages {
+            if usage.as_ref().is_some_and(Vec::is_empty) {
+                *usage = None;
+            }
+        }
+        let measured = result.usages.iter().all(|(_, report)| report.is_some());
+        self.rlm.query_unmeasured |= !measured;
+        let ids = (&self.task_id[..], self.coordinator.unwrap_or(&self.task_id));
+        match self
+            .harness
+            .count_agents(ids, self.spend, self.turn, &id, &result.usages)
+        {
+            Ok(Some(stop)) | Err(stop) => {
+                // The result and usage must be committed before returning to the parent model.
+                self.record(
+                    "kernel.query_finished",
+                    json!({"id": id, "status": result.value["status"], "measured": measured}),
+                );
+                self.failure.get_or_insert(stop);
+                return Err("the RLM subcall exhausted or could not update the task budget".into());
+            }
+            Ok(None) => {}
+        }
+        if !self.record(
+            "kernel.query_finished",
+            json!({"id": id, "status": result.value["status"], "measured": measured}),
+        ) {
+            return Err("journal unavailable: query result not recorded".into());
+        }
+        if !result.restored_place {
+            self.failure.get_or_insert(HarnessError::Stopped(
+                "could not reacquire the parent engine place after RLM".into(),
+            ));
+            return Err("parent engine place unavailable".into());
+        }
+        Ok(Reply {
+            value: result.value,
+            journal: Some(json!({"id": id})),
+        })
+    }
+
     /// Restarts and disablings of stdio MCP servers (`mcp.restarted`, `mcp.disabled`).
     fn record_mcp_events(&mut self) {
         let events = self
@@ -180,13 +286,126 @@ impl TurnHandler<'_> {
         }
     }
 
+    fn say(&mut self, params: &Value) -> Result<Reply, String> {
+        let messages = self
+            .messages
+            .as_deref_mut()
+            .ok_or("escape.say is unavailable in this cell")?;
+        if self.turn_control.interrupted() || self.turn_control.stopped().is_some() {
+            return Err("the turn was interrupted".into());
+        }
+        let text = params["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or("escape.say requires non-empty text")?;
+        if text.len() > escape_store::transcript::MAX_TEXT {
+            return Err(format!(
+                "escape.say text exceeds {} bytes",
+                escape_store::transcript::MAX_TEXT
+            ));
+        }
+        let final_message = params["final"].as_bool().ok_or("final must be a boolean")?;
+        if final_message {
+            if self.cell_final.is_some() || messages.final_message.is_some() {
+                return Err("a final message was already sent for this candidate".into());
+            }
+            self.cell_final = Some(super::messages::masked_message(text, self.secrets.values()));
+        } else {
+            let text = super::messages::masked_message(text, self.secrets.values());
+            match self.harness.record(
+                &self.task_id,
+                Some(self.turn),
+                "engine.message",
+                json!({"text": text, "source": "escape.say", "final": false}),
+            ) {
+                Ok(event) => messages.progress.push(
+                    event.payload["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+                Err(error) => {
+                    self.failure = Some(error);
+                    return Err("journal unavailable: message not sent".into());
+                }
+            }
+        }
+        Ok(Value::Null.into())
+    }
+
     fn execute(&mut self, method: &str, params: &Value) -> Result<Reply, String> {
         match method {
+            "chat.say" => self.say(params),
             "env.info" => Ok(json!({
                 "taskId": self.task_id, "turn": self.turn,
                 "worktree": self.worktree, "sandbox": sandbox::backend(),
             })
             .into()),
+            "rlm.job_start" => {
+                if self.turn_control.interrupted() || self.turn_control.stopped().is_some() {
+                    return Err("the task was interrupted".into());
+                }
+                let config = self
+                    .job_config
+                    .as_ref()
+                    .ok_or("background jobs are unavailable")?;
+                self.rlm
+                    .jobs
+                    .start(
+                        self.harness,
+                        config,
+                        self.scratch,
+                        (&self.task_id, self.turn),
+                        self.turn_control,
+                        params,
+                    )
+                    .map(Reply::from)
+            }
+            "rlm.job_status" | "rlm.job_tail" | "rlm.job_cancel" if self.job_config.is_some() => {
+                let reply = self.rlm.jobs.operation(
+                    self.harness,
+                    &self.task_id,
+                    method,
+                    params,
+                    self.secrets.values(),
+                )?;
+                for source in reply.sources {
+                    self.taint(source);
+                }
+                Ok(Reply {
+                    value: reply.value,
+                    journal: Some(json!({"id": params["id"]})),
+                })
+            }
+            "goal.get" | "goal.complete" | "goal.block" if self.harness.goal_enabled() => self
+                .harness
+                .goal_call(
+                    &self.task_id,
+                    self.turn,
+                    self.mode.read_only(),
+                    method,
+                    params,
+                )
+                .map(Reply::from),
+            "rlm.state_save" if self.harness.rlm_state_enabled() => {
+                if !self.taint.sources().is_empty()
+                    || sensitive_state(params, self.secrets.values())
+                {
+                    return Err("saving sensitive or tainted Python data is refused".into());
+                }
+                self.rlm.state.stage(params).map(Reply::from)
+            }
+            "rlm.state_load" if self.harness.rlm_state_enabled() => {
+                let value = self.rlm.state.load_value(params)?;
+                if sensitive_state(&value, self.secrets.values()) {
+                    return Err("the saved value contains sensitive Python data".into());
+                }
+                Ok(Reply {
+                    value,
+                    journal: Some(json!({"name": params["name"]})),
+                })
+            }
+            "rlm.llm_query" => self.execute_query(params),
             "fs.write" => {
                 let path = params
                     .get("path")
@@ -270,7 +489,11 @@ fn result_taint(method: &str, value: &Value, values: &SecretValues) -> Vec<Taint
         }
     }
     // The base64 of an image is not text a secret could be read in.
-    let text = without_image_data(value);
+    let text = if method == "mcp.call" {
+        without_image_data(value)
+    } else {
+        value.clone()
+    };
     if crate::taint::value_holds_secret(&text) {
         sources.push(TaintSource::redacted("host.result", Some(method)));
     }
@@ -294,6 +517,10 @@ pub(super) fn load_skill(skills: &Skills, params: &Value) -> Result<Reply, Strin
 }
 
 impl ExecHandler for TurnHandler<'_> {
+    fn cancelled(&self) -> bool {
+        self.turn_control.stopped().is_some()
+    }
+
     fn on_output(&mut self, stream: Stream, text: &str) {
         // At once, for a host call later in this cell. A secret cut between two
         // chunks is found in the whole output, once the cell returns.
@@ -311,11 +538,20 @@ impl ExecHandler for TurnHandler<'_> {
     }
 
     fn wake_in(&self) -> Option<Duration> {
-        self.secrets.wake_in()
+        // A stop may have arrived before the kernel installed its interrupt
+        // handle. Poll it even when a silent cell produces no frames.
+        Some(
+            self.secrets
+                .wake_in()
+                .unwrap_or(Duration::from_millis(100))
+                .min(Duration::from_millis(100)),
+        )
     }
 
     fn on_wake(&mut self) {
-        self.look();
+        if self.secrets.wake_in().is_some_and(|wait| wait.is_zero()) {
+            self.look();
+        }
     }
 
     fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
@@ -336,9 +572,17 @@ impl ExecHandler for TurnHandler<'_> {
                 }
             }
         }
+        let journal_params = match method {
+            "chat.say" => {
+                json!({"final":seen["final"].as_bool(), "bytes":seen["text"].as_str().map(str::len)})
+            }
+            "rlm.state_save" | "rlm.state_load" => json!({"name": seen["name"]}),
+            "rlm.llm_query" => json!({"agent": seen["agent"], "bytes": seen.to_string().len()}),
+            _ => journal_preview(&seen),
+        };
         if !self.record(
             "host.call",
-            json!({ "method": method, "params": journal_preview(&seen) }),
+            json!({ "method": method, "params": journal_params }),
         ) {
             return Err("journal unavailable: call refused".into());
         }
@@ -366,18 +610,74 @@ impl ExecHandler for TurnHandler<'_> {
                 return Err(error);
             }
         }
+        if method == "rlm.llm_query" {
+            if let Err(error) = self.query_request(params) {
+                self.record(
+                    "host.result",
+                    json!({"method": method, "ok": false, "error": error}),
+                );
+                return Err(error);
+            }
+        }
+        if method == "chat.say" && self.messages.is_none() {
+            let error = "escape.say is unavailable in this cell";
+            self.record(
+                "host.result",
+                json!({"method": method, "ok": false, "error": error}),
+            );
+            return Err(error.into());
+        }
+        if (method.starts_with("rlm.job_") && self.job_config.is_none())
+            || (method.starts_with("rlm.state_") && !self.harness.rlm_state_enabled())
+        {
+            let error = "this RLM capability is unavailable in the current session";
+            self.record(
+                "host.result",
+                json!({"method": method, "ok": false, "error": error}),
+            );
+            return Err(error.into());
+        }
         let request = PermissionRequest {
             kind: RequestKind::HostCall,
             name: method.into(),
             input: seen,
         };
-        let authorized = self.harness.authorize(
-            &self.task_id,
-            self.turn,
-            self.mode,
-            self.taint.sources(),
-            request,
-        );
+        let authorized = if method == "rlm.llm_query" {
+            let request = PermissionRequest {
+                kind: RequestKind::Tool,
+                name: "delegate".into(),
+                input: json!({"rlm": true, "agents": [request.input]}),
+            };
+            self.harness.authorize_grouped(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                self.taint.sources(),
+                request,
+                None,
+                true,
+                false,
+            )
+        } else if method == "rlm.job_start" {
+            self.harness.authorize_grouped(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                self.taint.sources(),
+                request,
+                None,
+                false,
+                false,
+            )
+        } else {
+            self.harness.authorize(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                self.taint.sources(),
+                request,
+            )
+        };
         let decision = match authorized {
             Ok(decision) => decision,
             Err(error) => {
@@ -409,4 +709,12 @@ impl ExecHandler for TurnHandler<'_> {
         }
         result.map(|reply| reply.value)
     }
+}
+
+fn sensitive_state(value: &Value, secrets: &SecretValues) -> bool {
+    // Include object keys as well as values in the check.
+    let serialized = Value::String(value.to_string());
+    crate::taint::value_holds_secret(&serialized)
+        || !secrets.find_in_value(value).is_empty()
+        || !secrets.find_in_value(&serialized).is_empty()
 }

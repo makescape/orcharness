@@ -37,6 +37,8 @@
 //! - [`python`]: which Python runs a kernel, and escape's own environment (DEV-ESC-83)
 mod agents;
 mod apply;
+mod assembly_recovery;
+pub use assembly_recovery::assembly_recovery_needed;
 mod authorize;
 mod budget;
 mod cell;
@@ -46,10 +48,13 @@ mod declared_agents;
 mod delete;
 mod engine_restart;
 mod fs;
+mod goal;
 mod grants;
 mod host;
 mod images;
+pub mod mail;
 mod mcp_servers;
+mod messages;
 pub mod placement;
 mod places;
 #[cfg(feature = "orchestration")]
@@ -58,6 +63,8 @@ mod publish;
 mod python;
 mod rebase;
 mod resume;
+pub mod review_loop;
+mod rlm;
 mod rules;
 mod runtime;
 mod search;
@@ -66,22 +73,30 @@ mod secret_watch;
 mod secrets;
 mod sink;
 mod skills;
+pub mod systems;
 mod taint;
 mod task;
 mod trust;
 mod turn;
+pub mod worker_projects;
 mod workers;
 
-pub use agents::AgentSource;
-pub use apply::{last_applied, Applied};
-pub use budget::{cost, price, Budget, Crossing, Limit, Price, Spend, PRICES_AS_OF, WARNING_RATIO};
+pub use agents::{AgentDeadline, AgentSource};
+pub use apply::{last_applied, pending_apply, Applied};
+pub use budget::{
+    cost, price, Budget, Crossing, Limit, PoolView, Price, Spend, PRICES_AS_OF, WARNING_RATIO,
+};
 pub use checkpoints::{CheckpointRestored, Forked};
 pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus};
 pub use declared_agents::{
     user_agents_path, AgentOrigin, AgentWarning, DeclaredAgent, DeclaredAgents, Resolved, Role,
     AGENTS_LIMIT,
 };
-pub use fs::{list_beneath, read_beneath, write_attachment, write_beneath, Entry, EntryKind};
+pub use fs::{
+    list_beneath, read_beneath, write_attachment, write_attachment_new, write_beneath, Entry,
+    EntryKind,
+};
+pub use goal::{GoalAction, GoalLimits, GoalMessage, GoalSpec, GoalState, GoalStatus, GoalStep};
 pub use mcp_servers::{
     McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
     ProjectMcpServers,
@@ -89,12 +104,13 @@ pub use mcp_servers::{
 pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]
 pub use plan::{
-    recap_line, replay as replay_plans, worker_node_state, NodeState, NodeView, PlanNode, PlanView,
+    recap_line, replay as replay_plans, worker_node_state, AssemblyProposal, AssemblyRecovery,
+    NodeState, NodeView, PlanAssembly, PlanNode, PlanView, PriorPlan,
 };
 pub use publish::{GhProgram, PublishRequest, PublishTools, Published, PullRequest, SecretScan};
 pub use python::{KernelPython, PythonEnvOutcome, PythonSource};
 pub use rebase::{moves_base, task_base, unresolved_rebase, Bases, Conflicted, Rebased};
-pub use resume::{recap, restart_recap, Reopened};
+pub use resume::{recap, restart_recap, unfinished_turn, Reopened};
 pub use rules::{
     read_user, user_rules_path, Origin, RuleFile, Rules, RulesError, Skipped, UserRules,
     RULES_LIMIT,
@@ -145,9 +161,16 @@ pub struct Harness {
     /// Set once an altered Python environment is being made again: once per
     /// process, never in a loop ([`python`]).
     python_env_rebuild: AtomicBool,
+    /// Serializes mailbox ids, deduplication and read acknowledgements.
+    mail: Mutex<()>,
+    mail_notify: Mutex<Option<mail::Notify>>,
 }
 
 impl Harness {
+    pub fn plan_auto_advance_enabled(&self) -> bool {
+        cfg!(feature = "orchestration") && self.config.flags.on(crate::flags::Flag::PlanAutoAdvance)
+    }
+
     pub fn open(
         mut config: HarnessConfig,
         approver: Arc<dyn Approver>,
@@ -179,6 +202,8 @@ impl Harness {
             places,
             secrets: Mutex::default(),
             python_env_rebuild: AtomicBool::new(false),
+            mail: Mutex::default(),
+            mail_notify: Mutex::default(),
         })
     }
 
@@ -193,10 +218,10 @@ impl Harness {
 
     pub fn status(&self) -> HarnessStatus {
         HarnessStatus {
+            // Shown, not chosen: no digest of the managed environment per status.
             python: self
-                .kernel_python()
-                .ok()
-                .map(|python| python.path.display().to_string()),
+                .shown_python()
+                .map(|python| python.display().to_string()),
             sandbox: sandbox::backend(),
             data_dir: self.config.data_dir.display().to_string(),
         }
@@ -220,8 +245,38 @@ impl Harness {
         kind: &str,
         mut payload: Value,
     ) -> Result<Event, HarnessError> {
+        let report = kind == "engine.message" && self.wake_enabled();
+        let remark = kind == "review.remark";
+        if remark && crate::taint::value_holds_secret(&payload) {
+            payload["tainted"] = Value::Bool(true);
+        }
+        let mut provenance = Vec::new();
+        if report && crate::taint::value_holds_secret(&payload) {
+            provenance.push(crate::taint::TaintSource::redacted("worker", None));
+        }
         if let Some(values) = self.secret_values(task_id) {
-            values.mask_value(&mut payload);
+            let hits = values.mask_value(&mut payload);
+            if report {
+                provenance.extend(
+                    hits.iter()
+                        .map(|hit| crate::taint::TaintSource::masked("worker", None, hit)),
+                );
+            }
+            if remark && !hits.is_empty() {
+                payload["tainted"] = Value::Bool(true);
+            }
+            if kind == "mail.sent" && !hits.is_empty() {
+                payload["tainted"] = Value::Bool(true);
+                let sources = payload["sources"].as_array_mut().expect("mail sources");
+                sources.extend(hits.iter().map(|hit| {
+                    serde_json::to_value(crate::taint::TaintSource::masked("mail", None, hit))
+                        .expect("taint source serializes")
+                }));
+            }
+        }
+        if !provenance.is_empty() {
+            payload["mailSources"] =
+                serde_json::to_value(provenance).expect("taint sources serialize");
         }
         let event = self.journal.append(task_id, turn, kind, payload)?;
         self.transcripts.append(&self.journal, &event);

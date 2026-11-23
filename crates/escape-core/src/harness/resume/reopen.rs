@@ -28,6 +28,7 @@ impl Harness {
             .find(|e| e.kind == "task.created")
             .ok_or_else(|| HarnessError::Reopen(format!("{task_id} est absente du journal")))?;
         let p = &created.payload;
+        let system = self.reopen_system(task_id, p)?;
         let git_dir = p["gitDir"].as_str().filter(|v| !v.is_empty());
         if p["inPlace"].as_bool() == Some(true) && git_dir.is_none() {
             return Err(HarnessError::Reopen(
@@ -39,6 +40,16 @@ impl Harness {
                 HarnessError::Reopen(format!("task.created sans {name} pour {task_id}"))
             })
         };
+        // The project's folder (the task's own, for a task run in place), gone
+        // since: said as such before git is asked about it.
+        let project = PathBuf::from(field(if git_dir.is_some() {
+            "worktree"
+        } else {
+            "repo"
+        })?);
+        if !crate::harness::placement::exists(&project).map_err(HarnessError::Reopen)? {
+            return Err(HarnessError::FolderGone(project));
+        }
         // Opened before this check existed, a folder may hold such a repository.
         if git_dir.is_some() {
             self.check_folder(&PathBuf::from(field("worktree")?))?;
@@ -72,7 +83,8 @@ impl Harness {
             )?;
         }
         // Journaled as given to the engine: the journal says what the model was told.
-        let recap = recap(&events);
+        self.recover_rlm_jobs(task_id, &events)?;
+        let mut recap = recap(&events);
         self.record(
             task_id,
             None,
@@ -86,17 +98,31 @@ impl Harness {
             self.record(task_id, None, "task.rules_changed", rules.journal())?;
         }
         let mode = journaled_mode(&events);
+        let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         let mut task = self.build_task(worktree, scratch, task_id, python, turn, mode)?;
         task.rules = rules;
+        task.system = system;
         // What the earlier turns read stays in the recap and the worktree.
         task.taint = crate::harness::taint::Taint::journaled(&events);
         // Its budget and what it spent go on from where they were.
         task.spend = crate::harness::budget::Spend::journaled(&events);
+        task.rlm.query_unmeasured = super::super::rlm::unknown_query_usage(&events);
         // A worker stays one, so it never starts workers of its own.
         task.coordinator = super::super::workers::journaled_coordinator(p);
+        task.worker_project = super::super::worker_projects::project_id(&p["worker"]);
+        if task.worker_project.is_some() {
+            self.set_mode(&mut task, mode)?;
+        }
+        if self.pool_enabled() || self.plan_auto_advance_enabled() {
+            self.recover_pool_measurement(&task, &self.journal.task_events(task_id)?)?;
+        }
         self.guard_skills(&mut task);
         // Resolved again, against what the engine of the session last got.
         self.take_skills(&mut task, journaled_skills(&events), false)?;
+        if let Some(note) = self.recover_rlm_state(&mut task, &events)? {
+            recap.push_str("\n\n");
+            recap.push_str(&note);
+        }
         Ok(Reopened { task, recap })
     }
 }
@@ -247,7 +273,7 @@ fn journaled_rules(events: &[Event]) -> &serde_json::Value {
 }
 
 /// The last turn started with no `turn.finished`, `turn.failed` or `turn.interrupted` after it.
-pub(in crate::harness) fn unfinished_turn(events: &[Event]) -> Option<u32> {
+pub fn unfinished_turn(events: &[Event]) -> Option<u32> {
     let mut open = None;
     for event in events {
         match event.kind.as_str() {
@@ -469,6 +495,62 @@ mod tests {
         harness.close_task(task).unwrap();
         assert_eq!(std::fs::read_to_string(folder.join("c.txt")).unwrap(), "c");
         assert!(!folder.join(".git").exists());
+    }
+
+    /// The user deletes the project's folder: an open task starts no turn
+    /// there, and a closed one does not reopen, both saying what happened
+    /// rather than git's « cannot change to ». The journal stays readable.
+    #[test]
+    fn a_task_whose_folder_is_gone_says_so() {
+        if escape_sandbox::testing::backend_or_skip().is_none()
+            || escape_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            Harness::open(
+                HarnessConfig::new(dir.path().join("data")),
+                Arc::new(StaticApprover(Decision::Allow)),
+                Arc::new(NullSink),
+            )
+            .unwrap()
+        };
+        let gone = |error: HarnessError| {
+            assert!(matches!(error, HarnessError::FolderGone(_)), "{error}");
+            assert!(error.to_string().contains("n'existe plus"), "{error}");
+        };
+        let harness = open();
+
+        // In place: the folder is the task's own.
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut task = harness
+            .create_task_in_folder(&folder, "gone-folder")
+            .unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let mut engine = ScriptedEngine::from_cells(&["x = 1"]);
+        gone(
+            harness
+                .run_turn(&mut task, "First", &mut engine)
+                .unwrap_err(),
+        );
+        harness.close_task(task).unwrap();
+        gone(harness.reopen_task("gone-folder").err().unwrap());
+
+        // A worktree: its project's repository is gone, the worktree is not.
+        let repo = repo(dir.path());
+        let mut task = harness.create_task(&repo, "gone-repo", "HEAD").unwrap();
+        let mut engine = ScriptedEngine::from_cells(&["x = 1"]);
+        harness.run_turn(&mut task, "First", &mut engine).unwrap();
+        harness.close_task(task).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+        gone(harness.reopen_task("gone-repo").err().unwrap());
+        assert!(!harness
+            .journal()
+            .task_events("gone-repo")
+            .unwrap()
+            .is_empty());
     }
 
     /// The host's mapping (`providers::instance_of`), for a journal that names no instance.

@@ -7,7 +7,9 @@ use crate::workers::{
 };
 use escape_harness::engine::ScriptedEngine;
 use escape_harness::flags::Flags;
-use escape_harness::harness::{replay_plans, NodeState, WorkerSource, WorkerState};
+use escape_harness::harness::{
+    replay_plans, AssemblyRecovery, NodeState, WorkerSource, WorkerState,
+};
 use escape_harness::{Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -74,6 +76,530 @@ fn stop_all(at: &Setup, coordinator: &str) {
     for task in worker_tasks(&at.harness, coordinator) {
         at.workers.stop(&task);
     }
+}
+
+#[test]
+fn automatic_combination_uses_accepted_checkpoints_after_a_worker_changes() {
+    let Some(at) = setup_with(|config| {
+        config.flags = Flags::load(
+            &config.data_dir,
+            Some("plan.combine,plan.auto-advance"),
+            &[],
+        )
+        .unwrap();
+    }) else {
+        return;
+    };
+    let id = "auto-combine-frozen";
+    let mut task = coordinator(&at, id);
+    let mut engine = ScriptedEngine::new(vec![tool(
+        "plan",
+        "plan_tasks",
+        json!({"tasks":[
+            {"id":"a", "title":"A", "prompt":write("a.txt", "accepted\n")},
+            {"id":"b", "title":"B", "prompt":write("b.txt", "accepted b\n")},
+            {"id":"join", "title":"Join", "prompt":"x = 1", "after":["a","b"], "combine":true}
+        ]}),
+    )]);
+    at.harness.run_turn(&mut task, "Plan", &mut engine).unwrap();
+    at.harness.set_plan_paused(id, true).unwrap();
+    idle(&at, &["auto-combine-frozen-w1", "auto-combine-frozen-w2"]);
+    at.harness.advance_automatic_plans(&task).unwrap();
+    assert!(at.harness.prepare_plan_assembly(&task, "p1").is_err());
+    assert!(kinds(&at.harness, id, "plan.assembly_prepared").is_empty());
+    let accepted = kinds(&at.harness, id, "plan.node")
+        .into_iter()
+        .find(|event| event["node"] == "a" && event["state"] == "done")
+        .unwrap()["accepted"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    at.workers.stop("auto-combine-frozen-w1");
+    eventually("worker closed", || {
+        at.workers.state("auto-combine-frozen-w1") == WorkerState::Closed
+    });
+    let mut worker = at
+        .harness
+        .reopen_task("auto-combine-frozen-w1")
+        .unwrap()
+        .task;
+    let mut changed = ScriptedEngine::from_cells(&[write("a.txt", "later\n")]);
+    let later = at
+        .harness
+        .run_turn(&mut worker, "Change", &mut changed)
+        .unwrap()
+        .checkpoint
+        .commit;
+    at.harness.close_task(worker).unwrap();
+    assert_ne!(accepted, later);
+
+    // The coordinator must see the accepted result, even when plan revision is off.
+    let mut read = ScriptedEngine::new(vec![tool("read-accepted", "result", json!({"task":"a"}))]);
+    at.harness
+        .run_turn(&mut task, "Read result", &mut read)
+        .unwrap();
+    let result = answer(&at.harness, id, "read-accepted");
+    assert!(result.contains(&accepted), "{result}");
+    assert!(!result.contains(&later), "{result}");
+    assert!(result.contains("+accepted"), "{result}");
+    assert!(!result.contains("+later"), "{result}");
+
+    at.harness.set_plan_paused(id, false).unwrap();
+    at.harness.resume_automatic_plans(&task).unwrap();
+    let joins = kinds(&at.harness, id, "worker.spawned");
+    let join = joins.iter().find(|event| event["node"] == "join").unwrap();
+    let merged = join["combine"]["merged"].as_array().unwrap();
+    let a = merged.iter().find(|part| part["node"] == "a").unwrap();
+    assert_eq!(a["to"], accepted);
+    assert_ne!(a["to"], later);
+    let path = at
+        .data
+        .join("worktrees")
+        .join(join["task"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(path.join("a.txt")).unwrap(),
+        "accepted\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("b.txt")).unwrap(),
+        "accepted b\n"
+    );
+    let join_id = join["task"].as_str().unwrap();
+    let joined_base = join["combine"]["commit"].as_str().unwrap();
+    idle(&at, &[join_id]);
+    at.harness.advance_automatic_plans(&task).unwrap();
+    assert_eq!(
+        task.worktree
+            .commit_of(&format!("refs/escape/plans/{id}/{joined_base}"))
+            .unwrap(),
+        joined_base
+    );
+    let before = files(&task.worktree.path);
+    let assembly = at.harness.prepare_plan_assembly(&task, "p1").unwrap();
+    assert_eq!(assembly.inputs.len(), 3);
+    assert_eq!(assembly.inputs[0]["commit"], accepted);
+    assert_eq!(
+        crate::support::git(&at.repo, &["show", &format!("{}:a.txt", assembly.commit)]),
+        "accepted"
+    );
+    assert_eq!(
+        crate::support::git(&at.repo, &["show", &format!("{}:b.txt", assembly.commit)]),
+        "accepted b"
+    );
+    assert_eq!(
+        files(&task.worktree.path),
+        before,
+        "assembly never changes the coordinator worktree"
+    );
+    assert_eq!(
+        at.harness.prepare_plan_assembly(&task, "p1").unwrap(),
+        assembly
+    );
+    assert_eq!(kinds(&at.harness, id, "plan.assembly_prepared").len(), 1);
+    std::fs::write(task.worktree.path.join("coordinator.txt"), "local work\n").unwrap();
+    let before_proposal = files(&task.worktree.path);
+    let proposal = at.harness.propose_plan_assembly(&mut task, "p1").unwrap();
+    assert_eq!(proposal.assembly, assembly);
+    assert_eq!(files(&task.worktree.path), before_proposal);
+    assert_eq!(
+        crate::support::git(
+            &at.repo,
+            &["show", &format!("{}:coordinator.txt", proposal.candidate)]
+        ),
+        "local work"
+    );
+    assert_eq!(
+        crate::support::git(
+            &at.repo,
+            &["show", &format!("{}:a.txt", proposal.candidate)]
+        ),
+        "accepted"
+    );
+    assert!(proposal.paths.contains(&"a.txt".to_owned()));
+    std::fs::write(task.worktree.path.join("a.txt"), "different local work\n").unwrap();
+    let conflict_before = files(&task.worktree.path);
+    let conflict = at
+        .harness
+        .propose_plan_assembly(&mut task, "p1")
+        .unwrap_err();
+    assert!(conflict.to_string().contains("conflit"), "{conflict}");
+    assert_eq!(files(&task.worktree.path), conflict_before);
+    std::fs::remove_file(task.worktree.path.join("a.txt")).unwrap();
+    assert_eq!(
+        task.worktree
+            .commit_of(&format!("refs/escape/plans/{id}/{}", assembly.commit))
+            .unwrap(),
+        assembly.commit
+    );
+    at.workers.stop(join_id);
+    eventually("join closed", || {
+        at.workers.state(join_id) == WorkerState::Closed
+    });
+    crate::support::git(
+        &at.repo,
+        &["worktree", "remove", "--force", path.to_str().unwrap()],
+    );
+    crate::support::git(&at.repo, &["gc", "--prune=now"]);
+    for image in [&proposal.before, &proposal.candidate] {
+        assert_eq!(
+            task.worktree
+                .commit_of(&format!("refs/escape/plans/{id}/{image}"))
+                .unwrap(),
+            *image
+        );
+    }
+    assert_eq!(
+        at.harness.prepare_plan_assembly(&task, "p1").unwrap(),
+        assembly
+    );
+    let mut config = HarnessConfig::new(&at.data);
+    config.flags = Flags::load(&at.data, Some("plan.combine,plan.auto-advance"), &[]).unwrap();
+    let reopened = Harness::open(config, at.gate.clone(), Arc::new(Collect::default())).unwrap();
+    let reopened_task = reopened.reopen_task(id).unwrap().task;
+    assert_eq!(
+        reopened
+            .prepare_plan_assembly(&reopened_task, "p1")
+            .unwrap(),
+        assembly
+    );
+    assert_eq!(kinds(&at.harness, id, "plan.assembly_prepared").len(), 1);
+
+    // Simulate a crash after an intent: no subsequent task mutation may run.
+    let expected_ref = task.worktree.assembly_checkpoint_ref();
+    let pending = at
+        .harness
+        .journal()
+        .append(
+            id,
+            None,
+            "plan.assembly_intent",
+            json!({"proposal":proposal,"expectedRef":expected_ref}),
+        )
+        .unwrap();
+    let mut blocked = ScriptedEngine::from_cells(&[write("blocked.txt", "unexpected\n")]);
+    assert!(at
+        .harness
+        .run_turn(&mut task, "Blocked", &mut blocked)
+        .unwrap_err()
+        .to_string()
+        .contains("assemblage interrompu"));
+    assert!(at
+        .harness
+        .restore_checkpoint(&mut task, "base")
+        .unwrap_err()
+        .to_string()
+        .contains("assemblage interrompu"));
+    assert!(at
+        .harness
+        .delete_task(id)
+        .unwrap_err()
+        .to_string()
+        .contains("assemblage interrompu"));
+    assert!(at
+        .harness
+        .advance_automatic_plans(&task)
+        .unwrap_err()
+        .to_string()
+        .contains("assemblage interrompu"));
+    assert!(!task.worktree.path.join("blocked.txt").exists());
+    std::fs::write(task.worktree.path.join("a.txt"), "partial\n").unwrap();
+    assert!(at
+        .harness
+        .reconcile_plan_assembly(&mut task)
+        .unwrap_err()
+        .to_string()
+        .contains("partiel"));
+    assert_eq!(
+        std::fs::read_to_string(task.worktree.path.join("a.txt")).unwrap(),
+        "partial\n"
+    );
+    std::fs::remove_file(task.worktree.path.join("a.txt")).unwrap();
+    assert_eq!(
+        at.harness.reconcile_plan_assembly(&mut task).unwrap(),
+        AssemblyRecovery::NotStarted
+    );
+    assert!(kinds(&at.harness, id, "plan.assembly_aborted")
+        .iter()
+        .any(|event| event["intentSeq"] == pending.seq));
+    let checkpoint = at
+        .harness
+        .materialize_plan_assembly(&mut task, &proposal)
+        .unwrap();
+    assert_eq!(checkpoint.commit, proposal.candidate);
+    assert_eq!(
+        std::fs::read_to_string(task.worktree.path.join("a.txt")).unwrap(),
+        "accepted\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(task.worktree.path.join("coordinator.txt")).unwrap(),
+        "local work\n"
+    );
+    // A lost receipt after the checkpoint update is safe to reconcile twice.
+    at.harness
+        .journal()
+        .append(
+            id,
+            None,
+            "plan.assembly_intent",
+            json!({"proposal":proposal,"expectedRef":expected_ref}),
+        )
+        .unwrap();
+    assert_eq!(
+        at.harness.reconcile_plan_assembly(&mut task).unwrap(),
+        AssemblyRecovery::Completed
+    );
+    assert_eq!(
+        at.harness.reconcile_plan_assembly(&mut task).unwrap(),
+        AssemblyRecovery::NothingPending
+    );
+
+    // Missing accepted evidence must not fall back to the newer worker turn.
+    let finished = at
+        .harness
+        .journal()
+        .task_events("auto-combine-frozen-w1")
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "turn.finished" && event.payload["checkpoint"] == accepted)
+        .unwrap()
+        .seq;
+    let db = rusqlite::Connection::open(at.data.join("journal.sqlite3")).unwrap();
+    db.execute("DELETE FROM events_fts WHERE rowid = ?1", [finished])
+        .unwrap();
+    db.execute("DELETE FROM events WHERE seq = ?1", [finished])
+        .unwrap();
+    let mut read = ScriptedEngine::new(vec![tool(
+        "missing-accepted",
+        "result",
+        json!({"task":"a"}),
+    )]);
+    at.harness
+        .run_turn(&mut task, "Read damaged result", &mut read)
+        .unwrap();
+    let result = answer(&at.harness, id, "missing-accepted");
+    assert!(
+        result.contains("accepted evidence") && result.contains("missing"),
+        "{result}"
+    );
+    assert!(!result.contains("+later"), "{result}");
+    stop_all(&at, id);
+}
+
+#[test]
+fn automatic_final_assembly_keeps_worktrees_on_conflict() {
+    let Some(at) = setup_with(|config| {
+        config.flags = Flags::load(&config.data_dir, Some("plan.auto-advance"), &[]).unwrap();
+    }) else {
+        return;
+    };
+    let id = "auto-final-conflict";
+    let mut task = coordinator(&at, id);
+    let mut engine = ScriptedEngine::new(vec![tool(
+        "plan",
+        "plan_tasks",
+        json!({"tasks":[
+            {"id":"a", "title":"A", "prompt":write("same.txt", "one\n")},
+            {"id":"b", "title":"B", "prompt":write("same.txt", "two\n")}
+        ]}),
+    )]);
+    at.harness.run_turn(&mut task, "Plan", &mut engine).unwrap();
+    idle(&at, &["auto-final-conflict-w1", "auto-final-conflict-w2"]);
+    at.harness.advance_automatic_plans(&task).unwrap();
+    let paths = [
+        &task.worktree.path,
+        &at.data.join("worktrees/auto-final-conflict-w1"),
+        &at.data.join("worktrees/auto-final-conflict-w2"),
+    ];
+    let before: Vec<_> = paths.iter().map(|path| files(path)).collect();
+    assert!(at
+        .harness
+        .prepare_plan_assembly(&task, "p1")
+        .unwrap_err()
+        .to_string()
+        .contains("same.txt"));
+    assert_eq!(
+        paths.iter().map(|path| files(path)).collect::<Vec<_>>(),
+        before
+    );
+    let conflicts = kinds(&at.harness, id, "plan.assembly_conflict");
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["conflict"]["paths"][0], "same.txt");
+    assert!(kinds(&at.harness, id, "plan.assembly_prepared").is_empty());
+    stop_all(&at, id);
+    at.harness.close_task(task).unwrap();
+}
+
+#[test]
+fn sequential_automatic_plans_assemble_all_accepted_results() {
+    let Some(at) = setup_with(|config| {
+        config.flags = Flags::load(&config.data_dir, Some("plan.auto-advance"), &[]).unwrap();
+    }) else {
+        return;
+    };
+    let id = "auto-sequential-assembly";
+    let mut task = coordinator(&at, id);
+    for (node, file, worker) in [("first", "first.txt", 1), ("second", "second.txt", 2)] {
+        let mut engine = ScriptedEngine::new(vec![tool(
+            node,
+            "plan_tasks",
+            json!({"tasks":[{"id":node,"title":node,"prompt":write(file, node)}]}),
+        )]);
+        at.harness.run_turn(&mut task, "Plan", &mut engine).unwrap();
+        let worker_id = format!("{id}-w{worker}");
+        idle(&at, &[&worker_id]);
+        at.harness.advance_automatic_plans(&task).unwrap();
+        if worker == 1 {
+            std::fs::write(task.worktree.path.join("between.txt"), "between").unwrap();
+        }
+    }
+    std::fs::write(task.worktree.path.join("coordinator.txt"), "coordinator").unwrap();
+    let before = files(&task.worktree.path);
+    let proposal = at.harness.propose_plan_assembly(&mut task, "p2").unwrap();
+    assert_eq!(proposal.assembly.prior.len(), 1);
+    assert_eq!(proposal.assembly.prior[0].plan, "p1");
+    assert_eq!(proposal.assembly.prior[0].inputs[0]["node"], "first");
+    assert_eq!(proposal.assembly.inputs[0]["node"], "second");
+    assert_ne!(proposal.assembly.prior[0].base, proposal.assembly.base);
+    let mut config = HarnessConfig::new(&at.data);
+    config.flags = Flags::load(&at.data, Some("plan.auto-advance"), &[]).unwrap();
+    let reopened = Harness::open(config, at.gate.clone(), Arc::new(Collect::default())).unwrap();
+    let reopened_task = reopened.reopen_task(id).unwrap().task;
+    assert_eq!(
+        reopened
+            .prepare_plan_assembly(&reopened_task, "p2")
+            .unwrap(),
+        proposal.assembly
+    );
+    assert_eq!(files(&task.worktree.path), before);
+    for (file, expected) in [
+        ("first.txt", "first"),
+        ("second.txt", "second"),
+        ("coordinator.txt", "coordinator"),
+        ("between.txt", "between"),
+    ] {
+        assert_eq!(
+            crate::support::git(
+                &at.repo,
+                &["show", &format!("{}:{file}", proposal.candidate)]
+            ),
+            expected
+        );
+    }
+    let mut altered = proposal.clone();
+    altered.assembly.prior[0].inputs[0]["commit"] = json!("0".repeat(40));
+    assert!(at
+        .harness
+        .materialize_plan_assembly(&mut task, &altered)
+        .is_err());
+    assert_eq!(files(&task.worktree.path), before);
+    at.harness
+        .materialize_plan_assembly(&mut task, &proposal)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(task.worktree.path.join("first.txt")).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        std::fs::read_to_string(task.worktree.path.join("second.txt")).unwrap(),
+        "second"
+    );
+    stop_all(&at, id);
+    at.harness.close_task(task).unwrap();
+}
+
+#[test]
+fn sequential_automatic_plans_preserve_worktrees_on_cross_plan_conflict() {
+    let Some(at) = setup_with(|config| {
+        config.flags = Flags::load(&config.data_dir, Some("plan.auto-advance"), &[]).unwrap();
+    }) else {
+        return;
+    };
+    let id = "auto-sequential-conflict";
+    let mut task = coordinator(&at, id);
+    for (node, content, worker) in [("first", "one", 1), ("second", "two", 2)] {
+        let mut engine = ScriptedEngine::new(vec![tool(
+            node,
+            "plan_tasks",
+            json!({"tasks":[{"id":node,"title":node,"prompt":write("same.txt", content)}]}),
+        )]);
+        at.harness.run_turn(&mut task, "Plan", &mut engine).unwrap();
+        let worker_id = format!("{id}-w{worker}");
+        idle(&at, &[&worker_id]);
+        at.harness.advance_automatic_plans(&task).unwrap();
+    }
+    let paths = [
+        &task.worktree.path,
+        &at.data.join("worktrees/auto-sequential-conflict-w1"),
+        &at.data.join("worktrees/auto-sequential-conflict-w2"),
+    ];
+    let before: Vec<_> = paths.iter().map(|path| files(path)).collect();
+    let error = at.harness.prepare_plan_assembly(&task, "p2").unwrap_err();
+    assert!(error.to_string().contains("same.txt"), "{error}");
+    assert_eq!(
+        paths.iter().map(|path| files(path)).collect::<Vec<_>>(),
+        before
+    );
+    let conflicts = kinds(&at.harness, id, "plan.assembly_conflict");
+    assert_eq!(conflicts.last().unwrap()["plan"], "p2");
+    assert_eq!(
+        conflicts.last().unwrap()["conflict"]["paths"][0],
+        "same.txt"
+    );
+    stop_all(&at, id);
+    at.harness.close_task(task).unwrap();
+}
+
+#[test]
+fn sequential_plans_reuse_a_previously_materialized_checkpoint() {
+    let Some(at) = setup_with(|config| {
+        config.flags = Flags::load(&config.data_dir, Some("plan.auto-advance"), &[]).unwrap();
+    }) else {
+        return;
+    };
+    let id = "auto-sequential-materialized";
+    let mut task = coordinator(&at, id);
+    for (node, file, number) in [("first", "first.txt", 1), ("second", "second.txt", 2)] {
+        let prompt = if number == 1 {
+            write(file, node)
+        } else {
+            format!(
+                "{}|{}",
+                write("first.txt", "first and second"),
+                write(file, node)
+            )
+        };
+        let mut engine = ScriptedEngine::new(vec![tool(
+            node,
+            "plan_tasks",
+            json!({"tasks":[
+                {"id":node,"title":node,"prompt":prompt}
+            ]}),
+        )]);
+        at.harness.run_turn(&mut task, "Plan", &mut engine).unwrap();
+        let worker = format!("{id}-w{number}");
+        idle(&at, &[&worker]);
+        at.harness.advance_automatic_plans(&task).unwrap();
+        if number == 1 {
+            let first = at.harness.propose_plan_assembly(&mut task, "p1").unwrap();
+            at.harness
+                .materialize_plan_assembly(&mut task, &first)
+                .unwrap();
+        }
+    }
+    let proposal = at.harness.propose_plan_assembly(&mut task, "p2").unwrap();
+    assert_eq!(proposal.assembly.prior.len(), 1);
+    at.harness
+        .materialize_plan_assembly(&mut task, &proposal)
+        .unwrap();
+    for (file, expected) in [("first.txt", "first and second"), ("second.txt", "second")] {
+        assert_eq!(
+            std::fs::read_to_string(task.worktree.path.join(file)).unwrap(),
+            expected
+        );
+    }
+    stop_all(&at, id);
+    at.harness.close_task(task).unwrap();
 }
 
 #[test]

@@ -55,16 +55,24 @@ fn linked_git_dir(repo: &Path, path: &Path) -> Result<PathBuf, GitError> {
     })
 }
 
-/// Whether `dir` is in a repository with a commit: a worktree needs one. Any
+/// Whether `dir` is in a repository's work tree, with a commit or not. Any
 /// other refusal of git (an unsafe owner, say) is an error: such a folder must
 /// not be changed in place.
-pub fn has_commit(dir: &Path) -> Result<bool, GitError> {
+pub fn is_repository(dir: &Path) -> Result<bool, GitError> {
     match git_direct(dir, ["rev-parse", "--is-inside-work-tree"], &[]) {
-        Ok(_) => {}
+        Ok(_) => Ok(true),
         Err(GitError::Failed { stderr, .. }) if stderr.contains("not a git repository") => {
-            return Ok(false);
+            Ok(false)
         }
-        Err(error) => return Err(error),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `dir` is in a repository with a commit: a worktree needs one. Any
+/// other refusal of git is an error, as for [`is_repository`].
+pub fn has_commit(dir: &Path) -> Result<bool, GitError> {
+    if !is_repository(dir)? {
+        return Ok(false);
     }
     // `-q`: git says nothing about a HEAD without a commit, and fails aloud for the rest.
     match git_direct(dir, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], &[]) {
@@ -84,6 +92,11 @@ pub fn common_dir(repo: &Path) -> Result<PathBuf, GitError> {
         &[],
     )?;
     Ok(resolved(dir))
+}
+
+/// The actual root of the repository containing this directory.
+pub fn repository_root(repo: &Path) -> Result<PathBuf, GitError> {
+    git_direct(repo, ["rev-parse", "--show-toplevel"], &[]).map(resolved)
 }
 
 /// The branch checked out in `dir`, if any.

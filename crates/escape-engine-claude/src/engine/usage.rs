@@ -25,16 +25,41 @@ fn split(usage: &Value, model: Option<&str>) -> TokenUsage {
     }
 }
 
-/// The prompt of one API request, for the budget: its output only comes with the
-/// turn's result. `None` for a message the CLI made up (`<synthetic>`).
-pub(super) fn request_tokens(message: &Value) -> Option<TokenUsage> {
+/// The cumulative usage from an assistant frame or the stream's message_start.
+/// Claude Code can repeat the same API request across several frames.
+pub(super) fn request_tokens(message: &Value) -> Option<(&str, TokenUsage)> {
     let inner = &message["message"];
     let model = inner["model"].as_str().filter(|m| *m != "<synthetic>")?;
     let usage = inner.get("usage")?;
-    Some(TokenUsage {
-        output: 0,
-        ..split(usage, Some(model))
-    })
+    Some((inner["id"].as_str()?, split(usage, Some(model))))
+}
+
+pub(super) fn merge_stream_delta(known: &mut TokenUsage, delta: &Value) {
+    let observed = split(
+        delta,
+        known
+            .model
+            .as_deref()
+            .map(|model| model.strip_suffix(FAST_SUFFIX).unwrap_or(model)),
+    );
+    merge_request(known, &observed);
+}
+
+pub(super) fn merge_request(known: &mut TokenUsage, observed: &TokenUsage) {
+    if observed
+        .model
+        .as_deref()
+        .is_some_and(|m| m.ends_with(FAST_SUFFIX))
+    {
+        known.model.clone_from(&observed.model);
+    }
+    known.input = known.input.max(observed.input);
+    known.cache_read = known.cache_read.max(observed.cache_read);
+    known.output = known.output.max(observed.output);
+    let writes = (known.cache_write + known.cache_write_long)
+        .max(observed.cache_write + observed.cache_write_long);
+    known.cache_write = known.cache_write.max(observed.cache_write);
+    known.cache_write_long = writes - known.cache_write;
 }
 
 /// The turn's tokens once its result came: the requests seen, per model, and what
@@ -146,7 +171,7 @@ mod tests {
                 "cache_read_input_tokens": 100, "output_tokens": 3,
             }}})
         };
-        let first = request_tokens(&request("claude-opus-5-5", 10, 50)).unwrap();
+        let (_, first) = request_tokens(&request("claude-opus-5-5", 10, 50)).unwrap();
         assert_eq!(
             first,
             TokenUsage {
@@ -155,11 +180,11 @@ mod tests {
                 cache_read: 100,
                 cache_write: 50,
                 cache_write_long: 0,
-                output: 0,
+                output: 3,
             }
         );
         assert_eq!(request_tokens(&request("<synthetic>", 1, 0)), None);
-        let small = request_tokens(&request("claude-haiku-5-5", 5, 0)).unwrap();
+        let (_, small) = request_tokens(&request("claude-haiku-5-5", 5, 0)).unwrap();
         // The result counts the whole turn: its output, and writes it does not split.
         let result = json!({
             "input_tokens": 15, "cache_read_input_tokens": 200, "output_tokens": 40,
@@ -173,7 +198,7 @@ mod tests {
         assert_eq!(turn.len(), 2);
         assert_eq!(turn[1], small);
         let opus = &turn[0];
-        assert_eq!((opus.input, opus.cache_read, opus.output), (10, 100, 40));
+        assert_eq!((opus.input, opus.cache_read, opus.output), (10, 100, 37));
         assert_eq!((opus.cache_write, opus.cache_write_long), (50, 30));
         // Fast mode is billed apart.
         let fast = turn_tokens(

@@ -43,3 +43,10 @@ Not verified: a `release` build signed by Developer ID and notarized (the update
 `.github/workflows/contract-drift.yml` runs nightly (03:17 UTC) and on `workflow_dispatch`, never on push or PR: on `macos-latest` it installs the latest released Codex, Claude Code and OpenCode and runs each engine's contract tests against it through `ESCAPE_<ENGINE>` and `ESCAPE_<ENGINE>_CONTRACT_VERSION` with `ESCAPE_CONTRACT_REQUIRED=1` (`scripts-contract-drift.ts` resolves versions and writes the job summary). An engine whose latest release is its pinned version is reported and not rerun.
 A red job means that release breaks escape's contract (or could not be installed): its summary gives the pinned and latest versions, the release date and the failing tests. The pin stays; nothing is changed automatically.
 A green job is only evidence for that version on macOS: to adopt it, follow the revalidation order in [engine programs](engine-programs.md) (embedded compatibility manifest first, then the version constant and its package checksums in this repository), and rerun `contracts.yml`.
+
+For a reported regression or candidate release, run `contract-drift` manually with an exact
+`codex_version` or `claude_version` (or both). An explicit candidate is tested even if the channel
+has moved on or it is already pinned. The Claude job runs both the CLI and the bundled SDK bridge
+contracts. For a pin change, `contracts.yml` runs on the pull request and verifies that the embedded
+manifest agrees with the tested pins. The workflows provide evidence for a release and leave the pins
+and the public manifest under the normal release process.

@@ -1,5 +1,7 @@
 //! What Claude Code asks of its host: a checked session, and refusals by default.
-use super::{err, is_ours, mcp_reply, ClaudeEngine, TOOL_ID, TOOL_NAME};
+use super::{
+    err, is_ours, mcp_reply, ClaudeEngine, ClaudePermissionMode, PendingCall, TOOL_ID, TOOL_NAME,
+};
 use crate::{Mode, MCP_SERVER};
 use escape_core::engine::{Capabilities, EngineError, EngineStep};
 use serde_json::{json, Value};
@@ -83,7 +85,11 @@ impl ClaudeEngine {
                 if let Value::String(raw) = &input {
                     input = serde_json::from_str(raw).unwrap_or(Value::Null);
                 }
-                self.pending_call = Some((id, rpc_id));
+                self.prompt_accepted = true;
+                self.pending_call = Some(PendingCall::Tool {
+                    request_id: id,
+                    rpc_id,
+                });
                 self.steps.push_back(EngineStep::UseTool {
                     id: call_id,
                     name,
@@ -98,12 +104,46 @@ impl ClaudeEngine {
                     )
                     .map_err(err)?;
             }
-            // In plan mode Claude Code asks before each tool. Ours are read-only there.
             Some("can_use_tool")
-                if self.plan
+                if self.config.mode == Mode::Escape
+                    && self.permission_mode == ClaudePermissionMode::Auto
                     && request["tool_name"]
                         .as_str()
-                        .is_some_and(|tool| is_ours(self.config.capabilities, tool)) =>
+                        .is_some_and(|name| is_ours(self.config.capabilities, name))
+                    && request["input"].is_object()
+                    && request["tool_use_id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty()) =>
+            {
+                let tool_use_id = request["tool_use_id"].as_str().unwrap().to_owned();
+                let name = request["tool_name"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("mcp__kernel__");
+                let input = request["input"].clone();
+                self.prompt_accepted = true;
+                self.pending_call = Some(PendingCall::Permission {
+                    request_id: id,
+                    tool_use_id: tool_use_id.clone(),
+                    input: input.clone(),
+                });
+                self.steps.push_back(EngineStep::ToolPermission {
+                    id: tool_use_id,
+                    name: name.to_owned(),
+                    input,
+                });
+            }
+            // The other modes enforce their permissions when the kernel call arrives.
+            Some("can_use_tool")
+                if self.config.mode == Mode::Escape
+                    && self.permission_mode != ClaudePermissionMode::Auto
+                    && request["tool_name"].as_str().is_some_and(|tool| {
+                        is_ours(self.config.capabilities, tool)
+                            && (tool == TOOL_ID
+                                || self.permission_mode == ClaudePermissionMode::Plan
+                                || self.config.sdk_bridge.is_some())
+                    })
+                    && request["input"].is_object() =>
             {
                 process
                     .respond(
@@ -161,6 +201,12 @@ mod tests {
         agents: false,
         workers: false,
         combine: false,
+        plan_revision: false,
+        mail: false,
+        review_loop: false,
+        cross_project: false,
+        schedule_proposals: false,
+        ask: false,
         agent_engines: &[],
         service: false,
     };
@@ -214,9 +260,9 @@ mod tests {
         assert!(check_tools(&init(all), delegates).is_err());
         assert_eq!(
             allowed_tools(workers),
-            "mcp__kernel__run_code,mcp__kernel__delegate,mcp__kernel__spawn_task,mcp__kernel__plan_tasks,mcp__kernel__wait,mcp__kernel__result"
+            "mcp__kernel__delegate,mcp__kernel__spawn_task,mcp__kernel__plan_tasks,mcp__kernel__wait,mcp__kernel__result"
         );
-        assert_eq!(allowed_tools(NONE), TOOL_ID);
+        assert!(allowed_tools(NONE).is_empty());
     }
 
     #[test]

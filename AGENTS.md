@@ -4,6 +4,8 @@ This repository owns the standalone Rust execution harness, machine host, RPC co
 Read `docs/agents/architecture.md` and the relevant topic documentation before changing behavior.
 Use Bun for TypeScript. Keep code, comments and documentation in English; user-visible messages are French.
 Use isolated kernels for agent execution. Preserve permission, journal and platform guarantees.
+An orchestration package is declarative, bound by digest and trusted per project. It can only narrow
+permissions, and revocation stops bound execution. See `docs/agents/orchestration-systems.md`.
 Never modify a consumer application to make this workspace compile or pass its tests.
 Do not commit or push unless requested. Keep unrelated changes intact.
 

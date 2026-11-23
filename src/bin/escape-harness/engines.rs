@@ -95,6 +95,9 @@ fn capabilities(
     task: Option<&Task>,
 ) -> Result<Capabilities, String> {
     let mut capabilities = Capabilities::from_flags(&options.flags()?);
+    capabilities.ask = cfg!(feature = "orchestration")
+        && capabilities.mail
+        && task.is_some_and(|t| t.coordinator().is_some());
     capabilities.mcp = !options.mcp.is_empty() || task.is_some_and(Task::has_mcp);
     if sandbox::backend() == Some(sandbox::CONTAINER) {
         capabilities.container = Some(options.cell_timeout().as_secs());
@@ -200,6 +203,9 @@ pub fn connect_engine_with(
         config.rules = rules;
         config.capabilities = capabilities(options, kind, task)?;
         config.sandbox = options.engine_sandbox(cwd)?;
+        config.refusal_fallback = options
+            .flags()?
+            .on(escape_core::flags::Flag::ClaudeRefusalFallback);
         if config.mode == claude::Mode::Escape
             && options.flags()?.on(escape_core::flags::Flag::ClaudeSdk)
         {

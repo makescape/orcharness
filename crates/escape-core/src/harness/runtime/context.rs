@@ -197,14 +197,22 @@ pub(super) fn checkpoint(events: &[Event]) -> String {
 
 /// Include completed tool pairs together; an unfinished action stays a notice.
 pub(super) fn project(events: &[Event], after: i64) -> String {
+    project_range(events, after, i64::MAX)
+}
+
+/// Resolve references and tool pairs against the complete journal before selecting
+/// rows for a compaction range. Mail can precede the first retained turn.
+pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String {
     let mut rows = Vec::new();
-    for event in events.iter().filter(|e| e.seq > after) {
+    for event in events.iter().filter(|e| e.seq > after && e.seq < before) {
         let p = &event.payload;
         let row = match event.kind.as_str() {
             "task.created" if p["forkedFrom"].is_object() => Some(
                 json!({"seq":event.seq,"kind":"inherited_checkpoint","detail":p["forkedFrom"]}),
             ),
-            "turn.started" => Some(json!({"seq":event.seq,"role":"user","text":p["consigne"]})),
+            "turn.started" => Some(
+                json!({"seq":event.seq,"role":"user","text":if p["mail"].is_array() { json!(crate::harness::mail::historical_request(events, event)) } else { p["consigne"].clone() }}),
+            ),
             "engine.message" => Some(json!({"seq":event.seq,"role":"assistant","text":p["text"]})),
             "tool.requested" => {
                 let matches = |r: &&Event| {
@@ -246,23 +254,24 @@ pub(super) fn context_usage(events: &[Event]) -> Option<(u64, u64)> {
     events
         .iter()
         .rev()
-        .find_map(|e| {
-            let p = &e.payload;
-            match e.kind.as_str() {
-                "engine.claude.context" => Some((
-                    p["usedTokens"]
-                        .as_u64()
-                        .or_else(|| p["totalTokens"].as_u64())?,
-                    p["maxTokens"].as_u64()?,
-                )),
-                "engine.codex.usage" => Some((
-                    p.pointer("/tokenUsage/last/totalTokens")?.as_u64()?,
-                    p.pointer("/tokenUsage/modelContextWindow")?.as_u64()?,
-                )),
-                _ => None,
-            }
-        })
-        .filter(|(_, max)| *max > 0)
+        .find_map(|e| context_measurement(e.kind.strip_prefix("engine.")?, &e.payload))
+}
+
+fn context_measurement(kind: &str, p: &serde_json::Value) -> Option<(u64, u64)> {
+    let (used, max) = match kind {
+        "claude.context" => (
+            p["usedTokens"]
+                .as_u64()
+                .or_else(|| p["totalTokens"].as_u64())?,
+            p["maxTokens"].as_u64()?,
+        ),
+        "codex.usage" => (
+            p.pointer("/tokenUsage/last/totalTokens")?.as_u64()?,
+            p.pointer("/tokenUsage/modelContextWindow")?.as_u64()?,
+        ),
+        _ => return None,
+    };
+    (max > 0).then_some((used, max))
 }
 
 #[cfg(test)]
@@ -357,5 +366,87 @@ mod tests {
             },
         )
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod mail_history_tests {
+    use super::*;
+    #[test]
+    fn mail_compaction_resolves_mail_before_selecting_the_earliest_retained_turn() {
+        let event = |seq, turn, kind: &str, payload| Event {
+            seq,
+            ts_ms: 0,
+            task_id: "t".into(),
+            turn,
+            kind: kind.into(),
+            payload,
+        };
+        let events = vec![
+            event(
+                1,
+                Some(1),
+                "turn.started",
+                json!({"consigne":"Old request"}),
+            ),
+            event(2, Some(1), "turn.finished", json!({})),
+            event(
+                3,
+                None,
+                "mail.sent",
+                json!({"id":"m-c-1","from":"c","to":"t","kind":"message","text":"Earliest retained mail"}),
+            ),
+            event(
+                4,
+                Some(2),
+                "turn.started",
+                json!({"consigne":"Retained request","mail":["m-c-1"]}),
+            ),
+            event(5, Some(2), "turn.finished", json!({})),
+            event(
+                6,
+                Some(3),
+                "turn.started",
+                json!({"consigne":"Latest request"}),
+            ),
+            event(7, Some(3), "turn.finished", json!({})),
+        ];
+        let older = project_range(&events, 0, 4);
+        let recent = project(&events, 3);
+        assert!(older.contains("Old request"));
+        assert!(!older.contains("Earliest retained mail"));
+        assert!(recent.contains("Earliest retained mail"), "{recent}");
+        assert!(recent.contains("m-c-1 from c") && recent.contains("Retained request"));
+        assert!(!recent.contains("Old request"));
+    }
+
+    #[test]
+    fn mail_portable_context_keeps_processed_mail_with_provenance() {
+        for (kind, heading) in [
+            ("message", "Messages from your coordinator"),
+            ("finished", "Workers that finished"),
+        ] {
+            let event = |seq, kind: &str, payload| Event {
+                seq,
+                ts_ms: 0,
+                task_id: "t".into(),
+                turn: Some(1),
+                kind: kind.into(),
+                payload,
+            };
+            let mut events = vec![
+                event(
+                    1,
+                    "mail.sent",
+                    json!({"id":"m-c-1","to":"t","from":"c","kind":kind,"text":"Important mail"}),
+                ),
+                event(2, "turn.started", json!({"consigne":"","mail":["m-c-1"]})),
+            ];
+            assert!(!project(&events, 0).contains("Important mail"));
+            events.push(event(3, "turn.finished", json!({})));
+            let context = checkpoint(&events);
+            assert!(context.contains(heading), "{context}");
+            assert!(context.contains("Important mail") && context.contains("m-c-1 from c"));
+        }
     }
 }

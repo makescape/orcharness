@@ -38,9 +38,11 @@ use std::time::Duration;
 /// written before the 07/11/2026 name it `escape` (`mcp__escape__run_code`).
 pub const MCP_SERVER: &str = "kernel";
 
-/// The Claude Code version validated by the contract test (`tests/contract.rs`):
-/// preferred when installed and offered to install, never required. Bump it after
-/// that test passes.
+/// The Claude Code version validated by the contract test (`tests/contract.rs`) in CI,
+/// which installs this one; the test itself checks whatever version is installed.
+/// The contract tests prefer it when the native installer kept it; escape itself
+/// runs the machine's current version and offers to install the latest, so this
+/// one is never required. Bump it after that test passes.
 pub const CLAUDE_VERSION: &str = "2.1.319";
 
 /// The model-free suites that validate an installed Claude Code (`tests/contract.rs`,
@@ -62,6 +64,7 @@ pub static CONTRACT: escape_core::compat::validation::Contract =
             escape_core::contract_source!("src/engine/events.rs"),
             escape_core::contract_source!("src/engine/mcp.rs"),
             escape_core::contract_source!("src/engine/mod.rs"),
+            escape_core::contract_source!("src/engine/tests.rs"),
             escape_core::contract_source!("src/engine/usage.rs"),
             escape_core::contract_source!("src/lib.rs"),
             escape_core::contract_source!("src/stream.rs"),
@@ -195,6 +198,14 @@ pub struct ClaudeConfig {
     pub refusal_fallback: bool,
     /// Startup handshake and auth commands.
     pub request_timeout: Duration,
+    /// Longest silence of Claude Code while escape waits for the model (escape mode only,
+    /// where every tool runs in the harness): past it, the request is taken for stalled,
+    /// interrupted, and the turn continues. On Terminal-Bench (22/11/2026) 27 silences of 7
+    /// to 20 minutes produced almost nothing (the next request's input grew by 62 to 1163
+    /// tokens): the API stream had stalled, which Claude Code resumes only after its own
+    /// watchdog. No long silence of the whole run produced more than 9,400 tokens, so no
+    /// genuine thinking lasted near 6 minutes.
+    pub stall_timeout: Duration,
     /// Flag `engine.sandbox`: Claude Code itself runs under Seatbelt (escape
     /// mode only; native mode starts its own Bash sandbox, which cannot be nested).
     pub sandbox: Option<EngineSandbox>,
@@ -380,6 +391,7 @@ impl ClaudeConfig {
             fast: false,
             refusal_fallback: false,
             request_timeout: Duration::from_secs(30),
+            stall_timeout: Duration::from_secs(6 * 60),
             sandbox: None,
             prompt_cache_ttl: None,
             secret_env: Default::default(),
@@ -568,9 +580,11 @@ impl ClaudeConfig {
                     .arg("--setting-sources=")
                     .arg("--safe-mode")
                     .args(["--permission-mode", "default"])
-                    .args(["--permission-prompt-tool", "stdio"])
-                    .arg("--allowedTools")
-                    .arg(engine::allowed_tools(self.capabilities));
+                    .args(["--permission-prompt-tool", "stdio"]);
+                let allowed = engine::allowed_tools(self.capabilities);
+                if !allowed.is_empty() {
+                    command.args(["--allowedTools", &allowed]);
+                }
             }
             Mode::Native | Mode::Bypass => {
                 if self.mode == Mode::Bypass {
@@ -790,11 +804,15 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let ttl = command
-            .get_envs()
-            .find(|(key, _)| *key == "CLAUDE_CODE_PROMPT_CACHE_TTL")
-            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
-        (args, ttl)
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env("CLAUDE_STREAM_IDLE_TIMEOUT_MS"), None);
+        assert_eq!(env("CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS"), None);
+        (args, env("CLAUDE_CODE_PROMPT_CACHE_TTL"))
     }
 
     /// The CLI's login runs on Claude Code's default configuration, with the same

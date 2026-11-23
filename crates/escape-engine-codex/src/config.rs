@@ -1,6 +1,7 @@
 //! How escape runs `codex app-server`: mode, disabled features, command, login, connection.
 
 use crate::auth;
+use crate::catalog::SEND_MESSAGE_TO_USER_ASYNC;
 use crate::client::{AppServer, ClientError};
 use crate::release::{
     choose_program, default_program, prefer_installed, version_from_user_agent, CODEX_VERSION,
@@ -37,6 +38,7 @@ pub const DISABLED_FEATURES: &[&str] = &[
     "skill_search",
     "skill_mcp_dependency_install",
     "goals",
+    SEND_MESSAGE_TO_USER_ASYNC,
 ];
 // `code_mode_host` stays on: Codex 0.164 models call every tool, `run_code`
 // included, from code run in `codex-code-mode-host`; without it the dynamic
@@ -406,7 +408,17 @@ impl CodexConfig {
 
     /// Same as `connect`, plus the Codex version announced by `initialize`.
     pub fn connect_versioned(&self) -> Result<(AppServer, Option<String>), ClientError> {
+        self.connect_versioned_until(None)
+    }
+
+    pub(crate) fn connect_versioned_until(
+        &self,
+        deadline: Option<escape_core::harness::AgentDeadline>,
+    ) -> Result<(AppServer, Option<String>), ClientError> {
         let mut server = AppServer::spawn(self.command().map_err(ClientError::Setup)?)?;
+        if let Some(deadline) = deadline {
+            server.set_deadline(deadline)?;
+        }
         let version = self.initialize(&mut server)?;
         if let Some(login) = self.cli_login() {
             auth::borrow_cli_login(&mut server, &login)?;

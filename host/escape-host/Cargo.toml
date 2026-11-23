@@ -50,7 +50,7 @@ sha2.workspace = true
 tar.workspace = true
 zip.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tempfile.workspace = true
 getrandom = "0.3"
 tokio = { version = "1", features = ["rt", "time", "macros"] }
@@ -62,3 +62,6 @@ libc.workspace = true
 # that `ps` would show. Already in the tree through rustls-platform-verifier, same version.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3.7", default-features = false }
+
+[dev-dependencies]
+rusqlite.workspace = true

@@ -32,24 +32,23 @@ pub fn user_skills_path() -> Option<PathBuf> {
 }
 
 /// Whether `path`, `a/b` relative to the task's folder, is in a skill folder of any
-/// folder: `.agents/skills/…` or `.claude/skills/…`, at any depth. Case is ignored on
-/// Windows, whose file system does.
+/// folder: `.agents/skills/…` or `.claude/skills/…`, at any depth. Case is ignored
+/// conservatively on every platform, whose directories may treat names as aliases.
 pub fn is_skill_path(path: &str) -> bool {
-    let fold = |name: &str| match cfg!(windows) {
-        true => name.to_lowercase(),
-        false => name.to_owned(),
-    };
     let names: Vec<String> = Path::new(path)
         .components()
         .filter_map(|c| match c {
-            Component::Normal(name) => Some(fold(&name.to_string_lossy())),
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
             _ => None,
         })
         .collect();
     names.windows(2).any(|pair| {
-        SKILL_DIRS
-            .iter()
-            .any(|dir| dir.split_once('/') == Some((pair[0].as_str(), pair[1].as_str())))
+        SKILL_DIRS.iter().any(|dir| {
+            dir.split_once('/').is_some_and(|(root, skills)| {
+                crate::permissions::protected_component_eq(&pair[0], root)
+                    && crate::permissions::protected_component_eq(&pair[1], skills)
+            })
+        })
     })
 }
 
@@ -93,7 +92,11 @@ impl Harness {
     fn resolve_skills(&self, task: &Task) -> Result<Skills, HarnessError> {
         let trusted = self.trusted_declarations(task)?;
         let user = self.config.user_skills.as_deref();
-        Ok(Skills::resolve(&task.worktree.path, &trusted, user))
+        let skills = Skills::resolve(&task.worktree.path, &trusted, user);
+        match task.system.as_ref().filter(|_| task.system_ready) {
+            Some(system) => skills.with_system(system).map_err(HarnessError::System),
+            None => Ok(skills),
+        }
     }
 
     /// Resolves the skills of `task` again; journaled (`skills.loaded`) when they are not
@@ -152,7 +155,8 @@ mod tests {
         ] {
             assert!(!is_skill_path(path), "{path}");
         }
-        assert_eq!(is_skill_path(".CLAUDE/Skills/x"), cfg!(windows));
+        assert!(is_skill_path(".CLAUDE/Skills/x"));
+        assert!(is_skill_path(".agentſ/ſkillſ/x"));
     }
 
     #[test]

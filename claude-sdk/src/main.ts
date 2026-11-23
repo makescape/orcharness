@@ -1,12 +1,12 @@
-import { createInterface } from 'node:readline'
 import { query, createSdkMcpServer, tool, type Query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
-import { argumentsFor, InputQueue, message, SDK_VERSION, toolDefinition, VERSION, type Message } from './protocol'
+import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, VERSION, type Message } from './protocol'
 
 const args = argumentsFor(process.argv.slice(2))
 const input = new InputQueue<SDKUserMessage>()
 let session: Query | undefined
+let permissionMode: 'default' | 'plan' | 'auto' = 'default'
 let serial = 0
 let closing = false
 const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
@@ -14,22 +14,26 @@ function send(value: unknown) { process.stdout.write(JSON.stringify(value) + '\n
 function reply(id: unknown, value: unknown) {
   send({ type: 'control_response', response: { subtype: 'success', request_id: id, response: value } })
 }
-function request(method: string, params = {}): Promise<unknown> {
+function request(makeRequest: (id: string) => Record<string, unknown>): Promise<unknown> {
   const id = `sdk-${++serial}`
   const response = new Promise((resolve, reject) => { pending.set(id, { resolve, reject }) })
-  send({ type: 'control_request', request_id: id, request: { subtype: 'mcp_message', server_name: 'kernel',
-    message: { jsonrpc: '2.0', id, method, params } } })
+  send({ type: 'control_request', request_id: id, request: makeRequest(id) })
   return response
+}
+async function mcpRequest(method: string, params = {}) {
+  const response = await request(id => ({ subtype: 'mcp_message', server_name: 'kernel',
+    message: { jsonrpc: '2.0', id, method, params } }))
+  return z.object({ mcp_response: z.unknown() }).parse(response).mcp_response
 }
 async function initialize() {
   if (session) throw new Error('SDK bridge already initialized')
-  const response = z.object({ result: z.object({ tools: z.array(toolDefinition) }) }).parse(await request('tools/list'))
+  const response = z.object({ result: z.object({ tools: z.array(toolDefinition) }) }).parse(await mcpRequest('tools/list'))
   const tools = response.result.tools.map(definition => {
     const schema = z.fromJSONSchema(definition.inputSchema)
     if (!(schema instanceof z.ZodObject)) throw new Error(`Object schema required: ${definition.name}`)
     return tool(definition.name, definition.description, schema.shape, async arguments_ => {
       const result = z.object({ result: z.object({ content: z.array(z.unknown()), isError: z.boolean().optional() }) })
-        .parse(await request('tools/call', { name: definition.name, arguments: arguments_ }))
+        .parse(await mcpRequest('tools/call', { name: definition.name, arguments: arguments_ }))
       // The SDK validates MCP content. Do not coerce or discard image blocks here.
       return CallToolResultSchema.parse(result.result)
     })
@@ -39,18 +43,32 @@ async function initialize() {
     cwd: process.cwd(),
     env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
       ENABLE_TOOL_SEARCH: 'false', CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' },
-    tools: [], allowedTools: tools.map(t => `mcp__kernel__${t.name}`),
+    tools: [],
+    allowedTools: tools.filter(t => t.name !== 'run_code').map(t => `mcp__kernel__${t.name}`),
+    permissionMode,
     mcpServers: { kernel: createSdkMcpServer({ name: 'kernel', version: '1', tools }) },
     strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.persistent ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },
     includePartialMessages: true, persistSession: args.persistent,
     resume: args.values.get('--escape-sdk-resume'),
     sessionId: args.values.get('--escape-sdk-session'),
     model: args.values.get('--model'),
+    // A display flag alone preserves Claude Code's configured thinking mode.
     extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },
     systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
-    canUseTool: async (name, input) => tools.some(t => name === `mcp__kernel__${t.name}`)
-      ? { behavior: 'allow', updatedInput: input }
-      : { behavior: 'deny', message: 'Only the host kernel tools are available.' },
+    canUseTool: async (name, input, { toolUseID, signal }) => {
+      if (!tools.some(t => name === `mcp__kernel__${t.name}`))
+        return { behavior: 'deny', message: 'Only the host kernel tools are available.' }
+      if (signal.aborted) return { behavior: 'deny', message: 'The permission request was cancelled.' }
+      if (permissionMode === 'auto') {
+        const response = z.discriminatedUnion('behavior', [
+          z.object({ behavior: z.literal('allow'), toolUseID: z.literal(toolUseID) }),
+          z.object({ behavior: z.literal('deny'), toolUseID: z.literal(toolUseID), message: z.string() }),
+        ]).parse(await request(() => ({ subtype: 'can_use_tool', tool_name: name, input, tool_use_id: toolUseID })))
+        if (signal.aborted) return { behavior: 'deny', message: 'The permission request was cancelled.' }
+        if (response.behavior === 'deny') return response
+      }
+      return { behavior: 'allow', updatedInput: input, toolUseID }
+    },
     stderr: text => process.stderr.write(text),
   } })
   const current = session
@@ -71,9 +89,13 @@ async function control(frame: Message) {
     if (!session) throw new Error('SDK bridge not initialized')
     switch (req.subtype) {
       case 'set_model': await session.setModel(z.string().parse(req.model)); result = {}; break
-      case 'set_permission_mode':
-        if (req.mode !== 'default' && req.mode !== 'plan') throw new Error('Unsupported permission mode')
-        await session.setPermissionMode(req.mode); result = {}; break
+      case 'set_permission_mode': {
+        const mode = z.enum(['default', 'plan', 'auto']).parse(req.mode)
+        await session.setPermissionMode(mode)
+        permissionMode = mode
+        result = {}
+        break
+      }
       case 'apply_flag_settings':
         await session.applyFlagSettings(z.record(z.string(), z.unknown()).parse(req.settings)); result = {}; break
       case 'get_context_usage': result = await session.getContextUsage({ detail: 'summary' }); break
@@ -97,23 +119,24 @@ function fatal(error: unknown) {
   close(); process.exitCode = 1
   reader.close()
 }
-const reader = createInterface({ input: process.stdin, crlfDelay: Infinity })
+const reader = frameReader(process.stdin, 64 * 1024 * 1024)
 reader.on('line', line => {
   try {
-    if (Buffer.byteLength(line) > 64 * 1024 * 1024) throw new Error('SDK bridge frame too large')
     const frame = message.parse(JSON.parse(line))
     if (frame.type === 'control_response') {
       const response = z.object({ request_id: z.string(), subtype: z.string(), response: z.unknown().optional(), error: z.string().optional() }).parse(frame.response)
       const handler = pending.get(response.request_id)
       if (!handler) throw new Error('SDK response without a pending request')
       pending.delete(response.request_id)
-      if (response.subtype === 'success') handler.resolve(z.object({ mcp_response: z.unknown() }).parse(response.response).mcp_response)
+      if (response.subtype === 'success') handler.resolve(response.response)
       else handler.reject(new Error(response.error ?? 'Host request failed'))
     } else if (frame.type === 'shutdown') {
       close(); reader.close()
     } else if (frame.type === 'user') {
       const user = z.object({ role: z.literal('user'), content: z.string() }).parse(frame.message)
-      input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '' })
+      const uuid = z.custom<NonNullable<SDKUserMessage['uuid']>>(value => z.uuid().safeParse(value).success)
+        .optional().parse(frame.uuid)
+      input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '', uuid })
     } else if (frame.type === 'control_request') {
       void control(frame).catch(error => {
         send({ type: 'control_response', response: { subtype: 'error', request_id: frame.request_id,
@@ -122,6 +145,7 @@ reader.on('line', line => {
     } else throw new Error(`Unsupported SDK frame: ${frame.type}`)
   } catch (error) { fatal(error) }
 })
+reader.on('error', fatal)
 reader.on('close', close)
 process.on('SIGTERM', () => { close(); process.exit(0) })
 process.on('SIGINT', () => { close(); process.exit(0) })

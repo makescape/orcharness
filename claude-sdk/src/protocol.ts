@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { z } from 'zod'
 import packageJson from '../package.json'
 
@@ -54,4 +55,36 @@ export class InputQueue<T> implements AsyncIterable<T> {
       this.wake = undefined
     }
   }
+}
+
+/** Frames of the host, one JSON document per `\n`-ended line. Not `node:readline`: it also ends a line
+ * on U+2028 and U+2029, which JSON allows raw inside a string, and a tool output holding one cut a
+ * frame in two (Terminal-Bench, live-database-cutover, 20/11/2026). Bytes are split before decoding,
+ * so a character split across two chunks stays whole. */
+export function frameReader(input: NodeJS.ReadableStream, limit: number) {
+  const events = new EventEmitter()
+  let pending: Buffer[] = []
+  let size = 0
+  let closed = false
+  const finish = () => { if (!closed) { closed = true; input.removeListener('data', onData); events.emit('close') } }
+  const onData = (chunk: Buffer | string) => {
+    let bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+    let end: number
+    while (!closed && (end = bytes.indexOf(0x0a)) >= 0) {
+      const line = Buffer.concat([...pending, bytes.subarray(0, end)]).toString('utf8')
+      pending = []; size = 0
+      bytes = bytes.subarray(end + 1)
+      events.emit('line', line.endsWith('\r') ? line.slice(0, -1) : line)
+    }
+    if (closed) return
+    size += bytes.length
+    if (size > limit) { events.emit('error', new Error('SDK bridge frame too large')); return finish() }
+    if (bytes.length) pending.push(bytes)
+  }
+  input.on('data', onData)
+  input.on('end', () => {
+    if (!closed && size > 0) events.emit('line', Buffer.concat(pending).toString('utf8'))
+    finish()
+  })
+  return Object.assign(events, { close: finish })
 }

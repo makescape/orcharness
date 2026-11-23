@@ -7,8 +7,8 @@ mod reopen;
 
 pub(super) use recap::fork_recap;
 pub use recap::{recap, restart_recap};
-pub use reopen::Reopened;
-pub(super) use reopen::{journaled_account, journaled_instance, journaled_mode, unfinished_turn};
+pub(super) use reopen::{journaled_account, journaled_instance, journaled_mode};
+pub use reopen::{unfinished_turn, Reopened};
 
 #[cfg(test)]
 mod tests {

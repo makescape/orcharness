@@ -5,11 +5,15 @@ mod bench;
 mod budget;
 mod checkpoints;
 mod declared_agents;
+mod explicit_messages;
+mod goal;
 mod image_taint;
 mod images;
 mod journal;
 mod kernel;
 mod kernel_limits;
+#[cfg(feature = "orchestration")]
+mod mail;
 mod modes_agents;
 mod permissions;
 #[cfg(feature = "orchestration")]
@@ -18,6 +22,7 @@ mod plan_combine;
 mod plans;
 mod publish_rebase;
 mod python_env;
+mod rlm;
 mod rules;
 #[cfg(feature = "orchestration")]
 mod runtime;
@@ -25,7 +30,12 @@ mod search_mcp;
 mod secret_values;
 mod secret_written;
 mod skills;
+mod sub_agent_limit;
 mod support;
+#[cfg(feature = "orchestration")]
+mod systems;
 mod taint;
+#[cfg(feature = "orchestration")]
+mod worker_projects;
 #[cfg(feature = "orchestration")]
 mod workers;

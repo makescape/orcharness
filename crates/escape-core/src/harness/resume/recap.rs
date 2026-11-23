@@ -29,6 +29,8 @@ pub(crate) fn text<'a>(payload: &'a Value, key: &str) -> &'a str {
 struct PastTurn {
     n: u32,
     request: String,
+    mail: String,
+    messaging: String,
     answer: Option<String>,
     failure: Option<String>,
     /// `turn.finished`, `turn.failed` or `turn.interrupted` was written.
@@ -40,7 +42,17 @@ struct PastTurn {
 impl PastTurn {
     fn render(&self) -> String {
         let n = self.n;
-        let mut part = format!("Turn {n} request:\n{}\n", self.request);
+        let mut part = format!("Turn {n} request:\n");
+        if !self.mail.is_empty() {
+            part.push_str(&format!("{}\n\n", self.mail));
+        }
+        part.push_str(&format!("{}\n", self.request));
+        if !self.messaging.is_empty() {
+            part.push_str(&format!(
+                "Messaging tool results in turn {n} (agent content):\n{}\n",
+                self.messaging
+            ));
+        }
         if let Some(answer) = &self.answer {
             part.push_str(&format!("Your last message in turn {n}:\n{answer}\n"));
         }
@@ -56,16 +68,46 @@ impl PastTurn {
     }
 }
 
+fn fit_latest_turn(turn: &mut PastTurn, budget: usize) -> String {
+    // The latest human instruction has priority over agent content.
+    // Shrink optional fields before ever considering an older turn.
+    for field in 0..4 {
+        let excess = (turn.render().chars().count() + 1).saturating_sub(budget);
+        if excess == 0 {
+            break;
+        }
+        let value = match field {
+            0 => &mut turn.mail,
+            1 => match turn.answer.as_mut() {
+                Some(value) => value,
+                None => continue,
+            },
+            2 => &mut turn.messaging,
+            _ => match turn.failure.as_mut() {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        let keep = value.chars().count().saturating_sub(excess);
+        *value = if keep < 4 {
+            String::new()
+        } else {
+            capped(value, keep - 4)
+        };
+    }
+    turn.render()
+}
+
 /// The files changed, as many as fit in `FILES_MAX_CHARS`, then how many are left out.
-fn files_line(list: &[String]) -> String {
+fn files_line(list: &[String], size: impl Fn(&str) -> usize) -> String {
     let mut shown = 0;
     let mut used = 0;
     for path in list {
         // ", " between two paths.
-        if used + path.len() + 2 > FILES_MAX_CHARS {
+        if used + size(path) + 2 > FILES_MAX_CHARS {
             break;
         }
-        used += path.len() + 2;
+        used += size(path) + 2;
         shown += 1;
     }
     let mut line = format!(
@@ -189,6 +231,18 @@ pub fn fork_recap(events: &[Event], source: &str, at: &str) -> String {
 }
 
 fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
+    // Preserve the legacy selection for sessions that never used messaging.
+    // Messaging histories use characters for every share of the recap budget.
+    let messaging = events
+        .iter()
+        .any(|e| matches!(e.kind.as_str(), "mail.sent" | "mail.read" | "mail.done"));
+    let size = |text: &str| {
+        if messaging {
+            text.chars().count()
+        } else {
+            text.len()
+        }
+    };
     let mut past: Vec<Part> = Vec::new();
     let mut changes = None;
     for event in events {
@@ -200,11 +254,31 @@ fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
             "turn.started" => past.push(Part::Turn(PastTurn {
                 n: event.turn.unwrap_or(0),
                 request: capped(text(&event.payload, "consigne"), PART_MAX_CHARS),
+                mail: capped(
+                    &crate::harness::mail::historical_mail(events, event),
+                    PART_MAX_CHARS,
+                ),
+                messaging: String::new(),
                 answer: None,
                 failure: None,
                 ended: false,
                 interrupted: false,
             })),
+            "tool.result" => {
+                // Only results with a durable messaging receipt enter the standard
+                // recap. Other tool output keeps the legacy recap unchanged.
+                if let Some(turn) = current {
+                    if let Some(result) =
+                        crate::harness::mail::historical_tool_result(events, event)
+                    {
+                        if !turn.messaging.is_empty() {
+                            turn.messaging.push('\n');
+                        }
+                        turn.messaging.push_str(&result);
+                        turn.messaging = capped(&turn.messaging, PART_MAX_CHARS);
+                    }
+                }
+            }
             "engine.message" => {
                 if let Some(turn) = current {
                     turn.answer = Some(capped(text(&event.payload, "text"), PART_MAX_CHARS));
@@ -240,26 +314,32 @@ fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
             _ => {}
         }
     }
-    let turns: Vec<String> = past.iter().map(Part::render).collect();
 
     let files = match changes {
-        Some(list) if !list.is_empty() => files_line(&list),
+        Some(list) if !list.is_empty() => files_line(&list, size),
         Some(_) => "No file differs from the task base.".to_owned(),
         None => "No checkpoint was recorded.".to_owned(),
     };
     // Newest turns first when the budget is short; shown back in order.
     // The slack covers the "left out" line and the blank lines between parts.
-    let before_len = before.map_or(0, |b| b.len() + 1);
+    let before_len = before.map_or(0, |b| size(b) + 1);
     let mut budget =
-        RECAP_MAX_CHARS.saturating_sub(head.len() + before_len + files.len() + OMITTED_SLACK);
-    let mut kept: Vec<&String> = Vec::new();
-    for part in turns.iter().rev() {
+        RECAP_MAX_CHARS.saturating_sub(size(head) + before_len + size(&files) + OMITTED_SLACK);
+    let count = past.len();
+    let mut kept: Vec<String> = Vec::new();
+    for part in past.iter_mut().rev() {
+        let mut rendered = part.render();
+        if messaging && kept.is_empty() && size(&rendered) + 1 > budget {
+            if let Part::Turn(turn) = part {
+                rendered = fit_latest_turn(turn, budget);
+            }
+        }
         // Each part ends with a line break of its own.
-        if part.len() + 1 > budget {
+        if size(&rendered) + 1 > budget {
             break;
         }
-        budget -= part.len() + 1;
-        kept.push(part);
+        budget -= size(&rendered) + 1;
+        kept.push(rendered);
     }
     kept.reverse();
     let mut out = format!("{head}\n\n");
@@ -267,14 +347,14 @@ fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
         out.push_str(before);
         out.push('\n');
     }
-    if kept.len() < turns.len() {
+    if kept.len() < count {
         out.push_str(&format!(
             "({} earlier turn(s) left out.)\n\n",
-            turns.len() - kept.len()
+            count - kept.len()
         ));
     }
     for part in kept {
-        out.push_str(part);
+        out.push_str(&part);
         out.push('\n');
     }
     out.push_str(&files);
@@ -286,6 +366,253 @@ mod tests {
     use super::*;
     use crate::harness::resume::tests::event;
     use serde_json::json;
+
+    #[test]
+    fn recaps_without_messaging_preserve_legacy_unicode_selection() {
+        let events: Vec<_> = (1..=3)
+            .map(|n| {
+                event(
+                    n.into(),
+                    Some(n),
+                    "turn.started",
+                    json!({"consigne":"文".repeat(2000)}),
+                )
+            })
+            .collect();
+        let text = recap(&events);
+        assert!(text.contains("Turn 3 request"));
+        assert!(!text.contains("Turn 2 request"));
+        assert!(text.contains("2 earlier turn(s) left out"));
+    }
+
+    #[test]
+    fn cjk_mail_request_and_answer_keep_the_latest_human_instruction() {
+        let mut sent = event(
+            1,
+            None,
+            "mail.sent",
+            json!({
+                "id":"m-c-1", "from":"c", "kind":"message", "text":"信".repeat(3000)
+            }),
+        );
+        let started = event(
+            2,
+            Some(1),
+            "turn.started",
+            json!({
+                "consigne":format!("保留人类指令abc{}", "请".repeat(3000)), "mail":["m-c-1"]
+            }),
+        );
+        sent.payload["to"] = json!(started.task_id);
+        let events = vec![
+            sent,
+            started,
+            event(
+                3,
+                Some(1),
+                "engine.message",
+                json!({"text":"a".repeat(2000)}),
+            ),
+            event(4, Some(1), "turn.finished", json!({})),
+        ];
+        let latest = PastTurn {
+            n: 1,
+            request: capped(text(&events[1].payload, "consigne"), PART_MAX_CHARS),
+            mail: capped(
+                &crate::harness::mail::historical_mail(&events, &events[1]),
+                PART_MAX_CHARS,
+            ),
+            messaging: String::new(),
+            answer: Some("a".repeat(2000)),
+            failure: None,
+            ended: true,
+            interrupted: false,
+        };
+        assert_eq!(latest.render().len(), 13_871);
+        // The old mixed character/byte accounting made this latest turn alone
+        // exceed 12,000 bytes (the review's 13,871-byte reproduction).
+        for text in [
+            recap(&events),
+            restart_recap(&events),
+            fork_recap(&events, "s", "b"),
+        ] {
+            assert!(text.len() > RECAP_MAX_CHARS);
+            assert!(text.chars().count() <= RECAP_MAX_CHARS);
+            assert!(text.contains("保留人类指令"));
+            assert!(text.contains("Messages from your coordinator"));
+            assert!(text.contains(&"a".repeat(2000)));
+        }
+    }
+
+    #[test]
+    fn oversized_latest_turn_trims_agent_content_before_the_human_instruction() {
+        let mut turn = PastTurn {
+            n: 1,
+            request: "保留人类指令".repeat(200),
+            mail: "信".repeat(2000),
+            messaging: "问题".repeat(1000),
+            answer: Some("答".repeat(2000)),
+            failure: Some("错".repeat(2000)),
+            ended: true,
+            interrupted: false,
+        };
+        let budget = 4500;
+        let instruction = turn.request.clone();
+        let rendered = fit_latest_turn(&mut turn, budget);
+        assert!(rendered.chars().count() < budget);
+        assert!(rendered.contains(&instruction));
+        assert!(turn.mail.is_empty());
+        assert!(turn.answer.as_deref().unwrap().is_empty());
+
+        // Exercise selection too: fork history and changed paths leave less room
+        // than the latest turn, so dropping that whole turn would lose the request.
+        let mut sent = event(
+            2,
+            None,
+            "mail.sent",
+            json!({
+                "id":"m-c-1", "from":"c", "kind":"message", "text":"信".repeat(2000)
+            }),
+        );
+        let started = event(
+            3,
+            Some(1),
+            "turn.started",
+            json!({"consigne":instruction,"mail":["m-c-1"]}),
+        );
+        sent.payload["to"] = json!(started.task_id);
+        let events = vec![
+            event(
+                1,
+                None,
+                "task.created",
+                json!({"forkedFrom":{"recap":"旧".repeat(4000)}}),
+            ),
+            sent,
+            started,
+            event(
+                4,
+                Some(1),
+                "tool.requested",
+                json!({"toolId":"t","name":"wait"}),
+            ),
+            event(
+                5,
+                Some(1),
+                "tool.result",
+                json!({"toolId":"t","output":"问题".repeat(1000)}),
+            ),
+            event(6, Some(1), "mail.read", json!({"ids":["q-w-1"]})),
+            event(
+                7,
+                Some(1),
+                "engine.message",
+                json!({"text":"答".repeat(2000)}),
+            ),
+            event(
+                8,
+                Some(1),
+                "turn.failed",
+                json!({"error":"错".repeat(2000)}),
+            ),
+            event(
+                9,
+                Some(1),
+                "checkpoint.created",
+                json!({"changes":[{"status":"M","path":"文".repeat(2900)}]}),
+            ),
+        ];
+        for text in [recap(&events), restart_recap(&events)] {
+            assert!(text.chars().count() <= RECAP_MAX_CHARS);
+            assert!(
+                text.contains(&instruction),
+                "latest human instruction was dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn acknowledged_questions_and_answers_survive_a_standard_recap() {
+        for name in ["wait", "ask_coordinator"] {
+            let events = vec![
+                event(1, Some(1), "turn.started", json!({"consigne":"Continue"})),
+                event(
+                    2,
+                    Some(1),
+                    "tool.requested",
+                    json!({"toolId":"t", "name":name}),
+                ),
+                event(
+                    3,
+                    Some(1),
+                    "tool.result",
+                    json!({"toolId":"t", "output":"Which format? JSON."}),
+                ),
+                event(
+                    4,
+                    Some(1),
+                    if name == "wait" {
+                        "mail.read"
+                    } else {
+                        "mail.done"
+                    },
+                    json!({"ids":["q-w-1"]}),
+                ),
+                event(5, Some(1), "turn.failed", json!({"error":"engine crashed"})),
+            ];
+            for text in [
+                recap(&events),
+                restart_recap(&events),
+                fork_recap(&events, "s", "b"),
+            ] {
+                assert!(text.contains("Which format? JSON."), "{text}");
+                assert!(text.contains(name), "{text}");
+            }
+            assert!(
+                !restart_recap(&events[..3]).contains("Which format?"),
+                "unacknowledged tool results keep legacy recap behavior"
+            );
+        }
+    }
+
+    #[test]
+    fn mail_and_human_consigne_have_independent_recap_budgets() {
+        let mut sent = event(
+            1,
+            None,
+            "mail.sent",
+            json!({
+                "id":"m-c-1", "from":"c", "kind":"message", "text":"Mail ".repeat(2000)
+            }),
+        );
+        let started = event(
+            2,
+            Some(1),
+            "turn.started",
+            json!({
+                "consigne":"Preserve the human instruction: été".repeat(100), "mail":["m-c-1"]
+            }),
+        );
+        sent.payload["to"] = json!(started.task_id);
+        let events = vec![sent, started, event(3, Some(1), "turn.finished", json!({}))];
+        for text in [
+            recap(&events),
+            restart_recap(&events),
+            fork_recap(&events, "source", "base"),
+        ] {
+            assert!(text.contains("Messages from your coordinator"), "{text}");
+            assert!(
+                text.contains("Preserve the human instruction: été"),
+                "{text}"
+            );
+            assert_eq!(
+                text.matches("[…]").count(),
+                2,
+                "each part is capped separately"
+            );
+            assert!(text.chars().count() < RECAP_MAX_CHARS);
+        }
+    }
 
     #[test]
     fn the_recap_keeps_each_request_its_last_answer_and_the_files() {

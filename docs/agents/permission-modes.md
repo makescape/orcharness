@@ -2,6 +2,12 @@
 
 ## Permission modes
 
+Protected path matching is conservative about case and Unicode aliases on every platform. A write using another
+case or an equivalent Unicode spelling receives the same card or refusal even when that particular directory is
+case-sensitive. This avoids a bypass on filesystems such as ext4, where case sensitivity can vary by directory,
+including for paths that do not yet exist. Linux and Windows use Unicode normalization and case folding; macOS uses
+Core Foundation's nonliteral case-insensitive comparison. The host still refuses links during the actual write.
+
 A session has a mode, chosen at creation and changeable later: `PermissionMode` (`escape-core/src/permissions.rs`),
 journaled in `task.created` then `task.mode_changed`, and read on resume. **Plan** (`plan`): read-only kernel
 (`read_only`, the worktree changes from `writable` to `readable` in the profile), `tool:run_code` without a card and

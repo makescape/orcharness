@@ -34,6 +34,17 @@ impl HarnessHost {
                 api::StatusView {
                     runtime_protocol: 1,
                     review_protocol: REVIEW_PROTOCOL,
+                    idempotency_protocol: Some(1),
+                    plan_control_protocol: cfg!(feature = "orchestration").then_some(1),
+                    systems_protocol: (cfg!(feature = "orchestration")
+                        && ready.flags.on(Flag::OrchestrationSystems))
+                    .then_some(1),
+                    pool_protocol: ready.harness.pool_enabled().then_some(1),
+                    worker_review_protocol: ready.harness.review_loop_enabled().then_some(1),
+                    worker_projects_protocol: (cfg!(feature = "orchestration")
+                        && ready.flags.on(Flag::CrossProjectWorkers))
+                    .then_some(1),
+                    goal_protocol: ready.harness.goal_enabled().then_some(1),
                     rpc_protocol: escape_rpc::PROTOCOL_VERSION,
                     available: true,
                     reason: None,
@@ -49,6 +60,13 @@ impl HarnessHost {
             Err(reason) => api::StatusView {
                 runtime_protocol: 1,
                 review_protocol: REVIEW_PROTOCOL,
+                idempotency_protocol: None,
+                plan_control_protocol: None,
+                systems_protocol: None,
+                pool_protocol: None,
+                worker_review_protocol: None,
+                worker_projects_protocol: None,
+                goal_protocol: None,
                 rpc_protocol: escape_rpc::PROTOCOL_VERSION,
                 available: false,
                 reason: Some(reason),
@@ -70,9 +88,18 @@ impl HarnessHost {
     }
 
     /// Refuses early what the task would refuse at its start.
+    /// A folder that is gone is an answer, not an error: the app offers another
+    /// one. Starting there is refused all the same (`workspace::placement`).
     pub fn folder_kind(&self, folder: &Path) -> Result<workspace::FolderInfo, String> {
         let ready = self.ready_ref()?;
-        let kind = workspace::placement(&ready.data_dir, folder)?;
+        if !workspace::exists(folder)? {
+            return Ok(workspace::FolderInfo {
+                kind: workspace::Placement::Folder,
+                branch: None,
+                reason: Some(workspace::FolderReason::Missing),
+            });
+        }
+        let (kind, reason) = workspace::placement_and_reason(&ready.data_dir, folder)?;
         let branch = if kind == workspace::Placement::Folder {
             ready
                 .harness
@@ -83,7 +110,11 @@ impl HarnessHost {
         } else {
             workspace::current_branch(folder)?
         };
-        Ok(workspace::FolderInfo { kind, branch })
+        Ok(workspace::FolderInfo {
+            kind,
+            branch,
+            reason,
+        })
     }
 
     /// Tasks with a Python process running now, not merely open.
@@ -113,10 +144,14 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         ready.hub.subscribe(channel);
         let tasks = self.sessions()?.values().map(Session::view).collect();
-        Ok(api::Snapshot {
-            tasks,
-            cards: ready.approver.waiting(),
-        })
+        let mut cards = ready.approver.waiting();
+        cards.extend(
+            ready
+                .harness
+                .pending_plan_revision_cards()
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(api::Snapshot { tasks, cards })
     }
 
     /// The models `engine` offers now, in its own order.

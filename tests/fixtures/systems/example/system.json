@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "example",
+  "version": "1.0.0",
+  "name": "Example orchestration",
+  "orchestrator": "orchestrator.md",
+  "agents": ["implementation"],
+  "skills": ["mission-review"],
+  "delegation": {
+    "agents": ["implementation"],
+    "maxWorkers": 2,
+    "maxRunning": 1
+  },
+  "maxMode": "ask",
+  "wake": false,
+  "requires": ["orchestration.mail"]
+}

@@ -5,6 +5,7 @@ use super::declared_agents::DeclaredAgents;
 use super::python::KernelPython;
 use super::rules::{self, Rules, UserRules};
 use super::skills::Skills;
+use super::systems::BoundSystem;
 use super::workers::WorkerSource;
 use super::{Harness, HarnessError};
 use crate::flags::Flag;
@@ -128,6 +129,7 @@ pub(super) struct Start {
     pub forked_from: Option<Value>,
     /// For a worker: its coordinator, title and engine.
     pub worker: Option<Value>,
+    pub system: Option<BoundSystem>,
 }
 
 impl Start {
@@ -137,6 +139,7 @@ impl Start {
             identity,
             forked_from: None,
             worker: None,
+            system: None,
         }
     }
 }
@@ -170,6 +173,11 @@ impl TurnControl {
         *self.stop.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.to_owned());
     }
 
+    /// Whether a linked worker admission must remain stopped.
+    pub fn blocks_admission(&self) -> bool {
+        self.interrupted() || self.stopped().is_some()
+    }
+
     pub(super) fn interrupted(&self) -> bool {
         self.interrupted.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -192,6 +200,7 @@ pub struct Task {
     pub worktree: Worktree,
     pub(super) scratch: PathBuf,
     pub(super) kernel: KernelSupervisor,
+    pub(super) rlm: super::rlm::Runtime,
     pub(super) turn: u32,
     pub(super) mode: PermissionMode,
     /// For the engine, with its next consigne: what changed since the last turn.
@@ -216,6 +225,9 @@ pub struct Task {
     pub(super) workers: Option<Arc<dyn WorkerSource>>,
     /// The task that started this one as a worker, from its `task.created`.
     pub(super) coordinator: Option<String>,
+    pub(super) worker_project: Option<String>,
+    pub(super) system: Option<BoundSystem>,
+    pub(super) system_ready: bool,
     /// The project rules as the engine last got them.
     pub(super) rules: Rules,
     /// Whether the user said « not now » to the project's declarations in this session.
@@ -236,15 +248,47 @@ pub struct Task {
     pub(super) secrets: super::secrets::SecretFiles,
     /// What the engine is told of the kernel's Python (DEV-ESC-83), from the one chosen.
     pub(super) python_note: Option<String>,
+    /// Set by [`Harness::goal_next`]: the next turn is the goal's, and `turn.started` says so.
+    pub(super) goal_turn: Option<Value>,
 }
 
+/// What the model is told of background commands (`kernel.jobs`).
+const JOBS_NOTE: &str = "Run builds, test suites, servers and any program that may take more than a few seconds \
+with `escape.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
+rights of this kernel. It returns a handle at once; `handle.wait(timeout)` blocks the cell until the command ends \
+(the cell's own time limit still applies), `handle.status()`, `handle.tail(lines=50)`, `handle.output()` and \
+`handle.cancel()` work at any time, and `escape.job(id)` finds a handle again. When a command ends you are told with \
+the next tool result, or at the next turn, which starts by itself when the session is idle: end your turn instead of \
+waiting with `sleep`. Up to 8 commands run at once, each up to `timeout` seconds (`None`: 24 h). Each command has its \
+own scratch directory in `ESCAPE_JOB_SCRATCH`.";
+
 impl Task {
+    /// The next turn is not the goal's after all (a human turn went first).
+    pub fn clear_goal_turn(&mut self) {
+        self.goal_turn = None;
+    }
+
     pub fn turn(&self) -> u32 {
         self.turn
     }
 
+    pub fn system_binding(&self) -> Option<&super::systems::SystemBinding> {
+        self.system.as_ref().map(|system| &system.binding)
+    }
+
+    pub fn system_schedule_drafts(&self) -> Option<&str> {
+        if !self.system_ready {
+            return None;
+        }
+        self.system.as_ref()?.schedule_drafts()
+    }
+
     pub fn mode(&self) -> PermissionMode {
         self.mode
+    }
+
+    pub fn is_cross_project_worker(&self) -> bool {
+        self.worker_project.is_some()
     }
 
     /// The project rules, for the instructions of an engine in escape mode: every
@@ -287,13 +331,51 @@ impl Task {
         let agents = self.declared_agents.block();
         let kernel = Confinement::current().map(|c| self.mode.kernel_note(c));
         let python = self.python_note.as_deref();
+        let helpers = &self.kernel.config.helpers;
         Self::context(&[
             kernel,
             python,
+            helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
+            helpers.iter().any(|helper| helper == "rlm").then_some("You can use top-level `await`. Keep large data in Python, and call `escape.llm_query(prompt, context=selected_data, agent=None)` to analyze selected data in a read-only sub-agent when a supported engine and token budget are available. Its result stays in Python until returned or printed."),
+            helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
+            helpers.iter().any(|helper| helper == "rlm_state").then_some("Use `escape.state.save(name, value)` for explicit JSON data saved on a successful checkpoint; reload with `escape.state.load(name)`."),
+            helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `escape.goal.get()` returns it (or `None`); `escape.goal.complete(summary)` claims it done, `escape.goal.block(reason)` says only the user can lift what stops it."),
+            self.system
+                .as_ref()
+                .filter(|_| self.system_ready && self.coordinator.is_none())
+                .and_then(BoundSystem::instructions),
+            self.system
+                .as_ref()
+                .filter(|_| self.system_ready)
+                .and_then(BoundSystem::rules),
             self.rules.block(),
             self.skills.block(),
             agents,
         ])
+    }
+
+    pub fn schedule_draft_context(&self) -> Option<String> {
+        let drafts: serde_json::Value =
+            serde_json::from_str(self.system_schedule_drafts()?).ok()?;
+        let drafts = drafts["schedules"].as_object()?;
+        let ids: Vec<_> = drafts
+            .keys()
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 40
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+            .take(32)
+            .map(String::as_str)
+            .collect();
+        (!ids.is_empty()).then(|| {
+            format!(
+                "Trusted system schedule draft IDs for propose_schedule: {}.",
+                ids.join(", ")
+            )
+        })
     }
 
     /// The same for a sub-agent, which cannot delegate and runs the same Python in a
@@ -425,7 +507,7 @@ impl Harness {
         account: Option<&str>,
     ) -> Result<Task, HarnessError> {
         let identity = Identity::account(account);
-        self.create_in_worktree(repo, task_id, (base, None), mode, identity, None)
+        self.create_in_worktree(repo, task_id, (base, None), Start::new(mode, identity))
     }
 
     /// [`Self::create_task_with`], with the provider instance journaled beside the account.
@@ -437,7 +519,23 @@ impl Harness {
         mode: PermissionMode,
         identity: Identity,
     ) -> Result<Task, HarnessError> {
-        self.create_in_worktree(repo, task_id, (base, None), mode, identity, None)
+        self.create_task_with_system(repo, task_id, base, mode, identity, None)
+    }
+
+    pub fn create_task_with_system(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        base: &str,
+        mode: PermissionMode,
+        identity: Identity,
+        system: Option<BoundSystem>,
+    ) -> Result<Task, HarnessError> {
+        let start = Start {
+            system,
+            ..Start::new(mode, identity)
+        };
+        self.create_in_worktree(repo, task_id, (base, None), start)
     }
 
     /// `worker`: what `task.created` keeps of a worker (its coordinator, title, engine).
@@ -448,9 +546,7 @@ impl Harness {
         repo: &Path,
         task_id: &str,
         (base, checkout): (&str, Option<&str>),
-        mode: PermissionMode,
-        identity: Identity,
-        worker: Option<Value>,
+        start: Start,
     ) -> Result<Task, HarnessError> {
         let python = self.preflight(task_id)?;
         let user = self.user_rules()?;
@@ -462,10 +558,6 @@ impl Harness {
         // The folder the session was opened on, inside the repository: its rules count too.
         let dir = rules::relative_dir(&worktree.repo, repo);
         let rules = (dir.as_str(), user);
-        let start = Start {
-            worker,
-            ..Start::new(mode, identity)
-        };
         self.start_task(worktree, scratch, task_id, python, None, start, rules)
     }
 
@@ -523,12 +615,27 @@ impl Harness {
         mode: PermissionMode,
         identity: Identity,
     ) -> Result<Task, HarnessError> {
+        self.create_folder_with_system(dir, task_id, mode, identity, None)
+    }
+
+    pub fn create_folder_with_system(
+        &self,
+        dir: &Path,
+        task_id: &str,
+        mode: PermissionMode,
+        identity: Identity,
+        system: Option<BoundSystem>,
+    ) -> Result<Task, HarnessError> {
         let python = self.preflight(task_id)?;
         let user = self.user_rules()?;
         if !self.journal.task_events(task_id)?.is_empty() {
             return Err(HarnessError::TaskExists(task_id.into()));
         }
-        self.start_in_folder(dir, task_id, python, user, Start::new(mode, identity))
+        let start = Start {
+            system,
+            ..Start::new(mode, identity)
+        };
+        self.start_in_folder(dir, task_id, python, user, start)
     }
 
     /// [`Self::create_task_in_folder_with`] once the task id is free.
@@ -646,11 +753,22 @@ impl Harness {
             mode,
             identity: Identity { account, instance },
             forked_from,
-            worker,
+            mut worker,
+            system,
         }: Start,
         // The folder of the session under the task's, and the user's rules read before.
         (dir, user): (&str, Option<UserRules>),
     ) -> Result<Task, HarnessError> {
+        let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
+        if system.is_some() && sandbox::host_reason().is_some() {
+            return Err(HarnessError::System(
+                "Ce système nécessite une machine disposant d’un isolement".into(),
+            ));
+        }
+        if let (Some(system), Some(worker)) = (&system, &mut worker) {
+            worker["system"] = json!(system.binding);
+            worker["systemMaxMode"] = json!(mode);
+        }
         let rules = Rules::read(&worktree.path, dir, user.as_ref());
         // A worktree task: the git dir no session in place may reach (`check_folder`).
         let in_place = worktree.repo == worktree.path;
@@ -668,6 +786,14 @@ impl Harness {
                 "mcpServers": self.config.mcp_servers.iter().map(escape_mcp::ServerSpec::journal).collect::<Vec<_>>(),
                 "rules": rules.journal(), "worker": worker, "python": python.journal(),
         });
+        if let Some(system) = &system {
+            if worker.is_none() {
+                created["system"] = json!(system.binding);
+                if let Some(ceiling) = system.inherited_mode {
+                    created["systemMaxMode"] = json!(ceiling);
+                }
+            }
+        }
         // A fork says where it comes from (`task.forked` on the other side).
         if let Some(origin) = forked_from {
             created["forkedFrom"] = origin;
@@ -681,7 +807,9 @@ impl Harness {
         task.coordinator = worker
             .as_ref()
             .and_then(super::workers::journaled_coordinator_of);
+        task.worker_project = worker.as_ref().and_then(super::worker_projects::project_id);
         task.rules = rules;
+        task.system = system;
         if !self.config.budget.is_empty() {
             self.set_budget(&mut task, self.config.budget.clone())?;
         }
@@ -693,9 +821,28 @@ impl Harness {
     /// Between two turns. A kernel changing side of the sandbox restarts and loses
     /// its Python state; earlier answers no longer hold, as with a new policy.
     pub fn set_mode(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
+        self.check_task_system(task)?;
+        let mode = self.worker_project_mode(task, self.system_mode(task, mode)?)?;
+        #[cfg(feature = "orchestration")]
+        if self.plan_auto_advance_enabled()
+            && task.workers.is_some()
+            && mode != task.mode
+            && mode.narrowest(task.mode) == mode
+        {
+            let id = task.id.clone();
+            return self.with_plan_lock(&id, || self.set_mode_locked(task, mode));
+        }
+        self.set_mode_locked(task, mode)
+    }
+
+    fn set_mode_locked(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
+        self.check_task_system(task)?;
+        let mode = self.worker_project_mode(task, self.system_mode(task, mode)?)?;
         if mode == task.mode {
             return Ok(());
         }
+        #[cfg(feature = "orchestration")]
+        let narrowed = mode.narrowest(task.mode) == mode;
         let restarted =
             mode.sandboxed() != task.mode.sandboxed() || mode.read_only() != task.mode.read_only();
         let mut note = mode.change_note(Confinement::current());
@@ -703,6 +850,7 @@ impl Harness {
             note.push_str(
                 " The kernel restarted: variables and imports of earlier cells are gone.",
             );
+            self.stop_rlm_jobs(task)?;
         }
         self.record(
             &task.id,
@@ -718,6 +866,16 @@ impl Harness {
         self.grants().forget(&task.id);
         task.mode = mode;
         task.note = Some(note);
+        #[cfg(feature = "orchestration")]
+        if narrowed && self.plan_auto_advance_enabled() {
+            if let Some(source) = &task.workers {
+                self.stop_workers(
+                    &task.id,
+                    source.as_ref(),
+                    "les permissions du coordinateur ont été réduites",
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -752,6 +910,22 @@ impl Harness {
             shared: env.dir.clone(),
             own: scratch.join("python-env"),
         });
+        let mut helpers = self.kernel_helpers();
+        if self.explicit_messages_enabled() {
+            helpers.push("say".into());
+        }
+        if self.rlm_enabled() {
+            helpers.push("rlm".into());
+        }
+        if self.jobs_enabled() {
+            helpers.push("rlm_jobs".into());
+        }
+        if self.rlm_state_enabled() {
+            helpers.push("rlm_state".into());
+        }
+        if self.goal_enabled() {
+            helpers.push("goal".into());
+        }
         let kernel = KernelSupervisor::new(KernelConfig {
             python: python.path,
             python_env,
@@ -770,7 +944,7 @@ impl Harness {
             interrupt_grace: Duration::from_secs(2),
             startup_timeout: Duration::from_secs(15),
             limits: self.kernel_limits(),
-            helpers: self.kernel_helpers(),
+            helpers,
         });
         let search = self.search_for(&worktree, common_dir, task_id);
         let mut task = Task {
@@ -779,6 +953,7 @@ impl Harness {
             worktree,
             scratch,
             kernel,
+            rlm: Default::default(),
             turn,
             mode,
             note: None,
@@ -793,6 +968,9 @@ impl Harness {
             #[cfg(feature = "orchestration")]
             workers: None,
             coordinator: None,
+            worker_project: None,
+            system: None,
+            system_ready: false,
             rules: Rules::default(),
             trust: Default::default(),
             skills: Skills::default(),
@@ -803,6 +981,7 @@ impl Harness {
             spend: Default::default(),
             secrets: Default::default(),
             python_note,
+            goal_turn: None,
         };
         self.refresh_secrets(&mut task, super::secrets::Look::Walk)?;
         Ok(task)
@@ -839,6 +1018,7 @@ impl Harness {
     }
 
     pub fn close_task(&self, mut task: Task) -> Result<(), HarnessError> {
+        let jobs = self.stop_rlm_jobs(&mut task);
         task.kernel.shutdown();
         self.grants().forget(&task.id);
         let closed = self.record(
@@ -848,7 +1028,7 @@ impl Harness {
             json!({ "worktree": task.worktree.path }),
         );
         self.forget_secrets(&task.id);
-        closed.map(drop)
+        jobs.and(closed.map(drop))
     }
 }
 

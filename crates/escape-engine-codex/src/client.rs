@@ -1,6 +1,7 @@
 //! JSON-RPC client for `codex app-server` (one JSON object per line on stdio,
 //! without the `jsonrpc` field). Responses are matched by id; notifications
 //! and server requests received meanwhile are queued for `next_message`.
+use escape_core::harness::AgentDeadline;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -32,6 +33,8 @@ pub enum ClientError {
     },
     #[error("écriture vers app-server : {0}")]
     Write(std::io::Error),
+    #[error("{0}")]
+    Control(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,7 +62,8 @@ enum Incoming {
 
 pub struct AppServer {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Input,
+    deadline: Option<AgentDeadline>,
     incoming: Receiver<Incoming>,
     queued: VecDeque<Message>,
     next_id: i64,
@@ -67,6 +71,13 @@ pub struct AppServer {
     closed: Option<String>,
     /// Signed in with the login of the Codex CLI, see `auth::borrow_cli_login`.
     pub(crate) borrowed_login: bool,
+}
+
+type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
+
+enum Input {
+    Direct(ChildStdin),
+    Bounded(mpsc::Sender<WriteRequest>),
 }
 
 fn classify(line: &str) -> Incoming {
@@ -168,7 +179,8 @@ impl AppServer {
         });
         Ok(Self {
             child,
-            stdin,
+            stdin: Input::Direct(stdin),
+            deadline: None,
             incoming,
             queued: VecDeque::new(),
             next_id: 0,
@@ -176,6 +188,49 @@ impl AppServer {
             closed: None,
             borrowed_login: false,
         })
+    }
+
+    pub(crate) fn set_deadline(&mut self, deadline: AgentDeadline) -> Result<(), ClientError> {
+        deadline.remaining().map_err(ClientError::Control)?;
+        let (send, receive) = mpsc::channel::<WriteRequest>();
+        if let Input::Direct(mut stdin) = std::mem::replace(&mut self.stdin, Input::Bounded(send)) {
+            std::thread::Builder::new()
+                .name("escape-codex-bounded-input".into())
+                .spawn(move || {
+                    while let Ok((line, answer)) = receive.recv() {
+                        let result = stdin.write_all(&line).and_then(|_| stdin.flush());
+                        let failed = result.is_err();
+                        let _ = answer.send(result);
+                        if failed {
+                            break;
+                        }
+                    }
+                })
+                .map_err(ClientError::Setup)?;
+        }
+        self.deadline = Some(deadline);
+        Ok(())
+    }
+
+    fn recv<T>(
+        &self,
+        receiver: &Receiver<T>,
+        until: Instant,
+    ) -> Result<Result<T, RecvTimeoutError>, ClientError> {
+        let Some(control) = self.deadline.as_ref() else {
+            return Ok(receiver.recv_timeout(until.saturating_duration_since(Instant::now())));
+        };
+        loop {
+            let remaining = control.remaining().map_err(ClientError::Control)?;
+            let wait = until.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Ok(Err(RecvTimeoutError::Timeout));
+            }
+            match receiver.recv_timeout(wait.min(remaining).min(Duration::from_millis(50))) {
+                Err(RecvTimeoutError::Timeout) => {}
+                result => return Ok(result),
+            }
+        }
     }
 
     pub fn borrows_cli_login(&self) -> bool {
@@ -219,10 +274,26 @@ impl AppServer {
         }
         let mut line = serde_json::to_vec(message).expect("JSON values serialize");
         line.push(b'\n');
-        self.stdin
-            .write_all(&line)
-            .and_then(|_| self.stdin.flush())
-            .map_err(ClientError::Write)
+        match &mut self.stdin {
+            Input::Direct(stdin) => stdin
+                .write_all(&line)
+                .and_then(|_| stdin.flush())
+                .map_err(ClientError::Write),
+            Input::Bounded(writer) => {
+                let control = self
+                    .deadline
+                    .as_ref()
+                    .expect("bounded writer has a deadline");
+                let remaining = control.remaining().map_err(ClientError::Control)?;
+                let (reply, answer) = mpsc::channel();
+                writer
+                    .send((line, reply))
+                    .map_err(|_| self.closed_error("écrivain arrêté"))?;
+                self.recv(&answer, Instant::now() + remaining)?
+                    .map_err(|e| self.closed_error(&e.to_string()))?
+                    .map_err(ClientError::Write)
+            }
+        }
     }
 
     pub fn notify(&mut self, method: &str, params: Value) -> Result<(), ClientError> {
@@ -258,8 +329,7 @@ impl AppServer {
         self.write(&json!({ "id": id, "method": method, "params": params }))?;
         let deadline = Instant::now() + timeout;
         loop {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            match self.incoming.recv_timeout(wait) {
+            match self.recv(&self.incoming, deadline)? {
                 Ok(Incoming::Response { id: got, outcome }) if got == json!(id) => {
                     return outcome.map_err(|(code, message)| ClientError::Rpc {
                         method: method.into(),
@@ -289,6 +359,9 @@ impl AppServer {
 
     /// Next notification or server request; `Ok(None)` on timeout.
     pub fn next_message(&mut self, timeout: Duration) -> Result<Option<Message>, ClientError> {
+        if let Some(control) = &self.deadline {
+            control.remaining().map_err(ClientError::Control)?;
+        }
         if let Some(message) = self.queued.pop_front() {
             return Ok(Some(message));
         }
@@ -297,10 +370,7 @@ impl AppServer {
         }
         let deadline = Instant::now() + timeout;
         loop {
-            match self
-                .incoming
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
+            match self.recv(&self.incoming, deadline)? {
                 Ok(Incoming::Message(message)) => return Ok(Some(message)),
                 Ok(Incoming::Response { .. }) => {}
                 Ok(Incoming::Closed(reason)) => {
@@ -326,6 +396,48 @@ impl Drop for AppServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rlm_deadline_includes_a_server_that_never_answers() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10");
+        let mut server = AppServer::spawn(command).unwrap();
+        server
+            .set_deadline(AgentDeadline::with_timeout(
+                Duration::from_millis(100),
+                Default::default(),
+            ))
+            .unwrap();
+        let started = Instant::now();
+        let result = server.request("initialize", json!({}), Duration::from_secs(5));
+        assert!(matches!(result, Err(ClientError::Control(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rlm_interrupt_unblocks_a_write_to_an_unresponsive_server() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10");
+        let mut server = AppServer::spawn(command).unwrap();
+        let turn = escape_core::harness::TurnControl::default();
+        server
+            .set_deadline(AgentDeadline::with_timeout(
+                Duration::from_secs(5),
+                turn.clone(),
+            ))
+            .unwrap();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            turn.interrupt();
+        });
+        let started = Instant::now();
+        let result = server.notify("turn/input", json!({"data": "x".repeat(2 * 1024 * 1024)}));
+        canceller.join().unwrap();
+        assert!(matches!(result, Err(ClientError::Control(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn lines_are_classified_by_id_and_method() {

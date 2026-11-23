@@ -100,6 +100,26 @@ pub fn check(nodes: Vec<PlanNode>, room: usize) -> Result<Vec<PlanNode>, String>
     Ok(tidy)
 }
 
+/// Validate an additive revision against the complete existing graph without
+/// changing previously declared nodes. `room` counts workers still available.
+pub(super) fn check_append(
+    existing: &[PlanNode],
+    node: PlanNode,
+    room: usize,
+) -> Result<PlanNode, String> {
+    if room == 0 {
+        return Err("plan revision: no worker remains available".into());
+    }
+    let mut combined = existing.to_vec();
+    combined.push(node);
+    let mut checked = check(combined, existing.len().saturating_add(room))?;
+    let added = checked.pop().expect("the revision added one node");
+    if checked != existing {
+        return Err("plan revision: existing nodes must remain unchanged".into());
+    }
+    Ok(added)
+}
+
 /// A cycle of dependencies, as `a, b, a`, if there is one.
 fn cycle(nodes: &[PlanNode]) -> Option<Vec<String>> {
     let after: HashMap<&str, &[String]> = nodes
@@ -192,5 +212,18 @@ mod tests {
             alone.contains("`b` sets `combine` but comes after no task"),
             "{alone}"
         );
+    }
+
+    #[test]
+    fn an_addition_preserves_the_graph_and_respects_remaining_capacity() {
+        let original = check(vec![node("a", &[]), node("b", &["a"])], 2).unwrap();
+        assert_eq!(
+            check_append(&original, node("c", &["b"]), 1).unwrap().id,
+            "c"
+        );
+        assert!(check_append(&original, node("c", &["b"]), 0).is_err());
+        assert!(check_append(&original, node("a", &[]), 1).is_err());
+        assert!(check_append(&original, node("c", &["missing"]), 1).is_err());
+        assert!(check_append(&original, node("c", &["c"]), 1).is_err());
     }
 }

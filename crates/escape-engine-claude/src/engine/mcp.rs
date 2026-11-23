@@ -63,6 +63,30 @@ pub(super) fn answer_outside_turn(
     move |process, message| answer_mcp(process, message, capabilities)
 }
 
+pub(super) fn answer_during_interrupt(
+    capabilities: Capabilities,
+) -> impl FnMut(&mut ClaudeProcess, &Value) -> Result<bool, StreamError> {
+    move |process, message| {
+        if answer_mcp(process, message, capabilities)? {
+            return Ok(true);
+        }
+        let request = &message["request"];
+        let id = &message["request_id"];
+        let reason = "Le tour Claude a été interrompu.";
+        match request["subtype"].as_str() {
+            Some("mcp_message") => process.respond(id, json!({
+                "mcp_response": { "jsonrpc": "2.0", "id": request["message"]["id"],
+                    "result": { "isError": true, "content": [{ "type": "text", "text": reason }] } }
+            }))?,
+            Some("can_use_tool") => process.respond(id, json!({
+                "behavior": "deny", "message": reason, "toolUseID": request["tool_use_id"],
+            }))?,
+            _ => process.respond_error(id, reason)?,
+        }
+        Ok(true)
+    }
+}
+
 fn answer_mcp(
     process: &mut ClaudeProcess,
     message: &Value,
@@ -85,6 +109,54 @@ fn answer_mcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_is_listed_and_recognized_only_when_offered() {
+        for mail in [false, true] {
+            let caps = Capabilities {
+                workers: true,
+                mail,
+                ..Default::default()
+            };
+            let list = mcp_reply(&json!({"id":1,"method":"tools/list"}), caps);
+            assert_eq!(
+                list["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["name"] == "send_task"),
+                mail
+            );
+            assert_eq!(super::super::is_ours(caps, "mcp__kernel__send_task"), mail);
+            assert_eq!(super::super::is_ours(caps, "mcp__kernel__answer"), mail);
+            let worker = Capabilities {
+                workers: false,
+                ask: true,
+                ..caps
+            };
+            let worker_list = mcp_reply(&json!({"id":1,"method":"tools/list"}), worker);
+            assert_eq!(
+                worker_list["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["name"] == "ask_coordinator"),
+                mail
+            );
+            assert_eq!(
+                super::super::is_ours(worker, "mcp__kernel__ask_coordinator"),
+                mail
+            );
+            assert_eq!(
+                super::super::allowed_tools(worker).contains("mcp__kernel__ask_coordinator"),
+                mail
+            );
+            assert_eq!(
+                super::super::allowed_tools(caps).contains("mcp__kernel__send_task"),
+                mail
+            );
+        }
+    }
 
     #[test]
     fn the_mcp_server_lists_run_code_only_and_rejects_unknown_methods() {

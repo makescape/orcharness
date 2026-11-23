@@ -26,6 +26,7 @@ impl AcpEngine {
                 } else if self.waiting.is_some() {
                     self.backlog.push_back(Incoming::Call(call));
                 } else if self.config.capabilities.offers(&call.name) {
+                    self.prompt_accepted = true;
                     self.tracker.served();
                     self.flush();
                     let id = self.tool_id();
@@ -56,12 +57,19 @@ impl AcpEngine {
         let method = message["method"].as_str().unwrap_or_default().to_owned();
         let Some(id) = message.get("id").cloned() else {
             if method == "session/update" {
-                return self.update(&message["params"]["update"]);
+                let params = &message["params"];
+                let provider = self.prompt.is_some()
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| params["sessionId"] == s.id);
+                return self.update(&params["update"], provider);
             }
             return Ok(());
         };
         let params = &message["params"];
         if method == "session/request_permission" {
+            self.prompt_accepted = true;
             let (answer, chosen) = check::permission_answer(params);
             self.process()?.respond(&id, answer).map_err(err)?;
             let call = &params["toolCall"];
@@ -94,6 +102,7 @@ impl AcpEngine {
         let root = self.cwd.clone().unwrap_or_default();
         match client::plan(&method, params, &root, &mut self.terminals) {
             Plan::Cell { code, op } => {
+                self.prompt_accepted = true;
                 self.tracker.served();
                 self.flush();
                 let tool = self.tool_id();
@@ -112,7 +121,7 @@ impl AcpEngine {
         }
     }
 
-    fn update(&mut self, update: &Value) -> Result<(), EngineError> {
+    fn update(&mut self, update: &Value, provider: bool) -> Result<(), EngineError> {
         let text = || update["content"]["text"].as_str().unwrap_or_default();
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" if update["content"]["type"] == "text" => {
@@ -121,6 +130,7 @@ impl AcpEngine {
                     self.flush_text();
                     self.message_id = id.map(str::to_owned);
                 }
+                self.prompt_accepted |= provider && update["content"]["text"].is_string();
                 self.text.push_str(text());
                 self.steps.push_back(EngineStep::Delta {
                     kind: DeltaKind::Text,
@@ -128,6 +138,7 @@ impl AcpEngine {
                 });
             }
             "agent_thought_chunk" if update["content"]["type"] == "text" => {
+                self.prompt_accepted |= provider && update["content"]["text"].is_string();
                 self.thought.push_str(text());
                 self.steps.push_back(EngineStep::Delta {
                     kind: DeltaKind::Reasoning,
@@ -146,6 +157,7 @@ impl AcpEngine {
                     });
                 }
                 self.tracker.update(update).map_err(EngineError)?;
+                self.prompt_accepted |= provider && update["toolCallId"].is_string();
             }
             "usage_update" => {
                 self.context = Some(json!({
@@ -179,6 +191,9 @@ impl AcpEngine {
             }
         };
         let reason = result["stopReason"].as_str().unwrap_or("end_turn");
+        if result["stopReason"].is_string() {
+            self.prompt_accepted = true;
+        }
         if reason == "refusal" {
             self.steps.push_back(EngineStep::Event {
                 kind: self.kind("refusal"),

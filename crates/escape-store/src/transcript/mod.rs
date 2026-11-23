@@ -16,7 +16,7 @@ mod projection;
 mod store;
 mod writer;
 
-pub use model::{Block, Entry, Executor, ImageRef, Role};
+pub use model::{Block, Entry, Executor, ImageRef, MessageKind, Role};
 pub use projection::{project, Projector};
 pub use store::{path, rebuild, verify, write, Sync};
 pub use writer::Transcripts;

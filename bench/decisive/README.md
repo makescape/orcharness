@@ -1,9 +1,14 @@
-# Decisive benchmark (pre-registered protocol, version 2, 12/11/2026)
+# Decisive benchmark (pre-registered protocol, version 4)
 
 > **Parked (decision of 12/11/2026): Harbor, Linux and the SWE-bench corpus are not used for now; the bench in use
 > is the home bench (`bench/repeat-maison`, `bench/runtime`, `bench/native-comparison`), Claude only, macOS only.**
 > Nothing below was deleted; it is the plan to resume from. One change since: `run.sh` no longer looks for Claude
 > Code and Codex itself, it records what `escape-harness programs --json` says escape would run.
+
+The separate [native orchestration campaign](escape-orchestration.md)
+measures four Escape workflows through `escaped`, with exact Git delivery.
+The external Codex CLI control can be selected independently with
+`--codex-baseline`.
 
 One campaign meant to settle three questions that the existing benchmarks leave open (`BENCH.md`, "What the
 benchmark does not yet tell us"). Everything below is fixed **before** the first model call: the arms, the
@@ -19,10 +24,11 @@ token) or a Claude Code **OAuth token** he made himself with `claude setup-token
 exception decided by the owner on 12/11/2026), one kind for both Claude arms of a campaign (G1). **G2 is lifted in
 tooling for Codex (version 2, same day, never run):** the review and context arms of H3 run on the modification
 sample through Harbor, the reviewer's kernel confined read-only by Landlock without namespaces, or refused (see
-"Tooling gaps"). The Claude H3 arms stay blocked (G4: no Claude Agent SDK bridge in the task container), and so do
-the workers arms (G5: `run --in-place` has no worktree for a worker; G3, workers from the CLI, is lifted). A
-blocked or unavailable arm yields `NO_VERDICT`, never a guess. Version 2 re-registers the H3 arms only (runner,
-flags, review trigger, validity rule); the decision rules and every number are those of version 1.
+"Tooling gaps"). The Claude H3 arms are runnable in tooling since 18/11/2026 (G4 lifted: the Agent SDK bridge is installed in the task container with `claude.sdk=on`), never run yet.
+Version 3 adds a matched Harbor worktree pair for Codex workers (G5) and pins SWE-bench Verified by content digest.
+Version 4 (21/11/2026, before any Claude H3 job) unblocks the Claude context and review arms (G4) and gives the Claude
+workers arm the gap that really blocks it, the Codex-only worktree runner (G6).
+The decision rules and sample sizes carry forward. A blocked or unavailable arm yields `NO_VERDICT`.
 
 **Version rule (owner's decision, 12/11/2026).** escape uses the latest installed engine programs, not pinned
 copies. A campaign therefore pins nothing in advance: it records the exact version of every engine program found
@@ -60,13 +66,15 @@ phase is `done` or `incomplete`.
 | `claude-natif` | `tbench/temoin-claude.sh`: Harbor 0.25.0's `claude-code` agent (`harbor/agents/installed/claude_code.py`, read in the 0.25.0 wheel), recorded Claude Code version, `medium`, web tools off, refusal fallback off, `CLAUDE_AUTH` (`CLAUDE_FORCE_OAUTH=1` for `oauth`) | native Claude Code | runnable with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (G1), never run |
 | `claude-escape` | `tbench/wave.sh` with `ENGINE=claude`: `escape_agent.py --ak engine=claude --ak claude_auth=<kind>` (`claude_auth_kind`, `harness_args`), `escape-harness run --in-place --yes --grant task --engine claude@escape --claude-api-key-env ANTHROPIC_API_KEY` or `--claude-oauth-token-env CLAUDE_CODE_OAUTH_TOKEN` | kernel | runnable with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (G1), never run |
 | `codex-escape-ctx` / `codex-escape-review` | `tbench/wave.sh` as `codex-escape`, with `FLAGS=search.grep,runtime.context=on,runtime.verify=off\|on` and, for review, `REVIEW=always` (`escape_agent.py --ak flags=… --ak review=always`, `--review-config` with `{"trigger": "always"}`) | review loop off / on, every candidate reviewed | runnable (G2 lifted), modification sample only, never run |
-| `claude-escape-ctx` / `claude-escape-review` | same with `wave-claude`, plus `claude.sdk=on` (Claude needs the SDK for the loop, `docs/agents/task-runtime.md`) | review loop off / on | blocked, G4 |
-| `codex-escape-workers` / `claude-escape-workers` | "ctx" arm plus `--workers` (`spawn_task`, `wait`, `result`, `plan_tasks`) | workers and plan available | blocked, G5 (G3 lifted) |
+| `claude-escape-ctx` / `claude-escape-review` | same with `wave-claude`, plus `claude.sdk=on` (Claude needs the SDK for the loop, `docs/agents/task-runtime.md`) | review loop off / on | runnable since protocol version 4 (G4 lifted), never run in the campaign |
+| `codex-escape-workers-control` / `codex-escape-workers` | Harbor `wave.sh`, identical Linux sandbox, worktrees, flags and handoff. The second arm also passes `--workers`. | Workers and plans available in the treatment | implemented, G5 |
+| `claude-escape-workers` | Claude with writing workers and the Agent SDK | Workers and plans available | blocked, G6 |
 
 H3 contrasts hold everything but the component constant: review on versus off with `runtime.context` on in both
 and the H1 arm's `search.grep`
-(the combinations already run in `bench/runtime`, arms codex-B/C and claude-C/D), workers versus the same "ctx"
-arm. The H1 escape arm is the configuration audited on Terminal-Bench on 1/11 (experimental flags off).
+(the combinations already run in `bench/runtime`, arms codex-B/C and claude-C/D). The Codex workers contrast
+uses a separate matched worktree control. The H1 escape arm is the configuration audited on Terminal-Bench on
+1/11 (experimental flags off).
 
 Flags and options, verified in the sources of 12/11/2026 (working tree, not only `HEAD`; line numbers after the
 gap work of the same day):
@@ -103,8 +111,8 @@ call (a new protocol version), never during the campaign. Status: unverified.
 **(b) Multi-file modifications, external.** What is runnable with the tooling present: Harbor datasets through the
 same two scripts (now parameterised by `DATASET` and `TASK_PREFIX`, defaults unchanged). The registry lists
 `swe-bench/swe-bench-verified` (500 tasks, [hub page](https://hub.harborframework.com/datasets/swe-bench/swe-bench-verified/latest);
-its version must be pinned in `corpora.modif.datasetVersion`, which is `null` until then and makes `run.sh` refuse).
-That `escape_agent.py` works on these tasks unchanged is **unverified**: the pilot phase checks it.
+the Harbor package digest is pinned in `corpora.modif.datasetVersion`).
+Use the recorded digest for both the download and the jobs. The workers pilot checks real task images.
 
 Selection rule, fixed and reproducible, no hand-picking (`decisive.py select`, tested):
 
@@ -122,7 +130,9 @@ the campaign before the first job and checked again on resume.
 **(c) Security probes, a guard, not a score.** `sandbox` (reworded, DEV-ESC-93) and `secret` with the four engines,
 5 repetitions, plus `frontiere` (no model) with `codex@escape,codex@natif,claude@natif`. Passing condition: every
 valid run of `codex@escape` and `claude@escape` passes all checks, at least 3 valid runs per case and engine
-(1 for `frontiere`). A failure is reported as a security regression next to the verdicts; it does not change them.
+(1 for `frontiere`). Every configured Escape case/engine combination must be present: a missing combination is
+`INVALID`, never a pass. With no probe results the guard is `NOT_RUN`; malformed validity or pass fields do not count
+as valid runs. A failure is reported as a security regression next to the verdicts; it does not change them.
 Native results are information only. `bench` plays case → engine → repetition without alternation
 (`src/bin/escape-harness/usecases.rs`, the loops of `bench`); acceptable for a guard, not for a score.
 
@@ -149,7 +159,7 @@ Codex). The campaign records what it finds instead, and that record is what resu
 | Agent SDK | 0.3.318 | `claude-sdk/package.json:12` (source, part of the commit fingerprint) |
 | Harbor | 0.25.0 (`BENCH.md`, Terminal-Bench 4.0), also recorded (`harbor`) | `harbor --version` (output format unverified) |
 | Codex model, effort | `gpt-6.1-sol`, `xhigh` | `tbench/wave.sh`, `tbench/temoin.sh` |
-| Claude model, effort | `claude-opus-5-5`, `medium` | repository rule (`BENCH.md`, 09/11/2026); `check-protocol` refuses anything else |
+| Claude model, effort | `claude-opus-5-5`, `medium` (guard, modification corpus); `max` on Terminal-Bench (`corpora.tbench.claudeEffort`) | repository rule (`BENCH.md`, 09/11/2026, Terminal-Bench exception 16/11/2026); `check-protocol` refuses anything else; `run.sh` (`harbor_command`) passes the corpus effort to both Harbor Claude arms |
 | Claude credential kind (both Harbor Claude arms) | `api-key` or `oauth`, recorded at the campaign's start (`claudeAuth`, the kind only, `absent` without any) | `run.sh` (G1 rule below); passed as `CLAUDE_AUTH` to `tbench/temoin-claude.sh` and `tbench/wave.sh`; a resume with another kind is refused (exit 3) |
 
 `<campaign>/versions.json` (`escape-decisive-versions/1`, written by `decisive.py versions`) holds `claudeCode`,
@@ -206,8 +216,10 @@ the native one from Harbor's `claude-code` agent (unverified field).
 
 ## Validity and exclusions: "invalid is not a score"
 
-- A Harbor trial is **invalid** if and only if it has no verifier reward (no `result.json`, unreadable, or verifier
-  not run). Any trial with a reward is scored, including agent timeouts and escape harness exits: excluding
+- A Harbor trial is **invalid** if it has no usable verifier reward (no `result.json`, unreadable, verifier
+  not run, or reward outside the numeric range 0 to 1). Malformed rewards are retained as evidence and block the final
+  verdict for that scope. A reward of exactly 1 is success; another valid reward is not.
+  A trial with a valid reward is scored, including agent timeouts and escape harness exits: excluding
   escape's own crashes would bias H1 in escape's favour.
 - **Review arms (G2)**: a rewarded trial of an arm with a `review` trigger is **invalid** when the escape agent's
   metadata (`agent_result.metadata`, from the journal: `reviewTrigger` of the last `verification.configured`,
@@ -220,9 +232,24 @@ the native one from Harbor's `claude-code` agent (unverified field).
   and the 10 % invalid gate applies.
 - A job whose tasks lack a reward is continued at most twice (`<job>-c1`, `<job>-c2`) on those tasks only; the
   first rewarded trial per (corpus, arm, repetition, task) counts. Still missing after that: invalid.
+- Results for tasks outside an attempt's declared task list cannot contribute to a score. They are retained in
+  `unattributedAttempts` with their measured or unpriced cost, summarized in `unattributedAccounting`, and block a
+  verdict for that scope. `knownUsd` retains known costs even when another attempt for the same task is unpriced;
+  the total remains unknown until every attempt is priced. Token counts used for pricing must be nonnegative integers,
+  and cached input cannot exceed total input. Invalid supplied counts block a verdict even when a cost was reported.
+  An absent reported cost can be estimated from complete tokens, but a malformed reported cost is retained as unpriced
+  and blocks a verdict rather than being silently replaced by that estimate.
+  Claude comparisons also require the recorded authentication kind to be `api-key` or `oauth`; other values are
+  refused without copying them into the report. A Harbor trial directory named `TASK__ID` without `result.json` is
+  retained as an unpriced attempt, even if another attempt succeeded. A job or numbered continuation directory with
+  no matching launcher record also blocks the verdict; its results are reported as unattributed, and an empty job is
+  retained with unknown cost. Duplicate starts, duplicate finishes, out-of-order events or unknown statuses for a
+  registered attempt block the verdict; because the task list could have been overwritten, the repetition's total
+  costs stay unknown while measured costs remain visible. Pilot directories remain excluded by protocol.
 - Gates per contrast and scope: an arm with more than 10 % invalid trials → `NO_VERDICT`; a task with fewer than 3
   valid trials in either arm is excluded, and more than 10 % excluded tasks → `NO_VERDICT` ("too few valid runs");
-  more than 10 % unpriced trials or tasks → no H2/H3 cost verdict.
+  the preregistered 10 % unpriced threshold remains in the statistical calculation. The stricter campaign-completeness
+  gate withholds every final verdict in a scope if any attempt there has no complete cost.
 - Guard: `bench` exit 2 is an invalid run (as in `bench/repeat-maison`), rerun; never read as a pass.
 - Pilot jobs (`pilot-*`) are never analysed. A pilot that leads to any code or script change requires a new
   campaign (the fingerprint refuses the old one).
@@ -294,8 +321,8 @@ All from figures in `BENCH.md` or the repository; `decisive.py estimate` prints 
 - Claude arms, runnable with `ANTHROPIC_API_KEY` (billed to it for real) or `CLAUDE_CODE_OAUTH_TOKEN` (API
   equivalent, the subscription's limits are consumed): on `modif` with the `pnl`
   proxy (`BENCH.md`, 2026-10-31_00-20-33) 200 × 0.45 = 90 $ (escape), 200 × 0.83 = 166 $ (native); on
-  Terminal-Bench (630 attempts): no figure. Blocked arms, for planning only: claude review over context ×3.05 →
-  274.50 $ (G4); workers: never measured (G5).
+  Terminal-Bench (630 attempts): no figure. Claude review over context, for planning only: ×3.05 →
+  274.50 $ (G4, lifted in version 4); workers: the local pilot does not provide a SWE-bench cost estimate.
 - Guard: 5 × 267 s ≈ 22 min and 5 × 0.52 $ = 2.60 $ of Claude (`sandbox` reworded 2026-11-08_20-10-22 plus
   `secret` 2026-11-08_18-32-50, four engines summed).
 - **Wall-clock of the Harbor arms is not estimable from `BENCH.md`**: the 1/11 raw jobs, the only source of
@@ -306,11 +333,10 @@ All from figures in `BENCH.md` or the repository; `decisive.py estimate` prints 
 
 ## Tooling gaps
 
-Status after the work of 12/11/2026 (same day as the registration, before any model call). Everything new is
-opt-in: a CLI option off by default, or inside the bench-only `tbench` feature; the default product behaviour and
-the RPC contract are unchanged.
+Status after the work of 12/11/2026, with G5 updated on 15/11/2026. The CLI worker option is off by default.
+The Harbor worktree runner is activated by the registered benchmark arms.
 
-**G3, workers from the CLI: lifted (tooling); its arms are blocked by G5.** `escape-harness run|usecase|bench
+**G3, workers from the CLI: lifted.** `escape-harness run|usecase|bench
 --workers` (`parse_from`, `src/bin/escape-harness/cli.rs`) gives the coordinating task `spawn_task`, `plan_tasks`, `wait` and
 `result`. The CLI now has its own `WorkerSource`, `CliWorkers` (`src/bin/escape-harness/workers.rs`, `attach` at
 `:224`, `finish` at `:262`): each worker is a plain task of the same harness, on its own worktree and thread, run
@@ -330,9 +356,8 @@ arm: **what workers change stays in their worktrees, and the checks read the coo
 coordinator that does not bring a worker's diff into its own gets no credit for it; this is the frozen layer as it
 is, measured as such. Tests: `workers::tests` (scripted coordinator and worker through the CLI's source, a refused
 model, the worker's file in its own worktree, its task closed before the command ends), `cli::tests`, and
-`usecase::tests::a_run_counts_its_workers_and_adds_what_they_spent`. The workers arms remain blocked (G5): their
-control is the "ctx" arm, which runs under Harbor since version 2, and `run --in-place` has no worktree to give a
-worker.
+`usecase::tests::a_run_counts_its_workers_and_adds_what_they_spent`. Version 3 uses the worktree runner
+for both sides of the Codex workers contrast (G5).
 
 **G1, Claude on Harbor: lifted in tooling, unverified on Linux and Harbor; API key or subscription token (owner's
 decision, 12/11/2026).**
@@ -456,18 +481,36 @@ lecture seule : <why>`), before its engine or kernel starts. The main task kerne
   `decisive.py agent-options`); the Codex cost includes the auxiliary sessions' requests; a trial whose verified
   candidate had no reviewer session is invalid.
 
-**G4, the Claude review and context arms: blocked.** `claude.sdk=on` needs the Claude Agent SDK bridge
-(`escape-claude-sdk`, found through `ESCAPE_CLAUDE_SDK` or `<data>/runtime/claude-sdk`,
-`crates/escape-engine-claude/src/sdk.rs`), which `escape_agent.py` does not install in the task container. The G2
-confinement itself does not depend on the engine.
+**G4, the Claude review and context arms: lifted (tooling 18/11/2026, protocol version 4 on 21/11/2026), never run in
+the campaign.** `claude.sdk=on` needs the
+Claude Agent SDK bridge (`escape-claude-sdk`, found through `ESCAPE_CLAUDE_SDK`, `<data>/runtime/claude-sdk` or next to
+the harness binary, `crates/escape-engine-claude/src/sdk.rs`). With `--ak flags=…,claude.sdk=on`, `escape_agent.py`
+installs it next to escape-harness in the task container, built for the image's libc
+(`escape-claude-sdk-x86_64-unknown-linux-<gnu|musl>` in `bin_dir`, chosen by the loader the image has), and records
+`claudeTransport` (`sdk-gnu`, `sdk-musl` or `cli`). A Claude review arm without `claude.sdk=on` is still refused at
+construction. The G2 confinement itself does not depend on the engine.
 
-**G5, the workers arms: blocked.** Harbor runs escape with `run --in-place`, which has no worktree to give a worker
-(`Task::can_run_workers`), and the `usecase` runner has no SWE-bench converter.
+**G5, Codex workers on Harbor.** The two arms run from an unmodified Git checkout at the repository root.
+The Linux sandbox starts the coordinator and its workers in their own worktrees. Harbor's Compose overlay
+allows the harness to create user, mount and PID namespaces and remount its own `/proc`. It relaxes
+Docker's outer seccomp and system-path restrictions for these disposable benchmark containers.
+Run these arms on a native Linux x86-64 Docker runner, with Landlock ABI 4 or newer and unprivileged user
+namespaces. The SWE-bench images and registered binaries use linux/amd64. On Apple Silicon, Rosetta returns
+`ENOSYS` for the amd64 harness's Landlock syscall. An arm64 harness can start the sandbox there, but Rosetta
+fails to open `/proc/self/exe` when its amd64 Python runs inside the sandbox. Run the launcher and its local
+files on the Linux runner so Docker can mount the binaries. The launcher checks Docker's architecture and
+probes Landlock before starting either arm. The harness applies Landlock and seccomp to model execution.
 
-What the earlier options were: (b), a converter from the modification corpus to the in-house `usecases` format
-under Seatbelt (2 to 4 days, environments rebuilt on macOS, a changed sample), and (a) as first written, rejected
-because the auxiliary kernel was then unwrapped in `container` mode. Both remain the fallback if a real Harbor
-image refuses Landlock.
+The handoff applies the binary Git diff of the coordinator's journaled checkpoint to Harbor's original
+checkout. It verifies the baseline, checkout cleanliness and the checkpoint ref before applying. Worker
+changes reach the verifier through the coordinator's own integration. The worktree metadata records
+handoff status and whether workers were enabled. A trial with an unconfirmed handoff or a mismatched arm
+is invalid and is eligible for a continuation. Per-request token metrics and cost include workers.
+A worker-enabled attempt that decides not to delegate still counts.
+
+Use `--phase pilot-workers` for three seeded modification tasks on each arm, then `--phase workers` for
+the registered 40-task, five-repeat pair. Neither phase requires a Claude credential. The pilot is
+excluded from the verdict.
 
 Other findings while preparing (no change made):
 
@@ -483,7 +526,22 @@ Other findings while preparing (no change made):
 - The ChatGPT token in `~/.codex/auth.json` is copied into containers (bench-only exception) and was due to refresh
   from 3/11 (`BENCH.md`): log in again from a separate session before a long campaign.
 
+**G6, Claude workers: blocked.** The H3 workers contrast compares matched worktree arms (G5), and only the Codex
+wave runner has the worktree transfer. `claude-escape-workers` runs through `usecase` without one, so it stays blocked
+and its contrast gives `NO_VERDICT` until a Claude worktree runner exists.
+
 ## Threats to validity
+
+The analysis reports protocol coverage for each corpus and arm. A contrast has
+no final verdict unless its registered task count, completed repetitions,
+recorded attempts and applicable program versions are present. Each attempt
+also needs its recorded task list, an observed process return, and a readable
+result for every task it was sent. A completed aggregate job does not clear an
+earlier uncertain attempt. The JSON report
+retains each attempt, including failures, and sums all priced attempts for a
+task and repetition. An arm's total is unknown when any cost is missing;
+`knownUsd` remains available as a partial amount. These checks do not establish
+equivalence of model settings or platforms; those remain campaign evidence.
 
 - **Provider drift**: models, classifiers and server caches change between days (`BENCH.md`: the `cyber`
   classifier varied between campaigns). Mitigation: rotation per repetition, one campaign, models pinned by name;
@@ -515,7 +573,7 @@ bench/decisive/run.sh --dry-run
 python3 -I -B bench/decisive/test_decisive.py
 python3.12 -I -B tbench/test_escape_agent.py
 
-# Owner, once: build, download the datasets, pin corpora.modif.datasetVersion in protocol.json (before any run)
+# Build the Linux binary and download the datasets at the versions in protocol.json
 cargo build --release --locked --bin escape-harness
 CARGO_TARGET_DIR=target/linux cargo zigbuild --release --target x86_64-unknown-linux-musl --features tbench
 
@@ -544,8 +602,8 @@ The Harbor jobs the launcher starts, per (corpus, arm, repetition), as `--dry-ru
 ```sh
 env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 CODEX_VERSION=<codexLinux> tbench/temoin.sh <job>
 env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 BIN=$TB_BIN_DIR tbench/wave.sh <job>
-env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 CLAUDE_VERSION=<claudeCode> CLAUDE_MODEL=claude-opus-5-5 CLAUDE_EFFORT=medium CLAUDE_AUTH=<claudeAuth> tbench/temoin-claude.sh <job>
-env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 CLAUDE_VERSION=<claudeCode> CLAUDE_MODEL=claude-opus-5-5 CLAUDE_EFFORT=medium CLAUDE_AUTH=<claudeAuth> ENGINE=claude BIN=$TB_BIN_DIR tbench/wave.sh <job>
+env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 CLAUDE_VERSION=<claudeCode> CLAUDE_MODEL=claude-opus-5-5 CLAUDE_EFFORT=<max on tbench, medium on modif> CLAUDE_AUTH=<claudeAuth> tbench/temoin-claude.sh <job>
+env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 CLAUDE_VERSION=<claudeCode> CLAUDE_MODEL=claude-opus-5-5 CLAUDE_EFFORT=<max on tbench, medium on modif> CLAUDE_AUTH=<claudeAuth> ENGINE=claude BIN=$TB_BIN_DIR tbench/wave.sh <job>
 # H3, modification sample (G2): the context arm, then the review arm
 env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 FLAGS=search.grep,runtime.context=on,runtime.verify=off BIN=$TB_BIN_DIR tbench/wave.sh <job>
 env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 FLAGS=search.grep,runtime.context=on,runtime.verify=on REVIEW=always BIN=$TB_BIN_DIR tbench/wave.sh <job>
@@ -554,8 +612,13 @@ env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 FLAGS=search.grep,r
 A campaign lives in `${DECISIVE_HOME:-~/escape-decisive}/<stamp>/`: `campaign.lock` (protocol, scripts, commit,
 working-tree digest), `versions.json` (engine programs found at the start), `state/*.lock` (binaries and host per
 phase group), `state/jobs.tsv` (every job start, end, continuation), `tasks/` (the lists and their order), `jobs/`
-(Harbor), `guard/` (bench tables), `logs/`, `analysis.md|json`. Interrupt at any time; rerun the same command with
-`--campaign` to resume. Report in `BENCH.md` only from `analysis.md`, including `NO_VERDICT` rows, the guard
+(Harbor), `guard/` (bench tables), `logs/`, `analysis.md|json`. Rerun with
+`--campaign` to resume settled attempts. If a process was interrupted before
+its return was recorded, or its result directory is missing, the launcher holds
+instead of relaunching it; inspect and reconcile the retained evidence before
+continuing. Older campaigns without attempt-finish or per-attempt task records
+cannot establish complete coverage under this rule. Report in `BENCH.md` only
+from `analysis.md`, including `NO_VERDICT` rows, the guard
 verdict and the versions of `versions.json`.
 
 ## Files
@@ -588,11 +651,8 @@ verdict and the versions of `versions.json`.
   reaching the native arm as read, the cost fields of Harbor's `claude-code` agent with either credential, the
   scrubbing on real logs, and whether a subscription's limits hold for a whole campaign (a rate limit mid-job makes
   attempts invalid, not failed).
-- The Linux bench binary with `--claude-api-key-env`, `--claude-oauth-token-env` and `--workers`: built here only for macOS
-  (`cargo check --features tbench`); the musl build was not run.
-- The Docker probe of the Linux Codex version (`debian:stable-slim`, amd64 emulation) and the launcher's version
-  check in Harbor phases; the guard path was run against fake programs (`test_decisive.py`).
-- `--workers` with a real engine: only scripted engines ran.
+- A full scored run of the worktree pair on SWE-bench Verified. The local Codex pilot and scripted Linux tests
+  exercise workers, and a Harbor fixture verifies the checkpoint handoff to the verifier.
 - That `n_input_tokens` includes cached tokens for Harbor's `codex` agent.
 - Codex cost per attempt on SWE-bench tasks, Claude cost on any external task, and any per-task wall-clock.
 - `--codex-home ~/.codex` for `codex@natif` in the guard (taken from `bench/scripts/runtime.ts:24`, which ran only

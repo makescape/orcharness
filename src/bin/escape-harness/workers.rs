@@ -311,8 +311,14 @@ mod tests {
         use std::path::Path;
         use std::process::Command;
 
-        fn git(dir: &Path, args: &[&str]) {
+        fn git(dir: &Path, args: &[&str]) -> String {
             let output = Command::new("git")
+                .args([
+                    "-c",
+                    "commit.gpgSign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
                 .arg("-C")
                 .arg(dir)
                 .args(args)
@@ -327,6 +333,7 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            String::from_utf8(output.stdout).unwrap()
         }
 
         fn tool(id: &str, name: &str, input: Value) -> EngineStep {
@@ -375,6 +382,12 @@ mod tests {
                 .find(|p| p["toolId"] == tool_id)
                 .and_then(|p| p["output"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| panic!("pas de tool.result pour {tool_id}"))
+        }
+
+        fn checkpoint_file(harness: &Harness, repo: &Path, task: &str, path: &str) -> String {
+            let checkpoints = events(harness, task, "checkpoint.created");
+            let commit = checkpoints.last().unwrap()["commit"].as_str().unwrap();
+            git(repo, &["show", &format!("{commit}:{path}")])
         }
 
         /// `--workers` with `--yes`: the coordinator of `run` starts a worker, which runs as a
@@ -457,6 +470,159 @@ mod tests {
             assert_eq!(source.state("coord-w2"), WorkerState::Closed);
             assert!(!events(&harness, "coord-w2", "task.closed").is_empty());
             harness.close_task(task).unwrap();
+        }
+
+        #[test]
+        fn a_cli_plan_combines_disjoint_changes_and_blocks_a_conflicting_join() {
+            use escape_harness::sandbox::testing;
+            if testing::backend_or_skip().is_none() {
+                return;
+            }
+            if escape_harness::kernel::find_python().is_none() {
+                testing::skip("le kernel exige Python 3, introuvable ici");
+                return;
+            }
+            let fixtures = tempfile::tempdir().unwrap();
+            if let Err(error) = escape_git::check_merge_tree(fixtures.path()) {
+                testing::skip(error.to_string());
+                return;
+            }
+
+            for (combine, conflict) in [(true, false), (true, true), (false, false)] {
+                let dir = tempfile::tempdir_in(fixtures.path()).unwrap();
+                let repo = dir.path().join("repo");
+                std::fs::create_dir_all(&repo).unwrap();
+                git(&repo, &["init", "-q", "-b", "main"]);
+                std::fs::write(repo.join("left.txt"), "base\n").unwrap();
+                if conflict {
+                    std::fs::write(repo.join("conflict"), "").unwrap();
+                }
+                git(&repo, &["add", "."]);
+                git(&repo, &["commit", "-q", "-m", "init"]);
+                let options = Options {
+                    yes: true,
+                    grant: Some(Scope::Task),
+                    workers: true,
+                    flags: vec!["plan.combine=on".into()],
+                    data: Some(dir.path().join("data")),
+                    ..Options::default()
+                };
+                let harness = Arc::new(crate::runs::harness(&options).unwrap());
+                let mut task = harness
+                    .create_task_with(&repo, "coord", "HEAD", PermissionMode::Auto, None)
+                    .unwrap();
+                let source = attach_with(
+                    &options,
+                    &harness,
+                    &mut task,
+                    EngineKind::Escape,
+                    |_, _, _, _, worker| {
+                        let code = match worker.id.as_str() {
+                            "coord-w1" => "escape.write_file('left.txt', 'left')",
+                            "coord-w2" if worker.worktree.path.join("conflict").exists() => {
+                                "escape.write_file('left.txt', 'right')"
+                            }
+                            "coord-w2" => "escape.write_file('right.txt', 'right')",
+                            "coord-w3" => concat!(
+                                "from pathlib import Path\n",
+                                "assert Path('right.txt').is_file(), 'missing predecessor right.txt'\n",
+                                "parts = [Path(name).read_text() for name in ('left.txt', 'right.txt')]\n",
+                                "assert parts == ['left', 'right'], parts\n",
+                                "escape.write_file('checked.txt', '+'.join(parts))"
+                            ),
+                            other => panic!("unexpected worker {other}"),
+                        };
+                        Ok(Box::new(ScriptedEngine::new(vec![tool(
+                            "write",
+                            "run_code",
+                            json!({ "code": code }),
+                        )])))
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                let mut coordinator = ScriptedEngine::new(vec![
+                    tool(
+                        "plan",
+                        "plan_tasks",
+                        json!({ "tasks": [
+                            { "id": "left", "title": "Left", "prompt": "Write the left file" },
+                            { "id": "right", "title": "Right", "prompt": "Write the right file" },
+                            { "id": "join", "title": "Join", "prompt": "Check both files",
+                              "after": ["left", "right"], "combine": combine }
+                        ] }),
+                    ),
+                    tool("wait1", "wait", json!({})),
+                    tool("wait2", "wait", json!({})),
+                    tool("join-result", "result", json!({ "task": "join" })),
+                ]);
+                harness
+                    .run_turn(&mut task, "Combine the changes", &mut coordinator)
+                    .unwrap();
+                finish(&harness, &task.id, &source).unwrap();
+
+                let spawns = events(&harness, "coord", "worker.spawned");
+                let right_path = if conflict { "left.txt" } else { "right.txt" };
+                assert_eq!(
+                    checkpoint_file(&harness, &repo, "coord-w1", "left.txt"),
+                    "left"
+                );
+                assert_eq!(
+                    checkpoint_file(&harness, &repo, "coord-w2", right_path),
+                    "right"
+                );
+                if conflict {
+                    assert_eq!(spawns.len(), 2, "{spawns:?}");
+                    let nodes = events(&harness, "coord", "plan.node");
+                    let failed: Vec<_> = nodes
+                        .iter()
+                        .filter(|event| event["node"] == "join")
+                        .collect();
+                    assert_eq!(failed.len(), 1, "{nodes:?}");
+                    assert_eq!(failed[0]["state"], "failed");
+                    assert_eq!(failed[0]["conflict"]["paths"], json!(["left.txt"]));
+                    assert!(!dir.path().join("data/worktrees/coord-w3").exists());
+                } else if combine {
+                    assert_eq!(spawns.len(), 3, "{spawns:?}");
+                    for (path, content) in [
+                        ("left.txt", "left"),
+                        ("right.txt", "right"),
+                        ("checked.txt", "left+right"),
+                    ] {
+                        assert_eq!(checkpoint_file(&harness, &repo, "coord-w3", path), content);
+                    }
+                    assert!(answer(&harness, "coord", "join-result").contains("checked.txt"));
+                } else {
+                    assert_eq!(spawns.len(), 3, "{spawns:?}");
+                    let cells = events(&harness, "coord-w3", "kernel.result");
+                    assert_eq!(cells.len(), 1, "{cells:?}");
+                    let outcome = &cells[0]["outcome"];
+                    assert_eq!(outcome["status"], "error");
+                    assert!(
+                        outcome["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("missing predecessor right.txt"),
+                        "{outcome}"
+                    );
+                    let join = dir.path().join("data/worktrees/coord-w3");
+                    assert_eq!(
+                        std::fs::read_to_string(join.join("left.txt")).unwrap(),
+                        "base\n"
+                    );
+                    assert!(!join.join("right.txt").exists());
+                    assert!(!join.join("checked.txt").exists());
+                }
+                for tree in [&repo, &task.worktree.path] {
+                    assert_eq!(
+                        std::fs::read_to_string(tree.join("left.txt")).unwrap(),
+                        "base\n"
+                    );
+                    assert!(!tree.join("right.txt").exists());
+                    assert!(!tree.join("checked.txt").exists());
+                }
+                harness.close_task(task).unwrap();
+            }
         }
     }
 }

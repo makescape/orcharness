@@ -4,9 +4,11 @@
 use super::gate::{Gate, BUSY};
 use super::outbox::Outbox;
 use super::STARTS_WORK;
-use crate::rpc::{dispatch, Request, Response};
+use crate::rpc::{dispatch, dispatch_client, Request, Response};
 use crate::HarnessHost;
-use escape_rpc::methods::{SERVER_SHUTDOWN, SERVER_VERSION, SUBSCRIBE};
+use escape_rpc::methods::{
+    SERVER_METHODS, SERVER_SHUTDOWN, SERVER_SHUTDOWN_FOR_UPDATE, SERVER_VERSION, SUBSCRIBE,
+};
 use escape_rpc::Event;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
@@ -47,6 +49,7 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
 
 /// The outbox of a client: closing it shuts the connection, so the window reloads.
 pub fn outbox_of(stream: &UnixStream) -> std::io::Result<Outbox> {
+    super::widen_buffers(stream);
     let out = stream.try_clone()?;
     let control = stream.try_clone()?;
     out.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -71,11 +74,15 @@ impl Daemon {
         crate::schedules::spawn(Arc::clone(self));
         for stream in listener.incoming().flatten() {
             let daemon = Arc::clone(self);
-            std::thread::spawn(move || daemon.serve(stream));
+            // Register synchronously: a reset cannot miss an accepted connection.
+            let Ok(client) = self.host.ready_ref().and_then(|ready| ready.reset.client()) else {
+                continue;
+            };
+            std::thread::spawn(move || daemon.serve(stream, Arc::new(client)));
         }
     }
 
-    fn serve(self: Arc<Self>, stream: UnixStream) {
+    fn serve(self: Arc<Self>, stream: UnixStream, client: Arc<crate::reset::gate::Client>) {
         let Ok(out) = outbox_of(&stream) else {
             return;
         };
@@ -86,13 +93,15 @@ impl Daemon {
             };
             // A call may wait on an engine: it never blocks the next one.
             let (daemon, out) = (Arc::clone(&self), out.clone());
-            std::thread::spawn(move || daemon.handle(&out, request));
+            let client = Arc::clone(&client);
+            std::thread::spawn(move || daemon.handle(&out, request, &client));
         }
     }
 
-    fn handle(&self, out: &Outbox, request: Request) {
+    fn handle(&self, out: &Outbox, request: Request, client: &crate::reset::gate::Client) {
         let outcome = match request.method.as_str() {
             SERVER_VERSION => Ok(json!(self.version)),
+            SERVER_METHODS => Ok(escape_rpc::methods::declared()),
             // The newest window takes the events; the journal repairs what another missed.
             SUBSCRIBE => {
                 let sink = out.clone();
@@ -104,20 +113,52 @@ impl Daemon {
                     })
                     .and_then(|snapshot| serde_json::to_value(snapshot).map_err(|e| e.to_string()))
             }
-            SERVER_SHUTDOWN => self.shutdown(out, request.id),
+            SERVER_SHUTDOWN | SERVER_SHUTDOWN_FOR_UPDATE => self.shutdown(out, request.id),
+            "harness_factory_reset" => return self.factory_reset(out, request, client),
             method if STARTS_WORK.contains(&method) => self
                 .gate
                 .enter()
                 .and_then(|_work| dispatch(&self.host, method, request.params)),
-            method => dispatch(&self.host, method, request.params),
+            method => dispatch_client(&self.host, method, request.params, client),
         };
         out.send(&Response::of(request.id, outcome));
+    }
+
+    /// The successful reset reply must reach the desktop before this daemon exits.
+    fn factory_reset(&self, out: &Outbox, request: Request, client: &crate::reset::gate::Client) {
+        let outcome = self.reset(request.params, client).and_then(|(report, _reservation)| {
+            if !out.send(&Response::of(request.id, Ok(report))) || !out.flush(FLUSH_TIMEOUT) {
+                return Err("réinitialisation effectuée mais réponse non envoyée : redémarre escape pour reprendre".into());
+            }
+            let _ = std::fs::remove_file(&self.socket);
+            std::process::exit(0);
+        });
+        out.send(&Response::of(request.id, outcome));
+    }
+
+    fn reset(
+        &self,
+        params: Value,
+        client: &crate::reset::gate::Client,
+    ) -> Result<(Value, super::gate::Reservation<'_>), String> {
+        let request =
+            serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))?;
+        let (report, reservation) = self.host.reset_from_daemon(request, client, |deadline| {
+            // The host has admitted reset, persisted its manifest and cancelled
+            // helpers. Both gates and host shutdown share the remaining 30 s.
+            self.gate
+                .reserve(deadline.saturating_duration_since(std::time::Instant::now()))
+        })?;
+        let report = serde_json::to_value(report).map_err(|e| e.to_string())?;
+        Ok((report, reservation))
     }
 
     /// Never while agents work: refused, and the daemon goes on.
     fn shutdown(&self, out: &Outbox, id: u64) -> Result<Value, String> {
         // Reserved before the check, so no start slips between it and the exit.
         let _reservation = self.gate.reserve(SHUTDOWN_WAIT)?;
+        // Mail and automatic plan wakeups enter the host directly, outside the RPC gate.
+        let _host_reservation = self.host.reserve_update()?;
         if self.host.has_running_tasks()? {
             return Err(BUSY.into());
         }
@@ -138,10 +179,14 @@ impl crate::schedules::Place for Daemon {
         &self.host
     }
 
+    fn tick(&self, run: &mut dyn FnMut()) {
+        if let Ok(_work) = self.gate.enter() {
+            run();
+        }
+    }
+
     fn start_task(&self, params: Value) -> Result<Value, String> {
-        self.gate
-            .enter()
-            .and_then(|_work| dispatch(&self.host, "harness_start", params))
+        dispatch(&self.host, "harness_start", params)
     }
 }
 
@@ -150,6 +195,124 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::time::Instant;
+
+    #[cfg(not(feature = "server"))]
+    #[test]
+    fn daemon_reset_refused_for_other_clients_does_not_cancel_helpers() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let daemon = Daemon::new(
+            HarnessHost::open(data.clone()),
+            "test".into(),
+            data.join("escaped.sock"),
+        );
+        let ready = daemon.host.ready_ref().unwrap();
+        let caller = ready.reset.client().unwrap();
+        let _other = ready.reset.client().unwrap();
+        let (login, _codes) = crate::accounts::Login::new();
+        let login = Arc::new(login);
+        ready.logins.lock().unwrap().insert(
+            "claude:default".into(),
+            crate::logins::AccountOp::SignIn(Arc::clone(&login)),
+        );
+        let error = daemon
+            .reset(json!({"dataDir": data}), &caller)
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("1 autre(s) client(s) connecté(s)"),
+            "{error}"
+        );
+        assert!(!login.is_cancelled());
+        assert!(!ready
+            .install_cancelled
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(ready.reset.enter().is_ok());
+        assert!(daemon.gate.enter().is_ok());
+    }
+
+    #[cfg(not(feature = "server"))]
+    #[test]
+    fn daemon_reset_cancels_a_login_waiting_for_the_browser_before_draining() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let host = HarnessHost::open(data.clone());
+        *host.ready_ref().unwrap().reset_login.lock().unwrap() = Some(|data, login| {
+            let runtime = data.join("runtime");
+            std::fs::create_dir_all(&runtime).unwrap();
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            std::fs::write(runtime.join("login-child"), child.id().to_string()).unwrap();
+            login.set_url("https://claude.ai/login");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !login.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(login.is_cancelled(), "reset did not cancel browser login");
+            // Admission must cover child termination and the final disk write.
+            std::fs::write(runtime.join("login-reaped"), "done").unwrap();
+            Ok(crate::accounts::LoginEnd::Cancelled)
+        });
+        let daemon = Daemon::new(host, "test".into(), data.join("escaped.sock"));
+        let client = daemon.host.ready_ref().unwrap().reset.client().unwrap();
+        let (server, reader) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let out = outbox_of(&server).unwrap();
+        std::thread::scope(|scope| {
+            let login = scope.spawn(|| {
+                daemon.handle(
+                    &out,
+                    Request {
+                        id: 1,
+                        method: "harness_login".into(),
+                        params: json!({"provider": "claude"}),
+                    },
+                    &client,
+                );
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while daemon
+                .host
+                .login_url("claude", &Default::default())
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "login never reached browser wait"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let pid: libc::pid_t = std::fs::read_to_string(data.join("runtime/login-child"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let began = Instant::now();
+            // Exercise the production reset path without exiting the test process.
+            let (report, reservation) = daemon.reset(json!({"dataDir": data}), &client).unwrap();
+            assert!(began.elapsed() < Duration::from_secs(5));
+            assert_eq!(report["phasesDone"].as_array().unwrap().len(), 7);
+            assert!(!data.exists());
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "login child not reaped");
+            assert_eq!(
+                daemon.gate.enter().err().as_deref(),
+                Some(super::super::gate::STOPPING)
+            );
+            login.join().unwrap();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response, json!({"id": 1, "result": "cancelled"}));
+            drop(reservation);
+        });
+    }
 
     #[test]
     fn a_client_that_reads_nothing_is_disconnected() {

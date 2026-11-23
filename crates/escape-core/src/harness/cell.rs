@@ -15,10 +15,11 @@ impl Harness {
     pub(super) fn run_code(
         &self,
         task: &mut Task,
-        turn: u32,
         tool_id: &str,
         code: &str,
+        mut messages: Option<&mut super::messages::ExplicitMessages>,
     ) -> Result<(Value, Vec<ToolImage>), HarnessError> {
+        let turn = task.turn;
         let mut state_lost = false;
         let mut restarted = None;
         if let Some(start) = task.kernel.ensure_started()? {
@@ -50,6 +51,24 @@ impl Harness {
         }
         // The kernel may have rewritten a secret file since the last cell.
         self.refresh_secrets(task, Look::Known)?;
+        self.collect_rlm_jobs(task)?;
+        let job_config = self.jobs_enabled().then(|| task.kernel.config.clone());
+        let query = if self.rlm_enabled() {
+            super::agents::QueryLaunches::new(task)
+                .zip(task.agents.as_deref())
+                .map(|(launches, source)| super::agents::QueryCell {
+                    source,
+                    kernel: task.kernel.config.clone(),
+                    scratch: &task.scratch,
+                    search: task.search.as_ref(),
+                    control: task.turn_control.clone(),
+                    stop: &task.agents_stop,
+                    launches,
+                    system: task.system.as_ref(),
+                })
+        } else {
+            None
+        };
         let mut handler = TurnHandler {
             harness: self,
             task_id: task.id.clone(),
@@ -69,11 +88,21 @@ impl Harness {
             cell_images: CellImages::new(named),
             secrets: task.secrets.cell(task.worktree.path.clone()),
             stream: Default::default(),
+            rlm: &mut task.rlm,
+            scratch: &task.scratch,
+            job_config,
+            query,
+            spend: &mut task.spend,
+            coordinator: task.coordinator.as_deref(),
+            turn_control: &task.turn_control,
+            messages: messages.as_deref_mut(),
+            cell_final: None,
         };
         let outcome = task.kernel.exec(code, &mut handler)?;
         handler.flush();
         let (failure, output, images) = (handler.failure, handler.output, handler.images);
         let mut cell_images = handler.cell_images;
+        let cell_final = handler.cell_final;
         let provided = handler.secrets.take_provided();
         let (touched, seen) = handler.secrets.into_parts();
         // A credential the broker sent stays masked for the rest of the task.
@@ -95,6 +124,9 @@ impl Harness {
             json!({ "toolId": tool_id, "outcome": outcome }),
         )?;
         let mut changed = self.record_files(task, turn, tool_id)?;
+        // Commands that ended before or during this cell: told with its result.
+        self.collect_rlm_jobs(task)?;
+        let jobs_note = self.rlm_job_notices(&task.id, turn)?;
         // A secret file this cell wrote: its values are masked from what follows.
         // `kernel.files` does not list an ignored `.env`; the watch saw it.
         changed.extend(touched);
@@ -116,7 +148,7 @@ impl Harness {
             cell_images.added(&source);
             self.taint(&task.id, turn, &mut task.taint, source, tool_id)?;
         }
-        if let Some(note) = cell_images.note() {
+        for note in cell_images.note().into_iter().chain(jobs_note) {
             let stdout = output["stdout"].as_str().unwrap_or_default();
             let separator = if stdout.is_empty() || stdout.ends_with('\n') {
                 ""
@@ -124,6 +156,11 @@ impl Harness {
                 "\n"
             };
             output["stdout"] = json!(format!("{stdout}{separator}{note}"));
+        }
+        if outcome.status == escape_kernel::Outcome::Ok {
+            if let (Some(messages), Some(text)) = (messages, cell_final) {
+                messages.final_message = Some(super::messages::masked_message(&text, &values));
+            }
         }
         Ok((output, images))
     }

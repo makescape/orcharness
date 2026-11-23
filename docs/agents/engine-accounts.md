@@ -95,7 +95,9 @@ also accepts the machine's Codex at another version that the manifest says is `s
 Claude Code's version is not required (decision of 06/11/2026): escape neither bundles nor installs Claude Code, and
 uses the machine's version. `CLAUDE_VERSION` (2.1.319 on 07/11/2026) is the version validated by the contract test,
 which also tries every control protocol verb escape sends, without an account; `can_use_tool` is checked only by an
-actual turn (`tests/cli_login.rs`, ignored by default). It is preferred if installed and offered for installation.
+actual turn (`tests/cli_login.rs`, ignored by default). The contract tests prefer it when the native installer kept it;
+when Claude Code is missing, the command offered installs the latest (`curl -fsSL https://claude.ai/install.sh | bash`,
+`irm https://claude.ai/install.ps1 | iex` on Windows), never this version.
 The baseline remains `check_init`: a session exposing a tool other than ours is stopped, and the version is journaled
 in its `system/init`. The MCP server escape hosts for Claude Code is called `kernel` (DEV-ESC-60, 07/11/2026): the
 model sees `mcp__kernel__run_code` and `mcp__kernel__delegate`, checked by `check_init`, `can_use_tool`,
@@ -103,5 +105,7 @@ model sees `mcp__kernel__run_code` and `mcp__kernel__delegate`, checked by `chec
 accepts both names when reading.
 On the console side, a repository path is validated with `isAbsolutePath` and named with `folderName`
 (`local-sessions.ts`), never with `startsWith('/')` or `split('/')`: the folder selector returns `C:\…` on Windows.
-Attachments go in `.escape-attachments/` in the worktree (`attachments.rs` in `escape-host`), the only place readable
-by the kernel and engine. This folder ignores itself: neither checkpoints nor the user's repository see them.
+Attachments go in `.escape-attachments/` in the worktree (`attachments.rs` in `escape-host`), where the kernel and
+engine can read them. Checkpoints exclude the reserved directory independently of its ignore file. Each attachment is
+created exclusively; if its name aliases an existing file on the current filesystem, a bounded retry chooses another
+name without overwriting either attachment.

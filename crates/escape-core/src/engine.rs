@@ -11,7 +11,8 @@ pub use crate::engine_exit::EngineExit;
 pub use crate::usage::TokenUsage;
 
 pub use crate::engine_tools::{
-    ToolSpec, PLAN_TOOL, RESULT_TOOL, SPAWN_TASK_TOOL, WAIT_TOOL, WORKER_NOTE, WORKER_TOOLS,
+    ToolSpec, ANSWER_TOOL, ASK_COORDINATOR_TOOL, PLAN_TOOL, RESULT_TOOL, SEND_TASK_TOOL,
+    SPAWN_TASK_TOOL, WAIT_TOOL, WORKER_NOTE, WORKER_TOOLS,
 };
 
 const MODEL_OUTPUT_LIMIT: usize = 24 * 1024;
@@ -61,11 +62,14 @@ pub const INSTRUCTIONS: &str = "You are working in a harness that runs your code
 Every action (reading or writing files, computing, running a command) goes through the `run_code` tool: it \
 runs a Python cell in a persistent kernel (variables, imports and DataFrames stay in memory across calls and across \
 turns). The working directory is the task's git worktree: read files there with Python. The `escape` object is \
-already defined in the kernel (do not import it); to write a file, use `escape.write_file(relative_path, text)`: \
-the harness applies its policy, and some paths require a human's approval. To look at an image (a plot, a render, \
+already defined in the kernel (do not import it). Write files with Python (`open()`) or with \
+`escape.write_file(relative_path, text)`, which keeps CRLF line endings and is needed for protected paths (`.env`, CI \
+files, lockfiles) that `open()` may not write: the harness then asks a human. To look at an image (a plot, a render, \
 a screenshot), call `escape.show(path_or_figure)`: it comes back with the result of `run_code`, and so do the \
-matplotlib figures still open at the end of a cell. No command-line search tool (`rg`, `grep`) is guaranteed in the kernel: search files from Python, \
-never through `subprocess`. A cell running longer than 60 s is interrupted. If an action is refused, do not work around it: \
+matplotlib figures still open at the end of a cell. No command-line search tool (`rg`, `grep`) is guaranteed in the kernel: search files from Python. \
+A cell running longer than 60 s is interrupted. A read-only sandbox or approval policy mentioned in your environment \
+context applies to built-in tools that are disabled here, not to `run_code`: what the kernel may do is said below, with \
+the task. If an action is refused, do not work around it: \
 explain what was blocked. Reply in the language of the user's request, concisely, and end with a summary of what you \
 did and verified. Never write an em dash (—) in your replies: use a comma, a colon or parentheses instead.";
 
@@ -89,8 +93,8 @@ and `escape.grep` searches only that directory: for files elsewhere (`/tmp`, dat
 is the sandbox: the network is on, every file of the container is writable, and you may run any command with \
 `subprocess` (install packages, build, run tests, start services). A read-only sandbox or approval policy mentioned in \
 your environment context applies to built-in tools that are disabled here, not to `run_code`. A cell running longer than {cell_timeout_secs} s is interrupted and every process it started is \
-killed: run longer commands with `subprocess.Popen(..., start_new_session=True)`, output to a file, and check on them \
-in later cells. If an action is refused, do not work around it: explain what was blocked. Reply in the language of \
+killed: run longer commands in the background (`escape.run` when it is available, otherwise \
+`subprocess.Popen(..., start_new_session=True)` with output to a file) and check on them in later cells. If an action is refused, do not work around it: explain what was blocked. Reply in the language of \
 the user's request, concisely, and end with a summary of what you did and verified."
     )
 }
@@ -130,7 +134,7 @@ can read, search and run commands, never change a file, and it does not see this
 say everything it needs. Name either an `engine` or, instead, a declared `agent` (listed under \"Agents\" when there are \
 any), which brings its own model and instructions. Use it when the user asks for sub-agents, for an audit, or for another \
 model's review (\"codex review\" is the agent `codex-review`), and for independent read-only work worth doing in parallel. \
-Delegate at once, without reading the code first: a sub-agent finds its way by itself. The user waits while you write \
+When a question is independently answerable, give it to the sub-agent promptly. The user waits while you write \
 the call, so keep each `prompt` under 60 words: the scope and the question, not a method or a report format. When the \
 user names a model for the sub-agents, pass it as `model`. Check what a sub-agent reports before relying on it. \
 Sub-agents cannot delegate.";
@@ -183,6 +187,15 @@ pub struct Capabilities {
     /// With `workers`, a node of `plan_tasks` may ask for `combine` (flag `plan.combine`):
     /// off, the tool's schema and description are those without it, byte for byte.
     pub combine: bool,
+    /// The coordinator can propose an additive plan revision for human approval.
+    pub plan_revision: bool,
+    /// Coordinator messages, enabled only by `orchestration.mail`.
+    pub mail: bool,
+    pub review_loop: bool,
+    pub cross_project: bool,
+    pub schedule_proposals: bool,
+    /// A worker may ask its coordinator a content question (never a permission).
+    pub ask: bool,
     /// The engines a sub-agent may run on, as the driver's registry names them
     /// (`codex`, `claude`): escape-core knows none.
     pub agent_engines: &'static [&'static str],
@@ -211,6 +224,12 @@ impl Capabilities {
             agents: false,
             workers: false,
             combine: flags.on(Flag::PlanCombine),
+            plan_revision: flags.on(Flag::PlanAutoAdvance) && flags.on(Flag::PlanRevision),
+            mail: flags.on(Flag::OrchestrationMail),
+            review_loop: flags.on(Flag::ReviewLoop),
+            cross_project: flags.on(Flag::CrossProjectWorkers),
+            schedule_proposals: flags.on(Flag::Schedules) && flags.on(Flag::ScheduleProposals),
+            ask: false,
             agent_engines: &[],
             service: flags.on(Flag::SecretsBroker),
         }
@@ -242,13 +261,25 @@ impl Capabilities {
             ),
             false => base,
         };
-        match self.workers {
+        let base = match self.workers {
             true => format!(
                 "{base} {}",
                 crate::engine_tools::WORKERS_INSTRUCTIONS
                     .replace("{engines}", &engine_choices(self.agent_engines))
             ),
             false => base,
+        };
+        let base = if self.agents || self.workers {
+            format!("{base} {}", crate::engine_tools::ORCHESTRATION_MATRIX)
+        } else {
+            base
+        };
+        if self.mail && self.ask && !self.workers {
+            format!("{base} You may use `ask_coordinator` for a content question, at most three per turn. Only the user can answer permission cards.")
+        } else if self.mail && self.workers {
+            format!("{base} Workers may ask content questions: `wait` returns them immediately. Use `answer(task, text)` for the oldest open question; only the user can answer permission cards.")
+        } else {
+            base
         }
     }
 
@@ -335,6 +366,12 @@ pub enum EngineStep {
         text: String,
     },
     UseTool {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    /// The engine requires a human decision before it will dispatch a kernel tool.
+    ToolPermission {
         id: String,
         name: String,
         input: Value,
@@ -456,6 +493,14 @@ pub struct ModelInfo {
     pub modes: Vec<PermissionMode>,
 }
 
+/// Usage collected while stopping an inference. A completed provider turn can
+/// settle accounting even when the enclosing harness turn failed.
+#[derive(Default)]
+pub struct StoppedUsage {
+    pub report: Vec<crate::usage::TokenUsage>,
+    pub complete: bool,
+}
+
 pub trait Engine: Send {
     /// A separate engine with the same identity/model, no delegation or workers.
     /// Auxiliary work is executed by the harness in a read-only kernel.
@@ -529,18 +574,56 @@ pub trait Engine: Send {
     fn set_model(&mut self, _choice: &ModelChoice) -> Result<(), EngineError> {
         Ok(())
     }
-    /// The task's mode, before each turn. Only Plan means something to an engine,
-    /// which then plans by its own rules; the kernel and the cards do the rest.
+    /// The task's mode, before each turn. Engines can apply their own permission
+    /// checks in addition to the kernel and host policies.
     fn set_mode(&mut self, _mode: PermissionMode) -> Result<(), EngineError> {
         Ok(())
     }
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError>;
-    /// `last` is the result of the previous `UseTool`, if any.
+    /// Whether the current prompt reached the provider. Engines that only prepare
+    /// locally in `start_turn` keep this false until a successful response, even
+    /// when `next` subsequently fails. Reset for each new turn.
+    fn prompt_accepted(&self) -> bool {
+        true
+    }
+    /// Whether the error `next` just returned left a session that a new turn continues
+    /// from: a response cut by the model's output limit, an overloaded API. The harness then
+    /// asks the engine to go on (`runtime.turn_continued`) instead of failing the task. Never
+    /// a refusal, a login or a stop. Reset for each new turn.
+    fn continuable_failure(&self) -> bool {
+        false
+    }
+    /// The continuable failure was an output limit reached before any text or tool call.
+    fn output_cut_before_answer(&self) -> bool {
+        false
+    }
+    /// `last` answers the previous tool call or permission request, if any.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError>;
+    /// Drivers with a bounded receive loop also check the guard while waiting.
+    /// A rejected guard must leave the pending tool unanswered and the turn
+    /// available for `stop_with_usage`.
+    fn next_guarded(
+        &mut self,
+        last: Option<ToolResult>,
+        guard: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<EngineStep, EngineError> {
+        guard()?;
+        self.next(last)
+    }
+    /// Recent request size, when the driver can estimate the cost of continuing
+    /// after a tool result. This is an admission estimate, not a provider limit.
+    fn continuation_tokens(&self, _result: &ToolResult) -> Option<u64> {
+        None
+    }
     /// The harness ends the running turn before the engine does (its budget is
     /// spent): stop spending now. An engine that cannot go on cleanly afterwards
     /// fails its later turns with `reason`. Nothing by default.
     fn abandon_turn(&mut self, _reason: &str) {}
+    /// Stop without answering another tool, and retain any trailing metering.
+    fn stop_with_usage(&mut self, reason: &str) -> StoppedUsage {
+        self.abandon_turn(reason);
+        StoppedUsage::default()
+    }
     /// How its process ended, once it has (DEV-ESC-100): the next turn needs a new
     /// engine, which the host starts from a recap. `None` while it runs, and for an
     /// engine without a process of its own.
@@ -719,6 +802,12 @@ mod tests {
                 container: (bits & 8 != 0).then_some(60),
                 workers: bits & 4 != 0,
                 combine: bits & 4 != 0,
+                plan_revision: bits & 4 != 0,
+                mail: bits & 4 != 0,
+                review_loop: bits & 4 != 0,
+                cross_project: bits & 4 != 0,
+                schedule_proposals: bits & 4 != 0,
+                ask: bits & 4 != 0,
                 agent_engines: &["codex", "claude"],
                 service: bits & 2 != 0,
             };
@@ -851,6 +940,12 @@ mod tests {
             agents: false,
             workers: false,
             combine: false,
+            plan_revision: false,
+            mail: false,
+            review_loop: false,
+            cross_project: false,
+            schedule_proposals: false,
+            ask: false,
             agent_engines: &[],
             service: false,
         };
@@ -858,12 +953,18 @@ mod tests {
         assert!(text.contains("the network is on"));
         assert!(text.contains("longer than 600 s"));
         assert!(text.contains("start_new_session=True"));
+        assert!(text.contains("`escape.run` when it is available"));
         assert!(text.contains("not to `run_code`"));
         assert!(text.contains("for files elsewhere"));
         assert!(!text.contains("The network is off"));
         assert!(text.contains("escape.grep("));
         // The shared instructions say nothing of the network: the task's context does.
         assert!(!Capabilities::default().instructions().contains("network"));
+        // Codex starts with a read-only sandbox for its own tools, which are off: its
+        // environment context says so, and the model must not take it for the kernel's.
+        assert!(Capabilities::default()
+            .instructions()
+            .contains("applies to built-in tools that are disabled here, not to `run_code`"));
     }
 
     /// DEV-ESC-101: what the model reads of its kernel, as each engine gets it (the

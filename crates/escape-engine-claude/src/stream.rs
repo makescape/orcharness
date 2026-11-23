@@ -20,7 +20,8 @@ pub enum StreamError {
     Spawn(std::io::Error),
     #[error(
         "pont Claude Agent SDK introuvable ou non exécutable ({0}) : réinstaller escape ou définir \
-         ESCAPE_CLAUDE_SDK ; pour revenir à `claude -p`, désactiver le flag claude.sdk (claude.sdk=off)"
+         ESCAPE_CLAUDE_SDK ; pour revenir à `claude -p`, désactiver le flag claude.sdk (claude.sdk=off){hint}",
+        hint = bridge_loader_hint(.0)
     )]
     SpawnBridge(std::io::Error),
     #[error("Claude Code arrêté : {0}")]
@@ -31,6 +32,14 @@ pub enum StreamError {
     Control { what: String, message: String },
     #[error("écriture vers Claude Code : {0}")]
     Write(std::io::Error),
+}
+
+fn bridge_loader_hint(error: &std::io::Error) -> &'static str {
+    if cfg!(target_os = "linux") && error.kind() == std::io::ErrorKind::NotFound {
+        "; si le fichier existe, vérifier aussi son interpréteur ou son chargeur ELF et les bibliothèques requises"
+    } else {
+        ""
+    }
 }
 
 enum Incoming {
@@ -166,7 +175,7 @@ impl ClaudeProcess {
         if let Some(reason) = &self.closed {
             return Err(self.closed_error(&reason.clone()));
         }
-        let mut line = serde_json::to_vec(message).expect("JSON values serialize");
+        let mut line = json_line(message).into_bytes();
         line.push(b'\n');
         self.stdin
             .write_all(&line)
@@ -203,6 +212,12 @@ impl ClaudeProcess {
         let deadline = Instant::now() + timeout;
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(StreamError::Timeout {
+                    what,
+                    seconds: timeout.as_secs(),
+                });
+            }
             let message = match self.incoming.recv_timeout(wait) {
                 Ok(Incoming::Line(message)) => message,
                 Ok(Incoming::Closed(reason)) => {
@@ -241,7 +256,7 @@ impl ClaudeProcess {
 
     /// Next message; `Ok(None)` on timeout.
     pub fn next(&mut self, timeout: Duration) -> Result<Option<Value>, StreamError> {
-        if let Some(message) = self.queued.pop_front() {
+        if let Some(message) = self.next_queued() {
             return Ok(Some(message));
         }
         if let Some(reason) = &self.closed {
@@ -256,6 +271,11 @@ impl ClaudeProcess {
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(self.closed_error("lecteur arrêté")),
         }
+    }
+
+    /// Frames already read while waiting for a control response.
+    pub fn next_queued(&mut self) -> Option<Value> {
+        self.queued.pop_front()
     }
 }
 
@@ -291,5 +311,68 @@ impl Drop for ClaudeProcess {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_missing_bridge_interpreter_includes_an_actionable_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = dir.path().join("bridge");
+        std::fs::write(&bridge, "#!/definitely-absent-interpreter\n").unwrap();
+        std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = Command::new(&bridge);
+        command.env("ESCAPE_SDK_BRIDGE", "1");
+        let error = match ClaudeProcess::spawn(command) {
+            Err(StreamError::SpawnBridge(error)) => StreamError::SpawnBridge(error),
+            _ => panic!("expected a bridge spawn error"),
+        };
+        assert!(error.to_string().contains("chargeur ELF"));
+
+        let mut missing = Command::new(dir.path().join("missing"));
+        missing.env("ESCAPE_SDK_BRIDGE", "1");
+        assert!(matches!(
+            ClaudeProcess::spawn(missing),
+            Err(StreamError::SpawnBridge(_))
+        ));
+
+        let mut missing_cwd = Command::new(&bridge);
+        missing_cwd
+            .env("ESCAPE_SDK_BRIDGE", "1")
+            .current_dir(dir.path().join("missing"));
+        assert!(matches!(
+            ClaudeProcess::spawn(missing_cwd),
+            Err(StreamError::SpawnBridge(_))
+        ));
+    }
+}
+
+/// One JSON line for a Node reader. JSON allows U+2028 and U+2029 raw inside a string, but
+/// Node's `readline` (Claude Code, the SDK bridge) also ends a line on them: a tool output
+/// holding one cut the frame in two and stopped the session (Terminal-Bench,
+/// live-database-cutover, 20/11/2026). Escaped, the value is the same.
+pub(crate) fn json_line(message: &Value) -> String {
+    serde_json::to_string(message)
+        .expect("JSON values serialize")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+#[cfg(test)]
+mod json_line_tests {
+    use super::json_line;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn line_separators_are_escaped_and_the_value_is_kept() {
+        let message = json!({"output": "a\u{2028}b\u{2029}c\né"});
+        let line = json_line(&message);
+        assert!(!line.contains('\u{2028}') && !line.contains('\u{2029}') && !line.contains('\n'));
+        assert!(line.contains("\\u2028") && line.contains("\\u2029"));
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), message);
     }
 }

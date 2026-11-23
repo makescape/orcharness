@@ -8,9 +8,12 @@
 #
 #   bench/decisive/run.sh --dry-run [--phase P] [--campaign DIR]
 #   bench/decisive/run.sh --phase P [--campaign DIR] [--yes]
+#   bench/decisive/run.sh --dry-run --phase tbench --codex-baseline
+# --codex-baseline selects only the external Codex native and Escape control arms.
 #
 # Phases: guard (escape-harness bench, macOS Seatbelt), pilot (one attempt of 3 seeded tasks per corpus and
-# runnable arm, never analysed), tbench, modif (Harbor + Docker), analyze, all (guard tbench modif analyze).
+# runnable arm, never analysed), tbench, modif (Harbor + Docker), pilot-workers and workers (paired worktree
+# arms only, on native Linux x86-64 Docker), analyze, all (guard tbench modif analyze).
 # Without --campaign a new directory is created under ${DECISIVE_HOME:-$HOME/escape-decisive}; an existing
 # campaign is resumed only with --campaign and only if its fingerprint (protocol, scripts, commit, working
 # tree, binaries, host) still matches. Finished jobs are skipped; an interrupted Harbor job is continued under
@@ -41,10 +44,12 @@ MODE=run
 PHASE=""
 CAMPAIGN=""
 YES=0
+CODEX_BASELINE=0
 while [[ $# -gt 0 ]]; do
   case $1 in
     --dry-run) MODE=dry ;;
     --yes) YES=1 ;;
+    --codex-baseline) CODEX_BASELINE=1 ;;
     --phase)
       [[ $# -ge 2 ]] || { echo "--phase attend une phase" >&2; exit 4; }
       PHASE=$2; shift ;;
@@ -60,10 +65,15 @@ if [[ -z $PHASE ]]; then
   [[ $MODE == dry ]] && PHASE=all || { echo "--phase est obligatoire hors --dry-run" >&2; exit 4; }
 fi
 case $PHASE in
-  guard | pilot | tbench | modif | analyze) PHASES=$PHASE ;;
+  guard | pilot | tbench | modif | workers | pilot-workers | analyze) PHASES=$PHASE ;;
   all) PHASES="guard tbench modif analyze" ;;
-  *) echo "phase inconnue : $PHASE (guard, pilot, tbench, modif, analyze, all)" >&2; exit 4 ;;
+  *) echo "phase inconnue : $PHASE (guard, pilot, tbench, modif, workers, pilot-workers, analyze, all)" >&2; exit 4 ;;
 esac
+
+if [[ $CODEX_BASELINE == 1 && ! $PHASE =~ ^(tbench|modif|pilot|analyze)$ ]]; then
+  echo "--codex-baseline requiert tbench, modif, pilot ou analyze" >&2
+  exit 4
+fi
 
 py() { python3 -I -B "$DIR/decisive.py" "$@"; }
 p() { py get "$PROTOCOL" "$1"; }
@@ -71,7 +81,7 @@ title() { printf '\n== %s ==\n' "$*"; }
 fail() { local code=$1; shift; printf 'erreur : %s\n' "$*" >&2; exit "$code"; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi | awk '{print $1}'; }
 has_phase() { [[ " $PHASES " == *" $1 "* ]]; }
-harbor_phases() { has_phase pilot || has_phase tbench || has_phase modif; }
+harbor_phases() { has_phase pilot || has_phase tbench || has_phase modif || has_phase workers || has_phase pilot-workers; }
 
 # A failed prerequisite stops a real run at once; a dry run collects them and reports them all at the end.
 BLOCKERS=()
@@ -170,6 +180,9 @@ fi
 # printed and recorded (versions.json, claudeAuth); a value is never printed.
 CLAUDE_AUTH=absent
 CLAUDE_UNAVAILABLE=""
+if [[ $CODEX_BASELINE == 1 ]]; then
+  CLAUDE_UNAVAILABLE="hors périmètre du contrôle Codex"
+else
 case $(printf '%s' "${CLAUDE_FORCE_OAUTH:-}" | tr '[:upper:]' '[:lower:]') in
   1 | true | yes | on) CLAUDE_AUTH=oauth ;;
   0 | false | no | off) CLAUDE_AUTH=api-key ;;
@@ -212,6 +225,7 @@ case $CLAUDE_AUTH in
   api-key) echo "  identifiant Claude : api-key (ANTHROPIC_API_KEY, facturée à l'usage)" ;;
   *) echo "  identifiant Claude : absent" ;;
 esac
+fi
 [[ -z $CLAUDE_UNAVAILABLE ]] && echo "  ✓ bras Claude sur Harbor : les deux avec l'identifiant $CLAUDE_AUTH" \
   || echo "  bras Claude sur Harbor indisponibles : $CLAUDE_UNAVAILABLE (README, G1)"
 for option in --yes --repeat --engines --bench-dir --account --data --claude-model --claude-effort --codex-home; do
@@ -231,6 +245,7 @@ if has_phase guard; then
   [[ $CLAUDE_FOUND != absent ]] && echo "  ✓ Claude Code $CLAUDE_FOUND" || need 4 "Claude Code introuvable (ESCAPE_CLAUDE)"
   [[ $CODEX_FOUND != absent ]] && echo "  ✓ Codex $CODEX_FOUND" || need 4 "Codex introuvable (ESCAPE_CODEX)"
 fi
+WORKTREE_UNAVAILABLE=""
 if harbor_phases; then
   if command -v harbor >/dev/null 2>&1; then
     version=$(harbor --version 2>/dev/null | head -1 || true)
@@ -238,7 +253,11 @@ if harbor_phases; then
   else
     need 4 "harbor absent du PATH (uv tool install harbor==$HARBOR_VERSION ; non vérifié ici)"
   fi
-  docker info >/dev/null 2>&1 && echo "  ✓ Docker" || need 4 "Docker indisponible"
+  DOCKER_PLATFORM=$(docker info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null) || need 4 "Docker indisponible"
+  echo "  Docker : ${DOCKER_PLATFORM:-indisponible}"
+  if [[ $CODEX_BASELINE == 1 && ! $DOCKER_PLATFORM =~ ^linux/(x86_64|amd64)$ ]]; then
+    need 4 "le contrôle Codex requiert Docker Linux x86-64 natif (actuel : ${DOCKER_PLATFORM:-indisponible})"
+  fi
   for bin in escape-harness codex-x86_64-unknown-linux-musl codex-code-mode-host-x86_64-unknown-linux-musl; do
     [[ -f "$TB_BIN_DIR/$bin" ]] || need 4 "binaire Linux absent : $TB_BIN_DIR/$bin (tbench/escape_agent.py, docstring)"
   done
@@ -246,10 +265,25 @@ if harbor_phases; then
   if has_phase tbench || has_phase pilot; then
     [[ -d ${TB_TASKS:-} ]] || need 4 "TB_TASKS : dossier des tâches $(p corpora.tbench.dataset) téléchargées par Harbor"
   fi
-  if has_phase modif || has_phase pilot; then
+  if has_phase modif || has_phase pilot || has_phase workers || has_phase pilot-workers; then
     [[ -n $(p corpora.modif.datasetVersion) ]] || need 3 "corpora.modif.datasetVersion non épinglé : l'épingler (harbor datasets list) avant toute passe"
     [[ -d ${MODIF_TASKS:-} ]] || need 4 "MODIF_TASKS : dossier des tâches $(p corpora.modif.dataset) téléchargées par Harbor"
     [[ -f ${MODIF_METADATA:-} ]] || need 4 "MODIF_METADATA : $(p corpora.modif.metadataSource)"
+    if [[ $MODE == run ]]; then
+      case $DOCKER_PLATFORM in
+        linux/x86_64 | linux/amd64)
+          if ! docker run --rm --network none --platform linux/amd64 \
+            --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+            -e ESCAPE_SANDBOX=landlock -v "$TB_BIN_DIR:/b:ro" --entrypoint /b/escape-harness \
+            "$PROBE_IMAGE" status --data /tmp/escape-worktree-probe 2>&1 | grep '^Sandbox  : landlock$'; then
+            WORKTREE_UNAVAILABLE="G5 (sandbox Landlock ou namespaces indisponibles sur Docker)"
+          fi ;;
+        *) WORKTREE_UNAVAILABLE="G5 (Docker Linux x86-64 natif requis, daemon actuel : $DOCKER_PLATFORM)" ;;
+      esac
+      if [[ -n $WORKTREE_UNAVAILABLE ]] && { has_phase workers || has_phase pilot-workers; }; then
+        fail 4 "$WORKTREE_UNAVAILABLE"
+      fi
+    fi
   fi
 fi
 
@@ -275,9 +309,11 @@ STATE="$CAMPAIGN/state/jobs.tsv"
 
 fingerprint_common() {
   local f
-  for f in "$PROTOCOL" "$DIR/decisive.py" "$SELF" "$ROOT/tbench/wave.sh" "$ROOT/tbench/temoin.sh" "$ROOT/tbench/escape_agent.py"; do
+  for f in "$PROTOCOL" "$DIR/decisive.py" "$SELF" "$ROOT/tbench/wave.sh" "$ROOT/tbench/temoin.sh" \
+    "$ROOT/tbench/escape_agent.py" "$ROOT/tbench/worktree_result.py" "$ROOT/tbench/worktrees.compose.yml"; do
     echo "${f#"$ROOT"/} $(sha "$f")"
   done
+  echo "codex-baseline $CODEX_BASELINE"
   echo "commit $(git -C "$ROOT" rev-parse HEAD)"
   echo "tree $( { git -C "$ROOT" diff HEAD; git -C "$ROOT" status --porcelain; } | sha)"
 }
@@ -291,6 +327,7 @@ fingerprint_harbor() {
     echo "$bin $(sha "$TB_BIN_DIR/$bin")"
   done
   echo "harbor $(harbor --version 2>/dev/null | head -1)"
+  echo "docker $(docker info --format '{{.OSType}}/{{.Architecture}} {{.KernelVersion}}')"
   echo "host $(hostname) $(uname -srm)"
 }
 # First use writes the lock; every later job compares with it and refuses on any difference.
@@ -355,6 +392,8 @@ fi
 
 record() { printf '%s\t%s\t%s\t%s\t%s\n' "$@" >>"$STATE"; }
 is_done() { [[ -f $STATE ]] && awk -F'\t' -v j="$1" '$4 == j && $5 == "done" {found = 1} END {exit !found}' "$STATE"; }
+attempt_seen() { [[ -f $STATE ]] && awk -F'\t' -v j="$1" '$4 == j && $5 == "started" {found = 1} END {exit !found}' "$STATE"; }
+attempt_settled() { [[ -f $STATE ]] && awk -F'\t' -v j="$1" '$4 == j && $5 == "started" {open = 1} $4 == j && $5 == "attempt_finished" {open = 0; seen = 1} END {exit !(seen && !open)}' "$STATE"; }
 
 # ---------------------------------------------------------------- task lists
 
@@ -381,7 +420,8 @@ prepare_tasks() { # corpus: writes tasks/<corpus>.txt once, then checks the data
 
 harbor_command() { # runner corpus job arm: fills CMD (tasks are appended by the caller)
   local runner=$1 corpus=$2 job=$3 arm=$4 base=${2#pilot-}
-  local env=(env "DATASET=$(dataset_of "$corpus")" "TASK_PREFIX=$(p "corpora.$base.taskPrefix")" "JOBS=$JOBS" K=1 "N=$N")
+  local env=(env "DATASET=$(dataset_of "$corpus")" "TASK_PREFIX=$(p "corpora.$base.taskPrefix")" "JOBS=$JOBS" K=1 "N=$N"
+    WORKTREE=off WORKERS=off)
   # H3 arms (README, G2): the arm's escape flags and review trigger, from the protocol, for wave.sh
   # (FLAGS, REVIEW); none for the H1 arms, whose command is unchanged.
   local options line listed
@@ -391,7 +431,10 @@ harbor_command() { # runner corpus job arm: fills CMD (tasks are appended by the
   env+=(${options[@]+"${options[@]}"})
   # Same program on both arms of a provider: the version recorded at the campaign's start.
   # One credential kind on both Claude arms (CLAUDE_AUTH, never a value): the scripts drop the other credential.
-  local claude=("CLAUDE_VERSION=$CLAUDE_VERSION" "CLAUDE_MODEL=$CLAUDE_MODEL" "CLAUDE_EFFORT=$CLAUDE_EFFORT" "CLAUDE_AUTH=$CLAUDE_AUTH")
+  # Terminal-Bench runs Claude at its own effort (corpora.tbench.claudeEffort, checked by check-protocol).
+  local effort
+  effort=$(p "corpora.$base.claudeEffort" 2>/dev/null || echo "$CLAUDE_EFFORT")
+  local claude=("CLAUDE_VERSION=$CLAUDE_VERSION" "CLAUDE_MODEL=$CLAUDE_MODEL" "CLAUDE_EFFORT=$effort" "TB_CLAUDE_EFFORT=$effort" "CLAUDE_AUTH=$CLAUDE_AUTH")
   case $runner in
     temoin) CMD=("${env[@]}" "CODEX_VERSION=$CODEX_VERSION" "$ROOT/tbench/temoin.sh" "$job") ;;
     wave) CMD=("${env[@]}" "BIN=$TB_BIN_DIR" "$ROOT/tbench/wave.sh" "$job") ;;
@@ -417,21 +460,48 @@ run_harbor_job() { # corpus arm rep job runner
   for attempt in 0 1 2; do
     name=$job
     [[ $attempt -gt 0 ]] && name="$job-c$attempt"
-    if [[ -d "$JOBS/$name" ]]; then names+=("$name"); continue; fi
-    if [[ ${#names[@]} -gt 0 ]]; then missing=$(py missing "$JOBS" "$tasks" "${names[@]}"); else missing=$(cat "$tasks"); fi
+    if attempt_seen "$name" && ! attempt_settled "$name"; then
+      echo "  ⚠ $name : fin de tentative inconnue ; aucune reprise automatique"
+      INCOMPLETE=1
+      return 0
+    fi
+    if attempt_seen "$name" && [[ ! -d "$JOBS/$name" ]]; then
+      echo "  ⚠ $name : résultats de tentative absents ; aucune reprise automatique"
+      INCOMPLETE=1
+      return 0
+    fi
+    if [[ -d "$JOBS/$name" ]]; then
+      if ! attempt_settled "$name"; then
+        echo "  ⚠ $name : fin de tentative inconnue ; aucune reprise automatique"
+        INCOMPLETE=1
+        return 0
+      fi
+      names+=("$name"); continue
+    fi
+    if [[ ${#names[@]} -gt 0 ]]; then
+      missing=$(py missing --arm "$PROTOCOL" "$arm" "$JOBS" "$tasks" "${names[@]}")
+    else
+      missing=$(cat "$tasks")
+    fi
     [[ -z $missing ]] && break
     lock harbor fingerprint_harbor
     check_versions
     harbor_command "$runner" "$corpus" "$name" "$arm"
+    printf '%s\n' "$missing" >"$CAMPAIGN/state/$name.tasks"
     record "$corpus" "$arm" "$rep" "$name" started
     echo "  [$name] $(echo "$missing" | wc -l | tr -d ' ') tâche(s)"
     started=$(date +%s)
     # shellcheck disable=SC2086 # one task name per word
     "${CMD[@]}" $missing </dev/null >"$CAMPAIGN/logs/$name.log" 2>&1 || echo "  harbor run : code $? (voir logs/$name.log)"
+    record "$corpus" "$arm" "$rep" "$name" attempt_finished
     echo "  [$name] $(( $(date +%s) - started )) s"
     names+=("$name")
   done
-  if [[ ${#names[@]} -gt 0 ]]; then missing=$(py missing "$JOBS" "$tasks" "${names[@]}"); else missing=$(cat "$tasks"); fi
+  if [[ ${#names[@]} -gt 0 ]]; then
+    missing=$(py missing --arm "$PROTOCOL" "$arm" "$JOBS" "$tasks" "${names[@]}")
+  else
+    missing=$(cat "$tasks")
+  fi
   if [[ -z $missing ]]; then
     record "$corpus" "$arm" "$rep" "$job" done
   else
@@ -446,9 +516,14 @@ UNAVAILABLE=""
 if [[ -n $CLAUDE_UNAVAILABLE ]]; then
   UNAVAILABLE="claude-natif:G1 ($CLAUDE_UNAVAILABLE),claude-escape:G1 ($CLAUDE_UNAVAILABLE)"
 fi
+if [[ -n $WORKTREE_UNAVAILABLE ]]; then
+  UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE,}codex-escape-workers-control:$WORKTREE_UNAVAILABLE,codex-escape-workers:$WORKTREE_UNAVAILABLE"
+fi
 
 phase_harbor() { # tbench | modif | pilot
   local kind tag corpus arm rep job runner gap
+  local selection=""
+  [[ $CODEX_BASELINE == 0 ]] || selection=--codex-baseline
   title "Phase $1"
   if [[ $MODE == run ]]; then
     if [[ $1 == pilot ]]; then
@@ -457,6 +532,12 @@ phase_harbor() { # tbench | modif | pilot
         [[ -f "$CAMPAIGN/tasks/pilot-$corpus.txt" ]] \
           || py pilot-tasks "$PROTOCOL" "$CAMPAIGN/tasks/$corpus.txt" >"$CAMPAIGN/tasks/pilot-$corpus.txt"
       done
+    elif [[ $1 == pilot-workers ]]; then
+      prepare_tasks modif
+      [[ -f "$CAMPAIGN/tasks/pilot-modif.txt" ]] \
+        || py pilot-tasks "$PROTOCOL" "$CAMPAIGN/tasks/modif.txt" >"$CAMPAIGN/tasks/pilot-modif.txt"
+    elif [[ $1 == workers ]]; then
+      prepare_tasks modif
     else
       prepare_tasks "$1"
     fi
@@ -468,9 +549,9 @@ phase_harbor() { # tbench | modif | pilot
       continue
     fi
     tag=$corpus
-    [[ $1 == pilot ]] && tag="pilot-$corpus"
+    [[ $1 == pilot || $1 == pilot-workers ]] && tag="pilot-$corpus"
     run_harbor_job "$tag" "$arm" "$rep" "$job" "$runner"
-  done < <(py plan "$PROTOCOL" "$1" --unavailable "$UNAVAILABLE")
+  done < <(py plan "$PROTOCOL" "$1" --unavailable "$UNAVAILABLE" ${selection:+"$selection"})
 }
 
 phase_guard() {
@@ -517,7 +598,7 @@ fi
 for phase in $PHASES; do
   case $phase in
     guard) phase_guard ;;
-    pilot | tbench | modif) phase_harbor "$phase" ;;
+    pilot | tbench | modif | workers | pilot-workers) phase_harbor "$phase" ;;
     analyze)
       title "Analyse"
       if [[ $MODE == dry ]]; then
@@ -530,7 +611,11 @@ done
 
 if [[ $MODE == dry ]]; then
   title "Estimation"
-  py estimate "$PROTOCOL"
+  if [[ $CODEX_BASELINE == 1 ]]; then
+    py estimate "$PROTOCOL" | awk '/^Estimate/ || /^codex-natif +/ || /^codex-escape +/'
+  else
+    py estimate "$PROTOCOL"
+  fi
   if [[ ${#BLOCKERS[@]} -gt 0 ]]; then
     title "Bloquants avant une vraie passe"
     printf '  ✗ %s\n' "${BLOCKERS[@]}"

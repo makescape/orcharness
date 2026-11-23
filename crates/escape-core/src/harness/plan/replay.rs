@@ -3,9 +3,10 @@
 //! from its worker's own journal and session. Pure functions, so that a restart, the
 //! model and the window read the same state.
 use super::graph::PlanNode;
+use super::revision::{ApprovedRevision, RevisionJournal};
 use crate::harness::workers::{pending_card, WorkerState};
 use escape_store::journal::Event;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -15,6 +16,8 @@ use std::collections::HashMap;
 pub enum NodeState {
     /// Not started: some task it comes after is not done yet.
     Pending,
+    /// A launch was reserved, but no worker is durably associated with it yet.
+    Uncertain,
     Working,
     /// A card of its worker waits for the user: what it asks.
     WaitingForUser {
@@ -36,6 +39,7 @@ impl NodeState {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Uncertain => "uncertain",
             Self::Working => "working",
             Self::WaitingForUser { .. } => "waiting_for_user",
             Self::Done => "done",
@@ -49,6 +53,7 @@ impl NodeState {
         let text = |key: &str| payload[key].as_str().unwrap_or_default().to_owned();
         Some(match payload["state"].as_str()? {
             "pending" => Self::Pending,
+            "uncertain" => Self::Uncertain,
             "working" => Self::Working,
             "waiting_for_user" => Self::WaitingForUser {
                 request: text("request"),
@@ -82,6 +87,17 @@ pub struct NodeView {
     pub state: NodeState,
 }
 
+/// The immutable result of the assigned worker attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct AcceptedCheckpoint {
+    pub attempt: u64,
+    #[serde(rename = "intentSeq")]
+    pub intent_seq: i64,
+    pub turn: u32,
+    pub base: String,
+    pub commit: String,
+}
+
 /// A plan of a coordinator, as its journal says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanView {
@@ -89,12 +105,30 @@ pub struct PlanView {
     pub nodes: Vec<NodeView>,
 }
 
+pub(super) struct ReplayedPlan {
+    pub view: PlanView,
+    pub declared_seq: i64,
+    pub revised_nodes: HashMap<String, ApprovedRevision>,
+    pub automatic: Option<Value>,
+    pub intents: HashMap<String, i64>,
+    pub accepted: HashMap<String, AcceptedCheckpoint>,
+}
+
 /// The plans of a coordinator, oldest first, from its own journal: each node with the
 /// last state journaled for it. A node is started once a `worker.spawned` or a
 /// `plan.node` names its task, and never again.
 pub fn replay(events: &[Event]) -> Vec<PlanView> {
-    let mut plans: Vec<PlanView> = Vec::new();
+    replay_with_evidence(events)
+        .into_iter()
+        .map(|plan| plan.view)
+        .collect()
+}
+
+pub(super) fn replay_with_evidence(events: &[Event]) -> Vec<ReplayedPlan> {
+    let mut plans: Vec<ReplayedPlan> = Vec::new();
+    let mut revisions = RevisionJournal::default();
     for event in events {
+        revisions.observe(event);
         let p = &event.payload;
         match event.kind.as_str() {
             "plan.declared" => {
@@ -104,28 +138,88 @@ pub fn replay(events: &[Event]) -> Vec<PlanView> {
                 ) else {
                     continue;
                 };
-                plans.push(PlanView {
-                    id: id.to_owned(),
-                    nodes: nodes
-                        .into_iter()
-                        .map(|node| NodeView {
-                            node,
-                            task: None,
-                            state: NodeState::Pending,
-                        })
-                        .collect(),
+                plans.push(ReplayedPlan {
+                    view: PlanView {
+                        id: id.to_owned(),
+                        nodes: nodes
+                            .into_iter()
+                            .map(|node| NodeView {
+                                node,
+                                task: None,
+                                state: NodeState::Pending,
+                            })
+                            .collect(),
+                    },
+                    declared_seq: event.seq,
+                    revised_nodes: HashMap::new(),
+                    automatic: p.get("automatic").cloned(),
+                    intents: HashMap::new(),
+                    accepted: HashMap::new(),
                 });
             }
-            "worker.spawned" | "plan.node" => {
-                let Some(view) = find(&mut plans, p) else {
+            "plan.revised" => {
+                if let Some(plan) = plans.last_mut().filter(|plan| p["plan"] == plan.view.id) {
+                    revisions.apply(plan, event);
+                }
+            }
+            "plan.attempt_intent" | "worker.spawned" | "plan.node" => {
+                let Some((plan, node)) = find(&mut plans, p) else {
                     continue;
                 };
+                let view = &mut plan.view.nodes[node];
+                let automatic = plan.automatic.is_some();
+                let intent_seq = plan.intents.get(&view.node.id).copied();
+                if plan.accepted.contains_key(&view.node.id)
+                    || (automatic
+                        && event.kind == "worker.spawned"
+                        && (p["attempt"] != 1
+                            || intent_seq.is_none()
+                            || p["intentSeq"].as_i64() != intent_seq
+                            || view.state != NodeState::Uncertain
+                            || p["task"].as_str().is_none_or(str::is_empty)))
+                {
+                    continue;
+                }
+                let completion = event.kind == "plan.node" && p["state"] == "done";
+                if completion {
+                    if view.task.is_none() || p["task"].as_str() != view.task.as_deref() {
+                        continue;
+                    }
+                    if automatic {
+                        let Ok(accepted) =
+                            serde_json::from_value::<AcceptedCheckpoint>(p["accepted"].clone())
+                        else {
+                            continue;
+                        };
+                        if accepted.attempt != 1 || Some(accepted.intent_seq) != intent_seq {
+                            continue;
+                        }
+                        plan.accepted.insert(view.node.id.clone(), accepted);
+                    }
+                }
                 if let Some(task) = p["task"].as_str() {
+                    if automatic && event.kind != "worker.spawned" && view.task.is_none() {
+                        continue;
+                    }
+                    if view.task.as_deref().is_some_and(|known| known != task) {
+                        // A late event from another attempt cannot change the
+                        // state of the worker already assigned to this node.
+                        continue;
+                    }
                     view.task.get_or_insert_with(|| task.to_owned());
                 }
                 match (event.kind.as_str(), NodeState::read(p)) {
                     ("plan.node", Some(state)) => view.state = state,
-                    ("worker.spawned", _) if view.state == NodeState::Pending => {
+                    ("plan.attempt_intent", _)
+                        if view.state == NodeState::Pending
+                            && (!automatic || p["attempt"] == 1) =>
+                    {
+                        plan.intents.insert(view.node.id.clone(), event.seq);
+                        view.state = NodeState::Uncertain;
+                    }
+                    ("worker.spawned", _)
+                        if matches!(view.state, NodeState::Pending | NodeState::Uncertain) =>
+                    {
                         view.state = NodeState::Working;
                     }
                     _ => {}
@@ -137,14 +231,14 @@ pub fn replay(events: &[Event]) -> Vec<PlanView> {
     plans
 }
 
-fn find<'a>(plans: &'a mut [PlanView], payload: &Value) -> Option<&'a mut NodeView> {
+fn find<'a>(
+    plans: &'a mut [ReplayedPlan],
+    payload: &Value,
+) -> Option<(&'a mut ReplayedPlan, usize)> {
     let (plan, node) = (payload["plan"].as_str()?, payload["node"].as_str()?);
-    plans
-        .iter_mut()
-        .find(|p| p.id == plan)?
-        .nodes
-        .iter_mut()
-        .find(|n| n.node.id == node)
+    let plan = plans.iter_mut().find(|p| p.view.id == plan)?;
+    let index = plan.view.nodes.iter().position(|n| n.node.id == node)?;
+    Some((plan, index))
 }
 
 /// How the last turn of a worker ended, from its journal.
@@ -234,7 +328,7 @@ impl PlanView {
                     .is_some_and(|j| self.nodes[j].state == NodeState::Done || self.alive(j, memo))
             }),
             NodeState::Failed { .. } | NodeState::Interrupted => view.task.is_some(),
-            NodeState::Working | NodeState::WaitingForUser { .. } => true,
+            NodeState::Working | NodeState::WaitingForUser { .. } | NodeState::Uncertain => true,
         };
         memo.insert(view.node.id.as_str(), alive);
         alive
@@ -264,6 +358,7 @@ impl PlanView {
                     format!("not started, waits for {}", waits.join(", "))
                 }
                 NodeState::Working => format!("working (worker {worker})"),
+                NodeState::Uncertain => "launch outcome unknown: reconcile the original attempt before starting a replacement".to_owned(),
                 NodeState::WaitingForUser { request } => format!(
                     "worker {worker} waits for the user's approval of « {request} »: only the user can answer it, \
 in its session; tell them"
@@ -289,14 +384,19 @@ only the user can resume its session; tell them"
 
 /// For the recap of a reopened coordinator: its plan is not finished, as last journaled.
 pub fn recap_line(events: &[Event]) -> Option<String> {
-    let plan = replay(events).into_iter().last()?;
+    let replayed = replay_with_evidence(events).into_iter().last()?;
+    let plan = replayed.view;
     if plan.finished() {
         return None;
     }
     let ids: Vec<&str> = plan.nodes.iter().map(|n| n.node.id.as_str()).collect();
+    let instructions = if replayed.automatic.is_some() {
+        "The harness advances it when ready. Use `wait` to inspect states and `result` to read each worker's result."
+    } else {
+        "Call `wait` to carry it on, then read each `result`."
+    };
     Some(format!(
-        "Your plan of workers {} ({}) is not finished, and it was kept: do not declare it again. Call `wait` \
-to carry it on, then read each `result`.",
+        "Your plan of workers {} ({}) is not finished, and it was kept: do not declare it again. {instructions}",
         plan.id,
         ids.join(", ")
     ))
@@ -386,6 +486,42 @@ mod tests {
         assert!(recap_line(&events[..5])
             .unwrap()
             .contains("do not declare it again"));
+    }
+
+    #[test]
+    fn stale_worker_result_cannot_complete_or_release_a_node() {
+        let events = vec![
+            declared(),
+            spawned(2, "a", "co-a"),
+            spawned(3, "b", "co-b"),
+            event(
+                4,
+                "co",
+                "plan.node",
+                json!({"plan":"p1", "node":"a", "task":"other-attempt", "state":"done"}),
+            ),
+            event(
+                5,
+                "co",
+                "plan.node",
+                json!({"plan":"p1", "node":"b", "task":null, "state":"done"}),
+            ),
+        ];
+        let plan = &replay(&events)[0];
+        assert_eq!(plan.nodes[0].state, NodeState::Working);
+        // A terminal state with no identity cannot complete the assigned worker.
+        assert_eq!(plan.nodes[1].state, NodeState::Working);
+        assert!(plan.ready().is_empty());
+        let without_worker = replay(&[
+            declared(),
+            event(
+                2,
+                "co",
+                "plan.node",
+                json!({"plan":"p1", "node":"a", "task":"unknown", "state":"done"}),
+            ),
+        ]);
+        assert_eq!(without_worker[0].nodes[0].state, NodeState::Pending);
     }
 
     #[test]

@@ -17,7 +17,7 @@ mod launch;
 mod manage;
 mod model;
 pub mod openrouter;
-mod store;
+pub(crate) mod store;
 pub mod vault;
 
 #[cfg(test)]

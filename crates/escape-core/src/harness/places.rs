@@ -18,7 +18,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Between two looks at the interruption of a turn in line.
 const POLL: Duration = Duration::from_millis(200);
@@ -122,10 +122,25 @@ impl Places {
 
     /// Waits in line for a place; `false` when `stop` is set first, out of the line.
     pub(super) fn wait_take(&self, engine: &str, task: &str, stop: &AtomicBool) -> bool {
+        self.wait_take_until(engine, task, None, || stop.load(Ordering::SeqCst))
+    }
+
+    fn wait_take_until(
+        &self,
+        engine: &str,
+        task: &str,
+        deadline: Option<Instant>,
+        stop: impl Fn() -> bool,
+    ) -> bool {
         let me = (engine.to_owned(), task.to_owned());
         let mut state = self.lock();
         state.line.push_back((me.clone(), now_ms()));
         loop {
+            if deadline.is_some() && stop() {
+                state.leave(&me);
+                self.freed.notify_all();
+                return false;
+            }
             let first = state.first_waiting(engine) == Some(&me);
             if first && state.free(engine) {
                 state.leave(&me);
@@ -134,14 +149,19 @@ impl Places {
                 self.freed.notify_all();
                 return true;
             }
-            if stop.load(Ordering::SeqCst) {
+            if stop() || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 state.leave(&me);
                 self.freed.notify_all();
                 return false;
             }
             state = self
                 .freed
-                .wait_timeout(state, POLL)
+                .wait_timeout(
+                    state,
+                    deadline.map_or(POLL, |d| {
+                        POLL.min(d.saturating_duration_since(Instant::now()))
+                    }),
+                )
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
@@ -210,6 +230,40 @@ impl Drop for Place<'_> {
 }
 
 impl Harness {
+    pub(super) fn with_rlm_place<T>(
+        &self,
+        task: &str,
+        engine: &str,
+        id: &str,
+        deadline: &super::AgentDeadline,
+        run: impl FnOnce() -> T,
+    ) -> (Option<T>, bool) {
+        let parent = self.places.give_back(task);
+        let ready = self
+            .places
+            .wait_take_until(engine, id, Some(deadline.at), || {
+                deadline.remaining().is_err()
+            });
+        let output = if ready {
+            let _place = Place {
+                places: &self.places,
+                task: id.into(),
+            };
+            deadline.remaining().ok().map(|_| run())
+        } else {
+            None
+        };
+        let restored = parent.is_none_or(|parent| {
+            self.places.try_take(&parent, task).is_ok()
+                || self
+                    .places
+                    .wait_take_until(&parent, task, Some(deadline.at), || {
+                        deadline.remaining().is_err()
+                    })
+        });
+        (output, restored)
+    }
+
     /// The places of each engine now: limits, running turns and turns in line.
     pub fn engine_places(&self) -> Vec<EnginePlaces> {
         self.places.view()
@@ -278,8 +332,49 @@ impl Harness {
     #[cfg(feature = "orchestration")]
     pub(super) fn take_back_place(&self, task: &Task, engine: Option<String>) {
         let Some(engine) = engine else { return };
+        // A mail-enabled coordinator interrupted through TurnControl alone must
+        // not re-enter an unbounded queue. Preserve wait's existing interrupted
+        // coordinator exception; workers never use it for question hand-back.
+        if self.mail_enabled() && task.turn_control.interrupted() {
+            self.places.force_take(&engine, &task.id);
+            return;
+        }
         if !self.places.wait_take(&engine, &task.id, &task.agents_stop) {
             self.places.force_take(&engine, &task.id);
+        }
+    }
+
+    /// A mail wait cannot resume its engine without a place. On timeout the turn
+    /// fails explicitly; its RAII guard still releases any place it actually owns.
+    #[cfg(feature = "orchestration")]
+    pub(super) fn take_back_mail_place(
+        &self,
+        task: &Task,
+        engine: Option<String>,
+        deadline: Instant,
+    ) -> Result<(), HarnessError> {
+        let stopped = || {
+            task.turn_control.interrupted()
+                || task.turn_control.stopped().is_some()
+                || task.agents_stop.load(Ordering::SeqCst)
+        };
+        if stopped() {
+            return Err(HarnessError::Stopped(
+                "attente de messagerie interrompue".into(),
+            ));
+        }
+        let Some(engine) = engine else { return Ok(()) };
+        if self
+            .places
+            .wait_take_until(&engine, &task.id, Some(deadline), stopped)
+        {
+            Ok(())
+        } else if stopped() {
+            Err(HarnessError::Stopped(
+                "attente de messagerie interrompue".into(),
+            ))
+        } else {
+            Err(HarnessError::MailPlaceTimeout(engine))
         }
     }
 }
@@ -291,6 +386,20 @@ mod tests {
 
     fn places(limit: usize) -> Arc<Places> {
         Arc::new(Places::new(BTreeMap::from([("codex".into(), limit)])))
+    }
+
+    #[test]
+    fn mail_handback_times_out_and_removes_its_fifo_entry() {
+        let places = places(1);
+        places.try_take("codex", "busy").unwrap();
+        let deadline = Instant::now() + Duration::from_millis(30);
+        assert!(!places.wait_take_until("codex", "worker", Some(deadline), || false));
+        assert!(Instant::now() >= deadline);
+        assert!(places.view()[0].queued.is_empty());
+        assert_eq!(places.view()[0].running, ["busy"]);
+        places.give_back("busy");
+        assert!(places.wait_take_until("codex", "worker", Some(Instant::now()), || false));
+        assert_eq!(places.view()[0].running, ["worker"]);
     }
 
     #[test]

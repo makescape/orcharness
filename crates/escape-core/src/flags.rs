@@ -17,8 +17,19 @@ pub const FLAGS_ENV: &str = "ESCAPE_FLAGS";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Flag {
     ClaudeSdk,
+    /// Claude Code's own refusal fallback: a refused answer is retried on another model.
+    ClaudeRefusalFallback,
     RuntimeContext,
     RuntimeVerify,
+    /// Before a turn ends, the model audits its own work against the objective once.
+    RuntimeSelfCheck,
+    /// A goal persists across turns until the harness accepts the model's claim.
+    RuntimeGoal,
+    KernelRlm,
+    /// Background commands in the task kernel's profile, with completion notices and wakes.
+    KernelJobs,
+    KernelRlmState,
+    KernelExplicitMessages,
     /// Engine processes (codex app-server, Claude Code) under their own sandbox profile.
     EngineSandbox,
     /// `escape.grep` in the kernel: the harness searches the worktree (phase 1).
@@ -42,6 +53,20 @@ pub enum Flag {
     /// A node of a plan may ask for `combine`: its worker starts with the changes of the
     /// nodes it comes after already applied (`harness::plan::combine`).
     PlanCombine,
+    /// The harness advances a declared plan without a coordinator turn.
+    PlanAutoAdvance,
+    /// One additive plan revision can be proposed for human approval.
+    PlanRevision,
+    /// Coordinator messages to workers, delivered at their next turn.
+    OrchestrationMail,
+    /// Completion news and bounded wakes, with a separate session opt-in.
+    OrchestrationWake,
+    /// Import and run declarative orchestration packages.
+    OrchestrationSystems,
+    OrchestrationPool,
+    CrossProjectWorkers,
+    ScheduleProposals,
+    ReviewLoop,
     /// A human publishes a task's change as one commit on a new branch pushed to `origin`,
     /// with a draft pull request (`harness::publish`).
     ChangesPublish,
@@ -83,10 +108,54 @@ pub const FLAGS: &[FlagSpec] = &[
                   binaire officiel et son propre login. Actif par défaut ; désactivé, escape pilote \
                   `claude -p` directement.",
     },
+    // Off by default so that a run is answered by the model under test and a refusal stays
+    // visible. On, Claude Code retries a refused answer on another model and keeps it for the
+    // session (`claude.refusal` with `fallback: true`); Harbor's Claude Code agent leaves it on,
+    // and Unharnessed's published Terminal-Bench run shows "Opus 5.5 → Opus 5" on tasks Opus 5.5
+    // refused (21/11/2026). A run that turns it on must say so.
+    FlagSpec {
+        flag: Flag::ClaudeRefusalFallback,
+        name: "claude.refusal_fallback",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Moteurs et comptes",
+        summary: "Quand le modèle refuse de répondre, Claude Code reprend sur un autre modèle et le \
+                  garde pour la session ; chaque bascule est journalisée (claude.refusal). Inactif, \
+                  un refus termine le tour.",
+    },
     FlagSpec { flag: Flag::RuntimeContext, name: "runtime.context", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
     FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Vérification indépendante et au plus deux corrections par tour." },
+    // The same model, with its whole context, checks its work before it ends a turn, as
+    // Unharnessed's goal mode asks on Terminal-Bench (21/11/2026); a separate reviewer starts
+    // from a summary and seldom asked for a correction.
+    FlagSpec { flag: Flag::RuntimeSelfCheck, name: "runtime.self_check", default: false, stage: Stage::Experimental,
+        block: "Boucle de tâche", summary: "Avant de finir un tour où il a agi, le modèle vérifie une fois son travail contre chaque exigence de la consigne, avec des contrôles refaits, et corrige." },
+    // Designed on 21/11/2026 from Unharnessed's goal mode (`docs/agents/goal-loop.md`). Off: a
+    // score measured with it on says so.
+    FlagSpec { flag: Flag::RuntimeGoal, name: "runtime.goal", default: false, stage: Stage::Experimental,
+        block: "Boucle de tâche", summary: "Un objectif persiste d’un tour à l’autre : le harness relance le modèle jusqu’à ce qu’il le déclare atteint et que les vérifications déclarées passent, ou qu’un garde-fou l’arrête." },
+    FlagSpec { flag: Flag::KernelExplicitMessages, name: "kernel.explicit_messages", default: false, stage: Stage::Experimental,
+        block: "Noyau", summary: "Les messages du modèle dans le chat passent par escape.say en mode Escape." },
+    FlagSpec { flag: Flag::KernelRlm, name: "kernel.rlm", default: false, stage: Stage::Experimental,
+        block: "Noyau", summary: "Cellules Python asynchrones et sous-appels ; inclut kernel.jobs." },
+    FlagSpec {
+        flag: Flag::KernelJobs,
+        name: "kernel.jobs",
+        // On since 21/11/2026, at the owner's request: a cell stops at 60 s, so builds, test
+        // suites and servers need a way to run without holding the model (Terminal-Bench,
+        // Unharnessed's `bash()`). The command gets the kernel's own profile, so it can do
+        // nothing a cell could not; off only by choice.
+        default: true,
+        stage: Stage::Beta,
+        block: "Noyau",
+        summary: "escape.run(commande) lance une commande en arrière-plan avec les droits du kernel \
+                  de la tâche et rend la main aussitôt ; le modèle est prévenu à la fin, et une \
+                  session inactive se réveille pour la suite.",
+    },
+    FlagSpec { flag: Flag::KernelRlmState, name: "kernel.rlm_state", default: false, stage: Stage::Experimental,
+        block: "Noyau", summary: "Sauvegarde explicite de données Python structurées par session." },
     FlagSpec {
         flag: Flag::EngineSandbox,
         name: "engine.sandbox",
@@ -197,6 +266,58 @@ pub const FLAGS: &[FlagSpec] = &[
                   trois voies, sans toucher aucune copie de travail), pour intégrer, tester et rendre \
                   un seul changement à appliquer. Un conflit fait échouer la tâche en nommant les \
                   fichiers. Coupé : le champ n'existe pas.",
+    },
+    FlagSpec {
+        flag: Flag::PlanAutoAdvance,
+        name: "plan.auto-advance",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Travailleurs et plans",
+        summary: "Les nouveaux plans avancent à la fin des travailleurs et à la réouverture du \
+                  coordinateur, sans réveiller son modèle.",
+    },
+    FlagSpec {
+        flag: Flag::PlanRevision,
+        name: "plan.revision",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Travailleurs et plans",
+        summary: "Le coordinateur propose un nœud supplémentaire à partir d’un résultat accepté ; chaque extension requiert l’accord de l’utilisateur.",
+    },
+    FlagSpec {
+        flag: Flag::OrchestrationMail, name: "orchestration.mail", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Le coordinateur envoie un message à un travailleur, livré à son prochain tour.",
+    },
+    FlagSpec {
+        flag: Flag::OrchestrationWake, name: "orchestration.wake", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Réveille un coordinateur inactif quand un travailleur finit, si sa session l’autorise.",
+    },
+    FlagSpec {
+        flag: Flag::OrchestrationSystems, name: "orchestration.systems", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Importe et utilise des systèmes d’orchestration déclaratifs.",
+    },
+    FlagSpec {
+        flag: Flag::OrchestrationPool, name: "orchestration.pool", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Partage un budget entre un coordinateur, ses travailleurs et leurs sous-agents.",
+    },
+    FlagSpec {
+        flag: Flag::CrossProjectWorkers, name: "orchestration.cross-project", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Propose des missions dans les projets explicitement autorisés.",
+    },
+    FlagSpec {
+        flag: Flag::ScheduleProposals, name: "orchestration.schedule-proposals", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Permet au coordinateur de proposer une planification à valider.",
+    },
+    FlagSpec {
+        flag: Flag::ReviewLoop, name: "review.loop", default: false,
+        stage: Stage::Experimental, block: "Travailleurs et plans",
+        summary: "Relit les missions avec les remarques de l’utilisateur et un nombre de révisions borné.",
     },
     FlagSpec {
         flag: Flag::ChangesPublish,
@@ -347,6 +468,19 @@ impl Flags {
         let map: Map<String, Value> = self
             .0
             .iter()
+            .filter(|(flag, (on, source))| {
+                !matches!(
+                    flag,
+                    Flag::PlanAutoAdvance
+                        | Flag::PlanRevision
+                        | Flag::OrchestrationSystems
+                        | Flag::OrchestrationPool
+                        | Flag::CrossProjectWorkers
+                        | Flag::ScheduleProposals
+                        | Flag::ReviewLoop
+                ) || *on
+                    || *source != Source::Default
+            })
             .map(|(flag, (on, source))| {
                 (
                     flag.name().to_owned(),
@@ -451,14 +585,23 @@ mod tests {
                 "search.index": { "on": false, "source": "default" },
                 "kernel.python_env": { "on": true, "source": "default" },
                 "claude.sdk": { "on": true, "source": "default" },
+                "claude.refusal_fallback": { "on": false, "source": "default" },
                 "runtime.context": { "on": false, "source": "default" },
+                "runtime.self_check": { "on": false, "source": "default" },
+                "runtime.goal": { "on": false, "source": "default" },
                 "quota.fallback": { "on": false, "source": "default" },
                 "runtime.verify": { "on": false, "source": "default" },
+                "kernel.explicit_messages": { "on": false, "source": "default" },
+                "kernel.rlm": { "on": false, "source": "default" },
+                "kernel.jobs": { "on": true, "source": "default" },
+                "kernel.rlm_state": { "on": false, "source": "default" },
                 "secrets.broker": { "on": false, "source": "default" },
                 "providers.declarative": { "on": false, "source": "default" },
                 "schedules": { "on": false, "source": "default" },
                 "changes.rebase": { "on": false, "source": "default" },
                 "plan.combine": { "on": false, "source": "default" },
+                "orchestration.mail": { "on": false, "source": "default" },
+                "orchestration.wake": { "on": false, "source": "default" },
                 "changes.publish": { "on": false, "source": "default" },
             })
         );

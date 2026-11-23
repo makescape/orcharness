@@ -5,7 +5,7 @@
 //!
 //! A sub-agent is a declared agent by its name (`agent`, [`super::declared_agents`]), which
 //! brings its engine, model, instructions and skills, or a bare `engine`.
-use super::budget::AgentUsage;
+use super::budget::{AgentUsage, Spend};
 use super::cell::engine_output;
 use super::declared_agents::DeclaredAgents;
 use super::host::load_skill;
@@ -27,9 +27,13 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Cells of one sub-agent, as a bound on what a run away model can spend.
 const MAX_CELLS: usize = 60;
+/// Calls refused after [`MAX_CELLS`] before the sub-agent is stopped (DEV-ESC-117): a
+/// model that keeps calling would otherwise hold `delegate` and spend without end.
+const MAX_DENIED_AFTER_LIMIT: usize = 5;
 /// Kept from a sub-agent's cell, for the model it answers to.
 const OUTPUT_LIMIT: usize = 256 * 1024;
 
@@ -51,6 +55,22 @@ pub trait AgentSource: Send + Sync {
     /// The registry id of the task's own engine: a declared agent without one runs on it.
     fn home_engine(&self) -> &str;
 
+    fn supports_rlm(&self, _engine: &str) -> bool {
+        false
+    }
+
+    /// RLM uses only adapters that can stop their I/O by the shared deadline.
+    fn connect_rlm(
+        &self,
+        _engine: &str,
+        _worktree: &Path,
+        _notes: &str,
+        _rules: Option<&str>,
+        _deadline: AgentDeadline,
+    ) -> Result<Box<dyn Engine>, String> {
+        Err("this engine has no deadline-aware RLM adapter".into())
+    }
+
     /// The engines it can connect, by registry id; empty when it does not say, and a
     /// declared agent's engine is then not checked before `delegate`.
     fn engines(&self) -> Vec<String> {
@@ -69,6 +89,34 @@ pub trait AgentSource: Send + Sync {
     /// resolved against; never an inference. Without it, the model stays unchecked.
     fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {
         Err(format!("no catalog of {engine} here"))
+    }
+}
+
+#[derive(Clone)]
+pub struct AgentDeadline {
+    pub(crate) at: Instant,
+    pub(crate) turn: super::TurnControl,
+}
+
+impl AgentDeadline {
+    pub fn with_timeout(timeout: Duration, turn: super::TurnControl) -> Self {
+        Self {
+            at: Instant::now() + timeout,
+            turn,
+        }
+    }
+
+    pub fn remaining(&self) -> Result<Duration, String> {
+        if let Some(reason) = self.turn.stopped() {
+            return Err(reason);
+        }
+        if self.turn.interrupted() {
+            return Err("RLM subcall interrupted".into());
+        }
+        self.at
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| "RLM subcall deadline exceeded".into())
     }
 }
 
@@ -138,6 +186,14 @@ struct Run<'a> {
     taint: Mutex<Vec<TaintSource>>,
     /// The last report of each sub-agent's engine, counted in the task's budget.
     usage: Mutex<Vec<AgentUsage>>,
+    meter: Option<LiveAgentMeter<'a>>,
+    deadline: Option<&'a AgentDeadline>,
+}
+
+struct LiveAgentMeter<'a> {
+    owner: &'a str,
+    spend: Mutex<&'a mut Spend>,
+    stopped: Mutex<Option<HarnessError>>,
 }
 
 impl Harness {
@@ -146,13 +202,26 @@ impl Harness {
     /// Also returns what taints the task through their reports, and what each used.
     pub(super) fn delegate(
         &self,
-        task: &Task,
+        task: &mut Task,
         turn: u32,
         tool_id: &str,
         input: &Value,
-    ) -> Result<(Value, Vec<TaintSource>, Vec<AgentUsage>), HarnessError> {
+    ) -> Result<(Value, Vec<TaintSource>, Option<HarnessError>), HarnessError> {
         let source = task.agents.as_deref().expect("checked by the turn");
-        let specs = match parse(input, &task.declared_agents, source) {
+        let specs = parse(input, &task.declared_agents, source).and_then(|specs| {
+            if let Some(system) = &task.system {
+                for spec in &specs {
+                    if !system.allows_agent(spec.agent.as_deref()) {
+                        return Err(format!(
+                            "delegate: agent `{}` is outside the system allowlist",
+                            spec.agent.as_deref().unwrap_or("<unnamed>")
+                        ));
+                    }
+                }
+            }
+            Ok(specs)
+        });
+        let specs = match specs {
             Ok(specs) => specs,
             Err(reason) => {
                 // Answered in the journal too: the window shows why nothing started.
@@ -163,7 +232,7 @@ impl Harness {
                     json!({ "toolId": tool_id, "status": "error", "output": reason }),
                 )?;
                 let refused = json!({ "status": "error", "error": reason });
-                return Ok((refused, Vec::new(), Vec::new()));
+                return Ok((refused, Vec::new(), None));
             }
         };
         let started = std::time::Instant::now();
@@ -183,6 +252,12 @@ impl Harness {
             values: &values,
             taint: Mutex::default(),
             usage: Mutex::default(),
+            meter: self.pool_enabled().then(|| LiveAgentMeter {
+                owner: task.coordinator.as_deref().unwrap_or(&task.id),
+                spend: Mutex::new(&mut task.spend),
+                stopped: Mutex::default(),
+            }),
+            deadline: None,
         };
         let reports: Vec<Result<Report, HarnessError>> = std::thread::scope(|scope| {
             let threads: Vec<_> = specs
@@ -240,7 +315,23 @@ impl Harness {
         )?;
         let sources = run.taint.into_inner().unwrap_or_else(|p| p.into_inner());
         let usage = run.usage.into_inner().unwrap_or_else(|p| p.into_inner());
-        Ok((output, sources, usage))
+        let metered = run.meter.map(|meter| {
+            meter
+                .stopped
+                .into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+        });
+        let stopped = match metered {
+            Some(stopped) => stopped,
+            None => self.count_agents(
+                (&task.id, task.coordinator.as_deref().unwrap_or(&task.id)),
+                &mut task.spend,
+                turn,
+                tool_id,
+                &usage,
+            )?,
+        };
+        Ok((output, sources, stopped))
     }
 }
 
@@ -427,18 +518,32 @@ impl Run<'_> {
         let mut kernel = KernelSupervisor::new(self.kernel_config(&id));
         let mut usage = None;
         let outcome = self.drive(&id, spec, launch, &mut kernel, &mut usage);
-        kernel.shutdown();
+        if self.deadline.is_some() {
+            kernel.terminate();
+        } else {
+            kernel.shutdown();
+        }
         // Failed or not, what it used counts.
-        self.usage
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push((id.clone(), usage));
+        if self.meter.is_none() {
+            self.usage
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((id.clone(), usage));
+        }
+        let mut limited = false;
         let report = match outcome {
             Ok(text) => Report { ok: true, text },
             Err(Failure::Engine(text)) => Report { ok: false, text },
+            Err(Failure::Limit(text)) => {
+                limited = true;
+                Report { ok: false, text }
+            }
             Err(Failure::Journal(error)) => return Err(error),
         };
         let mut finished = json!({ "toolId": self.tool_id, "agentId": id, "engine": engine, "title": title, "ok": report.ok, "text": report.text });
+        if limited {
+            finished["reason"] = json!("cell_limit");
+        }
         // Its name only: the profile is in `agent.started`.
         if let Some(name) = launch.profile.as_ref().map(|p| &p["name"]) {
             finished["agent"] = json!({ "name": name });
@@ -463,7 +568,7 @@ impl Run<'_> {
         config
     }
 
-    /// `usage`: the last report of its engine, the tokens of its only turn.
+    /// A separate watermark per engine deduplicates intermediate and final reports.
     fn drive(
         &self,
         id: &str,
@@ -472,16 +577,31 @@ impl Run<'_> {
         kernel: &mut KernelSupervisor,
         usage: &mut Option<Vec<TokenUsage>>,
     ) -> Result<String, Failure> {
+        if let Some(meter) = &self.meter {
+            self.harness.pool_left(meter.owner)?;
+        }
         let context = launch.context.as_deref();
-        let mut engine = self
-            .source
-            .connect(
+        let mut engine = match self.deadline {
+            Some(deadline) => self.source.connect_rlm(
                 &launch.engine,
                 &self.kernel.worktree,
                 &launch.notes,
                 context,
-            )
-            .map_err(Failure::Engine)?;
+                deadline.clone(),
+            ),
+            None => self.source.connect(
+                &launch.engine,
+                &self.kernel.worktree,
+                &launch.notes,
+                context,
+            ),
+        }
+        .map_err(Failure::Engine)?;
+        if self.deadline.is_some() && engine.uses_native_tools() {
+            return Err(Failure::Engine(
+                "RLM requires a read-only kernel engine".into(),
+            ));
+        }
         engine.set_model(&launch.choice)?;
         if engine.uses_native_tools() {
             engine.set_mode(crate::permissions::PermissionMode::Plan)?;
@@ -489,69 +609,151 @@ impl Run<'_> {
         engine
             .start_turn(&spec.prompt)
             .map_err(|error| ended(engine.as_mut(), error))?;
-        let (mut said, mut cells, mut last) = (Vec::new(), 0, None);
-        loop {
-            if self.stop.load(Ordering::SeqCst) {
-                return Err(Failure::Engine("interrompu par l'utilisateur".into()));
-            }
-            let step = engine
-                .next(last.take())
-                .map_err(|error| ended(engine.as_mut(), error))?;
-            match step {
-                EngineStep::Done => break,
-                EngineStep::Say { text } => {
-                    self.record(
-                        "agent.message",
-                        json!({ "toolId": self.tool_id, "agentId": id, "text": text }),
-                    )?;
-                    said.push(text);
+        let mut measured = Spend::default();
+        let mut completed = false;
+        let outcome = (|| {
+            let (mut said, mut cells, mut last) = (Vec::new(), 0, None);
+            loop {
+                if let Some(deadline) = self.deadline {
+                    deadline.remaining().map_err(Failure::Engine)?;
                 }
-                EngineStep::Delta { .. } | EngineStep::Event { .. } => {}
-                // Its report reaches the task's model: what its tools saw taints the task.
-                EngineStep::NativeTool { payload, tool, .. } => {
-                    for source in self
-                        .harness
-                        .native_tool_sources(self.task_id, &payload, &tool)
+                if self.stop.load(Ordering::SeqCst) {
+                    return Err(Failure::Engine("interrompu par l'utilisateur".into()));
+                }
+                // Every action counts, whatever its kind: past the bound, the engine is let go
+                // and the coordinator gets what was said.
+                if cells > MAX_CELLS + MAX_DENIED_AFTER_LIMIT {
+                    let stop = format!(
+                    "[Stopped: the sub-agent kept acting after its limit of {MAX_CELLS} cells.]"
+                );
+                    return Err(Failure::Limit(match said.pop() {
+                        Some(text) => format!("{text}\n\n{stop}"),
+                        None => stop,
+                    }));
+                }
+                let step = if let Some(meter) = &self.meter {
+                    if meter
+                        .stopped
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .is_some()
                     {
-                        self.tainted(source);
+                        return Err(Failure::Engine("budget des sous-agents épuisé".into()));
+                    }
+                    self.harness
+                        .next_budgeted(meter.owner, engine.as_mut(), last.take())?
+                } else {
+                    engine
+                        .next(last.take())
+                        .map_err(|error| ended(engine.as_mut(), error))?
+                };
+                match step {
+                    EngineStep::Done => {
+                        completed = true;
+                        break;
+                    }
+                    EngineStep::Say { text } => {
+                        self.record(
+                            "agent.message",
+                            json!({ "toolId": self.tool_id, "agentId": id, "text": text }),
+                        )?;
+                        said.push(text);
+                    }
+                    EngineStep::Delta { .. } | EngineStep::Event { .. } => {}
+                    // Its report reaches the task's model: what its tools saw taints the task.
+                    EngineStep::NativeTool { payload, tool, .. } => {
+                        cells += 1;
+                        for source in
+                            self.harness
+                                .native_tool_sources(self.task_id, &payload, &tool)
+                        {
+                            self.tainted(source);
+                        }
+                    }
+                    EngineStep::Usage(report) => {
+                        if self.meter.is_some() {
+                            self.record_agent_usage(id, Some(measured.report(&report)))?;
+                        } else {
+                            *usage = Some(report);
+                        }
+                    }
+                    EngineStep::NativePermission { id: call, .. }
+                    | EngineStep::ToolPermission { id: call, .. } => {
+                        cells += 1;
+                        last = Some(ToolResult::Denied {
+                        id: call,
+                        reason:
+                            "Sub-agents are read-only and cannot receive additional permissions."
+                                .into(),
+                    });
+                    }
+                    EngineStep::UseTool {
+                        id: call,
+                        name,
+                        input,
+                    } => {
+                        cells += 1;
+                        last = Some(match input.get("code").and_then(Value::as_str) {
+                            _ if cells > MAX_CELLS => ToolResult::Denied {
+                                id: call,
+                                reason: format!(
+                                    "limit of {MAX_CELLS} cells reached: write your report"
+                                ),
+                            },
+                            Some(code) if name == "run_code" => {
+                                let output = self.cell(id, &launch.skills, kernel, code)?;
+                                ToolResult::Completed {
+                                    id: call,
+                                    output,
+                                    images: Vec::new(),
+                                }
+                            }
+                            _ => ToolResult::Denied {
+                                id: call,
+                                reason: format!("{name} is not available to a sub-agent"),
+                            },
+                        });
                     }
                 }
-                EngineStep::Usage(report) => *usage = Some(report),
-                EngineStep::NativePermission { id: call, .. } => {
-                    last=Some(ToolResult::Denied{id:call,reason:"Native sub-agents are read-only and cannot receive additional permissions.".into()});
+            }
+            // The report is the last thing said: what comes before is its way there.
+            said.pop()
+                .ok_or_else(|| Failure::Engine("le sous-agent n'a rien répondu".into()))
+        })();
+        if self.meter.is_some() {
+            if !completed && engine.prompt_accepted() {
+                let receipt = engine.stop_with_usage("delegate stopped");
+                let metering = self.record_agent_usage(id, Some(measured.report(&receipt.report)));
+                if !receipt.complete {
+                    self.record_agent_usage(id, None)?;
                 }
-                EngineStep::UseTool {
-                    id: call,
-                    name,
-                    input,
-                } => {
-                    cells += 1;
-                    last = Some(match input.get("code").and_then(Value::as_str) {
-                        _ if cells > MAX_CELLS => ToolResult::Denied {
-                            id: call,
-                            reason: format!(
-                                "limit of {MAX_CELLS} cells reached: write your report"
-                            ),
-                        },
-                        Some(code) if name == "run_code" => {
-                            let output = self.cell(id, &launch.skills, kernel, code)?;
-                            ToolResult::Completed {
-                                id: call,
-                                output,
-                                images: Vec::new(),
-                            }
-                        }
-                        _ => ToolResult::Denied {
-                            id: call,
-                            reason: format!("{name} is not available to a sub-agent"),
-                        },
-                    });
-                }
+                metering?;
+            } else if completed && !measured.measured() {
+                self.record_agent_usage(id, None)?;
             }
         }
-        // The report is the last thing said: what comes before is its way there.
-        said.pop()
-            .ok_or_else(|| Failure::Engine("le sous-agent n'a rien répondu".into()))
+        outcome
+    }
+
+    fn record_agent_usage(&self, id: &str, usage: Option<Vec<TokenUsage>>) -> Result<(), Failure> {
+        let meter = self.meter.as_ref().expect("delegate has a live meter");
+        let mut spend = meter.spend.lock().unwrap_or_else(|p| p.into_inner());
+        let stop = self.harness.count_agents(
+            (self.task_id, meter.owner),
+            &mut spend,
+            self.turn,
+            self.tool_id,
+            &[(id.to_owned(), usage)],
+        )?;
+        if let Some(stop) = stop {
+            meter
+                .stopped
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert(stop);
+            return Err(Failure::Engine("budget des sous-agents épuisé".into()));
+        }
+        Ok(())
     }
 
     fn cell(
@@ -561,6 +763,10 @@ impl Run<'_> {
         kernel: &mut KernelSupervisor,
         code: &str,
     ) -> Result<Value, Failure> {
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.remaining().map_err(Failure::Engine)?;
+            kernel.config.startup_timeout = kernel.config.startup_timeout.min(remaining);
+        }
         let state_lost = kernel
             .ensure_started()
             .map_err(|e| Failure::Engine(e.to_string()))?
@@ -576,6 +782,7 @@ impl Run<'_> {
             search: self.search,
             skills,
             output: String::new(),
+            deadline: self.deadline,
         };
         let outcome = kernel
             .exec(code, &mut handler)
@@ -615,6 +822,8 @@ fn ended(engine: &mut dyn Engine, error: EngineError) -> Failure {
 enum Failure {
     /// Ends the sub-agent, not the turn.
     Engine(String),
+    /// Stopped past [`MAX_DENIED_AFTER_LIMIT`]: what it said, and why it stopped.
+    Limit(String),
     /// The journal must hold everything: the turn stops.
     Journal(HarnessError),
 }
@@ -637,9 +846,19 @@ struct AgentHandler<'a> {
     search: Option<&'a WorktreeSearch>,
     skills: &'a Skills,
     output: String,
+    deadline: Option<&'a AgentDeadline>,
 }
 
 impl ExecHandler for AgentHandler<'_> {
+    fn wake_in(&self) -> Option<Duration> {
+        self.deadline.map(|_| Duration::from_millis(50))
+    }
+
+    fn cancelled(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| deadline.remaining().is_err())
+    }
+
     fn on_output(&mut self, _stream: Stream, text: &str) {
         if self.output.len() < OUTPUT_LIMIT {
             self.output.push_str(text);
@@ -844,5 +1063,181 @@ mod tests {
         assert!(ok);
         assert!(text.starts_with("status: ok (4 ms)"));
         assert!(text.contains("=== codex · Revue (report) ==="));
+    }
+}
+
+/// Immutable inputs for a single read-only RLM child, split from the parent
+/// before the parent kernel and its per-cell secret watcher are borrowed.
+pub(super) struct QueryCell<'a> {
+    pub source: &'a dyn AgentSource,
+    pub kernel: KernelConfig,
+    pub scratch: &'a Path,
+    pub search: Option<&'a WorktreeSearch>,
+    pub control: super::TurnControl,
+    pub stop: &'a AtomicBool,
+    pub launches: QueryLaunches,
+    pub system: Option<&'a super::systems::BoundSystem>,
+}
+
+pub(super) struct QueryLaunches {
+    home: Launch,
+    declared: Vec<(String, Launch)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QueryRequest {
+    pub prompt: String,
+    pub context: Option<Value>,
+    pub agent: Option<String>,
+}
+
+impl QueryRequest {
+    pub fn parse(input: &Value) -> Result<Self, String> {
+        let query: Self = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
+        if query.prompt.trim().is_empty() || input.to_string().len() > 48 * 1024 {
+            return Err("RLM requires a prompt and accepts up to 48 KiB of input per query".into());
+        }
+        Ok(query)
+    }
+}
+
+pub(super) struct QueryResult {
+    pub value: Value,
+    pub sources: Vec<TaintSource>,
+    pub usages: Vec<AgentUsage>,
+    pub restored_place: bool,
+}
+
+impl QueryLaunches {
+    pub(super) fn new(task: &Task) -> Option<Self> {
+        let source = task.agents.as_deref()?;
+        if !matches!(
+            crate::permissions::Confinement::current(),
+            Some(crate::permissions::Confinement::Sandbox)
+        ) {
+            return None;
+        }
+        let home = |agent: Option<String>| AgentSpec {
+            engine: agent.is_none().then(|| source.home_engine().into()),
+            agent,
+            title: "RLM query".into(),
+            model: None,
+            prompt: String::new(),
+        };
+        Some(Self {
+            home: launch(task, &home(None)),
+            declared: task
+                .declared_agents
+                .agents
+                .iter()
+                .map(|agent| {
+                    (
+                        agent.name.clone(),
+                        launch(task, &home(Some(agent.name.clone()))),
+                    )
+                })
+                .collect(),
+        })
+    }
+}
+
+impl QueryCell<'_> {
+    fn resolve(&self, name: Option<&str>) -> Result<&Launch, String> {
+        if self.system.is_some_and(|system| !system.allows_agent(name)) {
+            return Err("RLM agent is outside the system allowlist".into());
+        }
+        let launch = match name {
+            None => &self.launches.home,
+            Some(name) => self
+                .launches
+                .declared
+                .iter()
+                .find(|(known, _)| known == name)
+                .map(|(_, launch)| launch)
+                .ok_or("unknown or unavailable declared RLM agent")?,
+        };
+        if !self.source.supports_rlm(&launch.engine) {
+            return Err("the selected engine has no deadline-aware RLM adapter".into());
+        }
+        Ok(launch)
+    }
+
+    pub(super) fn validate(&self, query: &QueryRequest) -> Result<(), String> {
+        self.resolve(query.agent.as_deref()).map(drop)
+    }
+
+    pub(super) fn run(
+        &self,
+        harness: &Harness,
+        (task, turn, id): (&str, u32, &str),
+        query: QueryRequest,
+        values: &SecretValues,
+    ) -> Result<QueryResult, HarnessError> {
+        let launch = self
+            .resolve(query.agent.as_deref())
+            .map_err(HarnessError::Stopped)?;
+        let deadline = AgentDeadline::with_timeout(Duration::from_secs(60), self.control.clone());
+        let prompt = match query.context {
+            Some(context) => format!(
+                "{}\n\nData for the analysis (JSON):\n{context}",
+                query.prompt
+            ),
+            None => query.prompt,
+        };
+        let spec = AgentSpec {
+            engine: None,
+            agent: query.agent,
+            title: "RLM query".into(),
+            prompt,
+            model: None,
+        };
+        let run = Run {
+            harness,
+            source: self.source,
+            task_id: task,
+            turn,
+            tool_id: id,
+            kernel: &self.kernel,
+            scratch: self.scratch,
+            search: self.search,
+            stop: self.stop,
+            values,
+            taint: Mutex::default(),
+            usage: Mutex::default(),
+            meter: None,
+            deadline: Some(&deadline),
+        };
+        let place_id = format!("{task}:{id}");
+        let (report, restored_place) =
+            harness.with_rlm_place(task, &launch.engine, &place_id, &deadline, || {
+                harness.record(
+                    task,
+                    Some(turn),
+                    "kernel.query_started",
+                    json!({"id": id, "engine": launch.engine}),
+                )?;
+                run.agent(1, &spec, launch)
+            });
+        let report = report.transpose()?.unwrap_or_else(|| Report {
+            ok: false,
+            text: deadline
+                .remaining()
+                .err()
+                .unwrap_or_else(|| "RLM engine place is unavailable".into()),
+        });
+        let text = escape_store::redact::redact(&report.text);
+        let text = values.mask(&text).map_or(text.clone(), |(text, _)| text);
+        let max = 16 * 1024;
+        let end = (0..=max.min(text.len()))
+            .rev()
+            .find(|at| text.is_char_boundary(*at))
+            .unwrap_or_default();
+        Ok(QueryResult {
+            value: json!({"status": if report.ok { "ok" } else { "error" }, "text": &text[..end], "truncated": end < text.len()}),
+            sources: run.taint.into_inner().unwrap_or_else(|p| p.into_inner()),
+            usages: run.usage.into_inner().unwrap_or_else(|p| p.into_inner()),
+            restored_place,
+        })
     }
 }

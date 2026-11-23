@@ -1,6 +1,33 @@
 //! A task as the window lists it, a fork of one, and the files joined to a consigne.
 use serde::{Deserialize, Serialize};
 
+/// Request an assembly proposal, apply that exact proposal, or reconcile an
+/// interrupted operation. All three run between turns and reserve the task.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PlanAssemblyAction {
+    Propose {
+        plan: String,
+    },
+    Materialize {
+        #[cfg_attr(test, ts(type = "unknown"))]
+        proposal: serde_json::Value,
+    },
+    Reconcile,
+}
+
+/// A proposal and its bounded diff for review before materialization.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PlanAssemblyProposalView {
+    #[cfg_attr(test, ts(type = "unknown"))]
+    pub proposal: serde_json::Value,
+    pub files: Vec<crate::changes::FileChange>,
+    pub truncated: bool,
+}
+
 /// Life of a desktop task, as the window shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -84,4 +111,110 @@ pub struct ForkView {
 pub struct AttachmentInput {
     pub name: String,
     pub content: String,
+}
+
+/// Optional request key for `harness_send` and `harness_resume`.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct Idempotency {
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub idempotency_key: Option<String>,
+}
+
+/// Per-session coordinator wake permission, off until explicitly enabled.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WakeSet {
+    pub task_id: String,
+    pub on: bool,
+}
+
+/// A goal for the session (`runtime.goal`): the harness starts turns until it is reached.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoalSet {
+    pub task_id: String,
+    pub objective: String,
+    /// Commands run when the model claims the goal done; it ends only if they pass.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub checks: Option<Vec<String>>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub limits: Option<GoalLimits>,
+}
+
+/// Every field absent takes the harness's default (40 continuations, 4 hours, no token cap).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoalLimits {
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub continuations: Option<u32>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub seconds: Option<u64>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoalControl {
+    pub task_id: String,
+    pub action: GoalAction,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum GoalAction {
+    Pause,
+    Resume,
+    Clear,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlanControl {
+    pub task_id: String,
+    pub action: PlanAction,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PlanAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PlanControlState {
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub holds: Option<Vec<PlanHold>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PlanHold {
+    pub plan: String,
+    pub node: String,
+    pub state: String,
+    pub reason: String,
+    pub action: String,
 }

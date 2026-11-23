@@ -257,6 +257,10 @@ fn a_kernel_crash_is_reported_and_the_restart_budget_is_bounded() {
                 "{:?}",
                 started.err()
             );
+            assert!(matches!(
+                kernel.ensure_started(),
+                Err(kernel::KernelError::CrashLoop)
+            ));
             return;
         }
         started.unwrap();

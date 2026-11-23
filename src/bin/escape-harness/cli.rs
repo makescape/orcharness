@@ -78,6 +78,18 @@ pub struct Options {
     pub flags: Vec<String>,
     pub toolchains: Vec<PathBuf>,
     pub review_config: Option<PathBuf>,
+    /// `run`: consignes read from files, after those of the command line.
+    pub consigne_files: Vec<PathBuf>,
+    /// `run --background-wait <minutes>`: how long the command waits, after its last
+    /// consigne, for the background commands the model left running (30 by default, 0: none).
+    pub background_wait: Option<u64>,
+    /// `run --goal`: the consignes are one goal's objective (`runtime.goal`, turned on by it).
+    pub goal: bool,
+    /// `--goal-check <command>`: run when the model claims the goal done.
+    pub goal_checks: Vec<String>,
+    pub goal_max_continuations: Option<u32>,
+    pub goal_max_minutes: Option<u64>,
+    pub goal_max_tokens: Option<u64>,
     pub request_review: bool,
     pub mcp: Vec<ServerSpec>,
     pub since: Option<String>,
@@ -117,7 +129,52 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--flag" => options.flags.push(value("--flag")?),
             "--toolchain" => options.toolchains.push(value("--toolchain")?.into()),
             "--review-config" => options.review_config = Some(value("--review-config")?.into()),
+            "--consigne-file" => options
+                .consigne_files
+                .push(value("--consigne-file")?.into()),
             "--request-review" => options.request_review = true,
+            "--goal" => {
+                options.goal = true;
+                // Recorded with the task like any flag given on the command line.
+                options.flags.push("runtime.goal".into());
+            }
+            "--goal-check" => options.goal_checks.push(value("--goal-check")?),
+            "--goal-max-continuations" => {
+                options.goal_max_continuations = Some(
+                    value("--goal-max-continuations")?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--goal-max-continuations attend un entier positif")?,
+                )
+            }
+            "--goal-max-minutes" => {
+                options.goal_max_minutes = Some(
+                    value("--goal-max-minutes")?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--goal-max-minutes attend un entier positif")?,
+                )
+            }
+            "--goal-max-tokens" => {
+                options.goal_max_tokens = Some(
+                    value("--goal-max-tokens")?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--goal-max-tokens attend un entier positif")?,
+                )
+            }
+            "--background-wait" => {
+                options.background_wait = Some(
+                    value("--background-wait")?
+                        .parse()
+                        .ok()
+                        .filter(|minutes| *minutes <= 24 * 60)
+                        .ok_or("--background-wait attend un nombre de minutes, de 0 à 1440")?,
+                )
+            }
             "--mcp" => {
                 let spec = ServerSpec::parse(&value("--mcp")?)?;
                 if options.mcp.iter().any(|s| s.name == spec.name) {
@@ -233,6 +290,27 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             flag if flag.starts_with("--") => return Err(format!("option inconnue : {flag}")),
             _ => options.positional.push(arg),
         }
+    }
+    if !options.consigne_files.is_empty()
+        && options.positional.first().map(String::as_str) != Some("run")
+    {
+        return Err("--consigne-file ne sert qu'avec run".into());
+    }
+    if options.background_wait.is_some()
+        && options.positional.first().map(String::as_str) != Some("run")
+    {
+        return Err("--background-wait ne sert qu'avec run".into());
+    }
+    if options.goal && options.positional.first().map(String::as_str) != Some("run") {
+        return Err("--goal ne sert qu'avec run".into());
+    }
+    if !options.goal
+        && (!options.goal_checks.is_empty()
+            || options.goal_max_continuations.is_some()
+            || options.goal_max_minutes.is_some()
+            || options.goal_max_tokens.is_some())
+    {
+        return Err("--goal-check et --goal-max-* ne servent qu'avec --goal".into());
     }
     if options.grant.is_some() && !options.yes {
         return Err("--grant ne sert qu'avec --yes (sinon, répondre t ou T à la carte)".into());
@@ -761,6 +839,30 @@ mod tests {
             claude_oauth_token_env: Some(name.into()),
             ..Options::default()
         }
+    }
+
+    #[test]
+    fn a_consigne_file_is_for_run_only() {
+        let parse = |args: &[&str]| parse_from(args.iter().map(|a| a.to_string()));
+        let options = parse(&[
+            "run",
+            "/repo",
+            "--consigne-file",
+            "/tmp/a.md",
+            "--consigne-file",
+            "/tmp/b.md",
+        ])
+        .unwrap();
+        assert_eq!(
+            options.consigne_files,
+            [PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.md")]
+        );
+        assert_eq!(options.positional, ["run", "/repo"]);
+        let Err(error) = parse(&["usecase", "bug", "--consigne-file", "/tmp/a.md"]) else {
+            panic!("--consigne-file accepted outside run");
+        };
+        assert!(error.contains("qu'avec run"), "{error}");
+        assert!(parse(&["run", "/repo", "--consigne-file"]).is_err());
     }
 
     /// The product rule holds in a build for the user: the option is refused before

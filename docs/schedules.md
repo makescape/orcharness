@@ -6,8 +6,8 @@ Owner: `host/escape-host/src/schedules/`. Off by default (`Stage::Experimental`)
 
 At the times of `<data>/schedules.json` the host starts an ordinary task through `harness_start` (`rpc::dispatch`,
 the call a window makes; in a daemon, through its shutdown gate). The core knows nothing of schedules: engine places,
-the queue, budgets, project trust, session placement and the sandbox apply unchanged. No RPC method, card kind or
-TypeScript contract change; observable through the journal. Time rules only: nothing listens, no port opens.
+the queue, budgets, project trust, session placement and the sandbox apply unchanged. Time rules only: nothing
+listens, no port opens.
 
 The loop (`schedules::spawn`) ticks every 30 s and re-reads the file each tick (applied without restart). Started by
 `Daemon::listen` (`escaped`, `escape-server`). The window's embedded host must call
@@ -56,24 +56,34 @@ The loop (`schedules::spawn`) ticks every 30 s and re-reads the file each tick (
 ## State
 
 `<data>/schedules-state.json` (0600, written whole via a temporary file and rename): per schedule the entry digest,
-`since`, `lastSlot`, `lastTask`, `failures`, `disabled`. Unreadable: moved to `schedules-state.json.illisible`,
-`schedules.state_reset` journaled, every schedule starts over from now (a run may be lost, never replayed).
+`since`, `lastSlot`, `lastTask`, `failures`, `disabled`. If unreadable, the original is retained and a copy is made as
+`schedules-state.json.illisible` when possible, `schedules.state_refused` is journaled, and admissions remain suspended across
+restarts. The schedules view reports the reason. Restore a verified state file to resume reconciliation.
 A task started by a slot has the id `desk-sched-<schedule>-<slot Unix seconds>`; before starting, the host checks the
 journal for it, so a restart between the start and the state write does not start it again. `harness_start` returns
-before the session journals `task.created`, so the slot is also marked handled with `starting: <task id>` in the state
-file *before* the start, and cleared after it. A host that died in between finds the mark at its next start: a task
-the journal knows ran; one it does not was lost, journaled `schedule.skipped` (`start_interrupted`), never started
-again under that id. A mark that cannot be written starts nothing (`start_failed`, counted as a failure).
+before the engine starts, so the slot is marked with `starting: <task id>` before admission. The mark remains until
+the session journals `session.engine_ready` or `session.start_failed`. The scheduler counts asynchronous failures and
+resets the failure counter only after engine readiness. After a restart, a run whose outcome cannot be established stays
+with `startReason`; it blocks new runs until the original outcome is reconciled. Editing the schedule does not clear that uncertainty.
+No replacement is launched automatically. A mark that cannot be written starts nothing (`start_failed`, counted as a
+failure). The existing `schedule.fired` event still means the start was admitted.
+Admission, engine start, startup failure and completion use idempotent journal writes. If one of those writes fails,
+the schedule stays held and retries reconciliation; it does not treat an unrecorded transition as settled.
 
 ## Journal (machine events, task id `""`)
 
 | Kind | Payload |
 | --- | --- |
 | `schedule.fired` | `schedule`, `slot`, `taskId`, `at`, `lateSeconds`, `engine`, `instance`, `mode`, `project` |
+| `schedule.admitted`, `schedule.started` | `schedule`, `taskId`, `at` |
+| `schedule.start_failed` | `schedule`, `taskId`, `at`, `error`, `failures` |
+| `schedule.start_uncertain` | `schedule`, `taskId`, `at`, `reason` |
+| `schedule.finished` | `schedule`, `taskId`, `at`, `result` |
 | `schedule.skipped` | `schedule`, `slot`, `taskId`, `at`, `reason`: `previous_running` (+ `previousTask`), `start_failed` (+ `error`, `failures`), `already_started`, `start_interrupted` (+ `error` when the journal did not read), `clock_reset` (`anchor`, no slot) |
 | `schedule.disabled` | `schedule`, `failures`, `reason`, `at` |
 | `schedules.refused` | `file`, `reason` |
-| `schedules.state_reset` | `file`, `reason`, `at` |
+| `schedules.state_refused` | `file`, `reason`, `at` |
+| `schedules.state_recovered` | `at` |
 
 The prompt is never journaled by the scheduler (the task's own turn journals its consigne as usual).
 
@@ -85,7 +95,7 @@ desktop calls `spawn`. No UI or RPC: phase 2.
 ## Phase 2: RPC and the window's host (13/11/2026)
 
 `harness_schedules` (reads) returns `Schedules`: each entry as written with its `run` (`sinceMs`, `lastSlotMs`,
-`lastTask`, `failures`, `disabled`) when the kept state is about that very entry (same digest), `null` otherwise, plus
+`lastTask`, `failures`, `disabled`, and optional `starting` and `startReason`) when the kept state is about that very entry (same digest), `null` otherwise, plus
 the bounds a form needs. Reading never sets a broken state file aside (`state::peek`); the loop does at its next tick.
 `harness_schedules_save` (works) takes `{schedules}`, checks it whole with `file::parse` (so `full` and unknown
 fields are refused before anything is written), then replaces the file; the loop reads it at its next tick.

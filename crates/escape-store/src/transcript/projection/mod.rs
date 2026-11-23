@@ -157,6 +157,32 @@ mod tests {
     }
 
     #[test]
+    fn mail_wakes_and_holds_are_neutral_notices_without_an_empty_user_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        journal
+            .append("c", None, "mail.wake", json!({"ids":["f-w-1"]}))
+            .unwrap();
+        journal
+            .append(
+                "c",
+                Some(1),
+                "turn.started",
+                json!({"consigne":"", "mail":["f-w-1"]}),
+            )
+            .unwrap();
+        journal
+            .append("c", None, "mail.wake_held", json!({"ids":["f-w-2"]}))
+            .unwrap();
+        let entries = project(&journal.task_events("c").unwrap());
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(&entries[0].content[0], Block::Notice {kind, ..} if kind == "mail.wake"));
+        assert!(
+            matches!(&entries[1].content[0], Block::Notice {kind, ..} if kind == "mail.wake_held")
+        );
+    }
+
+    #[test]
     fn the_workers_of_a_task_are_notices_of_its_thread() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());

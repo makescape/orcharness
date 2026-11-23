@@ -60,6 +60,54 @@ struct Fake {
     state_at_start: RefCell<Option<(PathBuf, Option<Vec<u8>>)>>,
     /// The start returns before the journal has `task.created`, as `Session::spawn` does.
     unjournaled: std::cell::Cell<bool>,
+    progress: RefCell<Option<Progress>>,
+    fail_record: RefCell<Option<String>>,
+}
+
+#[test]
+fn a_reserved_update_keeps_the_due_slot_for_the_next_tick() {
+    struct GatedPlace {
+        host: HarnessHost,
+        gate: Arc<crate::daemon::gate::Gate>,
+    }
+    impl Place for GatedPlace {
+        fn host(&self) -> &HarnessHost {
+            &self.host
+        }
+        fn start_task(&self, _: Value) -> Result<Value, String> {
+            unreachable!()
+        }
+        fn tick(&self, run: &mut dyn FnMut()) {
+            if let Ok(_work) = self.gate.enter() {
+                run();
+            }
+        }
+    }
+    for restart in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        at_0230(dir.path());
+        let fake = Fake::default();
+        let mut scheduler =
+            Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T00:00:00Z"));
+        let gate = Arc::new(crate::daemon::gate::Gate::default());
+        let place = GatedPlace {
+            host: HarnessHost::unavailable("fixture"),
+            gate: Arc::clone(&gate),
+        };
+        place.tick(&mut || scheduler.tick(&fake, &Utc, utc("2026-06-01T00:00:00Z")));
+        let held = gate.reserve(std::time::Duration::ZERO).unwrap();
+        place.tick(&mut || scheduler.tick(&fake, &Utc, utc("2026-06-01T02:30:00Z")));
+        assert_eq!(fake.starts(), 0);
+        drop(held);
+        if restart {
+            scheduler =
+                Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T02:31:00Z"));
+        }
+        place.tick(&mut || scheduler.tick(&fake, &Utc, utc("2026-06-01T02:31:00Z")));
+        place.tick(&mut || scheduler.tick(&fake, &Utc, utc("2026-06-01T02:32:00Z")));
+        assert_eq!(fake.starts(), 1, "restart={restart}");
+        assert_eq!(state::read(dir.path()).unwrap()["nightly"].failures, 0);
+    }
 }
 
 impl Runner for Fake {
@@ -87,9 +135,138 @@ impl Runner for Fake {
         Ok(self.known.borrow().contains(task_id))
     }
 
+    fn progress(&self, task_id: &str) -> Progress {
+        if let Some(progress) = self.progress.borrow().clone() {
+            return progress;
+        }
+        if self.known.borrow().contains(task_id) {
+            Progress::Ready
+        } else {
+            Progress::Uncertain("démarrage interrompu avant sa confirmation".into())
+        }
+    }
+
     fn record(&self, kind: &str, payload: Value) {
         self.events.borrow_mut().push((kind.to_owned(), payload));
     }
+
+    fn record_once(&self, kind: &str, payload: Value) -> Result<(), String> {
+        if self.fail_record.borrow().as_deref() == Some(kind) {
+            return Err("journal indisponible".into());
+        }
+        if !self
+            .events
+            .borrow()
+            .iter()
+            .any(|(existing_kind, existing)| {
+                existing_kind == kind
+                    && existing["schedule"] == payload["schedule"]
+                    && existing["taskId"] == payload["taskId"]
+            })
+        {
+            self.record(kind, payload);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_lifecycle_journal_failure_holds_the_run_until_recorded() {
+    for failed_kind in ["schedule.admitted", "schedule.started"] {
+        let dir = tempfile::tempdir().unwrap();
+        at_0230(dir.path());
+        let fake = Fake::default();
+        *fake.fail_record.borrow_mut() = Some(failed_kind.into());
+        let mut scheduler =
+            Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T00:00:00Z"));
+        scheduler.tick(&fake, &Utc, utc("2026-06-01T00:00:00Z"));
+        scheduler.tick(&fake, &Utc, utc("2026-06-01T02:30:00Z"));
+        assert_eq!(fake.starts(), 1);
+        assert!(state::read(dir.path()).unwrap()["nightly"]
+            .starting
+            .is_some());
+        drop(scheduler);
+        let mut scheduler =
+            Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T02:31:00Z"));
+        scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
+        assert_eq!(fake.starts(), 1);
+        *fake.fail_record.borrow_mut() = None;
+        scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
+        assert_eq!(fake.starts(), 2);
+        let kinds = fake.kinds();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| *kind == "schedule.admitted")
+                .count(),
+            2
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| *kind == "schedule.started")
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn a_terminal_journal_failure_keeps_the_schedule_blocked_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    at_0230(dir.path());
+    let fake = Fake::default();
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:30:00Z"));
+    *fake.progress.borrow_mut() = Some(Progress::Finished("turn.finished".into()));
+    *fake.fail_record.borrow_mut() = Some("schedule.finished".into());
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:31:00Z"));
+    drop(scheduler);
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T02:32:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
+    assert_eq!(fake.starts(), 1);
+    *fake.fail_record.borrow_mut() = None;
+    scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
+    assert_eq!(fake.starts(), 2);
+    assert_eq!(
+        fake.kinds()
+            .iter()
+            .filter(|kind| *kind == "schedule.finished")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn an_async_start_failure_is_counted_once_only_after_its_event_is_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    at_0230(dir.path());
+    let fake = Fake::default();
+    *fake.progress.borrow_mut() = Some(Progress::Starting);
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:30:00Z"));
+    *fake.progress.borrow_mut() = Some(Progress::Failed("engine failed".into()));
+    *fake.fail_record.borrow_mut() = Some("schedule.start_failed".into());
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:31:00Z"));
+    assert_eq!(state::read(dir.path()).unwrap()["nightly"].failures, 0);
+    drop(scheduler);
+    *fake.fail_record.borrow_mut() = None;
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T02:32:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:33:00Z"));
+    assert_eq!(state::read(dir.path()).unwrap()["nightly"].failures, 1);
+    assert_eq!(
+        fake.kinds()
+            .iter()
+            .filter(|kind| *kind == "schedule.start_failed")
+            .count(),
+        1
+    );
 }
 
 impl Fake {
@@ -171,6 +348,31 @@ fn a_malformed_file_schedules_nothing_and_says_it_once() {
     assert_eq!(fake.kinds(), ["schedules.refused"]);
     assert_eq!(fake.starts(), 0);
     assert!(!dir.path().join(STATE_FILE).exists());
+}
+
+#[test]
+fn an_oversized_schedule_file_is_refused_before_any_entry_is_used() {
+    let dir = tempfile::tempdir().unwrap();
+    at_0230(dir.path());
+    let path = dir.path().join(SCHEDULES_FILE);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.resize(file::MAX_FILE_BYTES, b' ');
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(file::read(dir.path()).unwrap().len(), 1);
+
+    bytes.push(b' ');
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(file::read(dir.path()).unwrap_err().contains("4 Mio"));
+    let view = file::view(dir.path());
+    assert!(view.schedules.is_empty());
+    assert!(view.reason.unwrap().contains("4 Mio"));
+
+    file::save(dir.path(), &[]).unwrap();
+    assert!(file::read(dir.path()).unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(dir.path().join("schedules.json.illisible")).unwrap(),
+        bytes
+    );
 }
 
 #[test]
@@ -356,6 +558,31 @@ fn a_slot_whose_previous_run_still_works_is_skipped() {
 }
 
 #[test]
+fn pausing_and_resuming_preserves_the_running_occurrence() {
+    let dir = tempfile::tempdir().unwrap();
+    at_0230(dir.path());
+    let fake = Fake::default();
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:30:00Z"));
+    fake.working
+        .borrow_mut()
+        .insert(task_id("nightly", utc("2026-06-01T02:30:00Z")));
+    let mut schedule = entry("nightly", json!({"times":["02:30"]}), "auto", dir.path());
+    schedule["enabled"] = json!(false);
+    write(dir.path(), vec![schedule]);
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:31:00Z"));
+    at_0230(dir.path());
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T02:32:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:32:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
+    assert_eq!(fake.starts(), 1);
+    assert_eq!(fake.reasons(), ["previous_running"]);
+}
+
+#[test]
 fn a_restart_neither_replays_nor_loses_a_slot() {
     let dir = tempfile::tempdir().unwrap();
     at_0230(dir.path());
@@ -423,29 +650,150 @@ fn a_host_dying_in_a_start_never_starts_that_id_again() {
         let mut scheduler = Scheduler::open(data.clone(), &fake, utc("2026-06-01T02:31:00Z"));
         scheduler.tick(&fake, &Utc, utc("2026-06-01T02:31:00Z"));
         assert_eq!(fake.starts(), 1, "journaled={journaled}");
-        let interrupted: Vec<Value> = fake
+        let uncertain: Vec<Value> = fake
             .events
             .borrow()
             .iter()
-            .filter(|(k, p)| k == "schedule.skipped" && p["reason"] == "start_interrupted")
+            .filter(|(k, _)| k == "schedule.start_uncertain")
             .map(|(_, p)| p.clone())
             .collect();
         match journaled {
-            // Started: nothing to say, the task runs its course.
-            true => assert!(interrupted.is_empty()),
-            // Never reached the journal: lost, and said so, never replayed.
+            true => assert!(uncertain.is_empty()),
             false => {
-                assert_eq!(interrupted.len(), 1);
-                assert_eq!(interrupted[0]["taskId"], json!(task));
-                assert_eq!(interrupted[0]["slot"], "2026-06-01T02:30:00Z");
+                assert!(!uncertain.is_empty());
+                assert_eq!(uncertain.last().unwrap()["taskId"], json!(task));
             }
         }
         let kept = state::read(&data).unwrap();
-        assert_eq!(kept["nightly"].starting, None, "settled on disk");
+        if journaled {
+            assert_eq!(kept["nightly"].starting, None, "settled on disk");
+        } else {
+            assert_eq!(kept["nightly"].starting.as_deref(), Some(task.as_str()));
+            scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
+            assert_eq!(fake.starts(), 1, "uncertain start blocks a new run");
+            fake.known.borrow_mut().insert(task.clone());
+        }
         scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
         assert_eq!(fake.starts(), 2, "the next slot fires as usual");
         assert_ne!(fake.started.borrow()[1].0, task);
     }
+}
+
+#[test]
+fn a_started_run_with_unknown_outcome_blocks_even_after_schedule_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    at_0230(dir.path());
+    let fake = Fake::default();
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:30:00Z"));
+    assert_eq!(fake.starts(), 1);
+    *fake.progress.borrow_mut() = Some(Progress::Uncertain("lost worker".into()));
+    drop(scheduler);
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T03:00:00Z"));
+    let mut edited = entry("nightly", json!({ "times": ["02:30"] }), "auto", dir.path());
+    edited["prompt"] = json!("changed prompt");
+    write(dir.path(), vec![edited]);
+    // The window reads immediately, before the scheduler has seen the edit.
+    // The unresolved occurrence must not disappear with the old digest.
+    let view = file::view(dir.path());
+    let run = view.schedules[0]
+        .run
+        .as_ref()
+        .expect("unresolved occurrence stays visible");
+    assert_eq!(run.start_reason.as_deref(), Some("lost worker"));
+    assert_eq!(
+        run.last_task.as_deref(),
+        Some(fake.started.borrow()[0].0.as_str())
+    );
+    scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
+    assert_eq!(fake.starts(), 1);
+    assert_eq!(
+        state::read(dir.path()).unwrap()["nightly"]
+            .start_reason
+            .as_deref(),
+        Some("lost worker")
+    );
+    *fake.progress.borrow_mut() = Some(Progress::Finished("turn.finished".into()));
+    scheduler.tick(&fake, &Utc, utc("2026-06-03T02:30:00Z"));
+    assert_eq!(fake.starts(), 2);
+}
+
+#[test]
+fn deleting_and_recreating_a_schedule_never_forgets_an_unresolved_occurrence() {
+    for unjournaled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        at_0230(dir.path());
+        let fake = Fake::default();
+        fake.unjournaled.set(unjournaled);
+        let mut scheduler =
+            Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T00:00:00Z"));
+        scheduler.tick(&fake, &Utc, utc("2026-06-01T00:00:00Z"));
+        scheduler.tick(&fake, &Utc, utc("2026-06-01T02:30:00Z"));
+        assert_eq!(fake.starts(), 1);
+        let original_task = fake.started.borrow()[0].0.clone();
+        *fake.progress.borrow_mut() = Some(Progress::Uncertain("outcome unknown".into()));
+
+        write(dir.path(), vec![]);
+        scheduler.tick(&fake, &Utc, utc("2026-06-01T03:00:00Z"));
+        let kept = state::read(dir.path()).unwrap();
+        let unresolved = &kept["nightly"];
+        assert_eq!(unresolved.start_reason.as_deref(), Some("outcome unknown"));
+        assert!(
+            unresolved.starting.as_deref() == Some(original_task.as_str())
+                || unresolved.confirmed_task.as_deref() == Some(original_task.as_str())
+        );
+        drop(scheduler);
+
+        at_0230(dir.path());
+        let mut scheduler =
+            Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-02T00:00:00Z"));
+        scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
+        assert_eq!(
+            fake.starts(),
+            1,
+            "a recreated rule cannot replace an uncertain run"
+        );
+        *fake.progress.borrow_mut() = Some(Progress::Finished("turn.finished".into()));
+        scheduler.tick(&fake, &Utc, utc("2026-06-03T02:30:00Z"));
+        assert_eq!(
+            fake.starts(),
+            2,
+            "a later slot can run once the original is reconciled"
+        );
+        assert_ne!(fake.started.borrow()[1].0, original_task);
+        write(dir.path(), vec![]);
+        scheduler.tick(&fake, &Utc, utc("2026-06-03T02:31:00Z"));
+        assert!(
+            !state::read(dir.path()).unwrap().contains_key("nightly"),
+            "a settled deleted rule leaves no retained state"
+        );
+    }
+}
+
+#[test]
+fn an_edited_schedule_shows_its_unresolved_admission_without_old_failure_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    at_0230(dir.path());
+    let mut old = state::Kept::new("older-digest", utc("2026-06-01T00:00:00Z"));
+    old.starting = Some("pending-task".into());
+    old.start_reason = Some("admission inconnue".into());
+    old.failures = 3;
+    old.disabled = Some("old failure limit".into());
+    state::write(dir.path(), &[("nightly".into(), old.clone())].into()).unwrap();
+    let view = file::view(dir.path());
+    let run = view.schedules[0].run.as_ref().unwrap();
+    assert_eq!(run.starting.as_deref(), Some("pending-task"));
+    assert_eq!(run.start_reason.as_deref(), Some("admission inconnue"));
+    assert_eq!(run.failures, 0);
+    assert_eq!(run.disabled, None);
+
+    old.starting = None;
+    old.start_reason = None;
+    state::write(dir.path(), &[("nightly".into(), old)].into()).unwrap();
+    assert!(file::view(dir.path()).schedules[0].run.is_none());
 }
 
 /// Without the mark on disk, nothing starts: a restart could not tell it happened.
@@ -471,7 +819,7 @@ fn a_start_whose_mark_cannot_be_written_does_not_happen() {
 }
 
 #[test]
-fn a_corrupt_state_is_set_aside_and_fires_nothing_until_the_next_slot() {
+fn a_corrupt_state_is_set_aside_and_blocks_until_a_verified_state_is_restored() {
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -491,13 +839,100 @@ fn a_corrupt_state_is_set_aside_and_fires_nothing_until_the_next_slot() {
     let now = utc("2026-06-01T10:07:00Z");
     let mut scheduler = Scheduler::open(dir.path().to_path_buf(), &fake, now);
     scheduler.tick(&fake, &Utc, now);
-    assert_eq!(fake.kinds(), ["schedules.state_reset"]);
+    assert_eq!(fake.kinds(), ["schedules.state_refused"]);
     assert_eq!(fake.starts(), 0);
     assert!(dir.path().join("schedules-state.json.illisible").exists());
     scheduler.tick(&fake, &Utc, utc("2026-06-01T10:15:00Z"));
+    assert_eq!(fake.starts(), 0);
+    drop(scheduler);
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T10:16:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T10:30:00Z"));
+    assert_eq!(fake.starts(), 0, "restart does not clear the hold");
+    assert!(state::problem(dir.path()).is_some());
+    state::write(dir.path(), &BTreeMap::new()).unwrap();
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T10:31:00Z"));
+    assert!(state::problem(dir.path()).is_none());
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T10:45:00Z"));
     assert_eq!(fake.starts(), 1);
-    // Rewritten whole, and read again by the next start.
     assert!(state::read(dir.path()).unwrap().contains_key("often"));
+}
+
+#[test]
+fn a_second_corrupt_state_never_overwrites_the_previous_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup = dir.path().join("schedules-state.json.illisible");
+    let state_file = dir.path().join(STATE_FILE);
+    std::fs::write(&backup, "first").unwrap();
+    std::fs::write(&state_file, "second").unwrap();
+    assert!(state::read(dir.path()).is_err());
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), "first");
+    assert_eq!(std::fs::read_to_string(state_file).unwrap(), "second");
+}
+
+#[test]
+fn asynchronous_start_failures_count_until_the_schedule_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    at_0230(dir.path());
+    let fake = Fake::default();
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T00:00:00Z"));
+    for day in 1..=3 {
+        *fake.progress.borrow_mut() = Some(Progress::Starting);
+        let slot = utc(&format!("2026-06-0{day}T02:30:00Z"));
+        scheduler.tick(&fake, &Utc, slot);
+        assert_eq!(fake.starts(), day as usize);
+        let admitted = state::read(dir.path()).unwrap();
+        assert_eq!(admitted["nightly"].failures, day - 1);
+        assert!(admitted["nightly"].starting.is_some());
+        *fake.progress.borrow_mut() = Some(Progress::Failed("engine unavailable".into()));
+        scheduler.tick(&fake, &Utc, slot + Span::seconds(30));
+        let settled = state::read(dir.path()).unwrap();
+        assert_eq!(settled["nightly"].failures, day);
+        assert!(settled["nightly"].starting.is_none());
+    }
+    assert!(state::read(dir.path()).unwrap()["nightly"]
+        .disabled
+        .is_some());
+    assert_eq!(
+        fake.kinds()
+            .iter()
+            .filter(|kind| *kind == "schedule.start_failed")
+            .count(),
+        3
+    );
+    scheduler.tick(&fake, &Utc, utc("2026-06-04T02:30:00Z"));
+    assert_eq!(fake.starts(), 3);
+}
+
+#[test]
+fn a_confirmed_start_resets_failures_and_its_completion_is_recorded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    at_0230(dir.path());
+    let fake = Fake::default();
+    let mut scheduler =
+        Scheduler::open(dir.path().to_path_buf(), &fake, utc("2026-06-01T00:00:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T00:00:00Z"));
+    *fake.progress.borrow_mut() = Some(Progress::Starting);
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:30:00Z"));
+    *fake.progress.borrow_mut() = Some(Progress::Failed("failed".into()));
+    scheduler.tick(&fake, &Utc, utc("2026-06-01T02:31:00Z"));
+    assert_eq!(state::read(dir.path()).unwrap()["nightly"].failures, 1);
+    *fake.progress.borrow_mut() = Some(Progress::Starting);
+    scheduler.tick(&fake, &Utc, utc("2026-06-02T02:30:00Z"));
+    assert_eq!(state::read(dir.path()).unwrap()["nightly"].failures, 1);
+    *fake.progress.borrow_mut() = Some(Progress::Finished("turn.finished".into()));
+    scheduler.tick(&fake, &Utc, utc("2026-06-02T02:31:00Z"));
+    scheduler.tick(&fake, &Utc, utc("2026-06-02T02:32:00Z"));
+    assert_eq!(state::read(dir.path()).unwrap()["nightly"].failures, 0);
+    assert_eq!(
+        fake.kinds()
+            .iter()
+            .filter(|kind| *kind == "schedule.finished")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -515,8 +950,11 @@ fn an_edited_entry_starts_over_and_a_disabled_one_stays_quiet() {
         fake.kinds(),
         [
             "schedule.skipped",
+            "schedule.start_failed",
             "schedule.skipped",
+            "schedule.start_failed",
             "schedule.skipped",
+            "schedule.start_failed",
             "schedule.disabled"
         ]
     );
@@ -545,6 +983,36 @@ fn host_with_flag(data: &Path, on: bool) -> HarnessHost {
 }
 
 #[test]
+fn real_runner_reads_durable_start_and_completion_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_with_flag(&dir.path().join("data"), true);
+    let journal = host.ready_ref().unwrap().harness.journal();
+    let runner = HostRunner(&host);
+    assert!(matches!(
+        runner.progress("unconfirmed"),
+        Progress::Uncertain(_)
+    ));
+    journal
+        .append("failed", None, "session.start_failed", json!({}))
+        .unwrap();
+    assert!(matches!(runner.progress("failed"), Progress::Failed(_)));
+    journal
+        .append("ready", None, "session.engine_ready", json!({}))
+        .unwrap();
+    assert!(matches!(runner.progress("ready"), Progress::Uncertain(_)));
+    journal
+        .append("ready", Some(1), "turn.started", json!({}))
+        .unwrap();
+    journal
+        .append("ready", Some(1), "turn.finished", json!({}))
+        .unwrap();
+    assert_eq!(
+        runner.progress("ready"),
+        Progress::Finished("turn.finished".into())
+    );
+}
+
+#[test]
 fn an_unknown_project_folder_fails_through_the_start_path_and_disables_the_schedule() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
@@ -567,8 +1035,11 @@ fn an_unknown_project_folder_fails_through_the_start_path_and_disables_the_sched
         kinds,
         [
             "schedule.skipped",
+            "schedule.start_failed",
             "schedule.skipped",
+            "schedule.start_failed",
             "schedule.skipped",
+            "schedule.start_failed",
             "schedule.disabled"
         ]
     );

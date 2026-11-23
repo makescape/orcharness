@@ -202,6 +202,7 @@ impl Harness {
             )));
         }
         let events = self.journal.task_events(task_id)?;
+        super::assembly_recovery::ensure_resolved(&events)?;
         let created = events
             .iter()
             .find(|e| e.kind == "task.created")
@@ -273,6 +274,8 @@ impl Harness {
         let Some(checkpoint) = checkpoint else {
             return Err(refuse("aucun changement à publier".into(), &branch));
         };
+        self.validate_automatic_candidate(&events, p, task_id, &repo, &checkpoint)
+            .map_err(|reason| refuse(reason, &branch))?;
         let same_tree =
             tree_of(&repo, &checkpoint).and_then(|tree| Ok((tree_of(&repo, &base)? == tree, tree)));
         let tree = match same_tree {
@@ -288,6 +291,15 @@ impl Harness {
         };
         let files =
             changed_files(&repo, &base, &checkpoint).map_err(|e| refuse(e.to_string(), &branch))?;
+        if files
+            .iter()
+            .any(|path| escape_git::is_attachment_path(path))
+        {
+            return Err(refuse(
+                "publication refusée : le changement contient des pièces jointes réservées au harness".into(),
+                &branch,
+            ));
+        }
         // What would leave the machine, checked before any commit or branch exists.
         let entries = added_or_modified(&repo, &base, &checkpoint)
             .map_err(|e| refuse(e.to_string(), &branch))?;

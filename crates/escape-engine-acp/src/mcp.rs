@@ -52,6 +52,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mail_is_listed_only_when_offered() {
+        for mail in [false, true] {
+            let caps = Capabilities {
+                workers: true,
+                mail,
+                ..Default::default()
+            };
+            let list = tools(caps);
+            assert_eq!(list.iter().any(|t| t["name"] == "send_task"), mail);
+            assert_eq!(caps.offers("send_task"), mail);
+            assert_eq!(list.iter().any(|t| t["name"] == "answer"), mail);
+            let worker = Capabilities {
+                workers: false,
+                ask: true,
+                ..caps
+            };
+            assert_eq!(
+                tools(worker).iter().any(|t| t["name"] == "ask_coordinator"),
+                mail
+            );
+            assert!(!worker.offers("answer"));
+        }
+    }
+
+    #[test]
     fn the_server_lists_run_code_and_delegate_only_when_the_task_delegates() {
         let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
         let names = |capabilities| {

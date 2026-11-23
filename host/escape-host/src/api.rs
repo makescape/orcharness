@@ -17,6 +17,23 @@ const MAX_CONSIGNE: usize = 64 * 1024;
 pub struct StatusView {
     pub runtime_protocol: u32,
     pub review_protocol: u32,
+    /// Keyed send and resume admissions; absent from older hosts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_protocol: Option<u32>,
+    /// Durable pause, resume and stop controls for an orchestration plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_control_protocol: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub systems_protocol: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_protocol: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_review_protocol: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_projects_protocol: Option<u32>,
+    /// `harness_goal_set`, `harness_goal_control`, `harness_goal_get` (`runtime.goal`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_protocol: Option<u32>,
     /// The version of the wire this machine speaks (`escape_rpc::PROTOCOL_VERSION`).
     /// Absent from an older machine; announced only, nothing refuses another version.
     pub rpc_protocol: u32,

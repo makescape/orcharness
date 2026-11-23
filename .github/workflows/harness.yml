@@ -108,3 +108,141 @@ jobs:
 
       - name: cargo test
         run: cargo test --workspace --no-fail-fast
+
+  critical-paths:
+    name: critical paths (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Make Python readable by AppContainer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prefix = python -c "import sys; print(sys.base_prefix)"
+          if ($LASTEXITCODE -ne 0 -or -not $prefix) { throw "python introuvable" }
+          icacls "$prefix" /grant "*S-1-15-2-1:(OI)(CI)RX" /T /C /Q | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls $prefix : $LASTEXITCODE" }
+          $dir = Split-Path $prefix -Parent
+          while ($dir -and (Split-Path $dir -Parent)) {
+            icacls "$dir" /grant "*S-1-15-2-1:RX" /C /Q | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls $dir : $LASTEXITCODE" }
+            $dir = Split-Path $dir -Parent
+          }
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+      - name: Writable test root for AppContainer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $testRoot = Join-Path $env:SystemDrive 'escape-ci-temp'
+          New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
+          "TEMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Enable user namespaces on the disposable Linux runner
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [[ -e /proc/sys/kernel/unprivileged_userns_clone ]]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+      - name: Git, journal and platform tests
+        run: cargo test --locked -p escape-git -p escape-store -p escape-platform
+      - name: Permission policy tests
+        run: cargo test --locked -p escape-core permissions::tests
+      - name: Skill paths and link handling
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p escape-core harness::skills::tests
+          cargo test --locked -p escape-core harness::fs::tests
+      - name: Broker protected paths and links
+        env:
+          ESCAPE_CONTRACT_REQUIRED: '1'
+        run: cargo test --locked --test end_to_end broker_protects_case_aliases_for_existing_missing_and_linked_paths
+      - name: Attachment aliases preserve each file
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p escape-core exclusive_attachment_creation_preserves_existing_files
+          cargo test --locked -p escape-core concurrent_exclusive_attachment_creations_have_one_winner
+          cargo test --locked -p escape-host --lib unicode_aliases_cannot_overwrite_another_attachment
+      - name: Plan admission locks
+        run: cargo test --locked -p escape-core harness::plan::run::admission_tests
+      - name: Plan combination evidence
+        run: cargo test --locked -p escape-core harness::plan::combine::tests
+      - name: Native plan orchestration and recovery
+        env:
+          ESCAPE_CONTRACT_REQUIRED: '1'
+        run: cargo test --locked --test end_to_end plan -- --test-threads=2
+      - name: Worker stop during kernel startup and silent execution
+        env:
+          ESCAPE_CONTRACT_REQUIRED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --test end_to_end a_stop_between_kernel_start_and_cell_dispatch_cannot_be_lost
+          cargo test --locked --test end_to_end a_stopped_silent_cell_ends_even_if_the_interrupt_frame_was_missed
+      - name: Native budget accounting and recovery
+        env:
+          ESCAPE_CONTRACT_REQUIRED: '1'
+        run: 'cargo test --locked --test end_to_end budget:: -- --test-threads=2'
+      - name: Interrupted application recovery
+        run: cargo test --locked -p escape-core harness::apply::tests
+      - name: Base changes wait for interrupted applications
+        env:
+          ESCAPE_CONTRACT_REQUIRED: '1'
+        run: cargo test --locked -p escape-core interrupted_application_blocks_rebase_and_restore_until_reconciled
+      - name: Linux daemon process cleanup
+        if: runner.os == 'Linux'
+        env:
+          ESCAPE_CONTRACT_REQUIRED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v lsof
+          cargo test --locked -p escape-host --test escaped killing_escaped_ends_its_kernels_and_engines_and_it_listens_on_no_port
+      - name: Linux Claude bridge loader diagnostics
+        if: runner.os == 'Linux'
+        run: cargo test --locked -p escape-engine-claude a_missing_bridge_interpreter_includes_an_actionable_hint
+      - name: Automatic candidate publication safeguards
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p escape-core automatic_plan_publication
+          cargo test --locked -p escape-core unaccepted_automatic_worker_cannot_publish
+          cargo test --locked -p escape-host publication_holds_only_its_task_until_the_operation_finishes
+      - name: Idempotent request recovery
+        run: cargo test --locked -p escape-host keyed_rpc_ -- --test-threads=1
+      - name: Scheduled admission recovery
+        run: cargo test --locked -p escape-host schedules::tests -- --test-threads=1
+      - name: Benchmark analysis and orchestration protocol
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B bench/decisive/test_decisive.py
+          python3 -I -B bench/decisive/test_orchestration_campaign.py
+          python3 -I -B bench/decisive/test_orchestration_variants.py
+      - name: Platform confinement tests
+        env:
+          ESCAPE_CONTRACT_REQUIRED: '1'
+        run: cargo test --locked -p escape-sandbox

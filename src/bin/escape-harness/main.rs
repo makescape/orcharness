@@ -120,6 +120,15 @@ Moteurs (--engine, --engines), nommés fournisseur@harnais
 
 Options
   --review-config <JSON> Politique de revue (déclenchement, relecteur, contrôles et limites), avec runtime.verify=on
+  --consigne-file <f>   run : une consigne lue dans un fichier, après celles de la ligne de commande
+  --goal                run : les consignes forment un objectif que le harness poursuit de tour en tour
+                        (active runtime.goal) ; sortie 0 si atteint, 3 si bloqué ou limite atteinte, 1 sinon
+  --goal-check <cmd>    run --goal : commande lancée quand le modèle déclare l'objectif atteint (répétable)
+  --goal-max-continuations <n>, --goal-max-minutes <m>, --goal-max-tokens <n>
+                        run --goal : limites de l'objectif (40 relances, 240 minutes, sans plafond de tokens)
+  --background-wait <m> run : minutes d'attente des commandes en arrière-plan laissées par le modèle
+                        après la dernière consigne, avec un tour à chaque fin (30 par défaut, 0 : aucune)
+                        (répétable) ; son texte n'apparaît pas dans la liste des processus
   --request-review      Demande une revue au prochain candidat, même avec une politique manuelle
   --flag <nom>[=on|off] Active ou coupe un feature flag pour cette commande (répétable ;
                         aussi ESCAPE_FLAGS=nom=on,autre=off ; ordre : défaut < fichier < env < option)
@@ -203,6 +212,10 @@ Options
                         AAAA-MM-JJ_HH-MM-SS.md par bench, lu par l'inspecteur, page Benchmarks)";
 
 fn main() -> ExitCode {
+    if std::env::args().skip(1).eq(["--version".to_owned()]) {
+        println!("escape-harness {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     escape_sandbox::run_launcher_if_asked();
     let options = match cli::parse() {
         Ok(options) => options,
@@ -220,12 +233,16 @@ fn main() -> ExitCode {
         ["accounts", "add", name] => accounts::add(&options, name).map(|_| true),
         ["accounts", "rename", id, name] => accounts::rename(&options, id, name).map(|_| true),
         ["accounts", "remove", id] => accounts::remove(&options, id).map(|_| true),
-        ["run", repo, consignes @ ..] => runs::run(
-            &options,
-            repo,
-            &consignes.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
-        )
-        .map(|_| true),
+        ["run", repo, consignes @ ..] => {
+            match runs::run(
+                &options,
+                repo,
+                &consignes.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+            ) {
+                Ok(Some(status)) => return runs::goal_exit(status),
+                outcome => outcome.map(|_| true),
+            }
+        }
         ["usecase", which] => return verdict_code(usecases::usecases(&options, which)),
         ["bench", which @ ..] => return verdict_code(usecases::bench(&options, which)),
         ["demo", repo, cells @ ..] => runs::demo(

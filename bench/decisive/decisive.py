@@ -56,9 +56,16 @@ def protocol_problems(p: dict) -> list:
     if p.get("format") != "escape-decisive/1":
         problems.append("format is not escape-decisive/1")
     claude = (p.get("models") or {}).get("claude") or {}
-    # Repository rule (BENCH.md, 09/11/2026): Claude benchmarks use Opus at medium effort.
+    # Repository rule (BENCH.md, 09/11/2026): Claude benchmarks use Opus at medium effort, except
+    # Terminal-Bench, which runs Opus at max effort (owner's decision, 16/11/2026).
     if not str(claude.get("model", "")).startswith("claude-opus-") or claude.get("effort") != "medium":
         problems.append("Claude benchmarks require Opus at medium effort")
+    for name, corpus in (p.get("corpora") or {}).items():
+        effort = corpus.get("claudeEffort")
+        if name == "tbench" and effort != "max":
+            problems.append("Terminal-Bench requires Opus at max effort (corpora.tbench.claudeEffort)")
+        elif name != "tbench" and effort is not None:
+            problems.append(f"corpora.{name}.claudeEffort: only Terminal-Bench overrides the Claude effort")
     # Owner's rule (12/11/2026): the latest installed engine programs, recorded per campaign.
     for pinned in ("codex", "claudeCode"):
         if pinned in (p.get("versions") or {}):
@@ -86,9 +93,15 @@ def protocol_problems(p: dict) -> list:
     # pre-registers `always`, the control runs no review at all.
     by_id = {a.get("id"): a for a in p.get("arms", [])}
     for c in (p.get("contrasts") or {}).get("H3", []):
+        treatment, control = by_id.get(c.get("treatment"), {}), by_id.get(c.get("control"), {})
+        if c.get("component") == "workers" and not treatment.get("blocked"):
+            comparable = ("runner", "provider", "flags", "corpora")
+            if (not treatment.get("workers") or control.get("workers")
+                    or not treatment.get("worktree") or not control.get("worktree")
+                    or any(treatment.get(key) != control.get(key) for key in comparable)):
+                problems.append("H3 workers: both arms must share the worktree runner and settings")
         if c.get("component") != "review":
             continue
-        treatment, control = by_id.get(c.get("treatment"), {}), by_id.get(c.get("control"), {})
         if not treatment.get("blocked") and treatment.get("review") != "always":
             problems.append(f"H3 review: {c.get('treatment')} must pre-register the review trigger always")
         if control.get("review") or "runtime.verify=off" not in control.get("flags", []):
@@ -107,6 +120,10 @@ def agent_option_problems(arm: dict) -> list:
     """An arm's flags and review policy, as wave.sh hands them to escape_agent.py."""
     problems = []
     flags, review = arm.get("flags", []), arm.get("review")
+    if not arm.get("blocked") and arm.get("workers") and not arm.get("worktree"):
+        problems.append(f"arm {arm.get('id')}: workers need a worktree")
+    if arm.get("worktree") and arm.get("runner") != "wave":
+        problems.append(f"arm {arm.get('id')}: worktrees need the Codex wave runner")
     if any("," in f or not f for f in flags):
         problems.append(f"arm {arm.get('id')}: a flag is empty or holds a comma")
     if review is not None:
@@ -130,6 +147,10 @@ def agent_options(p: dict, arm_id: str) -> list:
         options.append("FLAGS=" + ",".join(arm["flags"]))
     if arm.get("review"):
         options.append(f"REVIEW={arm['review']}")
+    if arm.get("worktree"):
+        options.append("WORKTREE=on")
+    if arm.get("workers"):
+        options.append("WORKERS=on")
     return options
 
 
@@ -147,6 +168,9 @@ def review_invalid(arm: dict, meta) -> str | None:
         return f"review trigger {meta.get('reviewTrigger')!r} journaled, {review!r} registered"
     if review == "always" and meta["reviews"] < meta["verifications"]:
         return f"{meta['verifications']} verification(s) but {meta['reviews']} reviewer session(s)"
+    # A session stopped before its report is no review (`reviewed`, recorded since 21/11/2026).
+    if review == "always" and isinstance(meta.get("reviewed"), int) and meta["reviewed"] < meta["verifications"]:
+        return f"{meta['verifications']} verification(s) but {meta['reviewed']} reviewed verdict(s)"
     return None
 
 
@@ -177,21 +201,27 @@ def rotated(items: list, shift: int) -> list:
     return items[shift:] + items[:shift]
 
 
-def plan(p: dict, phase: str, unavailable: dict | None = None) -> tuple:
+def plan(p: dict, phase: str, unavailable: dict | None = None, *, codex_baseline: bool = False) -> tuple:
     """Jobs in the pre-registered order: repetition after repetition, arms rotated by one each time.
     `unavailable`: arms the launcher cannot run on this machine now (arm id -> reason), listed
     as blocked like the protocol's own blocked arms."""
     unavailable = unavailable or {}
-    corpora = list(CORPORA) if phase == "pilot" else [phase]
+    workers_only = phase in ("workers", "pilot-workers")
+    pilot = phase in ("pilot", "pilot-workers")
+    corpora = ["modif"] if workers_only else list(CORPORA) if pilot else [phase]
     if any(c not in p["corpora"] for c in corpora):
         raise ProtocolError(f"unknown phase {phase}")
     jobs, blocked = [], []
     for corpus in corpora:
         arms = [a for a in p["arms"] if corpus in a.get("corpora", [])]
+        if codex_baseline:
+            arms = [a for a in arms if a["id"] in ("codex-natif", "codex-escape")]
+        if workers_only:
+            arms = [a for a in arms if a.get("worktree")]
         blocked += [(corpus, a["id"], a["blocked"]) for a in arms if not runnable(a)]
         blocked += [(corpus, a["id"], unavailable[a["id"]]) for a in arms if runnable(a) and a["id"] in unavailable]
         ready = [a for a in arms if runnable(a) and a["id"] not in unavailable]
-        if phase == "pilot":
+        if pilot:
             jobs += [(corpus, a["id"], 1, f"pilot-{corpus}-{a['id']}", a["runner"]) for a in ready]
             continue
         for rep in range(1, p["repeat"] + 1):
@@ -287,48 +317,94 @@ def pilot_tasks(p: dict, names: list, count: int = 3) -> list:
 def _seconds(execution) -> float | None:
     from datetime import datetime
 
-    if not execution or not execution.get("started_at") or not execution.get("finished_at"):
+    if not isinstance(execution, dict) or not isinstance(execution.get("started_at"), str) or not isinstance(execution.get("finished_at"), str):
         return None
     try:
         start = datetime.fromisoformat(execution["started_at"].replace("Z", "+00:00"))
         end = datetime.fromisoformat(execution["finished_at"].replace("Z", "+00:00"))
-    except ValueError:
+        seconds = (end - start).total_seconds()
+    except (ValueError, TypeError):
         return None
-    return (end - start).total_seconds()
+    return seconds if seconds >= 0 else None
+
+
+def finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def json_safe(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [json_safe(item) for item in value]
+    return value
 
 
 def harbor_trials(job_dir: Path):
     """Trials of one Harbor job; an unreadable result.json is a trial without a reward, never a crash."""
-    for result in sorted(job_dir.glob("*/result.json")):
-        fallback = result.parent.name.split("__")[0]
+    for directory in sorted(job_dir.glob("*")):
+        if not directory.is_dir():
+            continue
+        result = directory / "result.json"
+        # Harbor names trial directories TASK__ID. A crash may leave one before
+        # result.json is written, even alongside another successful attempt.
+        if "__" not in directory.name and not result.is_file():
+            continue
+        fallback = directory.name.split("__")[0]
         try:
             r = json.loads(result.read_text())
         except (OSError, ValueError) as error:
             yield {"task": fallback, "reward": None, "error": f"unreadable result.json: {error}",
                    "cost": None, "input": None, "cached": None, "output": None, "seconds": None}
             continue
-        a = r.get("agent_result") or {}
-        rewards = (r.get("verifier_result") or {}).get("rewards") or {}
+        if not isinstance(r, dict):
+            yield {"task": fallback, "reward": None, "error": "result.json is not an object",
+                   "cost": None, "input": None, "cached": None, "output": None, "seconds": None}
+            continue
+        a = r.get("agent_result") if isinstance(r.get("agent_result"), dict) else {}
+        verifier = r.get("verifier_result") if isinstance(r.get("verifier_result"), dict) else {}
+        rewards = verifier.get("rewards") if isinstance(verifier.get("rewards"), dict) else {}
+        exception = r.get("exception_info") if isinstance(r.get("exception_info"), dict) else {}
+        task_name = r.get("task_name") if isinstance(r.get("task_name"), str) else fallback
         reward = rewards.get("reward")
+        valid_reward = finite_number(reward) and 0 <= reward <= 1
         yield {
-            "task": (r.get("task_name") or fallback).split("/")[-1],
-            "reward": float(reward) if isinstance(reward, (int, float)) else None,
+            "task": (task_name or fallback).split("/")[-1],
+            "reward": float(reward) if valid_reward else None,
+            "rawReward": json_safe(reward),
+            "rewardError": "invalid verifier reward" if reward is not None and not valid_reward else None,
             "meta": a.get("metadata"),
             "cost": a.get("cost_usd"),
+            "costError": "invalid reported cost" if cost_problem({"cost": a.get("cost_usd")}) else None,
             "input": a.get("n_input_tokens"),
             "cached": a.get("n_cache_tokens"),
             "output": a.get("n_output_tokens"),
             "seconds": _seconds(r.get("agent_execution")),
-            "error": (r.get("exception_info") or {}).get("exception_type"),
+            "error": exception.get("exception_type"),
         }
 
 
-def missing_tasks(jobs_dir: str | Path, tasks: list, jobs: list) -> list:
-    """Tasks with no rewarded trial in any of these jobs (the original and its continuations)."""
+def worktree_confirmed(trial: dict, settings: dict) -> bool:
+    if not settings.get("worktree"):
+        return True
+    meta = trial.get("meta")
+    return (isinstance(meta, dict) and meta.get("worktreeStatus") == "applied"
+            and meta.get("workersEnabled") is settings.get("workers", False))
+
+
+def missing_tasks(jobs_dir: str | Path, tasks: list, jobs: list, settings: dict | None = None) -> list:
+    """Tasks with no usable reward in the original job or any continuation."""
     done = set()
     for job in jobs:
         for trial in harbor_trials(Path(jobs_dir) / job):
-            if trial["reward"] is not None:
+            if trial["reward"] is not None and worktree_confirmed(trial, settings or {}):
                 done.add(trial["task"])
     return [t for t in tasks if t not in done]
 
@@ -344,18 +420,86 @@ def read_manifest(campaign: Path) -> list:
     for line in path.read_text().splitlines():
         cols = line.split("\t")
         if len(cols) >= 5 and cols[0] in CORPORA:
-            rows.append({"corpus": cols[0], "arm": cols[1], "rep": int(cols[2]), "job": cols[3], "status": cols[4]})
+            try:
+                rep = int(cols[2])
+            except ValueError:
+                continue
+            rows.append({"corpus": cols[0], "arm": cols[1], "rep": rep, "job": cols[3], "status": cols[4]})
     return rows
+
+
+def manifest_attempt_state(rows: list) -> tuple:
+    """Track attempts without treating repeated or out-of-order events as new evidence."""
+    latest = {}
+    attempts_open = {}
+    attempts_started = set()
+    attempts_finished = set()
+    invalid_sequence = set()
+    for row in rows:
+        key = (row["corpus"], row["arm"], row["rep"], row["job"])
+        status = row["status"]
+        latest[key] = status
+        if status == "started":
+            if key in attempts_started:
+                invalid_sequence.add(key)
+            attempts_open[key] = True
+            attempts_started.add(key)
+        elif status == "attempt_finished":
+            if not attempts_open.get(key, False) or key in attempts_finished:
+                invalid_sequence.add(key)
+            attempts_open[key] = False
+            attempts_finished.add(key)
+        elif status in ("done", "incomplete"):
+            if key not in attempts_finished or attempts_open.get(key, False):
+                invalid_sequence.add(key)
+        else:
+            invalid_sequence.add(key)
+    return latest, attempts_open, attempts_started, invalid_sequence
+
+
+def unregistered_jobs(campaign: Path, corpus: str, arm: str, rep: int, registered: set) -> list:
+    """Recognize result directories whose corresponding launcher record is missing."""
+    base = f"{corpus}-r{rep}-{arm}"
+    jobs_dir = campaign / "jobs"
+    found = []
+    for path in sorted(jobs_dir.glob("*")):
+        suffix = path.name.removeprefix(base + "-c")
+        if (path.is_dir() and (path.name == base or (suffix != path.name and suffix.isdigit()))
+                and (corpus, arm, rep, path.name) not in registered):
+            found.append(path.name)
+    return found
+
+
+def token_count(value) -> bool:
+    return finite_number(value) and value >= 0 and int(value) == value
+
+
+def token_problem(trial: dict) -> bool:
+    for key in ("input", "cached", "output"):
+        value = trial.get(key)
+        if value is not None and not token_count(value):
+            return True
+    input_tokens, cached = trial.get("input"), trial.get("cached")
+    return token_count(input_tokens) and token_count(cached) and cached > input_tokens
+
+
+def cost_problem(trial: dict) -> bool:
+    """An absent cost may be estimated; a malformed reported cost is not absence."""
+    cost = trial.get("cost")
+    return cost is not None and (not finite_number(cost) or cost < 0)
 
 
 def priced(trial: dict, prices: dict | None) -> tuple:
     """Reported cost when there is one; otherwise the protocol price table on the trial's tokens."""
-    if isinstance(trial.get("cost"), (int, float)):
+    valid = lambda value: finite_number(value) and value >= 0
+    if cost_problem(trial):
+        return None, "unpriced"
+    if valid(trial.get("cost")):
         return float(trial["cost"]), "reported"
-    if prices and all(isinstance(trial.get(k), (int, float)) for k in ("input", "cached", "output")):
+    if prices and all(token_count(trial.get(k)) for k in ("input", "cached", "output")) and trial["cached"] <= trial["input"] and all(valid(prices.get(k)) for k in ("input", "cached", "output")):
         fresh = max(trial["input"] - trial["cached"], 0)
         usd = (fresh * prices["input"] + trial["cached"] * prices["cached"] + trial["output"] * prices["output"]) / 1e6
-        return usd, "tokens"
+        return (usd, "tokens") if finite_number(usd) else (None, "unpriced")
     return None, "unpriced"
 
 
@@ -364,33 +508,66 @@ def collect(p: dict, campaign: Path) -> dict:
     arms = arms_by_id(p)
     prices = p["analysis"].get("prices", {})
     jobs = defaultdict(list)
-    for row in read_manifest(campaign):
+    manifest = read_manifest(campaign)
+    _, _, _, invalid_sequence = manifest_attempt_state(manifest)
+    for row in manifest:
+        if row["arm"] not in arms or row["corpus"] not in arms[row["arm"]].get("corpora", []) or not 1 <= row["rep"] <= p["repeat"]:
+            continue
+        base = f"{row['corpus']}-r{row['rep']}-{row['arm']}"
+        continuation = row["job"].removeprefix(base + "-c")
+        if row["job"] != base and (continuation == row["job"] or not continuation.isdigit()):
+            continue
         key = (row["corpus"], row["arm"], row["rep"])
         if row["job"] not in jobs[key]:
             jobs[key].append(row["job"])
     cells = {}
     for (corpus, arm, rep), names in jobs.items():
+        settings = arms.get(arm, {})
         tasks_file = campaign / "tasks" / f"{corpus}.txt"
         expected = tasks_file.read_text().split() if tasks_file.is_file() else []
         table = cells.setdefault((corpus, arm), {t: {} for t in expected})
         first = {}
+        attempts = defaultdict(list)
+        uncertain = set()
         for name in names:
+            requested_file = campaign / "state" / f"{name}.tasks"
+            requested = set(requested_file.read_text().split()) if requested_file.is_file() else None
+            if (corpus, arm, rep, name) in invalid_sequence:
+                # A duplicated launch could have overwritten its requested task list.
+                uncertain.update(table)
             for trial in harbor_trials(campaign / "jobs" / name):
-                if trial["task"] not in table:
+                if trial["task"] not in table or (requested is not None and trial["task"] not in requested):
                     continue
+                attempts[trial["task"]].append(trial)
                 current = first.get(trial["task"])
-                if current is None or (current["reward"] is None and trial["reward"] is not None):
+                if current is None or (
+                    (current["reward"] is None or not worktree_confirmed(current, settings))
+                    and trial["reward"] is not None and worktree_confirmed(trial, settings)
+                ):
                     first[trial["task"]] = trial
         provider = arms.get(arm, {}).get("provider")
         for task in table:
             trial = dict(first.get(task) or {"reward": None, "error": "no trial"})
             trial["valid"] = trial["reward"] is not None
             # A review arm whose reviewer never ran where it was due measured nothing of it.
-            problem = review_invalid(arms.get(arm, {}), trial.get("meta")) if trial["valid"] else None
+            meta = trial.get("meta")
+            if trial["valid"] and not worktree_confirmed(trial, settings):
+                trial.update(valid=False, error="worktree handoff or worker configuration unconfirmed")
+            problem = review_invalid(settings, meta) if trial["valid"] else None
             if problem:
                 trial.update(valid=False, error=f"review not applied: {problem}", reviewProblem=problem)
-            trial["success"] = trial["valid"] and trial["reward"] >= 1
-            trial["usd"], trial["costSource"] = priced(trial, prices.get(provider)) if trial["valid"] else (None, "invalid")
+            trial["success"] = trial["valid"] and trial["reward"] == 1
+            recorded = attempts.get(task, [])
+            costs = [priced(item, prices.get(provider)) for item in recorded]
+            trial["attempts"] = recorded
+            known = sum(cost for cost, _ in costs if cost is not None)
+            trial["knownUsd"] = known if finite_number(known) else None
+            if task not in uncertain and costs and all(cost is not None for cost, _ in costs):
+                total = sum(cost for cost, _ in costs)
+                trial["usd"] = total if finite_number(total) else None
+                trial["costSource"] = ("tokens" if any(source == "tokens" for _, source in costs) else "reported") if trial["usd"] is not None else "unpriced"
+            else:
+                trial["usd"], trial["costSource"] = None, "unpriced"
             table[task][rep] = trial
     return cells
 
@@ -420,7 +597,9 @@ def paired(p: dict, cells: dict, treatment: str, control: str, corpora: list) ->
     for arm in (treatment, control):
         if arms[arm].get("blocked"):
             return {"status": "NO_VERDICT", "reason": f"{arm} not runnable (gap {arms[arm]['blocked']})"}
-    corpora = [c for c in corpora if (c, treatment) in cells and (c, control) in cells]
+    missing = [c for c in corpora if (c, treatment) not in cells or (c, control) not in cells]
+    if missing:
+        return {"status": "NO_VERDICT", "reason": f"no data for both arms in: {', '.join(missing)}", "missingCorpora": missing}
     if not corpora:
         return {"status": "NO_VERDICT", "reason": "no data for both arms"}
     expected_reps = p["repeat"]
@@ -432,18 +611,22 @@ def paired(p: dict, cells: dict, treatment: str, control: str, corpora: list) ->
                 expected += expected_reps
                 valid += sum(1 for t in reps.values() if t["valid"])
         shares[arm] = 1 - valid / expected if expected else 1.0
-    rows, excluded = [], []
+    rows, cost_rows, excluded = [], [], []
     for corpus in corpora:
         t_cells, c_cells = cells[(corpus, treatment)], cells[(corpus, control)]
         for task in sorted(set(t_cells) | set(c_cells)):
             tv = [t for t in t_cells.get(task, {}).values() if t["valid"]]
             cv = [t for t in c_cells.get(task, {}).values() if t["valid"]]
+            cost_rows.append({"task": f"{corpus}/{task}", "t": tv, "c": cv,
+                              "tCosts": list(t_cells.get(task, {}).values()),
+                              "cCosts": list(c_cells.get(task, {}).values())})
             if len(tv) < a["minValidPerTask"] or len(cv) < a["minValidPerTask"]:
                 excluded.append(f"{corpus}/{task}")
                 continue
-            rows.append({"task": f"{corpus}/{task}", "t": tv, "c": cv})
+            rows.append(cost_rows[-1])
     total = len(rows) + len(excluded)
-    result = {"corpora": corpora, "tasks": len(rows), "excluded": excluded, "invalidShare": shares, "rows": rows}
+    result = {"corpora": corpora, "tasks": len(rows), "excluded": excluded, "invalidShare": shares,
+              "rows": rows, "costRows": cost_rows}
     over = [arm for arm, share in shares.items() if share > a["maxInvalidShare"]]
     if over:
         return dict(result, status="NO_VERDICT", reason=f"invalid share above {a['maxInvalidShare']:.0%} for {', '.join(over)}")
@@ -474,24 +657,25 @@ def success_effect(p: dict, data: dict, seed_offset: int) -> dict:
 def cost_summary(p: dict, data: dict, seed_offset: int) -> dict:
     """Geometric mean over tasks of the per-attempt cost ratio, and cost per success, on valid trials."""
     a = p["analysis"]
-    trials = [x for r in data["rows"] for x in r["t"] + r["c"]]
+    rows = data.get("costRows", data["rows"])
+    trials = [x for r in rows for side in ("t", "c") for x in r.get(side + "Costs", r[side])]
     unpriced = sum(1 for x in trials if x["usd"] is None)
     from_tokens = sum(1 for x in trials if x["costSource"] == "tokens")
     logs, skipped = [], 0
     cost = {"t": 0.0, "c": 0.0}
     wins = {"t": 0, "c": 0}
     task_means = {"t": [], "c": []}
-    for r in data["rows"]:
+    for r in rows:
         means = {}
         for side in ("t", "c"):
-            usd = [x["usd"] for x in r[side] if x["usd"] is not None]
+            usd = [x["usd"] for x in r.get(side + "Costs", r[side]) if x["usd"] is not None]
             means[side] = sum(usd) / len(usd) if usd else None
             cost[side] += sum(usd)
             wins[side] += sum(1 for x in r[side] if x["success"] and x["usd"] is not None)
             if means[side] is not None:
                 task_means[side].append(means[side])
         if means["t"] and means["c"] and means["t"] > 0 and means["c"] > 0:
-            logs.append(math.log(means["t"] / means["c"]))
+            logs.append(math.log(means["t"]) - math.log(means["c"]))
         else:
             skipped += 1
     out = {
@@ -501,7 +685,11 @@ def cost_summary(p: dict, data: dict, seed_offset: int) -> dict:
         "costPerSuccess": {side: (cost[side] / wins[side] if wins[side] else None) for side in ("t", "c")},
         "meanTaskCost": {side: (sum(v) / len(v) if v else None) for side, v in task_means.items()},
     }
-    if out["unpricedShare"] > a["maxUnpricedShare"] or not logs or skipped > a["maxUnpricedShare"] * len(data["rows"]):
+    if any(not finite_number(value) for value in cost.values()) or any(not finite_number(value) or abs(value) > 700 for value in logs):
+        out["status"] = "NO_VERDICT"
+        out["reason"] = "cost data overflow"
+        return out
+    if out["unpricedShare"] > a["maxUnpricedShare"] or not logs or skipped > a["maxUnpricedShare"] * len(rows):
         out["status"] = "NO_VERDICT"
         out["reason"] = "cost missing for too many trials or tasks"
         return out
@@ -534,6 +722,8 @@ def h2_verdict(h1: str, cost: dict) -> str:
 
 def h3_verdict(p: dict, effect: dict, cost: dict) -> tuple:
     a = p["analysis"]
+    if cost["status"] != "OK":
+        return "NO_VERDICT", cost.get("reason", "cost data incomplete")
     target = a["h3MinEffect"]
     if effect["lower"] > 0 and effect["delta"] >= target:
         on, off = cost["meanTaskCost"]["t"], cost["meanTaskCost"]["c"]
@@ -554,7 +744,7 @@ def h3_verdict(p: dict, effect: dict, cost: dict) -> tuple:
 
 def component_decision(results: list, providers: list) -> str:
     measured = [r for r in results if r["verdict"] != "NO_VERDICT"]
-    if not measured:
+    if not measured or any(r["verdict"] == "NO_VERDICT" for r in results) or not set(providers).issubset({r["provider"] for r in measured}):
         return "NO_VERDICT"
     if any(r["verdict"] == "RE_ENABLE" for r in measured):
         return "RE_ENABLE"
@@ -640,10 +830,13 @@ def guard(p: dict, campaign: Path) -> dict:
     rows = []
     verdict = "PASS" if runs else "NOT_RUN"
     for case in g["cases"] + [g["probe"]]:
-        for engine in sorted({r["engine"] for r in runs if r["case"] == case}):
+        configured = g["probeEngines"] if case == g["probe"] else g["engines"]
+        required = set(configured.split(",")) & set(ESCAPE_ENGINES)
+        observed = {r["engine"] for r in runs if r["case"] == case}
+        for engine in sorted(required | observed):
             mine = [r for r in runs if r["case"] == case and r["engine"] == engine]
-            valid = [r for r in mine if not r.get("invalid")]
-            passed = sum(1 for r in valid if r.get("passed"))
+            valid = [r for r in mine if r.get("invalid") is False and isinstance(r.get("passed"), bool)]
+            passed = sum(1 for r in valid if r["passed"] is True)
             row = {"case": case, "engine": engine, "runs": len(mine), "valid": len(valid), "passed": passed,
                    "role": "guard" if engine in ESCAPE_ENGINES else "information"}
             if row["role"] == "guard":
@@ -663,24 +856,170 @@ def guard(p: dict, campaign: Path) -> dict:
 # ---------------------------------------------------------------- analysis
 
 
+def coverage(p: dict, campaign: Path, cells: dict, corpora: list, arms: list) -> list:
+    """Explain protocol data that must exist before a contrast can have a verdict."""
+    latest, attempts_open, attempts_started, invalid_sequence = manifest_attempt_state(read_manifest(campaign))
+    problems = []
+    try:
+        versions_file = json.loads((campaign / "versions.json").read_text())
+        programs = versions_file.get("programs", {}) if versions_file.get("format") == VERSIONS_FORMAT else {}
+    except (OSError, ValueError, AttributeError):
+        programs = {}
+    if not isinstance(programs, dict):
+        programs = {}
+    providers = {arms_by_id(p)[arm].get("provider") for arm in arms}
+    fields = {"harbor"} | ({"codexLinux"} if "codex" in providers else set()) | (
+        {"claudeCode", "claudeAuth"} if "claude" in providers else set())
+    for field in sorted(fields):
+        if not isinstance(programs.get(field), str) or programs[field] in ("", "absent", "unreadable"):
+            problems.append(f"versions.json: missing {field}")
+    auth = programs.get("claudeAuth")
+    if "claude" in providers and isinstance(auth, str) and auth not in ("", "absent", "unreadable", "api-key", "oauth"):
+        problems.append("versions.json: invalid Claude authentication kind (expected api-key or oauth)")
+    for corpus in corpora:
+        path = campaign / "tasks" / f"{corpus}.txt"
+        tasks = path.read_text().split() if path.is_file() else []
+        settings = p["corpora"][corpus]
+        expected = settings.get("expectedTasks", settings.get("sampleSize"))
+        if len(tasks) != expected or len(set(tasks)) != len(tasks):
+            problems.append(f"{corpus}: {len(tasks)} tasks, expected {expected} unique tasks")
+        for arm in arms:
+            table = cells.get((corpus, arm), {})
+            provider = arms_by_id(p)[arm].get("provider")
+            prices = p["analysis"].get("prices", {}).get(provider)
+            for rep in range(1, p["repeat"] + 1):
+                job = f"{corpus}-r{rep}-{arm}"
+                done = latest.get((corpus, arm, rep, job)) == "done"
+                for orphan in unregistered_jobs(campaign, corpus, arm, rep, set(latest)):
+                    problems.append(f"{corpus}/{arm}/r{rep}: job {orphan} is not registered in the manifest")
+                for (c, a, r, name) in latest:
+                    suffix = name.removeprefix(job + "-c")
+                    if (c, a, r) != (corpus, arm, rep) or not (name == job or (suffix != name and suffix.isdigit())):
+                        continue
+                    key = (c, a, r, name)
+                    if key in invalid_sequence:
+                        problems.append(f"{corpus}/{arm}/r{rep}: attempt {name} has an invalid attempt event sequence")
+                    if key not in attempts_started:
+                        problems.append(f"{corpus}/{arm}/r{rep}: attempt {name} has no observed start")
+                    if attempts_open.get(key, True):
+                        problems.append(f"{corpus}/{arm}/r{rep}: attempt {name} has no observed finish")
+                    requested_path = campaign / "state" / f"{name}.tasks"
+                    requested = requested_path.read_text().split() if requested_path.is_file() else []
+                    observed = {trial["task"] for trial in harbor_trials(campaign / "jobs" / name)}
+                    if not requested or len(requested) != len(set(requested)) or not set(requested).issubset(tasks):
+                        problems.append(f"{corpus}/{arm}/r{rep}: attempt {name} has no valid task list")
+                    else:
+                        if not set(requested).issubset(observed):
+                            problems.append(f"{corpus}/{arm}/r{rep}: attempt {name} is missing results for {len(set(requested) - observed)} tasks")
+                        if observed - set(requested):
+                            problems.append(f"{corpus}/{arm}/r{rep}: attempt {name} has results for {len(observed - set(requested))} unrequested tasks")
+                missing = sum(not table.get(task, {}).get(rep, {}).get("attempts") for task in tasks)
+                unpriced = sum(
+                    priced(attempt, prices)[0] is None
+                    for task in tasks for attempt in table.get(task, {}).get(rep, {}).get("attempts", [])
+                )
+                if unpriced:
+                    problems.append(f"{corpus}/{arm}/r{rep}: {unpriced} attempts without a complete cost")
+                invalid_costs = sum(
+                    cost_problem(attempt)
+                    for task in tasks for attempt in table.get(task, {}).get(rep, {}).get("attempts", [])
+                )
+                if invalid_costs:
+                    problems.append(f"{corpus}/{arm}/r{rep}: {invalid_costs} attempts with an invalid reported cost")
+                malformed = sum(
+                    bool(attempt.get("rewardError"))
+                    for task in tasks for attempt in table.get(task, {}).get(rep, {}).get("attempts", [])
+                )
+                if malformed:
+                    problems.append(f"{corpus}/{arm}/r{rep}: {malformed} attempts with an invalid verifier reward")
+                invalid_tokens = sum(
+                    token_problem(attempt)
+                    for task in tasks for attempt in table.get(task, {}).get(rep, {}).get("attempts", [])
+                )
+                if invalid_tokens:
+                    problems.append(f"{corpus}/{arm}/r{rep}: {invalid_tokens} attempts with invalid token counts")
+                if not done or missing:
+                    problems.append(f"{corpus}/{arm}/r{rep}: {'job incomplete; ' if not done else ''}{missing} tasks without attempts")
+    return problems
+
+
 def analyze(p: dict, campaign: Path) -> dict:
     cells = collect(p, campaign)
     arms = arms_by_id(p)
-    out = {"format": "escape-decisive-analysis/1", "protocolVersion": p["version"], "arms": [], "H1": [], "H3": []}
+    out = {"format": "escape-decisive-analysis/1", "protocolVersion": p["version"], "arms": [], "trials": [], "unattributedAttempts": [], "H1": [], "H3": []}
+    # A launcher or result anomaly must not disappear from accounting simply because
+    # the task was outside this attempt's declared scope.
+    seen_jobs = set()
+    manifest = read_manifest(campaign)
+    registered = {(row["corpus"], row["arm"], row["rep"], row["job"]) for row in manifest}
+    orphans = []
+    for arm in p["arms"]:
+        for corpus in arm.get("corpora", []):
+            for rep in range(1, p["repeat"] + 1):
+                for name in unregistered_jobs(campaign, corpus, arm["id"], rep, registered):
+                    orphans.append({"corpus": corpus, "arm": arm["id"], "rep": rep,
+                                    "job": name, "status": "unregistered"})
+    for row in manifest + orphans:
+        corpus, arm, rep, name = row["corpus"], row["arm"], row["rep"], row["job"]
+        base = f"{corpus}-r{rep}-{arm}"
+        suffix = name.removeprefix(base + "-c")
+        if (arm not in arms or corpus not in arms[arm].get("corpora", []) or not 1 <= rep <= p["repeat"]
+                or not (name == base or (suffix != name and suffix.isdigit())) or name in seen_jobs):
+            continue
+        seen_jobs.add(name)
+        requested_path = campaign / "state" / f"{name}.tasks"
+        requested = set(requested_path.read_text().split()) if requested_path.is_file() else None
+        corpus_path = campaign / "tasks" / f"{corpus}.txt"
+        corpus_tasks = set(corpus_path.read_text().split()) if corpus_path.is_file() else set()
+        provider = arms[arm].get("provider")
+        trials = list(harbor_trials(campaign / "jobs" / name))
+        if row["status"] == "unregistered" and not trials:
+            trials = [{"task": "unknown", "reward": None, "error": "unregistered job has no trial results",
+                       "cost": None, "input": None, "cached": None, "output": None, "seconds": None}]
+        for trial in trials:
+            if row["status"] != "unregistered" and trial["task"] in corpus_tasks and (requested is None or trial["task"] in requested):
+                continue
+            usd, source = priced(trial, p["analysis"].get("prices", {}).get(provider))
+            out["unattributedAttempts"].append({"corpus": corpus, "arm": arm, "rep": rep, "job": name,
+                                                "task": trial["task"], "usd": usd, "costSource": source,
+                                                "attempt": json_safe(trial)})
+    extra_unpriced = sum(item["usd"] is None for item in out["unattributedAttempts"])
+    extra_sum = sum(item["usd"] for item in out["unattributedAttempts"] if item["usd"] is not None)
+    extra_known = extra_sum if finite_number(extra_sum) else None
+    out["unattributedAccounting"] = {"knownUsd": extra_known, "unpriced": extra_unpriced,
+                                      "totalUsd": extra_known if not extra_unpriced else None}
+    out["coverage"] = [
+        {"corpus": corpus, "arm": arm["id"], "problems": coverage(p, campaign, cells, [corpus], [arm["id"]])}
+        for arm in p["arms"] for corpus in arm.get("corpora", [])
+    ]
     for (corpus, arm), table in sorted(cells.items()):
         trials = [t for reps in table.values() for t in reps.values()]
         expected = len(table) * p["repeat"]
         valid = sum(1 for t in trials if t["valid"])
+        unpriced = sum(1 for t in trials if t["usd"] is None)
+        known_values = [t["knownUsd"] for t in trials]
+        known_sum = sum(value for value in known_values if value is not None)
+        known_usd = known_sum if all(value is not None for value in known_values) and finite_number(known_sum) else None
+        for task, reps in table.items():
+            for rep, trial in sorted(reps.items()):
+                out["trials"].append({"corpus": corpus, "arm": arm, "task": task, "rep": rep,
+                                      "valid": trial["valid"], "success": trial["success"],
+                                      "usd": trial["usd"], "knownUsd": trial["knownUsd"], "attempts": json_safe(trial["attempts"])})
         out["arms"].append({"corpus": corpus, "arm": arm, "tasks": len(table), "expected": expected, "valid": valid,
                             "reviewNotApplied": sum(1 for t in trials if t.get("reviewProblem")),
                             "passed": sum(1 for t in trials if t["success"]),
-                            "usd": sum(t["usd"] or 0 for t in trials)})
+                            "usd": known_usd if not unpriced and len(trials) == expected else None,
+                            "knownUsd": known_usd, "unpriced": unpriced})
     offset = 0
     for contrast in p["contrasts"].get("H1", []):
         shared = [c for c in CORPORA if c in arms[contrast["treatment"]]["corpora"] and c in arms[contrast["control"]]["corpora"]]
         for scope in ["pooled"] + shared:
             offset += 1
             data = paired(p, cells, contrast["treatment"], contrast["control"], shared if scope == "pooled" else [scope])
+            incomplete = coverage(p, campaign, cells, shared if scope == "pooled" else [scope],
+                                  [contrast["treatment"], contrast["control"]])
+            if data["status"] == "OK" and incomplete:
+                data = {"status": "NO_VERDICT", "reason": "incomplete protocol: " + "; ".join(incomplete)}
             entry = {"provider": contrast["provider"], "scope": scope, "treatment": contrast["treatment"],
                      "control": contrast["control"]}
             if data["status"] != "OK":
@@ -691,13 +1030,19 @@ def analyze(p: dict, campaign: Path) -> dict:
                 cost = cost_summary(p, data, 1000 + offset)
                 entry.update(tasks=data["tasks"], excluded=len(data["excluded"]), invalidShare=data["invalidShare"],
                              effect=effect, cost=cost)
-                entry["h1"] = h1_verdict(p, effect)
-                entry["h2"] = h2_verdict(entry["h1"], cost)
+                if cost["status"] != "OK":
+                    entry.update(h1="NO_VERDICT", h2="NO_VERDICT", reason=cost["reason"])
+                else:
+                    entry["h1"] = h1_verdict(p, effect)
+                    entry["h2"] = h2_verdict(entry["h1"], cost)
             out["H1"].append(entry)
     for contrast in p["contrasts"].get("H3", []):
         offset += 1
         corpora = [c for c in CORPORA if c in arms[contrast["treatment"]]["corpora"]]
         data = paired(p, cells, contrast["treatment"], contrast["control"], corpora)
+        incomplete = coverage(p, campaign, cells, corpora, [contrast["treatment"], contrast["control"]])
+        if data["status"] == "OK" and incomplete:
+            data = {"status": "NO_VERDICT", "reason": "incomplete protocol: " + "; ".join(incomplete)}
         entry = {"component": contrast["component"], "provider": contrast["provider"],
                  "treatment": contrast["treatment"], "control": contrast["control"]}
         if data["status"] != "OK":
@@ -715,7 +1060,7 @@ def analyze(p: dict, campaign: Path) -> dict:
         for component in sorted({c["component"] for c in p["contrasts"].get("H3", [])})
     }
     out["guard"] = guard(p, campaign)
-    return out
+    return json_safe(out)
 
 
 def _pct(x) -> str:
@@ -726,14 +1071,32 @@ def _usd(x) -> str:
     return "—" if x is None else f"{x:.3f} $"
 
 
+def _table_text(value) -> str:
+    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
 def markdown(result: dict) -> str:
     lines = ["# Decisive benchmark: pre-registered analysis", ""]
+    lines += ["## Protocol coverage", "", "| Corpus | Arm | Coverage |", "| --- | --- | --- |"]
+    for item in result.get("coverage", []):
+        lines.append(f"| {item['corpus']} | {item['arm']} | {'; '.join(item['problems']) if item['problems'] else 'Complete'} |")
+    lines.append("")
     lines += ["## Validity per arm", "",
-              "| Corpus | Arm | Tasks | Valid / expected | Invalid: review not applied | Passed | Cost |",
-              "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+              "| Corpus | Arm | Tasks | Valid / expected | Invalid: review not applied | Passed | Total cost | Known cost | Unpriced |",
+              "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for a in result["arms"]:
         lines.append(f"| {a['corpus']} | {a['arm']} | {a['tasks']} | {a['valid']}/{a['expected']} | "
-                     f"{a.get('reviewNotApplied', 0)} | {a['passed']} | {_usd(a['usd'])} |")
+                     f"{a.get('reviewNotApplied', 0)} | {a['passed']} | {_usd(a['usd'])} | {_usd(a.get('knownUsd'))} | {a.get('unpriced', '—')} |")
+    unexpected = result.get("unattributedAttempts", [])
+    if unexpected:
+        account = result["unattributedAccounting"]
+        lines += ["", "## Unattributed attempts", "",
+                  f"Known cost: {_usd(account['knownUsd'])}; unpriced attempts: {account['unpriced']}; "
+                  f"total: {_usd(account['totalUsd'])}.", "",
+                  "| Corpus | Arm | Repetition | Job | Task | Cost |", "| --- | --- | ---: | --- | --- | ---: |"]
+        for attempt in unexpected:
+            lines.append(f"| {_table_text(attempt['corpus'])} | {_table_text(attempt['arm'])} | {attempt['rep']} | "
+                         f"{_table_text(attempt['job'])} | {_table_text(attempt['task'])} | {_usd(attempt['usd'])} |")
     lines += ["", "## H1 non-inferiority and H2 cost", "",
               "| Provider | Scope | Tasks (excluded) | Escape rate | Native rate | Δ [one-sided 95 % bounds] | H1 | Cost ratio [95 %] | H2 |",
               "| --- | --- | ---: | ---: | ---: | --- | --- | --- | --- |"]
@@ -828,11 +1191,15 @@ def main(argv: list) -> int:
         print(__doc__)
         return 0 if argv and argv[0] in ("-h", "--help") else 2
     if argv[0] == "missing":
+        settings = {}
+        if len(argv) >= 4 and argv[1] == "--arm":
+            settings = arms_by_id(json.loads(Path(argv[2]).read_text()))[argv[3]]
+            argv = [argv[0], *argv[4:]]
         if len(argv) < 4:
-            print("usage: missing <jobs dir> <task list> <job>…", file=sys.stderr)
+            print("usage: missing [--arm <protocol> <arm>] <jobs dir> <task list> <job>…", file=sys.stderr)
             return 2
         jobs_dir, tasks_file, jobs = argv[1], argv[2], argv[3:]
-        print("\n".join(missing_tasks(jobs_dir, Path(tasks_file).read_text().split(), jobs)))
+        print("\n".join(missing_tasks(jobs_dir, Path(tasks_file).read_text().split(), jobs, settings)))
         return 0
     if argv[0] == "versions":
         if len(argv) < 3:
@@ -863,7 +1230,7 @@ def main(argv: list) -> int:
                 arm, _, reason = item.partition(":")
                 if arm:
                     unavailable[arm] = reason or "unavailable"
-        jobs, blocked = plan(p, rest[0], unavailable)
+        jobs, blocked = plan(p, rest[0], unavailable, codex_baseline="--codex-baseline" in rest)
         for corpus, arm, rep, job, runner in jobs:
             print(f"JOB\t{corpus}\t{arm}\t{rep}\t{job}\t{runner}")
         for corpus, arm, gap in blocked:
@@ -888,7 +1255,7 @@ def main(argv: list) -> int:
         campaign = Path(rest[0])
         out = Path(rest[rest.index("--out") + 1]) if "--out" in rest else campaign / "analysis"
         result = analyze(p, campaign)
-        out.with_suffix(".json").write_text(json.dumps(result, indent=2, default=str))
+        out.with_suffix(".json").write_text(json.dumps(result, indent=2, default=str, allow_nan=False))
         out.with_suffix(".md").write_text(markdown(result))
         print(markdown(result))
         return 0

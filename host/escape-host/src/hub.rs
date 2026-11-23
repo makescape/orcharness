@@ -42,6 +42,10 @@ pub enum Update {
     Card {
         card: Card,
     },
+    PoolChanged {
+        task_id: String,
+        seq: i64,
+    },
     CardClosed {
         task_id: String,
         card_id: String,
@@ -93,6 +97,32 @@ impl EventSink for Hub {
     }
 
     fn publish(&self, event: &Event) {
+        if matches!(
+            event.kind.as_str(),
+            "plan.revision_proposed" | "plan.revision_card"
+        ) {
+            if let Ok(card) = serde_json::from_value::<Card>(event.payload["card"].clone()) {
+                self.send(Update::Card { card });
+            }
+        }
+        if event.kind == "permission.decided" && event.payload.get("proposalId").is_some() {
+            if let Some(card_id) = event.payload["cardId"].as_str() {
+                self.send(Update::CardClosed {
+                    task_id: event.task_id.clone(),
+                    card_id: card_id.into(),
+                });
+            }
+        }
+        if matches!(
+            event.kind.as_str(),
+            "budget.pool_set" | "budget.pool_usage" | "budget.pool_unmeasured"
+        ) {
+            self.send(Update::PoolChanged {
+                task_id: event.task_id.clone(),
+                seq: event.seq,
+            });
+        }
+
         let entries = {
             let mut projectors = lock(&self.projectors);
             let entries = projectors
@@ -150,6 +180,26 @@ mod tests {
             closed,
             json!({ "type": "cardClosed", "taskId": "desk-1", "cardId": "card-3" })
         );
+    }
+
+    #[test]
+    fn pool_usage_invalidates_the_coordinator_without_a_transcript_entry() {
+        let hub = Hub::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        hub.subscribe(move |update| sender.send(update).is_ok());
+        hub.publish(&Event {
+            seq: 7,
+            ts_ms: 0,
+            task_id: "desk-coordinator".into(),
+            turn: None,
+            kind: "budget.pool_usage".into(),
+            payload: json!({ "from": "desk-worker" }),
+        });
+        assert_eq!(
+            serde_json::to_value(receiver.try_recv().unwrap()).unwrap(),
+            json!({"type": "poolChanged", "taskId": "desk-coordinator", "seq": 7})
+        );
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

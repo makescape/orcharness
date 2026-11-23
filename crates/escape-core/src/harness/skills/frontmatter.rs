@@ -7,7 +7,7 @@
 
 /// What escape uses of the front matter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Frontmatter {
+pub(in crate::harness) struct Frontmatter {
     pub name: String,
     pub description: String,
 }
@@ -18,7 +18,7 @@ const DESCRIPTION_LIMIT: usize = 1024;
 
 /// The front matter of `text`, checked against the specification; why not, in French,
 /// for the user. `folder`: the name of the skill's folder, which `name` must match.
-pub(super) fn parse(text: &str, folder: &str) -> Result<Frontmatter, String> {
+pub(in crate::harness) fn parse(text: &str, folder: &str) -> Result<Frontmatter, String> {
     let (fields, _) = split(text)?;
     let field = |key: &str| {
         fields

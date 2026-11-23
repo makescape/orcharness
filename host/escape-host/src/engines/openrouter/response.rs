@@ -7,6 +7,7 @@ struct Call {
     id: String,
     name: String,
     arguments: String,
+    thought_signature: Option<String>,
 }
 
 #[derive(Default)]
@@ -15,6 +16,8 @@ pub struct Response {
     name: String,
     text: String,
     reasoning: String,
+    reasoning_content: Option<String>,
+    compatible: bool,
     details: BTreeMap<u64, Value>,
     calls: BTreeMap<u64, Call>,
     finish: Option<String>,
@@ -22,9 +25,10 @@ pub struct Response {
 }
 
 impl Response {
-    pub fn new(name: &str) -> Self {
+    pub fn new(name: &str, compatible: bool) -> Self {
         Self {
             name: name.into(),
+            compatible,
             ..Self::default()
         }
     }
@@ -60,6 +64,13 @@ impl Response {
                 }
                 if let Some(name) = call["function"]["name"].as_str() {
                     entry.name.push_str(name);
+                }
+                if self.compatible {
+                    if let Some(signature) =
+                        call["extra_content"]["google"]["thought_signature"].as_str()
+                    {
+                        entry.thought_signature = Some(signature.to_owned());
+                    }
                 }
                 if let Some(args) = call["function"]["arguments"].as_str() {
                     entry.arguments.push_str(args);
@@ -100,6 +111,19 @@ impl Response {
                 kind: DeltaKind::Reasoning,
                 text: text.into(),
             });
+        }
+        if self.compatible {
+            if let Some(text) = delta["reasoning_content"].as_str() {
+                self.reasoning_content
+                    .get_or_insert_with(String::new)
+                    .push_str(text);
+                if !text.is_empty() {
+                    steps.push(EngineStep::Delta {
+                        kind: DeltaKind::Reasoning,
+                        text: text.into(),
+                    });
+                }
+            }
         }
         Ok(steps)
     }
@@ -145,7 +169,11 @@ impl Response {
                     "arguments d’outil {name} non structurés"
                 )));
             }
-            calls.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}}));
+            let mut wire = json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}});
+            if let Some(signature) = call.thought_signature {
+                wire["extra_content"] = json!({"google":{"thought_signature":signature}});
+            }
+            calls.push(wire);
             pending.push_back(EngineStep::UseTool {
                 id: call.id,
                 name: call.name,
@@ -162,12 +190,15 @@ impl Response {
         if !self.details.is_empty() {
             message["reasoning_details"] = json!(self.details.into_values().collect::<Vec<_>>());
         }
+        if let Some(ref reasoning) = self.reasoning_content {
+            message["reasoning_content"] = json!(reasoning);
+        }
         let usage = self.usage.as_ref().map(|usage| token_usage(usage, model));
         Ok(Finished {
             message,
             pending,
             usage,
-            reasoning: self.reasoning,
+            reasoning: self.reasoning_content.unwrap_or(self.reasoning),
             text: self.text,
         })
     }
@@ -209,31 +240,33 @@ mod tests {
     }
     #[test]
     fn fragmented_tool_calls_are_validated_before_any_execution() {
-        let mut response = Response::new("OpenRouter");
+        let mut response = Response::new("OpenRouter", false);
         response.chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"run_code","arguments":"{\"code\":"}}]}}]})).unwrap();
         response.chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"1+1\"}"}}]},"finish_reason":"tool_calls"}]})).unwrap();
         let result = response.finish(caps(), "x/model").unwrap();
         assert!(
             matches!(&result.pending[0],EngineStep::UseTool {name,input,..} if name=="run_code" && input["code"]=="1+1")
         );
-        let mut bad = Response::new("OpenRouter");
+        let mut bad = Response::new("OpenRouter", false);
         bad.chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"exec","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})).unwrap();
         assert!(bad.finish(caps(), "x").is_err());
     }
     #[test]
     fn usage_only_chunks_count_cache_separately_and_truncation_is_an_error() {
-        let mut response = Response::new("OpenRouter");
+        let mut response = Response::new("OpenRouter", false);
         response
             .chunk(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
             .unwrap();
         response.chunk(json!({"choices":[],"usage":{"prompt_tokens":20,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens":4}})).unwrap();
         let usage = response.finish(caps(), "x").unwrap().usage.unwrap();
         assert_eq!((usage.input, usage.cache_read, usage.output), (15, 5, 4));
-        assert!(Response::new("OpenRouter").finish(caps(), "x").is_err());
+        assert!(Response::new("OpenRouter", false)
+            .finish(caps(), "x")
+            .is_err());
     }
     #[test]
     fn cache_writes_are_taken_out_of_the_input() {
-        let mut response = Response::new("OpenRouter");
+        let mut response = Response::new("OpenRouter", false);
         response
             .chunk(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
             .unwrap();
@@ -249,7 +282,7 @@ mod tests {
             (10, 600, 390, 0)
         );
         // A write count above what the prompt holds never makes the input negative.
-        let mut odd = Response::new("OpenRouter");
+        let mut odd = Response::new("OpenRouter", false);
         odd.chunk(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
             .unwrap();
         odd.chunk(json!({"choices":[],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":50},"completion_tokens":1}})).unwrap();
@@ -261,7 +294,7 @@ mod tests {
     }
     #[test]
     fn reasoning_and_content_in_one_chunk_are_kept_with_tool_continuations() {
-        let mut response = Response::new("OpenRouter");
+        let mut response = Response::new("OpenRouter", false);
         let steps=response.chunk(json!({"choices":[{"delta":{"content":"answer","reasoning":"thinking","reasoning_details":[{"index":0,"type":"reasoning.text","text":"first "}]}}]})).unwrap();
         assert_eq!(steps.len(), 2);
         response.chunk(json!({"choices":[{"delta":{"reasoning_details":[{"index":0,"text":"second"}]},"finish_reason":"stop"}]})).unwrap();

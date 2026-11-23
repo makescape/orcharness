@@ -44,11 +44,24 @@ impl Harness {
         task: &mut Task,
         checkpoint: &str,
     ) -> Result<CheckpointRestored, HarnessError> {
+        let project = (task.worktree.repo != task.worktree.path).then_some(&task.worktree.repo);
+        let lock = project
+            .map(|repo| super::super::apply::project_lock(repo))
+            .transpose()?;
+        let _project = lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+        let _project_file = project
+            .map(|repo| super::super::apply::project_file_lock(repo))
+            .transpose()?;
         let events = self.journal.task_events(&task.id)?;
+        super::super::apply::ensure_apply_resolved(&events)?;
+        crate::harness::assembly_recovery::ensure_resolved(&events)?;
         if let Some(turn) = unfinished_turn(&events) {
             return Err(HarnessError::TurnRunning(turn));
         }
         let known = resolve(&events, checkpoint)?;
+        self.stop_rlm_jobs(task)?;
         let label = known.label();
         let backup = task.worktree.checkpoint(
             &format!("escape {} · avant le retour au {label}", task.id),
@@ -112,7 +125,10 @@ impl Harness {
         }
         payload["kernelRestarted"] = json!(true);
         payload["note"] = json!(note);
-        self.record(&task.id, None, "checkpoint.restored", payload)?;
+        let epoch = self
+            .record(&task.id, None, "checkpoint.restored", payload)?
+            .seq;
+        self.invalidate_rlm_state(task, epoch)?;
         task.add_note(note);
         Ok(restored)
     }
@@ -125,6 +141,8 @@ impl Harness {
         checkpoint: &str,
     ) -> Result<CheckpointRestored, HarnessError> {
         let events = self.journal.task_events(task_id)?;
+        super::super::apply::ensure_apply_resolved(&events)?;
+        crate::harness::assembly_recovery::ensure_resolved(&events)?;
         // Before reopening, which would close that turn as interrupted.
         if let Some(turn) = unfinished_turn(&events) {
             return Err(HarnessError::TurnRunning(turn));

@@ -41,6 +41,22 @@ Verify it with `cargo test -p escape-rpc`; regenerate with
 The desktop's installer records the repository, package version and exact revision, installs sources in an ignored
 dependency directory, and installs the TypeScript package. Bridge artifacts can be supplied separately.
 
+To install the standalone CLI from this checkout, use
+`cargo install --path . --bin escape-harness --locked --root <prefix>`.
+Run `<prefix>/bin/escape-harness --version` to check it. Remove the CLI with
+`cargo uninstall --root <prefix> escape-harness`. The install prefix and
+the data directory are independent.
+
+### Install the macOS harness in Codescape
+
+Open a successful [Escape Harness package build](https://github.com/makescape/escape-harness/actions/workflows/package.yml)
+and download the `escape-harness-*.tar.gz` artifact for Apple Silicon. In Codescape, open
+**Réglages → Extensions → Choisir un paquet…** and select the archive as downloaded.
+The source repository is private, so GitHub requires an account with read access.
+
+The workflow builds on pushes to `develop` and `main`. To build the same archive locally,
+run `bun run build` in `claude-sdk`, then `bun scripts-package.ts --archive` from this checkout.
+
 ## Structure and maintenance
 
 See [architecture](docs/agents/architecture.md), [working agreements](AGENTS.md) and the topic files in `docs/agents/`.

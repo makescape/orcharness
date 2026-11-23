@@ -1,8 +1,9 @@
 """Harbor agent: escape's harness and kernel inside a Terminal-Bench task.
 
-The task container is the sandbox (ESCAPE_SANDBOX=container) and the harness
-works in the task directory itself (`run --in-place`), so the verifier sees
-what the agent changed. The model only acts through `run_code` cells.
+The standard arms run in the task directory under `ESCAPE_SANDBOX=container`.
+The Codex worktree arms use the Linux sandbox and transfer the coordinator's
+checkpoint to the verifier's checkout. `--ak worktree=on` selects this runner
+and `--ak workers=on` enables workers on it.
 
     PYTHONPATH=tbench harbor run -d terminal-bench/terminal-bench@4.0.0 \\
         -a escape_agent:EscapeAgent -m openai/gpt-6.1-sol \\
@@ -28,7 +29,7 @@ copy is a bench-only exception (see BENCH.md).
 
     PYTHONPATH=tbench harbor run -d terminal-bench/terminal-bench@4.0.0 \\
         -a escape_agent:EscapeAgent -m anthropic/claude-opus-5-5 \\
-        --ak engine=claude --ak claude_version=2.1.322 --ak effort=medium \\
+        --ak engine=claude --ak claude_version=2.1.326 --ak effort=max \\
         --ak bin_dir=poc-testing-tmp/tbench/bin
 
 Claude Code is installed in the task container exactly as Harbor's own
@@ -61,8 +62,8 @@ The list sent is kept in /logs/agent/skills.txt.
 
 `--ak review=always` (or `on_failure`, `manual`), with `--ak flags=…,runtime.verify=on`,
 pre-registers escape's review trigger (`--review-config`, a file written at install): the
-H3 review arm of bench/decisive, Codex only: with `--ak engine=claude` it is refused at
-construction (gap G4, no Claude Agent SDK bridge in the container). The reviewer's read-only kernel is the one child
+H3 review arm of bench/decisive. With `--ak engine=claude` it also needs `claude.sdk=on`, which
+installs the Agent SDK bridge (gap G4, closed 18/11/2026). The reviewer's read-only kernel is the one child
 confined in the container (Landlock without namespaces), or the review is refused. The
 metadata says what ran (`reviewTrigger`, `verifications`, `reviews`), and the reviewer's
 spending is in the collected cost.
@@ -79,6 +80,8 @@ import os
 import re
 import shlex
 import sqlite3
+import tempfile
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 
 from harbor.agents.capabilities import AgentCapabilities
@@ -94,6 +97,8 @@ CODE_MODE_HOST = REMOTE / "codex-code-mode-host"
 DATA = REMOTE / "data"
 CODEX_HOME = REMOTE / "codex-home"
 LOGS = PurePosixPath("/logs/agent")
+WORKTREE_RESULT = REMOTE / "worktree_result.py"
+SNAPSHOT_PROGRAM = REMOTE / "journal_snapshot.py"
 ENGINES = {"codex": "escape", "claude": "claude@escape"}
 # Harbor's claude-code agent reads the same variable (ModelConnectionSpec, api_key_destination).
 API_KEY_ENV = "ANTHROPIC_API_KEY"
@@ -106,6 +111,18 @@ CLAUDE_AUTHS = ("api-key", "oauth")
 # escape's review policy for H3 (bench/decisive/README.md, G2): one trigger, the rest default.
 REVIEW_TRIGGERS = ("always", "on_failure", "manual")
 REVIEW_CONFIG = REMOTE / "review.json"
+# The task's instruction, given to escape-harness by `--consigne-file`: on the command line it
+# showed in the process list, and a model's `pkill -f pretrain.py` (a name from the task) killed
+# the harness after 55 minutes (vpp-loss-divergence, 18/11/2026).
+CONSIGNE = REMOTE / "consigne.md"
+SKILLS = REMOTE / "skills.txt"
+# The Claude Agent SDK bridge (claude-sdk/), found by escape-harness next to its own binary.
+# Required by claude.sdk=on, hence by the Claude review loop (gap G4, closed 18/11/2026): one
+# build per libc, `escape-claude-sdk-x86_64-unknown-linux-<gnu|musl>` in `bin_dir`, made with
+# `bun build claude-sdk/src/main.ts --compile --target=bun-linux-x64` (gnu) or `bun-linux-x64-musl`.
+SDK_BRIDGE = REMOTE / "escape-claude-sdk"
+# What the bridge says when started without arguments (claude-sdk/src/protocol.ts): proof it runs.
+BRIDGE_USAGE = "An absolute Claude Code executable is required"
 # YAML block scalars: the value is on the indented lines that follow.
 BLOCK_SCALARS = {">", "|", ">-", "|-", ">+", "|+"}
 
@@ -243,7 +260,7 @@ def claude_secrets(key_env: str, get_env) -> list[str]:
 
 def harness_args(
     engine: str,
-    instruction: str,
+    consigne_file: PurePosixPath,
     *,
     model: str,
     effort: str | None,
@@ -255,12 +272,21 @@ def harness_args(
     key_env: str = API_KEY_ENV,
     auth: str = "api-key",
     review: str | None = None,
+    worktree: bool = False,
+    workers: bool = False,
+    goal_minutes: int | None = None,
 ) -> list[str]:
     """`escape-harness run` in the task directory (`$dir`), for one engine."""
     if engine not in ENGINES:
         raise RuntimeError(f"escape agent: engine must be one of {sorted(ENGINES)}, not {engine!r}")
-    args = [str(HARNESS), "run", "$dir", instruction, "--in-place", "--yes", "--grant", "task",
+    if workers and not worktree:
+        raise ValueError("escape agent: workers require worktree mode")
+    args = [str(HARNESS), "run", "$dir", "--consigne-file", str(consigne_file), "--yes", "--grant", "task",
             "--engine", ENGINES[engine], "--data", str(DATA)]
+    if not worktree:
+        args.insert(5, "--in-place")
+    if workers:
+        args.append("--workers")
     if engine == "codex":
         args += ["--codex-home", str(CODEX_HOME), "--credentials", "file"]
     args += ["--turn-timeout", str(turn_timeout), "--cell-timeout", str(cell_timeout),
@@ -286,15 +312,39 @@ def harness_args(
         args += ["--flag", flag]
     if review:
         args += ["--review-config", str(REVIEW_CONFIG)]
+    if goal_minutes is not None:
+        # The task's instruction becomes the goal's objective (`runtime.goal`, docs/agents/goal-loop.md):
+        # the harness continues the turn until the model claims it done, telling it the time used.
+        args += ["--goal", "--goal-max-minutes", str(goal_minutes)]
     return args + mcp
 
 
+def flag_on(flags: list[str], name: str) -> bool | None:
+    """A flag's value as escape-harness reads `--flag` (`crates/escape-core/src/flags.rs`,
+    `parse_assignment`): a bare name is on, `on|true|1` and `off|false|0`, the last one wins;
+    None when the flags do not name it. Anything else is refused here, before any container."""
+    value = None
+    for flag in flags:
+        key, sep, raw = flag.partition("=")
+        if key.strip() != name:
+            continue
+        raw = raw.strip() if sep else "on"
+        if raw in ("on", "true", "1"):
+            value = True
+        elif raw in ("off", "false", "0"):
+            value = False
+        else:
+            raise ValueError(f"escape agent: flag {name} takes on or off, not {raw!r}")
+    return value
+
+
 def review_config(trigger: str, flags: list[str]) -> str:
-    """The `--review-config` file: the trigger alone (reviewer `inherit`, default limits).
+    """The `--review-config` file: the trigger alone (reviewer `inherit`, default limits): what
+    the reviewer checks is escape's own (`runtime/verification.rs`), never the bench's.
     Refused without `runtime.verify=on`, which escape-harness requires for it."""
     if trigger not in REVIEW_TRIGGERS:
         raise ValueError(f"escape agent: review must be one of {REVIEW_TRIGGERS}, not {trigger!r}")
-    if "runtime.verify=on" not in flags:
+    if not flag_on(flags, "runtime.verify"):
         raise ValueError("escape agent: review needs --ak flags=…,runtime.verify=on")
     return json.dumps({"trigger": trigger})
 
@@ -302,17 +352,21 @@ def review_config(trigger: str, flags: list[str]) -> str:
 def review_record(db: sqlite3.Connection) -> dict:
     """What the journal proves of the review loop: the trigger configured last
     (`verification.configured`), the candidates verified (`verification.started`) and the
-    reviewer sessions started (`runtime.auxiliary_started` with role `review`). A refused
-    reviewer never journals `runtime.auxiliary_started`."""
+    reviewer sessions started (`runtime.auxiliary_started` with role `review`) and the verdicts
+    they gave (`verification.finished` with `reviewed`). A refused reviewer never journals
+    `runtime.auxiliary_started`; a session stopped before its report gives no verdict."""
     configured = [json.loads(r[0]) for r in db.execute(
         "SELECT payload FROM events WHERE kind = 'verification.configured' ORDER BY seq")]
     started = [json.loads(r[0]) for r in db.execute(
         "SELECT payload FROM events WHERE kind = 'runtime.auxiliary_started' ORDER BY seq")]
     verifications = db.execute("SELECT COUNT(*) FROM events WHERE kind = 'verification.started'").fetchone()[0]
+    finished = [json.loads(r[0]) for r in db.execute(
+        "SELECT payload FROM events WHERE kind = 'verification.finished' ORDER BY seq")]
     return {
         "reviewTrigger": configured[-1].get("trigger") if configured else None,
         "verifications": verifications,
         "reviews": sum(1 for p in started if p.get("role") == "review"),
+        "reviewed": sum(1 for p in finished if p.get("reviewed") is True),
     }
 
 
@@ -373,6 +427,24 @@ def claude_usage(db: sqlite3.Connection) -> dict:
     return usage
 
 
+# Harbor collects the logs of cancelled trials too. The last published copy survives cancellation.
+JOURNAL_SNAPSHOT = f"python3 {SNAPSHOT_PROGRAM} {DATA}/journal.sqlite3 {LOGS}/journal.sqlite3"
+JOURNAL_SNAPSHOTS = f"""
+stop_journal_snapshots() {{
+    [ -n "${{snapshots:-}}" ] || return 0
+    kill "$snapshots" 2>/dev/null || true
+    wait "$snapshots" 2>/dev/null || true
+    snapshots=
+}}
+{JOURNAL_SNAPSHOT} --interval 60 &
+snapshots=$!
+trap stop_journal_snapshots EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"""
+
+
 class EscapeAgent(BaseInstalledAgent):
     # Skills are listed in the instruction (name, description, SKILL.md path),
     # as Codex lists them in its context; the model reads them with Python.
@@ -392,6 +464,9 @@ class EscapeAgent(BaseInstalledAgent):
         api_key_env: str = API_KEY_ENV,
         claude_auth: str | None = None,
         review: str | None = None,
+        worktree: str = "off",
+        workers: str = "off",
+        goal_minutes: int | str | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -400,6 +475,17 @@ class EscapeAgent(BaseInstalledAgent):
         if claude_auth not in (None, "", *CLAUDE_AUTHS):
             raise ValueError(f"escape agent: claude_auth must be one of {list(CLAUDE_AUTHS)}, not {claude_auth!r}")
         self.engine = engine
+        if worktree not in ("on", "off") or workers not in ("on", "off"):
+            raise ValueError("escape agent: worktree and workers take on or off")
+        self.worktree = worktree == "on"
+        self.workers = workers == "on"
+        if self.workers and not self.worktree:
+            raise ValueError("escape agent: workers require worktree mode")
+        if self.worktree and engine != "codex":
+            raise ValueError("escape agent: worktree mode is registered for Codex")
+        self.goal_minutes = int(goal_minutes) if goal_minutes is not None else None
+        if self.goal_minutes is not None and self.goal_minutes <= 0:
+            raise ValueError("escape agent: goal_minutes must be a positive number of minutes")
         self.claude_version = claude_version or None
         self.api_key_env = api_key_env
         self.claude_auth = claude_auth or None
@@ -409,22 +495,18 @@ class EscapeAgent(BaseInstalledAgent):
         self.max_tool_calls = int(max_tool_calls)
         self.turn_timeout = int(turn_timeout)
         self.flags = [f for f in flags.split(",") if f]
-        if engine == "claude" and not any(f.split("=")[0] == "claude.sdk" for f in self.flags):
-            # The Agent SDK bridge, Claude's default transport since 12/11/2026, is not installed
-            # in the task container (gap G4): unless the flags name the transport, Claude runs
-            # through `claude -p` here, as it did when this arm was measured.
+        if engine == "claude" and flag_on(self.flags, "claude.sdk") is None:
+            # Unless the flags name the transport, Claude runs through `claude -p` here, as it did
+            # when this arm was first measured; `claude.sdk=on` installs the Agent SDK bridge.
             self.flags.append("claude.sdk=off")
+        self.sdk_bridge = engine == "claude" and flag_on(self.flags, "claude.sdk") is True
         self.effort = effort
         # Checked now: a misconfigured review arm fails before any container starts.
         self.review = review or None
-        if self.review and engine == "claude":
-            # Gap G4 (bench/decisive/README.md): the Claude review loop needs claude.sdk=on and
-            # the Agent SDK bridge, which this agent does not install in the task container; the
-            # arm could only fail at run time, trial after trial.
-            raise ValueError(
-                "escape agent: review with engine=claude needs the Claude Agent SDK bridge in the "
-                "container, which this agent does not install (gap G4); run it on macOS instead"
-            )
+        if self.review and engine == "claude" and not self.sdk_bridge:
+            # The Claude review loop runs through the Agent SDK only (docs/agents/task-runtime.md):
+            # without it the arm could only fail at run time, trial after trial.
+            raise ValueError("escape agent: review with engine=claude needs --ak flags=…,claude.sdk=on")
         self._review_config = review_config(self.review, self.flags) if self.review else None
 
     @staticmethod
@@ -438,7 +520,8 @@ class EscapeAgent(BaseInstalledAgent):
         path = self.bin_dir / name
         if not path.is_file():
             raise RuntimeError(f"escape agent: {path} is missing (see the module docstring)")
-        return path
+        # Docker copies a symlink as a symlink. Upload the artifact it names.
+        return path.resolve()
 
     def _auth_json(self) -> Path:
         path = Path(os.environ.get("CODEX_AUTH_JSON_PATH", "~/.codex/auth.json")).expanduser()
@@ -471,6 +554,9 @@ class EscapeAgent(BaseInstalledAgent):
             await self.exec_as_root(environment, command=install)
         await self.exec_as_root(environment, command=f"mkdir -p {REMOTE}")
         await environment.upload_file(self._binary("escape-harness"), str(HARNESS))
+        await environment.upload_file(Path(__file__).with_name("journal_snapshot.py"), str(SNAPSHOT_PROGRAM))
+        if self.worktree:
+            await environment.upload_file(Path(__file__).with_name("worktree_result.py"), str(WORKTREE_RESULT))
         if self.engine == "codex":
             await environment.upload_file(self._binary("codex-x86_64-unknown-linux-musl"), str(CODEX))
             await environment.upload_file(
@@ -498,6 +584,31 @@ class EscapeAgent(BaseInstalledAgent):
             )
         if self.engine == "claude":
             await self._install_claude(environment)
+        if self.sdk_bridge:
+            await self._install_bridge(environment)
+
+    async def _install_bridge(self, environment: BaseEnvironment) -> None:
+        """The bridge built for the image's libc, next to escape-harness, which looks there.
+        musl is probed first: Alpine's gcompat also provides a glibc loader name. Then the
+        bridge is started once, without arguments, as the agent's user: it must answer with its
+        own usage error, not a loader's, or every trial would fail at run time instead."""
+        probe = await environment.exec(
+            command="if [ -e /lib/ld-musl-x86_64.so.1 ]; then echo musl; "
+            "elif [ -e /lib64/ld-linux-x86-64.so.2 ]; then echo gnu; fi",
+            user="root",
+        )
+        libc = (probe.stdout or "").strip()
+        if libc not in ("gnu", "musl"):
+            raise RuntimeError("escape agent: neither glibc nor musl in the image, no bridge to run")
+        await environment.upload_file(self._binary(f"escape-claude-sdk-x86_64-unknown-linux-{libc}"), str(SDK_BRIDGE))
+        await self.exec_as_root(environment, command=f"chmod 755 {SDK_BRIDGE}")
+        started = await self.exec_as_agent(environment, command=f"{SDK_BRIDGE} </dev/null 2>&1 | head -c 4000; true")
+        if BRIDGE_USAGE not in (started.stdout or ""):
+            raise RuntimeError(
+                f"escape agent: the {libc} Agent SDK bridge does not start in this image: "
+                f"{(started.stdout or '').strip()[-300:]}"
+            )
+        self._bridge_libc = libc
 
     async def _install_claude(self, environment: BaseEnvironment) -> None:
         """For the agent user, as Harbor's claude-code agent does; the version must be
@@ -518,38 +629,67 @@ class EscapeAgent(BaseInstalledAgent):
         if self.engine == "claude":
             await self._run_claude(instruction, environment)
             return
-        auth = CODEX_HOME / "auth.json"
-        await environment.upload_file(self._auth_json(), str(auth))
-        owner = getattr(self, "_owner", "0:0")
-        await self.exec_as_root(environment, command=f"chown {owner} {auth} && chmod 600 {auth}")
         skills_note = await self._skills_note(environment)
         instruction += skills_note
-        command = shell_command(self._args(instruction))
-        # escape keeps the task's repository in its data directory (`run --in-place`):
-        # nothing git-related is written in the task directory, which may be read-only.
+        await self._upload_consigne(environment, instruction, skills_note)
+        auth = CODEX_HOME / "auth.json"
+        command = shell_command(self._args())
+        launch = f"ESCAPE_SANDBOX=container ESCAPE_CODEX={CODEX} {command}"
+        if self.worktree:
+            launch = f"""
+echo failed > {LOGS}/worktree-status.txt
+if baseline=$(python3 {WORKTREE_RESULT} "$dir"); then
+    ESCAPE_SANDBOX=landlock ESCAPE_CODEX={CODEX} {command}
+    status=$?
+    if python3 {WORKTREE_RESULT} "$dir" {DATA}/journal.sqlite3 "$baseline"; then
+        echo applied > {LOGS}/worktree-status.txt
+    fi
+    (exit "$status")
+else
+    (exit 1)
+fi
+"""
         script = f"""
 dir="$PWD"
 mkdir -p {LOGS}
-printf '%s\\n' {shlex.quote(skills_note.strip())} > {LOGS}/skills.txt
-ESCAPE_SANDBOX=container ESCAPE_CODEX={CODEX} {command} > {LOGS}/escape.txt 2>&1
+cp {SKILLS} {LOGS}/skills.txt
+{JOURNAL_SNAPSHOTS}
+{{ {launch}
+}} > {LOGS}/escape.txt 2>&1
 echo "$?" > {LOGS}/exit-code.txt
-cp {DATA}/journal.sqlite3* {LOGS}/ 2>/dev/null
+stop_journal_snapshots
+{JOURNAL_SNAPSHOT} || true
 rm -f {auth}
 exit 0
 """
+        # From its upload on, the credential is removed whatever fails.
         try:
+            await environment.upload_file(self._auth_json(), str(auth))
+            owner = getattr(self, "_owner", "0:0")
+            await self.exec_as_root(environment, command=f"chown {owner} {auth} && chmod 600 {auth}")
             await self.exec_as_agent(environment, command=script)
         finally:
             await self.exec_as_root(environment, command=f"rm -f {auth}")
 
-    def _args(self, instruction: str) -> list[str]:
+    async def _upload_consigne(self, environment: BaseEnvironment, instruction: str, skills_note: str) -> None:
+        """The instruction (`CONSIGNE`) and the skills list (`SKILLS`, copied to the logs) as files
+        the agent's user can read, never arguments: no word of the task is in a command line."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for text, target in ((instruction, CONSIGNE), (skills_note.strip() + "\n", SKILLS)):
+                local = Path(tmp) / target.name
+                local.write_text(text, encoding="utf-8")
+                await environment.upload_file(local, str(target))
+        await self.exec_as_root(environment, command=f"chmod 644 {CONSIGNE} {SKILLS}")
+
+    def _args(self) -> list[str]:
         return harness_args(
-            self.engine, instruction,
+            self.engine, CONSIGNE,
             model=(self.model_name or "").split("/", 1)[-1],
             effort=self.effort, flags=self.flags, turn_timeout=self.turn_timeout,
             cell_timeout=self.cell_timeout, max_tool_calls=self.max_tool_calls,
             mcp=self._mcp_args(), key_env=self.api_key_env, review=self.review,
             auth=getattr(self, "_claude_auth", "api-key"),
+            worktree=self.worktree, workers=self.workers, goal_minutes=self.goal_minutes,
         )
 
     async def _run_claude(self, instruction: str, environment: BaseEnvironment) -> None:
@@ -563,15 +703,18 @@ exit 0
         self._claude_auth = kind
         skills_note = await self._skills_note(environment)
         instruction += skills_note
-        command = shell_command(self._args(instruction))
+        await self._upload_consigne(environment, instruction, skills_note)
+        command = shell_command(self._args())
         script = f"""
 dir="$PWD"
 mkdir -p {LOGS}
-printf '%s\\n' {shlex.quote(skills_note.strip())} > {LOGS}/skills.txt
+cp {SKILLS} {LOGS}/skills.txt
 export PATH="$HOME/.local/bin:$PATH"
+{JOURNAL_SNAPSHOTS}
 ESCAPE_SANDBOX=container ESCAPE_CLAUDE="$(command -v claude)" {command} > {LOGS}/escape.txt 2>&1
 echo "$?" > {LOGS}/exit-code.txt
-cp {DATA}/journal.sqlite3* {LOGS}/ 2>/dev/null
+stop_journal_snapshots
+{JOURNAL_SNAPSHOT} || true
 exit 0
 """
         await self.exec_as_agent(environment, command=script, env=env)
@@ -633,17 +776,39 @@ exit 0
         read from escape's own `budget.usage`. Claude credentials are scrubbed first."""
         scrubbed = scrub(Path(self.logs_dir), getattr(self, "_secrets", []))
         journal = self.logs_dir / "journal.sqlite3"
+        status = self.logs_dir / "worktree-status.txt"
+        worktree_meta = {}
+        if self.worktree:
+            worktree_meta = {
+                "worktreeStatus": status.read_text().strip() if status.is_file() else "missing",
+                "workersEnabled": None,
+            }
         if not journal.is_file():
+            if worktree_meta:
+                context.metadata = worktree_meta
             return
         exit_file = self.logs_dir / "exit-code.txt"
-        with sqlite3.connect(f"file:{journal}?mode=ro", uri=True) as db:
+        with closing(sqlite3.connect(journal.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             cells = db.execute("SELECT COUNT(*) FROM events WHERE kind = 'kernel.result'").fetchone()[0]
             metadata = {
                 "engine": ENGINES[self.engine],
                 "harnessExitCode": exit_file.read_text().strip() if exit_file.is_file() else None,
                 "cells": cells,
                 "skills": getattr(self, "_skills", []),
+                **worktree_meta,
             }
+            if self.worktree:
+                metadata["workers"] = db.execute(
+                    "SELECT COUNT(*) FROM events WHERE kind = 'worker.spawned'"
+                ).fetchone()[0]
+                # The handoff independently requires exactly one coordinator.
+                for (payload,) in db.execute(
+                    "SELECT payload FROM events WHERE kind = 'task.created' ORDER BY seq"
+                ):
+                    created = json.loads(payload)
+                    if not created.get("worker"):
+                        metadata["workersEnabled"] = (created.get("runOptions") or {}).get("workers", False)
+                        break
             # The proof bench/decisive reads that a review arm reviewed (README, G2).
             metadata.update(review_record(db))
             if self.engine == "claude":
@@ -651,7 +816,8 @@ exit 0
                 # The credential's kind only (api-key or oauth): with oauth the cost is an API equivalent.
                 metadata.update(usageEvents=usage["usageEvents"], scrubbedFiles=len(scrubbed),
                                 claudeCodeVersion=getattr(self, "_claude_version", None),
-                                claudeAuth=getattr(self, "_claude_auth", None))
+                                claudeAuth=getattr(self, "_claude_auth", None),
+                                claudeTransport=f"sdk-{self._bridge_libc}" if getattr(self, "_bridge_libc", None) else "cli")
                 if usage["usageEvents"]:
                     context.n_input_tokens = usage["input"]
                     context.n_cache_tokens = usage["cached"]
@@ -671,7 +837,12 @@ exit 0
         # The reviewer's and the summary's requests, priced and counted like the main ones.
         metadata["auxiliaryRequests"] = len(auxiliary)
         if usages:
-            total = usages[-1].get("total", {})
+            if self.worktree:
+                # Each worker has its own cumulative total. Sum per-request deltas.
+                total = {key: sum((usage.get("last") or {}).get(key) or 0 for usage in usages)
+                         for key in ("inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens")}
+            else:
+                total = usages[-1].get("total", {})
             context.n_input_tokens = total.get("inputTokens")
             context.n_cache_tokens = total.get("cachedInputTokens")
             context.n_output_tokens = total.get("outputTokens")

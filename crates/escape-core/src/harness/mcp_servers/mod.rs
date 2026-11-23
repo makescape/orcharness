@@ -64,6 +64,32 @@ fn project_server(root: &Path, source: &str, name: &str) -> Result<Value, String
         .ok_or_else(|| format!("{source} ne déclare plus {name}"))
 }
 
+pub(super) fn parse_system(
+    text: &str,
+) -> Result<std::collections::BTreeMap<String, Entry>, String> {
+    let document: serde_json::Map<String, Value> =
+        serde_json::from_str(text).map_err(|error| format!("mcp.json : {error}"))?;
+    let Some(servers) = document.get("mcpServers") else {
+        return Ok(Default::default());
+    };
+    servers
+        .as_object()
+        .ok_or("mcp.json : mcpServers doit être un objet")?
+        .iter()
+        .map(|(name, spec)| {
+            let entry = Entry::parse(name, spec)?;
+            // Trust in a package does not grant access to the machine's
+            // environment. Credential bindings belong to the user's MCP setup.
+            if !entry.variables().is_empty() {
+                return Err(format!(
+                    "mcp.json : configure « {name} » dans les réglages MCP pour utiliser des variables de la machine"
+                ));
+            }
+            Ok((name.clone(), entry))
+        })
+        .collect()
+}
+
 impl Harness {
     fn user_servers(&self) -> Result<Vec<(String, Value)>, String> {
         user::read(&self.config.data_dir).map(|file| user::servers(&file))
@@ -288,6 +314,31 @@ impl Harness {
                 Err(reason) => skip(name, source, reason),
             }
         }
+        if let Some(system) = task.system.as_ref().filter(|_| task.system_ready) {
+            if system.snapshot.contains("mcp.json") {
+                let text = system
+                    .snapshot
+                    .text("mcp.json")
+                    .map_err(HarnessError::System)?;
+                for (name, entry) in parse_system(text).map_err(HarnessError::System)? {
+                    if entries.iter().any(|(_, existing)| existing.name == name)
+                        || self
+                            .config
+                            .mcp_servers
+                            .iter()
+                            .any(|existing| existing.name == name)
+                    {
+                        skip(
+                            &name,
+                            "system",
+                            "un serveur de ce nom est déjà déclaré".into(),
+                        );
+                        continue;
+                    }
+                    entries.push(("system".into(), entry));
+                }
+            }
+        }
         entries.retain(|(_, entry)| !entry.disabled);
         let mut names: Vec<String> = entries.iter().flat_map(|(_, e)| e.variables()).collect();
         names.sort();
@@ -357,7 +408,7 @@ impl Harness {
     }
 
     fn sync_mcp(&self, task: &mut Task, started: bool) -> Result<bool, HarnessError> {
-        if !self.config.declared_mcp {
+        if !self.config.declared_mcp && !task.system_ready {
             return Ok(task.mcp.is_some());
         }
         let (found, skipped) = self.declared_servers(task)?;

@@ -57,6 +57,7 @@ pub struct AcpEngine {
     session: Option<Session>,
     turn_timeout: Duration,
     deadline: Option<Instant>,
+    prompt_accepted: bool,
     /// Id of the `session/prompt` of the running turn.
     prompt: Option<Value>,
     steps: VecDeque<EngineStep>,
@@ -107,6 +108,7 @@ impl AcpEngine {
             session: None,
             turn_timeout,
             deadline: None,
+            prompt_accepted: false,
             prompt: None,
             steps: VecDeque::new(),
             waiting: None,
@@ -337,6 +339,7 @@ impl Engine for AcpEngine {
     }
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.prompt_accepted = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("agent ACP arrêté : {reason}")));
         }
@@ -367,6 +370,10 @@ impl Engine for AcpEngine {
         self.failed = None;
         self.deadline = Some(Instant::now() + self.turn_timeout);
         Ok(())
+    }
+
+    fn prompt_accepted(&self) -> bool {
+        self.prompt_accepted
     }
 
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
@@ -429,3 +436,6 @@ impl Engine for AcpEngine {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;

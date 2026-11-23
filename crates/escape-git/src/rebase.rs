@@ -145,11 +145,18 @@ pub fn files_with_markers(
     if markers.is_empty() || paths.is_empty() {
         return Ok(Vec::new());
     }
+    // `git grep` did not support `--end-of-options` in older supported Git
+    // releases. Only a full object ID may occupy the revision argument.
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(refused(
+            "le checkpoint doit être un identifiant Git complet".into(),
+        ));
+    }
     let mut args: Vec<String> = vec!["grep".into(), "-l".into(), "-F".into()];
     for marker in markers {
         args.extend(["-e".into(), marker.clone()]);
     }
-    args.extend(["--end-of-options".into(), commit.into(), "--".into()]);
+    args.extend([commit.into(), "--".into()]);
     args.extend(paths.iter().map(|path| format!(":(literal){path}")));
     let listed = match git_direct(repo, &args, &[]) {
         Ok(listed) => listed,
@@ -277,6 +284,21 @@ mod tests {
         assert!(parse_version("git version 2.37.9").unwrap() < MERGE_TREE_MIN);
         assert_eq!(parse_version("hub version 2"), None);
         assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn marker_search_refuses_revision_options_and_partial_object_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let markers = vec!["<<<<<<< ours".to_owned()];
+        let paths = vec!["f.txt".to_owned()];
+        for revision in ["--help", "HEAD", "1234", &"g".repeat(40)] {
+            let error = files_with_markers(&repo, revision, &markers, &paths).unwrap_err();
+            assert!(
+                error.to_string().contains("identifiant Git complet"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

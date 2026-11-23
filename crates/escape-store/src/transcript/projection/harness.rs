@@ -2,7 +2,7 @@
 //! each `run_code` from its request to its result. The only stateful part:
 //! a tool stays pending until a refusal, a result or the end of the turn.
 use super::emit::{capped, str_of, Emit};
-use crate::transcript::model::{Block, Entry, Executor, ImageRef, Role};
+use crate::transcript::model::{Block, Entry, Executor, ImageRef, MessageKind, Role};
 use crate::transcript::MAX_TEXT;
 use serde_json::Value;
 
@@ -38,18 +38,53 @@ impl Turn {
     pub fn project(&mut self, emit: &Emit) -> Option<Vec<Entry>> {
         let p = &emit.event.payload;
         Some(match emit.event.kind.as_str() {
+            "turn.started" if str_of(p, "consigne").is_empty() && p["mail"].is_array() => vec![],
+            "turn.started" if p["goal"].is_object() => vec![emit.notice(goal_turn(&p["goal"]))],
             "turn.started" => vec![emit.text(Role::User, str_of(p, "consigne"))],
+            // What the user sent: it opens the goal's turns in the thread, as a message would.
+            "goal.created" => vec![emit.text(Role::User, &format!("/goal {}", p["spec"]["objective"].as_str().unwrap_or_default()))],
+            "goal.claimed" => vec![emit.notice("Objectif déclaré atteint par le modèle.".into())],
+            "goal.checked" if p["skipped"] == true => vec![emit.notice("Vérifications de l’objectif non relancées : worktree inchangé.".into())],
+            "goal.checked" if p["ok"] == true => vec![emit.notice("Vérifications de l’objectif réussies.".into())],
+            "goal.checked" => vec![emit.notice("Vérifications de l’objectif en échec.".into())],
+            "goal.status" if p["message"].is_string() => vec![
+                emit.text(Role::User, str_of(p, "message")),
+                emit.notice(goal_status(p)),
+            ],
+            "goal.status" => vec![emit.notice(goal_status(p))],
+            "kernel.job_finished" => vec![emit.notice(format!("Commande {} terminée ({})", str_of(p, "id"), match p["status"].as_str() {
+                Some("succeeded") => "succès", Some("timed_out") => "délai dépassé", Some("interrupted") => "interruption", _ => "échec",
+            }))],
+            "kernel.state_unavailable" => vec![emit.notice("Les données Python sauvegardées sont indisponibles.".into())],
+            "mail.wake" if p["rlmJobs"].is_array() => vec![emit.notice("Réveil : des commandes en arrière-plan ont terminé.".into())],
+            "mail.wake" if p["reason"] == "question" => vec![emit.notice("Réveil : un travailleur attend une réponse de contenu.".into())],
+            "mail.wake" => vec![emit.notice("Réveil : des travailleurs ont terminé.".into())],
+            "mail.wake_held" => vec![emit.notice("Réveil retenu : limite de 10 réveils en 30 minutes. Les nouvelles seront livrées avec ton prochain message.".into())],
             "engine.message" => {
-                let mut entry=emit.text(Role::Assistant,str_of(p,"text"));
+                let mut entry = emit.text(Role::Assistant, str_of(p, "text"));
+                if p["source"] == "escape.say" {
+                    entry.message = p["final"].as_bool().map(|is_final| {
+                        if is_final { MessageKind::Final } else { MessageKind::Progress }
+                    });
+                }
                 if p["candidate"]==true { entry.content.insert(0,Block::Notice{kind:"verification.candidate".into(),text:"Réponse candidate · vérification à suivre".into()}); }
                 vec![entry]
             },
             "verification.started" => vec![emit.notice("Vérification indépendante en cours…".into())],
             "runtime.continued" => vec![emit.notice(format!("Correction {}/2",p["cycle"]))],
-            "verification.finished" => vec![emit.notice(format!("{} · {}",match p["status"].as_str() {
-                Some("verified")=>"Critères vérifiés", Some("needs_human")=>"Vérification à compléter avec ton aide",
-                _=>"Résultat non vérifié",
-            },str_of(p,"summary")))],
+            "verification.finished" => {
+                let status = match p["status"].as_str() {
+                    Some("verified") => "Critères vérifiés",
+                    Some("needs_human") => "Vérification à compléter avec ton aide",
+                    _ => "Résultat non vérifié",
+                };
+                let text = if p["summaryInActivity"] == true {
+                    status.to_owned()
+                } else {
+                    format!("{status} · {}", str_of(p, "summary"))
+                };
+                vec![emit.notice(text)]
+            },
             "verification.stopped" => vec![emit.notice("Corrections arrêtées : limite atteinte ou absence de progrès.".into())],
             "runtime.compaction_started" => vec![emit.notice("Compaction du contexte en cours…".into())],
             "runtime.compacted" => vec![emit.notice("Contexte résumé ; historique conservé.".into())],
@@ -220,6 +255,11 @@ impl Turn {
             // The declared agents `delegate` may run, and those left out with why.
             "agents.loaded" => agents(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The user's answer about the project's skills and MCP servers.
+            "review.blocked" => vec![emit.notice("Limite de révisions atteinte · décision attendue".to_owned())],
+            "system.revoked" => vec![emit.notice(format!(
+                "Système révoqué · session suspendue ({})",
+                p["id"].as_str().unwrap_or("système inconnu")
+            ))],
             "project.trusted" | "project.trust_declined" => vec![emit.notice(declarations(p))],
             // Rules cut from the start: the user is told once, as the model is. A fork says
             // where it comes from (DEV-ESC-81), under a kind of its own.
@@ -415,6 +455,34 @@ pub(super) fn declarations(p: &Value) -> String {
         })
         .unwrap_or_default();
     named.join(", ")
+}
+
+fn goal_turn(goal: &serde_json::Value) -> String {
+    let n = goal["n"].as_u64().unwrap_or(0);
+    match goal["reason"].as_str() {
+        Some("started") => "Objectif : premier tour.".into(),
+        Some("checks_failed") => format!("Objectif : relance {n}, vérifications en échec."),
+        Some("checks_unchanged") => format!("Objectif : relance {n}, worktree inchangé."),
+        Some("wrap_up") => format!("Objectif : relance {n}, limite atteinte, bilan demandé."),
+        _ => format!("Objectif : relance {n}."),
+    }
+}
+
+fn goal_status(p: &serde_json::Value) -> String {
+    let status = match p["status"].as_str().unwrap_or_default() {
+        "active" => "actif",
+        "paused" => "en pause",
+        "blocked" => "bloqué",
+        "budget_limited" => "limite atteinte",
+        "completed" => "atteint",
+        "error" => "en erreur",
+        "cleared" => "effacé",
+        other => other,
+    };
+    match p["reason"].as_str() {
+        Some(reason) => format!("Objectif {status} : {reason}"),
+        None => format!("Objectif {status}."),
+    }
 }
 
 #[cfg(test)]

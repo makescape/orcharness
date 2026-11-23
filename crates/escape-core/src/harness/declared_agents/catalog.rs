@@ -40,6 +40,7 @@ pub enum AgentOrigin {
     User,
     /// Shipped with escape.
     Builtin,
+    System,
 }
 
 /// One declared agent, resolved: what the journal keeps of its profile.
@@ -103,6 +104,7 @@ pub(in crate::harness) struct Context<'a> {
     pub skills: &'a Skills,
     pub mcp: &'a [String],
     pub source: &'a dyn AgentSource,
+    pub system: Option<&'a crate::harness::systems::BoundSystem>,
 }
 
 /// A file to read: where, how its keys read, and the digest it must still have.
@@ -119,7 +121,24 @@ impl DeclaredAgents {
     /// user's, then escape's. A name used twice keeps the first.
     pub(in crate::harness) fn resolve(at: &Context<'_>) -> Self {
         let mut warnings = Vec::new();
-        let mut candidates = project_candidates(at.root, at.trusted);
+        let mut candidates = Vec::new();
+        if let Some(system) = at.system {
+            for name in &system.manifest.agents {
+                let path = format!("agents/{name}.md");
+                let data = system
+                    .snapshot
+                    .text(&path)
+                    .map(|text| text.as_bytes().to_vec());
+                candidates.push(Candidate {
+                    path: format!("system:{}/{path}", system.binding.id),
+                    origin: AgentOrigin::System,
+                    format: Format::Escape,
+                    read: Box::new(move || data.clone()),
+                    sha256: None,
+                });
+            }
+        }
+        candidates.extend(project_candidates(at.root, at.trusted));
         if let Some(user) = at.user {
             candidates.extend(user_candidates(user, &mut warnings));
         }
@@ -164,6 +183,14 @@ impl DeclaredAgents {
                     continue;
                 }
             };
+            if candidate.origin != AgentOrigin::System
+                && at
+                    .system
+                    .is_some_and(|system| system.manifest.agents.contains(&file.name))
+            {
+                warn(format!("le système réserve le nom {}", file.name));
+                continue;
+            }
             if let Some(kept) = agents.iter().find(|a| a.name == file.name) {
                 warn(format!("même nom que {}, qui prévaut", kept.path));
                 continue;

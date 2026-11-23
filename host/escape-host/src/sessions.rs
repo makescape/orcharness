@@ -16,6 +16,63 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// Serialize the complete pause/resume/stop operation, including interruption.
+/// A separate lock from admission avoids recursively acquiring the plan lock.
+#[cfg(feature = "orchestration")]
+fn plan_control_lock(data: &Path, task_id: &str) -> Result<std::fs::File, String> {
+    use sha2::{Digest, Sha256};
+    let dir = data.join("plan-control-locks");
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("dossier des commandes de plan remplacé par un lien".into());
+    }
+    escape_platform::private_dir(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{:x}.lock", Sha256::digest(task_id.as_bytes())));
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("verrou de commande de plan remplacé par un lien".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = escape_platform::private_file(&mut options)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .file_attributes()
+            & 0x400
+            != 0
+        {
+            return Err("verrou de commande de plan remplacé par un lien".into());
+        }
+    }
+    // A process forked meanwhile (an engine, git) holds a copy of a just released lock's
+    // descriptor until its exec closes it: a short bounded wait tells that window from a
+    // command really running, which still gets the refusal.
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => return Err(format!("une commande de plan est déjà en cours : {e}")),
+        }
+    }
+}
+
 /// Longest wait for a task being deleted to stop. An engine ends its turn only
 /// when it answers: past this, the task closes by itself and a retry deletes it.
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -30,6 +87,13 @@ pub(crate) enum Hold {
     Fork,
     /// Its change replayed on the project's current commit (`changes.rebase`).
     Rebase,
+    /// Applying this task's checkpoint to its project.
+    Apply,
+    /// Publishing this task's checkpoint while Git and the remote are busy.
+    Publish,
+    /// Preparing, materializing or reconciling an automatic plan assembly.
+    #[cfg(feature = "orchestration")]
+    Assembly,
 }
 
 impl Hold {
@@ -45,6 +109,16 @@ impl Hold {
             Self::Rebase => format!(
                 "la tâche {task_id} est rejouée sur le commit actuel du projet : réessaie dans un instant"
             ),
+            Self::Apply => format!(
+                "la tâche {task_id} est en cours d’application au projet : réessaie dans un instant"
+            ),
+            Self::Publish => format!(
+                "la tâche {task_id} est en cours de publication : réessaie dans un instant"
+            ),
+            #[cfg(feature = "orchestration")]
+            Self::Assembly => format!(
+                "l’assemblage de la tâche {task_id} est en cours : réessaie dans un instant"
+            ),
         }
     }
 }
@@ -53,16 +127,241 @@ impl Hold {
 pub(crate) struct Held<'a> {
     tasks: &'a Mutex<HashMap<String, Hold>>,
     task_id: &'a str,
+    postman: &'a Arc<crate::mail::Postman>,
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
         tasks.remove(self.task_id);
+        drop(tasks);
+        self.postman.notify(self.task_id);
     }
 }
 
 impl HarnessHost {
+    #[cfg(feature = "orchestration")]
+    pub fn plan_state(
+        &self,
+        task_id: &str,
+    ) -> Result<escape_rpc::session::PlanControlState, String> {
+        let ready = self.ready_ref()?;
+        let plans = ready
+            .harness
+            .plans_of(task_id)
+            .map_err(|error| error.to_string())?;
+        if plans.is_empty() {
+            return Err("aucun plan pour cette tâche".into());
+        }
+        let events = ready
+            .harness
+            .journal()
+            .task_events(task_id)
+            .map_err(|e| e.to_string())?;
+        let mut holds = Vec::new();
+        let plan_ids: std::collections::HashSet<_> =
+            plans.iter().map(|plan| plan.id.clone()).collect();
+        let mut revisions = std::collections::HashSet::new();
+        for event in events
+            .iter()
+            .rev()
+            .filter(|event| matches!(event.kind.as_str(), "plan.revision_held" | "plan.revised"))
+        {
+            let Some(id) = event.payload["proposalId"].as_str() else {
+                continue;
+            };
+            if !revisions.insert(id) || event.kind != "plan.revision_held" {
+                continue;
+            }
+            let (Some(plan), Some(node), Some(reason)) = (
+                event.payload["plan"].as_str(),
+                event.payload["node"].as_str(),
+                event.payload["reason"].as_str(),
+            ) else {
+                continue;
+            };
+            if plan_ids.contains(plan) {
+                holds.push(escape_rpc::session::PlanHold {
+                    plan: plan.into(),
+                    node: node.into(),
+                    state: "revision_held".into(),
+                    reason: reason.into(),
+                    action: "Résoudre le blocage puis reprendre le plan".into(),
+                });
+            }
+        }
+        for plan in plans {
+            for node in plan.nodes {
+                let (state, reason, action) = match node.state {
+                    escape_core::harness::NodeState::Uncertain => (
+                        "uncertain",
+                        "L'issue de la tentative n'est pas confirmée".to_owned(),
+                        "Réconcilier la tentative et son travailleur avant de poursuivre",
+                    ),
+                    escape_core::harness::NodeState::Pending => {
+                        let hold = events.iter().rev().find(|event| {
+                            event.kind == "plan.held"
+                                && event.payload["plan"] == plan.id
+                                && event.payload["node"] == node.node.id
+                        });
+                        let Some(reason) = hold.and_then(|event| event.payload["reason"].as_str())
+                        else {
+                            continue;
+                        };
+                        (
+                            "held",
+                            reason.to_owned(),
+                            "Résoudre le blocage indiqué puis reprendre le plan",
+                        )
+                    }
+                    escape_core::harness::NodeState::Failed { error }
+                        if events.iter().rev().find(|event| {
+                            event.kind == "plan.node"
+                                && event.payload["plan"] == plan.id
+                                && event.payload["node"] == node.node.id
+                        }).is_some_and(|event| event.payload["state"] == "failed" && event.payload["conflict"].is_object()) => (
+                            "conflict",
+                            error,
+                            "Résoudre les chemins en conflit dans les worktrees conservés puis déclarer un nouveau plan",
+                        ),
+                    _ => continue,
+                };
+                holds.push(escape_rpc::session::PlanHold {
+                    plan: plan.id.clone(),
+                    node: node.node.id,
+                    state: state.into(),
+                    reason,
+                    action: action.into(),
+                });
+            }
+        }
+        Ok(escape_rpc::session::PlanControlState {
+            paused: ready
+                .harness
+                .plan_is_paused(task_id)
+                .map_err(|error| error.to_string())?,
+            holds: (!holds.is_empty()).then_some(holds),
+        })
+    }
+
+    #[cfg(not(feature = "orchestration"))]
+    pub fn plan_state(
+        &self,
+        _task_id: &str,
+    ) -> Result<escape_rpc::session::PlanControlState, String> {
+        Err("orchestration indisponible sur cette machine".into())
+    }
+
+    #[cfg(feature = "orchestration")]
+    pub fn plan_control(
+        &self,
+        task_id: &str,
+        action: escape_rpc::session::PlanAction,
+    ) -> Result<escape_rpc::session::PlanControlState, String> {
+        use escape_rpc::session::PlanAction;
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let _control = plan_control_lock(&ready.data_dir, task_id)?;
+        let paused = !matches!(action, PlanAction::Resume);
+        ready
+            .harness
+            .set_plan_paused(task_id, paused)
+            .map_err(|error| error.to_string())?;
+        if matches!(action, PlanAction::Resume) {
+            ready.postman.advance_plan(task_id);
+        }
+        if matches!(action, PlanAction::Stop) {
+            let active = self.sessions()?.contains_key(task_id);
+            if active {
+                let stopped = self
+                    .with_session(task_id, |session| session.stop_turn("le plan a été arrêté"))
+                    .and_then(|()| self.interrupt(task_id).map(drop));
+                if let Err(error) = stopped {
+                    self.stop_workers(task_id, "arrêt du plan")?;
+                    return Err(error);
+                }
+            } else {
+                self.stop_workers(task_id, "arrêt du plan")?;
+            }
+        }
+        self.plan_state(task_id)
+    }
+
+    #[cfg(not(feature = "orchestration"))]
+    pub fn plan_control(
+        &self,
+        _task_id: &str,
+        _action: escape_rpc::session::PlanAction,
+    ) -> Result<escape_rpc::session::PlanControlState, String> {
+        Err("orchestration indisponible sur cette machine".into())
+    }
+
+    /// A goal for an open session; its thread starts the first turn when idle.
+    pub fn goal_set(
+        &self,
+        call: escape_rpc::session::GoalSet,
+    ) -> Result<escape_core::harness::GoalState, String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let defaults = escape_core::harness::GoalLimits::default();
+        let limits = call.limits.map(|l| escape_core::harness::GoalLimits {
+            continuations: l.continuations.unwrap_or(defaults.continuations),
+            seconds: l.seconds.unwrap_or(defaults.seconds),
+            tokens: l.tokens,
+        });
+        // Refused before anything is journaled when the window has no such session.
+        self.with_session(&call.task_id, |_| ())?;
+        let goal = ready
+            .harness
+            .set_goal(
+                &call.task_id,
+                escape_core::harness::GoalSpec {
+                    objective: call.objective,
+                    checks: call.checks.unwrap_or_default(),
+                    limits,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        self.with_session(&call.task_id, Session::advance_goal)?;
+        Ok(goal)
+    }
+
+    pub fn goal_control(
+        &self,
+        task_id: &str,
+        action: escape_rpc::session::GoalAction,
+    ) -> Result<escape_core::harness::GoalState, String> {
+        use escape_core::harness::GoalAction;
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let action = match action {
+            escape_rpc::session::GoalAction::Pause => GoalAction::Pause,
+            escape_rpc::session::GoalAction::Resume => GoalAction::Resume,
+            escape_rpc::session::GoalAction::Clear => GoalAction::Clear,
+        };
+        if action == GoalAction::Resume {
+            self.with_session(task_id, |_| ())?;
+        }
+        let goal = ready
+            .harness
+            .control_goal(task_id, action)
+            .map_err(|e| e.to_string())?;
+        if action == GoalAction::Resume {
+            self.with_session(task_id, Session::advance_goal)?;
+        }
+        Ok(goal)
+    }
+
+    pub fn goal_get(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<escape_core::harness::GoalState>, String> {
+        self.ready_ref()?
+            .harness
+            .goal(task_id)
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn sessions(&self) -> Result<MutexGuard<'_, HashMap<String, Session>>, String> {
         Ok(self
             .ready_ref()?
@@ -106,6 +405,7 @@ impl HarnessHost {
         Ok(Held {
             tasks: &self.ready_ref()?.held,
             task_id,
+            postman: &self.ready_ref()?.postman,
         })
     }
 
@@ -127,6 +427,7 @@ impl HarnessHost {
             data_dir: ready.data_dir.clone(),
             flags: ready.flags.clone(),
             home,
+            postman: Arc::clone(&ready.postman),
             updates: Arc::clone(&ready.updates),
         }))
     }
@@ -159,7 +460,38 @@ impl HarnessHost {
         turn: Turn,
         workers: bool,
     ) -> Result<TaskView, String> {
+        self.start_with_system(
+            task_id,
+            repo,
+            engine,
+            account,
+            instance,
+            expected,
+            permission_mode,
+            turn,
+            workers,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_system(
+        &self,
+        task_id: String,
+        repo: &Path,
+        engine: EngineChoice,
+        account: AccountId,
+        instance: Option<InstanceId>,
+        expected: workspace::Placement,
+        permission_mode: PermissionMode,
+        turn: Turn,
+        workers: bool,
+        system: Option<&str>,
+        system_digest: Option<&str>,
+    ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
         let mut sessions = self.sessions()?;
         self.refuse_held(&task_id)?;
         self.refuse_during_update(engine.id())?;
@@ -172,6 +504,20 @@ impl HarnessHost {
         let account = engine_account(engine, Some(account));
         let bound = self.bind_instance(engine, instance.as_ref(), &account)?;
         let placement = workspace::confirmed(&ready.data_dir, repo, expected)?;
+        let system = system
+            .map(|id| ready.harness.bind_system(id))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        if system_digest.is_some_and(|digest| {
+            system
+                .as_ref()
+                .is_none_or(|system| system.binding().digest != digest)
+        }) {
+            return Err("Le système a changé depuis sa sélection. Actualise le catalogue et choisis-le à nouveau.".into());
+        }
+        if system.is_some() && (engine.is_native() || escape_sandbox::host_reason().is_some()) {
+            return Err("Ce moteur ou cette machine ne peut pas appliquer les restrictions du système d’orchestration".into());
+        }
         let workers = workers
             .then(|| self.host_workers(Some((engine, bound.clone()))))
             .transpose()?;
@@ -188,8 +534,10 @@ impl HarnessHost {
                 flags: ready.flags.clone(),
                 origin: Origin::New,
                 permission_mode,
+                system,
                 worker: None,
                 workers,
+                postman: Some(Arc::clone(&ready.postman)),
                 updates: Arc::clone(&ready.updates),
             },
             turn,
@@ -214,11 +562,39 @@ impl HarnessHost {
         turn: Turn,
         workers: bool,
     ) -> Result<TaskView, String> {
+        self.resume_keyed(task_id, engine, account, instance, turn, workers, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resume_keyed(
+        &self,
+        task_id: String,
+        engine: EngineChoice,
+        account: Option<AccountId>,
+        instance: Option<InstanceId>,
+        turn: Turn,
+        workers: bool,
+        identity: Option<&crate::attachments::RequestIdentity>,
+    ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
         let mut sessions = self.sessions()?;
         self.refuse_held(&task_id)?;
         self.refuse_during_update(engine.id())?;
         escape_sandbox::require().map_err(|e| e.to_string())?;
+        if let Some(identity) = identity {
+            let queue = crate::session::queue::Queue {
+                harness: Arc::clone(&ready.harness),
+                dir: ready.data_dir.clone(),
+            };
+            if queue.lookup(&task_id, identity)?.is_some() {
+                if let Some(session) = sessions.get(&task_id) {
+                    if !matches!(session.view().state, TaskState::Closed | TaskState::Failed) {
+                        return Ok(session.view());
+                    }
+                }
+            }
+        }
         if let Some(state) = sessions.get(&task_id).map(|s| s.view().state) {
             match state {
                 TaskState::Closed => {}
@@ -253,7 +629,7 @@ impl HarnessHost {
         let workers = workers
             .then(|| self.host_workers(Some((engine, bound.clone()))))
             .transpose()?;
-        let session = Session::spawn(
+        let session = Session::spawn_keyed(
             Arc::clone(&ready.harness),
             Arc::clone(&ready.hub),
             Spec {
@@ -265,12 +641,15 @@ impl HarnessHost {
                 data_dir: ready.data_dir.clone(),
                 flags: ready.flags.clone(),
                 origin: Origin::Reopen,
+                system: None,
                 permission_mode: PermissionMode::default(),
                 worker: None,
                 workers,
+                postman: Some(Arc::clone(&ready.postman)),
                 updates: Arc::clone(&ready.updates),
             },
             turn,
+            identity,
         )?;
         let view = session.view();
         sessions.insert(task_id, session);
@@ -280,15 +659,15 @@ impl HarnessHost {
     /// Brings the work of a task into its repository. The turn must be over: its
     /// last checkpoint is what the user read before deciding.
     pub fn apply_changes(&self, task_id: &str) -> Result<Applied, String> {
-        let ready = self.ready_ref()?;
-        let sessions = self.sessions()?;
-        self.refuse_held(task_id)?;
-        if let Some(TaskState::Running | TaskState::Starting) =
-            sessions.get(task_id).map(|s| s.view().state)
-        {
-            return Err("l’agent travaille encore : attends la fin du tour".into());
-        }
-        ready
+        let _held = self.hold(task_id, Hold::Apply, |session| {
+            if session
+                .is_some_and(|s| matches!(s.view().state, TaskState::Running | TaskState::Starting))
+            {
+                return Err("l’agent travaille encore : attends la fin du tour".into());
+            }
+            Ok(())
+        })?;
+        self.ready_ref()?
             .harness
             .apply_changes(task_id)
             .map_err(|e| e.to_string())
@@ -296,27 +675,33 @@ impl HarnessHost {
 
     /// Publishes the work of a task as one commit on a new branch pushed to `origin`
     /// (flag `changes.publish`). Phase 1: no RPC method calls it yet. The turn must be
-    /// over, as for [`Self::apply_changes`]; the sessions are not held during the
-    /// push, whose turn check the harness repeats from the journal.
+    /// over, as for [`Self::apply_changes`]. Only this task stays held during Git.
     pub fn publish_changes(
         &self,
         task_id: &str,
         request: &escape_core::harness::PublishRequest,
     ) -> Result<escape_core::harness::Published, String> {
-        let harness = {
-            let ready = self.ready_ref()?;
-            let sessions = self.sessions()?;
-            self.refuse_held(task_id)?;
-            if let Some(TaskState::Running | TaskState::Starting) =
-                sessions.get(task_id).map(|s| s.view().state)
+        self.during_publication(task_id, |harness| {
+            harness
+                .publish_changes(task_id, request)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn during_publication<T>(
+        &self,
+        task_id: &str,
+        publish: impl FnOnce(&escape_core::Harness) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _held = self.hold(task_id, Hold::Publish, |session| {
+            if session
+                .is_some_and(|s| matches!(s.view().state, TaskState::Running | TaskState::Starting))
             {
                 return Err("l’agent travaille encore : attends la fin du tour".into());
             }
-            Arc::clone(&ready.harness)
-        };
-        harness
-            .publish_changes(task_id, request)
-            .map_err(|e| e.to_string())
+            Ok(())
+        })?;
+        publish(&self.ready_ref()?.harness)
     }
 
     fn with_session<T>(&self, task_id: &str, act: impl FnOnce(&Session) -> T) -> Result<T, String> {
@@ -328,6 +713,7 @@ impl HarnessHost {
     }
 
     pub fn send(&self, task_id: &str, turn: Turn) -> Result<(), String> {
+        let _work = self.ready_ref()?.reset.enter()?;
         let sessions = self.sessions()?;
         self.refuse_held(task_id)?;
         let session = sessions
@@ -335,6 +721,30 @@ impl HarnessHost {
             .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
         self.refuse_during_update(session.view().engine)?;
         session.send(turn)
+    }
+
+    pub(crate) fn send_keyed(
+        &self,
+        task_id: &str,
+        turn: Turn,
+        identity: &crate::attachments::RequestIdentity,
+    ) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let queue = crate::session::queue::Queue {
+            harness: Arc::clone(&ready.harness),
+            dir: ready.data_dir.clone(),
+        };
+        if queue.lookup(task_id, identity)?.is_some() {
+            return Ok(());
+        }
+        let _work = ready.reset.enter()?;
+        let sessions = self.sessions()?;
+        self.refuse_held(task_id)?;
+        let session = sessions
+            .get(task_id)
+            .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
+        self.refuse_during_update(session.view().engine)?;
+        session.send_keyed(turn, identity)
     }
 
     /// Refuses the waiting cards and stops the running cell, and the workers it started.
@@ -411,7 +821,19 @@ impl HarnessHost {
         card_id: &str,
         answer: escape_core::permissions::Answer,
     ) -> Result<(), String> {
-        self.ready_ref()?.approver.answer(card_id, answer)
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        if let Some(task) = ready
+            .harness
+            .answer_plan_revision_card(card_id, &answer)
+            .map_err(|error| error.to_string())?
+        {
+            if let Some(session) = self.sessions()?.get(&task) {
+                session.advance_plan(false);
+            }
+            return Ok(());
+        }
+        ready.approver.answer(card_id, answer)
     }
 }
 
@@ -515,7 +937,59 @@ fn native_interrupt(data_dir: &std::path::Path, task_id: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "orchestration")]
+    #[test]
+    fn plan_controls_are_serialized_per_coordinator() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = super::plan_control_lock(dir.path(), "first").unwrap();
+        assert!(super::plan_control_lock(dir.path(), "first").is_err());
+        let other = super::plan_control_lock(dir.path(), "other").unwrap();
+        drop(first);
+        let resumed = super::plan_control_lock(dir.path(), "first").unwrap();
+        drop((other, resumed));
+    }
     use super::*;
+
+    #[test]
+    fn publication_holds_only_its_task_until_the_operation_finishes() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(HarnessHost::open(dir.path().to_path_buf()));
+        let task = "desk-publish-hold";
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let worker = {
+            let host = Arc::clone(&host);
+            std::thread::spawn(move || {
+                host.during_publication(task, |_| {
+                    started_tx.send(()).unwrap();
+                    finish_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Err::<(), _>("publication failed".to_owned())
+                })
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let turn = Turn {
+            runtime: None,
+            review: None,
+            request_review: false,
+            consigne: "suite".into(),
+            attachments: Vec::new(),
+            model: None,
+            permission_mode: None,
+        };
+        assert_eq!(
+            host.send(task, turn).unwrap_err(),
+            Hold::Publish.refusal(task)
+        );
+        assert_eq!(host.delete(task).unwrap_err(), Hold::Publish.refusal(task));
+        let other = host.hold("another-task", Hold::Apply, |_| Ok(())).unwrap();
+        drop(other);
+        finish_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap_err(), "publication failed");
+        let held_again = host.hold(task, Hold::Apply, |_| Ok(())).unwrap();
+        drop(held_again);
+    }
 
     fn engine(name: &str) -> EngineChoice {
         EngineChoice::parse(name).unwrap()

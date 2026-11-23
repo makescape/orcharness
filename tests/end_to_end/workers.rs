@@ -18,14 +18,19 @@ use std::time::{Duration, Instant};
 pub(crate) struct Gate {
     state: Mutex<(Vec<Card>, HashMap<String, Answer>)>,
     answered: Condvar,
+    durable_revisions: AtomicBool,
 }
 
 impl Gate {
+    pub(crate) fn use_durable_revisions(&self) {
+        self.durable_revisions.store(true, Ordering::SeqCst);
+    }
+
     pub(crate) fn cards(&self) -> Vec<Card> {
         self.state.lock().unwrap().0.clone()
     }
 
-    fn answer(&self, card_id: &str, answer: Answer) {
+    pub(crate) fn answer(&self, card_id: &str, answer: Answer) {
         self.state
             .lock()
             .unwrap()
@@ -58,6 +63,10 @@ fn deny(reason: &str) -> Answer {
 }
 
 impl Approver for Gate {
+    fn supports_durable_revision_cards(&self) -> bool {
+        self.durable_revisions.load(Ordering::SeqCst)
+    }
+
     fn decide(&self, card: &Card) -> Answer {
         let mut state = self.state.lock().unwrap();
         state.0.push(card.clone());
@@ -126,9 +135,37 @@ impl Engine for Hang {
     }
 }
 
+/// A successful worker held until the test explicitly releases its completion.
+struct CompleteOnRelease(Arc<AtomicBool>);
+
+impl Engine for CompleteOnRelease {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn start_turn(&mut self, _consigne: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn next(&mut self, _last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        while !self.0.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(EngineStep::Done)
+    }
+}
+
 /// The cells of a worker: its prompt is them, one per `|`, up to a blank line (what a
 /// plan adds after it).
 fn worker_engine(prompt: &str) -> ScriptedEngine {
+    if prompt == "report-60-tokens" {
+        return ScriptedEngine::new(vec![EngineStep::Usage(vec![
+            escape_harness::usage::TokenUsage {
+                input: 60,
+                ..Default::default()
+            },
+        ])]);
+    }
     let cells = prompt
         .split(
             "
@@ -178,6 +215,7 @@ impl WorkerSource for Workers {
         std::thread::spawn(move || {
             let mut engine: Box<dyn Engine> = match prompt.as_str() {
                 "hang" => Box::new(Hang(release)),
+                "complete-on-release" => Box::new(CompleteOnRelease(release)),
                 _ => Box::new(worker_engine(&prompt)),
             };
             let _ = harness.run_turn(&mut task, &prompt, engine.as_mut());
@@ -540,6 +578,58 @@ fn interrupting_the_coordinator_stops_its_workers_and_keeps_their_worktrees() {
     // Nothing more to stop.
     let again = at.harness.stop_workers("coord-3", at.workers.as_ref(), "x");
     assert!(again.unwrap().is_empty());
+    at.harness.close_task(task).unwrap();
+}
+
+#[test]
+fn narrowing_coordinator_permissions_stops_active_workers() {
+    let Some(at) = setup_with(|config| {
+        config.flags =
+            escape_harness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
+                .unwrap();
+    }) else {
+        return;
+    };
+    let mut task = coordinator(&at, "coord-mode");
+    let sleeper = format!(
+        "{}|import time\nfor _ in range(1200): time.sleep(0.05)",
+        write("avant.txt", "x\n")
+    );
+    let mut engine = ScriptedEngine::new(vec![tool(
+        "spawn",
+        "spawn_task",
+        json!({"title":"Long", "prompt":sleeper}),
+    )]);
+    at.harness
+        .run_turn(&mut task, "Lance", &mut engine)
+        .unwrap();
+    let decisions = kinds(&at.harness, "coord-mode", "orchestration.decision");
+    assert!(decisions
+        .iter()
+        .any(|decision| decision["decision"] == "workers"
+            && decision["signal"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+            && decision["scope"]["assignment"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+            && decision["expectedEvidence"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())));
+    eventually("the worker's long cell", || {
+        kinds(&at.harness, "coord-mode-w1", "kernel.exec").len() == 2
+    });
+    at.harness
+        .set_mode(&mut task, PermissionMode::Plan)
+        .unwrap();
+    eventually("worker closed", || {
+        at.workers.state("coord-mode-w1") == WorkerState::Closed
+    });
+    assert_eq!(
+        kinds(&at.harness, "coord-mode", "worker.stopped")[0]["task"],
+        "coord-mode-w1"
+    );
+    assert!(at.data.join("worktrees/coord-mode-w1/avant.txt").exists());
     at.harness.close_task(task).unwrap();
 }
 
@@ -961,6 +1051,89 @@ fn an_interruption_between_two_tools_holds_until_the_turn_ends() {
 /// Stopped before its first turn began, a worker asks nothing of its engine: the
 /// stop holds for the session, it is not forgotten when the turn starts.
 #[test]
+fn a_stop_between_kernel_start_and_cell_dispatch_cannot_be_lost() {
+    use escape_harness::journal::Event;
+    use escape_harness::permissions::StaticApprover;
+    use escape_harness::EventSink;
+
+    struct StopAtStart(Mutex<Option<(escape_harness::harness::TurnControl, Interrupter)>>);
+    impl EventSink for StopAtStart {
+        fn publish(&self, event: &Event) {
+            if event.kind == "kernel.started" {
+                let guard = self.0.lock().unwrap();
+                let (control, interrupter) = guard.as_ref().unwrap();
+                control.stop("stopped during kernel startup");
+                assert!(!interrupter.interrupt(), "no cell has been dispatched yet");
+            }
+        }
+    }
+
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repository = repo(dir.path());
+    let sink = Arc::new(StopAtStart(Mutex::new(None)));
+    let harness = Harness::open(
+        HarnessConfig::new(dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        sink.clone(),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task(&repository, "stop-start", "HEAD")
+        .unwrap();
+    *sink.0.lock().unwrap() = Some((task.turn_control(), task.interrupter()));
+    let mut engine = ScriptedEngine::from_cells(&[
+        "open('must-not-run', 'w').write('x')\nimport time\ntime.sleep(60)",
+    ]);
+    let started = Instant::now();
+    let error = harness
+        .run_turn(&mut task, "stop", &mut engine)
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("interrupted"));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!task.worktree.path.join("must-not-run").exists());
+    harness.close_task(task).unwrap();
+}
+
+#[test]
+fn a_stopped_silent_cell_ends_even_if_the_interrupt_frame_was_missed() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repository = repo(dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(dir.path().join("data")),
+        Arc::new(escape_harness::permissions::StaticApprover(Decision::Allow)),
+        Arc::new(escape_harness::harness::NullSink),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task(&repository, "stop-silent", "HEAD")
+        .unwrap();
+    let started_file = task.worktree.path.join("started");
+    let control = task.turn_control();
+    let stopper = std::thread::spawn(move || {
+        eventually("silent cell started", || started_file.exists());
+        // Simulate an interrupt sent before the active execution ID was visible.
+        control.stop("stop silent cell");
+    });
+    let mut engine = ScriptedEngine::from_cells(&[
+        "open('started', 'w').write('x')\nimport time\ntime.sleep(60)",
+    ]);
+    let started = Instant::now();
+    let error = harness
+        .run_turn(&mut task, "stop", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert_eq!(error.reason(), Some("interrupted"));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    harness.close_task(task).unwrap();
+}
+
+#[test]
 fn a_task_stopped_before_its_turn_runs_nothing_of_it() {
     let Some(at) = setup() else { return };
     let mut task = coordinator(&at, "coord-b");
@@ -982,5 +1155,141 @@ fn a_task_stopped_before_its_turn_runs_nothing_of_it() {
         kinds(&at.harness, "coord-b", "turn.failed")[0]["reason"],
         "interrupted"
     );
+    at.harness.close_task(task).unwrap();
+}
+
+/// DEV-ESC-115: `result` masks the worker's own secret values whether it is named by its
+/// task or by its plan node, and still once its task is closed (no longer open here);
+/// the masking taints the coordinator.
+#[test]
+fn result_masks_the_worker_secrets_by_node_and_task_even_once_closed() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "mask-1");
+    let token = "npmXq7Lr2Vb9Tz4Kw8Mp3Hd6Ns1Jf5";
+    // Its secret file, then the same value copied into an ordinary file of its diff.
+    let cells = format!(
+        "open('.npmrc', 'w').write('_authToken={token}\\n')|open('config.txt', 'w').write('token = {token}\\n')"
+    );
+    let plan = json!({ "tasks": [{ "id": "api", "title": "API", "prompt": cells }] });
+    let mut engine = ScriptedEngine::new(vec![
+        tool("plan", "plan_tasks", plan),
+        tool("wait", "wait", json!({ "tasks": ["api"], "timeout": 60 })),
+        tool("by-node", "result", json!({ "task": "api" })),
+        tool("by-task", "result", json!({ "task": "mask-1-w1" })),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Planifie", &mut engine)
+        .unwrap();
+    for id in ["by-node", "by-task", "wait"] {
+        let read = answer(&at.harness, "mask-1", id);
+        assert!(!read.contains(token), "{id}: {read}");
+    }
+    let read = answer(&at.harness, "mask-1", "by-node");
+    assert!(read.contains("config.txt"), "the diff is there: {read}");
+    assert_eq!(read, answer(&at.harness, "mask-1", "by-task"));
+    let masked = |harness: &Harness| {
+        kinds(harness, "mask-1", "task.tainted")
+            .iter()
+            .any(|e| e.to_string().contains("\"kind\":\"masked\""))
+    };
+    assert!(
+        masked(&at.harness),
+        "the coordinator is tainted by the masking"
+    );
+
+    // Closed: its values are no longer in memory, they are read from its folder.
+    at.workers.stop("mask-1-w1");
+    eventually("the worker closed", || {
+        at.workers.state("mask-1-w1") == WorkerState::Closed
+    });
+    let mut engine = ScriptedEngine::new(vec![tool("closed", "result", json!({ "task": "api" }))]);
+    at.harness
+        .run_turn(&mut task, "Relis", &mut engine)
+        .unwrap();
+    let read = answer(&at.harness, "mask-1", "closed");
+    assert!(
+        read.contains("config.txt") && !read.contains(token),
+        "{read}"
+    );
+    at.harness.close_task(task).unwrap();
+}
+
+/// DEV-ESC-118: the app stopped between the creation of a worker's task and its
+/// `worker.spawned`. The next `spawn_task` finds it again (journaled, not started again)
+/// and starts its own worker on the next free id; a worktree left without any journal
+/// is stepped over, never reused.
+#[test]
+fn a_worker_created_before_a_crash_is_found_again_and_its_id_never_reused() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "orph");
+    let spawn = |id: &str, file: &str| {
+        tool(
+            id,
+            "spawn_task",
+            json!({ "title": file, "prompt": write(file, "x\n") }),
+        )
+    };
+    let mut engine = ScriptedEngine::new(vec![
+        spawn("s1", "a.txt"),
+        tool("w1", "wait", json!({ "timeout": 60 })),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Lance", &mut engine)
+        .unwrap();
+    let spawned_seq: i64 = at
+        .harness
+        .journal()
+        .task_events("orph")
+        .unwrap()
+        .iter()
+        .find(|e| e.kind == "worker.spawned")
+        .unwrap()
+        .seq;
+    // The crash: `worker.spawned` never reached the disk.
+    {
+        let db = rusqlite::Connection::open(at.data.join("journal.sqlite3")).unwrap();
+        db.execute("DELETE FROM events_fts WHERE rowid = ?1", [spawned_seq])
+            .unwrap();
+        db.execute("DELETE FROM events WHERE seq = ?1", [spawned_seq])
+            .unwrap();
+    }
+    assert!(at.harness.workers_of("orph").unwrap().is_empty());
+
+    let mut engine = ScriptedEngine::new(vec![
+        spawn("s2", "b.txt"),
+        tool("w2", "wait", json!({ "timeout": 60 })),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Relance", &mut engine)
+        .unwrap();
+    let said = answer(&at.harness, "orph", "s2");
+    assert!(said.starts_with("Worker orph-w2 started"), "{said}");
+    assert!(
+        said.contains("Found again after a stop of the app, not started again: orph-w1"),
+        "{said}"
+    );
+    let waited = answer(&at.harness, "orph", "w2");
+    assert!(
+        waited.contains("orph-w1") && waited.contains("orph-w2"),
+        "{waited}"
+    );
+    let spawned = kinds(&at.harness, "orph", "worker.spawned");
+    assert_eq!(spawned.len(), 2);
+    assert_eq!(spawned[0]["task"], "orph-w1");
+    assert_eq!(spawned[0]["recovered"], true);
+    assert_eq!(
+        at.workers.started.lock().unwrap().len(),
+        2,
+        "w1 never started twice"
+    );
+
+    // A creation cut before its `task.created`: only its folder exists.
+    std::fs::create_dir_all(at.data.join("worktrees").join("orph-w3")).unwrap();
+    let mut engine = ScriptedEngine::new(vec![spawn("s3", "c.txt")]);
+    at.harness
+        .run_turn(&mut task, "Encore", &mut engine)
+        .unwrap();
+    let said = answer(&at.harness, "orph", "s3");
+    assert!(said.starts_with("Worker orph-w4 started"), "{said}");
     at.harness.close_task(task).unwrap();
 }

@@ -41,6 +41,8 @@ pub struct ReviewConfig {
     pub reviewer: Reviewer,
     pub instructions: String,
     pub max_corrections: u8,
+    /// Kernel cells of one review (default 24). With 8, on Terminal-Bench (21/11/2026) most
+    /// reviewers were stopped before running the work and approved it from reading alone.
     pub max_cells: u8,
     /// None preserves separately declared checks; Some([]) explicitly clears them.
     pub checks: Option<Vec<VerificationCheck>>,
@@ -53,7 +55,7 @@ impl Default for ReviewConfig {
             reviewer: Reviewer::Inherit,
             instructions: String::new(),
             max_corrections: 2,
-            max_cells: 8,
+            max_cells: 24,
             checks: None,
         }
     }

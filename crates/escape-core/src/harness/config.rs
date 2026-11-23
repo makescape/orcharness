@@ -26,6 +26,8 @@ pub enum HarnessError {
     Toolchain(String),
     #[error("le moteur a dépassé {0} appels d'outil dans un tour")]
     StepLimit(usize),
+    #[error("Le modèle a terminé sans envoyer sa réponse finale avec escape.say().")]
+    MissingFinalMessage,
     #[error("budget épuisé : {0}")]
     Budget(String),
     #[error("{0}")]
@@ -44,8 +46,20 @@ pub enum HarnessError {
     HoldsTaskRepository(std::path::PathBuf),
     #[error("tâche non rouverte : {0}")]
     Reopen(String),
+    /// The project's folder, or the worktree of the task, deleted or moved
+    /// since the task began: said as such, never as git's « cannot change to ».
+    #[error("{} : la session ne peut plus continuer, ses messages restent lisibles", super::placement::missing(.0))]
+    FolderGone(std::path::PathBuf),
     #[error("changements non appliqués : {0}")]
     Apply(String),
+    #[error("plan : {0}")]
+    Plan(String),
+    #[error("messagerie : {0}")]
+    Mail(String),
+    #[error("objectif : {0}")]
+    Goal(String),
+    #[error("mail_place_timeout : aucune place du moteur {0} reprise avant le délai ; le tour est arrêté")]
+    MailPlaceTimeout(String),
     #[error("publication refusée : {0}")]
     Publish(String),
     #[error("le tour {0} de cette tâche n'est pas fini (ou escape s'est arrêté pendant ce tour : rouvre la session d'abord) : rien n'est fait pendant un tour")]
@@ -64,6 +78,10 @@ pub enum HarnessError {
     Trust(String),
     #[error("serveurs MCP : {0}")]
     Mcp(String),
+    #[error("système d’orchestration : {0}")]
+    System(String),
+    #[error("remarque de revue : {0}")]
+    ReviewRemark(String),
     #[error("environnement Python du kernel : {0}")]
     PythonEnv(String),
     #[error(transparent)]
@@ -133,6 +151,7 @@ impl HarnessError {
     pub fn reason(&self) -> Option<&'static str> {
         match self {
             Self::Budget(_) => Some("budget"),
+            Self::MissingFinalMessage => Some("missing_final_message"),
             Self::Queued(_) | Self::Stopped(_) => Some("interrupted"),
             _ => None,
         }

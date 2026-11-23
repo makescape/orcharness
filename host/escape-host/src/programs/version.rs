@@ -5,20 +5,20 @@
 //! The program runs with none of the engines' variables, and with a home, temporary and
 //! XDG folders of escape's own: reading a version never writes in the user's folders.
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Longest wait for `--version`.
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// A version line is short: the rest is not read.
-const MAX_OUTPUT: u64 = 64 * 1024;
+const MAX_OUTPUT: usize = 64 * 1024;
 
 type Key = (PathBuf, u64, Option<SystemTime>);
 
-static VERSIONS: LazyLock<Mutex<HashMap<Key, Option<String>>>> = LazyLock::new(Mutex::default);
+type CachedVersion = (Instant, Option<String>);
+static VERSIONS: LazyLock<Mutex<HashMap<Key, CachedVersion>>> = LazyLock::new(Mutex::default);
 
 /// The file a program is, and what says it changed.
 fn key(program: &Path) -> Option<Key> {
@@ -31,19 +31,34 @@ fn key(program: &Path) -> Option<Key> {
 /// The version `program` prints; `Ok(None)` when it prints none. `scratch` is a private
 /// folder of escape's, its home for the call.
 pub fn read(program: &Path, scratch: &Path) -> Result<Option<String>, String> {
+    read_version(program, scratch, false)
+}
+
+pub(super) fn read_version(
+    program: &Path,
+    scratch: &Path,
+    fresh: bool,
+) -> Result<Option<String>, String> {
+    let started = Instant::now();
     let key = key(program);
-    if let Some(key) = &key {
-        let known = VERSIONS.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(version) = known.get(key) {
-            return Ok(version.clone());
+    if !fresh {
+        if let Some(key) = &key {
+            let known = VERSIONS.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, Some(version))) = known.get(key) {
+                return Ok(Some(version.clone()));
+            }
         }
     }
-    let version = run(program, scratch).map(|printed| parse(&printed))?;
+    let version = run(program, scratch).map(|printed| parse(&printed));
     if let Some(key) = key {
         let mut known = VERSIONS.lock().unwrap_or_else(|p| p.into_inner());
-        known.insert(key, version.clone());
+        let value = version.as_ref().ok().and_then(|version| version.clone());
+        let entry = known.entry(key).or_insert_with(|| (started, value.clone()));
+        if started > entry.0 {
+            *entry = (started, value);
+        }
     }
-    Ok(version)
+    version
 }
 
 fn run(program: &Path, scratch: &Path) -> Result<String, String> {
@@ -51,12 +66,7 @@ fn run(program: &Path, scratch: &Path) -> Result<String, String> {
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     escape_platform::restrict_dir(scratch).map_err(|e| e.to_string())?;
     let mut command = Command::new(program);
-    command
-        .arg("--version")
-        .current_dir(&home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.arg("--version").current_dir(&home);
     for (name, _) in std::env::vars_os() {
         if escape_kernel::is_engine_variable(&name) {
             command.env_remove(name);
@@ -74,39 +84,22 @@ fn run(program: &Path, scratch: &Path) -> Result<String, String> {
     ] {
         command.env(name, &home);
     }
-    let mut child = command
-        .spawn()
+    let ran = crate::maintenance::process::run(command, TIMEOUT, MAX_OUTPUT)
         .map_err(|e| format!("{} ne démarre pas : {e}", program.display()))?;
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = (&mut stdout).take(MAX_OUTPUT).read_to_end(&mut bytes);
-        bytes
-    });
-    let deadline = Instant::now() + TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "{} --version : sans réponse après {} s",
-                program.display(),
-                TIMEOUT.as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let Some(status) = ran.status else {
+        return Err(format!(
+            "{} --version : sans réponse après {} s",
+            program.display(),
+            TIMEOUT.as_secs()
+        ));
     };
-    let printed = reader.join().unwrap_or_default();
     if !status.success() {
         return Err(format!(
             "{} --version a échoué ({status})",
             program.display()
         ));
     }
-    Ok(String::from_utf8_lossy(&printed).into_owned())
+    Ok(ran.stdout.text())
 }
 
 /// The first word that reads as a version: `codex-cli 0.164.0`, `2.1.319 (Claude Code)`,
@@ -172,6 +165,31 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_fresh_read_updates_the_version_of_an_unchanged_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        let payload = dir.path().join("version");
+        let program = fake(
+            dir.path(),
+            "launcher",
+            &format!("cat '{}'", payload.display()),
+        );
+        std::fs::write(&payload, "1.2.3").unwrap();
+        assert_eq!(read(&program, &scratch).unwrap().as_deref(), Some("1.2.3"));
+        std::fs::write(&payload, "1.2.4").unwrap();
+        assert_eq!(read(&program, &scratch).unwrap().as_deref(), Some("1.2.3"));
+        assert_eq!(
+            read_version(&program, &scratch, true).unwrap().as_deref(),
+            Some("1.2.4")
+        );
+        assert_eq!(read(&program, &scratch).unwrap().as_deref(), Some("1.2.4"));
+        std::fs::remove_file(&payload).unwrap();
+        assert!(read_version(&program, &scratch, true).is_err());
+        assert!(read(&program, &scratch).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn the_program_runs_in_escapes_folders() {
         let dir = tempfile::tempdir().unwrap();
         let scratch = dir.path().join("scratch");
@@ -211,5 +229,20 @@ pub(crate) mod tests {
         // Fixed in place: read again, the failure was not kept.
         fake(dir.path(), "panne", "echo 1.0.1");
         assert_eq!(read(&failing, &scratch).unwrap().as_deref(), Some("1.0.1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_descendant_holding_stdout_does_not_hang_the_version_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake(dir.path(), "launcher", "sleep 30 & echo 1.2.3");
+        let started = Instant::now();
+        assert_eq!(
+            read(&program, &dir.path().join("scratch"))
+                .unwrap()
+                .as_deref(),
+            Some("1.2.3")
+        );
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 }

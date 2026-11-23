@@ -169,6 +169,60 @@ fn with_the_flag_off_a_rebase_is_refused_and_nothing_is_journaled() {
 }
 
 #[test]
+fn interrupted_application_blocks_rebase_and_restore_until_reconciled() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = project(dir.path());
+    let harness = open(dir.path(), true);
+    let mut task = started(&harness, &repo, "pending-1");
+    let from = task.worktree.base.clone();
+    let to = git(&repo, &["rev-parse", &task.worktree.checkpoint_ref]);
+    let images = escape_git::prepare_apply(&repo, &from, &to).unwrap();
+    harness
+        .record(
+            "pending-1",
+            None,
+            "task.apply_intent",
+            json!({"from":from,"to":to,"images":images}),
+        )
+        .unwrap();
+    commit(&repo, &[("b.txt", Some(b"moved\n"))]);
+    let worktree = task.worktree.path.clone();
+    let before = read(&worktree.join("a.txt"));
+    let checkpoint = git(&repo, &["rev-parse", &task.worktree.checkpoint_ref]);
+    assert!(harness
+        .rebase_checkpoint(&mut task, false)
+        .unwrap_err()
+        .to_string()
+        .contains("application interrompue"));
+    assert!(harness
+        .restore_checkpoint(&mut task, "base")
+        .unwrap_err()
+        .to_string()
+        .contains("application interrompue"));
+    assert_eq!(read(&worktree.join("a.txt")), before);
+    assert_eq!(
+        git(&repo, &["rev-parse", &task.worktree.checkpoint_ref]),
+        checkpoint
+    );
+    harness.close_task(task).unwrap();
+    assert!(harness
+        .rebase_task("pending-1", false)
+        .unwrap_err()
+        .to_string()
+        .contains("application interrompue"));
+    assert!(harness
+        .restore_task("pending-1", "base")
+        .unwrap_err()
+        .to_string()
+        .contains("application interrompue"));
+    assert!(kinds(&harness, "pending-1", "task.rebased").is_empty());
+    assert!(kinds(&harness, "pending-1", "checkpoint.restored").is_empty());
+}
+
+#[test]
 fn a_rebase_is_refused_during_a_turn() {
     if !ready() {
         return;

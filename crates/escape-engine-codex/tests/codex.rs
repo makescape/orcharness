@@ -618,3 +618,99 @@ fn without_a_model_catalog_app_server_is_never_started() {
         fake.log()
     );
 }
+
+#[test]
+fn a_waiting_turn_rechecks_the_stop_guard() {
+    use escape_core::engine::{Engine, EngineError};
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "hang")]) else {
+        return;
+    };
+    let Ok(mut engine) = CodexEngine::connect(fake.config.clone(), Duration::from_secs(8)) else {
+        escape_sandbox::testing::skip("isolated Codex app-server unavailable");
+        return;
+    };
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Run until stopped").unwrap();
+    let mut checks = 0;
+    let mut guard = || {
+        checks += 1;
+        if checks >= 4 {
+            Err(EngineError("shared limit reached".into()))
+        } else {
+            Ok(())
+        }
+    };
+    let error = loop {
+        match engine.next_guarded(None, &mut guard) {
+            Ok(escape_core::engine::EngineStep::Event { .. }) => continue,
+            result => break result,
+        }
+    };
+    assert!(matches!(error, Err(ref e) if e.0 == "shared limit reached"));
+    engine.stop_with_usage("shared limit reached");
+    fake.received("turn/interrupt");
+}
+
+#[test]
+fn repeated_cumulative_usage_is_not_charged_again_during_interruption() {
+    use escape_core::engine::{Engine, EngineStep};
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "settle-cumulative")])
+    else {
+        return;
+    };
+    let Ok(mut engine) = CodexEngine::connect(fake.config.clone(), Duration::from_secs(5)) else {
+        escape_sandbox::testing::skip("isolated Codex app-server unavailable");
+        return;
+    };
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Count once").unwrap();
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Usage(usage) => {
+                assert_eq!(usage[0].total(), 15);
+                break;
+            }
+            EngineStep::Event { .. } => {}
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+    let stopped = engine.stop_with_usage("budget");
+    assert!(stopped.complete);
+    assert_eq!(stopped.report[0].total(), 25);
+}
+
+#[test]
+fn stopping_drains_only_this_turns_usage_and_requires_a_completed_provider_turn() {
+    use escape_core::engine::Engine;
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (mode, complete) in [("settle-completed", true), ("settle-interrupted", false)] {
+        let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", mode)]) else {
+            return;
+        };
+        let Ok(mut engine) = CodexEngine::connect(fake.config.clone(), Duration::from_secs(5))
+        else {
+            escape_sandbox::testing::skip("isolated Codex app-server unavailable");
+            return;
+        };
+        engine.set_cwd(fake.dir.path().to_path_buf());
+        engine.start_turn("Run until stopped").unwrap();
+        let receipt = engine.stop_with_usage("budget");
+        assert_eq!(receipt.complete, complete);
+        assert_eq!(receipt.report.len(), 1);
+        assert_eq!(receipt.report[0].input, 12);
+        assert_eq!(receipt.report[0].output, 3);
+        assert!(engine.stop_with_usage("retry").report.is_empty());
+        fake.received("turn/interrupt");
+    }
+}

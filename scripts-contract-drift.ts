@@ -12,11 +12,12 @@ const engines: Record<Engine, { name: string, source: string, constant: string }
   claude: { name: 'Claude Code', source: 'crates/escape-engine-claude/src/lib.rs', constant: 'CLAUDE_VERSION' },
   opencode: { name: 'OpenCode', source: 'crates/escape-engine-acp/src/opencode.rs', constant: 'OPENCODE_VERSION' },
 }
-const [command, engine] = process.argv.slice(2) as [string, Engine]
-if (!(engine in engines) || !['resolve', 'report'].includes(command)) {
-  throw new Error('usage: bun scripts-contract-drift.ts <resolve|report> <codex|claude|opencode>')
-}
 const semver = /^(\d+)\.(\d+)\.(\d+)$/
+const [command, engine, candidate = ''] = process.argv.slice(2) as [string, Engine, string?]
+if (!Object.hasOwn(engines, engine) || !['resolve', 'report'].includes(command) ||
+  (candidate && (command !== 'resolve' || !semver.test(candidate)))) {
+  throw new Error('usage: bun scripts-contract-drift.ts <resolve|report> <codex|claude|opencode> [x.y.z for resolve]')
+}
 
 async function pinned(): Promise<string> {
   const { source, constant } = engines[engine]
@@ -47,11 +48,12 @@ type Latest = { version: string, released: string, url: string, sha256: string }
 
 // Codex and OpenCode: the GitHub release the archive comes from (as contracts.yml and
 // harness.yml download the pinned one), its date, and GitHub's sha256 of the asset.
-async function github(repo: string, tag: RegExp, asset: (version: string) => string): Promise<Latest> {
-  const release = JSON.parse(await get(`https://api.github.com/repos/${repo}/releases/latest`, 'application/vnd.github+json'))
+async function github(repo: string, tag: RegExp, prefix: string, asset: string): Promise<Latest> {
+  const endpoint = candidate ? `tags/${prefix}${candidate}` : 'latest'
+  const release = JSON.parse(await get(`https://api.github.com/repos/${repo}/releases/${endpoint}`, 'application/vnd.github+json'))
   const version = String(release.tag_name).match(tag)?.[1]
-  if (!version) throw new Error(`${repo}: unexpected latest tag '${release.tag_name}'`)
-  const name = asset(version)
+  if (!version || (candidate && version !== candidate)) throw new Error(`${repo}: unexpected release tag '${release.tag_name}'`)
+  const name = asset
   const found = (release.assets as { name: string, browser_download_url: string, digest?: string }[]).find((a) => a.name === name)
   if (!found) throw new Error(`${repo} ${release.tag_name}: no asset ${name}`)
   // No pinned checksum exists for an unvalidated version: GitHub's digest is the only one.
@@ -60,18 +62,18 @@ async function github(repo: string, tag: RegExp, asset: (version: string) => str
   return { version, released: String(release.published_at ?? ''), url: found.browser_download_url, sha256 }
 }
 
-async function latest(): Promise<Latest> {
+async function releaseToTest(): Promise<Latest> {
   const arm = process.arch === 'arm64'
   if (!arm && process.arch !== 'x64') throw new Error(`unsupported runner architecture: ${process.arch}`)
   switch (engine) {
     case 'codex':
-      return github('openai/codex', /^rust-v(\d+\.\d+\.\d+)$/, () => `codex-package-${arm ? 'aarch64' : 'x86_64'}-apple-darwin.tar.gz`)
+      return github('openai/codex', /^rust-v(\d+\.\d+\.\d+)$/, 'rust-v', `codex-package-${arm ? 'aarch64' : 'x86_64'}-apple-darwin.tar.gz`)
     case 'opencode':
-      return github('anomalyco/opencode', /^v(\d+\.\d+\.\d+)$/, () => `opencode-darwin-${arm ? 'arm64' : 'x64'}.zip`)
+      return github('anomalyco/opencode', /^v(\d+\.\d+\.\d+)$/, 'v', `opencode-darwin-${arm ? 'arm64' : 'x64'}.zip`)
     case 'claude': {
       // The channel the official installer and escape-host's maintenance read; the
       // installer verifies its own checksums. The date comes from the npm registry.
-      const version = (await get('https://downloads.claude.ai/claude-code-releases/latest', 'text/plain')).trim()
+      const version = candidate || (await get('https://downloads.claude.ai/claude-code-releases/latest', 'text/plain')).trim()
       if (!semver.test(version)) throw new Error(`Claude Code latest channel: unexpected '${version.slice(0, 40)}'`)
       let released = ''
       try {
@@ -104,10 +106,10 @@ function age(released: string): string {
 
 if (command === 'resolve') {
   const pin = await pinned()
-  const last = await latest()
+  const last = await releaseToTest()
   const order = compare(last.version, pin)
-  console.info(`${engines[engine].name}: pinned ${pin}, latest ${last.version}, ${age(last.released)}`)
-  await output({ pinned: pin, latest: last.version, released: last.released, url: last.url, sha256: last.sha256, run: String(order > 0) })
+  console.info(`${engines[engine].name}: pinned ${pin}, candidate ${last.version}, ${age(last.released)}`)
+  await output({ pinned: pin, latest: last.version, released: last.released, url: last.url, sha256: last.sha256, run: String(!!candidate || order > 0) })
 } else {
   // Everything comes from the workflow's step outputs and outcomes, any of which may be
   // empty when an earlier step failed: say which, never report a pass that did not run.
@@ -124,7 +126,7 @@ if (command === 'resolve') {
     if (test) failed.push(`${binary} : ${test[1]}`)
   }
   let verdict: string
-  if (env('RESOLVE') !== 'success') verdict = '**Inconnu** : la dernière version publiée n’a pas pu être lue (voir le journal de l’étape).'
+  if (env('RESOLVE') !== 'success') verdict = '**Inconnu** : la version à tester n’a pas pu être résolue (voir le journal de l’étape).'
   else if (env('RUN') !== 'true') {
     verdict = compare(last, pin) === 0
       ? 'À jour : la dernière version publiée est la version épinglée, contrat non relancé.'
@@ -140,7 +142,7 @@ if (command === 'resolve') {
   const lines = [
     `### Dérive du contrat ${name}`,
     '',
-    '| Épinglée | Dernière publiée | Publication |',
+    '| Épinglée | Version testée si le contrat a tourné | Publication |',
     '| --- | --- | --- |',
     `| ${pin || '?'} | ${last || '?'} | ${last ? age(released) : '?'} |`,
     '',

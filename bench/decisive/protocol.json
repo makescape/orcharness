@@ -1,7 +1,7 @@
 {
   "format": "escape-decisive/1",
-  "version": 2,
-  "registered": "2026-11-12",
+  "version": 4,
+  "registered": "2026-11-15",
   "seed": 20261112,
   "repeat": 5,
   "versions": {
@@ -18,6 +18,7 @@
     "tbench": {
       "dataset": "terminal-bench/terminal-bench@4.0.0",
       "taskPrefix": "terminal-bench",
+      "claudeEffort": "max",
       "tasksEnv": "TB_TASKS",
       "selection": "all-without-gpu",
       "expectedTasks": 63,
@@ -25,7 +26,7 @@
     },
     "modif": {
       "dataset": "swe-bench/swe-bench-verified",
-      "datasetVersion": null,
+      "datasetVersion": "sha256:b934b0cc3dc800fe945eaf9f1623329db97ee3133c706d20644524c7759fb341",
       "taskPrefix": "swe-bench",
       "tasksEnv": "MODIF_TASKS",
       "selection": "seeded-sample",
@@ -42,17 +43,19 @@
     { "id": "claude-escape", "provider": "claude", "harness": "escape", "runner": "wave-claude", "corpora": ["tbench", "modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
     { "id": "codex-escape-ctx", "provider": "codex", "harness": "escape", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=off"], "corpora": ["modif"] },
     { "id": "codex-escape-review", "provider": "codex", "harness": "escape", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=on"], "review": "always", "corpora": ["modif"] },
-    { "id": "claude-escape-ctx", "provider": "claude", "harness": "escape", "runner": "wave-claude", "flags": ["search.grep", "claude.sdk=on", "runtime.context=on", "runtime.verify=off"], "corpora": ["modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms", "blocked": "G4" },
-    { "id": "claude-escape-review", "provider": "claude", "harness": "escape", "runner": "wave-claude", "flags": ["search.grep", "claude.sdk=on", "runtime.context=on", "runtime.verify=on"], "review": "always", "corpora": ["modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms", "blocked": "G4" },
-    { "id": "codex-escape-workers", "provider": "codex", "harness": "escape", "runner": "usecase", "flags": ["runtime.context=on", "runtime.verify=off"], "workers": true, "corpora": ["modif"], "blocked": "G5" },
-    { "id": "claude-escape-workers", "provider": "claude", "harness": "escape", "runner": "usecase", "flags": ["claude.sdk=on", "runtime.context=on", "runtime.verify=off"], "workers": true, "corpora": ["modif"], "blocked": "G5" }
+    { "id": "claude-escape-ctx", "provider": "claude", "harness": "escape", "runner": "wave-claude", "flags": ["search.grep", "claude.sdk=on", "runtime.context=on", "runtime.verify=off"], "corpora": ["modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
+    { "id": "claude-escape-review", "provider": "claude", "harness": "escape", "runner": "wave-claude", "flags": ["search.grep", "claude.sdk=on", "runtime.context=on", "runtime.verify=on"], "review": "always", "corpora": ["modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
+    { "id": "codex-escape-workers-control", "provider": "codex", "harness": "escape", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=off"], "worktree": true, "corpora": ["modif"] },
+    { "id": "codex-escape-workers", "provider": "codex", "harness": "escape", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=off"], "worktree": true, "workers": true, "corpora": ["modif"] },
+    { "id": "claude-escape-workers", "provider": "claude", "harness": "escape", "runner": "usecase", "flags": ["claude.sdk=on", "runtime.context=on", "runtime.verify=off"], "workers": true, "corpora": ["modif"], "blocked": "G6" }
   ],
   "gaps": {
     "G1": "Claude on Harbor: lifted in tooling, unverified on Linux and Harbor. tbench/escape_agent.py runs claude@escape (--ak engine=claude) and tbench/temoin-claude.sh runs Harbor's claude-code agent, both installing the recorded Claude Code version and authenticating with one credential kind from the operator's environment, recorded per campaign (versions.json, claudeAuth): api-key (ANTHROPIC_API_KEY, billed per token) or oauth (CLAUDE_CODE_OAUTH_TOKEN made by the operator with claude setup-token, his subscription; costs are API equivalents; bench-only exception, BENCH.md). Without either the Claude arms are unavailable",
     "G2": "Lifted in tooling (protocol version 2), never run: under ESCAPE_SANDBOX=container the tbench binary confines an auxiliary session's read-only kernel with Landlock ABI >= 6, seccomp and dropped capabilities, without namespaces (Docker's default seccomp profile), or refuses the session (README, G2). The H3 review and context arms run on Harbor through wave.sh; the review arm pre-registers trigger always, and a trial whose verified candidate had no reviewer session is invalid",
-    "G3": "Lifted: escape-harness run|usecase|bench --workers (src/bin/escape-harness/workers.rs); the workers arms stay blocked by G5 (no worktree under run --in-place)",
-    "G4": "Claude review and context arms on Harbor: claude.sdk=on needs the Claude Agent SDK bridge (escape-claude-sdk) in the task container, which tbench/escape_agent.py does not install. Blocked",
-    "G5": "Workers arms: Harbor runs escape with run --in-place, which has no worktree to give a worker (Task::can_run_workers), and the usecase runner has no SWE-bench converter. Blocked"
+    "G3": "Lifted: escape-harness run|usecase|bench --workers (src/bin/escape-harness/workers.rs)",
+    "G4": "Lifted (protocol version 4): with claude.sdk=on, tbench/escape_agent.py installs the Claude Agent SDK bridge (escape-claude-sdk, built for the image's libc) next to escape-harness in the task container and checks it starts. Run outside the campaign on Terminal-Bench 4.0 (20-21/11/2026), never in it",
+    "G6": "Claude workers: the H3 workers contrast needs the matched worktree runner (G5), which only the Codex wave runner has; the Claude arm runs through usecase without one. Blocked",
+    "G5": "Codex workers: both sides run with worktrees and the Linux harness sandbox. The Harbor agent transfers the coordinator checkpoint to the original checkout for grading. An unconfirmed transfer is invalid."
   },
   "contrasts": {
     "H1": [
@@ -62,7 +65,7 @@
     "H3": [
       { "component": "review", "provider": "codex", "treatment": "codex-escape-review", "control": "codex-escape-ctx" },
       { "component": "review", "provider": "claude", "treatment": "claude-escape-review", "control": "claude-escape-ctx" },
-      { "component": "workers", "provider": "codex", "treatment": "codex-escape-workers", "control": "codex-escape-ctx" },
+      { "component": "workers", "provider": "codex", "treatment": "codex-escape-workers", "control": "codex-escape-workers-control" },
       { "component": "workers", "provider": "claude", "treatment": "claude-escape-workers", "control": "claude-escape-ctx" }
     ]
   },

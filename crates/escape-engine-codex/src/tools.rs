@@ -28,7 +28,12 @@ pub const ALLOWED_CODE_MODE_TOOLS: &[&str] = &[
     // Workers and their plan (DEV-ESC-71, DEV-ESC-72), when the task can run them: served
     // only if announced (`Capabilities::offers`).
     "spawn_task",
+    "list_worker_projects",
+    "propose_schedule",
     "plan_tasks",
+    "send_task",
+    "ask_coordinator",
+    "answer",
     "wait",
     "result",
     // Fails with "No usable execution environment": threads get `environments: []`.
@@ -154,6 +159,35 @@ mod tests {
         assert_eq!(set.tools, ["functions.exec", "functions.wait"]);
         assert_eq!(set.code_mode, ["apply_patch", "run_code"]);
         assert_eq!(set.check(), Ok(()));
+    }
+
+    #[test]
+    fn mail_is_a_known_code_mode_tool_but_only_offered_with_its_flag() {
+        let set = ToolSet::from_item(&item(json!([functions(&[
+            "run_code",
+            "send_task",
+            "ask_coordinator",
+            "answer"
+        ])])))
+        .unwrap();
+        assert_eq!(set.check(), Ok(()));
+        for mail in [false, true] {
+            let caps = escape_core::engine::Capabilities {
+                workers: true,
+                mail,
+                ..Default::default()
+            };
+            assert_eq!(caps.offers("send_task"), mail);
+            assert_eq!(caps.offers("answer"), mail);
+            assert!(!caps.offers("ask_coordinator"));
+            let worker = escape_core::engine::Capabilities {
+                workers: false,
+                ask: true,
+                ..caps
+            };
+            assert_eq!(worker.offers("ask_coordinator"), mail);
+            assert!(!worker.offers("answer"));
+        }
     }
 
     #[test]

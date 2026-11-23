@@ -168,12 +168,23 @@ pub fn choose(
     spec: &ProgramSpec,
     data_dir: &Path,
 ) -> Choice {
+    let scratch = scratch(data_dir);
+    choose_reading(engine, name, spec, data_dir, |path| {
+        version::read(path, &scratch)
+    })
+}
+
+pub(crate) fn choose_reading(
+    engine: &'static str,
+    name: &'static str,
+    spec: &ProgramSpec,
+    data_dir: &Path,
+    read: impl Fn(&Path) -> Result<Option<String>, String>,
+) -> Choice {
     let named = std::env::var_os(spec.env)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     let manifest = compat::current(data_dir).manifest;
-    let scratch = scratch(data_dir);
-    let read = |path: &Path| version::read(path, &scratch);
     let candidates = match named {
         Some(_) => Vec::new(),
         None => spec.machine_programs(),
