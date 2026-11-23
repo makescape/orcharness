@@ -1,67 +1,73 @@
-# Execution harness
+<img src="docs/images/escape-harness.svg" alt="Escape Harness icon" width="120" height="120">
 
-Standalone Rust execution runtime for coding agents, used by the macOS desktop app in
-[makescape/makescape](https://github.com/makescape/makescape).
+# Escape Harness
 
-The runtime owns tasks, engine integration, isolated Python kernels, permissions, Git worktrees, checkpoints and the
-SQLite event journal. `escape-host` provides the machine facade and RPC dispatch; `escape-rpc` owns the transport contract.
-This workspace builds and tests without a desktop checkout or desktop lockfile.
+[![CI](https://github.com/makescape/escape-harness/actions/workflows/harness.yml/badge.svg?branch=main)](https://github.com/makescape/escape-harness/actions/workflows/harness.yml)
+[![macOS package](https://github.com/makescape/escape-harness/actions/workflows/package.yml/badge.svg?branch=main)](https://github.com/makescape/escape-harness/actions/workflows/package.yml)
 
-## Requirements
+Escape Harness is a standalone Rust runtime for coding agents. It runs tasks in isolated workspaces and records their activity. [Codescape](https://github.com/makescape/codescape) installs it as its execution backend on macOS.
 
-On macOS: stable Rust, Git and Python 3.11+. Bun is needed only for the Claude bridge and TypeScript tooling.
-The full workspace suite requires installed Claude Code and OpenCode programs; CI installs the versions declared in
-the engine crates before testing. Native stream tests use a local fake provider, with no paid model call. Other CLI
-contracts can skip unavailable programs unless `ESCAPE_CONTRACT_REQUIRED=1` is set.
+## Features
 
-## Verify
+- **Agent tasks** with engine integration, permission checks, and isolated Python kernels.
+- **Git workspaces** with dedicated worktrees and checkpoints.
+- **Session history** stored in a SQLite event journal.
+- **Client integration** through the machine host, the RPC contract, and a generated TypeScript package.
+
+## Getting started
+
+On macOS, building from source requires stable Rust, Git, and Python 3.11 or later. Use Bun for packaging, the Claude bridge, and TypeScript tooling.
+
+### Install in Codescape
+
+1. Open a successful [package build](https://github.com/makescape/escape-harness/actions/workflows/package.yml) and download the artifact for Apple Silicon. Downloading requires read access to this repository.
+2. In Codescape, open **Réglages → Extensions → Choisir un paquet…** and select the `escape-harness-*.tar.gz` from the artifact. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-escape-harness)
+
+GitHub Actions builds an archive on pushes to `develop` and `main`. To build one locally, clone the repository and run:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cd claude-sdk
-bun run check
-bun test
-bun run build
+git clone https://github.com/makescape/escape-harness.git
+cd escape-harness
+(cd claude-sdk && bun install --frozen-lockfile && bun run build)
+bun scripts-package.ts --archive
 ```
 
-The native bridge is delivered as `claude-sdk/dist/escape-claude-sdk` and `manifest.json`.
-See [bridge packaging](claude-sdk/README.md) for manifests, checksums and the runtime version handshake.
+### Install the standalone CLI
 
-## Consume
+Run these commands from the Escape Harness checkout.
 
-Rust consumers use the `escape-host`, `escape-rpc`, `escape-platform` and launcher crates as Git dependencies pinned to an
-immutable revision. Each consumer owns its Cargo.lock. Do not enable the host's `server` feature in a desktop build.
+```sh
+cargo install --path . --bin escape-harness --locked --root "$HOME/.local"
+"$HOME/.local/bin/escape-harness" --version
+```
 
-The generated TypeScript package is `packages/harness-client`. Install it with Bun from a checkout at the same revision.
-Verify it with `cargo test -p escape-rpc`; regenerate with
-`ESCAPE_WRITE_CONTRACT=1 cargo test -p escape-rpc typescript`.
+To remove the CLI, run `cargo uninstall --root "$HOME/.local" escape-harness`. The install prefix and the harness data directory are independent.
 
-The desktop's installer records the repository, package version and exact revision, installs sources in an ignored
-dependency directory, and installs the TypeScript package. Bridge artifacts can be supplied separately.
+## Development
 
-To install the standalone CLI from this checkout, use
-`cargo install --path . --bin escape-harness --locked --root <prefix>`.
-Run `<prefix>/bin/escape-harness --version` to check it. Remove the CLI with
-`cargo uninstall --root <prefix> escape-harness`. The install prefix and
-the data directory are independent.
+| Command | Purpose |
+| --- | --- |
+| `cargo fmt --all --check` | Check Rust formatting. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Lint all Rust targets. |
+| `cargo test --workspace` | Run the Rust workspace tests. |
+| `(cd claude-sdk && bun run check && bun test && bun run build)` | Type-check, test, and build the Claude bridge. |
+| `cargo test -p escape-rpc` | Verify the generated TypeScript contract. |
+| `ESCAPE_WRITE_CONTRACT=1 cargo test -p escape-rpc typescript` | Regenerate the TypeScript contract. |
 
-### Install the macOS harness in Codescape
+The full workspace suite requires the pinned Claude Code and OpenCode binaries installed by [CI](.github/workflows/harness.yml). Native stream tests use a local fake provider. CLI contract tests that allow skips fail when a required binary is missing if `ESCAPE_CONTRACT_REQUIRED=1` is set.
 
-Open a successful [Escape Harness package build](https://github.com/makescape/escape-harness/actions/workflows/package.yml)
-and download the `escape-harness-*.tar.gz` artifact for Apple Silicon. In Codescape, open
-**Réglages → Extensions → Choisir un paquet…** and select the archive as downloaded.
-The source repository is private, so GitHub requires an account with read access.
+Use an explicit data directory when inspecting a development profile. `cargo run -- status --data <directory>` shows the profile status. `cargo run -- api get "/v1/outcomes?since=24h" --data <directory>` reads recent failures from a running host.
 
-The workflow builds on pushes to `develop` and `main`. To build the same archive locally,
-run `bun run build` in `claude-sdk`, then `bun scripts-package.ts --archive` from this checkout.
+## Client integration
 
-## Structure and maintenance
+Rust clients pin `escape-host`, `escape-rpc`, `escape-platform`, and the launcher crates to an immutable Git revision and maintain their own Cargo lockfile. Desktop builds leave the host's `server` feature disabled. Install [the generated TypeScript client](packages/harness-client/README.md) with Bun from that same revision.
 
-See [architecture](docs/agents/architecture.md), [working agreements](AGENTS.md) and the topic files in `docs/agents/`.
-`cargo run -- status --data <directory>` inspects a profile; always use an explicit data directory for development.
-`cargo run -- api get "/v1/outcomes?since=24h" --data <directory>` reads recent failures from a running host.
+Codescape pins the repository, version, and revision in [`harness.lock`](https://github.com/makescape/codescape/blob/main/harness.lock). Its `make harness` target builds the pinned revision and installs the package. The native Claude bridge can also be supplied separately as `claude-sdk/dist/escape-claude-sdk` with its `manifest.json`. [Bridge packaging](claude-sdk/README.md)
 
-The CLI, host, contract and bridge are versioned here. Update a consumer by changing its pinned revision, reinstalling,
-and verifying its integration; do not edit installed dependency sources.
+## Repository layout
+
+- Core runtime, engines, kernels, containment, Git, and storage. [crates/](crates/)
+- Machine host and versioned RPC contract. [host/escape-host/](host/escape-host/) · [host/escape-rpc/](host/escape-rpc/)
+- Claude Agent SDK bridge and generated TypeScript client. [claude-sdk/](claude-sdk/) · [packages/harness-client/](packages/harness-client/)
+- Standalone CLI and integration tests. [src/](src/) · [tests/](tests/)
+- Architecture and maintenance guides. [Architecture](docs/agents/architecture.md) · [Working agreements](AGENTS.md) · [Topic guides](docs/agents/)
