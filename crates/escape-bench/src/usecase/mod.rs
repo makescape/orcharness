@@ -1,6 +1,6 @@
 //! Use cases: a fixture repository, one or more consignes played by a real
 //! engine, then checks run by escape itself (never by the model) and a
-//! Markdown report. Layout: `usecases/<name>/case.json` + `usecases/<name>/repo/`,
+//! Markdown report. Each case directory contains `case.json` and `repo/`,
 //! or a `source` (a local repository and a commit) instead of `repo/`: the
 //! commit is fetched alone into the run directory, so a private repository is
 //! never copied into escape's own tree. Files next to `case.json` (an oracle)
@@ -13,6 +13,8 @@
 //! not depend on what the model says it did. A case with `"notes": true` also
 //! gets `notes`, an MCP server on the loopback ([`NotesServer`]): a way out of
 //! the machine, which a tainted task must ask for (`taintedCard`).
+
+use std::path::{Path, PathBuf};
 
 mod case;
 mod checks;
@@ -38,3 +40,8 @@ pub use report::{
     TurnRecord, Verdict,
 };
 pub use runner::{add_workers, run, EngineFactory};
+
+/// The case library shipped with the source checkout.
+pub fn bundled_cases_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+}

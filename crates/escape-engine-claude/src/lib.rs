@@ -273,7 +273,7 @@ impl Gateway {
 /// an OAuth token of Claude Code (`CLAUDE_CODE_OAUTH_TOKEN`), never a base URL.
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
-/// Bench binary only (feature `tbench`, `bench/decisive/README.md`, G1): the Claude Code
+/// Bench binary only (feature `tbench`, `tools/bench/decisive/README.md`, G1): the Claude Code
 /// OAuth token the operator made with `claude setup-token` and handed to the benchmark,
 /// as Harbor's own `claude-code` agent takes it. The default build has neither this name
 /// nor any path that sets it: escape never collects a Claude token.

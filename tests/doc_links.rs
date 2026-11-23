@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Top-level documents that must exist and are always checked.
-const ROOT_DOCS: &[&str] = &["README.md", "BENCH.md", "AGENTS.md"];
+const ROOT_DOCS: &[&str] = &["README.md", "AGENTS.md"];
 
 #[test]
 fn relative_markdown_links_resolve() {
@@ -21,7 +21,7 @@ fn relative_markdown_links_resolve() {
             files.push(entry);
         }
     }
-    collect_named(&root.join("bench"), "README.md", &mut files);
+    collect_named(&root.join("tools/bench"), "README.md", &mut files);
     collect_named(&root.join(".claude/skills"), "SKILL.md", &mut files);
     files.retain(|file| !file.starts_with(root.join("docs/archive")));
     files.sort();

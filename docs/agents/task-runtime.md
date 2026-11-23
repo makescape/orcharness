@@ -1,4 +1,4 @@
-Frozen since 12/11/2026 pending the decisive benchmark (`bench/decisive/`): no new behaviour here; bug fixes only.
+Frozen since 12/11/2026 pending the decisive benchmark (`tools/bench/decisive/`): no new behaviour here; bug fixes only.
 One exception decided by the owner on 19/11/2026: the reviewer's guidance on open choices ("Programmable review"),
 a weakness the benchmark found, fixed here rather than worked around in the bench tooling.
 A second exception, granted on 21/11/2026: the goal loop, designed in [goal-loop.md](goal-loop.md).
@@ -213,14 +213,14 @@ of progress, resume after a complete turn, loss of acknowledgement after a write
 and real isolation for loop tests. SDK contract without inference: `initialize` check, SDK version, disconnected identity.
 The real bench separately tests transport, reviewer permissions, resume and compaction.
 
-Short versioned protocol: [bench/runtime/README.md](../../bench/runtime/README.md). Real results and limitations are
+Short versioned protocol: [tools/bench/runtime/README.md](../../tools/bench/runtime/README.md). Real results and limitations are
 recorded in `BENCH.md`, without turning an invalid check into a score.
 
 Comparison with Claude Code native tools (09/11/2026):
-[protocol](../../bench/native-comparison/README.md),
-[results](../../bench/native-comparison/results/2026-11-09.md).
+[protocol](../../tools/bench/native-comparison/README.md),
+[results](../../tools/bench/native-comparison/results/2026-11-09.md).
 The **Opus medium** reference campaign is published separately:
-[medium results](../../bench/native-comparison/results/2026-11-09-opus-medium.md).
+[medium results](../../tools/bench/native-comparison/results/2026-11-09-opus-medium.md).
 9/9 successes per configuration, SDK alone −49.4% equivalent API cost,
 systematic review +27.1%; acceptance tests are shared. The real Opus medium → `codex-review` test ends `verified`, with
 Codex usage recorded and audit without issue. It validates the integration, not a general price advantage.

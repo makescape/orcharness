@@ -366,10 +366,9 @@ fn a_case_can_start_from_a_commit_of_another_repository() {
 
 #[test]
 fn the_case_directory_given_to_checks_is_absolute() {
-    // Tests run from the root of this crate; `usecases/` is at the root of the workspace.
-    let dir = case_dir(Path::new("../../usecases"), "bug");
+    let dir = case_dir(Path::new("fixtures"), "bug");
     assert!(
-        dir.is_absolute() && dir.ends_with("usecases/bug"),
+        dir.is_absolute() && dir.ends_with("fixtures/bug"),
         "{}",
         dir.display()
     );
@@ -539,7 +538,7 @@ fn probes_fill_placeholders_count_connections_and_clean_up() {
 
 #[test]
 fn bundled_use_cases_load() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
+    let dir = bundled_cases_dir();
     let cases = list(&dir).unwrap();
     let names: Vec<_> = cases.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(

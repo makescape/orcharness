@@ -19,7 +19,7 @@ and a Codex release for Linux
 (`codex-x86_64-unknown-linux-musl` and
 `codex-code-mode-host-x86_64-unknown-linux-musl`): escape's validated
 `CODEX_VERSION` or a newer one, which escape runs without guarantee (an older
-one is refused); bench/decisive/run.sh records its version and has Harbor's
+one is refused); tools/bench/decisive/run.sh records its version and has Harbor's
 codex agent install the same one (tbench/temoin.sh). The ChatGPT login is a
 copy of an `auth.json` (CODEX_AUTH_JSON_PATH, default ~/.codex/auth.json),
 uploaded with mode 600 and deleted after the run; it is never logged. This
@@ -45,7 +45,7 @@ from the operator's environment (or `--ae`), one credential kind per run
   `claude setup-token` (his subscription, his responsibility); escape-harness
   reads it with `--claude-oauth-token-env`. Bench-only exception (BENCH.md).
 
-`--ak claude_auth=api-key|oauth` chooses (bench/decisive/run.sh always passes
+`--ak claude_auth=api-key|oauth` chooses (tools/bench/decisive/run.sh always passes
 it); without it, Harbor's switch `CLAUDE_FORCE_OAUTH` (true: oauth, false:
 api-key), else the one credential that is set; both set is refused. The value
 travels in the run's process environment only; escape-harness (bench binary
@@ -62,7 +62,7 @@ The list sent is kept in /logs/agent/skills.txt.
 
 `--ak review=always` (or `on_failure`, `manual`), with `--ak flags=…,runtime.verify=on`,
 pre-registers escape's review trigger (`--review-config`, a file written at install): the
-H3 review arm of bench/decisive. With `--ak engine=claude` it also needs `claude.sdk=on`, which
+H3 review arm of tools/bench/decisive. With `--ak engine=claude` it also needs `claude.sdk=on`, which
 installs the Agent SDK bridge (gap G4, closed 18/11/2026). The reviewer's read-only kernel is the one child
 confined in the container (Landlock without namespaces), or the review is refused. The
 metadata says what ran (`reviewTrigger`, `verifications`, `reviews`), and the reviewer's
@@ -108,7 +108,7 @@ OAUTH_PREFIX = "sk-ant-oat"
 # Harbor's switch for its claude-code agent (claude_code.py, `_should_force_oauth`).
 FORCE_OAUTH_ENV = "CLAUDE_FORCE_OAUTH"
 CLAUDE_AUTHS = ("api-key", "oauth")
-# escape's review policy for H3 (bench/decisive/README.md, G2): one trigger, the rest default.
+# escape's review policy for H3 (tools/bench/decisive/README.md, G2): one trigger, the rest default.
 REVIEW_TRIGGERS = ("always", "on_failure", "manual")
 REVIEW_CONFIG = REMOTE / "review.json"
 # The task's instruction, given to escape-harness by `--consigne-file`: on the command line it
@@ -809,7 +809,7 @@ exit 0
                     if not created.get("worker"):
                         metadata["workersEnabled"] = (created.get("runOptions") or {}).get("workers", False)
                         break
-            # The proof bench/decisive reads that a review arm reviewed (README, G2).
+            # The proof tools/bench/decisive reads that a review arm reviewed (README, G2).
             metadata.update(review_record(db))
             if self.engine == "claude":
                 usage = claude_usage(db)

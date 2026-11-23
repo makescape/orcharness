@@ -9,7 +9,7 @@
 # Claude Code installed in each container, and CLAUDE_AUTH,
 # api-key with the operator's ANTHROPIC_API_KEY or oauth with his CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`,
 # passed through by Harbor as for its claude-code agent, see tbench/escape_agent.py and tbench/temoin-claude.sh).
-# H3 arms (bench/decisive/README.md, G2): FLAGS (escape flags, comma-separated, replacing the agent's default
+# H3 arms (tools/bench/decisive/README.md, G2): FLAGS (escape flags, comma-separated, replacing the agent's default
 # `search.grep`) and REVIEW (escape's review trigger: always, on_failure, manual), passed as agent kwargs;
 # With ENGINE=claude, FLAGS naming claude.sdk=on installs the Agent SDK bridge from BIN (needed by REVIEW).
 # G5 worktree pairs set WORKTREE=on with WORKERS=off or on.

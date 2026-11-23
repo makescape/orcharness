@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 job=$1; shift
 : "${CLAUDE_VERSION:?CLAUDE_VERSION : la version de Claude Code des deux bras}"
-# One credential, never both: Claude Code would prefer the key (bench/decisive/README.md, G1). Values never printed.
+# One credential, never both: Claude Code would prefer the key (tools/bench/decisive/README.md, G1). Values never printed.
 case ${CLAUDE_AUTH:-} in
   api-key)
     : "${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY absente, demandée par CLAUDE_AUTH=api-key}"

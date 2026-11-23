@@ -1,7 +1,7 @@
 //! Engine names of the bench: `provider@harness` (`codex@escape`, `claude@natif`…),
 //! since 07/11/2026. The former names stay accepted on input (`--engine`,
 //! `--engines`, `engines` of a `case.json`), and tables written before them keep
-//! them: readers map them with the same table (`bench/scripts/estimate.ts`,
+//! them: readers map them with the same table (`tools/bench/scripts/estimate.ts`,
 //! `apps/inspector/`).
 
 /// Former name, then the name it stands for.

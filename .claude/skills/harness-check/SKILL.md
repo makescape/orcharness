@@ -14,7 +14,7 @@ commands are in `AGENTS.md`; run them from the repository root.
 | `escape-sandbox` (features `container`, `host`) or `escape-host` (feature `server`) | add `cargo check -p escape-host --features server --bin escape-server` and `cargo check --features tbench` |
 | `host/escape-rpc` (wire contract) | `cargo test -p escape-rpc`; regenerate `packages/harness-client` with `ESCAPE_WRITE_CONTRACT=1 cargo test -p escape-rpc typescript` |
 | `claude-sdk` (Claude bridge) | `cd claude-sdk && bun run check && bun test && bun run build` |
-| Documentation links (`README.md`, `BENCH.md`, `docs/agents`, `bench/**/README.md`, skills) | `cargo test --test doc_links` |
+| Documentation links (`README.md`, `AGENTS.md`, `docs/agents`, `tools/bench/**/README.md`, skills) | `cargo test --test doc_links` |
 
 One crate during development: `cargo test -p escape-git`; one test: `cargo test -p escape-core recap`.
 At the very end, run the full workspace line, never only the modified crate.

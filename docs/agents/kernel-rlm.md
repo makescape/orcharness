@@ -62,4 +62,4 @@ A task token budget is required. Queries run sequentially, at most four per turn
 
 `escape.state.save(name, value)` stages JSON data for the next successful checkpoint. `escape.state.load(name)` reads it by name. Escape saves up to 1 MiB per entry and 8 MiB per session in a private, atomically replaced file. It checks for detected secrets and refuses staging in a tainted task. Reopen lists the names available at the current checkpoint. Restore and rebase invalidate the previous state, and a fork starts with empty state. Python code, functions, imports and process handles are never deserialized.
 
-See the [corpus benchmark](../../bench/rlm/README.md) for the comparison with `run_code` alone.
+See the [corpus benchmark](../../tools/bench/rlm/README.md) for the comparison with `run_code` alone.

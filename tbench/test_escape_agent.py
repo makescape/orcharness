@@ -563,7 +563,7 @@ class ClaudeRun(unittest.TestCase):
 
 
 class ReviewArm(unittest.TestCase):
-    """The H3 review arm (bench/decisive/README.md, G2): the pre-registered trigger reaches
+    """The H3 review arm (tools/bench/decisive/README.md, G2): the pre-registered trigger reaches
     escape-harness, and the journal proves whether the reviewer ran and what it cost."""
 
     def test_the_review_policy_is_a_file_named_on_the_command_line(self):

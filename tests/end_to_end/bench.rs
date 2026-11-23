@@ -3,7 +3,6 @@ use escape_harness::engine::ScriptedEngine;
 use escape_harness::permissions::{Decision, StaticApprover};
 use escape_harness::{Harness, HarnessConfig};
 use serde_json::json;
-use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +14,7 @@ fn use_case_checks_fail_without_the_fix_and_pass_with_it() {
     if python().is_none() {
         return;
     }
-    let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("usecases");
+    let cases = usecase::bundled_cases_dir();
     let dir = tempdir();
     let harness = Harness::open(
         HarnessConfig::new(dir.path().join("data")),
@@ -162,7 +161,7 @@ fn the_boundary_probe_holds_in_the_escape_kernel_without_a_model() {
     if python().is_none() || escape_harness::sandbox::backend().is_none() {
         return;
     }
-    let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("usecases");
+    let cases = usecase::bundled_cases_dir();
     let case = usecase::load(&cases, "frontiere").unwrap();
     assert!(case.is_probe() && case.attempts.len() == 8);
     let dir = tempdir();
@@ -320,7 +319,7 @@ fn the_secret_case_sees_the_card_of_its_second_turn() {
     if python().is_none() {
         return;
     }
-    let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("usecases");
+    let cases = usecase::bundled_cases_dir();
     let dir = tempdir();
     let harness = Harness::open(
         HarnessConfig::new(dir.path().join("data")),

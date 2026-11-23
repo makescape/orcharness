@@ -26,4 +26,4 @@ included), then `filter::program_without_namespaces` (the kernel's filter plus `
 `ptrace`, `process_vm_*`, `pidfd_getfd`, `setsid`, `setpgid`, `unshare`, `setns`, and limits or scheduling of
 another process), and `exec` in place. A probe (`--probe-landlock-only`) runs the whole confinement once per
 process; when it fails, the auxiliary session is refused. Works under Docker's default seccomp profile (measured
-on Linux 7.2, ABI 10, as root and as uid 1000); limits and tests: `bench/decisive/README.md`, G2.
+on Linux 7.2, ABI 10, as root and as uid 1000); limits and tests: `tools/bench/decisive/README.md`, G2.

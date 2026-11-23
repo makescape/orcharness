@@ -13,6 +13,7 @@ use escape_harness::harness::Budget;
 use escape_harness::kernel::Cap;
 use escape_harness::mcp::ServerSpec;
 use escape_harness::permissions::Scope;
+use escape_harness::usecase::bundled_cases_dir;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -688,9 +689,7 @@ impl Options {
     }
 
     pub fn cases_dir(&self) -> PathBuf {
-        self.cases
-            .clone()
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("usecases"))
+        self.cases.clone().unwrap_or_else(bundled_cases_dir)
     }
 
     pub fn turn_timeout(&self) -> Duration {

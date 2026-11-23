@@ -239,9 +239,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -I -B bench/decisive/test_decisive.py
-          python3 -I -B bench/decisive/test_orchestration_campaign.py
-          python3 -I -B bench/decisive/test_orchestration_variants.py
+          python3 -I -B tools/bench/decisive/test_decisive.py
+          python3 -I -B tools/bench/decisive/test_orchestration_campaign.py
+          python3 -I -B tools/bench/decisive/test_orchestration_variants.py
       - name: Platform confinement tests
         env:
           ESCAPE_CONTRACT_REQUIRED: '1'

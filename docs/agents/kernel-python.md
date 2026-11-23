@@ -59,7 +59,7 @@ as before). On Windows, in `C:\escape\runtime\python-env\…`, interpreter `Scri
 Never during a turn (network, ~30 s). **Decision**: prepared in the background when the host opens, by the window
 (`Local::open`), `escaped` and `escape-server` (`HarnessHost::prepare_python_env_in_background`, not
 `HarnessHost::open`, which tests call without network), and by `escape-harness python-env prepare`, which
-`bench/scripts/repeat-maison.sh` runs before the campaign (a failure stops the campaign with 4: otherwise it would mix
+`tools/bench/scripts/repeat-maison.sh` runs before the campaign (a failure stops the campaign with 4: otherwise it would mix
 runs with and without packages). `escape-harness python-env` reports, without network, what a kernel opened now will use.
 An existing environment costs only one interpreter probe (once per process and file).
 

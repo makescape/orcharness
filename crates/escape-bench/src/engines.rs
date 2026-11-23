@@ -1,4 +1,4 @@
-//! Engines without a model, for probe cases (`usecases/frontiere`): the same
+//! Engines without a model, for probe cases (`fixtures/frontiere`): the same
 //! boundary attempts run as is by each harness, so the result says what the
 //! harness allows, not what a model chose to try or a classifier let through.
 //!

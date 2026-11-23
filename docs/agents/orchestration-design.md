@@ -223,12 +223,12 @@ paired tasks with the same model and whole-run budgets. Include simple tasks
 and tasks with independent writes or a late discovery. Score the exact final
 tree, retry spend, interventions and elapsed time. Extend the work only when
 the observed gain survives those comparisons. See the [comparison
-protocol](../../bench/decisive/orchestration-comparison.md).
+protocol](../../tools/bench/decisive/orchestration-comparison.md).
 
 ## Reproduce the first iteration
 
 ```sh
-python3 -I -B bench/decisive/test_orchestration_variants.py
+python3 -I -B tools/bench/decisive/test_orchestration_variants.py
 ESCAPE_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end plan
 ESCAPE_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end 'workers::'
 ESCAPE_CONTRACT_REQUIRED=1 cargo test --locked --bin escape-harness a_cli_plan_combines_disjoint_changes_and_blocks_a_conflicting_join

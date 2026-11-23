@@ -204,7 +204,7 @@ Options
                         de claude setup-token de l'opérateur, lu dans VAR, retiré de l'environnement,
                         donné à Claude Code comme CLAUDE_CODE_OAUTH_TOKEN, masqué (seul son nom est
                         journalisé). Exclut --claude-api-key-env
-  --cases <dossier>     Dossier des cas d'usage (défaut : harness/usecases)
+  --cases <dossier>     Dossier des cas d'usage (défaut : crates/escape-bench/fixtures)
   --engine <moteur>     Moteur de run et usecase (défaut codex@escape)
   --engines <a,b…>      bench : moteurs comparés (défaut : les quatre)
   --repeat <n>          bench : nombre de passages par cas et par moteur ; search : passages (défaut 1)

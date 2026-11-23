@@ -1,4 +1,4 @@
-The plan implementation is being hardened before the decisive benchmark (`bench/decisive/`). `wait` and `result` take a node id (`workers.md`, "Naming a worker"); a node whose worker was stopped from outside reads `interrupted`, not `failed` (`turn.failed` with `reason: interrupted`, `worker_node_state`). Automatic advancement and additive plan revision use separate experimental flags, both off by default.
+The plan implementation is being hardened before the decisive benchmark (`tools/bench/decisive/`). `wait` and `result` take a node id (`workers.md`, "Naming a worker"); a node whose worker was stopped from outside reads `interrupted`, not `failed` (`turn.failed` with `reason: interrupted`, `worker_node_state`). Automatic advancement and additive plan revision use separate experimental flags, both off by default.
 
 <!-- Moved verbatim from AGENTS.md on 2026-11-08; the short English rule lives in AGENTS.md. -->
 

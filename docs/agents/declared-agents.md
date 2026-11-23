@@ -1,4 +1,4 @@
-Frozen since 12/11/2026 pending the decisive benchmark (`bench/decisive/`): no new behaviour here; bug fixes only.
+Frozen since 12/11/2026 pending the decisive benchmark (`tools/bench/decisive/`): no new behaviour here; bug fixes only.
 
 <!-- Moved verbatim from AGENTS.md on 2026-11-08; the short English rule lives in AGENTS.md. -->
 

@@ -70,4 +70,5 @@ Codescape pins the repository, version, and revision in [`harness.lock`](https:/
 - Machine host and versioned RPC contract. [host/escape-host/](host/escape-host/) · [host/escape-rpc/](host/escape-rpc/)
 - Claude Agent SDK bridge and generated TypeScript client. [claude-sdk/](claude-sdk/) · [packages/harness-client/](packages/harness-client/)
 - Standalone CLI and integration tests. [src/](src/) · [tests/](tests/)
+- Bundled use cases, benchmark tools, and Terminal-Bench runners. [Case fixtures](crates/escape-bench/fixtures/) · [Benchmark tools](tools/bench/) · [Terminal-Bench](tbench/)
 - Architecture and maintenance guides. [Architecture](docs/agents/architecture.md) · [Working agreements](AGENTS.md) · [Topic guides](docs/agents/)

@@ -1,4 +1,4 @@
-//! The cases of `usecases/`: what a case asks for and what checks it.
+//! What a case asks for and what checks it.
 use super::names::canonical_engine;
 use escape_core::harness::HarnessError;
 use serde::Deserialize;
