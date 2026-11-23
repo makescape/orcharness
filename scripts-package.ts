@@ -1,13 +1,12 @@
 #!/usr/bin/env bun
 // Builds the harness package the Escape desktop installs (Réglages → Harness): `escaped`
 // and the Claude SDK bridge beside it, with a `harness.json` manifest that pins every file
-// by sha256. Format and launch contract: Escape's `docs/agents/harness-packages.md`.
+// by sha256. Codescape's Extensions page can install the same archive.
 //
-//   bun scripts-package.ts [--out <dir>] [--sdk <dir with escape-claude-sdk>]
+//   bun scripts-package.ts [--archive] [--out <dir>] [--sdk <dir with escape-claude-sdk>]
 //
-// Prints the package folder on its last line. The build id is baked into `escaped`
-// (`ESCAPE_BUILD_ID`) and written as the manifest's `version`: the desktop compares the
-// two to know whether the daemon that answers is this package's.
+// Prints the archive path with `--archive`, otherwise the package folder. The build id is baked
+// into `escaped` (`ESCAPE_BUILD_ID`) and written as the manifest's `version` for the desktop.
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -41,11 +40,24 @@ const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const buildId = `${version}+${revision}${dirty ? `.dirty.${stamp}` : ''}`
 
 console.error(`[package] escaped ${buildId} (${target})`)
-run(['cargo', 'build', '--release', '--locked', '-p', 'escape-host', '--bin', 'escaped'], { ESCAPE_BUILD_ID: buildId })
-const escaped = join(root, 'target', 'release', 'escaped')
+const build = run(
+  ['cargo', 'build', '--release', '--locked', '--target', target, '-p', 'escape-host', '--bin', 'escaped', '--message-format=json-render-diagnostics'],
+  { ESCAPE_BUILD_ID: buildId },
+)
+const executables = build.split('\n')
+  .filter(line => line.startsWith('{'))
+  .flatMap(line => {
+    const message = JSON.parse(line) as { reason?: string; target?: { name: string }; executable?: string }
+    return message.reason === 'compiler-artifact' && message.target?.name === 'escaped' && message.executable
+      ? [message.executable]
+      : []
+  })
+if (executables.length !== 1) throw new Error(`cargo reported ${executables.length} escaped executables, expected one`)
+const [escaped] = executables
 
 const sdkDir = resolve(option('--sdk') ?? join(root, 'claude-sdk', 'dist'))
-const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { target: string; executable: string; sha256: string; sdkVersion: string }
+const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string }
+if (sdkManifest.harnessVersion !== version) throw new Error(`le pont Claude SDK a été construit pour ${sdkManifest.harnessVersion}, pas ${version} : reconstruis-le (cd claude-sdk && bun run build)`)
 if (sdkManifest.target !== target) throw new Error(`le pont Claude SDK de ${sdkDir} vise ${sdkManifest.target}, pas ${target} : reconstruis-le (cd claude-sdk && bun run build)`)
 const sdk = join(sdkDir, sdkManifest.executable)
 if (sha256(sdk) !== sdkManifest.sha256) throw new Error(`${sdk} ne correspond pas à son manifest.json : reconstruis-le`)
@@ -84,4 +96,16 @@ if (existsSync(folder)) rmSync(folder, { recursive: true })
 renameSync(staging, folder)
 const size = Object.keys(files).reduce((total, path) => total + statSync(join(folder, path)).size, 0)
 console.error(`[package] ${(size / 1024 / 1024).toFixed(0)} Mo`)
-console.log(folder)
+if (args.includes('--archive')) {
+  const archive = `${folder}.tar.gz`
+  const temporary = `${archive}.${process.pid}.part`
+  try {
+    run(['tar', '-czf', temporary, '-C', folder, 'harness.json', 'bin'], { COPYFILE_DISABLE: '1' })
+    renameSync(temporary, archive)
+  } finally {
+    rmSync(temporary, { force: true })
+  }
+  console.log(archive)
+} else {
+  console.log(folder)
+}

@@ -35,6 +35,17 @@ pub struct TurnSummary {
     pub completion: Option<CompletionStatus>,
 }
 
+/// The project's folder and the task's worktree (the same folder for a task
+/// run in place) are still there.
+fn folders_present(task: &Task) -> Result<(), HarnessError> {
+    for folder in [&task.worktree.repo, &task.worktree.path] {
+        if !super::placement::exists(folder).map_err(HarnessError::Stopped)? {
+            return Err(HarnessError::FolderGone(folder.clone()));
+        }
+    }
+    Ok(())
+}
+
 impl Harness {
     pub fn run_turn(
         &self,
@@ -54,6 +65,8 @@ impl Harness {
         admission_id: Option<&str>,
     ) -> Result<TurnSummary, HarnessError> {
         super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;
+        // Deleted while the task stayed open: no turn starts in what is not there.
+        folders_present(task)?;
         if task.worker_project.is_some() {
             self.set_mode(task, task.mode())?;
         }

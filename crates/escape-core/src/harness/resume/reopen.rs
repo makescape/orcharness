@@ -40,6 +40,16 @@ impl Harness {
                 HarnessError::Reopen(format!("task.created sans {name} pour {task_id}"))
             })
         };
+        // The project's folder (the task's own, for a task run in place), gone
+        // since: said as such before git is asked about it.
+        let project = PathBuf::from(field(if git_dir.is_some() {
+            "worktree"
+        } else {
+            "repo"
+        })?);
+        if !crate::harness::placement::exists(&project).map_err(HarnessError::Reopen)? {
+            return Err(HarnessError::FolderGone(project));
+        }
         // Opened before this check existed, a folder may hold such a repository.
         if git_dir.is_some() {
             self.check_folder(&PathBuf::from(field("worktree")?))?;
@@ -485,6 +495,62 @@ mod tests {
         harness.close_task(task).unwrap();
         assert_eq!(std::fs::read_to_string(folder.join("c.txt")).unwrap(), "c");
         assert!(!folder.join(".git").exists());
+    }
+
+    /// The user deletes the project's folder: an open task starts no turn
+    /// there, and a closed one does not reopen, both saying what happened
+    /// rather than git's « cannot change to ». The journal stays readable.
+    #[test]
+    fn a_task_whose_folder_is_gone_says_so() {
+        if escape_sandbox::testing::backend_or_skip().is_none()
+            || escape_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            Harness::open(
+                HarnessConfig::new(dir.path().join("data")),
+                Arc::new(StaticApprover(Decision::Allow)),
+                Arc::new(NullSink),
+            )
+            .unwrap()
+        };
+        let gone = |error: HarnessError| {
+            assert!(matches!(error, HarnessError::FolderGone(_)), "{error}");
+            assert!(error.to_string().contains("n'existe plus"), "{error}");
+        };
+        let harness = open();
+
+        // In place: the folder is the task's own.
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut task = harness
+            .create_task_in_folder(&folder, "gone-folder")
+            .unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let mut engine = ScriptedEngine::from_cells(&["x = 1"]);
+        gone(
+            harness
+                .run_turn(&mut task, "First", &mut engine)
+                .unwrap_err(),
+        );
+        harness.close_task(task).unwrap();
+        gone(harness.reopen_task("gone-folder").err().unwrap());
+
+        // A worktree: its project's repository is gone, the worktree is not.
+        let repo = repo(dir.path());
+        let mut task = harness.create_task(&repo, "gone-repo", "HEAD").unwrap();
+        let mut engine = ScriptedEngine::from_cells(&["x = 1"]);
+        harness.run_turn(&mut task, "First", &mut engine).unwrap();
+        harness.close_task(task).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+        gone(harness.reopen_task("gone-repo").err().unwrap());
+        assert!(!harness
+            .journal()
+            .task_events("gone-repo")
+            .unwrap()
+            .is_empty());
     }
 
     /// The host's mapping (`providers::instance_of`), for a journal that names no instance.

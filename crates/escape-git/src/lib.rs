@@ -37,7 +37,8 @@ pub use remove::{remove_checkpoints, remove_task};
 pub use reset::reset_repository;
 pub use restore::Restored;
 pub use worktree::{
-    common_dir, current_branch, has_commit, repository_root, validate_task_id, Worktree,
+    common_dir, current_branch, has_commit, is_repository, repository_root, validate_task_id,
+    Worktree,
 };
 
 use crate::command::{command, failed, git, git_raw};

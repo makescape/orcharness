@@ -24,13 +24,52 @@ pub enum Placement {
     Folder,
 }
 
+/// Why a session works in the folder itself rather than in a worktree, so that
+/// the app says the true reason. `Missing`: there is nothing to work in, and
+/// no session starts there ([`placement`] refuses it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FolderReason {
+    /// Not in a git repository.
+    NoRepository,
+    /// In a git repository without a commit: a worktree has nothing to start from.
+    NoCommit,
+    /// Sessions without a project, and folders a task already worked in place,
+    /// stay folders whatever git says of them now.
+    InPlace,
+    /// The folder is gone (deleted, moved, renamed).
+    Missing,
+}
+
 /// What a session would do in a folder. `branch` is the one checked out in a
 /// repository, none on a detached HEAD: the worktree of a task has no branch of
-/// its own, so this is all that says where its work starts.
+/// its own, so this is all that says where its work starts. `reason`: why a
+/// folder is not given a worktree, none for one that is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FolderInfo {
     pub kind: Placement,
     pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FolderReason>,
+}
+
+/// Whether `folder` is there to work in. Only its absence is `Ok(false)`: a
+/// file in its place, or a folder that cannot be read, is an error of its own.
+pub fn exists(folder: &Path) -> Result<bool, String> {
+    match fs::metadata(folder) {
+        Ok(found) if found.is_dir() => Ok(true),
+        Ok(_) => Err(format!("{} n'est pas un dossier", folder.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{} : {e}", folder.display())),
+    }
+}
+
+/// The refusal of a folder that is gone, said the same wherever it is met.
+pub fn missing(folder: &Path) -> String {
+    format!(
+        "{} n'existe plus : il a été supprimé, déplacé ou renommé",
+        folder.display()
+    )
 }
 
 /// A worktree needs a repository with a commit.
@@ -75,6 +114,18 @@ pub fn confirmed(data_dir: &Path, folder: &Path, expected: Placement) -> Result<
 }
 
 pub fn placement(data_dir: &Path, folder: &Path) -> Result<Placement, String> {
+    placement_and_reason(data_dir, folder).map(|(placement, _)| placement)
+}
+
+/// [`placement`], and why a folder is not given a worktree. A folder that is
+/// gone is refused: git would only say it cannot change into it.
+pub fn placement_and_reason(
+    data_dir: &Path,
+    folder: &Path,
+) -> Result<(Placement, Option<FolderReason>), String> {
+    if !exists(folder)? {
+        return Err(missing(folder));
+    }
     // Resolved once: what is checked here is what git is then asked about.
     let asked = escape_platform::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
     // A task could write there, `.git` included: git is not asked what that folder
@@ -86,13 +137,16 @@ pub fn placement(data_dir: &Path, folder: &Path) -> Result<Placement, String> {
                 folder.display()
             ))
         }
-        Some(Written::Folder) => return Ok(Placement::Folder),
+        Some(Written::Folder) => return Ok((Placement::Folder, Some(FolderReason::InPlace))),
         None => {}
     }
+    if !escape_git::is_repository(&asked).map_err(|e| format!("{} : {e}", asked.display()))? {
+        return Ok((Placement::Folder, Some(FolderReason::NoRepository)));
+    }
     Ok(if has_commit(&asked)? {
-        Placement::Worktree
+        (Placement::Worktree, None)
     } else {
-        Placement::Folder
+        (Placement::Folder, Some(FolderReason::NoCommit))
     })
 }
 
@@ -185,6 +239,48 @@ mod tests {
         assert_eq!(place(), Placement::Folder);
         commit(folder.path());
         assert_eq!(place(), Placement::Worktree);
+    }
+
+    #[test]
+    fn a_folder_says_why_it_gets_no_worktree() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let reason = || placement_and_reason(data.path(), folder.path()).unwrap();
+        assert_eq!(
+            reason(),
+            (Placement::Folder, Some(FolderReason::NoRepository))
+        );
+        run(folder.path(), &["init", "-q"]);
+        assert_eq!(reason(), (Placement::Folder, Some(FolderReason::NoCommit)));
+        commit(folder.path());
+        assert_eq!(reason(), (Placement::Worktree, None));
+        let session = session_folder(data.path(), "t1").unwrap();
+        assert_eq!(
+            placement_and_reason(data.path(), &session).unwrap(),
+            (Placement::Folder, Some(FolderReason::InPlace))
+        );
+    }
+
+    /// Deleted after it was chosen: refused with what happened, never with
+    /// git's « cannot change to », nor taken for a folder without git.
+    #[test]
+    fn a_folder_that_is_gone_is_refused_as_such() {
+        let data = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("projet");
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(exists(&folder), Ok(true));
+        fs::remove_dir(&folder).unwrap();
+        assert_eq!(exists(&folder), Ok(false));
+        let refused = placement(data.path(), &folder).unwrap_err();
+        assert!(refused.contains("n'existe plus"), "{refused}");
+        assert!(confirmed(data.path(), &folder, Placement::Folder)
+            .unwrap_err()
+            .contains("n'existe plus"));
+        fs::write(&folder, "un fichier").unwrap();
+        assert!(exists(&folder)
+            .unwrap_err()
+            .contains("n'est pas un dossier"));
     }
 
     #[test]

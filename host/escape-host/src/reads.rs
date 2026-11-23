@@ -88,9 +88,18 @@ impl HarnessHost {
     }
 
     /// Refuses early what the task would refuse at its start.
+    /// A folder that is gone is an answer, not an error: the app offers another
+    /// one. Starting there is refused all the same (`workspace::placement`).
     pub fn folder_kind(&self, folder: &Path) -> Result<workspace::FolderInfo, String> {
         let ready = self.ready_ref()?;
-        let kind = workspace::placement(&ready.data_dir, folder)?;
+        if !workspace::exists(folder)? {
+            return Ok(workspace::FolderInfo {
+                kind: workspace::Placement::Folder,
+                branch: None,
+                reason: Some(workspace::FolderReason::Missing),
+            });
+        }
+        let (kind, reason) = workspace::placement_and_reason(&ready.data_dir, folder)?;
         let branch = if kind == workspace::Placement::Folder {
             ready
                 .harness
@@ -101,7 +110,11 @@ impl HarnessHost {
         } else {
             workspace::current_branch(folder)?
         };
-        Ok(workspace::FolderInfo { kind, branch })
+        Ok(workspace::FolderInfo {
+            kind,
+            branch,
+            reason,
+        })
     }
 
     /// Tasks with a Python process running now, not merely open.

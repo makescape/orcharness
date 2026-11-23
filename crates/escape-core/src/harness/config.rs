@@ -46,6 +46,10 @@ pub enum HarnessError {
     HoldsTaskRepository(std::path::PathBuf),
     #[error("tâche non rouverte : {0}")]
     Reopen(String),
+    /// The project's folder, or the worktree of the task, deleted or moved
+    /// since the task began: said as such, never as git's « cannot change to ».
+    #[error("{} : la session ne peut plus continuer, ses messages restent lisibles", super::placement::missing(.0))]
+    FolderGone(std::path::PathBuf),
     #[error("changements non appliqués : {0}")]
     Apply(String),
     #[error("plan : {0}")]
