@@ -17,11 +17,11 @@ use escape_git::Checkpoint;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-/// Continuation turns after engine errors the session survives, per turn: past this, the
-/// error ends the turn as any other (an API that stays overloaded, a model that keeps
-/// writing past its output limit). Each continuation opens a full engine turn timeout. Four:
-/// one Terminal-Bench turn met five stalled API streams (freight-dispatch-shift, 22/11/2026).
+/// Continuations for other recoverable errors. One Terminal-Bench turn met five stalled API
+/// streams (freight-dispatch-shift, 22/11/2026).
 pub(super) const MAX_CONTINUED: u32 = 4;
+/// Reasoning cuts have their own allowance: on Terminal-Bench, repeated cuts produced no cells.
+pub(super) const MAX_CONTINUED_AFTER_CUT: u32 = 1;
 
 struct SelfCheck {
     before: Option<String>,
@@ -251,6 +251,7 @@ impl Harness {
             .then(ExplicitMessages::default);
         let mut requested_final = false;
         let mut continued = 0;
+        let mut continued_after_cut = 0;
         let mut refused_cells = Vec::new();
         // Once per turn, after a file change or a background command.
         // A goal's continuation already asks the same audit.
@@ -293,9 +294,20 @@ impl Harness {
             let step = match step {
                 // Only the engine's own error: a pool or journal error is never the session's to
                 // continue from, even when the engine flagged its last failure as continuable.
-                Err(HarnessError::Engine(error))
-                    if engine.continuable_failure() && continued < MAX_CONTINUED =>
-                {
+                Err(HarnessError::Engine(error)) if engine.continuable_failure() => {
+                    let output_cut = engine.output_cut_before_answer();
+                    let (attempt, max, prompt) = if output_cut {
+                        (
+                            &mut continued_after_cut,
+                            MAX_CONTINUED_AFTER_CUT,
+                            CONTINUE_TASK_AFTER_CUT,
+                        )
+                    } else {
+                        (&mut continued, MAX_CONTINUED, CONTINUE_AFTER_FAILURE)
+                    };
+                    if *attempt >= max {
+                        return Err(error.into());
+                    }
                     // Stopped meanwhile: no new request for a task the user ended.
                     if let Some(reason) = task.turn_control.stopped() {
                         stopped = Some(HarnessError::Stopped(reason));
@@ -304,11 +316,6 @@ impl Harness {
                     // The failed request's measure is settled first: a shared budget admits the
                     // next request only on a complete measure. Every check passes before the
                     // event, so the journal never shows a continuation that was not sent.
-                    let prompt = if engine.output_cut_before_answer() {
-                        CONTINUE_TASK_AFTER_CUT
-                    } else {
-                        CONTINUE_AFTER_FAILURE
-                    };
                     let resumed = self
                         .turn_measured(task, turn, engine.name())
                         .and_then(|()| self.budget_left(task))
@@ -318,18 +325,19 @@ impl Harness {
                             None => Ok(()),
                         })
                         .and_then(|()| {
-                            continued += 1;
+                            *attempt += 1;
                             self.record(
                                 &task.id,
                                 Some(turn),
                                 "runtime.turn_continued",
                                 json!({
                                     "error": error.to_string(),
-                                    "attempt": continued,
-                                    "max": MAX_CONTINUED,
+                                    "attempt": *attempt,
+                                    "max": max,
+                                    "cause": if output_cut { "output_cut" } else { "failure" },
                                 }),
                             )?;
-                            engine.start_turn(prompt)?;
+                            engine.continue_turn(prompt)?;
                             task.spend.start_turn();
                             Ok(())
                         });
@@ -365,7 +373,7 @@ impl Harness {
                             if task.turn_control.interrupted() {
                                 return Ok(());
                             }
-                            engine.start_turn(&guidance)?;
+                            engine.continue_turn(&guidance)?;
                             task.spend.start_turn();
                             if let Some(explicit) = explicit.as_mut() {
                                 explicit.final_message = None;
@@ -433,7 +441,7 @@ impl Harness {
                                     "runtime.final_requested",
                                     json!({}),
                                 )?;
-                                engine.start_turn(REQUEST_FINAL)?;
+                                engine.continue_turn(REQUEST_FINAL)?;
                                 task.spend.start_turn();
                                 Ok(())
                             });
@@ -457,7 +465,7 @@ impl Harness {
                                 "runtime.self_check",
                                 json!({"executed": executed}),
                             )?;
-                            engine.start_turn(SELF_CHECK)?;
+                            engine.continue_turn(SELF_CHECK)?;
                             task.spend.start_turn();
                             task.last_tree.clone_from(&before);
                             task.cell_changes = Some(WorktreeChanges::Unchanged);

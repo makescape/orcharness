@@ -849,6 +849,9 @@ fn a_reasoning_cut_at_the_output_limit_continues(bridge: bool, run_cell: bool) {
                 .all(|entry| entry["received"]["uuid"].is_string()));
         }
         let events = harness.journal().events(id, 0, 1000).unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| e.kind == "engine.claude.thinking_resumable"));
         assert_eq!(
             events.iter().any(|e| e.kind == "engine.claude.reasoning"
                 && e.payload["text"].as_str().unwrap().contains("PLAN-7")),
@@ -864,7 +867,8 @@ fn a_reasoning_cut_at_the_output_limit_continues(bridge: bool, run_cell: bool) {
             serde_json::json!({
                 "error": "moteur : réflexion coupée par la limite de sortie",
                 "attempt": 1,
-                "max": 4,
+                "max": 1,
+                "cause": "output_cut",
             }),
         );
         let summary = summary.unwrap();
@@ -890,6 +894,134 @@ fn a_reasoning_cut_continues_with_a_short_prompt_through_the_sdk_bridge() {
 fn the_reasoning_cut_prompt_contains_no_thinking_across_both_transports() {
     a_reasoning_cut_at_the_output_limit_continues(false, false);
     a_reasoning_cut_at_the_output_limit_continues(true, false);
+}
+
+#[test]
+fn two_reasoning_cuts_fail_after_one_continuation() {
+    assert_reasoning_cut_limit("reasoning_cut_always", 0);
+}
+
+#[test]
+fn the_fourth_resumable_reasoning_cut_interrupts_and_the_limit_survives_the_continuation() {
+    assert_reasoning_cut_limit("reasoning_resumable_limit", 3);
+}
+
+fn assert_reasoning_cut_limit(mode: &str, native_resumptions: u8) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", mode)]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-reasoning-limit";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap_err();
+    let expected = "moteur : réflexion coupée par la limite de sortie";
+    assert_eq!(error.to_string(), expected);
+    let events = harness.journal().events(id, 0, 1000).unwrap();
+    let recovery: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind.as_str(),
+                "engine.claude.thinking_resumable" | "runtime.turn_continued" | "turn.failed"
+            )
+        })
+        .collect();
+    assert_eq!(recovery.len(), usize::from(native_resumptions) + 2);
+    for (i, event) in recovery
+        .iter()
+        .take(usize::from(native_resumptions))
+        .enumerate()
+    {
+        let attempt = i + 1;
+        assert_eq!(event.kind, "engine.claude.thinking_resumable");
+        assert_eq!(
+            event.payload,
+            serde_json::json!({"id":format!("msg{attempt}"),"attempt":attempt})
+        );
+    }
+    let continued = &recovery[usize::from(native_resumptions)];
+    assert_eq!(continued.kind, "runtime.turn_continued");
+    assert_eq!(
+        continued.payload,
+        serde_json::json!({"error":expected,"attempt":1,"max":1,"cause":"output_cut"})
+    );
+    assert_eq!(recovery.last().unwrap().kind, "turn.failed");
+    assert_eq!(recovery.last().unwrap().payload["error"], expected);
+    assert_eq!(prompts(&fake).len(), 2);
+    assert_eq!(
+        fake.log()
+            .iter()
+            .filter(|entry| entry["interrupt"] == "stopped")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_resumable_reasoning_cut_runs_the_cell_without_a_harness_continuation() {
+    if escape_sandbox::testing::backend_or_skip().is_some() {
+        a_resumable_reasoning_cut_recovers(false, true);
+    }
+}
+
+#[test]
+fn both_transports_preserve_the_thinking_resumption_signals() {
+    a_resumable_reasoning_cut_recovers(false, false);
+    a_resumable_reasoning_cut_recovers(true, false);
+}
+
+fn a_resumable_reasoning_cut_recovers(bridge: bool, run_cell: bool) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let followup = if run_cell { "cell" } else { "text" };
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "reasoning_resumable"),
+        ("FAKE_CUT_FOLLOWUP", followup),
+    ]) else {
+        return;
+    };
+    if bridge && !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-reasoning-resumable";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap_or_else(|error| panic!("{error}; fake log: {:?}", fake.log()));
+    if run_cell {
+        assert_eq!((summary.executed, summary.denied), (1, 0));
+    } else {
+        assert_eq!(summary.messages, ["Answer after the output limit."]);
+    }
+    assert!(!fake.received("interrupt"));
+    assert_eq!(prompts(&fake), ["Additionne"]);
+    let events = harness.journal().events(id, 0, 1000).unwrap();
+    assert!(!events.iter().any(|e| e.kind == "runtime.turn_continued"));
+    let thinking: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind.starts_with("engine.claude.thinking_resum"))
+        .collect();
+    assert_eq!(thinking.len(), 2);
+    assert_eq!(thinking[0].kind, "engine.claude.thinking_resumable");
+    assert_eq!(
+        thinking[0].payload,
+        serde_json::json!({"id":"msg1","attempt":1})
+    );
+    assert_eq!(thinking[1].kind, "engine.claude.thinking_resumed");
+    assert_eq!(
+        thinking[1].payload,
+        serde_json::json!({"id":"msg2","parent":null})
+    );
 }
 
 #[test]
@@ -1037,6 +1169,7 @@ fn a_stalled_request_is_interrupted_and_the_turn_continues() {
         .collect();
     assert_eq!(continued.len(), 1, "{continued:?}");
     assert!(continued[0]["error"].as_str().unwrap().contains("figée"));
+    assert_eq!(continued[0]["cause"], "failure");
 }
 
 #[test]

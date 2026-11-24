@@ -8,6 +8,8 @@ use crate::Mode;
 use escape_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
 use serde_json::{json, Value};
 
+const MAX_THINKING_RESUMPTIONS: u8 = 3;
+
 pub(super) fn foreground_progress(message: &Value) -> bool {
     match message["type"].as_str() {
         Some("assistant") => {
@@ -68,7 +70,7 @@ impl ClaudeEngine {
             .or_insert(tokens);
     }
 
-    pub(super) fn handle(&mut self, message: Value) -> Result<(), EngineError> {
+    pub(super) fn handle(&mut self, message: Value, interrupting: bool) -> Result<(), EngineError> {
         match message["type"].as_str() {
             Some("control_request") => self.handle_request(&message)?,
             Some("system") if message["subtype"] == "init" => {
@@ -149,6 +151,12 @@ impl ClaudeEngine {
                 }
                 // Subagent messages (Task tool in native mode) carry a parent id.
                 let parent = message["parent_tool_use_id"].clone();
+                if message["resumed_from_incomplete_thinking"] == true {
+                    self.steps.push_back(EngineStep::Event {
+                        kind: "claude.thinking_resumed".into(),
+                        payload: json!({ "id": message["message"]["id"].as_str(), "parent": parent.as_str() }),
+                    });
+                }
                 let mut text = String::new();
                 for block in message["message"]["content"]
                     .as_array()
@@ -203,10 +211,10 @@ impl ClaudeEngine {
                 match event["type"].as_str() {
                     Some("message_start") => {
                         self.awaiting_answer = self.config.mode == Mode::Escape;
-                        self.streaming_request = request_tokens(event).map(|(id, tokens)| {
+                        self.streaming_request = event["message"]["id"].as_str().map(str::to_owned);
+                        if let Some((id, tokens)) = request_tokens(event) {
                             self.observe_usage(id, tokens);
-                            id.to_owned()
-                        });
+                        }
                     }
                     Some("content_block_start")
                         if matches!(
@@ -224,8 +232,22 @@ impl ClaudeEngine {
                         {
                             merge_stream_delta(known, &event["usage"]);
                         }
-                        if self.awaiting_answer && event["delta"]["stop_reason"] == "max_tokens" {
-                            self.reasoning_cut = true;
+                        if !interrupting
+                            && self.awaiting_answer
+                            && event["delta"]["stop_reason"] == "max_tokens"
+                        {
+                            self.awaiting_answer = false;
+                            let resumable =
+                                event["resumable"] == true || event["delta"]["resumable"] == true;
+                            if resumable && self.thinking_resumptions < MAX_THINKING_RESUMPTIONS {
+                                self.thinking_resumptions += 1;
+                                self.steps.push_back(EngineStep::Event {
+                                    kind: "claude.thinking_resumable".into(),
+                                    payload: json!({ "id": self.streaming_request, "attempt": self.thinking_resumptions }),
+                                });
+                            } else {
+                                self.reasoning_cut = true;
+                            }
                         }
                     }
                     Some("message_stop") => {

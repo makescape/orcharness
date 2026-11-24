@@ -40,7 +40,7 @@ impl Harness {
         )?;
         self.budget_left(task)?;
         self.check_runtime_room(task, &correction)?;
-        engine.start_turn(&correction)?;
+        engine.continue_turn(&correction)?;
         task.spend.start_turn();
         Ok(true)
     }

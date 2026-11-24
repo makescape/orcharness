@@ -23,6 +23,9 @@ FAKE_TURN=ping_once as stall_once, but the stalled stream continues to send ping
 FAKE_TURN=reasoning_cut_once the first response hits the output-token limit with thinking text omitted
                    and no text or tool block; the retry hangs until interrupted; later turns as `tool`
 FAKE_TURN=reasoning_cut_with_marker as reasoning_cut_once, with thinking text visible in the stream
+FAKE_TURN=reasoning_cut_always every prompt is cut while reasoning
+FAKE_TURN=reasoning_resumable one resumable cut, followed by a resumed tool call in the same prompt
+FAKE_TURN=reasoning_resumable_limit four resumable cuts in one prompt, then one on each follow-up prompt
 FAKE_CUT_FOLLOWUP=text answer the continuation with text instead of a cell
 FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests during interruption
 FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
@@ -97,14 +100,37 @@ def request(read, write):
                                                   "cache_read_input_tokens": read, "output_tokens": 3}}
 
 
-def assistant(content, error=None, api=None):
+def assistant(content, error=None, api=None, resumed=False):
     if interrupted.is_set():
         raise Interrupted
     message = {"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
                "message": {"role": "assistant", "content": content, **(api or {})}}
     if error:
         message["error"] = error
+    if resumed:
+        message["resumed_from_incomplete_thinking"] = True
     send(message)
+
+
+def reasoning_cut(api, reasoning="", resumable=None, assistant_output=128000):
+    def event(e):
+        send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+              "uuid": str(uuid.uuid4())})
+
+    event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+    event({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
+    if reasoning:
+        event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": reasoning}})
+    event({"type": "content_block_stop", "index": 0})
+    delta = {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}}
+    if resumable == "event":
+        delta["resumable"] = True
+    elif resumable == "delta":
+        delta["delta"]["resumable"] = True
+    event(delta)
+    event({"type": "message_stop"})
+    assistant([{"type": "thinking", "thinking": reasoning}],
+              api={**api, "usage": {**api["usage"], "output_tokens": assistant_output}})
 
 
 session_cost = [0.0]
@@ -179,30 +205,26 @@ def run_turn(prompt):
         result(text=text)
         return
     global cut_done, stall_done, reasoning_cut_done
-    if mode in ("reasoning_cut_once", "reasoning_cut_with_marker", "reasoning_retry_tool",
-                "reasoning_stream_usage") and not reasoning_cut_done:
+    if mode == "reasoning_cut_always" or (not reasoning_cut_done and mode in (
+            "reasoning_cut_once", "reasoning_cut_with_marker", "reasoning_retry_tool", "reasoning_stream_usage")):
         reasoning_cut_done = True
-        reasoning = REASONING if mode == "reasoning_cut_with_marker" else ""
-
-        def event(e):
-            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
-                  "uuid": str(uuid.uuid4())})
-
-        event({"type": "message_start", "message": {"id": "msg_cut", "model": "claude-opus-5-5", "role": "assistant",
-                                                    "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}})
-        event({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
-        if reasoning:
-            event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": reasoning}})
-        event({"type": "content_block_stop", "index": 0})
-        event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
-        event({"type": "message_stop"})
-        assistant([{"type": "thinking", "thinking": reasoning}],
-                  api={"id": "msg_cut", "model": "claude-opus-5-5",
-                       "usage": {"input_tokens": 5,
-                                 "output_tokens": 3 if mode == "reasoning_stream_usage" else 128000}})
+        reasoning_cut({**request(0, 0), "model": "claude-opus-5-5", "usage": {"input_tokens": 5, "output_tokens": 1}},
+                      reasoning=REASONING if mode == "reasoning_cut_with_marker" else "",
+                      assistant_output=3 if mode == "reasoning_stream_usage" else 128000)
         return  # Claude Code's own retry, from scratch: it hangs until interrupted
+    if mode in ("reasoning_resumable", "reasoning_resumable_limit"):
+        cuts = ("delta",)
+        if mode == "reasoning_resumable_limit" and not reasoning_cut_done:
+            cuts = ("event", "delta", "event", "delta")
+        reasoning_cut_done = True
+        for resumable in cuts:
+            reasoning_cut({**request(0, 0), "model": "claude-opus-5-5"}, resumable=resumable)
+        if mode == "reasoning_resumable_limit":
+            return  # Escape must interrupt after the third cut it leaves to Claude Code.
     if reasoning_cut_done and os.environ.get("FAKE_CUT_FOLLOWUP") == "text":
-        assistant([{"type": "text", "text": "Answer after the output limit."}])
+        assistant([{"type": "text", "text": "Answer after the output limit."}],
+                  api=request(0, 500) if mode == "reasoning_resumable" else None,
+                  resumed=mode == "reasoning_resumable")
         result()
         return
     if mode in ("stall_once", "ping_once", "stall_success", "stall_auth") and not stall_done:
@@ -294,7 +316,7 @@ def run_turn(prompt):
     log({"permission_answer": permission})
     code = {"code": os.environ.get("FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")}
     assistant([{"type": "tool_use", "id": "tu1", "name": "mcp__kernel__run_code", "input": code}],
-              api=request(0, 500))
+              api=request(0, 500), resumed=mode == "reasoning_resumable")
     if mode in ("auto_prompt", "sdk_auto_prompt"):
         approval = ask({"subtype": "can_use_tool", "tool_name": "mcp__kernel__run_code",
                         "input": code, "tool_use_id": "tu1"})

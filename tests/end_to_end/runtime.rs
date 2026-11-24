@@ -24,8 +24,8 @@ struct Runtime {
     review_cells: Vec<String>,
     /// The reviewer goes on after a refused cell, as a model does, instead of stopping.
     review_persists: bool,
-    /// The reviewer's first answer is cut by an API error the session survives.
-    review_cut_once: bool,
+    /// How many review answers are cut by an API error the session survives.
+    review_cuts: usize,
     review_output_cut: bool,
 }
 impl Runtime {
@@ -39,7 +39,7 @@ impl Runtime {
             review_write: false,
             review_cells: Vec::new(),
             review_persists: false,
-            review_cut_once: false,
+            review_cuts: 0,
             review_output_cut: false,
         }
     }
@@ -91,9 +91,10 @@ impl Engine for Runtime {
             });
         }
         steps.push(EngineStep::Say { text: report });
-        if self.review_cut_once {
-            return Ok(Box::new(CutOnce {
+        if self.review_cuts > 0 {
+            return Ok(Box::new(CutReview {
                 steps: steps.into(),
+                cuts_left: self.review_cuts,
                 cut: false,
                 marker_sent: false,
                 output_cut: self.review_output_cut,
@@ -121,25 +122,26 @@ impl Engine for Persistent {
     }
 }
 
-/// A reviewer whose first answer an API error ends, as an overloaded service or the output
-/// limit does; the session survives and the next turn goes on.
-struct CutOnce {
+/// A reviewer whose first prompts end in API errors the session survives.
+struct CutReview {
     steps: std::collections::VecDeque<EngineStep>,
+    cuts_left: usize,
     cut: bool,
     marker_sent: bool,
     output_cut: bool,
     prompts: Arc<Mutex<Vec<String>>>,
 }
-impl Engine for CutOnce {
+impl Engine for CutReview {
     fn name(&self) -> &str {
         "cut-review"
     }
     fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
         self.prompts.lock().unwrap().push(prompt.into());
+        self.cut = false;
         Ok(())
     }
     fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
-        if !self.cut {
+        if self.cuts_left > 0 {
             if self.output_cut && !self.marker_sent {
                 self.marker_sent = true;
                 return Ok(EngineStep::Event {
@@ -147,8 +149,14 @@ impl Engine for CutOnce {
                     payload: serde_json::json!({"text": REVIEW_REASONING_MARKER}),
                 });
             }
+            self.cuts_left -= 1;
             self.cut = true;
-            return Err(EngineError("API Error: response cut".into()));
+            let error = if self.output_cut {
+                "réflexion coupée par la limite de sortie"
+            } else {
+                "API Error: response cut"
+            };
+            return Err(EngineError(error.into()));
         }
         Ok(self.steps.pop_front().unwrap_or(EngineStep::Done))
     }
@@ -526,7 +534,7 @@ fn a_cut_review_answer_continues_and_still_gives_a_verdict() {
     .unwrap();
     review_always(&h, &t);
     let mut e = Runtime::new(r#"{"status":"ready","summary":"inspected"}"#, &[]);
-    e.review_cut_once = true;
+    e.review_cuts = 1;
     e.review_cells = vec!["print(1)".to_string()];
     h.run_turn(&mut t, "Review work", &mut e).unwrap();
     let events = h.journal().task_events(&t.id).unwrap();
@@ -536,6 +544,8 @@ fn a_cut_review_answer_continues_and_still_gives_a_verdict() {
         .collect();
     assert_eq!(continued.len(), 1);
     assert_eq!(continued[0].payload["role"], "review");
+    assert_eq!(continued[0].payload["max"], 4);
+    assert_eq!(continued[0].payload["cause"], "failure");
     assert!(e
         .calls
         .lock()
@@ -552,6 +562,15 @@ fn a_cut_review_answer_continues_and_still_gives_a_verdict() {
 
 #[test]
 fn a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt() {
+    assert_review_reasoning_cuts(1);
+}
+
+#[test]
+fn two_reasoning_cuts_end_the_review_after_one_continuation() {
+    assert_review_reasoning_cuts(2);
+}
+
+fn assert_review_reasoning_cuts(cuts: usize) {
     let dir = tempdir();
     let repo = repo(dir.path());
     let h = harness(
@@ -575,9 +594,9 @@ fn a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt() {
         r#"{"status":"ready","summary":"verified from the retained evidence"}"#,
         &[],
     );
-    engine.review_cut_once = true;
+    engine.review_cuts = cuts;
     engine.review_output_cut = true;
-    h.run_turn(&mut task, "Review work", &mut engine).unwrap();
+    let result = h.run_turn(&mut task, "Review work", &mut engine);
     let calls = engine.calls.lock().unwrap();
     assert!(calls.iter().all(|p| !p.contains(REVIEW_REASONING_MARKER)));
     assert_eq!(
@@ -593,12 +612,22 @@ fn a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt() {
         .filter(|e| e.kind == "runtime.auxiliary_continued")
         .collect();
     assert_eq!(continued.len(), 1);
+    let error = "moteur : réflexion coupée par la limite de sortie";
     assert_eq!(
         continued[0].payload,
-        serde_json::json!({"role":"review","error":"moteur : API Error: response cut","attempt":1,"max":4}),
+        serde_json::json!({"role":"review","error":error,"attempt":1,"max":1,"cause":"output_cut"}),
     );
-    assert!(events.iter().any(|e| e.kind == "verification.finished"
-        && e.payload["summary"] == "verified from the retained evidence"));
+    if cuts == 1 {
+        result.unwrap();
+        assert!(events.iter().any(|e| e.kind == "verification.finished"
+            && e.payload["summary"] == "verified from the retained evidence"));
+    } else {
+        assert_eq!(result.unwrap_err().to_string(), error);
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "runtime.auxiliary_finished" && e.payload["ok"] == false));
+        assert!(!events.iter().any(|e| e.kind == "verification.finished"));
+    }
     h.close_task(task).unwrap();
 }
 

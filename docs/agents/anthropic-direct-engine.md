@@ -2,6 +2,14 @@
 
 ## A direct Anthropic engine: design note
 
+### Decision (24/11/2026)
+
+The owner set the direct engine aside. An Anthropic Console API key is pay-per-use. The only other path identified in
+this study for reaching `/v1/messages` with a subscription requires identifying as Claude Code. Unharnessed does this
+with the `claude-code-20250219` and `oauth-2025-04-20` headers, `user-agent: claude-cli`, and Claude Code's system
+prompt and tool names. Unharnessed's own login warning says the account can be restricted or banned. Escape will
+keep using the official Claude Code integration for subscriptions.
+
 Status: proposal, not implemented. Written to decide whether to build it.
 
 ### Why

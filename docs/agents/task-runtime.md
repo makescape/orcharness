@@ -81,8 +81,9 @@ declared name), `instructions`, `checks`, `maxCells` (0..32, default 24: with 8,
 replaces them. The review prompt states the reviewer's cells and asks it to spend them on running the work
 before reading code. Past `maxCells`, each further cell is refused (`runtime.auxiliary_denied`) with a request for the
 report, so the reviewer can still give its verdict; a fourth call past the limit stops the session, and the turn with
-it, as does a report that is not the expected JSON. An API error the reviewer's session survives (a cut or overloaded
-answer) continues it, at most twice (`runtime.auxiliary_continued`).
+it, as does a report that is not the expected JSON. The reviewer's session can continue once after a reasoning cut
+and up to four times after other continuable failures. `runtime.auxiliary_continued` records `role`, `error`,
+`attempt`, `max` and `cause` (`output_cut` or `failure`). See [engine restarts](engine-restarts.md#continuing-after-a-turn-error-the-session-survives).
 
 Deterministic checks still run even when policy skips review. `on_failure` runs the LLM only if a check fails. `manual`
 requires an explicit `request_review`, consumed once and kept across restart; corrections in the same turn are still

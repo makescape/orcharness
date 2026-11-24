@@ -27,6 +27,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         last_progress: Instant::now(),
         awaiting_answer: false,
         reasoning_cut: false,
+        thinking_resumptions: 0,
         output_cut_before_answer: false,
         prompt_accepted: false,
         pending_call: None,
@@ -81,11 +82,41 @@ fn only_an_unanswered_main_thread_output_cut_in_escape_mode_triggers_recovery() 
             json!({"type":"message_stop"}),
         ] {
             engine
-                .handle(json!({"type":"stream_event", "parent_tool_use_id":parent, "event":event}))
+                .handle(
+                    json!({"type":"stream_event", "parent_tool_use_id":parent, "event":event}),
+                    false,
+                )
                 .unwrap();
         }
         assert_eq!(std::mem::take(&mut engine.reasoning_cut), expected);
     }
+}
+
+#[test]
+fn only_a_literal_true_marks_an_output_cut_as_resumable() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    for (top, nested, interrupting, expected) in [
+        (json!(false), json!("true"), false, true),
+        (json!(1), Value::Null, false, true),
+        (json!(true), json!(false), false, false),
+        (Value::Null, json!(true), false, false),
+        (json!(true), Value::Null, true, false),
+    ] {
+        for event in [
+            json!({"type":"message_start", "message":{"id":"msg_cut","model":"claude-fake"}}),
+            json!({"type":"message_delta", "resumable":top,
+                "delta":{"stop_reason":"max_tokens", "resumable":nested}}),
+        ] {
+            engine
+                .handle(json!({"type":"stream_event", "event":event}), interrupting)
+                .unwrap();
+        }
+        assert_eq!(std::mem::take(&mut engine.reasoning_cut), expected);
+    }
+    assert_eq!(engine.thinking_resumptions, 2);
 }
 
 /// A turn the harness stops before its result: the output each request announced is reported
@@ -103,7 +134,7 @@ fn a_stopped_turn_reports_the_output_its_requests_announced() {
             "content":[{"type":"text","text":"checking"}]}})
     };
     for output in [3, 40, 12] {
-        engine.handle(block(output)).unwrap();
+        engine.handle(block(output), false).unwrap();
     }
     let receipt = engine.stop_with_usage("cell limit");
     assert!(!receipt.complete);
@@ -118,10 +149,13 @@ fn a_stopped_turn_reports_the_output_its_requests_announced() {
         return;
     };
     engine.start_turn("Review").unwrap();
-    engine.handle(block(40)).unwrap();
+    engine.handle(block(40), false).unwrap();
     engine
-        .handle(json!({"type":"result", "is_error":false, "result":"done",
-            "usage":{"input_tokens":100, "output_tokens":55}}))
+        .handle(
+            json!({"type":"result", "is_error":false, "result":"done",
+            "usage":{"input_tokens":100, "output_tokens":55}}),
+            false,
+        )
         .unwrap();
     let after: u64 = engine
         .stop_with_usage("late")
@@ -152,7 +186,10 @@ fn mail_claude_acceptance_waits_for_provider_content_and_resets_each_turn() {
             engine.start_turn("Second prompt").unwrap();
             assert!(!engine.prompt_accepted(), "previous turn leaked acceptance");
             engine
-                .handle(json!({"type":"result", "is_error":true, "result":"prompt rejected"}))
+                .handle(
+                    json!({"type":"result", "is_error":true, "result":"prompt rejected"}),
+                    false,
+                )
                 .unwrap();
             assert!(!engine.prompt_accepted());
             for message in [
@@ -162,15 +199,15 @@ fn mail_claude_acceptance_waits_for_provider_content_and_resets_each_turn() {
                 json!({"type":"stream_event", "event":{"type":"message_start"}}),
                 json!({"type":"assistant", "message":{"content":[{"type":"text"}]}}),
             ] {
-                engine.handle(message).unwrap();
+                engine.handle(message, false).unwrap();
                 assert!(
                     !engine.prompt_accepted(),
                     "local or invalid event accepted mail"
                 );
             }
-            engine.handle(json!({"type":"assistant", "message":{"content":[{"type":"text","text":"valid response"}]}})).unwrap();
+            engine.handle(json!({"type":"assistant", "message":{"content":[{"type":"text","text":"valid response"}]}}), false).unwrap();
             engine
-                .handle(json!({"type":"result", "is_error":true}))
+                .handle(json!({"type":"result", "is_error":true}), false)
                 .unwrap();
             assert!(
                 engine.prompt_accepted(),

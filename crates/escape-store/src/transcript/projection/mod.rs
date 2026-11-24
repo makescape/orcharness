@@ -43,11 +43,227 @@ mod tests {
     use crate::journal::Journal;
     use crate::transcript::model::{Block, Role};
     use crate::transcript::FORMAT;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::path::Path;
 
     fn journal(dir: &Path) -> Journal {
         Journal::open(dir.join("journal.sqlite3")).unwrap()
+    }
+
+    const CUT_NOTICE: &str = "Réponse coupée : le modèle a atteint sa limite de sortie en plein \
+        raisonnement, sans rien exécuter. Nouvelle tentative en cours.";
+    const REPEATED_CUT_NOTICE: &str = "Tour arrêté : le modèle a de nouveau atteint sa limite de \
+        sortie en raisonnant, sans rien exécuter. Découpe la demande en étapes plus petites, ou \
+        demande-lui de commencer par écrire du code.";
+
+    fn reasoning_cut(turn: u32, error: &str) -> (u32, &'static str, Value) {
+        (
+            turn,
+            "runtime.turn_continued",
+            json!({"cause": "output_cut", "error": error, "attempt": 1, "max": 1}),
+        )
+    }
+
+    fn assert_notices(events: &[(u32, &str, Value)], expected: &[(&str, &str)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        for (turn, kind, payload) in events {
+            journal
+                .append("t", Some(*turn), kind, payload.clone())
+                .unwrap();
+        }
+        let entries = project(&journal.task_events("t").unwrap());
+        let notices: Vec<_> = entries
+            .iter()
+            .flat_map(|entry| &entry.content)
+            .filter_map(|block| match block {
+                Block::Notice { kind, text } => Some((kind.as_str(), text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, expected);
+    }
+
+    #[test]
+    fn an_engine_stop_does_not_repeat_the_failed_turn_error() {
+        assert_notices(
+            &[
+                (1, "turn.failed", json!({"error": "deadline"})),
+                (
+                    1,
+                    "task.engine_exited",
+                    json!({"engine": "claude", "code": null, "signal": null,
+                           "reason": "deadline", "cap": true}),
+                ),
+            ],
+            &[("turn.failed", "deadline")],
+        );
+    }
+
+    #[test]
+    fn two_reasoning_cuts_show_the_continuation_and_failure_notices_in_order() {
+        assert_notices(
+            &[
+                reasoning_cut(1, "cut"),
+                (1, "turn.failed", json!({"error": "cut"})),
+                (
+                    1,
+                    "task.engine_exited",
+                    json!({"engine": "claude", "reason": "cut", "cap": true}),
+                ),
+            ],
+            &[
+                ("runtime.turn_continued", CUT_NOTICE),
+                ("turn.failed", REPEATED_CUT_NOTICE),
+            ],
+        );
+    }
+
+    #[test]
+    fn other_engine_exits_keep_their_notices_after_a_failed_turn() {
+        for (turn, exit, notice) in [
+            (
+                1,
+                json!({"engine": "claude", "reason": "other"}),
+                "claude · other",
+            ),
+            (
+                1,
+                json!({"engine": "claude", "reason": "deadline", "code": 0}),
+                "claude · code 0 · deadline",
+            ),
+            (
+                1,
+                json!({"engine": "claude", "reason": "deadline", "signal": 9}),
+                "claude · signal 9 · deadline",
+            ),
+            (
+                2,
+                json!({"engine": "claude", "reason": "deadline"}),
+                "claude · deadline",
+            ),
+        ] {
+            assert_notices(
+                &[
+                    (1, "turn.failed", json!({"error": "deadline"})),
+                    (turn, "task.engine_exited", exit),
+                ],
+                &[("turn.failed", "deadline"), ("task.engine_exited", notice)],
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_turn_forgets_the_previous_failure() {
+        assert_notices(
+            &[
+                (1, "turn.failed", json!({"error": "deadline"})),
+                (2, "turn.started", json!({"consigne": "Continue"})),
+                (
+                    1,
+                    "task.engine_exited",
+                    json!({"engine": "claude", "reason": "deadline"}),
+                ),
+            ],
+            &[
+                ("turn.failed", "deadline"),
+                ("task.engine_exited", "claude · deadline"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_finished_turn_shows_only_the_continuation_notice() {
+        assert_notices(
+            &[reasoning_cut(1, "cut"), (1, "turn.finished", json!({}))],
+            &[("runtime.turn_continued", CUT_NOTICE)],
+        );
+    }
+
+    #[test]
+    fn older_and_other_continuations_are_silent_in_the_thread() {
+        assert_notices(
+            &[
+                (
+                    1,
+                    "runtime.turn_continued",
+                    json!({"error": "cut", "attempt": 1, "max": 1}),
+                ),
+                (
+                    1,
+                    "runtime.turn_continued",
+                    json!({"cause": "failure", "error": "cut"}),
+                ),
+                (
+                    1,
+                    "runtime.turn_continued",
+                    json!({"cause": "other", "error": "cut"}),
+                ),
+                (
+                    1,
+                    "runtime.auxiliary_continued",
+                    json!({"cause": "output_cut", "error": "cut"}),
+                ),
+                (1, "turn.failed", json!({"error": "cut"})),
+            ],
+            &[("turn.failed", "cut")],
+        );
+    }
+
+    #[test]
+    fn a_different_error_after_a_reasoning_cut_is_shown_as_written() {
+        assert_notices(
+            &[
+                reasoning_cut(1, "cut"),
+                (1, "turn.failed", json!({"error": "engine unavailable"})),
+            ],
+            &[
+                ("runtime.turn_continued", CUT_NOTICE),
+                ("turn.failed", "engine unavailable"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_reasoning_cut_does_not_affect_the_next_turn() {
+        assert_notices(
+            &[
+                reasoning_cut(1, "cut"),
+                (1, "turn.interrupted", json!({})),
+                (2, "turn.started", json!({"consigne": "Continue"})),
+                (2, "turn.failed", json!({"error": "cut"})),
+            ],
+            &[
+                ("runtime.turn_continued", CUT_NOTICE),
+                (
+                    "turn.interrupted",
+                    "turn interrupted: escape stopped before it ended",
+                ),
+                ("turn.failed", "cut"),
+            ],
+        );
+    }
+
+    #[test]
+    fn claude_shows_when_thinking_resumes() {
+        assert_notices(
+            &[
+                (
+                    1,
+                    "engine.claude.thinking_resumable",
+                    json!({"id": "msg1", "attempt": 1}),
+                ),
+                (
+                    1,
+                    "engine.claude.thinking_resumed",
+                    json!({"id": "msg2", "parent": null}),
+                ),
+            ],
+            &[(
+                "engine.claude.thinking_resumed",
+                "Raisonnement repris après une coupure.",
+            )],
+        );
     }
 
     fn turn(journal: &Journal, task: &str) {

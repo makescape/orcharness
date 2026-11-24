@@ -3,7 +3,7 @@ use super::super::messages::{
     CONTINUE_REVIEW_AFTER_CUT, CONTINUE_REVIEW_AFTER_FAILURE, CONTINUE_SUMMARY_AFTER_CUT,
     CONTINUE_SUMMARY_AFTER_FAILURE,
 };
-use super::super::turn::MAX_CONTINUED;
+use super::super::turn::{MAX_CONTINUED, MAX_CONTINUED_AFTER_CUT};
 use super::super::{cell::engine_output, Harness, HarnessError, Task};
 use crate::engine::{Engine, EngineError, EngineStep, ToolResult};
 use crate::taint::TaintSource;
@@ -133,6 +133,7 @@ impl Harness {
         let mut cells = 0;
         let mut denied = 0;
         let mut continued = 0;
+        let mut continued_after_cut = 0;
         let different_engine = engine.id() != parent.id();
         // Lend before waiting on another driver: two cross-reviews must not hold
         // each other's last place. Restore on success, error and interruption.
@@ -168,28 +169,41 @@ impl Harness {
                 ) {
                     // A cut or overloaded answer leaves the session usable: the review goes on
                     // instead of ending the turn without a verdict, at most as often as a turn.
-                    Err(HarnessError::Engine(error))
-                        if engine.continuable_failure() && continued < MAX_CONTINUED =>
-                    {
+                    Err(HarnessError::Engine(error)) if engine.continuable_failure() => {
+                        let output_cut = engine.output_cut_before_answer();
+                        let (attempt, max) = if output_cut {
+                            (&mut continued_after_cut, MAX_CONTINUED_AFTER_CUT)
+                        } else {
+                            (&mut continued, MAX_CONTINUED)
+                        };
+                        if *attempt >= max {
+                            return Err(error.into());
+                        }
                         self.turn_measured(task, task.turn, engine.name())?;
                         self.budget_left(task)?;
                         if task.agents_stop.load(Ordering::SeqCst) {
                             return Err(EngineError("vérification interrompue".into()).into());
                         }
-                        let prompt = match (role, engine.output_cut_before_answer()) {
+                        let prompt = match (role, output_cut) {
                             ("summary", true) => CONTINUE_SUMMARY_AFTER_CUT,
                             ("summary", false) => CONTINUE_SUMMARY_AFTER_FAILURE,
                             (_, true) => CONTINUE_REVIEW_AFTER_CUT,
                             (_, false) => CONTINUE_REVIEW_AFTER_FAILURE,
                         };
-                        continued += 1;
+                        *attempt += 1;
                         self.record(
                             &task.id,
                             Some(task.turn),
                             "runtime.auxiliary_continued",
-                            json!({"role":role,"error":error.to_string(),"attempt":continued,"max":MAX_CONTINUED}),
+                            json!({
+                                "role": role,
+                                "error": error.to_string(),
+                                "attempt": *attempt,
+                                "max": max,
+                                "cause": if output_cut { "output_cut" } else { "failure" },
+                            }),
                         )?;
-                        engine.start_turn(prompt)?;
+                        engine.continue_turn(prompt)?;
                         task.spend.start_turn();
                         continue;
                     }

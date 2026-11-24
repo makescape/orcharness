@@ -134,6 +134,8 @@ pub struct ClaudeEngine {
     /// That response hit the output limit before producing an answer: `next` interrupts
     /// Claude Code, which would otherwise retry with the reasoning dropped.
     reasoning_cut: bool,
+    /// Reasoning cuts left to Claude Code in the current harness turn.
+    thinking_resumptions: u8,
     /// The cut left the session usable and calls for the short continuation.
     output_cut_before_answer: bool,
     prompt_accepted: bool,
@@ -203,6 +205,7 @@ impl ClaudeEngine {
             last_progress: Instant::now(),
             awaiting_answer: false,
             reasoning_cut: false,
+            thinking_resumptions: 0,
             output_cut_before_answer: false,
             prompt_accepted: false,
             pending_call: None,
@@ -392,7 +395,7 @@ impl ClaudeEngine {
             }
             let ended = message["type"] == "result";
             let aborted = ended && events::was_interrupted(&message);
-            self.handle(message)?;
+            self.handle(message, true)?;
             if ended {
                 if aborted && confirmed && !self.auth_failed {
                     self.continuable = true;
@@ -654,6 +657,11 @@ impl Engine for ClaudeEngine {
     }
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.thinking_resumptions = 0;
+        self.continue_turn(consigne)
+    }
+
+    fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.prompt_accepted = false;
         self.continuable = false;
         self.awaiting_answer = false;
@@ -807,7 +815,7 @@ impl Engine for ClaudeEngine {
                 if events::foreground_progress(&message) {
                     self.last_progress = Instant::now();
                 }
-                if let Err(error) = self.handle(message) {
+                if let Err(error) = self.handle(message, false) {
                     // A refused session must not keep running.
                     if self.deadline.is_some() {
                         self.stop(&error.0, false);

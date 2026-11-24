@@ -1,6 +1,6 @@
 //! Events of escape's own loop: the consigne, the engine's messages, and
-//! each `run_code` from its request to its result. The only stateful part:
-//! a tool stays pending until a refusal, a result or the end of the turn.
+//! each `run_code` from its request to its result. Tracks pending tools and
+//! the current turn's output cut and failure.
 use super::emit::{capped, str_of, Emit};
 use crate::transcript::model::{Block, Entry, Executor, ImageRef, MessageKind, Role};
 use crate::transcript::MAX_TEXT;
@@ -19,6 +19,8 @@ struct Pending {
 #[derive(Debug, Default)]
 pub(super) struct Turn {
     pending: Vec<(String, Pending)>,
+    output_cut: Option<(Option<u32>, String)>,
+    failure: Option<(u32, String)>,
 }
 
 impl Turn {
@@ -38,9 +40,17 @@ impl Turn {
     pub fn project(&mut self, emit: &Emit) -> Option<Vec<Entry>> {
         let p = &emit.event.payload;
         Some(match emit.event.kind.as_str() {
-            "turn.started" if str_of(p, "consigne").is_empty() && p["mail"].is_array() => vec![],
-            "turn.started" if p["goal"].is_object() => vec![emit.notice(goal_turn(&p["goal"]))],
-            "turn.started" => vec![emit.text(Role::User, str_of(p, "consigne"))],
+            "turn.started" => {
+                self.failure = None;
+                let consigne = str_of(p, "consigne");
+                if consigne.is_empty() && p["mail"].is_array() {
+                    vec![]
+                } else if p["goal"].is_object() {
+                    vec![emit.notice(goal_turn(&p["goal"]))]
+                } else {
+                    vec![emit.text(Role::User, consigne)]
+                }
+            }
             // What the user sent: it opens the goal's turns in the thread, as a message would.
             "goal.created" => vec![emit.text(Role::User, &format!("/goal {}", p["spec"]["objective"].as_str().unwrap_or_default()))],
             "goal.claimed" => vec![emit.notice("Objectif déclaré atteint par le modèle.".into())],
@@ -203,13 +213,30 @@ impl Turn {
                     }],
                 )]
             }
+            "runtime.turn_continued" if p["cause"] == "output_cut" => {
+                self.output_cut = p["error"].as_str().map(|error| (emit.event.turn, error.to_owned()));
+                vec![emit.notice("Réponse coupée : le modèle a atteint sa limite de sortie en plein \
+                    raisonnement, sans rien exécuter. Nouvelle tentative en cours.".into())]
+            }
             "turn.failed" | "turn.finished" | "turn.interrupted" => {
+                let output_cut = self.output_cut.take();
                 let mut entries: Vec<Entry> = std::mem::take(&mut self.pending)
                     .into_iter()
                     .map(|(id, pending)| emit.result(&id, "no_result", &pending.output, None))
                     .collect();
                 if emit.event.kind == "turn.failed" {
-                    entries.push(emit.notice(capped(str_of(p, "error"))));
+                    let error = p["error"].as_str();
+                    self.failure = emit.event.turn.zip(error).map(|(turn, error)| (turn, error.to_owned()));
+                    let text = if output_cut.is_some_and(|(turn, previous)| {
+                        turn == emit.event.turn && Some(previous.as_str()) == error
+                    }) {
+                        "Tour arrêté : le modèle a de nouveau atteint sa limite de sortie en \
+                            raisonnant, sans rien exécuter. Découpe la demande en étapes plus \
+                            petites, ou demande-lui de commencer par écrire du code."
+                    } else {
+                        error.unwrap_or_default()
+                    };
+                    entries.push(emit.notice(capped(text)));
                 }
                 if emit.event.kind == "turn.interrupted" {
                     entries.push(emit.notice("turn interrupted: escape stopped before it ended".into()));
@@ -234,6 +261,10 @@ impl Turn {
             "task.engine_changed" => vec![emit.notice(engine_change(p))],
             // Its engine's process ended, then a new one started from a recap, within a
             // bounded number of restarts (DEV-ESC-100).
+            "task.engine_exited" if p["code"].is_null() && p["signal"].is_null()
+                && self.failure.as_ref().is_some_and(|(turn, error)| {
+                    Some(*turn) == emit.event.turn && p["reason"].as_str() == Some(error.as_str())
+                }) => vec![],
             "task.engine_exited" => vec![emit.notice(engine_exit(p))],
             "task.engine_restarted" | "task.engine_restart_refused" => {
                 vec![emit.notice(format!(

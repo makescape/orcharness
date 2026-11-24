@@ -25,6 +25,9 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
                 }],
             )]
         }
+        "engine.claude.thinking_resumed" => {
+            vec![emit.notice("Raisonnement repris après une coupure.".into())]
+        }
         "engine.claude.tool" => vec![tool_use(
             emit,
             str_of(p, "id"),

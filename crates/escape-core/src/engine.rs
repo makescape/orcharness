@@ -634,6 +634,10 @@ pub trait Engine: Send {
         Ok(())
     }
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError>;
+    /// Send a follow-up prompt within the current harness turn.
+    fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.start_turn(consigne)
+    }
     /// Whether the current prompt reached the provider. Engines that only prepare
     /// locally in `start_turn` keep this false until a successful response, even
     /// when `next` subsequently fails. Reset for each new turn.

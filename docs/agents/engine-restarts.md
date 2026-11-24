@@ -59,7 +59,8 @@ The CLI (`escape-harness`) does not restart.
 in the thread between turns: "Codex s’est arrêté · signal 9." (Codex stopped · signal 9.), "Moteur relancé · reprise avec
 résumé · Codex, relance 1 sur 3 en 5 min." (Engine restarted · resume with summary · Codex, restart 1 of 3 in 5 min.)
 in neutral style; "Relance de Codex impossible · …" (Could not restart Codex · …) and "Moteur non relancé · …" (Engine not
-restarted · …) as errors (red), never amber. The Journal summarizes them and marks the last two as `err`. `journal check`
+restarted · …) as errors (red), never amber. The thread omits an exit with neither a code nor a signal when its reason
+matches the journaled failure of the same turn. The Journal summarizes them and marks the last two as `err`. `journal check`
 warns about an engine exit that is not a cap (`engine.exited`) and a refused restart.
 
 **Tests.** `escape-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
@@ -82,14 +83,31 @@ the output limit or an overloaded API (`events::continuable` in `escape-engine-c
 and a usage limit stay fatal.
 
 In escape mode, a main-thread `message_delta` with `stop_reason: max_tokens` before any `text` or `tool_use`
-block triggers an interrupt before Claude Code's own retry. That retry asks the model to reason again because
-Claude Code dropped the previous thinking. On Terminal-Bench (22/11/2026), it led to repeated
-20-minute responses without a cell and also encountered the safeguard refusal. The direct CLI and the SDK bridge
+block normally triggers an interrupt before Claude Code retries from scratch. The direct CLI and the SDK bridge
 use partial stream events with Claude Code's default thinking display. The stop reason and block types suffice even
 with omitted thinking text. After the active prompt's terminal result, a confirmed abort is reported as a
 continuable error (`réflexion coupée par la limite de sortie`). Stream and terminal usage are reconciled and charged
 against the budget before the next prompt. `Engine::output_cut_before_answer` selects a short continuation about the
 output limit and the next action. For the main turn, it asks the model to use `run_code` in small, verified steps.
+
+Claude Code 2.1.331 supports continuing a truncated thinking block via the API beta
+`thinking-resumption-2026-07-17`, gated by the server flag `tengu_thinking_block_resumption`. When `resumable`
+is the boolean `true` on the stream event or its `delta`, escape leaves the request running and records
+`engine.claude.thinking_resumable` with the request ID and attempt. An assistant frame with
+`resumed_from_incomplete_thinking: true` records `engine.claude.thinking_resumed` with its request ID. These events
+contain only metadata. Each turn allows three cuts to resume in Claude Code, including across follow-up prompts.
+After three, escape interrupts even when the signal is present. A cut without the signal is interrupted immediately.
+The SDK bridge forwards both fields unchanged. The flag was off on both of the owner's accounts on 24/11/2026.
+The resumable stream has been tested with fake Claude Code through the direct CLI and the SDK bridge.
+
+On 24/11/2026, Terminal-Bench `photonic-waveguide-routing` on Claude Code 2.1.331 produced these cuts before any
+cell ran. The repeated attempts each took about 20 minutes and cost $2.56.
+
+| Job | Model, effort | Outcome |
+| --- | --- | --- |
+| `tb3h-escape-20261124-1213` | Opus 5.5, max | Three cuts in a row, 20 minutes and 128,000 output tokens each, no cell. Stopped by hand. |
+| `tb3h-escape-20261124-1329` | Opus 5.5, high | Cut after 25 minutes at 128,000 output tokens, no cell. |
+| `tb3h-escape-20261124-1403` | Opus 5, max | Cut after 14 minutes at 64,000 output tokens, no cell. |
 
 Escape sends no reasoning text in continuation prompts. On Terminal-Bench (`photonic-waveguide-routing`,
 22/11/2026), a user message containing 121,453 characters of the model's own reasoning was refused as
@@ -100,8 +118,8 @@ describe refusals after quoting displayed thinking or requesting a checkpoint.
 [Claude Code #102572](https://github.com/anthropics/claude-code/issues/102572)
 
 The Messages API documents preserving thinking by replaying the complete, unmodified signed block as assistant
-content. The Claude Code and Agent SDK interfaces used here accept user prompts and provide no way to replay that
-assistant block. [Claude Platform Docs](https://platform.claude.com/docs/en/build-with-claude/thinking)
+content. In this integration, Claude Code owns the conversation history and handles any native resumption.
+[Claude Platform Docs](https://platform.claude.com/docs/en/build-with-claude/thinking)
 
 The tests `a_reasoning_cut_continues_with_a_short_prompt` and
 `a_reasoning_cut_continues_with_a_short_prompt_through_the_sdk_bridge` exercise omitted and visible thinking
@@ -130,19 +148,32 @@ fallback on, and Unharnessed's published Terminal-Bench run shows "Claude Opus 5
 refused (21/11/2026); a score measured with it on must say so. Test:
 `the_refusal_fallback_flag_leaves_claude_code_its_fallback`.
 
-The turn loop (`harness/turn/mod.rs`) then journals `runtime.turn_continued` (`error`, `attempt`, `max`) and starts a
-continuation turn in the same session with the short prompt above or `CONTINUE_AFTER_FAILURE` for other
-continuable errors (`harness/messages.rs`). At most 4 per turn
-(`MAX_CONTINUED`; one Terminal-Bench turn met five stalled streams); past them the error fails the turn as any other. The budget and the runtime's room are checked first,
+The turn loop (`harness/turn/mod.rs`) then journals `runtime.turn_continued` (`error`, `attempt`, `max`, `cause`) and
+starts a continuation in the same session. `cause` is `output_cut` when `Engine::output_cut_before_answer` selects
+the short prompt above and `failure` when the loop uses `CONTINUE_AFTER_FAILURE` (`harness/messages.rs`). A reasoning
+cut has one continuation per turn. Its thread notice reads
+“Réponse coupée : le modèle a atteint sa limite de sortie en plein raisonnement, sans rien exécuter. Nouvelle tentative en cours.”
+A second such cut fails the turn with the engine's error. If the journaled `turn.failed` error equals the last
+`output_cut` continuation's error in that turn, the `turn.failed` notice reads
+“Tour arrêté : le modèle a de nouveau atteint sa limite de sortie en raisonnant, sans rien exécuter. Découpe la demande en étapes plus petites, ou demande-lui de commencer par écrire du code.”
+Other failures display the journaled error. Only `output_cut` continuations produce a notice, so older events without
+`cause` remain silent. When Claude Code natively resumes thinking, `engine.claude.thinking_resumed` displays
+“Raisonnement repris après une coupure.” The preceding `engine.claude.thinking_resumable` event is silent.
+Other continuable errors have a separate allowance of four per turn
+(`MAX_CONTINUED`; one Terminal-Bench turn met five stalled streams). The journal uses the attempt and maximum for the
+applicable allowance. The budget and the runtime's room are checked first,
 as for the final-message request. Tests: `a_response_cut_by_the_output_limit_continues_in_the_same_turn` and
 `a_refusal_ends_the_turn_and_is_never_continued`, `continuations_stop_after_four_and_the_turn_fails`
 (`crates/escape-engine-claude/tests/claude.rs`, fake Claude Code `FAKE_TURN=cut_once`, `cut_always` and `refusal`).
 A stop requested meanwhile ends the turn before any continuation; only the engine's own error is continued (a pool or
 journal error never is); the failed request is measured before the next starts; Claude Code's "API Error" text is
-not passed on as an agent message. Each continuation opens a new engine timeout, as each tool result already does,
-and at most four continuations can open one. After an overloaded API, Claude Code has already spent its own retries.
-An auxiliary session can also continue at most four times. Its short continuation keeps the original summary
+not passed on as an agent message. Each continuation opens a new engine timeout, as each tool result already does.
+After an overloaded API, Claude Code has already spent its own retries.
+Review and summary sessions use the same two allowances. The short continuation keeps the original summary
 requirements or asks the reviewer to inspect missing evidence in the read-only kernel and return the requested
-verdict and report. The journal records `runtime.auxiliary_continued` (`role`, `error`, `attempt`, `max`).
-Tests include `a_cut_review_answer_continues_and_still_gives_a_verdict` and
-`a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt`.
+verdict and report. The journal records `runtime.auxiliary_continued` (`role`, `error`, `attempt`, `max`, `cause`).
+Auxiliary continuations are silent in the thread.
+Tests include `two_reasoning_cuts_fail_after_one_continuation`,
+`the_fourth_resumable_reasoning_cut_interrupts_and_the_limit_survives_the_continuation`,
+`a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt` and
+`two_reasoning_cuts_end_the_review_after_one_continuation`.
