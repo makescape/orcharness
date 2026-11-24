@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "escape-api"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-core",
  "escape-platform",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "escape-bench"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-core",
  "escape-engine-codex",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "escape-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aho-corasick",
  "core-foundation-sys",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "escape-engine-acp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-core",
  "escape-kernel",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "escape-engine-claude"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-core",
  "escape-kernel",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "escape-engine-codex"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-core",
  "escape-kernel",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "escape-git"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-platform",
  "libc",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "escape-harness"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-api",
  "escape-bench",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "escape-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "chrono",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "escape-kernel"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-platform",
  "escape-protocol",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "escape-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "rcgen",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "escape-platform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dunce",
  "libc",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "escape-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "escape-rpc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "escape-sandbox"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-platform",
  "landlock",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "escape-search"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-git",
  "escape-platform",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "escape-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "escape-platform",
  "rusqlite",
