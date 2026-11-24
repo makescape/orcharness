@@ -17,6 +17,8 @@ pub const FLAGS_ENV: &str = "ESCAPE_FLAGS";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Flag {
     ClaudeSdk,
+    /// Claude Code's Auto classifier for kernel tools in escape mode.
+    ClaudeAutoClassifier,
     /// Claude Code's own refusal fallback: a refused answer is retried on another model.
     ClaudeRefusalFallback,
     RuntimeContext,
@@ -44,6 +46,8 @@ pub enum Flag {
     /// `escape.service(...)`: HTTPS calls under a declared identity whose credential the
     /// harness adds (`harness::secret_broker`).
     SecretsBroker,
+    /// Public web access through host calls from the isolated kernel.
+    WebAccess,
     /// Provider instances of `providers.json` on an OpenAI-compatible HTTPS endpoint.
     ProvidersDeclarative,
     /// The host starts ordinary tasks at the times of `schedules.json` (phase 1).
@@ -75,7 +79,7 @@ pub enum Flag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
-    /// Being built: off by default, may change without notice.
+    /// May change without notice.
     Experimental,
     /// Complete, being validated with real accounts before becoming the default.
     Beta,
@@ -108,6 +112,14 @@ pub const FLAGS: &[FlagSpec] = &[
                   binaire officiel et son propre login. Actif par défaut ; désactivé, escape pilote \
                   `claude -p` directement.",
     },
+    FlagSpec {
+        flag: Flag::ClaudeAutoClassifier,
+        name: "claude.auto_classifier",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Moteurs et comptes",
+        summary: "Par défaut, en mode Auto avec le pont SDK et un kernel isolé, le harness et le +                  sandbox contrôlent seuls les appels à run_code. Active ce flag pour rétablir la +                  vérification par Claude Code. Sans isolation du kernel, Claude Code vérifie +                  toujours ces appels.",
+    },
     // Off by default so that a run is answered by the model under test and a refusal stays
     // visible. On, Claude Code retries a refused answer on another model and keeps it for the
     // session (`claude.refusal` with `fallback: true`); Harbor's Claude Code agent leaves it on,
@@ -123,6 +135,14 @@ pub const FLAGS: &[FlagSpec] = &[
                   garde pour la session ; chaque bascule est journalisée (claude.refusal). Inactif, \
                   un refus termine le tour.",
     },
+    FlagSpec {
+        flag: Flag::WebAccess,
+        name: "web.access",
+        default: true,
+        stage: Stage::Beta,
+        block: "Kernel",
+        summary: "Accès au web public actif par défaut avec escape.fetch et escape.web_search. +                  En modes Demander et Auto, une carte est requise pour les appels sans +                  autorisation applicable et pour chaque appel d’une tâche contaminée. Le mode +                  Plan refuse ces appels.",
+    },
     FlagSpec { flag: Flag::RuntimeContext, name: "runtime.context", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
     FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
@@ -131,7 +151,7 @@ pub const FLAGS: &[FlagSpec] = &[
     // Unharnessed's goal mode asks on Terminal-Bench (21/11/2026); a separate reviewer starts
     // from a summary and seldom asked for a correction.
     FlagSpec { flag: Flag::RuntimeSelfCheck, name: "runtime.self_check", default: false, stage: Stage::Experimental,
-        block: "Boucle de tâche", summary: "Avant de finir un tour où il a agi, le modèle vérifie une fois son travail contre chaque exigence de la consigne, avec des contrôles refaits, et corrige." },
+        block: "Boucle de tâche", summary: "Après une modification de fichier ou une commande en arrière-plan, le modèle refait une fois les contrôles de la consigne et corrige uniquement les écarts constatés. La première réponse est conservée si l’audit ne change aucun fichier." },
     // Designed on 21/11/2026 from Unharnessed's goal mode (`docs/agents/goal-loop.md`). Off: a
     // score measured with it on says so.
     FlagSpec { flag: Flag::RuntimeGoal, name: "runtime.goal", default: false, stage: Stage::Experimental,
@@ -585,6 +605,7 @@ mod tests {
                 "search.index": { "on": false, "source": "default" },
                 "kernel.python_env": { "on": true, "source": "default" },
                 "claude.sdk": { "on": true, "source": "default" },
+                "claude.auto_classifier": { "on": false, "source": "default" },
                 "claude.refusal_fallback": { "on": false, "source": "default" },
                 "runtime.context": { "on": false, "source": "default" },
                 "runtime.self_check": { "on": false, "source": "default" },
@@ -602,6 +623,7 @@ mod tests {
                 "plan.combine": { "on": false, "source": "default" },
                 "orchestration.mail": { "on": false, "source": "default" },
                 "orchestration.wake": { "on": false, "source": "default" },
+                "web.access": { "on": true, "source": "default" },
                 "changes.publish": { "on": false, "source": "default" },
             })
         );
@@ -619,6 +641,24 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn the_claude_auto_classifier_defaults_off_and_can_be_turned_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = Flag::parse("claude.auto_classifier").unwrap();
+        assert_eq!(flag, Flag::ClaudeAutoClassifier);
+        assert_eq!(flag.spec().stage, Stage::Experimental);
+        assert!(!Flags::default().on(flag));
+
+        write_file(dir.path(), flag, Some(true)).unwrap();
+        let flags = Flags::load(dir.path(), None, &[]).unwrap();
+        assert!(flags.on(flag));
+        assert_eq!(flags.source(flag), Source::File);
+
+        let flags = Flags::load(dir.path(), Some("claude.auto_classifier=off"), &[]).unwrap();
+        assert!(!flags.on(flag));
+        assert_eq!(flags.source(flag), Source::Env);
     }
 
     #[test]

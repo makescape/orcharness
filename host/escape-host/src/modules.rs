@@ -17,9 +17,7 @@ use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// The flags a window may set: the modules of the roadmap, nothing that changes what a
-/// permission mode or the sandbox promises (`engine.sandbox` stays a choice made on the
-/// machine itself, in `flags.json`, the environment or the command line).
+/// The flags a window may set. `engine.sandbox` stays a choice made on the machine itself.
 const SETTABLE: &[Flag] = &[
     Flag::QuotaFallback,
     Flag::SecretsBroker,
@@ -28,6 +26,8 @@ const SETTABLE: &[Flag] = &[
     Flag::ChangesPublish,
     Flag::ChangesRebase,
     Flag::PlanCombine,
+    Flag::ClaudeAutoClassifier,
+    Flag::WebAccess,
 ];
 
 /// Refused unless `flag` was on when this harness opened: said with what to do.
@@ -548,29 +548,41 @@ mod tests {
     }
 
     #[test]
-    fn the_window_sets_the_flags_of_the_modules_only() {
+    fn the_window_sets_listed_flags_for_the_next_harness() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().to_path_buf());
         let listed = host.flags().unwrap();
         let of = |views: &[FlagView], name: &str| {
             views.iter().find(|f| f.name == name).cloned().unwrap()
         };
-        let schedules = of(&listed, "schedules");
-        assert!(schedules.settable && !schedules.on && !schedules.next);
         assert!(!of(&listed, "engine.sandbox").settable);
-        // Kept in the file, applied by the next harness: this one still reads it off.
-        let after = host
-            .set_flag(FlagSet {
-                name: "schedules".into(),
-                on: Some(true),
-            })
-            .unwrap();
-        let schedules = of(&after, "schedules");
-        assert!(!schedules.on && schedules.next, "{schedules:?}");
+        for (name, default, stage) in [
+            ("schedules", false, "experimental"),
+            ("web.access", true, "beta"),
+        ] {
+            let before = of(&listed, name);
+            assert!(before.settable && before.on == default && before.next == default);
+            assert_eq!(before.stage, stage);
+            // The setting is applied by the next harness.
+            let after = host
+                .set_flag(FlagSet {
+                    name: name.into(),
+                    on: Some(!default),
+                })
+                .unwrap();
+            let pending = of(&after, name);
+            assert_eq!((pending.on, pending.next), (default, !default));
+        }
         let reopened = HarnessHost::open(dir.path().to_path_buf());
-        let schedules = of(&reopened.flags().unwrap(), "schedules");
-        assert!(schedules.on && schedules.source == "file", "{schedules:?}");
-        // What a mode or the sandbox promises is never set from a window.
+        let listed = reopened.flags().unwrap();
+        for (name, on) in [("schedules", true), ("web.access", false)] {
+            let active = of(&listed, name);
+            assert!(
+                active.on == on && active.next == on && active.source == "file",
+                "{active:?}"
+            );
+        }
+        // The engine sandbox stays a machine setting.
         let refused = host
             .set_flag(FlagSet {
                 name: "engine.sandbox".into(),
@@ -582,5 +594,30 @@ mod tests {
             "{refused}"
         );
         assert!(of(&host.flags().unwrap(), "engine.sandbox").next);
+    }
+
+    #[test]
+    fn the_window_can_turn_on_the_claude_auto_classifier_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let classifier = |host: &HarnessHost| {
+            host.flags()
+                .unwrap()
+                .into_iter()
+                .find(|view| view.name == "claude.auto_classifier")
+                .unwrap()
+        };
+        let before = classifier(&host);
+        assert!(before.settable && !before.on && !before.next);
+        host.set_flag(FlagSet {
+            name: before.name,
+            on: Some(true),
+        })
+        .unwrap();
+        let pending = classifier(&host);
+        assert!(!pending.on && pending.next);
+        let reopened = classifier(&HarnessHost::open(dir.path().to_path_buf()));
+        assert!(reopened.on && reopened.next);
+        assert_eq!(reopened.source, "file");
     }
 }

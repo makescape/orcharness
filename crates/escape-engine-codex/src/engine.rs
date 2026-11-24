@@ -6,16 +6,17 @@
 //! the tool list sent to the model is checked (`tools`) before any tool call is
 //! honored, on every thread, whether its version was validated or not.
 use super::client::{AppServer, Message};
-use super::tools::ToolSet;
+use super::tools::{ToolSet, INERT_WEB_SEARCH_TOOLS};
 use super::{auth, CodexConfig, Mode, CODEX_VERSION};
 use escape_core::engine::{
     compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, StoppedUsage,
-    ToolResult,
+    ToolResult, WebSearchSandbox,
 };
+use escape_core::harness::AgentDeadline;
 use escape_core::permissions::PermissionMode;
 use escape_core::usage::{self, TokenUsage, FAST_SUFFIX};
-use serde_json::{json, Value};
-use std::path::PathBuf;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const TOOL_NAME: &str = "run_code";
@@ -88,12 +89,101 @@ fn thread_start_params(config: &CodexConfig, cwd: &std::path::Path) -> Value {
     params
 }
 
+fn read_search_config(
+    server: &mut AppServer,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<Value, EngineError> {
+    server
+        .request(
+            "config/read",
+            json!({"cwd": cwd, "includeLayers": false}),
+            timeout,
+        )
+        .map_err(err)
+}
+
+fn search_mcp_servers(response: &Value) -> Result<Option<&Map<String, Value>>, EngineError> {
+    let config = &response["config"];
+    if config["web_search"] != "live"
+        || config["sandbox_mode"] != "read-only"
+        || config["approval_policy"] != "never"
+    {
+        return Err(EngineError(
+            "configuration de recherche isolée refusée par Codex".into(),
+        ));
+    }
+    match config.get("mcp_servers") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(servers)) => Ok(Some(servers)),
+        _ => Err(EngineError(
+            "Codex a renvoyé une liste de serveurs MCP illisible pour la recherche".into(),
+        )),
+    }
+}
+
+fn disable_mcp_servers(names: &[String]) -> String {
+    // Codex splits dots in CLI paths even inside quotes. TOML inline tables
+    // preserve each key and merge enabled=false into the existing server config.
+    let entries = names
+        .iter()
+        .map(|name| {
+            let key = json!(name).to_string().replace('\u{7f}', r"\u007f");
+            format!("{key}={{enabled=false}}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("mcp_servers={{{entries}}}")
+}
+
+fn search_mcp_error(names: &[String], error: EngineError) -> EngineError {
+    if names.is_empty() {
+        return error;
+    }
+    let names = names
+        .iter()
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason = error.0;
+    EngineError(format!(
+        "impossible de confirmer la désactivation MCP pour {names} : {reason}"
+    ))
+}
+
+fn verify_search_config(response: &Value, names: &[String]) -> Result<(), EngineError> {
+    let servers = search_mcp_servers(response).map_err(|error| search_mcp_error(names, error))?;
+    let unconfirmed = servers
+        .into_iter()
+        .flatten()
+        .find_map(|(name, server)| (server["enabled"] != false).then_some(name))
+        // The override changes a setting and leaves the server in the effective config.
+        .or_else(|| {
+            names
+                .iter()
+                .find(|name| servers.is_none_or(|servers| !servers.contains_key(*name)))
+        });
+    if let Some(name) = unconfirmed {
+        return Err(EngineError(format!(
+            "désactivation du serveur MCP {name:?} non confirmée par Codex pour la recherche"
+        )));
+    }
+    Ok(())
+}
+
+struct WebSearchSession {
+    _sandbox: WebSearchSandbox,
+    cwd: PathBuf,
+    mcp_names: Vec<String>,
+}
+
 pub struct CodexEngine {
     runtime: bool,
     runtime_path: Option<PathBuf>,
     config: CodexConfig,
     server: AppServer,
     cwd: Option<PathBuf>,
+    web_search: Option<WebSearchSession>,
     turn_timeout: Duration,
     thread_id: Option<String>,
     turn_id: Option<String>,
@@ -137,18 +227,73 @@ impl CodexEngine {
     pub fn connect_until(
         config: CodexConfig,
         turn_timeout: Duration,
-        deadline: Option<escape_core::harness::AgentDeadline>,
+        deadline: Option<AgentDeadline>,
+    ) -> Result<Self, EngineError> {
+        Self::connect_session(config, turn_timeout, deadline, None)
+    }
+
+    fn connect_session(
+        config: CodexConfig,
+        turn_timeout: Duration,
+        deadline: Option<AgentDeadline>,
+        search: Option<WebSearchSandbox>,
     ) -> Result<Self, EngineError> {
         escape_sandbox::require().map_err(err)?;
-        let (mut server, version) = config.connect_versioned_until(deadline).map_err(err)?;
-        if config.mode == Mode::Escape && !config.accepts(version.as_deref()) {
-            return Err(EngineError(format!(
-                "Codex {} n'est pas une version qu'escape fait tourner ({}) : installer la \
-                 version {CODEX_VERSION} depuis escape, ou valider la nouvelle avec le test de contrat",
-                version.as_deref().unwrap_or("de version inconnue"),
-                config.accepted_versions.join(", ")
-            )));
-        }
+        let check_version = |version: Option<&str>| {
+            if config.mode == Mode::Escape && !config.accepts(version) {
+                return Err(EngineError(format!(
+                    "Codex {} n'est pas une version qu'escape fait tourner ({}) : installer la \
+                     version {CODEX_VERSION} depuis escape, ou valider la nouvelle avec le test de contrat",
+                    version.unwrap_or("de version inconnue"),
+                    config.accepted_versions.join(", ")
+                )));
+            }
+            Ok(())
+        };
+        let search_cwd = search
+            .as_ref()
+            .map(|search| {
+                // Keep the model catalog outside the thread's empty directory.
+                let cwd = search.cwd.join("work");
+                std::fs::create_dir(&cwd)?;
+                config.write_search_model_catalog(&search.cwd)?;
+                Ok::<_, std::io::Error>(cwd)
+            })
+            .transpose()
+            .map_err(err)?;
+        let (mut server, mut version) = config
+            .start_app_server(deadline.as_ref(), search.as_ref(), None)
+            .map_err(err)?;
+        check_version(version.as_deref())?;
+        let web_search = if let Some((sandbox, cwd)) = search.zip(search_cwd) {
+            // Discovery uses only the config API. Close that process before
+            // starting the one that can handle a search thread.
+            let response = read_search_config(&mut server, &cwd, config.request_timeout)?;
+            let mcp_names: Vec<_> = search_mcp_servers(&response)?
+                .into_iter()
+                .flat_map(Map::keys)
+                .cloned()
+                .collect();
+            if !mcp_names.is_empty() {
+                drop(server);
+                (server, version) = config
+                    .start_app_server(
+                        deadline.as_ref(),
+                        Some(&sandbox),
+                        Some(&disable_mcp_servers(&mcp_names)),
+                    )
+                    .map_err(|error| search_mcp_error(&mcp_names, err(error)))?;
+                check_version(version.as_deref())?;
+            }
+            Some(WebSearchSession {
+                _sandbox: sandbox,
+                cwd,
+                mcp_names,
+            })
+        } else {
+            None
+        };
+        config.borrow_cli_login(&mut server).map_err(err)?;
         let account = auth::account(&mut server).map_err(err)?;
         if account.kind.is_none() && account.requires_openai_auth {
             return Err(EngineError(
@@ -169,6 +314,7 @@ impl CodexEngine {
             last_request_tokens: None,
             queued: None,
             cwd: None,
+            web_search,
             turn_timeout,
             thread_id: None,
             turn_id: None,
@@ -181,9 +327,30 @@ impl CodexEngine {
         })
     }
 
+    pub fn connect_web_search(
+        mut config: CodexConfig,
+        worktree: &Path,
+        deadline: &AgentDeadline,
+    ) -> Result<Self, EngineError> {
+        if config.gateway.is_some() {
+            return Err(EngineError(
+                "ce fournisseur Codex n’offre pas de recherche native".into(),
+            ));
+        }
+        let search = WebSearchSandbox::new(worktree)?;
+        config.sandbox = Some(search.profile_paths());
+        config.mode = Mode::Escape;
+        Self::connect_session(
+            config,
+            deadline.remaining().map_err(err)?,
+            Some(deadline.clone()),
+            Some(search),
+        )
+    }
+
     /// Working directory of the Codex thread: the task worktree. Fixed once the thread exists.
     pub fn set_cwd(&mut self, cwd: PathBuf) {
-        if self.thread_id.is_none() {
+        if self.thread_id.is_none() && self.web_search.is_none() {
             self.cwd = Some(cwd);
         }
     }
@@ -197,10 +364,21 @@ impl CodexEngine {
             return Ok(id.clone());
         }
         let cwd = self
-            .cwd
-            .clone()
+            .web_search
+            .as_ref()
+            .map(|search| &search.cwd)
+            .or(self.cwd.as_ref())
             .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
-        let mut params = thread_start_params(&self.config, &cwd);
+        let mut params = thread_start_params(&self.config, cwd);
+        if let Some(search) = &self.web_search {
+            let config = read_search_config(&mut self.server, cwd, self.config.request_timeout)
+                .map_err(|error| search_mcp_error(&search.mcp_names, error))?;
+            verify_search_config(&config, &search.mcp_names)?;
+            params["dynamicTools"] = json!([]);
+            params["approvalPolicy"] = json!("never");
+            params["developerInstructions"] =
+                json!("You perform a single public web search and return structured results.");
+        }
         if self.runtime {
             params["config"] = json!({"model_auto_compact_token_limit":i64::MAX});
         }
@@ -322,6 +500,19 @@ impl CodexEngine {
 
     fn handle(&mut self, message: Message) -> Result<Option<EngineStep>, EngineError> {
         match message {
+            Message::Request { method, params, .. }
+                if self.web_search.is_some() && method != "account/chatgptAuthTokens/refresh" =>
+            {
+                // The search thread never answers an interactive tool request.
+                let tool = match method.as_str() {
+                    "item/tool/requestUserInput" => "functions.request_user_input",
+                    "item/tool/call" => params["tool"].as_str().unwrap_or(&method),
+                    _ => &method,
+                };
+                Err(self.refuse_tools(format!(
+                    "Codex a appelé un outil interdit pendant la recherche web : {tool}"
+                )))
+            }
             Message::Request { id, method, .. }
                 if method == "item/tool/call"
                     && self.config.mode == Mode::Escape
@@ -379,10 +570,25 @@ impl CodexEngine {
             Message::Notification { method, params }
                 if method == "rawResponseItem/completed" && self.config.mode == Mode::Escape =>
             {
-                let Some(tools) = params.get("item").and_then(ToolSet::from_item) else {
+                let item = &params["item"];
+                // Full Responses sends its tool definitions separately from input
+                // items. Also check attempted calls in raw events on that transport.
+                if self.web_search.is_some() {
+                    if let Some(tool) = forbidden_search_call(item) {
+                        return Err(self.refuse_tools(format!(
+                            "Codex a appelé un outil interdit pendant la recherche web : {tool}"
+                        )));
+                    }
+                }
+                let Some(tools) = ToolSet::from_item(item) else {
                     return Ok(self.trace(method, params));
                 };
-                tools.check().map_err(|reason| self.refuse_tools(reason))?;
+                let checked = if self.web_search.is_some() {
+                    tools.check_web_search()
+                } else {
+                    tools.check()
+                };
+                checked.map_err(|reason| self.refuse_tools(reason))?;
                 let payload = json!({ "version": self.version, "tools": tools });
                 self.tools = Some(tools);
                 Ok(Some(EngineStep::Event {
@@ -404,6 +610,10 @@ impl CodexEngine {
                             .map(|text| EngineStep::Say {
                                 text: text.to_owned(),
                             }),
+                        Some("webSearch") if self.web_search.is_some() => Some(EngineStep::Event {
+                            kind: "web.search_performed".into(),
+                            payload: Value::Null,
+                        }),
                         Some("reasoning") => {
                             let summary = item.get("summary").cloned().unwrap_or(Value::Null);
                             let empty =
@@ -481,6 +691,23 @@ impl CodexEngine {
     }
 }
 
+fn forbidden_search_call(item: &Value) -> Option<String> {
+    let kind = item["type"].as_str()?;
+    match kind {
+        "function_call" | "custom_tool_call" => {
+            let name = item["name"].as_str().unwrap_or(kind);
+            let tool = match item["namespace"].as_str().filter(|s| !s.is_empty()) {
+                Some(namespace) => format!("{namespace}.{name}"),
+                None => name.to_owned(),
+            };
+            (kind != "function_call" || !INERT_WEB_SEARCH_TOOLS.contains(&tool.as_str()))
+                .then_some(tool)
+        }
+        "tool_search_call" | "mcp_call" | "local_shell_call" => Some(kind.to_owned()),
+        _ => None,
+    }
+}
+
 /// Already journaled in another form, or pure progress.
 const IGNORED: &[&str] = &[
     "item/started",
@@ -537,6 +764,10 @@ fn tool_response(result: &ToolResult) -> Value {
 }
 
 impl Engine for CodexEngine {
+    fn cli_version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
     fn auxiliary(&self, instructions: &str) -> Result<Box<dyn Engine>, EngineError> {
         let mut config = self.config.clone();
         config.capabilities.agents = false;
@@ -547,6 +778,20 @@ impl Engine for CodexEngine {
         engine.set_model(&self.turn_model)?;
         Ok(Box::new(engine))
     }
+    fn web_search(
+        &self,
+        worktree: &Path,
+        deadline: &escape_core::harness::AgentDeadline,
+    ) -> Option<Result<Box<dyn Engine>, EngineError>> {
+        (self.config.mode == Mode::Escape).then(|| {
+            let mut config = self.config.clone();
+            config.model = self.turn_model.model.clone().or(config.model);
+            let mut engine = Self::connect_web_search(config, worktree, deadline)?;
+            engine.set_model(&self.turn_model)?;
+            Ok(Box::new(engine) as Box<dyn Engine>)
+        })
+    }
+
     fn supports_runtime(&self) -> bool {
         self.config.mode == Mode::Escape
     }
@@ -668,6 +913,28 @@ impl Engine for CodexEngine {
         let thread = self.ensure_thread()?;
         let mut params =
             json!({ "threadId": thread, "input": [{ "type": "text", "text": consigne }] });
+        if self.web_search.is_some() {
+            params["outputSchema"] = json!({
+                "type": "object",
+                "properties": {
+                    "results": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "url": { "type": "string" },
+                                "snippet": { "type": "string" }
+                            },
+                            "required": ["title", "url", "snippet"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["results"],
+                "additionalProperties": false
+            });
+        }
         // Both hold for the next turns too (`TurnStartParams` of app-server).
         if let Some(model) = &self.turn_model.model {
             params["model"] = json!(model);
@@ -809,6 +1076,335 @@ impl Drop for CodexEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn web_search_falls_back_to_fake_codex_and_validates_the_result() {
+        use escape_core::engine::ScriptedEngine;
+        use escape_core::harness::AgentDeadline;
+        use escape_core::permissions::{Decision, StaticApprover};
+        use escape_core::{Harness, HarnessConfig, NullSink};
+        use std::sync::Arc;
+
+        fn fallback(
+            data: &Path,
+            worktree: &Path,
+            deadline: &AgentDeadline,
+        ) -> Result<Box<dyn Engine>, EngineError> {
+            let mode = std::fs::read_to_string(data.join("fixture-mode")).map_err(err)?;
+            let mut config = CodexConfig::isolated(data);
+            config.program = vec![
+                "/usr/bin/env".into(),
+                format!("FAKE_LOG={}", data.join("fake.log").display()).into(),
+                format!("FAKE_SIGNED_IN={}", u8::from(mode != "signed-out")).into(),
+                format!("FAKE_WEB_BAD={}", u8::from(mode == "malformed")).into(),
+                format!(
+                    "FAKE_WEB_TOOL={}",
+                    if mode == "forbidden-tool" {
+                        "exec_command"
+                    } else {
+                        ""
+                    }
+                )
+                .into(),
+                format!("FAKE_VERSION={}", CODEX_VERSION).into(),
+                escape_kernel::find_python()
+                    .expect("fixture needs Python")
+                    .into(),
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_app_server.py").into(),
+            ];
+            let search = WebSearchSandbox::new(worktree)?;
+            // The fake is deliberately unsandboxed. The production constructor
+            // sets the engine profile before using this transport.
+            let mut engine = CodexEngine::connect_session(
+                config,
+                Duration::from_secs(5),
+                Some(deadline.clone()),
+                Some(search),
+            )?;
+            engine.set_model(&ModelChoice {
+                model: Some("gpt-6.1-sol".into()),
+                ..ModelChoice::default()
+            })?;
+            Ok(Box::new(engine))
+        }
+
+        if escape_sandbox::testing::backend_or_skip().is_none() || escape_sandbox::unwrapped() {
+            return;
+        }
+        let Some(python) = escape_kernel::find_python() else {
+            escape_sandbox::testing::skip("Python indisponible pour le transport scripté");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let data = dir.path().join("data");
+        let mut config = HarnessConfig::new(&data);
+        config.python = Some(python);
+        config.web_search_fallback = Some(fallback);
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut task = harness
+            .create_task_in_folder_with(&folder, "codex-search", PermissionMode::Full, None)
+            .unwrap();
+        for (mode, expected) in [
+            ("valid", "Codex result"),
+            ("malformed", "invalid JSON list"),
+            ("signed-out", "aucun compte ChatGPT connecté"),
+            ("forbidden-tool", "functions.exec_command"),
+        ] {
+            std::fs::write(data.join("fixture-mode"), mode).unwrap();
+            // The parent models a driver without native web search, such as ACP.
+            let mut parent = ScriptedEngine::from_cells(&["escape.web_search('test search')"]);
+            harness.run_turn(&mut task, "Search", &mut parent).unwrap();
+            let events = harness.journal().task_events(&task.id).unwrap();
+            let outcome = &events
+                .iter()
+                .rev()
+                .find(|event| event.kind == "kernel.result")
+                .unwrap()
+                .payload["outcome"];
+            let field = if mode == "valid" { "value" } else { "error" };
+            assert!(
+                outcome[field]
+                    .as_str()
+                    .is_some_and(|text| text.contains(expected)),
+                "{outcome}"
+            );
+            if mode == "forbidden-tool" {
+                let result = &events
+                    .iter()
+                    .rev()
+                    .find(|event| event.kind == "host.result")
+                    .unwrap()
+                    .payload;
+                assert_eq!(result["ok"], false);
+                assert!(result["error"].as_str().unwrap().contains(expected));
+            }
+        }
+        let events = harness.journal().task_events(&task.id).unwrap();
+        let starts: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "runtime.auxiliary_started")
+            .collect();
+        assert_eq!(starts.len(), 3);
+        for start in starts {
+            assert_eq!(start.payload["role"], "web_search");
+            assert_eq!(start.payload["engine"], "codex");
+            assert_eq!(start.payload["version"], CODEX_VERSION);
+        }
+        let usage: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "budget.usage")
+            .collect();
+        assert_eq!(usage.len(), 2);
+        assert!(usage
+            .iter()
+            .all(|event| event.payload["added"]["tokens"] == 15));
+        let frames = std::fs::read_to_string(data.join("fake.log")).unwrap();
+        let frames: Vec<Value> = frames
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let argv = frames[0]["argv"].as_array().unwrap();
+        assert!(argv.contains(&json!("web_search=\"live\"")));
+        for name in ["code_mode_host", "standalone_web_search"] {
+            assert!(argv
+                .windows(2)
+                .any(|args| args[0] == "--disable" && args[1] == name));
+        }
+        assert!(argv.windows(2).any(|args| {
+            args[0] == "-c"
+                && args[1]
+                    .as_str()
+                    .is_some_and(|arg| arg.starts_with("model_catalog_json="))
+        }));
+        let thread = frames
+            .iter()
+            .find(|frame| frame["received"]["method"] == "thread/start")
+            .unwrap();
+        let params = &thread["received"]["params"];
+        assert_ne!(params["cwd"], json!(task.worktree.path));
+        assert_eq!(params["sandbox"], "read-only");
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["ephemeral"], true);
+        assert_eq!(params["dynamicTools"], json!([]));
+        assert_eq!(params["environments"], json!([]));
+        let turn = frames
+            .iter()
+            .find(|frame| frame["received"]["method"] == "turn/start")
+            .unwrap();
+        let schema = &turn["received"]["params"]["outputSchema"];
+        assert_eq!(schema["required"], json!(["results"]));
+        let results = &schema["properties"]["results"];
+        assert_eq!(results["type"], "array");
+        assert_eq!(
+            results["items"]["required"],
+            json!(["title", "url", "snippet"])
+        );
+    }
+
+    #[cfg(unix)]
+    fn fake_search_with_mcp(
+        keep: &str,
+        extra_tool: &str,
+        user_input: &str,
+    ) -> Option<(Result<String, EngineError>, Vec<Value>)> {
+        if escape_sandbox::testing::backend_or_skip().is_none() || escape_sandbox::unwrapped() {
+            return None;
+        }
+        let Some(python) = escape_kernel::find_python() else {
+            escape_sandbox::testing::skip("Python indisponible pour le transport scripté");
+            return None;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("fake.log");
+        let mut config = CodexConfig::isolated(dir.path());
+        config.program = vec![
+            "/usr/bin/env".into(),
+            format!("FAKE_LOG={}", log.display()).into(),
+            "FAKE_SIGNED_IN=1".into(),
+            format!("FAKE_WEB_MCP_KEEP={keep}").into(),
+            format!("FAKE_WEB_TOOL={extra_tool}").into(),
+            format!("FAKE_WEB_INPUT={user_input}").into(),
+            format!("FAKE_VERSION={CODEX_VERSION}").into(),
+            python.into(),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_app_server.py").into(),
+        ];
+        std::fs::create_dir(&config.codex_home).unwrap();
+        let config_file = config.codex_home.join("config.toml");
+        let original = "[mcp_servers.fixture]\ncommand = 'unused'\n\
+                        [mcp_servers.\"two.words\"]\ncommand = 'unused'\n";
+        std::fs::write(&config_file, original).unwrap();
+        let timeout = Duration::from_secs(5);
+        let deadline = AgentDeadline::with_timeout(timeout, Default::default());
+        let search = WebSearchSandbox::new(dir.path()).unwrap();
+        let mut engine =
+            CodexEngine::connect_session(config, timeout, Some(deadline), Some(search)).unwrap();
+        let result = engine.start_turn("test search").and_then(|()| {
+            let mut answer = String::new();
+            loop {
+                match engine.next(None)? {
+                    EngineStep::Say { text } => answer = text,
+                    EngineStep::Done => break Ok(answer),
+                    _ => {}
+                }
+            }
+        });
+        drop(engine);
+        assert_eq!(std::fs::read_to_string(config_file).unwrap(), original);
+
+        let frames = std::fs::read_to_string(log).unwrap();
+        assert!(
+            !frames.lines().any(|line| {
+                let frame: Value = serde_json::from_str(line).unwrap();
+                frame["received"]["id"] == "web-input"
+            }),
+            "the auxiliary must never answer a user input request"
+        );
+        let observed = frames
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter_map(|frame| {
+                if frame["received"]["method"] == "thread/start" {
+                    return Some(json!("thread/start"));
+                }
+                frame.get("search_mcp_servers").map(|servers| {
+                    json!([
+                        servers["fixture"]["enabled"],
+                        servers["two.words"]["enabled"]
+                    ])
+                })
+            })
+            .collect();
+        Some((result, observed))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_search_disables_both_declared_servers_before_starting_a_thread() {
+        let Some((result, observed)) = fake_search_with_mcp("", "", "") else {
+            return;
+        };
+        assert!(result.unwrap().contains("Codex result"));
+        assert_eq!(
+            observed,
+            [
+                json!([true, true]),
+                json!([false, false]),
+                json!("thread/start")
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_search_refuses_and_names_a_server_when_its_disable_is_unconfirmed() {
+        let Some((result, observed)) = fake_search_with_mcp("two.words", "", "") else {
+            return;
+        };
+        let error = result.unwrap_err().0;
+        assert!(error.contains("serveur MCP \"two.words\""), "{error}");
+        assert_eq!(observed, [json!([true, true]), json!([false, true])]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_search_refuses_and_names_an_executing_tool() {
+        let Some((result, _)) = fake_search_with_mcp("", "exec_command", "") else {
+            return;
+        };
+        assert_eq!(
+            result.unwrap_err().0,
+            "Codex expose un outil interdit pendant la recherche web : functions.exec_command"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_search_fails_if_codex_calls_a_user_input_tool() {
+        for (mode, tool) in [
+            ("sync", "functions.request_user_input"),
+            ("async", "functions.request_user_input_async"),
+        ] {
+            let Some((result, _)) = fake_search_with_mcp("", "", mode) else {
+                return;
+            };
+            assert_eq!(
+                result.unwrap_err().0,
+                format!("Codex a appelé un outil interdit pendant la recherche web : {tool}")
+            );
+        }
+    }
+
+    #[test]
+    fn web_search_requires_an_explicitly_disabled_server_and_an_isolated_policy() {
+        let mut config = json!({"config": {
+            "web_search": "live", "sandbox_mode": "read-only", "approval_policy": "never",
+            "mcp_servers": { "fixture": { "enabled": false } },
+        }});
+        assert!(verify_search_config(&config, &[]).is_ok());
+        config["config"]["mcp_servers"]["fixture"] = json!({});
+        assert!(verify_search_config(&config, &[])
+            .unwrap_err()
+            .0
+            .contains("fixture"));
+        config["config"]["mcp_servers"] = json!({});
+        assert!(verify_search_config(&config, &["fixture".into()])
+            .unwrap_err()
+            .0
+            .contains("fixture"));
+        config["config"]["sandbox_mode"] = json!("workspace-write");
+        assert!(verify_search_config(&config, &[])
+            .unwrap_err()
+            .0
+            .contains("isolée"));
+    }
 
     #[test]
     fn a_request_counts_its_cached_input_apart() {

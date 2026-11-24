@@ -144,6 +144,8 @@ pub struct HarnessConfig {
     /// The machine's vault, where the secret broker reads identities' credentials
     /// (flag `secrets.broker`); `None`: every `escape.service` call is refused.
     pub secret_store: Option<std::sync::Arc<dyn super::SecretStore>>,
+    pub web_fetch: Option<super::web::Fetch>,
+    pub web_search_fallback: Option<super::web::SearchFallback>,
 }
 
 impl HarnessError {
@@ -215,6 +217,8 @@ impl HarnessConfig {
             python_env: escape_kernel::python_env::Recipe::standard(),
             run_options: serde_json::Map::new(),
             secret_store: None,
+            web_fetch: None,
+            web_search_fallback: None,
         }
     }
 }

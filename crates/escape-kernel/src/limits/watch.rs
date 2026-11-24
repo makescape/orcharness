@@ -79,6 +79,15 @@ impl Watch {
         lock(&self.shared.state).cell = None;
     }
 
+    pub(crate) fn limit_reached(&self, id: u64) -> bool {
+        let state = lock(&self.shared.state);
+        state.stopped.is_some()
+            || state
+                .cell
+                .as_ref()
+                .is_some_and(|cell| cell.id == id && cell.flagged)
+    }
+
     /// The breach the watcher stopped the kernel for, and the cell then running.
     pub(crate) fn stopped(&self) -> Option<(u64, Breach)> {
         lock(&self.shared.state).stopped

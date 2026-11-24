@@ -23,7 +23,7 @@ use escape_core::engine::{engine_sandbox, Capabilities, Engine, ModelInfo};
 use escape_core::engine_env::SecretEnv;
 use escape_core::flags::Flags;
 use escape_core::harness::AgentSource;
-use escape_core::permissions::PermissionMode;
+use escape_core::permissions::{Confinement, PermissionMode};
 use escape_engine_claude::accounts as claude_accounts;
 use escape_engine_claude::engine::ClaudeEngine;
 use escape_engine_claude::{auth as claude_auth, ClaudeConfig, Mode as ClaudeMode};
@@ -863,6 +863,7 @@ fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     if at.flags.on(escape_core::flags::Flag::ClaudeSdk) {
         config.sdk_bridge =
             Some(escape_engine_claude::sdk::program(at.data_dir).map_err(|e| e.to_string())?);
+        config.configure_auto_classifier(at.flags, Confinement::current());
     }
     // The one journaled; any version runs, Claude Code's `system/init` says which.
     if let Some(chosen) = at.program.as_ref().and_then(|p| p.chosen.as_ref()) {
@@ -876,6 +877,70 @@ fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     let mut engine = ClaudeEngine::connect(config, TURN_TIMEOUT).map_err(|e| e.to_string())?;
     engine.set_cwd(at.worktree.to_path_buf());
     Ok(Box::new(engine))
+}
+
+/// Search for an ACP task borrows the first available native login. Connecting
+/// only checks availability; each query is sent once, after selecting an engine.
+pub(crate) fn web_search_fallback(
+    data_dir: &Path,
+    worktree: &Path,
+    deadline: &escape_core::harness::AgentDeadline,
+) -> Result<Box<dyn Engine>, escape_core::engine::EngineError> {
+    use escape_core::engine::EngineError;
+
+    let claude = EngineChoice::parse("claude").expect("registered Claude");
+    let codex = EngineChoice::parse("codex").expect("registered Codex");
+    let mut reasons = Vec::new();
+
+    let claude_program = claude.program(data_dir).expect("Claude program spec");
+    match claude_program.require() {
+        Ok((path, _)) => {
+            let accounts = claude_accounts::list(data_dir).unwrap_or_else(|error| {
+                reasons.push(format!("comptes Claude : {error}"));
+                Vec::new()
+            });
+            let ids = std::iter::once(AccountId::cli()).chain(
+                accounts
+                    .into_iter()
+                    .filter_map(|account| AccountId::parse(&account.id).ok()),
+            );
+            let mut reason = "aucun compte connecté".to_owned();
+            for id in ids {
+                deadline.remaining().map_err(EngineError)?;
+                let mut config = ClaudeConfig::for_account(data_dir, &id);
+                config.program = vec![path.clone().into_os_string()];
+                match ClaudeEngine::connect_web_search(config, worktree, deadline) {
+                    Ok(engine) => return Ok(Box::new(engine)),
+                    Err(error) => reason = error.to_string(),
+                }
+            }
+            reasons.push(format!("Claude : {reason}"));
+        }
+        Err(reason) => reasons.push(format!("Claude : {reason}")),
+    }
+
+    let codex_program = codex.program(data_dir).expect("Codex program spec");
+    match codex_config(data_dir, Some(&codex_program)) {
+        Ok(config) => {
+            let accounts = codex_accounts::list(data_dir).unwrap_or_else(|error| {
+                reasons.push(format!("comptes Codex : {error}"));
+                Vec::new()
+            });
+            let mut reason = "aucun compte connecté".to_owned();
+            for account in codex_accounts::cli_account().into_iter().chain(accounts) {
+                deadline.remaining().map_err(EngineError)?;
+                let config = config.clone().on_account(data_dir, &account.id);
+                match CodexEngine::connect_web_search(config, worktree, deadline) {
+                    Ok(engine) if engine.account.kind.is_some() => return Ok(Box::new(engine)),
+                    Ok(_) => {}
+                    Err(error) => reason = error.to_string(),
+                }
+            }
+            reasons.push(format!("Codex : {reason}"));
+        }
+        Err(reason) => reasons.push(format!("Codex : {reason}")),
+    }
+    Err(EngineError(reasons.join(" | ")))
 }
 
 /// Sub-agents of a task: the same engines, logins and binaries as the task. A

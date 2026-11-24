@@ -659,7 +659,9 @@ impl Run<'_> {
                         )?;
                         said.push(text);
                     }
-                    EngineStep::Delta { .. } | EngineStep::Event { .. } => {}
+                    EngineStep::Delta { .. }
+                    | EngineStep::Event { .. }
+                    | EngineStep::ToolRefused { .. } => {}
                     // Its report reaches the task's model: what its tools saw taints the task.
                     EngineStep::NativeTool { payload, tool, .. } => {
                         cells += 1;

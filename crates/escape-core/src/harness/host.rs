@@ -62,6 +62,7 @@ pub(super) struct TurnHandler<'a> {
     pub scratch: &'a std::path::Path,
     pub job_config: Option<escape_kernel::KernelConfig>,
     pub query: Option<super::agents::QueryCell<'a>>,
+    pub engine: Option<&'a dyn crate::engine::Engine>,
     pub spend: &'a mut super::budget::Spend,
     pub coordinator: Option<&'a str>,
     pub turn_control: &'a super::TurnControl,
@@ -73,7 +74,7 @@ pub(super) struct TurnHandler<'a> {
 /// it when the full value is content (search results) rather than an effect.
 pub(super) struct Reply {
     pub(super) value: Value,
-    journal: Option<Value>,
+    pub(super) journal: Option<Value>,
 }
 
 impl From<Value> for Reply {
@@ -361,7 +362,9 @@ impl TurnHandler<'_> {
                     )
                     .map(Reply::from)
             }
-            "rlm.job_status" | "rlm.job_tail" | "rlm.job_cancel" if self.job_config.is_some() => {
+            "rlm.job_status" | "rlm.job_wait" | "rlm.job_tail" | "rlm.job_cancel"
+                if self.job_config.is_some() =>
+            {
                 let reply = self.rlm.jobs.operation(
                     self.harness,
                     &self.task_id,
@@ -555,6 +558,28 @@ impl ExecHandler for TurnHandler<'_> {
     }
 
     fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        self.process_host_call(method, params, &|| false)
+    }
+
+    fn on_interruptible_host_call(
+        &mut self,
+        method: &str,
+        params: &Value,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Option<Result<Value, String>> {
+        let reply = self.process_host_call(method, params, interrupted);
+        ((!super::is_web_method(method) && method != "rlm.job_wait") || !interrupted())
+            .then_some(reply)
+    }
+}
+
+impl TurnHandler<'_> {
+    fn process_host_call(
+        &mut self,
+        method: &str,
+        params: &Value,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
         // What the journal, the scan and the policy see of an image: never its bytes.
         let seen = match method {
             "image.show" => show_params_summary(params),
@@ -669,6 +694,17 @@ impl ExecHandler for TurnHandler<'_> {
                 false,
                 false,
             )
+        } else if super::is_web_method(method) && !self.harness.unknown_host_method(&request) {
+            self.harness.authorize_grouped(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                self.taint.sources(),
+                request,
+                Some(super::web::GRANT_KEY.into()),
+                true,
+                false,
+            )
         } else {
             self.harness.authorize(
                 &self.task_id,
@@ -685,13 +721,54 @@ impl ExecHandler for TurnHandler<'_> {
                 return Err("journal unavailable: call refused".into());
             }
         };
-        let result = match decision {
+        let mut answer_excerpt = None;
+        let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
+            Decision::Allow if method == "rlm.job_wait" => {
+                let control = self.turn_control;
+                self.rlm
+                    .jobs
+                    .wait(params, &|| interrupted() || control.stopped().is_some())
+                    .and_then(|()| self.execute(method, params))
+            }
+            Decision::Allow if super::is_web_method(method) => {
+                self.execute_web(method, params, interrupted, &mut answer_excerpt)
+            }
             Decision::Allow => self.execute(method, params),
         };
-        if let Ok(reply) = &result {
+        if let Ok(reply) = &mut result {
             for source in result_taint(method, &reply.value, self.secrets.values()) {
                 self.taint(source);
+            }
+        }
+        if super::is_web_method(method) {
+            match &mut result {
+                Ok(reply) => {
+                    escape_store::redact::redact_value(&mut reply.value);
+                    self.secrets.values().mask_value(&mut reply.value);
+                    reply.value["note"] = json!(super::web::UNTRUSTED);
+                    // JSON escaping or masking can expand a body past the
+                    // kernel's frame limit even when the HTTP bytes fit.
+                    if serde_json::to_vec(&reply.value)
+                        .is_ok_and(|bytes| bytes.len() > escape_protocol::MAX_FRAME_BYTES - 1024)
+                    {
+                        result = Err("web response exceeds the kernel frame limit".into());
+                    }
+                }
+                Err(error) => {
+                    let value = json!(error);
+                    for source in result_taint(method, &value, self.secrets.values()) {
+                        self.taint(source);
+                    }
+                    *error = escape_store::redact::redact(error);
+                    if let Some((masked, _)) = self.secrets.values().mask(error) {
+                        *error = masked;
+                    }
+                    if error.len() > 2000 {
+                        error.truncate(error.floor_char_boundary(2000));
+                        error.push('…');
+                    }
+                }
             }
         }
         let payload = match &result {
@@ -702,9 +779,24 @@ impl ExecHandler for TurnHandler<'_> {
                 json!({ "method": method, "ok": true, "summary": summary })
             }
             Ok(Reply { value, .. }) => json!({ "method": method, "ok": true, "result": value }),
-            Err(error) => json!({ "method": method, "ok": false, "error": error }),
+            Err(error) => {
+                let mut payload = json!({ "method": method, "ok": false, "error": error });
+                if let Some(excerpt) = answer_excerpt {
+                    payload["answerExcerpt"] = json!(excerpt);
+                }
+                payload
+            }
         };
-        if !self.record("host.result", payload) {
+        // A budget stop from an auxiliary search is already queued for the
+        // turn. Its HostCall still needs its terminal result in the journal.
+        let recorded = if super::is_web_method(method) && self.failure.is_some() {
+            self.harness
+                .record(&self.task_id, Some(self.turn), "host.result", payload)
+                .is_ok()
+        } else {
+            self.record("host.result", payload)
+        };
+        if !recorded {
             return Err("journal unavailable: result not recorded".into());
         }
         result.map(|reply| reply.value)

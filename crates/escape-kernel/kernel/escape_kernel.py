@@ -19,6 +19,7 @@ import inspect
 import io
 import json
 import json as _json_module
+import math
 import os
 import queue
 import signal
@@ -223,6 +224,8 @@ class Host:
         self._lock = threading.Lock()
 
     def call(self, method, **params):
+        if method == "rlm.job_wait" and threading.current_thread() is not threading.main_thread():
+            raise HostError("wait for background commands on the main thread of the cell")
         with self._lock:
             self._next += 1
             call_id = self._next
@@ -381,6 +384,65 @@ def _service(self, identity, url, method="GET", headers=None, body=None, json=No
     params = {"identity": str(identity), "url": str(url), "http_method": str(method),
               "headers": headers, "body": None if body is None else str(body)}
     return ServiceResponse(self.call("secret.call", **params))
+
+
+class WebPage(dict):
+    """A fetched page with named fields and an untrusted-content notice."""
+
+    @property
+    def text(self):
+        return self["text"]
+
+    @property
+    def status(self):
+        return self["status"]
+
+    @property
+    def url(self):
+        return self["url"]
+
+    @property
+    def content_type(self):
+        return self["content_type"]
+
+    @property
+    def truncated(self):
+        return self["truncated"]
+
+    @property
+    def note(self):
+        return self["note"]
+
+    def __str__(self):
+        return f"{self.note}\n{self.text}"
+
+    def __repr__(self):
+        return (f"{self.note}\nWebPage(status={self.status}, chars={len(self.text)}, "
+                f"truncated={self.truncated})")
+
+
+class WebSearchResults(list):
+    """Search results with a notice about the provenance of their content."""
+
+    def __init__(self, reply):
+        super().__init__(reply["results"])
+        self.note = reply["note"]
+
+    def __repr__(self):
+        return f"{self.note}\n{super().__repr__()}"
+
+    __str__ = __repr__
+
+
+def _fetch(self, url, max_chars=20000):
+    """Fetch a public WebPage. Use .text for its untrusted text."""
+    reply = self.call("web.fetch", url=url, max_chars=max_chars)
+    return WebPage({"note": reply["note"], **reply})
+
+
+def _web_search(self, query, max_results=8):
+    """Search the public web for titles, URLs and snippets."""
+    return WebSearchResults(self.call("web.search", query=query, max_results=max_results))
 
 
 class ServiceResponse(dict):
@@ -671,18 +733,15 @@ class JobHandle:
         return self.tail(200)["text"]
 
     def wait(self, timeout=None):
-        """Blocks this cell until the command ends or `timeout` seconds pass; returns its status.
+        """Return the command's final status, or its current status after `timeout` seconds.
 
-        The cell's own time limit still applies: for a long command, end the turn and
-        wait for the completion notice instead."""
-        deadline = None if timeout is None else time.monotonic() + timeout
-        status = self.status()
-        while status["status"] == "running":
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            time.sleep(0.2)
-            status = self.status()
-        return status
+        With `timeout=None`, wait until the command ends, subject to its own limit.
+        The cell's wall time limit pauses while waiting. An interrupt still ends the wait."""
+        if timeout is not None:
+            timeout = float(timeout)
+            if not math.isfinite(timeout):
+                raise ValueError("wait timeout must be finite seconds or None")
+        return self._host.call("rlm.job_wait", id=self.id, timeout=timeout)
 
     def cancel(self):
         return self._host.call("rlm.job_cancel", id=self.id)
@@ -977,6 +1036,9 @@ def main():
     helpers = init.get("helpers") or ()
     if "service" in helpers:
         Host.service = _service
+    if "web" in helpers:
+        Host.fetch = _fetch
+        Host.web_search = _web_search
     host = Host()
     if "say" in helpers:
         Host.say = _say

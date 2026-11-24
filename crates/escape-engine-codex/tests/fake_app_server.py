@@ -11,6 +11,10 @@ FAKE_TOOLS=none    no tool list before the tool call
 FAKE_VERSION=x     version announced in `initialize` (default 0.164.0)
 FAKE_MODELS=fail   `debug models` fails
 FAKE_CODE=...      code of the run_code call (default: an addition)
+FAKE_WEB_BAD=1    search returns malformed output
+FAKE_WEB_MCP_KEEP=...  named search server ignores the CLI disable override
+FAKE_WEB_TOOL=x   extra tool advertised by the search thread
+FAKE_WEB_INPUT=x  request user input via RPC (sync) or a raw tool call (async)
 
 `fake_app_server.py debug models` prints a model catalog, like `codex debug models`.
 """
@@ -19,6 +23,7 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 
 LOG = os.environ["FAKE_LOG"]
 signed_in = os.environ.get("FAKE_SIGNED_IN") == "1"
@@ -26,6 +31,7 @@ lock = threading.Lock()
 waiting = {}
 raw_events = False
 tools_sent = False
+web_search = 'web_search="live"' in sys.argv
 
 
 def log(entry):
@@ -56,6 +62,20 @@ def account():
 
 
 def tool_list():
+    if web_search:
+        functions = [
+            {"type": "function", "name": name}
+            for name in ("request_user_input", "request_user_input_async",
+                         "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource")
+        ]
+        if extra := os.environ.get("FAKE_WEB_TOOL"):
+            functions.append({"type": "function", "name": extra})
+        return {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": [
+            {"type": "web_search"},
+            {"type": "namespace", "name": "functions", "tools": functions},
+            {"type": "namespace", "name": "clock",
+             "tools": [{"type": "function", "name": "curr_time"}]},
+        ]}
     sections = "".join(f"\n### `{name}`\nA tool.\n" for name in ("apply_patch", "run_code"))
     namespaces = [{"type": "namespace", "name": "functions", "description": "", "tools": [
         {"type": "custom", "name": "exec", "description": "Run JavaScript code." + sections},
@@ -73,6 +93,32 @@ def run_turn(thread_id, turn_id, prompt):
     if raw_events and not tools_sent and os.environ.get("FAKE_TOOLS", "ok") != "none":
         tools_sent = True
         send({"method": "rawResponseItem/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": tool_list()}})
+    if web_search:
+        if os.environ.get("FAKE_WEB_TOOL"):
+            return
+        if os.environ.get("FAKE_WEB_INPUT") == "sync":
+            answer = ask("web-input", "item/tool/requestUserInput", {
+                "threadId": thread_id, "turnId": turn_id, "questions": []})
+            log({"web_input_answer": answer})
+            return
+        if os.environ.get("FAKE_WEB_INPUT") == "async":
+            send({"method": "rawResponseItem/completed", "params": {
+                "threadId": thread_id, "turnId": turn_id,
+                "item": {"type": "function_call", "namespace": "functions",
+                         "name": "request_user_input_async", "arguments": "{}"}}})
+            return
+        items = [
+            {"type": "webSearch", "id": "ws1", "query": prompt},
+            {"type": "agentMessage", "id": "m1",
+             "text": json.dumps({"results": [{"title": "Codex result", "url": "https://example.test/codex", "snippet": "A result"}]})
+             if os.environ.get("FAKE_WEB_BAD") != "1" else "search results:"},
+        ]
+        for item in items:
+            send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": item}})
+        send_usage(thread_id, turn_id, 12, 3, 12, 3)
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
     mode = os.environ.get("FAKE_TURN", "tool")
     if mode == "settle-cumulative":
         send_usage(thread_id, turn_id, 12, 3, 12, 3)
@@ -116,6 +162,24 @@ def debug_models():
     ]}))
 
 
+def search_mcp_servers():
+    path = Path(os.environ["CODEX_HOME"]) / "config.toml"
+    if not path.exists():
+        return {}
+    import tomllib
+
+    servers = tomllib.loads(path.read_text()).get("mcp_servers", {})
+    keep = os.environ.get("FAKE_WEB_MCP_KEEP")
+    for name, server in servers.items():
+        server.setdefault("enabled", True)
+    for flag, argument in zip(sys.argv, sys.argv[1:]):
+        if flag == "-c" and argument.startswith("mcp_servers="):
+            for name, settings in tomllib.loads(argument)["mcp_servers"].items():
+                if name != keep:
+                    servers[name].update(settings)
+    return servers
+
+
 def main():
     global signed_in, raw_events
     if sys.argv[1:3] == ["debug", "models"]:
@@ -144,7 +208,17 @@ def main():
                                                "authUrl": "https://auth.openai.com/oauth/authorize?state=x"}})
             signed_in = True
             send({"method": "account/login/completed", "params": {"loginId": "L1", "success": True, "error": None}})
+        elif method == "config/read" and web_search:
+            servers = search_mcp_servers()
+            log({"search_mcp_servers": servers})
+            send({"id": request_id, "result": {"config": {
+                "web_search": "live", "sandbox_mode": "read-only",
+                "approval_policy": "never", "mcp_servers": servers,
+            }}})
         elif method == "thread/start":
+            if web_search and any(server["enabled"] for server in search_mcp_servers().values()):
+                send({"id": request_id, "error": {"code": -32603, "message": "MCP server still enabled"}})
+                continue
             raw_events = params.get("experimentalRawEvents") is True
             send({"id": request_id, "result": {"thread": {"id": "T1"}}})
         elif method == "turn/start":

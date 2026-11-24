@@ -46,6 +46,21 @@ pub(super) fn was_interrupted(message: &Value) -> bool {
 }
 
 impl ClaudeEngine {
+    fn tracks_cell_refusals(&self) -> bool {
+        self.config.mode == Mode::Escape
+            && self.permission_mode == super::ClaudePermissionMode::Auto
+    }
+
+    fn cell_refused(&mut self, id: &str, reason: &str) {
+        if !id.is_empty() && self.handled_permissions.insert(id.to_owned()) {
+            self.steps.push_back(EngineStep::ToolRefused {
+                id: id.to_owned(),
+                name: super::TOOL_ID.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+    }
+
     fn observe_usage(&mut self, id: &str, tokens: TokenUsage) {
         self.request_usage
             .entry(id.to_owned())
@@ -150,6 +165,17 @@ impl ClaudeEngine {
                                     payload: json!({ "text": thinking }),
                                 });
                             }
+                        }
+                        Some("tool_use" | "server_tool_use") if self.web_search.is_some() => {
+                            if block["name"] != "WebSearch" && block["name"] != "web_search" {
+                                return Err(EngineError("outil interdit pendant la recherche Claude".into()));
+                            }
+                        }
+                        Some("web_search_tool_result") if self.web_search.is_some() && block["content"].is_array() => {
+                            self.steps.push_back(EngineStep::Event {
+                                kind: "web.search_performed".into(),
+                                payload: Value::Null,
+                            });
                         }
                         Some("tool_use")
                             if block["name"]
@@ -257,6 +283,16 @@ impl ClaudeEngine {
                     .into_iter()
                     .flatten()
                 {
+                    if self.web_search.is_some()
+                        && block["type"] == "tool_result"
+                        && block["is_error"] != true
+                        && block["tool_use_id"].is_string()
+                    {
+                        self.steps.push_back(EngineStep::Event {
+                            kind: "web.search_performed".into(),
+                            payload: Value::Null,
+                        });
+                    }
                     if block["type"] == "tool_result" && self.config.mode != Mode::Escape {
                         self.steps.push_back(EngineStep::Event {
                             kind: "claude.tool_result".into(),
@@ -266,10 +302,55 @@ impl ClaudeEngine {
                             }),
                         });
                     }
+                    if self.tracks_cell_refusals()
+                        && message["parent_tool_use_id"].is_null()
+                        && block["type"] == "tool_result"
+                        && block["is_error"] == true
+                    {
+                        if let (Some(id), Some(reason)) =
+                            (block["tool_use_id"].as_str(), block["content"].as_str())
+                        {
+                            if !self.handled_permissions.contains(id) {
+                                self.tool_errors.insert(id.to_owned(), reason.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Some("system")
+                if self.tracks_cell_refusals()
+                    && message["subtype"] == "permission_denied"
+                    && message["tool_name"] == super::TOOL_ID
+                    && message["agent_id"].is_null() =>
+            {
+                if let (Some(id), Some(reason)) =
+                    (message["tool_use_id"].as_str(), message["message"].as_str())
+                {
+                    self.cell_refused(id, reason);
                 }
             }
             Some("result") => {
                 self.deadline = None;
+                let permission_denials = message["permission_denials"].as_array();
+                // The advisory frame includes the classifier's message. The result
+                // also books denials whose advisory frame can be lost.
+                if self.tracks_cell_refusals() && !was_interrupted(&message) {
+                    for denial in permission_denials.into_iter().flatten() {
+                        if let Some(id) = denial["tool_use_id"]
+                            .as_str()
+                            .filter(|_| denial["tool_name"] == super::TOOL_ID)
+                        {
+                            let reason = self.tool_errors.remove(id);
+                            self.cell_refused(
+                                id,
+                                reason.as_deref().unwrap_or(
+                                    "Claude Code refused the cell without reporting a reason.",
+                                ),
+                            );
+                        }
+                    }
+                }
+                self.tool_errors.clear();
                 let session_cost = message["total_cost_usd"].as_f64();
                 let turn_cost = session_cost.map(|total| match self.session_cost_usd {
                     Some(before) if total >= before => total - before,
@@ -288,7 +369,10 @@ impl ClaudeEngine {
                         "modelUsage": message["modelUsage"], "costUsd": turn_cost,
                         "sessionCostUsd": session_cost,
                         "durationMs": message["duration_ms"], "numTurns": message["num_turns"],
-                        "permissionDenials": message["permission_denials"],
+                        // The SDK includes the refused tool's input in this list.
+                        "permissionDenials": permission_denials.map(|denials| denials.iter().map(|denial| {
+                            json!({"tool_name": denial["tool_name"], "tool_use_id": denial["tool_use_id"]})
+                        }).collect::<Vec<_>>()),
                     }),
                 });
                 // Before a failure too: what a failed turn used counts.

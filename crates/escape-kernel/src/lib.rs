@@ -129,6 +129,16 @@ pub trait ExecHandler {
     fn on_output(&mut self, stream: Stream, text: &str);
     fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String>;
 
+    /// A long-lived host call returns no reply if the kernel is interrupted or gone.
+    fn on_interruptible_host_call(
+        &mut self,
+        method: &str,
+        params: &Value,
+        _interrupted: &dyn Fn() -> bool,
+    ) -> Option<Result<Value, String>> {
+        Some(self.on_host_call(method, params))
+    }
+
     /// A stopped execution may kill its kernel without waiting for Python to unwind.
     fn cancelled(&self) -> bool {
         false
@@ -158,6 +168,7 @@ enum Event {
 pub struct InterruptHandle {
     writer: Arc<Mutex<PipeWriter>>,
     current: Arc<AtomicU64>,
+    interrupted: Arc<AtomicU64>,
     /// False once the kernel's pipe closed: the process is gone, whenever it died.
     open: Arc<AtomicBool>,
 }
@@ -168,6 +179,7 @@ pub struct Kernel {
     events: Receiver<Event>,
     stderr_tail: Arc<Mutex<String>>,
     current: Arc<AtomicU64>,
+    interrupted: Arc<AtomicU64>,
     open: Arc<AtomicBool>,
     profile: SandboxProfile,
     next_exec: u64,
@@ -198,5 +210,50 @@ mod tests {
         assert!(KERNEL_SOURCE.contains("\nMAX_IMAGE_BYTES = 2 * 1024 * 1024\n"));
         assert_eq!(MAX_FRAME_BYTES, 8 * 1024 * 1024);
         assert!(KERNEL_SOURCE.contains("\nMAX_FRAME = 8 * 1024 * 1024\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetched_web_pages_have_named_fields_and_print_untrusted_text() {
+        let python = super::find_python().expect("Python 3 required for kernel regressions");
+        let output = std::process::Command::new(python)
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from escape_kernel import WebPage, _fetch
+
+reply = dict(note='Untrusted content.', status=200, url='https://example.test/',
+             content_type='text/plain', text='Page body' * 1000, truncated=True)
+
+class Host:
+    def call(self, method, **params):
+        assert method == 'web.fetch'
+        assert params == dict(url=reply['url'], max_chars=3000)
+        return reply
+
+page = _fetch(Host(), reply['url'], max_chars=3000)
+assert isinstance(page, WebPage) and isinstance(page, dict)
+assert page == reply and list(page) == list(reply)
+for key, value in reply.items():
+    assert getattr(page, key) == page[key] == value
+assert page.text[:9] == 'Page body'
+assert str(page) == reply['note'] + '\n' + reply['text']
+assert repr(page).startswith(reply['note'] + '\nWebPage(')
+assert 'Page body' not in repr(page) and len(repr(page)) < 100
+"#,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/kernel"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

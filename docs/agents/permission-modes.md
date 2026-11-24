@@ -10,11 +10,22 @@ Core Foundation's nonliteral case-insensitive comparison. The host still refuses
 
 A session has a mode, chosen at creation and changeable later: `PermissionMode` (`escape-core/src/permissions.rs`),
 journaled in `task.created` then `task.mode_changed`, and read on resume. **Plan** (`plan`): read-only kernel
-(`read_only`, the worktree changes from `writable` to `readable` in the profile), `tool:run_code` without a card and
-`fs.write` refused, the only refusal added by a mode; the mode is also sent to the engine (`Engine::set_mode`):
+(`read_only`, the worktree changes from `writable` to `readable` in the profile), `tool:run_code` without a card,
+and `fs.write` and [web HostCalls](web-access.md) refused. The mode is also sent to the engine (`Engine::set_mode`):
 `collaborationMode` on `turn/start` for Codex, `set_permission_mode` for Claude, which then requests `can_use_tool` for
 our tools, which are accepted. **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
-**Auto** (`auto`): `tool:run_code` without a card, sandboxed kernel; protected paths and `mcp.call` keep their card.
+**Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. Protected paths,
+`mcp.call`, and web HostCalls keep their card.
+For `claude@escape` with the SDK bridge, `claude.auto_classifier` is experimental and off by default. With a kernel
+confined by Seatbelt, AppContainer or Landlock, the bridge uses Claude Code's `default` permission mode and allows
+registered kernel tools locally. The harness policy and sandbox are the only filters for `run_code`. The harness still
+applies its policy to each HostCall made from the cell.
+Enable the flag in the app or with `escape-harness flags set claude.auto_classifier on` to use Claude Code's `auto`
+permission mode, which classifies `run_code` and can ask for a human decision. The app applies the setting at the next
+harness start. A refusal before the harness receives the call is recorded as `tool.denied` with `source: "engine"`, the
+tool ID, name and redacted reason. Before closing the turn, the harness sends one recovery note per refused cell in the
+same Claude session. The bridge always uses Claude Code's `auto` permission mode on the `host` backend and in benchmark
+containers. With `claude.sdk` off, the direct `claude -p` path uses Claude Code's `auto` permission mode.
 **Full access** (`full`): no cards and kernel outside the sandbox (`unconfined_command`, same launcher and same job on
 Windows), with the user's PATH and HOME, without engine variables (`is_engine_variable`). A mode lifts a card, never a
 refusal: `.git` remains forbidden everywhere. Policy protected paths (`protected_paths`: `.env`, `.github`, `Cargo.lock`,
@@ -58,7 +69,8 @@ in the app and CLI, and is rebuilt on each engine restart using the current mode
 
 A sub-agent (`delegate`, read-only kernel in all modes) reads the Plan sentence (`Task::agent_context`). Mode notes no
 longer mention the kernel (Plan: "`run_code` runs without asking, and writing a file with `escape.write_file` is
-refused…"; Ask: "`run_code` needs a human's approval."; Auto: "`run_code` runs without asking."; Full access:
+refused…"; Ask: "`run_code` needs a human's approval."; Auto: "The harness runs routine `run_code` calls without asking.
+Each host call made from a cell still follows the harness permission policy."; Full access:
 "Nobody approves your commands: stay within what the request calls for."). Tests:
 `the_kernel_is_described_as_it_is_held_sandboxed_on_host_or_in_full_access` (`engine.rs`, all three cases),
 `only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks` (real task context in Auto and Full access),

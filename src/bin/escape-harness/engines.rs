@@ -4,6 +4,8 @@ use crate::accounts::claude_account;
 use crate::cli::Options;
 use crate::term::{paint, DIM};
 use escape_core::compat::{Offline, Status};
+use escape_core::flags::Flag;
+use escape_core::permissions::Confinement;
 use escape_harness::acp::engine::AcpEngine;
 use escape_harness::acp::opencode::OPENCODE_VERSION;
 use escape_harness::claude;
@@ -203,14 +205,12 @@ pub fn connect_engine_with(
         config.rules = rules;
         config.capabilities = capabilities(options, kind, task)?;
         config.sandbox = options.engine_sandbox(cwd)?;
-        config.refusal_fallback = options
-            .flags()?
-            .on(escape_core::flags::Flag::ClaudeRefusalFallback);
-        if config.mode == claude::Mode::Escape
-            && options.flags()?.on(escape_core::flags::Flag::ClaudeSdk)
-        {
+        let flags = options.flags()?;
+        config.refusal_fallback = flags.on(Flag::ClaudeRefusalFallback);
+        if config.mode == claude::Mode::Escape && flags.on(Flag::ClaudeSdk) {
             config.sdk_bridge =
                 Some(claude::sdk::program(&options.data_dir()).map_err(|e| e.to_string())?);
+            config.configure_auto_classifier(&flags, Confinement::current());
         }
         let mut engine =
             ClaudeEngine::connect(config, options.turn_timeout()).map_err(|e| e.to_string())?;

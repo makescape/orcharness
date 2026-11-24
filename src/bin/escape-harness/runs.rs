@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 pub fn harness(options: &Options) -> Result<Harness, String> {
     let mut config = HarnessConfig::new(options.data_dir());
+    escape_host::configure_web(&mut config);
     config.flags = options.flags()?;
     config.toolchains = options.toolchains.clone();
     config.mcp_servers = options.mcp.clone();

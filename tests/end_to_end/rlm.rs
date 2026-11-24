@@ -130,6 +130,125 @@ job.id
     h.close_task(t).unwrap();
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn harness_with_short_cells(dir: &Path) -> escape_harness::Harness {
+    use escape_harness::permissions::{Decision, StaticApprover};
+    use escape_harness::{Harness, HarnessConfig};
+    let mut config = HarnessConfig::new(dir.join("data"));
+    config.exec_timeout = std::time::Duration::from_secs(1);
+    Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn job_wait_pauses_the_cell_wall_clock_only_while_blocked() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_short_cells(directory.path());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "wait-job", "HEAD").unwrap();
+    h.set_mode(&mut t, PermissionMode::Full).unwrap();
+    // Gate the command on a file so a slow test runner cannot complete it before the short wait.
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+from pathlib import Path
+h = escape.run('while [ ! -f go ]; do sleep 0.05; done; sleep 2; exit 7', timeout=15)
+h.wait(0.15)['status']
+"#,
+    );
+    assert_eq!(result["value"], "'running'", "{result}");
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+Path('go').touch()
+status = h.wait()
+status['status'], status['exitCode']
+"#,
+    );
+    assert_eq!(result["value"], "('failed', 7)", "{result}");
+    assert_eq!(cell(&h, &mut t, "status['exitCode']")["value"], "7");
+    let result = cell(
+        &h,
+        &mut t,
+        "import time; h.wait(); time.sleep(3); print('too late')",
+    );
+    assert_eq!(result["status"], "interrupted", "{result}");
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_interrupt_or_turn_stop_releases_a_pending_job_wait() {
+    use std::time::{Duration, Instant};
+    let Some(_) = python() else { return };
+    for stop in [false, true] {
+        let directory = tempdir();
+        let h = harness_with_short_cells(directory.path());
+        let root = repo(directory.path());
+        let mut t = h.create_task(&root, "interrupt-job", "HEAD").unwrap();
+        h.set_mode(&mut t, PermissionMode::Full).unwrap();
+        let result = cell(&h, &mut t, "h = escape.run('sleep 20', timeout=25); h.id");
+        assert_eq!(result["value"], "'1-1'", "{result}");
+        let interrupter = t.interrupter();
+        let control = t.turn_control();
+        let task_id = t.id.clone();
+        std::thread::scope(|scope| {
+            let signal = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !h
+                    .journal()
+                    .task_events(&task_id)
+                    .unwrap()
+                    .iter()
+                    .any(|event| {
+                        event.kind == "host.call" && event.payload["method"] == "rlm.job_wait"
+                    })
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the host never received the wait"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if stop {
+                    control.stop("test stop");
+                } else {
+                    assert!(interrupter.interrupt());
+                }
+                Instant::now()
+            });
+            let mut engine =
+                ScriptedEngine::from_cells(&["h.wait(); raise AssertionError('wait returned')"]);
+            let run = h.run_turn(&mut t, "Wait for the command", &mut engine);
+            assert!(signal.join().unwrap().elapsed() < Duration::from_secs(2));
+            if stop {
+                assert!(run.unwrap_err().to_string().contains("test stop"));
+            } else {
+                assert_eq!(run.unwrap().executed, 1);
+            }
+        });
+        let events = h.journal().task_events(&t.id).unwrap();
+        let result = events
+            .iter()
+            .rfind(|event| event.kind == "kernel.result")
+            .unwrap();
+        assert_eq!(result.payload["outcome"]["status"], "interrupted");
+        if !stop {
+            let result = cell(&h, &mut t, "h.status()['status']");
+            assert_eq!(result["value"], "'running'", "{result}");
+        }
+        h.close_task(t).unwrap();
+    }
+}
+
 /// What the engine received for each `run_code` call.
 struct Recording(ScriptedEngine, Arc<Mutex<Vec<String>>>);
 impl Engine for Recording {

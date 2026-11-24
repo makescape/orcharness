@@ -32,6 +32,13 @@
 pub mod logins;
 mod reads;
 mod sessions;
+mod web;
+
+/// Install the machine-side web services. The core still enforces the task flag.
+pub fn configure_web(config: &mut HarnessConfig) {
+    config.web_fetch = Some(web::fetch);
+    config.web_search_fallback = Some(engines::web_search_fallback);
+}
 
 use crate::approver::UiApprover;
 use crate::hub::Hub;
@@ -161,6 +168,7 @@ impl HarnessHost {
         let approver = Arc::new(UiApprover::new(Arc::clone(&hub), CARD_TIMEOUT));
         let mut config = HarnessConfig::new(&data_dir);
         config.flags = flags.clone();
+        configure_web(&mut config);
         // The user's rules of this machine, besides each project's.
         config.user_rules = escape_core::harness::user_rules_path();
         // MCP servers of `mcp.json` in the data directory and of trusted projects (DEV-ESC-64).

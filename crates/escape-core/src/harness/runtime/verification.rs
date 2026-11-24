@@ -117,6 +117,7 @@ impl Harness {
                 "run_code".into(),
                 json!({"code":check.code}),
                 None,
+                None,
             )?;
             if let Some(error) = stop {
                 return Err(error);

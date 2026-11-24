@@ -22,7 +22,9 @@ impl InterruptHandle {
         let Ok(mut writer) = self.writer.lock() else {
             return false;
         };
-        protocol::write_frame(&mut *writer, &ToKernel::Interrupt { id }).is_ok()
+        let sent = protocol::write_frame(&mut *writer, &ToKernel::Interrupt { id }).is_ok();
+        self.interrupted.fetch_max(id, Ordering::SeqCst);
+        sent
     }
 }
 
@@ -81,6 +83,7 @@ impl Kernel {
         InterruptHandle {
             writer: Arc::clone(&self.writer),
             current: Arc::clone(&self.current),
+            interrupted: Arc::clone(&self.interrupted),
             open: Arc::clone(&self.open),
         }
     }
@@ -154,6 +157,7 @@ impl Kernel {
     ) -> Result<ExecOutcome, KernelError> {
         let mut deadline = started + config.exec_timeout;
         let mut interrupted = false;
+        let mut user_interrupt = false;
         // The CPU cap the cell went over, once interrupted for it.
         let mut over_cpu: Option<Breach> = None;
         let elapsed = || started.elapsed().as_millis() as u64;
@@ -189,9 +193,28 @@ impl Kernel {
                     method,
                     params,
                 })) if exec_id == id => {
-                    // Time spent waiting for a human decision does not count against the cell.
+                    // A blocked host call pauses the wall clock, including permission cards
+                    // and background command waits. CPU and memory caps still apply.
                     let paused = Instant::now();
-                    let reply = match handler.on_host_call(&method, &params) {
+                    let cancelled = || {
+                        interrupted
+                            || self.interrupted.load(Ordering::SeqCst) == id
+                            || !self.open.load(Ordering::SeqCst)
+                            || self.watch.as_ref().is_some_and(|w| w.limit_reached(id))
+                    };
+                    let Some(result) =
+                        handler.on_interruptible_host_call(&method, &params, &cancelled)
+                    else {
+                        if !interrupted && self.interrupted.load(Ordering::SeqCst) == id {
+                            user_interrupt = true;
+                            interrupted = true;
+                            deadline = Instant::now() + config.interrupt_grace;
+                        } else if !interrupted {
+                            deadline += paused.elapsed();
+                        }
+                        continue;
+                    };
+                    let reply = match result {
                         Ok(result) => ToKernel::HostReply {
                             id: call,
                             ok: true,
@@ -205,7 +228,9 @@ impl Kernel {
                             error: Some(error),
                         },
                     };
-                    deadline += paused.elapsed();
+                    if !interrupted {
+                        deadline += paused.elapsed();
+                    }
                     self.send(&reply)?;
                 }
                 Ok(Event::Frame(FromKernel::Result {
@@ -314,12 +339,20 @@ impl Kernel {
                     }
                     self.kill();
                     return Ok(ExecOutcome {
-                        status: Outcome::TimedOut,
+                        status: if user_interrupt {
+                            Outcome::Interrupted
+                        } else {
+                            Outcome::TimedOut
+                        },
                         value: None,
-                        error: Some(format!(
-                            "Cell exceeded {} s and ignored the interrupt: kernel killed.",
-                            config.exec_timeout.as_secs()
-                        )),
+                        error: Some(if user_interrupt {
+                            "Cell ignored the interrupt: kernel killed.".into()
+                        } else {
+                            format!(
+                                "Cell exceeded {} s and ignored the interrupt: kernel killed.",
+                                config.exec_timeout.as_secs()
+                            )
+                        }),
                         duration_ms: elapsed(),
                         limit: None,
                     });

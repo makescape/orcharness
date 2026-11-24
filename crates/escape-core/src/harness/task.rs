@@ -209,6 +209,7 @@ pub struct Task {
     pub(super) search: Option<WorktreeSearch>,
     /// Tree of the worktree after the last cell, for `kernel.files`.
     pub(super) last_tree: Option<String>,
+    pub(super) cell_changes: Option<super::cell::WorktreeChanges>,
     /// MCP servers of the task, connected on first use; `None` without `--mcp`.
     pub(super) mcp: Option<escape_mcp::Hub>,
     /// Where sub-agents come from; `None` leaves the task without `delegate`.
@@ -255,12 +256,12 @@ pub struct Task {
 /// What the model is told of background commands (`kernel.jobs`).
 const JOBS_NOTE: &str = "Run builds, test suites, servers and any program that may take more than a few seconds \
 with `escape.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
-rights of this kernel. It returns a handle at once; `handle.wait(timeout)` blocks the cell until the command ends \
-(the cell's own time limit still applies), `handle.status()`, `handle.tail(lines=50)`, `handle.output()` and \
-`handle.cancel()` work at any time, and `escape.job(id)` finds a handle again. When a command ends you are told with \
-the next tool result, or at the next turn, which starts by itself when the session is idle: end your turn instead of \
-waiting with `sleep`. Up to 8 commands run at once, each up to `timeout` seconds (`None`: 24 h). Each command has its \
-own scratch directory in `ESCAPE_JOB_SCRATCH`.";
+rights of this kernel. It returns a handle at once. Wait with `handle.wait()`, never with `sleep`: it returns as soon \
+as the command ends, and the cell time limit pauses while waiting (`handle.wait(seconds)` to wait for less). \
+`handle.status()`, `handle.tail(lines=50)`, `handle.output()` and `handle.cancel()` work at any time, and \
+`escape.job(id)` finds a handle again. A command you do not wait for goes on: you are told when it ends, with the \
+next tool result or at the next turn, which starts by itself when the session is idle. Up to 8 commands run at once, \
+each up to `timeout` seconds (`None`: 24 h). Each command has its own scratch directory in `ESCAPE_JOB_SCRATCH`.";
 
 impl Task {
     /// The next turn is not the goal's after all (a human turn went first).
@@ -338,6 +339,7 @@ impl Task {
             helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
             helpers.iter().any(|helper| helper == "rlm").then_some("You can use top-level `await`. Keep large data in Python, and call `escape.llm_query(prompt, context=selected_data, agent=None)` to analyze selected data in a read-only sub-agent when a supported engine and token budget are available. Its result stays in Python until returned or printed."),
             helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
+            helpers.iter().any(|helper| helper == "web").then_some(super::web::INSTRUCTIONS),
             helpers.iter().any(|helper| helper == "rlm_state").then_some("Use `escape.state.save(name, value)` for explicit JSON data saved on a successful checkpoint; reload with `escape.state.load(name)`."),
             helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `escape.goal.get()` returns it (or `None`); `escape.goal.complete(summary)` claims it done, `escape.goal.block(reason)` says only the user can lift what stops it."),
             self.system
@@ -911,6 +913,9 @@ impl Harness {
             own: scratch.join("python-env"),
         });
         let mut helpers = self.kernel_helpers();
+        if self.config.flags.on(crate::flags::Flag::WebAccess) {
+            helpers.push("web".into());
+        }
         if self.explicit_messages_enabled() {
             helpers.push("say".into());
         }
@@ -959,6 +964,7 @@ impl Harness {
             note: None,
             search,
             last_tree: None,
+            cell_changes: None,
             mcp: (!self.config.mcp_servers.is_empty())
                 .then(|| self.hub(self.config.mcp_servers.clone(), mcp_timeout(&self.config))),
             agents: None,

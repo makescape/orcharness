@@ -36,7 +36,7 @@ use escape_core::permissions::PermissionMode;
 use mcp::{answer_during_interrupt, answer_outside_turn, tool_result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const TOOL_NAME: &str = "run_code";
@@ -123,6 +123,8 @@ pub struct ClaudeEngine {
     config: ClaudeConfig,
     process: Option<ClaudeProcess>,
     cwd: Option<PathBuf>,
+    web_search: Option<escape_core::engine::WebSearchSandbox>,
+    web_search_version: Option<String>,
     turn_timeout: Duration,
     deadline: Option<Instant>,
     /// Foreground progress, or when escape last gave Claude Code a prompt or tool result.
@@ -155,6 +157,10 @@ pub struct ClaudeEngine {
     /// Cumulative tokens announced by each request until the terminal usage is settled.
     request_usage: BTreeMap<String, TokenUsage>,
     streaming_request: Option<String>,
+    /// Tool ids answered by the host or already reported as refused by Claude Code.
+    handled_permissions: HashSet<String>,
+    /// Error text for denials recorded in result.permission_denials without an advisory frame.
+    tool_errors: BTreeMap<String, String>,
     /// Set once the process is stopped mid-turn: its late messages would leak into the next turn.
     stopped: Option<String>,
     /// How the process ended, once it has: a stop, or its own end (DEV-ESC-100).
@@ -190,6 +196,8 @@ impl ClaudeEngine {
             config,
             process: None,
             cwd: None,
+            web_search: None,
+            web_search_version: None,
             turn_timeout,
             deadline: None,
             last_progress: Instant::now(),
@@ -209,6 +217,8 @@ impl ClaudeEngine {
             turn_tokens: None,
             request_usage: BTreeMap::new(),
             streaming_request: None,
+            handled_permissions: HashSet::new(),
+            tool_errors: BTreeMap::new(),
             stopped: None,
             exit: None,
             failed: None,
@@ -217,6 +227,36 @@ impl ClaudeEngine {
             applied_permission_mode: Some(ClaudePermissionMode::Default),
             account,
         })
+    }
+
+    pub fn connect_web_search(
+        mut config: ClaudeConfig,
+        worktree: &Path,
+        deadline: &escape_core::harness::AgentDeadline,
+    ) -> Result<Self, EngineError> {
+        if config.gateway.is_some() {
+            return Err(EngineError(
+                "ce fournisseur Claude n’offre pas de recherche native".into(),
+            ));
+        }
+        let search = escape_core::engine::WebSearchSandbox::new(worktree)?;
+        config.sandbox = Some(search.profile_paths());
+        config.mode = Mode::Escape;
+        config.sdk_bridge = None;
+        config.request_timeout = config
+            .request_timeout
+            .min(deadline.remaining().map_err(err)?);
+        let mut engine = Self::connect(config, deadline.remaining().map_err(err)?)?;
+        let mut probe = engine.config.clone();
+        probe.request_timeout = Duration::from_secs(5).min(deadline.remaining().map_err(err)?);
+        engine.web_search_version = auth::installed_version(&probe).ok().flatten();
+        engine.config.request_timeout = engine
+            .config
+            .request_timeout
+            .min(deadline.remaining().map_err(err)?);
+        engine.cwd = Some(search.cwd.clone());
+        engine.web_search = Some(search);
+        Ok(engine)
     }
 
     /// Working directory of the Claude process: the task worktree. Fixed once it runs.
@@ -236,13 +276,15 @@ impl ClaudeEngine {
                 .cwd
                 .clone()
                 .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
-            let command = self
-                .config
-                .agent_command(&cwd, self.turn_timeout)
-                .map_err(err)?;
+            let command = if let Some(search) = &self.web_search {
+                self.config.web_search_command(&cwd, &search.worktree)
+            } else {
+                self.config.agent_command(&cwd, self.turn_timeout)
+            }
+            .map_err(err)?;
             let mut process = ClaudeProcess::spawn(command).map_err(err)?;
             let mut request = json!({ "subtype": "initialize" });
-            if self.config.mode == Mode::Escape {
+            if self.config.mode == Mode::Escape && self.web_search.is_none() {
                 request["sdkMcpServers"] = json!([MCP_SERVER]);
             }
             let initialized = process.control(
@@ -422,6 +464,10 @@ impl ClaudeEngine {
 }
 
 impl Engine for ClaudeEngine {
+    fn cli_version(&self) -> Option<&str> {
+        self.web_search_version.as_deref()
+    }
+
     fn auxiliary(&self, instructions: &str) -> Result<Box<dyn Engine>, EngineError> {
         let mut config = self.config.clone();
         config.capabilities.agents = false;
@@ -438,6 +484,21 @@ impl Engine for ClaudeEngine {
         );
         Ok(Box::new(engine))
     }
+    fn web_search(
+        &self,
+        worktree: &Path,
+        deadline: &escape_core::harness::AgentDeadline,
+    ) -> Option<Result<Box<dyn Engine>, EngineError>> {
+        (self.config.mode == Mode::Escape).then(|| {
+            let mut config = self.config.clone();
+            if let Some(model) = &self.model {
+                config.model = Some(model.clone());
+            }
+            Self::connect_web_search(config, worktree, deadline)
+                .map(|engine| Box::new(engine) as Box<dyn Engine>)
+        })
+    }
+
     fn supports_runtime(&self) -> bool {
         self.config.sdk_bridge.is_some()
     }
@@ -580,7 +641,13 @@ impl Engine for ClaudeEngine {
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
         self.permission_mode = match mode {
             PermissionMode::Plan => ClaudePermissionMode::Plan,
-            PermissionMode::Auto if self.config.mode == Mode::Escape => ClaudePermissionMode::Auto,
+            PermissionMode::Auto if self.config.mode == Mode::Escape => {
+                if self.config.sdk_bridge.is_some() && self.config.auto_may_skip_classifier {
+                    ClaudePermissionMode::Default
+                } else {
+                    ClaudePermissionMode::Auto
+                }
+            }
             _ => ClaudePermissionMode::Default,
         };
         Ok(())
@@ -626,6 +693,8 @@ impl Engine for ClaudeEngine {
         self.turn_tokens = None;
         self.request_usage.clear();
         self.streaming_request = None;
+        self.handled_permissions.clear();
+        self.tool_errors.clear();
         self.context_read = false;
         self.last_progress = Instant::now();
         self.deadline = Some(self.last_progress + self.turn_timeout);

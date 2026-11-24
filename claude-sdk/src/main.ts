@@ -1,12 +1,13 @@
 import { query, createSdkMcpServer, tool, type Query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
+import { createCanUseTool, type PermissionMode } from './permissions'
 import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, VERSION, type Message } from './protocol'
 
 const args = argumentsFor(process.argv.slice(2))
 const input = new InputQueue<SDKUserMessage>()
 let session: Query | undefined
-let permissionMode: 'default' | 'plan' | 'auto' = 'default'
+let permissionMode: PermissionMode = 'default'
 let serial = 0
 let closing = false
 const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
@@ -55,20 +56,8 @@ async function initialize() {
     // A display flag alone preserves Claude Code's configured thinking mode.
     extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },
     systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
-    canUseTool: async (name, input, { toolUseID, signal }) => {
-      if (!tools.some(t => name === `mcp__kernel__${t.name}`))
-        return { behavior: 'deny', message: 'Only the host kernel tools are available.' }
-      if (signal.aborted) return { behavior: 'deny', message: 'The permission request was cancelled.' }
-      if (permissionMode === 'auto') {
-        const response = z.discriminatedUnion('behavior', [
-          z.object({ behavior: z.literal('allow'), toolUseID: z.literal(toolUseID) }),
-          z.object({ behavior: z.literal('deny'), toolUseID: z.literal(toolUseID), message: z.string() }),
-        ]).parse(await request(() => ({ subtype: 'can_use_tool', tool_name: name, input, tool_use_id: toolUseID })))
-        if (signal.aborted) return { behavior: 'deny', message: 'The permission request was cancelled.' }
-        if (response.behavior === 'deny') return response
-      }
-      return { behavior: 'allow', updatedInput: input, toolUseID }
-    },
+    canUseTool: createCanUseTool(new Set(tools.map(t => `mcp__kernel__${t.name}`)),
+      () => permissionMode, permission => request(() => permission)),
     stderr: text => process.stderr.write(text),
   } })
   const current = session

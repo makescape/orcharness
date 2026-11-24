@@ -53,6 +53,41 @@ pub fn engine_sandbox(
     }))
 }
 
+/// An empty working directory and the task path excluded from the one-shot
+/// search profile. The directory stays alive until the engine exits.
+pub struct WebSearchSandbox {
+    _dir: tempfile::TempDir,
+    pub cwd: std::path::PathBuf,
+    pub worktree: std::path::PathBuf,
+}
+
+impl WebSearchSandbox {
+    pub fn new(worktree: &std::path::Path) -> Result<Self, EngineError> {
+        escape_sandbox::require().map_err(|error| EngineError(error.to_string()))?;
+        if escape_sandbox::unwrapped() {
+            return Err(EngineError(
+                "la recherche web exige un profil moteur isolé".into(),
+            ));
+        }
+        let dir = tempfile::tempdir().map_err(|error| EngineError(error.to_string()))?;
+        let canonical = |path: &std::path::Path| {
+            escape_platform::canonicalize(path).map_err(|error| EngineError(error.to_string()))
+        };
+        Ok(Self {
+            cwd: canonical(dir.path())?,
+            worktree: canonical(worktree)?,
+            _dir: dir,
+        })
+    }
+
+    pub fn profile_paths(&self) -> escape_sandbox::EngineSandbox {
+        escape_sandbox::EngineSandbox {
+            readable: vec![self.cwd.clone()],
+            writable: Vec::new(),
+        }
+    }
+}
+
 /// Harness instructions of escape mode, shared by every provider. They describe
 /// the environment without the product's name beside its isolation (DEV-ESC-60):
 /// "escape" next to "sandboxed" may read as an attempt to break out of it. What holds the
@@ -376,6 +411,12 @@ pub enum EngineStep {
         name: String,
         input: Value,
     },
+    /// The engine refused a kernel tool before handing it to the harness.
+    ToolRefused {
+        id: String,
+        name: String,
+        reason: String,
+    },
     /// A native engine asks the harness for a human decision; execution remains engine-owned.
     NativePermission {
         id: String,
@@ -509,6 +550,15 @@ pub trait Engine: Send {
             "ce moteur ne prend pas en charge les sessions auxiliaires".into(),
         ))
     }
+    /// A fresh session for a single search, using this engine's account.
+    /// `None` only for engines without native web search.
+    fn web_search(
+        &self,
+        _worktree: &std::path::Path,
+        _deadline: &crate::harness::AgentDeadline,
+    ) -> Option<Result<Box<dyn Engine>, EngineError>> {
+        None
+    }
     fn supports_runtime(&self) -> bool {
         false
     }
@@ -543,6 +593,10 @@ pub trait Engine: Send {
     /// names its places in [`crate::HarnessConfig::max_agents`]; its name by default.
     fn id(&self) -> &str {
         self.name()
+    }
+    /// The CLI version reported by this engine when available.
+    fn cli_version(&self) -> Option<&str> {
+        None
     }
     /// Whether it got the project rules escape read (`Task::rules`), and so hears
     /// of a change: an engine in escape mode does. A native one reads the project's

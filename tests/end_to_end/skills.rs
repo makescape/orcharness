@@ -203,8 +203,9 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     harness.run_turn(&mut task, "Délègue", &mut engine).unwrap();
     let mut heard = agents.0.lock().unwrap().clone();
     heard.sort();
-    // Only the kernel differs: theirs is read-only (DEV-ESC-101), and has no background
-    // commands, so no paragraph about `escape.run` (`kernel.jobs`).
+    // Only the kernel differs: theirs is read-only (DEV-ESC-101), and has neither background
+    // commands nor web access, so no paragraph about `escape.run` (`kernel.jobs`) or about
+    // `escape.fetch` and `escape.web_search` (`web.access`).
     let jobs = context
         .split("\n\n")
         .find(|paragraph| paragraph.starts_with("Run builds, test suites"))
@@ -217,6 +218,12 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
             1,
         )
         .replacen(&format!("{jobs}\n\n"), "", 1);
+    let web = shown
+        .split("\n\n")
+        .find(|paragraph| paragraph.contains("`escape.web_search("))
+        .expect("the task's own kernel has web access")
+        .to_owned();
+    let shown = shown.replacen(&format!("{web}\n\n"), "", 1);
     assert_ne!(shown, context);
     assert_eq!(
         heard,

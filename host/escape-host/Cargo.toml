@@ -45,6 +45,8 @@ base64.workspace = true
 # `clock`: the local time zone of the schedules, daylight saving time included; `serde`: their state.
 chrono = { workspace = true, features = ["clock", "serde"] }
 reqwest.workspace = true
+# HTML tokenization handles entities and raw script/style content.
+html5ever = "0.39"
 flate2.workspace = true
 sha2.workspace = true
 tar.workspace = true
@@ -53,7 +55,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tempfile.workspace = true
 getrandom = "0.3"
-tokio = { version = "1", features = ["rt", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "time", "macros", "net"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

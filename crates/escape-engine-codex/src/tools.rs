@@ -46,6 +46,26 @@ pub const ALLOWED_CODE_MODE_TOOLS: &[&str] = &[
     "clock__curr_time",
 ];
 
+pub(crate) const INERT_WEB_SEARCH_TOOLS: &[&str] = &[
+    "clock.curr_time",
+    // There cannot be a running Code Mode cell without exec.
+    "functions.wait",
+    // The search thread verifies that every MCP server is disabled.
+    "functions.list_mcp_resource_templates",
+    "functions.list_mcp_resources",
+    "functions.read_mcp_resource",
+    "list_mcp_resource_templates",
+    "list_mcp_resources",
+    "read_mcp_resource",
+];
+
+const SEARCH_INPUT_TOOLS: &[&str] = &[
+    "functions.request_user_input",
+    "functions.request_user_input_async",
+    "request_user_input",
+    "request_user_input_async",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolSet {
@@ -65,7 +85,11 @@ impl ToolSet {
             tools: Vec::new(),
             code_mode: Vec::new(),
         };
-        collect(item.get("tools"), "", &mut set);
+        if let Some(tools) = item.get("tools").and_then(Value::as_array) {
+            collect(tools, "", &mut set);
+        } else {
+            set.tools.push("additional_tools.tools".into());
+        }
         set.tools.sort();
         set.code_mode.sort();
         Some(set)
@@ -86,6 +110,37 @@ impl ToolSet {
         top.chain(nested).collect()
     }
 
+    pub(crate) fn check_web_search(&self) -> Result<(), String> {
+        let unexpected: Vec<_> = self
+            .tools
+            .iter()
+            .map(String::as_str)
+            .filter(|tool| {
+                *tool != "web_search"
+                    && !INERT_WEB_SEARCH_TOOLS.contains(tool)
+                    && !SEARCH_INPUT_TOOLS.contains(tool)
+            })
+            .map(str::to_owned)
+            .chain(
+                self.code_mode
+                    .iter()
+                    .filter(|tool| {
+                        tool.as_str() != "clock__curr_time"
+                            && !INERT_WEB_SEARCH_TOOLS.contains(&tool.as_str())
+                    })
+                    .map(|tool| format!("exec:{tool}")),
+            )
+            .collect();
+        if unexpected.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Codex expose un outil interdit pendant la recherche web : {}",
+                unexpected.join(", ")
+            ))
+        }
+    }
+
     /// Accepts the set of a thread that must reach `run_code` and nothing else.
     pub fn check(&self) -> Result<(), String> {
         let unexpected = self.unexpected();
@@ -102,12 +157,21 @@ impl ToolSet {
     }
 }
 
-fn collect(tools: Option<&Value>, prefix: &str, set: &mut ToolSet) {
-    for tool in tools.and_then(Value::as_array).into_iter().flatten() {
-        let name = tool.get("name").and_then(Value::as_str).unwrap_or("?");
+fn collect(tools: &[Value], prefix: &str, set: &mut ToolSet) {
+    for tool in tools {
+        let kind = tool["type"].as_str().unwrap_or("?");
+        let name = tool["name"].as_str().unwrap_or(kind);
         let path = format!("{prefix}{name}");
-        if tool.get("tools").is_some() {
-            collect(tool.get("tools"), &format!("{path}."), set);
+        if kind == "namespace" {
+            if let Some(children) = tool["tools"].as_array() {
+                collect(children, &format!("{path}."), set);
+            } else {
+                set.tools.push(path);
+            }
+            continue;
+        }
+        if path == "web_search" && kind != "web_search" {
+            set.tools.push(format!("{path} ({kind})"));
             continue;
         }
         if path == "functions.exec" {
@@ -159,6 +223,21 @@ mod tests {
         assert_eq!(set.tools, ["functions.exec", "functions.wait"]);
         assert_eq!(set.code_mode, ["apply_patch", "run_code"]);
         assert_eq!(set.check(), Ok(()));
+    }
+
+    #[test]
+    fn web_search_names_the_executing_wrapper_and_its_forbidden_tools() {
+        let set = ToolSet::from_item(&item(json!([functions(&[
+            "apply_patch",
+            "clock__curr_time",
+            "list_mcp_resources",
+            "web__run"
+        ])])))
+        .unwrap();
+        assert_eq!(
+            set.check_web_search().unwrap_err(),
+            "Codex expose un outil interdit pendant la recherche web : functions.exec, exec:apply_patch, exec:web__run"
+        );
     }
 
     #[test]

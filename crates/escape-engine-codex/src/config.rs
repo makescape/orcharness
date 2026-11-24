@@ -1,13 +1,15 @@
 //! How escape runs `codex app-server`: mode, disabled features, command, login, connection.
 
 use crate::auth;
-use crate::catalog::SEND_MESSAGE_TO_USER_ASYNC;
+use crate::catalog::{MODEL_CATALOG_FILE, SEND_MESSAGE_TO_USER_ASYNC};
 use crate::client::{AppServer, ClientError};
 use crate::release::{
     choose_program, default_program, prefer_installed, version_from_user_agent, CODEX_VERSION,
 };
 use escape_core::compat::Manifest;
+use escape_core::engine::WebSearchSandbox;
 use escape_core::engine_program::ProgramChoice;
+use escape_core::harness::AgentDeadline;
 use escape_sandbox::EngineSandbox;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -278,6 +280,14 @@ impl CodexConfig {
 
     /// `codex <subcommand…>` with this CODEX_HOME (0700), without configuration flags.
     pub(crate) fn base_command(&self, subcommand: &[&str]) -> std::io::Result<Command> {
+        self.base_command_excluding(subcommand, None)
+    }
+
+    fn base_command_excluding(
+        &self,
+        subcommand: &[&str],
+        excluded: Option<&Path>,
+    ) -> std::io::Result<Command> {
         std::fs::create_dir_all(&self.codex_home)?;
         escape_platform::restrict_dir(&self.codex_home)?;
         let (program, leading) = self
@@ -311,7 +321,8 @@ impl CodexConfig {
                 };
                 let tmp = self.codex_home.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
-                let profile = sandbox.profile(&install, std::slice::from_ref(&self.codex_home));
+                let mut profile = sandbox.profile(&install, std::slice::from_ref(&self.codex_home));
+                profile.denied.extend(excluded.map(Path::to_path_buf));
                 let mut command = escape_sandbox::command(&binary, &args, &profile)
                     .map_err(std::io::Error::other)?;
                 // The inherited directory (a repo, a home) is not readable here.
@@ -364,27 +375,53 @@ impl CodexConfig {
     }
 
     pub fn command(&self) -> std::io::Result<Command> {
-        let mut command = self.base_command(&["app-server"])?;
-        command.args(self.overrides()?);
+        self.app_server_command(None)
+    }
+
+    fn app_server_command(&self, search: Option<&WebSearchSandbox>) -> std::io::Result<Command> {
+        let excluded = search.map(|scope| scope.worktree.as_path());
+        let mut command = self.base_command_excluding(&["app-server"], excluded)?;
+        let search_catalog = search.map(|scope| scope.cwd.join(MODEL_CATALOG_FILE));
+        command.args(self.app_server_overrides(search_catalog.as_deref())?);
+        if let Some(search) = search {
+            command.current_dir(&search.cwd);
+        }
         Ok(command)
     }
 
     /// Configuration flags of app-server, shared with `codex debug prompt-input`
     /// in the contract test. Escape mode writes the model catalog first.
     pub fn overrides(&self) -> std::io::Result<Vec<OsString>> {
+        self.app_server_overrides(None)
+    }
+
+    fn app_server_overrides(
+        &self,
+        search_catalog: Option<&Path>,
+    ) -> std::io::Result<Vec<OsString>> {
         let mut args: Vec<OsString> = Vec::new();
         let mut config = |value: String| args.extend(["-c".into(), value.into()]);
         if let Some(store) = &self.credentials_store {
             config(format!("cli_auth_credentials_store=\"{store}\""));
         }
-        config("web_search=\"disabled\"".into());
+        if search_catalog.is_some() {
+            config("web_search=\"live\"".into());
+            config("sandbox_mode=\"read-only\"".into());
+            config("approval_policy=\"never\"".into());
+            config("agents.enabled=false".into());
+        } else {
+            config("web_search=\"disabled\"".into());
+        }
         if let Some(effort) = &self.reasoning_effort {
             config(format!("model_reasoning_effort=\"{effort}\""));
         }
         // No update behind escape's back; the engine's version check enforces the pin.
         config("check_for_update_on_startup=false".into());
         if self.mode == Mode::Escape {
-            let catalog = self.write_model_catalog()?;
+            let catalog = match search_catalog {
+                Some(path) => path.to_path_buf(),
+                None => self.write_model_catalog()?,
+            };
             let catalog = catalog
                 .to_str()
                 .ok_or_else(|| std::io::Error::other("chemin du catalogue non UTF-8"))?;
@@ -392,6 +429,11 @@ impl CodexConfig {
             config(format!("model_catalog_json={}", json!(catalog)));
             for feature in DISABLED_FEATURES {
                 args.extend(["--disable".into(), (*feature).into()]);
+            }
+            if search_catalog.is_some() {
+                for feature in ["code_mode_host", "standalone_web_search"] {
+                    args.extend(["--disable".into(), feature.into()]);
+                }
             }
             // The project's AGENTS.md come from escape, the same for every engine
             // (`CodexConfig::rules`): Codex reads none itself. Checked by the
@@ -408,22 +450,39 @@ impl CodexConfig {
 
     /// Same as `connect`, plus the Codex version announced by `initialize`.
     pub fn connect_versioned(&self) -> Result<(AppServer, Option<String>), ClientError> {
-        self.connect_versioned_until(None)
+        let (mut server, version) = self.start_app_server(None, None, None)?;
+        self.borrow_cli_login(&mut server)?;
+        Ok((server, version))
     }
 
-    pub(crate) fn connect_versioned_until(
+    pub(crate) fn start_app_server(
         &self,
-        deadline: Option<escape_core::harness::AgentDeadline>,
+        deadline: Option<&AgentDeadline>,
+        search: Option<&WebSearchSandbox>,
+        mcp_override: Option<&str>,
     ) -> Result<(AppServer, Option<String>), ClientError> {
-        let mut server = AppServer::spawn(self.command().map_err(ClientError::Setup)?)?;
+        let mut command = self
+            .app_server_command(search)
+            .map_err(ClientError::Setup)?;
         if let Some(deadline) = deadline {
-            server.set_deadline(deadline)?;
+            deadline.remaining().map_err(ClientError::Control)?;
+        }
+        if let Some(mcp_override) = mcp_override {
+            command.args(["-c", mcp_override]);
+        }
+        let mut server = AppServer::spawn(command)?;
+        if let Some(deadline) = deadline {
+            server.set_deadline(deadline.clone())?;
         }
         let version = self.initialize(&mut server)?;
-        if let Some(login) = self.cli_login() {
-            auth::borrow_cli_login(&mut server, &login)?;
-        }
         Ok((server, version))
+    }
+
+    pub(crate) fn borrow_cli_login(&self, server: &mut AppServer) -> Result<(), ClientError> {
+        if let Some(login) = self.cli_login() {
+            auth::borrow_cli_login(server, &login)?;
+        }
+        Ok(())
     }
 
     /// The handshake; returns the version Codex announces.

@@ -9,7 +9,7 @@
 //! required: `ESCAPE_CLAUDE_CONTRACT_VERSION` names an exact one only for a caller
 //! that sets it (the nightly drift and `validate-engine`, on the program they chose).
 //!
-//! No quota: the session runs in an empty CLAUDE_CONFIG_DIR, so Claude Code
+//! Except for the ignored live web search, the session runs in an empty CLAUDE_CONFIG_DIR, so Claude Code
 //! is signed out and stops at "Not logged in" before calling a model. The
 //! test checks `tokenSource: none` before sending anything.
 //!
@@ -103,6 +103,65 @@ fn the_installed_claude_code_reports_the_version_under_contract() {
         );
         let _ = std::io::stderr().lock().write_all(line.as_bytes());
     }
+}
+
+#[test]
+#[ignore = "utilise le compte du CLI Claude et une recherche web réelle"]
+fn live_web_search_through_claude() {
+    use escape_core::engine::{Engine, EngineError, ScriptedEngine};
+    use escape_core::harness::AgentDeadline;
+    use escape_core::permissions::{Decision, PermissionMode, StaticApprover};
+    use escape_core::{Harness, HarnessConfig, NullSink};
+    use escape_engine_claude::{accounts::AccountId, engine::ClaudeEngine};
+    use std::sync::Arc;
+
+    fn connect(
+        data: &Path,
+        worktree: &Path,
+        deadline: &AgentDeadline,
+    ) -> Result<Box<dyn Engine>, EngineError> {
+        let config = ClaudeConfig::for_account(data, &AccountId::cli());
+        Ok(Box::new(ClaudeEngine::connect_web_search(
+            config, worktree, deadline,
+        )?))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.web_search_fallback = Some(connect);
+    let harness = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "claude-search", PermissionMode::Full, None)
+        .unwrap();
+    let mut parent = ScriptedEngine::from_cells(&[
+        "any(row['url'].startswith(('http://', 'https://')) for row in escape.web_search('Python tomllib official documentation'))",
+    ]);
+    harness.run_turn(&mut task, "Search", &mut parent).unwrap();
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let outcome = &events
+        .iter()
+        .find(|event| event.kind == "kernel.result")
+        .unwrap()
+        .payload["outcome"];
+    assert_eq!(outcome["value"], "True", "{outcome}");
+    let started = &events
+        .iter()
+        .find(|event| event.kind == "runtime.auxiliary_started")
+        .unwrap()
+        .payload;
+    assert_eq!(started["role"], "web_search");
+    assert_eq!(started["engine"], "claude");
+    assert!(
+        started["version"].as_str().is_some_and(|v| !v.is_empty()),
+        "{started}"
+    );
 }
 
 /// Answers the MCP handshake of escape's `sdk` server, like the engine does.

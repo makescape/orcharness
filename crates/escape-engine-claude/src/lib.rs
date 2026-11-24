@@ -26,6 +26,8 @@ pub mod stream;
 
 pub use escape_sandbox::EngineSandbox;
 
+use escape_core::flags::{Flag, Flags};
+use escape_core::permissions::Confinement;
 use serde_json::json;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -77,6 +79,13 @@ pub static CONTRACT: escape_core::compat::validation::Contract =
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../claude-sdk/src/main.ts"
+                )),
+            ),
+            (
+                "bridge/permissions.ts",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../claude-sdk/src/permissions.ts"
                 )),
             ),
             (
@@ -196,6 +205,8 @@ pub struct ClaudeConfig {
     /// another model and keeps it for the session. Off by default so that a
     /// run is answered by the model under test; a refusal then stays visible.
     pub refusal_fallback: bool,
+    /// Auto may use the SDK's default permission mode because the kernel is confined.
+    pub auto_may_skip_classifier: bool,
     /// Startup handshake and auth commands.
     pub request_timeout: Duration,
     /// Longest silence of Claude Code while escape waits for the model (escape mode only,
@@ -390,6 +401,7 @@ impl ClaudeConfig {
             effort: None,
             fast: false,
             refusal_fallback: false,
+            auto_may_skip_classifier: false,
             request_timeout: Duration::from_secs(30),
             stall_timeout: Duration::from_secs(6 * 60),
             sandbox: None,
@@ -399,10 +411,20 @@ impl ClaudeConfig {
         }
     }
 
+    /// Auto always requests a sandboxed kernel. Only a sandbox backend can confine it.
+    pub fn configure_auto_classifier(&mut self, flags: &Flags, confinement: Option<Confinement>) {
+        self.auto_may_skip_classifier =
+            !flags.on(Flag::ClaudeAutoClassifier) && confinement == Some(Confinement::Sandbox);
+    }
+
     /// Program with the isolated config dir and a cleaned environment. Claude
     /// Code reads and renews its own login there: escape never hands it a token.
     /// The CLI's login runs without `CLAUDE_CONFIG_DIR`, in a folder escape leaves as it is.
     pub fn base_command(&self) -> std::io::Result<Command> {
+        self.base_command_excluding(None)
+    }
+
+    fn base_command_excluding(&self, excluded: Option<&Path>) -> std::io::Result<Command> {
         let cli = self.account.is_cli();
         if !cli {
             std::fs::create_dir_all(&self.config_dir)?;
@@ -429,6 +451,7 @@ impl ClaudeConfig {
                     writable.push(self.work_dir.clone());
                 }
                 let mut profile = sandbox.profile(&binary, &writable);
+                profile.denied.extend(excluded.map(Path::to_path_buf));
                 if cli {
                     profile.writable_siblings = vec![accounts::cli_config_file()];
                 }
@@ -502,6 +525,44 @@ impl ClaudeConfig {
                 .apply(&mut command, CREDENTIAL_ENV)
                 .map_err(std::io::Error::other)?;
         }
+        Ok(command)
+    }
+
+    fn web_search_command(&self, cwd: &Path, worktree: &Path) -> std::io::Result<Command> {
+        let mut command = self.base_command_excluding(Some(worktree))?;
+        command.current_dir(cwd).args([
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--restricted",
+            "--setting-sources=",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
+            "--no-chrome",
+            "--tools",
+            "WebSearch",
+            "--allowedTools",
+            "WebSearch",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--system-prompt",
+            "You perform a single public web search and return structured results.",
+        ]);
+        if let Some(model) = &self.model {
+            command.arg("--model").arg(model);
+        }
+        command.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
         Ok(command)
     }
 

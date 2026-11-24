@@ -189,7 +189,7 @@ impl PermissionMode {
         match self {
             Self::Plan => "Permission mode: Plan. `run_code` runs without asking, and writing a file with `escape.write_file` is refused. Investigate, then answer with a plan of what you would do. A human reads it and switches to another mode to have it carried out.",
             Self::Ask => "Permission mode: Ask. `run_code` needs a human's approval.",
-            Self::Auto => "Permission mode: Auto. The host runs routine kernel calls without asking. The engine can require its own checks or a human decision.",
+            Self::Auto => "Permission mode: Auto. The harness runs routine `run_code` calls without asking. Each host call made from a cell still follows the harness permission policy.",
             Self::Full => "Permission mode: Full access. Nobody approves your commands: stay within what the request calls for.",
         }
     }
@@ -225,6 +225,13 @@ impl PermissionMode {
     pub fn apply(self, request: &PermissionRequest, evaluation: Evaluation) -> Evaluation {
         if self == Self::Plan && request.key() == "host:fs.write" {
             return Evaluation::deny("plan mode is read-only: nothing is written".into());
+        }
+        if self == Self::Plan
+            && evaluation.rule != Rule::Deny
+            && request.kind == RequestKind::HostCall
+            && crate::harness::is_web_method(&request.name)
+        {
+            return Evaluation::deny("web access is refused in plan mode".into());
         }
         // A worker writes: none starts in a mode that writes nothing, nor any plan of them.
         let worker = matches!(
@@ -351,6 +358,7 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
     "image.show",
     "chat.say",
     "rlm.job_status",
+    "rlm.job_wait",
     "rlm.job_tail",
     "rlm.state_load",
     "goal.get",
@@ -366,12 +374,15 @@ pub const HOST_METHODS: &[&str] = &[
     "search.grep",
     "mcp.tools",
     "mcp.call",
+    "web.fetch",
+    "web.search",
     "skill.load",
     "image.show",
     "chat.say",
     "secret.call",
     "rlm.job_start",
     "rlm.job_status",
+    "rlm.job_wait",
     "rlm.job_tail",
     "rlm.job_cancel",
     "rlm.state_save",

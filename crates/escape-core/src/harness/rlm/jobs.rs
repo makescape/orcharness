@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -93,6 +94,7 @@ struct Job {
     output: Arc<Mutex<Captured>>,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<Completion>>,
+    ended: Receiver<()>,
     completion: Option<Completion>,
     journaled: bool,
 }
@@ -207,9 +209,14 @@ impl Jobs {
             control: control.clone(),
             deadline,
         };
+        let (signal, ended) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("escape-kernel-job".into())
-            .spawn(move || run(config, code, handler, started));
+            .spawn(move || {
+                // A disconnected receiver wakes the host on completion or panic.
+                let _signal = signal;
+                run(config, code, handler, started)
+            });
         let (thread, completion) = match thread {
             Ok(thread) => (Some(thread), None),
             Err(_) => (
@@ -227,11 +234,52 @@ impl Jobs {
             output,
             cancel,
             thread,
+            ended,
             completion,
             journaled: false,
         });
         self.collect(harness, task).map_err(|e| e.to_string())?;
         Ok(json!({"id": id}))
+    }
+
+    pub(in crate::harness) fn wait(
+        &mut self,
+        params: &Value,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let id = params["id"].as_str().ok_or("missing job id")?;
+        let deadline = match &params["timeout"] {
+            Value::Null => None,
+            value => {
+                let secs = value
+                    .as_f64()
+                    .ok_or("wait timeout must be seconds or None")?;
+                Duration::try_from_secs_f64(secs.max(0.0))
+                    .ok()
+                    .and_then(|timeout| Instant::now().checked_add(timeout))
+            }
+        };
+        if let Some(job) = self.entries.iter_mut().find(|job| job.id == id) {
+            while job.thread.is_some() {
+                if interrupted() {
+                    return Err("the cell was interrupted while waiting for the command".into());
+                }
+                let remaining = deadline.map_or(Duration::MAX, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+                // The job itself wakes us immediately. Check the separate cell
+                // interrupt, stop and limit signals even when the job is silent.
+                match job
+                    .ended
+                    .recv_timeout(remaining.min(Duration::from_millis(25)))
+                {
+                    Err(RecvTimeoutError::Disconnected) => job.finish(),
+                    _ if remaining.is_zero() => break,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::harness) fn operation(
@@ -245,7 +293,7 @@ impl Jobs {
         let id = params["id"].as_str().ok_or("missing job id")?;
         self.collect(harness, task).map_err(|e| e.to_string())?;
         let Some(job) = self.entries.iter().find(|job| job.id == id) else {
-            if method == "rlm.job_status" {
+            if matches!(method, "rlm.job_status" | "rlm.job_wait") {
                 let events = harness
                     .journal()
                     .task_events(task)
@@ -261,7 +309,7 @@ impl Jobs {
             return Err("job log is unavailable (closed session or expired retention)".into());
         };
         match method {
-            "rlm.job_status" => Ok(job
+            "rlm.job_status" | "rlm.job_wait" => Ok(job
                 .completion
                 .as_ref()
                 .map_or_else(
@@ -400,6 +448,10 @@ impl Jobs {
 
     pub(in crate::harness) fn active(&self) -> bool {
         self.entries.iter().any(|job| !job.journaled)
+    }
+
+    pub(in crate::harness) fn launch_sequence(&self) -> u64 {
+        self.sequence
     }
 }
 

@@ -9,6 +9,30 @@ use crate::runs::{harness, stamp, warn_transcripts};
 use crate::term::{paint, BOLD, DIM};
 use escape_harness::harness::{Forked, PublishRequest, PullRequest};
 
+pub fn delete(options: &Options, task: &str) -> Result<(), String> {
+    escape_git::validate_task_id(task).map_err(|e| e.to_string())?;
+    let harness = harness(options)?;
+    let events = harness
+        .journal()
+        .task_events(task)
+        .map_err(|e| e.to_string())?;
+    let created = events
+        .iter()
+        .find(|event| event.kind == "task.created")
+        .ok_or_else(|| format!("La tâche {task} est absente du journal."))?;
+    if let Some(turn) = escape_harness::harness::unfinished_turn(&events) {
+        return Err(escape_harness::harness::HarnessError::TurnRunning(turn).to_string());
+    }
+    harness.delete_task(task).map_err(|e| e.to_string())?;
+    let worktree = if created.payload["inPlace"] == true {
+        ""
+    } else {
+        "worktree, "
+    };
+    println!("Tâche {task} supprimée avec ses données ({worktree}fichiers temporaires, checkpoints, transcription et journal).");
+    Ok(())
+}
+
 pub fn restore(options: &Options, task: &str, checkpoint: &str) -> Result<(), String> {
     require_sandbox()?;
     let harness = harness(options)?;

@@ -21,6 +21,9 @@ Coordinator/worker messaging is separately gated:
 `orchestration.mail` gates `send_task` and ordinary delivery; `orchestration.wake` gates completion
 mail and idle coordinator wakes, with a separate per-session opt-in. Both default off; see [workers.md](workers.md#messaging).
 
+The Beta flag `web.access` enables [public web HostCalls](web-access.md) by default in escape-mode kernels.
+The machine host owns the HTTP transport and fallback engine selection.
+
 The compatibility digest includes this repository's lockfile, core execution environment, containment implementation
 and the relevant engine adapter and bridge sources. Removing the former desktop lockfile intentionally invalidates
 previous local compatibility validations. The validation runner builds against this repository's own Cargo manifest.

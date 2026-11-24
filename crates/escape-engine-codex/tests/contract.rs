@@ -1,6 +1,6 @@
 //! Contract with the installed Codex (`ESCAPE_CODEX`, else `codex` on the
 //! PATH): pinned version, app-server protocol used by escape, and the tools an
-//! escape thread exposes to the model. No model call, no quota: only
+//! escape thread exposes to the model. Except for the ignored live web search, only
 //! `--version`, `app-server generate-json-schema`, `debug models` and
 //! `debug prompt-input`, in a temporary CODEX_HOME.
 //!
@@ -80,6 +80,75 @@ fn the_installed_codex_is_the_expected_version_and_starts_with_escape_flags() {
     assert_eq!(
         version.as_deref(),
         Some(config.accepted_versions[0].as_str())
+    );
+}
+
+#[test]
+#[ignore = "utilise le compte du CLI Codex et une recherche web réelle avec un serveur MCP déclaré"]
+fn live_web_search_through_codex_with_mcp_configured() {
+    use escape_core::engine::{Engine, EngineError, ScriptedEngine};
+    use escape_core::harness::AgentDeadline;
+    use escape_core::permissions::{Decision, PermissionMode, StaticApprover};
+    use escape_core::{Harness, HarnessConfig, NullSink};
+    use escape_engine_codex::engine::CodexEngine;
+    use std::sync::Arc;
+
+    fn connect(
+        data: &Path,
+        worktree: &Path,
+        deadline: &AgentDeadline,
+    ) -> Result<Box<dyn Engine>, EngineError> {
+        let mut config = CodexConfig::isolated(data).with_cli_login();
+        config.accepted_versions = vec![config
+            .installed_version()
+            .expect("installed Codex")
+            .expect("Codex version")];
+        std::fs::create_dir_all(&config.codex_home).unwrap();
+        std::fs::write(
+            config.codex_home.join("config.toml"),
+            "[mcp_servers.\"contract.server\"]\ncommand = \"/usr/bin/false\"\nenabled = true\n",
+        )
+        .unwrap();
+        Ok(Box::new(CodexEngine::connect_web_search(
+            config, worktree, deadline,
+        )?))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.web_search_fallback = Some(connect);
+    let harness = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "codex-search", PermissionMode::Full, None)
+        .unwrap();
+    let mut parent = ScriptedEngine::from_cells(&[
+        "any(row['url'].startswith(('http://', 'https://')) for row in escape.web_search('Python tomllib official documentation'))",
+    ]);
+    harness.run_turn(&mut task, "Search", &mut parent).unwrap();
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let outcome = &events
+        .iter()
+        .find(|event| event.kind == "kernel.result")
+        .unwrap()
+        .payload["outcome"];
+    assert_eq!(outcome["value"], "True", "{outcome}");
+    let started = &events
+        .iter()
+        .find(|event| event.kind == "runtime.auxiliary_started")
+        .unwrap()
+        .payload;
+    assert_eq!(started["role"], "web_search");
+    assert_eq!(started["engine"], "codex");
+    assert!(
+        started["version"].as_str().is_some_and(|v| !v.is_empty()),
+        "{started}"
     );
 }
 
@@ -237,7 +306,7 @@ fn the_app_server_protocol_still_has_what_escape_uses() {
             "model",
         ],
     );
-    expect_fields("TurnStartParams", &["threadId", "input"]);
+    expect_fields("TurnStartParams", &["threadId", "input", "outputSchema"]);
     expect_fields("TurnInterruptParams", &["threadId", "turnId"]);
     expect_fields("DynamicToolCallParams", &["tool", "callId", "arguments"]);
     expect_fields("DynamicToolCallResponse", &["success", "contentItems"]);

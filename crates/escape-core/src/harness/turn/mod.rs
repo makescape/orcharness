@@ -6,6 +6,7 @@ mod completion;
 mod native;
 mod phases;
 mod tools;
+use super::cell::{snapshot_worktree, WorktreeChanges};
 use super::messages::{
     ExplicitMessages, CONTINUE_AFTER_FAILURE, CONTINUE_TASK_AFTER_CUT, REQUEST_FINAL, SELF_CHECK,
 };
@@ -21,6 +22,12 @@ use serde_json::{json, Value};
 /// writing past its output limit). Each continuation opens a full engine turn timeout. Four:
 /// one Terminal-Bench turn met five stalled API streams (freight-dispatch-shift, 22/11/2026).
 pub(super) const MAX_CONTINUED: u32 = 4;
+
+struct SelfCheck {
+    before: Option<String>,
+    first_final: Option<String>,
+    messages: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -244,11 +251,20 @@ impl Harness {
             .then(ExplicitMessages::default);
         let mut requested_final = false;
         let mut continued = 0;
-        // Once per turn, and only for a turn that acted: a chat answer has nothing to check.
+        let mut refused_cells = Vec::new();
+        // Once per turn, after a file change or a background command.
         // A goal's continuation already asks the same audit.
         let mut self_check = !engine.uses_native_tools()
             && self.config.flags.on(crate::flags::Flag::RuntimeSelfCheck)
             && !self.goal_active(&task.id)?;
+        task.cell_changes = self_check.then_some(WorktreeChanges::Unchanged);
+        if self_check {
+            // The first cell needs a fresh baseline: edits between turns are not its work.
+            task.last_tree = None;
+        }
+        let job_sequence = task.rlm.jobs.launch_sequence();
+        let jobs_at_start = task.rlm.jobs.active();
+        let mut audit: Option<SelfCheck> = None;
         while stopped.is_none() {
             // Stopped from outside: the result of the last tool is not given to the
             // engine, which would go on from it (an interrupted cell run again).
@@ -337,6 +353,67 @@ impl Harness {
             match step {
                 EngineStep::Done => {
                     self.turn_measured(task, turn, engine.name())?;
+                    if !refused_cells.is_empty() && !task.turn_control.interrupted() {
+                        // Claude Code has finished its response to the refusal. Continue
+                        // its session before finalizing this harness turn.
+                        let guidance = std::mem::take(&mut refused_cells).join("\n");
+                        let retry = self.budget_left(task).and_then(|()| {
+                            self.check_runtime_room(task, &guidance)?;
+                            if let Some(reason) = task.turn_control.stopped() {
+                                return Err(HarnessError::Stopped(reason));
+                            }
+                            if task.turn_control.interrupted() {
+                                return Ok(());
+                            }
+                            engine.start_turn(&guidance)?;
+                            task.spend.start_turn();
+                            if let Some(explicit) = explicit.as_mut() {
+                                explicit.final_message = None;
+                            }
+                            requested_final = false;
+                            Ok(())
+                        });
+                        stopped = retry.err();
+                        continue;
+                    }
+                    if let Some(finished) = audit.take() {
+                        let observed = task.cell_changes.unwrap_or_default();
+                        let changes = if observed == WorktreeChanges::Changed {
+                            observed
+                        } else {
+                            observed.max(WorktreeChanges::since(task, finished.before.as_deref()))
+                        };
+                        let changed = changes != WorktreeChanges::Unchanged;
+                        if changed && explicit.as_ref().is_some_and(|e| e.final_message.is_none()) {
+                            // A correction still needs its explicit final answer.
+                            task.cell_changes = Some(changes);
+                            audit = Some(finished);
+                        } else {
+                            self.record(
+                                &task.id,
+                                Some(turn),
+                                "runtime.self_check.finished",
+                                json!({
+                                    "changed": changed,
+                                    "changesKnown": changes != WorktreeChanges::Unknown,
+                                }),
+                            )?;
+                            task.cell_changes = None;
+                            if changed {
+                                for text in finished.messages {
+                                    self.record(
+                                        &task.id,
+                                        Some(turn),
+                                        "engine.message",
+                                        json!({ "text": text, "candidate": verify, "cycle": review.cycle }),
+                                    )?;
+                                    messages.push(text);
+                                }
+                            } else if let Some(explicit) = explicit.as_mut() {
+                                explicit.final_message = finished.first_final;
+                            }
+                        }
+                    }
                     if let Some(explicit) = explicit.as_ref() {
                         if let Some(reason) = task.turn_control.stopped() {
                             stopped = Some(HarnessError::Stopped(reason));
@@ -364,10 +441,16 @@ impl Harness {
                             continue;
                         }
                     }
-                    if self_check && executed > 0 {
+                    if self_check
+                        && executed > 0
+                        && (task.cell_changes != Some(WorktreeChanges::Unchanged)
+                            || jobs_at_start
+                            || task.rlm.jobs.launch_sequence() != job_sequence)
+                    {
                         self_check = false;
-                        let audit = self.budget_left(task).and_then(|()| {
+                        let start = self.budget_left(task).and_then(|()| {
                             self.check_runtime_room(task, SELF_CHECK)?;
+                            let before = snapshot_worktree(task).ok();
                             self.record(
                                 &task.id,
                                 Some(turn),
@@ -376,13 +459,17 @@ impl Harness {
                             )?;
                             engine.start_turn(SELF_CHECK)?;
                             task.spend.start_turn();
+                            task.last_tree.clone_from(&before);
+                            task.cell_changes = Some(WorktreeChanges::Unchanged);
+                            audit = Some(SelfCheck {
+                                before,
+                                first_final: explicit.as_mut().and_then(|e| e.final_message.take()),
+                                messages: Vec::new(),
+                            });
+                            requested_final = false;
                             Ok(())
                         });
-                        // The answer given before the audit is not the turn's final one.
-                        if let Some(explicit) = explicit.as_mut() {
-                            explicit.final_message = None;
-                        }
-                        stopped = audit.err();
+                        stopped = start.err();
                         continue;
                     }
                     if !verify {
@@ -405,7 +492,7 @@ impl Harness {
                     }
                 }
                 EngineStep::Delta { kind, text } => {
-                    if explicit.is_none() || kind != DeltaKind::Text {
+                    if kind != DeltaKind::Text || (explicit.is_none() && audit.is_none()) {
                         self.sink.delta(&task.id, kind, &text);
                     }
                 }
@@ -432,6 +519,10 @@ impl Harness {
                 }
                 EngineStep::Say { .. } if explicit.is_some() => {}
                 EngineStep::Say { text } => {
+                    if let Some(audit) = audit.as_mut() {
+                        audit.messages.push(text);
+                        continue;
+                    }
                     self.record(
                         &task.id,
                         Some(turn),
@@ -475,6 +566,25 @@ impl Harness {
                         Err(error) => stopped = Some(error),
                     }
                 }
+                EngineStep::ToolRefused { id, name, reason } => {
+                    denied += 1;
+                    tool_calls += 1;
+                    self.record(
+                        &task.id,
+                        Some(turn),
+                        "tool.denied",
+                        json!({"toolId": id, "name": name, "reason": reason, "source": "engine"}),
+                    )?;
+                    refused_cells.push(format!(
+                        "The code cell ({id}) was refused and did not run. If its work is still pending, \
+                         redo it in smaller cells with one concern each. For edits, change a few files per cell \
+                         or use escape.write_file once per file. Do not end the turn with the work undone \
+                         unless a smaller step is refused too."
+                    ));
+                    if tool_calls > self.config.max_tool_calls {
+                        stopped = Some(HarnessError::StepLimit(self.config.max_tool_calls));
+                    }
+                }
                 EngineStep::UseTool { id, name, input } => {
                     tool_calls += 1;
                     if tool_calls > self.config.max_tool_calls {
@@ -482,7 +592,7 @@ impl Harness {
                     }
                     let mode = task.mode;
                     let (result, stop) =
-                        self.turn_tool(task, id, name, input, explicit.as_mut())?;
+                        self.turn_tool(task, id, name, input, explicit.as_mut(), Some(engine))?;
                     if task.mode != mode {
                         engine.set_mode(task.mode)?;
                     }

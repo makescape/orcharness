@@ -20,6 +20,8 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         config,
         process: Some(process),
         cwd: None,
+        web_search: None,
+        web_search_version: None,
         turn_timeout,
         deadline: None,
         last_progress: Instant::now(),
@@ -39,6 +41,8 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         turn_tokens: None,
         request_usage: BTreeMap::new(),
         streaming_request: None,
+        handled_permissions: HashSet::new(),
+        tool_errors: BTreeMap::new(),
         stopped: None,
         exit: None,
         failed: None,
@@ -174,4 +178,56 @@ fn mail_claude_acceptance_waits_for_provider_content_and_resets_each_turn() {
             );
         }
     }
+}
+
+#[test]
+fn web_search_only_advertises_websearch_and_reports_usage() {
+    if escape_sandbox::testing::backend_or_skip().is_none() || escape_sandbox::unwrapped() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "web_search") else {
+        return;
+    };
+    // The fake transport is deliberately unsandboxed. Production builds a
+    // fresh engine profile in connect_web_search.
+    engine.web_search = Some(escape_core::engine::WebSearchSandbox::new(dir.path()).unwrap());
+    let search = engine.web_search.as_ref().unwrap();
+    let command = engine
+        .config
+        .web_search_command(&search.cwd, &search.worktree)
+        .unwrap();
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert!(args.windows(2).any(|pair| pair == ["--tools", "WebSearch"]));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--allowedTools", "WebSearch"]));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--permission-mode", "dontAsk"]));
+    assert!(args.contains(&"--no-session-persistence") && args.contains(&"--strict-mcp-config"));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--mcp-config", r#"{"mcpServers":{}}"#]));
+    assert_ne!(search.cwd, search.worktree);
+    engine.start_turn("test search").unwrap();
+    let mut searched = false;
+    let mut usage = Vec::new();
+    let mut answer = None;
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Done => break,
+            EngineStep::Event { kind, .. } if kind == "web.search_performed" => searched = true,
+            EngineStep::Usage(report) => usage = report,
+            EngineStep::Say { text } => answer = Some(text),
+            _ => {}
+        }
+    }
+    let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
+    assert_eq!(answer[0]["title"], "Claude result");
+    assert!(searched);
+    assert_eq!(usage.iter().map(TokenUsage::total).sum::<u64>(), 1116);
 }

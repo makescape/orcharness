@@ -192,8 +192,15 @@ impl Harness {
     /// were before the method existed (`secret.call` without `secrets.broker`).
     pub(super) fn unknown_host_method(&self, request: &PermissionRequest) -> bool {
         request.kind == RequestKind::HostCall
-            && request.name == super::secret_broker::METHOD
-            && !self.config.flags.on(crate::flags::Flag::SecretsBroker)
+            && match request.name.as_str() {
+                super::secret_broker::METHOD => {
+                    !self.config.flags.on(crate::flags::Flag::SecretsBroker)
+                }
+                method if super::is_web_method(method) => {
+                    !self.config.flags.on(crate::flags::Flag::WebAccess)
+                }
+                _ => false,
+            }
     }
 }
 
@@ -265,6 +272,13 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             "Appeler l'outil MCP {} du serveur {}",
             input.get("tool").and_then(Value::as_str).unwrap_or("?"),
             input.get("server").and_then(Value::as_str).unwrap_or("?")
+        ),
+        (RequestKind::HostCall, "web.fetch") => {
+            format!("Consulter {}", input["url"].as_str().unwrap_or("?"),)
+        }
+        (RequestKind::HostCall, "web.search") => format!(
+            "Rechercher sur le web « {} »",
+            input["query"].as_str().unwrap_or("?"),
         ),
         (RequestKind::HostCall, "secret.call") => format!(
             "Appeler {} {} sous l'identité {}",

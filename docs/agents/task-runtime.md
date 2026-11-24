@@ -101,13 +101,23 @@ another route, tries edge cases and the exact formats the objective states, and 
 or claims as evidence (Terminal-Bench, 21/11/2026: reviewers asked for no correction on 9 of the 11 reviewed candidates the benchmark
 then failed, mostly after re-running the agent's checks). Test: `the_reviewer_checks_each_requirement_and_decides_open_choices`.
 
-`runtime.self_check` (experimental, off) asks the model itself, once per turn, to audit its work before the turn ends:
-the first time it ends a turn in which it ran a cell, the harness sends `SELF_CHECK` (`harness/messages.rs`), which asks
-for fresh checks of every file, path, format, name, number and constraint the objective states and their edge cases,
-then a final answer naming the checks run; the event is `runtime.self_check`. It comes before any independent review,
-needs no `runtime.verify`, and a turn that only answered is not audited. Why: the same model with its whole context,
-as Unharnessed's goal mode asks on Terminal-Bench (21/11/2026), where a separate reviewer starting from a summary
-seldom asked for a correction. Test: `a_turn_that_acted_audits_its_work_once_before_it_ends`.
+`runtime.self_check` (experimental, off) asks the same model to audit its work once, before any independent review.
+It applies to turns that ran a tool and either changed a worktree file in a cell or ran a background command.
+Pure chat, read-only turns without background commands, goal turns, and native-tool turns skip it. It does not
+require `runtime.verify`. The `SELF_CHECK` prompt asks for fresh checks of each stated requirement and its implied
+edge cases, in one cell when possible, and limits fixes to failures or omissions those checks uncover.
+
+The journal records `runtime.self_check` when the audit starts and `runtime.self_check.finished` with `changed`
+when it completes. The harness keeps the first answer for a no-change audit and publishes the audit answer
+after a change. Detection uses the worktree trees from `kernel.files` and compares the worktree at the audit
+boundaries, excluding ignored files and caches such as `__pycache__`. If the comparison is inconclusive, the
+harness keeps the audit answer and records `changed: true` with `changesKnown: false`.
+
+The audit exchange stays in the live session on the current engines. A local Claude Code 2.1.330 and Agent SDK
+0.3.318 probe verified transcript forking and targeted resume initialization. Provider cache reuse remains
+unverified. The default Claude session for `runtime.self_check` alone has persistence off. Codex 0.171.0 rejects
+ordinary and prediction-mode forks of the harness's ephemeral threads. Its `thread/revert` requires a persistent
+paginated thread. The `thread/sample` response supplies text and usage, with no way to run kernel checks.
 
 The reviewer can be `codex-review` or any declared and authorized agent already loaded, or a registry engine with an
 explicit model/effort. It uses the machine's agent source (existing identities), without provider fallback. The CLI has

@@ -177,10 +177,11 @@ impl TaskCheck<'_> {
             "kernel.result" => {
                 self.turn.open_cells.remove(text(payload, "toolId"));
             }
-            // Allowed by the policy, refused by the harness (no `code`,
-            // unknown tool): a refusal the decision did not count.
+            // Refusals the policy decision did not count.
             "tool.denied" => {
-                if self.turn.decided.get(text(payload, "toolId")) == Some(&true) {
+                if text(payload, "source") == "engine"
+                    || self.turn.decided.get(text(payload, "toolId")) == Some(&true)
+                {
                     self.summary.tools_denied += 1;
                 }
             }

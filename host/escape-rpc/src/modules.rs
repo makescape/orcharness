@@ -36,7 +36,7 @@ pub struct FlagView {
     pub source: String,
     /// What the harness will apply once restarted, when the file was changed since.
     pub next: bool,
-    /// A module of the roadmap: the window may turn it on or off (`harness_flag_set`).
+    /// Whether the window may turn the flag on or off (`harness_flag_set`).
     pub settable: bool,
 }
 

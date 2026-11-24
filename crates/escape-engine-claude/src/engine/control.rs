@@ -54,6 +54,15 @@ impl ClaudeEngine {
         if self.config.mode != Mode::Escape {
             return Ok(());
         }
+        if self.web_search.is_some() {
+            return if init["tools"] == json!(["WebSearch"]) {
+                Ok(())
+            } else {
+                Err(EngineError(
+                    "Claude Code doit exposer WebSearch comme seul outil".into(),
+                ))
+            };
+        }
         check_tools(init, self.config.capabilities)
     }
 
@@ -116,6 +125,7 @@ impl ClaudeEngine {
                         .is_some_and(|id| !id.is_empty()) =>
             {
                 let tool_use_id = request["tool_use_id"].as_str().unwrap().to_owned();
+                self.handled_permissions.insert(tool_use_id.clone());
                 let name = request["tool_name"]
                     .as_str()
                     .unwrap()

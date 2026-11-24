@@ -5,6 +5,8 @@ use escape_harness::harness::{
     CompletionStatus, ReviewConfig, ReviewTrigger, RuntimeOptions, VerificationCheck,
 };
 use escape_harness::permissions::{Decision, StaticApprover};
+use serde_json::json;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 #[path = "runtime_review.rs"]
 mod review_policy;
@@ -158,14 +160,87 @@ impl Engine for CutOnce {
     }
 }
 
-/// `runtime.self_check`: a turn that acted gets one audit request before it ends, and only one;
-/// a turn that only answered gets none.
+const FIRST_ANSWER: &str = "First answer.";
+const AUDIT_ANSWER: &str = "Audit answer.";
+
+#[derive(Default)]
+struct SelfCheckEngine {
+    steps: VecDeque<EngineStep>,
+    prompts: Vec<String>,
+}
+
+impl SelfCheckEngine {
+    fn queue(&mut self, cells: &[&str], answer: &str) {
+        for code in cells {
+            self.steps.push_back(EngineStep::UseTool {
+                id: format!("cell-{}", self.steps.len()),
+                name: "run_code".into(),
+                input: json!({"code": code}),
+            });
+        }
+        self.steps.push_back(EngineStep::Say {
+            text: answer.into(),
+        });
+        self.steps.push_back(EngineStep::Done);
+    }
+}
+
+impl Engine for SelfCheckEngine {
+    fn name(&self) -> &str {
+        "self-check-test"
+    }
+
+    fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+        self.prompts.push(prompt.into());
+        Ok(())
+    }
+
+    fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        self.steps
+            .pop_front()
+            .ok_or_else(|| EngineError("Unexpected self-check request".into()))
+    }
+}
+
 #[test]
-fn a_turn_that_acted_audits_its_work_once_before_it_ends() {
+fn self_check_skips_chat_without_starting_the_kernel() {
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = crate::support::harness_with_flags(
+        dir.path(),
+        &["runtime.self_check"],
+        Arc::new(Collect::default()),
+    );
+    let mut t = h.create_task(&repo, "self-check-chat", "HEAD").unwrap();
+    let mut e = SelfCheckEngine::default();
+    e.queue(&[], FIRST_ANSWER);
+    let summary = h.run_turn(&mut t, "What is already here?", &mut e).unwrap();
+    assert_eq!(summary.messages, [FIRST_ANSWER]);
+    assert_eq!(e.prompts, ["What is already here?"]);
+    let events = h.journal().task_events(&t.id).unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| { e.kind == "kernel.started" || e.kind.starts_with("runtime.self_check") }));
+    h.close_task(t).unwrap();
+}
+
+#[test]
+fn self_check_uses_the_checked_answer_only_if_the_worktree_changed() {
     if python().is_none() {
         return;
     }
-    for (cells, audits) in [(&["print(1)"][..], 1), (&[][..], 0)] {
+    let initial = "from pathlib import Path\nPath('result.txt').write_text('first')";
+    let cache = "from pathlib import Path\nPath('__pycache__').mkdir(); Path('__pycache__/check.pyc').write_bytes(b'cache')";
+    let checks = ["assert Path('result.txt').read_text() == 'first'", cache];
+    let change = "Path('result.txt').write_text('corrected')";
+    let restore = "Path('result.txt').write_text('first')";
+    for (cells, audit) in [
+        (&["print(1)"][..], None),
+        (&[cache][..], None),
+        (&[initial][..], Some((&checks[..], false))),
+        (&[initial][..], Some((&[change][..], true))),
+        (&[initial][..], Some((&[change, restore][..], true))),
+    ] {
         let dir = tempdir();
         let repo = repo(dir.path());
         let h = crate::support::harness_with_flags(
@@ -174,14 +249,30 @@ fn a_turn_that_acted_audits_its_work_once_before_it_ends() {
             Arc::new(Collect::default()),
         );
         let mut t = h.create_task(&repo, "self-check", "HEAD").unwrap();
-        let mut e = Runtime::new("", cells);
+        let mut e = SelfCheckEngine::default();
+        e.queue(cells, FIRST_ANSWER);
+        if let Some((checks, _)) = audit {
+            e.queue(checks, AUDIT_ANSWER);
+        }
         let summary = h.run_turn(&mut t, "Write it", &mut e).unwrap();
-        // The scripted engine plays its cells again for the audit turn.
-        assert_eq!(summary.executed, cells.len() * (1 + audits));
-        let prompts = e.calls.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 1 + audits, "{prompts:?}");
-        if audits == 1 {
-            assert!(prompts[1].starts_with("Before you finish, audit the current state"));
+        assert_eq!(
+            summary.executed,
+            cells.len() + audit.map_or(0, |(c, _)| c.len())
+        );
+        let expected = if audit.is_some_and(|(_, changed)| changed) {
+            &[FIRST_ANSWER, AUDIT_ANSWER][..]
+        } else {
+            &[FIRST_ANSWER][..]
+        };
+        assert_eq!(summary.messages, expected);
+        assert_eq!(
+            e.prompts.len(),
+            1 + usize::from(audit.is_some()),
+            "{:?}",
+            e.prompts
+        );
+        if audit.is_some() {
+            assert_eq!(e.prompts[1], "Run fresh checks against the current state for each stated requirement and implied edge case, including files, paths, formats, names, numbers, and constraints. Use as few cells as possible, ideally one. Fix only failures or omissions the checks reveal. If you made fixes, give the updated final answer and name the checks. Otherwise, give one short line without repeating your answer.");
         }
         let events = h.journal().task_events(&t.id).unwrap();
         assert_eq!(
@@ -189,10 +280,95 @@ fn a_turn_that_acted_audits_its_work_once_before_it_ends() {
                 .iter()
                 .filter(|e| e.kind == "runtime.self_check")
                 .count(),
-            audits
+            usize::from(audit.is_some()),
         );
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "runtime.self_check.finished")
+            .map(|e| e.payload.clone())
+            .collect();
+        assert_eq!(
+            outcomes,
+            audit
+                .map(|(_, changed)| json!({"changed": changed, "changesKnown": true}))
+                .as_slice(),
+        );
+        let chat: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "engine.message")
+            .map(|e| e.payload["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(chat, expected);
+        assert!(e.steps.is_empty());
         h.close_task(t).unwrap();
     }
+}
+
+#[test]
+fn self_check_preserves_the_first_explicit_answer_without_a_retry() {
+    if python().is_none() {
+        return;
+    }
+    for (audit_cell, answer) in [
+        (
+            "assert Path('result.txt').read_text() == 'first'",
+            FIRST_ANSWER,
+        ),
+        (
+            "Path('result.txt').write_text('fixed')\nescape.say('Audit answer.', final=True)",
+            AUDIT_ANSWER,
+        ),
+    ] {
+        let dir = tempdir();
+        let repo = repo(dir.path());
+        let h = crate::support::harness_with_flags(
+            dir.path(),
+            &["runtime.self_check", "kernel.explicit_messages"],
+            Arc::new(Collect::default()),
+        );
+        let mut t = h.create_task(&repo, "self-check", "HEAD").unwrap();
+        let mut e = SelfCheckEngine::default();
+        e.queue(
+            &["from pathlib import Path\nPath('result.txt').write_text('first')\nescape.say('First answer.', final=True)"],
+            "Provider text",
+        );
+        e.queue(&[audit_cell], "Provider audit text");
+        let summary = h.run_turn(&mut t, "Write it", &mut e).unwrap();
+        assert_eq!(summary.messages, [answer]);
+        assert_eq!(e.prompts.len(), 2, "{:?}", e.prompts);
+        h.close_task(t).unwrap();
+    }
+}
+
+#[test]
+fn self_check_audits_a_background_command_without_file_changes() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = crate::support::harness_with_flags(
+        dir.path(),
+        &["runtime.self_check", "kernel.jobs"],
+        Arc::new(Collect::default()),
+    );
+    if !h.jobs_enabled() {
+        return;
+    }
+    let mut t = h.create_task(&repo, "self-check-job", "HEAD").unwrap();
+    let mut e = SelfCheckEngine::default();
+    e.queue(&["escape.run('true', timeout=10).wait(10)"], FIRST_ANSWER);
+    e.queue(&["print('checked')"], AUDIT_ANSWER);
+    let summary = h.run_turn(&mut t, "Run the command", &mut e).unwrap();
+    assert!(summary.checkpoint.unchanged);
+    assert_eq!(summary.messages, [FIRST_ANSWER]);
+    assert_eq!(e.prompts.len(), 2, "{:?}", e.prompts);
+    let events = h.journal().task_events(&t.id).unwrap();
+    assert!(events.iter().any(|e| e.kind == "kernel.job_finished"));
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "runtime.self_check.finished" && e.payload["changed"] == false));
+    h.close_task(t).unwrap();
 }
 
 /// A review on every candidate, which is not the default (`on_failure`).

@@ -4,7 +4,7 @@ use crate::config::{run_bounded, write_private, CodexConfig};
 use escape_core::engine::{FastTier, ModelInfo};
 use escape_core::permissions::PermissionMode;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Model catalog written in the engine's home with escape's tool restrictions.
 pub const MODEL_CATALOG_FILE: &str = "escape-model-catalog.json";
@@ -93,6 +93,14 @@ impl CodexConfig {
 
     /// Applies the tool restrictions to each model; the catalog is rewritten at each start.
     pub fn write_model_catalog(&self) -> std::io::Result<PathBuf> {
+        self.write_restricted_catalog(&self.codex_home, false)
+    }
+
+    pub(crate) fn write_search_model_catalog(&self, directory: &Path) -> std::io::Result<PathBuf> {
+        self.write_restricted_catalog(directory, true)
+    }
+
+    fn write_restricted_catalog(&self, directory: &Path, search: bool) -> std::io::Result<PathBuf> {
         let mut catalog = self.catalog()?;
         let models = catalog
             .get_mut("models")
@@ -105,16 +113,30 @@ impl CodexConfig {
             })?;
             model.insert("multi_agent_version".into(), json!("disabled"));
             model.remove("multi_agent_reasoning_effort");
-            // Codex advertises async messaging if either the feature or the model enables it.
+            if search {
+                // Model metadata takes precedence over feature flags for Code Mode.
+                model.insert("tool_mode".into(), json!("direct"));
+                model.remove("apply_patch_tool_type");
+                // Responses Lite substitutes web.run (open, click, etc.) for hosted search.
+                model.insert("use_responses_lite".into(), json!(false));
+            }
             if let Some(tools) = model
                 .get_mut("experimental_supported_tools")
                 .and_then(Value::as_array_mut)
             {
-                tools.retain(|tool| tool.as_str() != Some(SEND_MESSAGE_TO_USER_ASYNC));
+                if search {
+                    // These model opt-ins only read the clock or ask the client.
+                    tools.retain(|tool| {
+                        matches!(tool.as_str(), Some("clock" | "request_user_input_async"))
+                    });
+                } else {
+                    // Codex advertises async messaging if either the feature or the model enables it.
+                    tools.retain(|tool| tool.as_str() != Some(SEND_MESSAGE_TO_USER_ASYNC));
+                }
             }
         }
         write_private(
-            &self.codex_home.join(MODEL_CATALOG_FILE),
+            &directory.join(MODEL_CATALOG_FILE),
             &serde_json::to_vec(&catalog)?,
         )
     }
@@ -186,7 +208,8 @@ mod tests {
                 "models": [
                     { "slug": "first", "experimental_supported_tools": [
                         SEND_MESSAGE_TO_USER_ASYNC, "request_user_input_async", "unknown_tool"
-                    ] },
+                    ], "tool_mode": "code_mode_only", "use_responses_lite": true,
+                       "apply_patch_tool_type": "freeform" },
                     { "slug": "second" }
                 ]
             })
@@ -209,5 +232,21 @@ mod tests {
         assert!(catalog["models"][1]
             .get("experimental_supported_tools")
             .is_none());
+        assert_eq!(catalog["models"][0]["tool_mode"], "code_mode_only");
+        assert_eq!(catalog["models"][0]["apply_patch_tool_type"], "freeform");
+        assert_eq!(catalog["models"][0]["use_responses_lite"], true);
+
+        let search_catalog = config.write_search_model_catalog(dir.path()).unwrap();
+        let search: Value =
+            serde_json::from_slice(&std::fs::read(search_catalog).unwrap()).unwrap();
+        let model = &search["models"][0];
+        assert_eq!(model["tool_mode"], "direct");
+        assert!(model.get("apply_patch_tool_type").is_none());
+        assert_eq!(model["use_responses_lite"], false);
+        assert_eq!(model["multi_agent_version"], "disabled");
+        assert_eq!(
+            model["experimental_supported_tools"],
+            json!(["request_user_input_async"])
+        );
     }
 }

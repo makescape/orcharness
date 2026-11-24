@@ -11,6 +11,46 @@ use crate::taint::TaintSource;
 use escape_kernel::ExecOutcome;
 use serde_json::{json, Value};
 
+/// Observed changes take precedence over uncertain snapshots in the same phase.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum WorktreeChanges {
+    #[default]
+    Unchanged,
+    Unknown,
+    Changed,
+}
+
+impl WorktreeChanges {
+    fn from_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
+        if paths.into_iter().any(|path| {
+            !path.split('/').any(|part| {
+                matches!(
+                    part,
+                    "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".cache"
+                )
+            })
+        }) {
+            Self::Changed
+        } else {
+            Self::Unchanged
+        }
+    }
+
+    pub(super) fn since(task: &Task, before: Option<&str>) -> Self {
+        let Some(before) = before else {
+            return Self::Unknown;
+        };
+        match snapshot_worktree(task) {
+            Ok(after) if before == after => Self::Unchanged,
+            Ok(after) => match task.worktree.diff(before, &after) {
+                Ok(changes) => Self::from_paths(changes.iter().map(|change| change.path.as_str())),
+                Err(_) => Self::Unknown,
+            },
+            Err(_) => Self::Unknown,
+        }
+    }
+}
+
 impl Harness {
     pub(super) fn run_code(
         &self,
@@ -18,6 +58,7 @@ impl Harness {
         tool_id: &str,
         code: &str,
         mut messages: Option<&mut super::messages::ExplicitMessages>,
+        engine: Option<&dyn crate::engine::Engine>,
     ) -> Result<(Value, Vec<ToolImage>), HarnessError> {
         let turn = task.turn;
         let mut state_lost = false;
@@ -47,7 +88,7 @@ impl Harness {
             self.taint(&task.id, turn, &mut task.taint, source.clone(), tool_id)?;
         }
         if task.last_tree.is_none() {
-            task.last_tree = task.worktree.snapshot(&cells_index(task)).ok();
+            task.last_tree = snapshot_worktree(task).ok();
         }
         // The kernel may have rewritten a secret file since the last cell.
         self.refresh_secrets(task, Look::Known)?;
@@ -92,6 +133,7 @@ impl Harness {
             scratch: &task.scratch,
             job_config,
             query,
+            engine,
             spend: &mut task.spend,
             coordinator: task.coordinator.as_deref(),
             turn_control: &task.turn_control,
@@ -178,7 +220,7 @@ impl Harness {
     ) -> Result<Vec<String>, HarnessError> {
         let mut paths = Vec::new();
         let started = std::time::Instant::now();
-        let snapshot = task.worktree.snapshot(&cells_index(task));
+        let snapshot = snapshot_worktree(task);
         let ms = started.elapsed().as_millis() as u64;
         let payload = match (&task.last_tree, snapshot) {
             (_, Err(e)) => json!({ "toolId": tool_id, "error": e.to_string(), "ms": ms }),
@@ -199,6 +241,14 @@ impl Harness {
                 }
             }
         };
+        if let Some(changes) = task.cell_changes.as_mut() {
+            let observed = if payload.get("error").is_some() {
+                WorktreeChanges::Unknown
+            } else {
+                WorktreeChanges::from_paths(paths.iter().map(String::as_str))
+            };
+            *changes = (*changes).max(observed);
+        }
         self.record(&task.id, Some(turn), "kernel.files", payload)?;
         Ok(paths)
     }
@@ -206,8 +256,8 @@ impl Harness {
 
 /// Private index of the cell snapshots: in the scratch directory, outside the
 /// kernel's HOME, so code in the kernel cannot rewrite what it is compared to.
-fn cells_index(task: &Task) -> std::path::PathBuf {
-    task.scratch.join("cells.index")
+pub(super) fn snapshot_worktree(task: &Task) -> Result<String, escape_git::GitError> {
+    task.worktree.snapshot(&task.scratch.join("cells.index"))
 }
 
 /// What a cell's output held before it reached the engine: a secret of a known

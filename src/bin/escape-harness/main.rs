@@ -77,6 +77,9 @@ Tâches (checkpoint : numéro de tour, base pour le départ, ou empreinte d'un c
                               refusé pendant un tour, pour un dossier sur place ou sans changement, si
                               le changement contient un fichier ou une valeur secrète (sans exception),
                               et pour une tâche contaminée sauf --allow-tainted (noté au journal)
+  task delete <tâche>
+                              Supprime définitivement les données de la tâche et son worktree isolé.
+                              Un tour en cours bloque la suppression.
 
 Vérification
   journal check               Analyse le journal : tours inachevés, exécutions sans décision, cartes sans
@@ -257,6 +260,7 @@ fn main() -> ExitCode {
         ["task", "fork", task, checkpoint] => tasks::fork(&options, task, checkpoint).map(|_| true),
         ["task", "rebase", task] => tasks::rebase(&options, task).map(|_| true),
         ["task", "publish", task] => tasks::publish(&options, task).map(|_| true),
+        ["task", "delete", task] => tasks::delete(&options, task).map(|_| true),
         ["secret", "set", name] => secrets::set(&options, name).map(|_| true),
         ["secret", "remove", name] => secrets::remove(&options, name).map(|_| true),
         ["secret"] | ["secret", "list"] => secrets::list(&options).map(|_| true),

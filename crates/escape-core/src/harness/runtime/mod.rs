@@ -9,6 +9,7 @@ mod auxiliary;
 mod context;
 mod review;
 mod verification;
+mod web;
 pub use review::{ReviewConfig, ReviewTrigger, Reviewer};
 pub use verification::{CompletionStatus, VerificationCheck};
 

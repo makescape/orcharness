@@ -11,6 +11,7 @@ impl Harness {
         name: String,
         input: Value,
         messages: Option<&mut super::super::messages::ExplicitMessages>,
+        engine: Option<&dyn crate::engine::Engine>,
     ) -> Result<(ToolResult, Option<HarnessError>), HarnessError> {
         let turn = task.turn;
         let mut stopped = None;
@@ -296,7 +297,7 @@ impl Harness {
                 self.pool_left(task.coordinator().unwrap_or(&task.id))?;
                 match (name.as_str(), input.get("code").and_then(Value::as_str)) {
                     ("run_code", Some(code)) => {
-                        let (output, images) = self.run_code(task, &id, code, messages)?;
+                        let (output, images) = self.run_code(task, &id, code, messages, engine)?;
                         ToolResult::Completed { id, output, images }
                     }
                     ("run_code", None) => ToolResult::Denied {

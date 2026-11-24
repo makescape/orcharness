@@ -5,7 +5,10 @@ Every client message is logged to FAKE_LOG.
 FAKE_SIGNED_IN=1   auth status reports a Claude subscription
 FAKE_TOOLS=a,b     tools listed in system/init (default: mcp__kernel__run_code)
 FAKE_TURN=tool     turn: a permission request, one run_code call, a reply
+FAKE_TURN=web_search  WebSearch and a JSON list
 FAKE_TURN=auto_prompt  ask the host about run_code before invoking MCP
+FAKE_TURN=sdk_auto_prompt  as auto_prompt, with a text-only turn in Plan
+FAKE_TURN=auto_classifier  deny run_code before can_use_tool, then verify the recovery prompt
 FAKE_TURN=native   turn: Claude's own Bash tool and its result, a reply
 FAKE_TURN=auth     turn fails as signed out
 FAKE_TURN=hang     turn never completes (timeout test)
@@ -107,7 +110,7 @@ def assistant(content, error=None, api=None):
 session_cost = [0.0]
 
 
-def result(is_error=False, text="done"):
+def result(is_error=False, text="done", denials=None):
     with turn_lock:
         if not running.is_set():
             return  # interrupted: its result is already out
@@ -116,6 +119,7 @@ def result(is_error=False, text="done"):
     session_cost[0] = round(session_cost[0] + 0.01, 6)
     send({"type": "result", "subtype": "success", "is_error": is_error, "result": text, "session_id": "S1",
           "user_message_uuid": prompt_id,
+          "permission_denials": denials or [],
           "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0],
           "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 1000,
                     "output_tokens": 5}})
@@ -155,12 +159,25 @@ def start_turn(prompt, user_uuid):
 
 
 def run_turn(prompt):
-    tools = os.environ.get("FAKE_TOOLS", "mcp__kernel__run_code").split(",")
+    mode = os.environ.get("FAKE_TURN", "tool")
+    web = mode == "web_search"
+    tools = ["WebSearch"] if web else os.environ.get("FAKE_TOOLS", "mcp__kernel__run_code").split(",")
     send({"type": "system", "subtype": "init", "session_id": "S1", "tools": tools, "model": "claude-fake",
           "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": permission_mode,
           "capabilities": ["interrupt_receipt_v1"],
           "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
-    mode = os.environ.get("FAKE_TURN", "tool")
+    if web:
+        api = {**request(0, 0), "model": "claude-sonnet-5"}
+        assistant([{"type": "tool_use", "name": "WebSearch", "id": "web-1",
+                    "input": {"query": prompt}}], api=api)
+        send({"type": "user", "parent_tool_use_id": None, "session_id": "S1",
+              "message": {"role": "user", "content": [
+                  {"type": "tool_result", "tool_use_id": "web-1", "content": "A public result."}]}})
+        hits = [{"title": "Claude result", "url": "https://example.test/claude", "snippet": "A result"}]
+        text = json.dumps(hits)
+        assistant([{"type": "text", "text": text}], api={**request(0, 0), "model": "claude-sonnet-5"})
+        result(text=text)
+        return
     global cut_done, stall_done, reasoning_cut_done
     if mode in ("reasoning_cut_once", "reasoning_cut_with_marker", "reasoning_retry_tool",
                 "reasoning_stream_usage") and not reasoning_cut_done:
@@ -226,6 +243,42 @@ def run_turn(prompt):
         assistant([{"type": "text", "text": "Not logged in · Please run /login"}], error="authentication_failed")
         result(is_error=True, text="Not logged in · Please run /login")
         return
+    if mode == "auto_classifier" and "Replace the function" in prompt:
+        assert permission_mode == "auto"
+        denials = []
+        for tool_id in ["tu-denied-advisory", "tu-denied-result"]:
+            name = "mcp__kernel__run_code"
+            code = {"code": "raise AssertionError('PRIVATE_CELL_LITERAL')"}
+            reason = ("Auto mode blocked this action: [Destructive or Unwanted Actions] "
+                      "sk-ant-api03-abcdefghijklmnopqrstuvwxyz")
+            assistant([{"type": "tool_use", "id": tool_id, "name": name, "input": code}])
+            if tool_id == "tu-denied-advisory":
+                for _ in range(2):
+                    send({"type": "system", "subtype": "permission_denied", "tool_use_id": tool_id,
+                          "tool_name": name, "decision_reason_type": "classifier", "message": reason,
+                          "session_id": "S1", "uuid": str(uuid.uuid4())})
+            send({"type": "user", "parent_tool_use_id": None, "session_id": "S1",
+                  "message": {"role": "user", "content": [
+                      {"type": "tool_result", "tool_use_id": tool_id, "is_error": True,
+                       "content": reason}]}})
+            denials.append({"tool_name": name, "tool_use_id": tool_id, "tool_input": code})
+        assistant([{"type": "text", "text": "The classifier refused the edits."}])
+        result(denials=denials)
+        return
+    if mode == "auto_classifier":
+        assert permission_mode == "auto"
+        if not all(prompt.count(f"({tool_id})") == 1
+                   for tool_id in ["tu-denied-advisory", "tu-denied-result"]):
+            result(is_error=True, text="Missing or repeated recovery guidance.")
+            return
+        log({"classifier_guidance": prompt})
+        assistant([{"type": "text", "text": "I received the guidance."}])
+        result()
+        return
+    if mode == "sdk_auto_prompt" and permission_mode == "plan":
+        assistant([{"type": "text", "text": "Plan ready."}])
+        result()
+        return
     if mode == "native":
         send({"type": "system", "subtype": "model_refusal_no_fallback", "original_model": "claude-fake",
               "api_refusal_category": "cyber", "api_refusal_explanation": None, "session_id": "S1",
@@ -242,7 +295,7 @@ def run_turn(prompt):
     code = {"code": os.environ.get("FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")}
     assistant([{"type": "tool_use", "id": "tu1", "name": "mcp__kernel__run_code", "input": code}],
               api=request(0, 500))
-    if mode == "auto_prompt":
+    if mode in ("auto_prompt", "sdk_auto_prompt"):
         approval = ask({"subtype": "can_use_tool", "tool_name": "mcp__kernel__run_code",
                         "input": code, "tool_use_id": "tu1"})
         log({"kernel_permission_answer": approval})

@@ -118,7 +118,9 @@ impl Harness {
         config.sandboxed = true;
         config.read_only = true;
         config.confined_in_container = true;
-        config.helpers.retain(|helper| helper != "say");
+        config
+            .helpers
+            .retain(|helper| helper != "say" && helper != "web");
         let mut kernel = KernelSupervisor::new(config);
         self.record(
             &task.id,
@@ -213,7 +215,7 @@ impl Harness {
                             return Err(EngineError("résumé au-delà de 8000 jetons".into()).into());
                         }
                     }
-                    EngineStep::Delta { .. } => {}
+                    EngineStep::Delta { .. } | EngineStep::ToolRefused { .. } => {}
                     EngineStep::Event { kind, payload } => {
                         self.record(
                             &task.id,

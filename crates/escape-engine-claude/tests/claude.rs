@@ -2,8 +2,9 @@
 //! (`tests/fake_claude.py`): no network, no subscription used.
 #![cfg(unix)]
 use escape_core::engine::{Engine, EngineStep};
+use escape_core::flags::Flags;
 use escape_core::harness::Budget;
-use escape_core::permissions::{Decision, PermissionMode, StaticApprover};
+use escape_core::permissions::{Confinement, Decision, PermissionMode, StaticApprover};
 use escape_core::{Harness, HarnessConfig, NullSink};
 use escape_engine_claude::engine::ClaudeEngine;
 use escape_engine_claude::{ClaudeConfig, Mode};
@@ -278,15 +279,116 @@ fn a_claude_turn_runs_the_tool_in_the_kernel_and_declines_claude_permissions() {
 }
 
 #[test]
+fn classifier_refusals_are_journaled_once_and_reach_the_model_before_the_harness_turn_ends() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "auto_classifier")])
+    else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let flags = Flags::load(fake.dir.path(), Some("claude.auto_classifier=on"), &[]).unwrap();
+    fake.config
+        .configure_auto_classifier(&flags, Some(Confinement::Sandbox));
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-auto-refused", "HEAD")
+        .unwrap();
+    harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness
+        .run_turn(&mut task, "Replace the function", &mut engine)
+        .unwrap_or_else(|error| panic!("{error}; Claude input: {:?}", prompts(&fake)));
+    assert_eq!((summary.executed, summary.denied), (0, 2));
+    let events = harness.journal().task_events(&task.id).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "turn.started")
+            .count(),
+        1
+    );
+    let denials: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "tool.denied")
+        .collect();
+    assert_eq!(denials.len(), 2);
+    for (event, id) in denials
+        .into_iter()
+        .zip(["tu-denied-advisory", "tu-denied-result"])
+    {
+        assert_eq!(event.payload["toolId"], id);
+        assert_eq!(event.payload["name"], "mcp__kernel__run_code");
+        assert_eq!(event.payload["source"], "engine");
+        assert!(event.payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Destructive or Unwanted Actions"));
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "tool.requested" && event.payload["toolId"] == id));
+    }
+    let finished = events
+        .iter()
+        .find(|event| event.kind == "turn.finished")
+        .unwrap();
+    assert_eq!(finished.payload["denied"], 2);
+    assert!(!events
+        .iter()
+        .any(|event| event.payload.to_string().contains("PRIVATE_CELL_LITERAL")));
+    assert!(!events
+        .iter()
+        .any(|event| event.payload.to_string().contains("sk-ant-api03-")));
+    let guidance = fake.entry("classifier_guidance");
+    let guidance = guidance.as_str().unwrap();
+    let prompts = prompts(&fake);
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts[1], guidance);
+    for phrase in [
+        "did not run",
+        "smaller cells with one concern each",
+        "a few files per cell",
+        "escape.write_file once per file",
+        "unless a smaller step is refused too",
+    ] {
+        assert_eq!(guidance.matches(phrase).count(), 2, "{guidance}");
+    }
+    let (report, _) = escape_core::analysis::check(
+        harness.journal(),
+        harness.transcripts().dir(),
+        None,
+        Some(&task.id),
+    )
+    .unwrap();
+    assert_eq!(report.tasks[0].tools_denied, 2);
+    assert_eq!(
+        report.count(escape_core::analysis::Severity::Error),
+        0,
+        "{report:?}"
+    );
+    harness.close_task(task).unwrap();
+}
+
+#[test]
 fn claude_auto_keeps_its_human_prompt_and_runs_only_an_approved_cell() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if escape_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
     for allow in [false, true] {
-        let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "auto_prompt")]) else {
+        let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "auto_prompt")])
+        else {
             return;
         };
+        let flags = Flags::load(fake.dir.path(), Some("claude.auto_classifier=on"), &[]).unwrap();
+        fake.config
+            .configure_auto_classifier(&flags, Some(Confinement::Sandbox));
         let repo = repo(fake.dir.path());
         let decision = if allow {
             Decision::Allow
@@ -349,6 +451,117 @@ fn claude_auto_keeps_its_human_prompt_and_runs_only_an_approved_cell() {
             })
             .collect();
         assert_eq!(configured, ["auto", "plan"]);
+    }
+}
+
+#[test]
+fn claude_auto_by_default_runs_a_confined_cell_without_a_classifier_card() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "sdk_auto_prompt")])
+    else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    fake.config
+        .configure_auto_classifier(&Flags::default(), Some(Confinement::Sandbox));
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-auto", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+
+    // Enter Auto from Plan so the bridge must apply a new mode to the live session.
+    harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+    harness.run_turn(&mut task, "Explore", &mut engine).unwrap();
+    harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    assert!(fake.log().iter().any(|entry| {
+        let request = &entry["received"]["request"];
+        request["subtype"] == "set_permission_mode" && request["mode"] == "default"
+    }));
+    let reply = fake.entry("kernel_permission_answer");
+    assert_eq!(reply["response"]["behavior"], "allow");
+    assert_eq!(reply["response"]["toolUseID"], "tu1");
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let events: Vec<_> = events
+        .iter()
+        .filter(|event| event.turn == Some(2))
+        .collect();
+    assert!(!events.iter().any(|event| event.kind == "permission.card"));
+    assert!(events.iter().any(|event| {
+        event.kind == "permission.decided"
+            && event.payload["key"] == "tool:run_code"
+            && event.payload["by"] == "policy"
+            && event.payload["decision"]["decision"] == "allow"
+    }));
+    let summary = summary.unwrap();
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    assert!(events.iter().any(|event| event.kind == "kernel.exec"));
+    let finished = events
+        .iter()
+        .find(|event| event.kind == "turn.finished")
+        .unwrap();
+    assert_eq!(finished.payload["denied"], 0);
+    harness.close_task(task).unwrap();
+}
+
+#[test]
+fn claude_auto_keeps_the_classifier_when_enabled_or_without_kernel_confinement() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if escape_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    for (flag_override, confinement) in [
+        ("claude.auto_classifier=on", Some(Confinement::Sandbox)),
+        ("claude.auto_classifier=off", Some(Confinement::Host)),
+        ("claude.auto_classifier=off", None),
+    ] {
+        let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "auto_prompt")])
+        else {
+            return;
+        };
+        if !through_the_bridge(&mut fake) {
+            return;
+        }
+        let flags = Flags::load(fake.dir.path(), Some(flag_override), &[]).unwrap();
+        fake.config.configure_auto_classifier(&flags, confinement);
+        let repo = repo(fake.dir.path());
+        let config = HarnessConfig::new(fake.dir.path().join("data"));
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Deny {
+                reason: "Test refusal".into(),
+            })),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut task = harness.create_task(&repo, "claude-auto", "HEAD").unwrap();
+        harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+        engine.set_cwd(task.worktree.path.clone());
+
+        let summary = harness
+            .run_turn(&mut task, "Additionne", &mut engine)
+            .unwrap_or_else(|error| panic!("{error}; fake log: {:?}", fake.log()));
+        assert_eq!(
+            (summary.executed, summary.denied),
+            (0, 1),
+            "{confinement:?}"
+        );
+        assert!(fake.log().iter().any(|entry| {
+            let request = &entry["received"]["request"];
+            request["subtype"] == "set_permission_mode" && request["mode"] == "auto"
+        }));
+        assert!(kinds(&harness, &task.id)
+            .iter()
+            .any(|kind| kind == "permission.card"));
+        harness.close_task(task).unwrap();
     }
 }
 

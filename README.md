@@ -58,6 +58,15 @@ The full workspace suite requires the pinned Claude Code and OpenCode binaries i
 
 Use an explicit data directory when inspecting a development profile. `cargo run -- status --data <directory>` shows the profile status. `cargo run -- api get "/v1/outcomes?since=24h" --data <directory>` reads recent failures from a running host.
 
+### Feature flags
+
+Use `escape-harness flags` to list the flags and their sources. Set a machine default in `flags.json` with
+`escape-harness flags set <flag> on`, or override it for a run with `ESCAPE_FLAGS` or `--flag`.
+
+| Flag | Stage | Default | Purpose |
+| --- | --- | --- | --- |
+| `web.access` | Beta | On | [Public web fetch and search for escape-mode kernels](docs/agents/web-access.md). |
+
 ## Client integration
 
 Rust clients pin `escape-host`, `escape-rpc`, `escape-platform`, and the launcher crates to an immutable Git revision and maintain their own Cargo lockfile. Desktop builds leave the host's `server` feature disabled. Install [the generated TypeScript client](packages/harness-client/README.md) with Bun from that same revision.

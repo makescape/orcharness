@@ -160,6 +160,7 @@ impl Kernel {
             events,
             stderr_tail,
             current: Arc::new(AtomicU64::new(0)),
+            interrupted: Arc::new(AtomicU64::new(0)),
             open,
             profile,
             next_exec: 0,

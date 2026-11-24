@@ -206,7 +206,7 @@ impl Harness {
 
     /// A previously admitted turn may finish settling with incomplete usage.
     /// Crossing or an explicit early stop still tells every waiting driver to stop.
-    pub(super) fn pool_running(&self, coordinator: &str) -> Result<(), HarnessError> {
+    pub(in crate::harness) fn pool_running(&self, coordinator: &str) -> Result<(), HarnessError> {
         PoolView::rebuild(&self.pool_events(coordinator)?)?.require_running()
     }
 

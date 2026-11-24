@@ -8,17 +8,18 @@ their own flag, `kernel.jobs`, on by default since 21/11/2026. Reopen the sessio
 
 The Python namespace stays live between cells and normal turns, including compaction. Async cells get an event loop
 scoped to the cell. Escape cancels unfinished tasks at the boundary and restarts a kernel that cannot drain them: no
-later cell may observe code still running from an earlier one. Work that must outlive a cell is a background command.
-A cell still stops at its time limit (60 s on the desktop): long work belongs to background commands, not to longer
-cells, so that the model keeps the hand.
+later cell may observe code still running from an earlier one. Run long commands or work that must outlive a cell
+as background commands. The cell's active wall time budget is 60 s on the desktop.
 
 ## Background commands
 
 `escape.run(command, timeout=600)` starts a command and returns a handle at once. `command` is a shell command line
 (run as `/bin/sh -c command`) or a list of arguments; `escape.start_job(argv, timeout=600)` remains for argument
 lists. The handle has `id`, `running`, `status()`, `tail(lines=50)`, `output()` (the last 200 lines retained),
-`wait(timeout=None)` (blocks the cell until the command ends or the timeout passes; the cell's own limit still
-applies) and `cancel()`. `escape.job(id)` rebuilds a handle.
+`wait(timeout=None)` and `cancel()`. `escape.job(id)` rebuilds a handle. Use `handle.wait()` in the main thread
+of a cell to wait for the command. The host returns its final status as soon as it ends, subject to the command's
+own limit. An explicit wait timeout returns the current status, which may still be `running`. The cell's wall time
+limit pauses while waiting and resumes when the call returns. Interrupting the cell or stopping the turn ends the wait.
 
 **Rights.** A command runs in its own kernel process with the task kernel's profile: the same sandbox, the worktree
 writable as it is to a cell, read-only in Plan mode, protected paths denied, unconfined in Full access like the
