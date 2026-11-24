@@ -5,7 +5,7 @@ use escape_search::index::Status;
 use escape_search::{Engine, GrepRequest, IndexConfig, IndexOptions, IndexState, WorktreeSearch};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -121,18 +121,34 @@ fn fixture(files: usize) -> Fixture {
 
 impl Fixture {
     fn search(&self, watch: bool, max_text_bytes: u64) -> WorktreeSearch {
-        WorktreeSearch::with_index(
-            &self.root,
-            IndexOptions {
-                config: IndexConfig {
-                    store: self.store.clone(),
-                    max_text_bytes,
+        // Retry when parallel tests occupy the process-wide watcher start slot.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut attempt = 0;
+        loop {
+            assert!(
+                !watch || Instant::now() < deadline,
+                "watcher did not start within 30 seconds"
+            );
+            let search = WorktreeSearch::with_index(
+                &self.root,
+                IndexOptions {
+                    config: IndexConfig {
+                        store: self.store.clone(),
+                        max_text_bytes,
+                    },
+                    common_dir: self.common.clone(),
+                    base: self.base.clone(),
+                    // A timed-out start can finish late and remove its cookie directory.
+                    cookies: watch.then(|| self.cookies.join(attempt.to_string())),
                 },
-                common_dir: self.common.clone(),
-                base: self.base.clone(),
-                cookies: watch.then(|| self.cookies.clone()),
-            },
-        )
+            );
+            if !watch || search.watching() {
+                return search;
+            }
+            drop(search);
+            attempt += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn ready(&self, watch: bool) -> WorktreeSearch {
