@@ -8,11 +8,11 @@ The CLI now records `claudeEffort` per run and the runner requires medium.
 SDK only −49.4% equivalent API cost; systematic review +27.1% compared with native.
 
 **Protocol 4 (12/11/2026), nothing else changed:** the `verified` configuration names its review trigger,
-`always`, passed as a policy file (`--review-config`); escape's default is now `on_failure`, which never reviews a
+`always`, passed as a policy file (`--review-config`); codeharness's default is now `on_failure`, which never reviews a
 run whose declared checks pass, whereas on 09/11 every candidate was reviewed (12 reviews in 9 runs). A `verified`
 run in which no reviewer session ran, or one with a verified candidate and no reviewer session, is invalid, never a
 score (`runProblem`, `tools/bench/scripts/runtime-rules.ts`; `native-report.ts` refuses it too). Claude Code is no longer
-pinned (`cliVersion` removed): the runner records what `escape-harness programs --json` says escape runs (2.1.322 on
+pinned (`cliVersion` removed): the runner records what `codeharness programs --json` says codeharness runs (2.1.322 on
 this Mac on 12/11/2026; its local contract validation lives in the app's data directory and was not read here), uses that program for every arm and stops if it changes.
 The preflight prints the estimate from the medium campaign of 09/11: 2.11 M tokens, 14 min of runs, 4.28 $ API
 equivalent for 27 runs (`native` 1.540 $, `sdk` 0.779 $, `verified` 1.957 $), with Claude Code 2.1.319.

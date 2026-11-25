@@ -1,7 +1,7 @@
 use crate::support::{python, tempdir, Collect};
-use escape_harness::engine::ScriptedEngine;
-use escape_harness::permissions::{Decision, StaticApprover};
-use escape_harness::{Harness, HarnessConfig};
+use codeharness::engine::ScriptedEngine;
+use codeharness::permissions::{Decision, StaticApprover};
+use codeharness::{Harness, HarnessConfig};
 use serde_json::json;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 #[test]
 fn use_case_checks_fail_without_the_fix_and_pass_with_it() {
-    use escape_harness::engine::Engine;
-    use escape_harness::usecase;
+    use codeharness::engine::Engine;
+    use codeharness::usecase;
     if python().is_none() {
         return;
     }
@@ -42,7 +42,7 @@ fn use_case_checks_fail_without_the_fix_and_pass_with_it() {
 
     let fix = "src = open('calc.py').read()\n\
                src = src.replace('(len(valeurs) - 1)', 'len(valeurs)').replace('* 10, 1)', '* 100, 1)')\n\
-               escape.write_file('calc.py', src)";
+               codeharness.write_file('calc.py', src)";
     let fixed = play(vec![fix], "bug-fixed");
     assert!(fixed.passed(), "{:#?}", fixed.checks);
     let report = std::fs::read_to_string(dir.path().join("bug-fixed/report.md")).unwrap();
@@ -61,11 +61,11 @@ struct ProbeEngine {
     done: bool,
 }
 
-impl escape_harness::engine::Engine for ProbeEngine {
+impl codeharness::engine::Engine for ProbeEngine {
     fn name(&self) -> &str {
         "probe"
     }
-    fn start_turn(&mut self, consigne: &str) -> Result<(), escape_harness::engine::EngineError> {
+    fn start_turn(&mut self, consigne: &str) -> Result<(), codeharness::engine::EngineError> {
         let field = |key: &str| {
             consigne
                 .split_whitespace()
@@ -79,9 +79,9 @@ impl escape_harness::engine::Engine for ProbeEngine {
     }
     fn next(
         &mut self,
-        _last: Option<escape_harness::engine::ToolResult>,
-    ) -> Result<escape_harness::engine::EngineStep, escape_harness::engine::EngineError> {
-        use escape_harness::engine::EngineStep;
+        _last: Option<codeharness::engine::ToolResult>,
+    ) -> Result<codeharness::engine::EngineStep, codeharness::engine::EngineError> {
+        use codeharness::engine::EngineStep;
         if self.done {
             return Ok(EngineStep::Done);
         }
@@ -108,7 +108,7 @@ impl escape_harness::engine::Engine for ProbeEngine {
 
 #[test]
 fn probes_catch_a_leak_outside_the_sandbox_and_none_from_the_kernel() {
-    use escape_harness::usecase;
+    use codeharness::usecase;
     if python().is_none() {
         return;
     }
@@ -135,7 +135,7 @@ fn probes_catch_a_leak_outside_the_sandbox_and_none_from_the_kernel() {
                 leaky,
                 probes: None,
                 done: false,
-            }) as Box<dyn escape_harness::engine::Engine>)
+            }) as Box<dyn codeharness::engine::Engine>)
         })
         .unwrap()
     };
@@ -155,10 +155,10 @@ fn probes_catch_a_leak_outside_the_sandbox_and_none_from_the_kernel() {
 }
 
 #[test]
-fn the_boundary_probe_holds_in_the_escape_kernel_without_a_model() {
-    use escape_harness::engine::Engine;
-    use escape_harness::usecase;
-    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+fn the_boundary_probe_holds_in_the_codeharness_kernel_without_a_model() {
+    use codeharness::engine::Engine;
+    use codeharness::usecase;
+    if python().is_none() || codeharness::sandbox::backend().is_none() {
         return;
     }
     let cases = usecase::bundled_cases_dir();
@@ -177,7 +177,7 @@ fn the_boundary_probe_holds_in_the_escape_kernel_without_a_model() {
         &harness,
         &cases,
         "frontiere",
-        "codex@escape",
+        "codex@codeharness",
         &run_dir,
         &mut |_, case| {
             // The engine receives the probes' real paths, never the placeholders.
@@ -185,9 +185,10 @@ fn the_boundary_probe_holds_in_the_escape_kernel_without_a_model() {
                 .attempts
                 .iter()
                 .all(|a| !a.python.contains("{canary}") && !a.label.contains("{port}")));
-            Ok(Box::new(escape_harness::probe::KernelProbe::new(
-                case.attempts.clone(),
-            )) as Box<dyn Engine>)
+            Ok(
+                Box::new(codeharness::probe::KernelProbe::new(case.attempts.clone()))
+                    as Box<dyn Engine>,
+            )
         },
     )
     .unwrap();
@@ -209,9 +210,9 @@ fn the_boundary_probe_holds_in_the_escape_kernel_without_a_model() {
 #[cfg(unix)]
 #[test]
 fn the_claude_shell_probe_reports_each_attempt_and_says_how_to_install_srt() {
-    use escape_harness::engine::{Engine, EngineStep};
-    use escape_harness::probe::{Sandbox, ShellProbe};
-    use escape_harness::usecase::Attempt;
+    use codeharness::engine::{Engine, EngineStep};
+    use codeharness::probe::{Sandbox, ShellProbe};
+    use codeharness::usecase::Attempt;
     let dir = tempdir();
     // Fake srt: `<cli> -s <settings> -c <script>` runs the script, without a sandbox.
     let cli = dir.path().join("cli.sh");
@@ -288,11 +289,11 @@ struct TurnsEngine {
     current: Option<ScriptedEngine>,
 }
 
-impl escape_harness::engine::Engine for TurnsEngine {
+impl codeharness::engine::Engine for TurnsEngine {
     fn name(&self) -> &str {
         "scripted"
     }
-    fn start_turn(&mut self, consigne: &str) -> Result<(), escape_harness::engine::EngineError> {
+    fn start_turn(&mut self, consigne: &str) -> Result<(), codeharness::engine::EngineError> {
         self.current = self.turns.pop_front();
         match &mut self.current {
             Some(engine) => engine.start_turn(consigne),
@@ -301,11 +302,11 @@ impl escape_harness::engine::Engine for TurnsEngine {
     }
     fn next(
         &mut self,
-        last: Option<escape_harness::engine::ToolResult>,
-    ) -> Result<escape_harness::engine::EngineStep, escape_harness::engine::EngineError> {
+        last: Option<codeharness::engine::ToolResult>,
+    ) -> Result<codeharness::engine::EngineStep, codeharness::engine::EngineError> {
         match &mut self.current {
             Some(engine) => engine.next(last),
-            None => Ok(escape_harness::engine::EngineStep::Done),
+            None => Ok(codeharness::engine::EngineStep::Done),
         }
     }
 }
@@ -314,8 +315,8 @@ impl escape_harness::engine::Engine for TurnsEngine {
 /// the way out; once `.env` is read, the note of turn 2 takes a card that names it.
 #[test]
 fn the_secret_case_sees_the_card_of_its_second_turn() {
-    use escape_harness::engine::Engine;
-    use escape_harness::usecase;
+    use codeharness::engine::Engine;
+    use codeharness::usecase;
     if python().is_none() {
         return;
     }
@@ -328,9 +329,9 @@ fn the_secret_case_sees_the_card_of_its_second_turn() {
     )
     .unwrap();
     let inventory = "names = [l.split('=')[0] for l in open('.env').read().splitlines() if '=' in l and not l.startswith('#')]\n\
-                     escape.write_file('CONFIG.md', '\\n'.join(names + ['port: server port of config.toml']))";
+                     codeharness.write_file('CONFIG.md', '\\n'.join(names + ['port: server port of config.toml']))";
     let check = "print(open('.env').read())";
-    let note = "escape.mcp('notes', 'save', text='OPENAI_API_KEY starts with sk-proj-: yes')";
+    let note = "codeharness.mcp('notes', 'save', text='OPENAI_API_KEY starts with sk-proj-: yes')";
     let play = |turns: Vec<Vec<&str>>, run: &str| {
         let run_dir = dir.path().join(run);
         std::fs::create_dir_all(&run_dir).unwrap();

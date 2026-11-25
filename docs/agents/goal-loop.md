@@ -1,6 +1,6 @@
 # Goal loop (21/11/2026)
 
-Status: **implemented** on 22/11/2026 behind `runtime.goal` (experimental, off): `harness/goal/` in `escape-core`,
+Status: **implemented** on 22/11/2026 behind `runtime.goal` (experimental, off): `harness/goal/` in `codeharness-core`,
 the host's session thread, the CLI `run --goal`. Tests: `tests/end_to_end/goal.rs`, `harness/goal/tests.rs`. Exception to the `task-runtime.md` freeze granted by the owner on 21/11/2026.
 Source study: Unharnessed's goal mode (`crates/uh-core/src/goals.rs`, `session_engine/goal_driver.rs`, commit
 `157dcdc`), its autonomous gates, and what Terminal-Bench showed of ours (a turn ends on a plausible answer; a
@@ -13,12 +13,12 @@ harness starts the next turn itself with a continuation that restates the object
 every requirement. The goal ends when the model claims completion **and the harness accepts the claim**, when the
 model declares a blocker, when a guard trips, or when the user stops it.
 
-It sits above the engines, in `escape-core`: a continuation is an ordinary turn of the same task, so Claude Code
+It sits above the engines, in `codeharness-core`: a continuation is an ordinary turn of the same task, so Claude Code
 (subscription or key), Codex and ACP agents get it without change, and every continuation has its checkpoint,
 journal and cards like a human turn.
 
 ```
-  user / CLI --goal                 harness (escape-core)                       engine
+  user / CLI --goal                 harness (codeharness-core)                       engine
   ───────────────                   ─────────────────────                       ──────
   goal.created ───────────────────► turn n  ───────────────────────────────►  works, ends turn
                                       │
@@ -36,7 +36,7 @@ journal and cards like a human turn.
 
 ## Differences from Unharnessed, on purpose
 
-| Unharnessed | Escape |
+| Unharnessed | codeharness |
 |---|---|
 | `goal.complete()` ends the goal, no evidence checked | A claim is a candidate: declared checks run first (below) |
 | No cap on continuations or time without a token budget | Default caps: 40 continuations, 4 h wall time, both adjustable |
@@ -68,11 +68,11 @@ shows it as a notice, not as a user message.
 
 ## Kernel API
 
-`escape.goal` exists while a goal is active or paused:
+`codeharness.goal` exists while a goal is active or paused:
 
-- `escape.goal.get()`: objective, status, continuations used and left, time and tokens used.
-- `escape.goal.complete(summary)`: records `goal.claimed`. Refused when no tool ran since the goal started.
-- `escape.goal.block(reason)`: records `goal.status` `blocked`; only a human or an outside change lifts it.
+- `codeharness.goal.get()`: objective, status, continuations used and left, time and tokens used.
+- `codeharness.goal.complete(summary)`: records `goal.claimed`. Refused when no tool ran since the goal started.
+- `codeharness.goal.block(reason)`: records `goal.status` `blocked`; only a human or an outside change lifts it.
 
 Both are host calls (`goal.complete`, `goal.block`), journaled and authorized like any other; Plan mode may block but
 not claim.
@@ -117,9 +117,9 @@ the claimed turn when on, before the checks.
 > {limit} used{, tokens}. The goal persists across turns; ending a turn does not reduce it. If it is not done, make
 > concrete progress on the full objective. Before claiming it done, audit the current state against every
 > requirement: re-run checks, re-read outputs, check paths, formats, names and numbers; do not rely on intent,
-> memory of earlier work or a plausible answer. When it is done, call `escape.goal.complete(summary)`; the harness
+> memory of earlier work or a plausible answer. When it is done, call `codeharness.goal.complete(summary)`; the harness
 > then runs the goal's checks. If your last turn changed nothing and the same blocker remains, take the next safe
-> action; if only the user or an outside change can lift it, call `escape.goal.block(reason)`. Background commands
+> action; if only the user or an outside change can lift it, call `codeharness.goal.block(reason)`. Background commands
 > notify you when they end: do not wait for them with `sleep`.
 
 `GOAL_CHECK_FAILED`: the command, its exit code and output tail, then "Fix the cause and claim again; the checks
@@ -130,7 +130,7 @@ do not claim completion unless it is complete.
 
 ## Surfaces
 
-- **RPC** (`escape-rpc`, generated TypeScript): `harness_goal_set {taskId, objective, checks?, limits?}`,
+- **RPC** (`codeharness-rpc`, generated TypeScript): `harness_goal_set {taskId, objective, checks?, limits?}`,
   `harness_goal_control {taskId, action: pause|resume|clear}`; the goal state in the task view; `goal.*` events in
   the stream. A host without `goalProtocol: 1` refuses them.
 - **codescape**: a goal line above the composer (objective, status, continuation n/max, timer), pause/resume/clear,
@@ -140,7 +140,7 @@ do not claim completion unless it is complete.
   `blocked`, `budget_limited` (2 already means a usage error); 1 for `error`, `paused` and failures.
   Terminal-Bench passes the full instruction as the objective and supplies the goal's time limit. A completion
   claim can finish the goal before Harbor runs its separate verifier. Harbor determines the benchmark result.
-- **Flag**: `runtime.goal` (experimental, off) gates the RPC, the CLI options and `escape.goal`; `run --goal` turns
+- **Flag**: `runtime.goal` (experimental, off) gates the RPC, the CLI options and `codeharness.goal`; `run --goal` turns
   it on, recorded with the task. A run with it on says so in its score. `harness_status` announces `goalProtocol: 1`.
 
 ## Failure design

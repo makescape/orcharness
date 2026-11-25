@@ -1,7 +1,7 @@
-# Contracts for the CLIs driven by escape, at CODEX_VERSION and CLAUDE_VERSION, without an account or quota:
+# Contracts for the CLIs driven by codeharness, at CODEX_VERSION and CLAUDE_VERSION, without an account or quota:
 # Codex offline (`--version`, `app-server generate-json-schema`, `debug …`, empty CODEX_HOME),
 # Claude Code in an empty CLAUDE_CONFIG_DIR (`tokenSource: none` verified before any request).
-# ESCAPE_CONTRACT_REQUIRED=1: a missing CLI fails the test instead of skipping it.
+# CODEHARNESS_CONTRACT_REQUIRED=1: a missing CLI fails the test instead of skipping it.
 # Contract tests are `#![cfg(unix)]`: only macOS runs them.
 name: contracts
 
@@ -11,7 +11,7 @@ on:
     paths:
       - crates/**
       - claude-sdk/**
-      - host/escape-host/src/compat/**
+      - host/codeharness-host/src/compat/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/contracts.yml
@@ -20,7 +20,7 @@ on:
     paths:
       - crates/**
       - claude-sdk/**
-      - host/escape-host/src/compat/**
+      - host/codeharness-host/src/compat/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/contracts.yml
@@ -53,15 +53,15 @@ jobs:
         id: pins
         run: |
           set -euo pipefail
-          codex_version=$(sed -n 's/^pub const CODEX_VERSION: &str = "\(.*\)";$/\1/p' crates/escape-engine-codex/src/release.rs)
-          claude_version=$(sed -n 's/^pub const CLAUDE_VERSION: &str = "\(.*\)";$/\1/p' crates/escape-engine-claude/src/lib.rs)
+          codex_version=$(sed -n 's/^pub const CODEX_VERSION: &str = "\(.*\)";$/\1/p' crates/codeharness-engine-codex/src/release.rs)
+          claude_version=$(sed -n 's/^pub const CLAUDE_VERSION: &str = "\(.*\)";$/\1/p' crates/codeharness-engine-claude/src/lib.rs)
           case "$(uname -m)" in
             arm64) arch=aarch64 ;;
             x86_64) arch=x86_64 ;;
             *) echo "architecture inconnue : $(uname -m)" >&2; exit 1 ;;
           esac
           target="$arch-apple-darwin"
-          sha256=$(grep -A1 "\"$target\"," crates/escape-engine-codex/src/release.rs | tail -n1 | tr -d ' ",')
+          sha256=$(grep -A1 "\"$target\"," crates/codeharness-engine-codex/src/release.rs | tail -n1 | tr -d ' ",')
           [[ "$codex_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "CODEX_VERSION illisible : '$codex_version'" >&2; exit 1; }
           [[ "$claude_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "CLAUDE_VERSION illisible : '$claude_version'" >&2; exit 1; }
           [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "sha256 de $target illisible dans PACKAGES : '$sha256'" >&2; exit 1; }
@@ -73,7 +73,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Codex $codex_version ($target, $sha256) · Claude Code $claude_version"
 
-      # Same package and checksum as the app installation (escape-host/src/install.rs).
+      # Same package and checksum as the app installation (codeharness-host/src/install.rs).
       - name: Installer Codex ${{ steps.pins.outputs.codex_version }}
         env:
           CODEX_VERSION: ${{ steps.pins.outputs.codex_version }}
@@ -91,7 +91,7 @@ jobs:
           version=$("$codex" --version)
           echo "$version"
           [[ "$version" == *" $CODEX_VERSION" ]] || { echo "Codex $CODEX_VERSION attendu, reçu : $version" >&2; exit 1; }
-          echo "ESCAPE_CODEX=$codex" >> "$GITHUB_ENV"
+          echo "CODEHARNESS_CODEX=$codex" >> "$GITHUB_ENV"
 
       # Official command, requested version as an argument; no updates during tests.
       - name: Installer Claude Code ${{ steps.pins.outputs.claude_version }}
@@ -104,7 +104,7 @@ jobs:
           version=$("$claude" --version)
           echo "$version"
           [[ "$version" == "$CLAUDE_VERSION "* ]] || { echo "Claude Code $CLAUDE_VERSION attendu, reçu : $version" >&2; exit 1; }
-          echo "ESCAPE_CLAUDE=$claude" >> "$GITHUB_ENV"
+          echo "CODEHARNESS_CLAUDE=$claude" >> "$GITHUB_ENV"
           echo "DISABLE_AUTOUPDATER=1" >> "$GITHUB_ENV"
 
       - name: Toolchain Rust
@@ -128,19 +128,19 @@ jobs:
           bun run check
           bun test
           bun run build
-          echo "ESCAPE_CLAUDE_SDK=$PWD/dist/escape-claude-sdk" >> "$GITHUB_ENV"
+          echo "CODEHARNESS_CLAUDE_SDK=$PWD/dist/codeharness-claude-sdk" >> "$GITHUB_ENV"
 
       - name: Contrat Codex
         working-directory: .
         env:
-          ESCAPE_CONTRACT_REQUIRED: '1'
-        run: cargo test -p escape-engine-codex --test contract
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
+        run: cargo test -p codeharness-engine-codex --test contract
 
       - name: Contrat Claude Code
         working-directory: .
         env:
-          ESCAPE_CONTRACT_REQUIRED: '1'
-        run: cargo test -p escape-engine-claude --test contract --test sdk_contract
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
+        run: cargo test -p codeharness-engine-claude --test contract --test sdk_contract
 
       - name: Vérifier les versions déclarées dans le manifeste embarqué
-        run: cargo test --locked -p escape-host --lib the_embedded_manifest_supports_the_validated_versions_only
+        run: cargo test --locked -p codeharness-host --lib the_embedded_manifest_supports_the_validated_versions_only

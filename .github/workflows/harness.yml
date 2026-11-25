@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The kernel is a Python process (escape-kernel looks for python3 / python.exe on PATH).
+      # The kernel is a Python process (codeharness-kernel looks for python3 / python.exe on PATH).
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
@@ -65,8 +65,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          claude_version=$(sed -n 's/^pub const CLAUDE_VERSION: &str = "\(.*\)";$/\1/p' crates/escape-engine-claude/src/lib.rs)
-          opencode_version=$(sed -n 's/^pub const OPENCODE_VERSION: &str = "\(.*\)";$/\1/p' crates/escape-engine-acp/src/opencode.rs)
+          claude_version=$(sed -n 's/^pub const CLAUDE_VERSION: &str = "\(.*\)";$/\1/p' crates/codeharness-engine-claude/src/lib.rs)
+          opencode_version=$(sed -n 's/^pub const OPENCODE_VERSION: &str = "\(.*\)";$/\1/p' crates/codeharness-engine-acp/src/opencode.rs)
           test -n "$claude_version"
           test -n "$opencode_version"
           bun install --global "@anthropic-ai/claude-code@$claude_version"
@@ -75,7 +75,7 @@ jobs:
             x86_64) rust_arch=x86_64; target=darwin-x64 ;;
             *) echo "Unsupported macOS runner architecture" >&2; exit 1 ;;
           esac
-          sha256=$(grep -A3 "\"$rust_arch\"," crates/escape-engine-acp/src/opencode.rs | head -n4 | tail -n1 | tr -d ' ",')
+          sha256=$(grep -A3 "\"$rust_arch\"," crates/codeharness-engine-acp/src/opencode.rs | head -n4 | tail -n1 | tr -d ' ",')
           test "${#sha256}" = 64
           archive="$RUNNER_TEMP/opencode.zip"
           curl --fail --location --retry 3 --connect-timeout 10 --max-time 180 --output "$archive" "https://github.com/anomalyco/opencode/releases/download/v$opencode_version/opencode-$target.zip"
@@ -128,42 +128,42 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p escape-sandbox --bin escape-sandbox-launch
-          launcher="$PWD/target/debug/escape-sandbox-launch"
+          cargo build --locked -p codeharness-sandbox --bin codeharness-sandbox-launch
+          launcher="$PWD/target/debug/codeharness-sandbox-launch"
           test -x "$launcher"
-          echo "ESCAPE_SANDBOX_LAUNCHER=$launcher" >> "$GITHUB_ENV"
+          echo "CODEHARNESS_SANDBOX_LAUNCHER=$launcher" >> "$GITHUB_ENV"
       - name: Git, journal and platform tests
-        run: cargo test --locked -p escape-git -p escape-store -p escape-platform
+        run: cargo test --locked -p codeharness-git -p codeharness-store -p codeharness-platform
       - name: Permission policy tests
-        run: cargo test --locked -p escape-core permissions::tests
+        run: cargo test --locked -p codeharness-core permissions::tests
       - name: Skill paths and link handling
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p escape-core harness::skills::tests
-          cargo test --locked -p escape-core harness::fs::tests
+          cargo test --locked -p codeharness-core harness::skills::tests
+          cargo test --locked -p codeharness-core harness::fs::tests
       - name: Broker protected paths and links
         env:
-          ESCAPE_CONTRACT_REQUIRED: '1'
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
         run: cargo test --locked --test end_to_end broker_protects_case_aliases_for_existing_missing_and_linked_paths
       - name: Attachment aliases preserve each file
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p escape-core exclusive_attachment_creation_preserves_existing_files
-          cargo test --locked -p escape-core concurrent_exclusive_attachment_creations_have_one_winner
-          cargo test --locked -p escape-host --lib unicode_aliases_cannot_overwrite_another_attachment
+          cargo test --locked -p codeharness-core exclusive_attachment_creation_preserves_existing_files
+          cargo test --locked -p codeharness-core concurrent_exclusive_attachment_creations_have_one_winner
+          cargo test --locked -p codeharness-host --lib unicode_aliases_cannot_overwrite_another_attachment
       - name: Plan admission locks
-        run: cargo test --locked -p escape-core harness::plan::run::admission_tests
+        run: cargo test --locked -p codeharness-core harness::plan::run::admission_tests
       - name: Plan combination evidence
-        run: cargo test --locked -p escape-core harness::plan::combine::tests
+        run: cargo test --locked -p codeharness-core harness::plan::combine::tests
       - name: Native plan orchestration and recovery
         env:
-          ESCAPE_CONTRACT_REQUIRED: '1'
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
         run: cargo test --locked --test end_to_end plan -- --test-threads=2
       - name: Worker stop during kernel startup and silent execution
         env:
-          ESCAPE_CONTRACT_REQUIRED: '1'
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -171,37 +171,37 @@ jobs:
           cargo test --locked --test end_to_end a_stopped_silent_cell_ends_even_if_the_interrupt_frame_was_missed
       - name: Native budget accounting and recovery
         env:
-          ESCAPE_CONTRACT_REQUIRED: '1'
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
         run: 'cargo test --locked --test end_to_end budget:: -- --test-threads=2'
       - name: Interrupted application recovery
-        run: cargo test --locked -p escape-core harness::apply::tests
+        run: cargo test --locked -p codeharness-core harness::apply::tests
       - name: Base changes wait for interrupted applications
         env:
-          ESCAPE_CONTRACT_REQUIRED: '1'
-        run: cargo test --locked -p escape-core interrupted_application_blocks_rebase_and_restore_until_reconciled
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
+        run: cargo test --locked -p codeharness-core interrupted_application_blocks_rebase_and_restore_until_reconciled
       - name: Linux daemon process cleanup
         if: runner.os == 'Linux'
         env:
-          ESCAPE_CONTRACT_REQUIRED: '1'
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
         shell: bash
         run: |
           set -euo pipefail
           command -v lsof
-          cargo test --locked -p escape-host --test escaped killing_escaped_ends_its_kernels_and_engines_and_it_listens_on_no_port
+          cargo test --locked -p codeharness-host --test codeharnessd killing_codeharnessd_ends_its_kernels_and_engines_and_it_listens_on_no_port
       - name: Linux Claude bridge loader diagnostics
         if: runner.os == 'Linux'
-        run: cargo test --locked -p escape-engine-claude a_missing_bridge_interpreter_includes_an_actionable_hint
+        run: cargo test --locked -p codeharness-engine-claude a_missing_bridge_interpreter_includes_an_actionable_hint
       - name: Automatic candidate publication safeguards
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p escape-core automatic_plan_publication
-          cargo test --locked -p escape-core unaccepted_automatic_worker_cannot_publish
-          cargo test --locked -p escape-host publication_holds_only_its_task_until_the_operation_finishes
+          cargo test --locked -p codeharness-core automatic_plan_publication
+          cargo test --locked -p codeharness-core unaccepted_automatic_worker_cannot_publish
+          cargo test --locked -p codeharness-host publication_holds_only_its_task_until_the_operation_finishes
       - name: Idempotent request recovery
-        run: cargo test --locked -p escape-host keyed_rpc_ -- --test-threads=1
+        run: cargo test --locked -p codeharness-host keyed_rpc_ -- --test-threads=1
       - name: Scheduled admission recovery
-        run: cargo test --locked -p escape-host schedules::tests -- --test-threads=1
+        run: cargo test --locked -p codeharness-host schedules::tests -- --test-threads=1
       - name: Benchmark analysis and orchestration protocol
         if: runner.os == 'Linux'
         shell: bash
@@ -212,5 +212,5 @@ jobs:
           python3 -I -B tools/bench/decisive/test_orchestration_variants.py
       - name: Platform confinement tests
         env:
-          ESCAPE_CONTRACT_REQUIRED: '1'
-        run: cargo test --locked -p escape-sandbox
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
+        run: cargo test --locked -p codeharness-sandbox

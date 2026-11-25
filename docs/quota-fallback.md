@@ -1,7 +1,7 @@
 # Quota fallback (`quota.fallback`)
 
-Experimental, off by default. Owner: `host/escape-host/src/fallback/` (`decide.rs` pure decision, `policy.rs` file,
-`mod.rs` host edge). Turn it on per machine: `flags.json` `{"quota.fallback": true}`, `ESCAPE_FLAGS` or `--flag`.
+Experimental, off by default. Owner: `host/codeharness-host/src/fallback/` (`decide.rs` pure decision, `policy.rs` file,
+`mod.rs` host edge). Turn it on per machine: `flags.json` `{"quota.fallback": true}`, `CODEHARNESS_FLAGS` or `--flag`.
 
 ## Contract
 

@@ -1,10 +1,10 @@
 use super::*;
-use escape_harness::engine::ModelChoice;
-use escape_harness::harness::{AgentSource, ReviewConfig, ReviewTrigger, Reviewer};
-use escape_harness::permissions::PermissionMode;
+use codeharness::engine::ModelChoice;
+use codeharness::harness::{AgentSource, ReviewConfig, ReviewTrigger, Reviewer};
+use codeharness::permissions::PermissionMode;
 use std::path::Path;
 
-fn enable(h: &escape_harness::Harness, task: &mut escape_harness::Task) {
+fn enable(h: &codeharness::Harness, task: &mut codeharness::Task) {
     h.configure_runtime(
         task,
         RuntimeOptions {
@@ -26,12 +26,12 @@ fn enable(h: &escape_harness::Harness, task: &mut escape_harness::Task) {
 #[test]
 fn automatic_plan_coordinator_cannot_apply_a_candidate_changed_after_verification() {
     use crate::workers::{coordinator, eventually, setup_with, tool, write};
-    use escape_harness::harness::{WorkerSource, WorkerState};
+    use codeharness::harness::{WorkerSource, WorkerState};
     use serde_json::json;
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
                 .unwrap();
     }) else {
         return;
@@ -146,12 +146,12 @@ fn automatic_plan_coordinator_cannot_apply_a_candidate_changed_after_verificatio
 #[test]
 fn sequential_plans_require_verification_of_the_complete_assembled_tree() {
     use crate::workers::{coordinator, eventually, setup_with, tool, write};
-    use escape_harness::harness::{WorkerSource, WorkerState};
+    use codeharness::harness::{WorkerSource, WorkerState};
     use serde_json::json;
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
                 .unwrap();
     }) else {
         return;
@@ -462,7 +462,7 @@ impl AgentSource for Source {
                 name: "run_code".into(),
                 input: serde_json::json!({"code":"open('forbidden.txt','w').write('no')"}),
             },
-            EngineStep::Usage(vec![escape_harness::usage::TokenUsage {
+            EngineStep::Usage(vec![codeharness::usage::TokenUsage {
                 model: Some("claude-opus-5-5".into()),
                 output: 10,
                 ..Default::default()

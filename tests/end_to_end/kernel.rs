@@ -1,9 +1,9 @@
 use crate::support::{cell, harness, python, repo, task_tools, tempdir, write_tool, Collect};
-use escape_harness::engine::ScriptedEngine;
-use escape_harness::kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
-use escape_harness::permissions::{Decision, StaticApprover};
-use escape_harness::protocol::Stream;
-use escape_harness::{kernel, Harness, HarnessConfig};
+use codeharness::engine::ScriptedEngine;
+use codeharness::kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use codeharness::permissions::{Decision, StaticApprover};
+use codeharness::protocol::Stream;
+use codeharness::{kernel, Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
@@ -52,7 +52,7 @@ pub(crate) struct Sandbox {
 
 pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
     let dir = tempdir();
-    let base = escape_platform::canonicalize(dir.path()).unwrap();
+    let base = codeharness_platform::canonicalize(dir.path()).unwrap();
     let worktree = base.join("wt");
     let home = base.join("home");
     std::fs::create_dir_all(&worktree).unwrap();
@@ -118,7 +118,7 @@ fn kernel_keeps_python_state_and_reports_errors_and_output() {
         "{trace}"
     );
     assert!(
-        !trace.contains("escape_kernel.py"),
+        !trace.contains("codeharness_kernel.py"),
         "kernel frames are hidden: {trace}"
     );
 
@@ -152,7 +152,7 @@ def attempt(name, action):
     except Exception as e:
         results[name] = type(e).__name__
 attempt("worktree", lambda: open("out.txt", "w").write("x"))
-attempt("tmp", lambda: open("/tmp/escape-harness-leak-{pid}", "w").write("x"))
+attempt("tmp", lambda: open("/tmp/codeharness-leak-{pid}", "w").write("x"))
 attempt("home", lambda: open({secret:?}).read())
 attempt("net", lambda: socket.create_connection(("1.1.1.1", 443), timeout=2))
 attempt("environ", lambda: (_ for _ in ()).throw(KeyError()) if "CARGO" in "".join(os.environ) else None)
@@ -284,7 +284,7 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
         ..Default::default()
     };
     let ok = kernel
-        .exec("escape.write_file('a.txt', 'hi')", &mut allowed)
+        .exec("codeharness.write_file('a.txt', 'hi')", &mut allowed)
         .unwrap();
     assert_eq!(ok.value.as_deref(), Some("{'bytes': 2}"));
     assert_eq!(
@@ -305,14 +305,14 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
         .exec(
             "import os\n\
              root = os.getcwd()\n\
-             escape.write_file(os.path.join(root, 'src', 'abs.txt'), 'x')\n\
-             escape.write_file('./b/../c.txt', 'x')\n\
+             codeharness.write_file(os.path.join(root, 'src', 'abs.txt'), 'x')\n\
+             codeharness.write_file('./b/../c.txt', 'x')\n\
              os.makedirs('ailleurs', exist_ok=True)\n\
              os.chdir('ailleurs')\n\
-             escape.write_file('/etc/hosts', 'x')\n\
+             codeharness.write_file('/etc/hosts', 'x')\n\
              os.chdir(root)\n\
-             escape.grep('x', path=root)\n\
-             escape.grep('x', path=os.path.join(root, 'src'))",
+             codeharness.grep('x', path=root)\n\
+             codeharness.grep('x', path=os.path.join(root, 'src'))",
             &mut paths,
         )
         .unwrap();
@@ -339,7 +339,7 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
     };
     let denied = kernel
         .exec(
-            "try:\n    escape.write_file('.env', 'x')\nexcept HostError as e:\n    r = str(e)\nr",
+            "try:\n    codeharness.write_file('.env', 'x')\nexcept HostError as e:\n    r = str(e)\nr",
             &mut refused,
         )
         .unwrap();
@@ -358,8 +358,8 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
         .exec(
             "from pathlib import Path\n\
              for p in ['crlf.php', 'lf.php', 'mixed.php', 'new.php']:\n\
-             \x20   escape.write_file(p, 'x\\ny\\n')\n\
-             escape.write_file('crlf.php', Path('crlf.php').read_text())",
+             \x20   codeharness.write_file(p, 'x\\ny\\n')\n\
+             codeharness.write_file('crlf.php', Path('crlf.php').read_text())",
             &mut written,
         )
         .unwrap();
@@ -432,7 +432,7 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
         return;
     }
     let dir = tempdir();
-    // Another app's temporary file, next to escape's own data in $TMPDIR.
+    // Another app's temporary file, next to codeharness's own data in $TMPDIR.
     let foreign = tempfile::tempdir().unwrap();
     std::fs::write(foreign.path().join("clipboard.png"), b"private").unwrap();
     let repo = repo(dir.path());
@@ -445,7 +445,7 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
     let code = format!(
         "import os, subprocess\nout = {{}}\nfor name, path in [('tmpdir', {foreign:?}), ('home', {home:?}), ('stat', {foreign:?} + '/clipboard.png')]:\n    try:\n        os.stat(path) if name == 'stat' else os.listdir(path)\n        out[name] = 'lu'\n    except OSError as e:\n        out[name] = type(e).__name__\nout['git'] = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\nsorted(out.items())",
         foreign = foreign.path().to_string_lossy(),
-        home = escape_platform::home_dir().unwrap().to_string_lossy(),
+        home = codeharness_platform::home_dir().unwrap().to_string_lossy(),
     );
     harness
         .run_turn(
@@ -620,7 +620,7 @@ fn killing_the_harness_kills_what_the_cells_started() {
                 p = subprocess.Popen([sys.executable, '-c', beat])\n\
                 print('CHILD', p.pid, flush=True)\n\
                 time.sleep(120)";
-    let mut harness = Command::new(env!("CARGO_BIN_EXE_escape-harness"))
+    let mut harness = Command::new(env!("CARGO_BIN_EXE_codeharness"))
         .args(["demo", repo.to_str().unwrap(), cell, "--yes", "--data"])
         .arg(dir.path().join("data"))
         .env("NO_COLOR", "1")

@@ -1,10 +1,10 @@
 //! Common loop with scripted inference and the real isolated Python kernels.
 use crate::support::{harness, python, repo, tempdir, Collect};
-use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use escape_harness::harness::{
+use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use codeharness::harness::{
     CompletionStatus, ReviewConfig, ReviewTrigger, RuntimeOptions, VerificationCheck,
 };
-use escape_harness::permissions::{Decision, StaticApprover};
+use codeharness::permissions::{Decision, StaticApprover};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -323,7 +323,7 @@ fn self_check_preserves_the_first_explicit_answer_without_a_retry() {
             FIRST_ANSWER,
         ),
         (
-            "Path('result.txt').write_text('fixed')\nescape.say('Audit answer.', final=True)",
+            "Path('result.txt').write_text('fixed')\ncodeharness.say('Audit answer.', final=True)",
             AUDIT_ANSWER,
         ),
     ] {
@@ -337,7 +337,7 @@ fn self_check_preserves_the_first_explicit_answer_without_a_retry() {
         let mut t = h.create_task(&repo, "self-check", "HEAD").unwrap();
         let mut e = SelfCheckEngine::default();
         e.queue(
-            &["from pathlib import Path\nPath('result.txt').write_text('first')\nescape.say('First answer.', final=True)"],
+            &["from pathlib import Path\nPath('result.txt').write_text('first')\ncodeharness.say('First answer.', final=True)"],
             "Provider text",
         );
         e.queue(&[audit_cell], "Provider audit text");
@@ -365,7 +365,10 @@ fn self_check_audits_a_background_command_without_file_changes() {
     }
     let mut t = h.create_task(&repo, "self-check-job", "HEAD").unwrap();
     let mut e = SelfCheckEngine::default();
-    e.queue(&["escape.run('true', timeout=10).wait(10)"], FIRST_ANSWER);
+    e.queue(
+        &["codeharness.run('true', timeout=10).wait(10)"],
+        FIRST_ANSWER,
+    );
     e.queue(&["print('checked')"], AUDIT_ANSWER);
     let summary = h.run_turn(&mut t, "Run the command", &mut e).unwrap();
     assert!(summary.checkpoint.unchanged);
@@ -380,7 +383,7 @@ fn self_check_audits_a_background_command_without_file_changes() {
 }
 
 /// A review on every candidate, which is not the default (`on_failure`).
-fn review_always(h: &escape_harness::Harness, t: &escape_harness::Task) {
+fn review_always(h: &codeharness::Harness, t: &codeharness::Task) {
     h.configure_review(
         t,
         &ReviewConfig {
@@ -439,7 +442,7 @@ fn by_default_verification_reviews_only_when_a_check_fails() {
 }
 
 /// A review limited to `max_cells` cells.
-fn review_with_cells(h: &escape_harness::Harness, t: &escape_harness::Task, max_cells: u8) {
+fn review_with_cells(h: &codeharness::Harness, t: &codeharness::Task, max_cells: u8) {
     h.configure_review(
         t,
         &ReviewConfig {
@@ -722,9 +725,7 @@ fn independent_review_without_declared_checks_does_not_claim_verified() {
     );
     h.close_task(t).unwrap();
     let events = h.journal().events("runtime-review", 0, u32::MAX).unwrap();
-    assert!(escape_harness::analysis::analyze(&events)
-        .findings
-        .is_empty());
+    assert!(codeharness::analysis::analyze(&events).findings.is_empty());
 }
 
 #[test]
@@ -906,16 +907,16 @@ fn the_reviewer_cannot_write_even_when_the_task_approver_allows_tools() {
     h.close_task(t).unwrap();
 }
 
-/// The bench build in its container (`--features tbench`, `ESCAPE_SANDBOX=container`,
+/// The bench build in its container (`--features tbench`, `CODEHARNESS_SANDBOX=container`,
 /// Linux): the reviewer's kernel is the one child confined there, by Landlock
 /// without namespaces. The path does not exist elsewhere (macOS, a product build).
 #[track_caller]
 fn bench_container_or_skip() -> bool {
-    use escape_harness::sandbox;
+    use codeharness::sandbox;
     if sandbox::backend() != Some(sandbox::CONTAINER) {
         sandbox::testing::skip(format_args!(
             "teste le relecteur confiné du conteneur du banc (binaire `tbench`, \
-             ESCAPE_SANDBOX=container, Linux) ; backend ici : {}",
+             CODEHARNESS_SANDBOX=container, Linux) ; backend ici : {}",
             sandbox::backend().unwrap_or("aucun")
         ));
         return false;
@@ -924,7 +925,7 @@ fn bench_container_or_skip() -> bool {
 }
 
 /// Set in the child of the fail-closed test, run alone with a launcher that cannot confine.
-const BROKEN_LAUNCHER_CHILD: &str = "ESCAPE_TEST_BROKEN_LAUNCHER";
+const BROKEN_LAUNCHER_CHILD: &str = "CODEHARNESS_TEST_BROKEN_LAUNCHER";
 
 /// What the reviewer's cell tries on the task, by relative and absolute path, in
 /// its process and in a child: printed as `name=errno` lines.
@@ -1044,7 +1045,7 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
                 "--nocapture",
             ])
             .env(BROKEN_LAUNCHER_CHILD, "1")
-            .env("ESCAPE_SANDBOX_LAUNCHER", "/bin/false")
+            .env("CODEHARNESS_SANDBOX_LAUNCHER", "/bin/false")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1094,7 +1095,7 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
 }
 
 /// Set in the child of the credential test, run alone with fake Claude credentials.
-const CREDENTIALS_CHILD: &str = "ESCAPE_TEST_CLAUDE_CREDENTIALS";
+const CREDENTIALS_CHILD: &str = "CODEHARNESS_TEST_CLAUDE_CREDENTIALS";
 
 /// What a review cell sees of the Claude credentials: their names and how many values
 /// carry the fake marker.

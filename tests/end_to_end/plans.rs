@@ -2,9 +2,9 @@
 //! carried on across a stop of the harness in the middle, without a duplicate.
 use crate::support::Collect;
 use crate::workers::{answer, coordinator, eventually, kinds, setup, tool, write, Gate, Workers};
-use escape_harness::engine::ScriptedEngine;
-use escape_harness::harness::{replay_plans, NodeState, WorkerSource, WorkerState};
-use escape_harness::{Harness, HarnessConfig};
+use codeharness::engine::ScriptedEngine;
+use codeharness::harness::{replay_plans, NodeState, WorkerSource, WorkerState};
+use codeharness::{Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -411,7 +411,7 @@ fn a_paused_plan_keeps_ready_steps_on_hold_across_reopen() {
 }
 
 fn automatic_flags(config: &mut HarnessConfig, extra: &str) {
-    config.flags = escape_harness::flags::Flags::load(
+    config.flags = codeharness::flags::Flags::load(
         &config.data_dir,
         Some(&format!("plan.auto-advance,{extra}")),
         &[],
@@ -713,7 +713,7 @@ fn automatic_plan_keeps_the_first_accepted_checkpoint_after_pause_and_new_worker
     crate::support::git(&at.repo, &["gc", "--prune=now"]);
     assert_eq!(
         task.worktree
-            .commit_of(&format!("refs/escape/plans/plan-frozen/{first}"))
+            .commit_of(&format!("refs/codeharness/plans/plan-frozen/{first}"))
             .unwrap(),
         first
     );
@@ -812,8 +812,8 @@ fn automatic_plan_rejects_a_stale_result_and_an_unresolved_launch_intent() {
 
 #[test]
 fn automatic_plan_holds_after_permission_change_and_incomplete_budget() {
-    use escape_harness::harness::Budget;
-    use escape_harness::permissions::PermissionMode;
+    use codeharness::harness::Budget;
+    use codeharness::permissions::PermissionMode;
 
     let Some(at) = crate::workers::setup_with(|config| {
         automatic_flags(config, "orchestration.pool");
@@ -870,9 +870,9 @@ fn automatic_plan_holds_after_permission_change_and_incomplete_budget() {
 
 #[test]
 fn automatic_plan_holds_a_local_budget_after_a_failed_partially_measured_turn() {
-    use escape_harness::engine::{Engine, EngineError, EngineStep, ToolResult};
-    use escape_harness::harness::Budget;
-    use escape_harness::usage::TokenUsage;
+    use codeharness::engine::{Engine, EngineError, EngineStep, ToolResult};
+    use codeharness::harness::Budget;
+    use codeharness::usage::TokenUsage;
 
     struct FailsAfterUsage(bool);
     impl Engine for FailsAfterUsage {
@@ -946,7 +946,7 @@ fn automatic_plan_holds_a_local_budget_after_a_failed_partially_measured_turn() 
 
 #[test]
 fn automatic_plan_holds_when_a_local_budget_is_added_after_unmeasured_usage() {
-    use escape_harness::harness::Budget;
+    use codeharness::harness::Budget;
 
     let Some(at) = crate::workers::setup_with(|config| automatic_flags(config, "")) else {
         return;
@@ -1021,7 +1021,7 @@ fn initial_revision_worker(
     at: &crate::workers::Setup,
     id: &str,
     extra: usize,
-) -> escape_harness::Task {
+) -> codeharness::Task {
     let mut task = coordinator(at, id);
     let mut nodes = vec![json!({"id":"a", "title":"a", "prompt":write("one.txt", "one\n")})];
     for index in 0..extra {
@@ -1058,8 +1058,8 @@ fn revision_of(at: &crate::workers::Setup, id: &str) -> Value {
     }})
 }
 
-fn allow_revision(card: &escape_harness::permissions::Card, at: &crate::workers::Setup) {
-    use escape_harness::permissions::{Answer, Decision, Scope};
+fn allow_revision(card: &codeharness::permissions::Card, at: &crate::workers::Setup) {
+    use codeharness::permissions::{Answer, Decision, Scope};
     assert!(!card.groupable);
     at.gate.answer(
         &card.id,
@@ -1152,7 +1152,7 @@ fn plan_revision_asks_in_auto_mode_and_reopens_a_durable_approval_exactly_once()
 
 #[test]
 fn durable_revision_returns_before_the_answer_and_reopens_without_a_model_turn() {
-    use escape_harness::permissions::{Decision, Scope};
+    use codeharness::permissions::{Decision, Scope};
     let Some(at) = crate::workers::setup_with(|config| automatic_flags(config, "plan.revision"))
     else {
         return;
@@ -1187,7 +1187,7 @@ fn durable_revision_returns_before_the_answer_and_reopens_without_a_model_turn()
         .unwrap()
         .pop()
         .unwrap();
-    let approved = escape_harness::permissions::Answer {
+    let approved = codeharness::permissions::Answer {
         decision: Decision::Allow,
         scope: Scope::Task,
     };
@@ -1266,7 +1266,7 @@ fn plan_revision_rejects_stale_evidence_and_an_existing_node_without_approval() 
 
 #[test]
 fn plan_revision_holds_a_human_decision_when_the_shared_budget_changes() {
-    use escape_harness::harness::Budget;
+    use codeharness::harness::Budget;
     let Some(at) = crate::workers::setup_with(|config| {
         automatic_flags(config, "plan.revision,orchestration.pool");
     }) else {

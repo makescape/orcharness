@@ -8,9 +8,9 @@ import { appendFile, readFile } from 'node:fs/promises'
 
 type Engine = 'codex' | 'claude' | 'opencode'
 const engines: Record<Engine, { name: string, source: string, constant: string }> = {
-  codex: { name: 'Codex', source: 'crates/escape-engine-codex/src/release.rs', constant: 'CODEX_VERSION' },
-  claude: { name: 'Claude Code', source: 'crates/escape-engine-claude/src/lib.rs', constant: 'CLAUDE_VERSION' },
-  opencode: { name: 'OpenCode', source: 'crates/escape-engine-acp/src/opencode.rs', constant: 'OPENCODE_VERSION' },
+  codex: { name: 'Codex', source: 'crates/codeharness-engine-codex/src/release.rs', constant: 'CODEX_VERSION' },
+  claude: { name: 'Claude Code', source: 'crates/codeharness-engine-claude/src/lib.rs', constant: 'CLAUDE_VERSION' },
+  opencode: { name: 'OpenCode', source: 'crates/codeharness-engine-acp/src/opencode.rs', constant: 'OPENCODE_VERSION' },
 }
 const semver = /^(\d+)\.(\d+)\.(\d+)$/
 const [command, engine, candidate = ''] = process.argv.slice(2) as [string, Engine, string?]
@@ -34,7 +34,7 @@ function compare(a: string, b: string): number {
 }
 
 async function get(url: string, accept: string, maxBytes = 1024 * 1024): Promise<string> {
-  const headers: Record<string, string> = { 'User-Agent': 'escape-contract-drift', Accept: accept }
+  const headers: Record<string, string> = { 'User-Agent': 'codeharness-contract-drift', Accept: accept }
   const token = process.env.GITHUB_TOKEN
   if (token && url.startsWith('https://api.github.com/')) headers.Authorization = `Bearer ${token}`
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) })
@@ -71,7 +71,7 @@ async function releaseToTest(): Promise<Latest> {
     case 'opencode':
       return github('anomalyco/opencode', /^v(\d+\.\d+\.\d+)$/, 'v', `opencode-darwin-${arm ? 'arm64' : 'x64'}.zip`)
     case 'claude': {
-      // The channel the official installer and escape-host's maintenance read; the
+      // The channel the official installer and codeharness-host's maintenance read; the
       // installer verifies its own checksums. The date comes from the npm registry.
       const version = candidate || (await get('https://downloads.claude.ai/claude-code-releases/latest', 'text/plain')).trim()
       if (!semver.test(version)) throw new Error(`Claude Code latest channel: unexpected '${version.slice(0, 40)}'`)
@@ -132,7 +132,7 @@ if (command === 'resolve') {
       ? 'À jour : la dernière version publiée est la version épinglée, contrat non relancé.'
       : `Non relancé : la version épinglée ${pin} est plus récente que la dernière publiée.`
   } else if (env('INSTALL') !== 'success') verdict = `**Échec** : ${name} ${last} n’a pas pu être installé (voir l’étape d’installation) : son paquet ou sa commande ont changé.`
-  else if (env('CONTRACT') === 'success') verdict = `**Réussi** : ${name} ${last} passe le contrat, aucun test sauté (ESCAPE_CONTRACT_REQUIRED=1).`
+  else if (env('CONTRACT') === 'success') verdict = `**Réussi** : ${name} ${last} passe le contrat, aucun test sauté (CODEHARNESS_CONTRACT_REQUIRED=1).`
   else if (env('CONTRACT') === 'failure') {
     verdict = failed.length
       ? `**Échec** : ${failed.length} test(s) de contrat échouent contre ${name} ${last}.`

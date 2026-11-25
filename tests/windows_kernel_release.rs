@@ -1,7 +1,7 @@
 //! A closed kernel leaves no AppContainer profile. Alone in its test binary:
 //! it watches a directory that every other kernel of the machine writes to.
 #![cfg(windows)]
-use escape_harness::kernel::{self, KernelConfig, KernelSupervisor};
+use codeharness::kernel::{self, KernelConfig, KernelSupervisor};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,7 +14,7 @@ fn profiles() -> HashSet<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("escape.kernel."))
+                .is_some_and(|name| name.to_string_lossy().starts_with("codeharness.kernel."))
         })
         .collect()
 }
@@ -27,7 +27,7 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
     };
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let data = tempfile::Builder::new()
-        .prefix("escape-test-")
+        .prefix("codeharness-test-")
         .tempdir_in(format!(r"{drive}\"))
         .unwrap();
     let worktree = data.path().join("worktrees").join("t");

@@ -1,7 +1,7 @@
 use crate::workers::{answer, eventually, kinds, setup_with, tool};
-use escape_harness::engine::{EngineStep, ScriptedEngine};
-use escape_harness::harness::{Identity, WorkerSource, WorkerState};
-use escape_harness::permissions::{Answer, Decision, PermissionMode, RequestKind, Scope};
+use codeharness::engine::{EngineStep, ScriptedEngine};
+use codeharness::harness::{Identity, WorkerSource, WorkerState};
+use codeharness::permissions::{Answer, Decision, PermissionMode, RequestKind, Scope};
 use serde_json::json;
 use std::path::Path;
 
@@ -10,17 +10,14 @@ const INSTRUCTIONS: &str = "Describe the mission and ask the implementation agen
 #[test]
 fn a_system_cannot_bind_machine_variables_to_an_mcp_server() {
     let Some(at) = setup_with(|config| {
-        config.flags = escape_harness::flags::Flags::load(
-            &config.data_dir,
-            Some("orchestration.systems"),
-            &[],
-        )
-        .unwrap();
+        config.flags =
+            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.systems"), &[])
+                .unwrap();
     }) else {
         return;
     };
     let package_dir = tempfile::tempdir().unwrap();
-    let package = escape_platform::canonicalize(package_dir.path()).unwrap();
+    let package = codeharness_platform::canonicalize(package_dir.path()).unwrap();
     std::fs::write(
         package.join("system.json"),
         json!({
@@ -64,7 +61,7 @@ fn a_system_cannot_bind_machine_variables_to_an_mcp_server() {
 #[test]
 fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     let Some(at) = setup_with(|config| {
-        config.flags = escape_harness::flags::Flags::load(
+        config.flags = codeharness::flags::Flags::load(
             &config.data_dir,
             Some("orchestration.systems,orchestration.mail"),
             &[],
@@ -256,7 +253,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
 
 struct TestAgents;
 
-impl escape_harness::harness::AgentSource for TestAgents {
+impl codeharness::harness::AgentSource for TestAgents {
     fn home_engine(&self) -> &str {
         "scripted"
     }
@@ -267,7 +264,7 @@ impl escape_harness::harness::AgentSource for TestAgents {
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn escape_harness::engine::Engine>, String> {
+    ) -> Result<Box<dyn codeharness::engine::Engine>, String> {
         Ok(Box::new(ScriptedEngine::new(vec![])))
     }
 }
@@ -275,7 +272,7 @@ impl escape_harness::harness::AgentSource for TestAgents {
 #[test]
 fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() {
     let Some(at) = setup_with(|config| {
-        config.flags = escape_harness::flags::Flags::load(
+        config.flags = codeharness::flags::Flags::load(
             &config.data_dir,
             Some("orchestration.systems,orchestration.mail"),
             &[],

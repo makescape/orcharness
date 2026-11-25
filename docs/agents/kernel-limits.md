@@ -13,8 +13,8 @@ each task, worker and sub-agent (`delegate` uses its task kernel's configuration
   This differs from wall time (`exec_timeout`, 60 s): it stops a cell using multiple cores (a `Pool`, two subprocesses)
   earlier, whereas wall time would let it burn the machine until the end.
 
-Sole owner: `limits/` in `escape-kernel` (`KernelLimits`, `Watch`, one `Meter` per platform). `escape-core` only resolves
-the values (`Harness::kernel_limits`) and journals them; the Windows job remains in `escape-sandbox` (`appcontainer/usage.rs`),
+Sole owner: `limits/` in `codeharness-kernel` (`KernelLimits`, `Watch`, one `Meter` per platform). `codeharness-core` only resolves
+the values (`Harness::kernel_limits`) and journals them; the Windows job remains in `codeharness-sandbox` (`appcontainer/usage.rs`),
 which creates it.
 
 ### Defaults and configuration
@@ -22,14 +22,14 @@ which creates it.
 - Memory: half the machine's RAM, at least 2 GiB and at most 32 GiB (4 GiB if the system reports nothing;
   `default_memory`). On the measurement machine (48 GiB), 24 GiB.
 - Cell CPU: 4 × `exec_timeout`, or 240 s for 60 s (four cores busy for the entire timeout).
-- In a container made for the run (`ESCAPE_SANDBOX=container`, Terminal-Bench bench): no default limit, the container
+- In a container made for the run (`CODEHARNESS_SANDBOX=container`, Terminal-Bench bench): no default limit, the container
   holds the run's resources and the bench does not change. An explicitly supplied value still applies there.
 - Configuration: `HarnessConfig::kernel_memory` and `cell_cpu` (`Cap::Default`, `Cap::Off`, `Cap::Set`); CLI
   `--kernel-memory <Mio|off>` and `--cell-cpu <s|off>`. The app uses the defaults (no on-screen setting yet).
 
 Verified under the default limits: a pandas cell (100,000-row DataFrame, `groupby`) passes, with pandas 2.3.3, numpy 2.0.2
 and matplotlib 3.9.4 importable, in 0.66 s (macOS, test `an_ordinary_cell_passes_under_the_default_caps` run with
-`ESCAPE_PYTHON` pointing to a venv containing them).
+`CODEHARNESS_PYTHON` pointing to a venv containing them).
 
 ### How each platform enforces the limit
 
@@ -49,16 +49,16 @@ and matplotlib 3.9.4 importable, in 0.66 s (macOS, test `an_ordinary_cell_passes
   the group (`killpg`) above the limit. Measured overshoot before stopping: 285 to 400 MiB above a 256 MiB limit for a
   cell writing 16 MiB at a time as fast as it can (≈ 10 GiB/s); at 100 ms intervals, it was 1.3 GiB.
 - **Linux: cgroup v2 when delegated, otherwise monitoring, with the reason in the journal.** The cgroup is created next
-  to the harness's (`<parent>/escape-kernel-<pid>-<n>`, the parent must belong to the user and distribute the `memory`
+  to the harness's (`<parent>/codeharness-kernel-<pid>-<n>`, the parent must belong to the user and distribute the `memory`
   controller, as does systemd's `user@<uid>.service` subtree), and the kernel enters it before its first instruction (`0`
   written to `cgroup.procs` in `pre_exec`). If it cannot enter, it is relaunched without a cgroup. Groups left behind by
-  a dead escape are removed on the next creation. `RLIMIT_AS` was not used as a fallback: it limits each process, not
+  a dead codeharness are removed on the next creation. `RLIMIT_AS` was not used as a fallback: it limits each process, not
   the tree, and address space, not memory (glibc arenas, OpenBLAS threads). In unprivileged Docker, `/sys/fs/cgroup` is
   read-only: `heldBy: watch` and the note "cgroup v2: the memory controller is not delegated to /sys/fs/cgroup: limits
   enforced by sampling" (measured).
-- **Windows: the existing job**, named by the host (`Local\escape-kernel-<pid>-<n>`, refused if it already exists) so
+- **Windows: the existing job**, named by the host (`Local\codeharness-kernel-<pid>-<n>`, refused if it already exists) so
   the host can open it and read its accounting. The name and limit are passed to the launcher through
-  `ESCAPE_LAUNCH_JOB_NAME` and `ESCAPE_LAUNCH_JOB_MEMORY`, which it removes from the child's environment; an unreadable
+  `CODEHARNESS_LAUNCH_JOB_NAME` and `CODEHARNESS_LAUNCH_JOB_MEMORY`, which it removes from the child's environment; an unreadable
   limit makes launch fail. The job holds *committed* memory, not resident memory. While the host keeps the job open, the
   launcher's death is no longer enough to close it: `kill` terminates the job (`TerminateJobObject`) before killing the
   launcher.
@@ -70,7 +70,7 @@ and matplotlib 3.9.4 importable, in 0.66 s (macOS, test `an_ordinary_cell_passes
 
 `kernel.result` carries `status` `memory_limit` or `cpu_limit` and `limit` (`{"kind": "memory", "limitBytes", "usedBytes"}`
 or `{"kind": "cpu", "limitMs", "usedMs"}`); the model receives the same result, with an actionable `error` in English
-(without "escape" or "sandbox" in the sentence; example numbers):
+(without "codeharness" or "sandbox" in the sentence; example numbers):
 
 - memory, kernel stopped: "Memory limit reached: the kernel and the processes it started held 612 MiB, over the 256 MiB
 they may hold together, so the kernel was stopped. Variables and imports of earlier cells are gone. Use less memory at
@@ -111,7 +111,7 @@ remounted writable by root before handing control back; `heldBy: cgroup`, no gro
   in 25 ms; a process that leaves the group (`setsid`, macOS) escapes accounting just as it already escapes `killpg`.
 - CPU time of a process that dies without being waited for by another kernel process is lost from accounting (macOS,
   Linux without delegation).
-- Not verified on Windows: only `cargo clippy --target x86_64-pc-windows-msvc` for `escape-sandbox`, `escape-kernel` and
-  `escape-platform` ran (the rest of the workspace does not compile for Windows from macOS). The Windows memory message
+- Not verified on Windows: only `cargo clippy --target x86_64-pc-windows-msvc` for `codeharness-sandbox`, `codeharness-kernel` and
+  `codeharness-platform` ran (the rest of the workspace does not compile for Windows from macOS). The Windows memory message
   assumes Python raises `MemoryError` when a job commit fails.
 - No CPU rate limit (share of the machine): neither `cpu.max` nor `JOB_OBJECT_CPU_RATE_CONTROL`. No setting in the app.

@@ -1,0 +1,476 @@
+//! Admission shared by every host of one canonical machine directory.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+pub(crate) const CLOSED: &str =
+    "réinitialisation en cours : attends sa fin puis redémarre codeharness";
+pub(crate) const UPDATING: &str = "mise à jour en cours : admission momentanément suspendue";
+static MACHINES: LazyLock<Mutex<HashMap<PathBuf, Weak<Machine>>>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    updating: bool,
+    deferred: HashMap<String, Box<dyn FnOnce() + Send>>,
+    reset_active: bool,
+    calls: usize,
+    stop: bool,
+    jobs: Vec<(String, JoinHandle<()>)>,
+    harnesses: Vec<Weak<codeharness_core::Harness>>,
+    approvers: Vec<Weak<crate::approver::UiApprover>>,
+    clients: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Machine {
+    state: Mutex<State>,
+    wake: Condvar,
+    pub(crate) sessions: crate::workers::Sessions,
+    process_lock: Mutex<Option<std::fs::File>>,
+}
+
+pub(crate) struct Work(Arc<Machine>);
+/// Held by a connection and every call it spawned, including after disconnect.
+pub(crate) struct Client(Arc<Machine>);
+
+pub(crate) struct Reservation {
+    machine: Arc<Machine>,
+    keep_closed: bool,
+}
+
+/// Holds ordinary admissions while a desktop update checks and replaces the app.
+pub struct UpdateReservation(Arc<Machine>);
+
+pub(crate) fn machine(path: &Path) -> Arc<Machine> {
+    let canonical = codeharness_platform::canonicalize(path)
+        .or_else(|_| super::fs::original(path).map_err(std::io::Error::other))
+        .unwrap_or_else(|_| path.to_owned());
+    let path = canonical.as_path();
+    let mut machines = MACHINES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(machine) = machines.get(path).and_then(Weak::upgrade) {
+        return machine;
+    }
+    let machine = Arc::new(Machine::default());
+    machines.insert(path.to_owned(), Arc::downgrade(&machine));
+    machine
+}
+
+impl Machine {
+    pub(crate) fn client(self: &Arc<Self>) -> Result<Client, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.reset_active {
+            return Err(CLOSED.into());
+        }
+        state.clients += 1;
+        Ok(Client(Arc::clone(self)))
+    }
+
+    fn refuse_clients(&self, state: &State, caller: Option<&Client>) -> Result<(), String> {
+        let initiating =
+            usize::from(caller.is_some_and(|client| std::ptr::eq(self, client.0.as_ref())));
+        let others = state.clients.saturating_sub(initiating)
+            + state
+                .harnesses
+                .iter()
+                .filter(|host| host.strong_count() > 0)
+                .count()
+                .saturating_sub(1);
+        if others > 0 {
+            return Err(format!("réinitialisation refusée : {others} autre(s) client(s) connecté(s) ; ferme les autres fenêtres et processus puis réessaie"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_reset(
+        self: &Arc<Self>,
+        caller: Option<&Client>,
+    ) -> Result<Reservation, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed || state.updating {
+            return Err(
+                "une réinitialisation est déjà en cours : attends puis redémarre codeharness"
+                    .into(),
+            );
+        }
+        self.refuse_clients(&state, caller)?;
+        state.closed = true;
+        state.reset_active = true;
+        Ok(Reservation {
+            machine: Arc::clone(self),
+            keep_closed: false,
+        })
+    }
+
+    pub(crate) fn has_hosts(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .harnesses
+            .iter()
+            .any(|host| host.strong_count() > 0)
+    }
+    /// Another process cannot be joined here: record host lifetimes so reset
+    /// refuses rather than moving data beneath a live external writer.
+    pub(crate) fn attach(&self, data: &Path) -> Result<(), String> {
+        let mut held = self.process_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if held.is_none() {
+            let path =
+                super::fs::sibling(data, &format!(".reset-host-{}.lock", std::process::id()));
+            let file = codeharness_platform::private_file(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true),
+            )
+            .open(path);
+            // A parent that cannot be written: the host opens all the same, without
+            // the lock, and a reset is refused (`attached`).
+            let file = match file {
+                Ok(file) => file,
+                Err(error) => {
+                    eprintln!(
+                        "[codeharness] verrou d’hôte non créé, réinitialisation indisponible : {error}"
+                    );
+                    return Ok(());
+                }
+            };
+            file.try_lock().map_err(|e| e.to_string())?;
+            *held = Some(file);
+        }
+        Ok(())
+    }
+
+    /// This process holds its host lock: a reset can tell it apart from others.
+    pub(crate) fn attached(&self) -> bool {
+        self.process_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+    pub(crate) fn register(
+        &self,
+        harness: &Arc<codeharness_core::Harness>,
+        approver: &Arc<crate::approver::UiApprover>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.harnesses.push(Arc::downgrade(harness));
+        state.approvers.push(Arc::downgrade(approver));
+    }
+
+    pub(crate) fn deny(&self, id: &str) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for approver in state.approvers.iter().filter_map(Weak::upgrade) {
+            approver.deny_task(id, "factory reset of this machine");
+        }
+    }
+
+    pub(crate) fn track_stop(&self, name: String, thread: JoinHandle<()>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .jobs
+            .push((name, thread));
+    }
+
+    pub(crate) fn close_journals(&self) -> Result<(), String> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for harness in state.harnesses.iter().filter_map(Weak::upgrade) {
+            harness.journal().close().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    pub(crate) fn enter(self: &Arc<Self>) -> Result<Work, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.updating {
+            return Err(UPDATING.into());
+        }
+        if state.closed {
+            return Err(CLOSED.into());
+        }
+        state.calls += 1;
+        Ok(Work(Arc::clone(self)))
+    }
+
+    pub(crate) fn reserve(self: &Arc<Self>) -> Result<Reservation, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed || state.updating {
+            return Err(
+                "une réinitialisation est déjà en cours : attends puis redémarre codeharness"
+                    .into(),
+            );
+        }
+        state.closed = true;
+        state.reset_active = true;
+        Ok(Reservation {
+            machine: Arc::clone(self),
+            keep_closed: false,
+        })
+    }
+
+    pub(crate) fn reserve_update(self: &Arc<Self>) -> Result<UpdateReservation, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed || state.updating || state.calls > 0 {
+            return Err("des opérations sont encore en cours : réessaie la mise à jour".into());
+        }
+        if state
+            .jobs
+            .iter()
+            .any(|(name, job)| name == "python-env" && !job.is_finished())
+        {
+            return Err("l’environnement Python se prépare : la mise à jour attend sa fin".into());
+        }
+        state.updating = true;
+        Ok(UpdateReservation(Arc::clone(self)))
+    }
+
+    /// Stores one wakeup per key while reserved; otherwise the caller must retry now.
+    pub(crate) fn defer_update(&self, key: String, wake: impl FnOnce() + Send + 'static) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.updating {
+            return false;
+        }
+        state.deferred.insert(key, Box::new(wake));
+        true
+    }
+
+    /// The sibling operation lock already excludes concurrent reset attempts.
+    /// A failed journal close/phase write or quarantine/purge can continue without
+    /// reopening journals or admitting ordinary work.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).closed
+    }
+
+    pub(crate) fn continue_closed(
+        self: &Arc<Self>,
+        caller: Option<&Client>,
+    ) -> Result<Reservation, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.refuse_clients(&state, caller)?;
+        if !state.closed || state.reset_active || state.calls > 0 || !state.jobs.is_empty() {
+            return Err("reprise de réinitialisation refusée : redémarre codeharness".into());
+        }
+        state.reset_active = true;
+        Ok(Reservation {
+            machine: Arc::clone(self),
+            keep_closed: true,
+        })
+    }
+
+    pub(crate) fn drain(&self, deadline: Instant) -> Result<(), String> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (state, _) = self
+            .wake
+            .wait_timeout_while(
+                state,
+                deadline.saturating_duration_since(Instant::now()),
+                |s| s.calls > 0,
+            )
+            .unwrap_or_else(|p| p.into_inner());
+        if state.calls > 0 {
+            return Err(format!(
+                "réinitialisation abandonnée : {} appels n’ont pas fini ; réessaie",
+                state.calls
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers before releasing admission: reset cannot miss a newly spawned job.
+    pub(crate) fn spawn(
+        self: &Arc<Self>,
+        name: &str,
+        run: impl FnOnce(Arc<Self>) + Send + 'static,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.updating {
+            return Err(UPDATING.into());
+        }
+        if state.closed {
+            return Err(CLOSED.into());
+        }
+        let machine = Arc::clone(self);
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || run(machine))
+            .map_err(|e| format!("{name} non démarré : {e}"))?;
+        state.jobs.push((name.into(), thread));
+        Ok(())
+    }
+
+    /// Interruptible sleep, also used by the schedules and catalog runners.
+    pub(crate) fn wait(&self, duration: Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (state, _) = self
+            .wake
+            .wait_timeout_while(state, duration, |s| !s.stop)
+            .unwrap_or_else(|p| p.into_inner());
+        state.stop
+    }
+
+    pub(crate) fn stop(&self) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).stop = true;
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn join(&self, deadline: Instant) -> Result<(), String> {
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut panicked = Vec::new();
+            let mut index = 0;
+            while index < state.jobs.len() {
+                if state.jobs[index].1.is_finished() {
+                    let (name, thread) = state.jobs.swap_remove(index);
+                    if thread.join().is_err() {
+                        panicked.push(name);
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            if !panicked.is_empty() {
+                return Err(format!("tâches de fond en échec : {}", panicked.join(", ")));
+            }
+            if state.jobs.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "réinitialisation abandonnée : tâches non arrêtées : {} ; réessaie",
+                    state
+                        .jobs
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Reservation {
+    pub(crate) fn keep_closed(&mut self) {
+        self.keep_closed = true;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut state = self.machine.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.reset_active = false;
+        if !self.keep_closed {
+            state.closed = false;
+        }
+        self.machine.wake.notify_all();
+    }
+}
+
+impl Drop for UpdateReservation {
+    fn drop(&mut self) {
+        let deferred = {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.updating = false;
+            std::mem::take(&mut state.deferred)
+        };
+        for wake in deferred.into_values() {
+            wake();
+        }
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap_or_else(|p| p.into_inner()).calls -= 1;
+        self.0.wake.notify_all();
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clients -= 1;
+        self.0.wake.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn update_reservation_refuses_active_calls_and_replays_deferred_wake_once() {
+        let machine = Arc::new(Machine::default());
+        let active = machine.enter().unwrap();
+        assert!(machine.reserve_update().is_err());
+        drop(active);
+        let reservation = machine.reserve_update().unwrap();
+        assert_eq!(machine.enter().err().as_deref(), Some(UPDATING));
+        assert!(machine.reserve().is_err());
+        let called = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let observed = Arc::clone(&called);
+            let can_enter = Arc::clone(&machine);
+            assert!(machine.defer_update("mail:a".into(), move || {
+                let _work = can_enter.enter().unwrap();
+                observed.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+        drop(reservation);
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert!(!machine.defer_update("mail:a".into(), || panic!("must retry synchronously")));
+    }
+
+    #[test]
+    fn update_reservation_refuses_background_jobs_until_released() {
+        let machine = Arc::new(Machine::default());
+        let reservation = machine.reserve_update().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let refused = machine.spawn("python-env", move |_| {
+            sent.send(()).unwrap();
+        });
+        assert_eq!(refused.err().as_deref(), Some(UPDATING));
+        assert!(received.try_recv().is_err());
+        drop(reservation);
+        let (sent, received) = std::sync::mpsc::channel();
+        machine
+            .spawn("python-env", move |_| {
+                sent.send(()).unwrap();
+            })
+            .unwrap();
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn update_reservation_waits_for_python_environment_preparation() {
+        let machine = Arc::new(Machine::default());
+        let (entered, running) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        machine
+            .spawn("python-env", move |_| {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+            })
+            .unwrap();
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(machine.reserve_update().err().unwrap().contains("Python"));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if machine.reserve_update().is_ok() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("finished Python preparation did not release the update");
+    }
+}

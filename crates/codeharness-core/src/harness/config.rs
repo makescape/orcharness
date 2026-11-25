@@ -1,0 +1,265 @@
+//! What the harness is opened with, what it reports, and how it fails.
+use crate::engine::EngineError;
+use crate::flags::Flags;
+use crate::permissions::Policy;
+use codeharness_git::GitError;
+use codeharness_kernel::{Cap, KernelError};
+use codeharness_store::journal::JournalError;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HarnessError {
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+    #[error(transparent)]
+    Git(#[from] GitError),
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+    #[error("la tâche {0} existe déjà")]
+    TaskExists(String),
+    #[error("{0}")]
+    Toolchain(String),
+    #[error("le moteur a dépassé {0} appels d'outil dans un tour")]
+    StepLimit(usize),
+    #[error("Le modèle a terminé sans envoyer sa réponse finale avec codeharness.say().")]
+    MissingFinalMessage,
+    #[error("budget épuisé : {0}")]
+    Budget(String),
+    #[error("{0}")]
+    InvalidBudget(String),
+    #[error("tour interrompu en file d'attente : aucune place libre pour le moteur {0}")]
+    Queued(String),
+    #[error("tour arrêté avant sa fin : {0}")]
+    Stopped(String),
+    #[error("--in-place ne sert que dans un conteneur dédié (CODEHARNESS_SANDBOX=container, binaire de banc compilé avec --features tbench) : ailleurs, la tâche changerait le dépôt sans revue")]
+    InPlace,
+    #[error("{0} est le worktree d'une session : ouvre son projet")]
+    TaskWorktree(std::path::PathBuf),
+    #[error("{0} : une session y a travaillé sur place, son dépôt git n'est pas repris")]
+    WorkedInPlace(std::path::PathBuf),
+    #[error("ce dossier contient {0}, le dépôt d'une session à worktree (même fermée ou archivée, tant qu'elle n'est pas supprimée) : une session sur place pourrait en réécrire le .git. Ouvre ce dépôt, ou un dossier qui ne le contient pas")]
+    HoldsTaskRepository(std::path::PathBuf),
+    #[error("tâche non rouverte : {0}")]
+    Reopen(String),
+    /// The project's folder, or the worktree of the task, deleted or moved
+    /// since the task began: said as such, never as git's « cannot change to ».
+    #[error("{} : la session ne peut plus continuer, ses messages restent lisibles", super::placement::missing(.0))]
+    FolderGone(std::path::PathBuf),
+    #[error("changements non appliqués : {0}")]
+    Apply(String),
+    #[error("plan : {0}")]
+    Plan(String),
+    #[error("messagerie : {0}")]
+    Mail(String),
+    #[error("objectif : {0}")]
+    Goal(String),
+    #[error("mail_place_timeout : aucune place du moteur {0} reprise avant le délai ; le tour est arrêté")]
+    MailPlaceTimeout(String),
+    #[error("publication refusée : {0}")]
+    Publish(String),
+    #[error("le tour {0} de cette tâche n'est pas fini (ou codeharness s'est arrêté pendant ce tour : rouvre la session d'abord) : rien n'est fait pendant un tour")]
+    TurnRunning(u32),
+    #[error("{0}")]
+    UnknownCheckpoint(String),
+    #[error("retour au checkpoint impossible : {0}")]
+    Restore(String),
+    #[error("fork impossible : {0}")]
+    Fork(String),
+    #[error("reprise sur le projet impossible : {0}")]
+    Rebase(String),
+    #[error(transparent)]
+    Rules(#[from] super::rules::RulesError),
+    #[error("confiance du projet : {0}")]
+    Trust(String),
+    #[error("serveurs MCP : {0}")]
+    Mcp(String),
+    #[error("système d’orchestration : {0}")]
+    System(String),
+    #[error("remarque de revue : {0}")]
+    ReviewRemark(String),
+    #[error("environnement Python du kernel : {0}")]
+    PythonEnv(String),
+    #[error(transparent)]
+    Transcript(#[from] codeharness_store::transcript::TranscriptError),
+    #[error("dossier de données : {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct HarnessConfig {
+    pub data_dir: PathBuf,
+    /// `None`: discovered with `kernel::find_python`.
+    pub python: Option<PathBuf>,
+    pub policy: Policy,
+    pub exec_timeout: Duration,
+    /// Memory of each kernel and its processes (DEV-ESC-87): by default half the
+    /// machine's, between 2 and 32 GiB ([`codeharness_kernel::KernelLimits::resolve`]).
+    pub kernel_memory: Cap<u64>,
+    /// CPU time of each cell, every process and core of its kernel: by default
+    /// four times `exec_timeout`.
+    pub cell_cpu: Cap<Duration>,
+    /// Tool requests allowed per turn; engine messages and events do not count.
+    pub max_tool_calls: usize,
+    /// Recorded with every task (`task.created`) so the journal says what ran.
+    pub flags: Flags,
+    /// Toolchain directories the kernel may read and run (see [`toolchain`]).
+    pub toolchains: Vec<PathBuf>,
+    /// MCP servers of every task, reached by the harness for `codeharness.mcp`.
+    pub mcp_servers: Vec<codeharness_mcp::ServerSpec>,
+    /// Roots of `https://` MCP servers: the system's, unless a test trusts its own.
+    pub mcp_tls: codeharness_mcp::Tls,
+    /// MCP servers declared in files (DEV-ESC-64): the user's `mcp.json` of the data
+    /// directory and a trusted project's `.mcp.json`, read for each task by
+    /// [`super::Harness::attach_mcp`]. Off for the CLI and the bench, which take `--mcp`.
+    pub declared_mcp: bool,
+    /// Where `${VAR}` of a declared server is read: the machine, unless a test fixes it.
+    pub mcp_variables: super::McpVariables,
+    /// The user's rules file, read for every task besides the project's
+    /// (`user_rules_path`); `None` reads only the project's, as the CLI and the bench do.
+    pub user_rules: Option<PathBuf>,
+    /// The user's skills folder, for every task besides the project's trusted skills
+    /// (`user_skills_path`); `None` loads only the project's, as the CLI and the bench do.
+    pub user_skills: Option<PathBuf>,
+    /// The user's agents folder (`user_agents_path`), besides the project's trusted agents
+    /// and those shipped with codeharness; `None` for the CLI and the bench, which cannot delegate.
+    pub user_agents: Option<PathBuf>,
+    /// The budget of each new task (DEV-ESC-32), journaled in its `budget.set`; empty
+    /// for none. A worker takes its coordinator's instead.
+    pub budget: super::Budget,
+    /// Turns that may run at once per engine (registry id, [`crate::engine::Engine::id`]);
+    /// an engine absent from it has no limit. Beyond, a turn waits in line.
+    pub max_agents: BTreeMap<String, usize>,
+    /// What codeharness's Python environment is made of and where its wheels come
+    /// from: the embedded lock from pypi.org, unless a test makes its own offline.
+    pub python_env: codeharness_kernel::python_env::Recipe<'static>,
+    /// Options of the command that opened the harness that `task.created` does not
+    /// otherwise say (the CLI's `--workers`, its API key's variable name, never a
+    /// value), journaled there as `runOptions` when not empty. Empty for the host.
+    pub run_options: serde_json::Map<String, serde_json::Value>,
+    /// The machine's vault, where the secret broker reads identities' credentials
+    /// (flag `secrets.broker`); `None`: every `codeharness.service` call is refused.
+    pub secret_store: Option<std::sync::Arc<dyn super::SecretStore>>,
+    pub web_fetch: Option<super::web::Fetch>,
+    pub web_search_fallback: Option<super::web::SearchFallback>,
+}
+
+impl HarnessError {
+    /// Why a turn failed, in `turn.failed`, when it is one codeharness decided.
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Budget(_) => Some("budget"),
+            Self::MissingFinalMessage => Some("missing_final_message"),
+            Self::Queued(_) | Self::Stopped(_) => Some("interrupted"),
+            _ => None,
+        }
+    }
+}
+
+/// Checks a toolchain directory before the kernel may read it: an existing
+/// directory, resolved, that is neither the home directory nor one of its
+/// parents (that would reopen everything the sandbox denies), nor holds the
+/// data directory, nor sits in a known secret store.
+pub fn toolchain(dir: &Path, data_dir: &Path) -> Result<PathBuf, String> {
+    let resolved = codeharness_platform::canonicalize(dir)
+        .map_err(|e| format!("chaîne d'outils {} : {e}", dir.display()))?;
+    if !resolved.is_dir() {
+        return Err(format!(
+            "chaîne d'outils {} : pas un dossier",
+            resolved.display()
+        ));
+    }
+    let home =
+        codeharness_platform::home_dir().and_then(|h| codeharness_platform::canonicalize(&h).ok());
+    let data =
+        codeharness_platform::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let too_wide = home.as_ref().is_some_and(|h| h.starts_with(&resolved))
+        || data.starts_with(&resolved)
+        || resolved.starts_with(&data)
+        || resolved.parent().is_none();
+    let secret = home.as_ref().is_some_and(|h| {
+        crate::taint::SECRET_STORES
+            .iter()
+            .any(|s| resolved.starts_with(h.join(s)))
+    });
+    if too_wide || secret {
+        return Err(format!(
+            "chaîne d'outils {} refusée : elle ouvrirait au kernel le dossier personnel, les données de codeharness ou un magasin de secrets",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+impl HarnessConfig {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            python: None,
+            policy: Policy::default(),
+            exec_timeout: Duration::from_secs(60),
+            kernel_memory: Cap::Default,
+            cell_cpu: Cap::Default,
+            max_tool_calls: 64,
+            flags: Flags::default(),
+            toolchains: Vec::new(),
+            mcp_servers: Vec::new(),
+            mcp_tls: codeharness_mcp::Tls::default(),
+            declared_mcp: false,
+            mcp_variables: super::McpVariables::default(),
+            user_rules: None,
+            user_skills: None,
+            user_agents: None,
+            budget: super::Budget::default(),
+            max_agents: BTreeMap::new(),
+            python_env: codeharness_kernel::python_env::Recipe::standard(),
+            run_options: serde_json::Map::new(),
+            secret_store: None,
+            web_fetch: None,
+            web_search_fallback: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessStatus {
+    pub python: Option<String>,
+    pub sandbox: Option<&'static str>,
+    pub data_dir: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toolchain;
+
+    #[test]
+    fn a_toolchain_never_opens_the_home_or_the_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let bin = dir.path().join("tools/bin");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(
+            toolchain(&bin, &data).unwrap(),
+            codeharness_platform::canonicalize(&bin).unwrap()
+        );
+        let home = codeharness_platform::home_dir().unwrap();
+        let parent = home.parent().unwrap().to_path_buf();
+        for refused in [
+            home,
+            parent,
+            "/".into(),
+            data.clone(),
+            dir.path().to_path_buf(),
+        ] {
+            let error = toolchain(&refused, &data).unwrap_err();
+            assert!(error.contains("refusée"), "{} : {error}", refused.display());
+        }
+        assert!(toolchain(&dir.path().join("absent"), &data).is_err());
+    }
+}

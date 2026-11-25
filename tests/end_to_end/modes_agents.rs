@@ -1,7 +1,7 @@
 use crate::support::{cell, harness, python, repo, tempdir, Collect};
-use escape_harness::engine::{EngineStep, ScriptedEngine, ToolResult};
-use escape_harness::permissions::{Decision, PermissionMode, StaticApprover};
-use escape_harness::{transcript, Harness};
+use codeharness::engine::{EngineStep, ScriptedEngine, ToolResult};
+use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
+use codeharness::{transcript, Harness};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -61,7 +61,7 @@ fn only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks() 
 
 #[test]
 fn plan_mode_cannot_change_the_worktree_whatever_the_cell_tries() {
-    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+    if python().is_none() || codeharness::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -74,7 +74,7 @@ fn plan_mode_cannot_change_the_worktree_whatever_the_cell_tries() {
     let path = task.worktree.path.join("written.txt");
     let cell_code = "import os\nprint(sorted(os.listdir('.'))[:1] != [])\n\
 try:\n    open('written.txt', 'w').write('x')\n    print('open-ok')\nexcept OSError:\n    print('open-refused')\n\
-try:\n    escape.write_file('written.txt', 'x')\n    print('host-ok')\nexcept Exception:\n    print('host-refused')";
+try:\n    codeharness.write_file('written.txt', 'x')\n    print('host-ok')\nexcept Exception:\n    print('host-refused')";
     cell(&harness, &mut task, cell_code);
     let printed = |harness: &Harness| -> String {
         let events = harness.journal().task_events("plan-1").unwrap();
@@ -112,18 +112,18 @@ struct AgentEngine {
     dead: bool,
 }
 
-impl escape_harness::engine::Engine for AgentEngine {
+impl codeharness::engine::Engine for AgentEngine {
     fn name(&self) -> &str {
         "agent"
     }
 
-    fn start_turn(&mut self, consigne: &str) -> Result<(), escape_harness::engine::EngineError> {
+    fn start_turn(&mut self, consigne: &str) -> Result<(), codeharness::engine::EngineError> {
         self.dead = consigne == "Meurs";
         Ok(())
     }
 
-    fn exited(&mut self) -> Option<escape_harness::engine::EngineExit> {
-        self.dead.then(|| escape_harness::engine::EngineExit {
+    fn exited(&mut self) -> Option<codeharness::engine::EngineExit> {
+        self.dead.then(|| codeharness::engine::EngineExit {
             signal: Some(9),
             reason: Some("fin de flux".into()),
             ..Default::default()
@@ -133,9 +133,9 @@ impl escape_harness::engine::Engine for AgentEngine {
     fn next(
         &mut self,
         last: Option<ToolResult>,
-    ) -> Result<EngineStep, escape_harness::engine::EngineError> {
+    ) -> Result<EngineStep, codeharness::engine::EngineError> {
         if self.dead {
-            return Err(escape_harness::engine::EngineError(
+            return Err(codeharness::engine::EngineError(
                 "agent arrêté : fin de flux".into(),
             ));
         }
@@ -164,14 +164,14 @@ impl escape_harness::engine::Engine for AgentEngine {
 
 struct Agents;
 
-impl escape_harness::harness::AgentSource for Agents {
+impl codeharness::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn escape_harness::engine::Engine>, String> {
+    ) -> Result<Box<dyn codeharness::engine::Engine>, String> {
         if engine != "codex" {
             return Err(format!("{engine} n'est pas connecté"));
         }
@@ -191,7 +191,7 @@ except OSError:\n    print('read-only', open('data.csv').readline())";
 
 #[test]
 fn sub_agents_run_in_parallel_read_only_and_report_their_failures() {
-    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+    if python().is_none() || codeharness::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -256,7 +256,7 @@ fn sub_agents_run_in_parallel_read_only_and_report_their_failures() {
 
 #[test]
 fn a_task_without_a_source_of_agents_refuses_delegate() {
-    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+    if python().is_none() || codeharness::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();

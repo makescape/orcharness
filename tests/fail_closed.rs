@@ -1,5 +1,5 @@
 //! A refused sandbox starts nothing: no engine process, no worktree, on every
-//! command that drives an engine. `ESCAPE_SANDBOX=none` refuses on every
+//! command that drives an engine. `CODEHARNESS_SANDBOX=none` refuses on every
 //! platform; the fake engines record any start.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,7 +70,7 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
         &["run", r, "hello"],
         &["run", r, "hello", "--in-place"],
         &["run", r, "hello", "--engine", "codex"],
-        &["run", r, "hello", "--engine", "escape-claude"],
+        &["run", r, "hello", "--engine", "codeharness-claude"],
         &["run", r, "hello", "--engine", "claude"],
         &["usecase", "secret"],
         &["usecase", "frontiere", "--engine", "codex"],
@@ -82,14 +82,14 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
         &["status"],
     ];
     for args in commands {
-        let output = Command::new(env!("CARGO_BIN_EXE_escape-harness"))
+        let output = Command::new(env!("CARGO_BIN_EXE_codeharness"))
             .args(*args)
             .arg("--yes")
             .arg("--data")
             .arg(&data)
-            .env("ESCAPE_SANDBOX", "none")
-            .env("ESCAPE_CODEX", &codex)
-            .env("ESCAPE_CLAUDE", &claude)
+            .env("CODEHARNESS_SANDBOX", "none")
+            .env("CODEHARNESS_CODEX", &codex)
+            .env("CODEHARNESS_CLAUDE", &claude)
             .env("NO_COLOR", "1")
             .output()
             .unwrap();
@@ -106,7 +106,10 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
             assert!(stdout.contains("aucun moteur lancé"), "{stdout}");
         } else {
             assert!(!output.status.success(), "{args:?} succeeded");
-            assert!(stderr.contains("ESCAPE_SANDBOX=none"), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("CODEHARNESS_SANDBOX=none"),
+                "{args:?}: {stderr}"
+            );
         }
     }
     assert!(!data.join("worktrees").exists(), "a worktree was created");

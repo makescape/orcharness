@@ -7,16 +7,16 @@ A second exception, granted on 21/11/2026: the goal loop, designed in [goal-loop
 
 ## Scope and ownership
 
-`escape-core/src/harness/runtime/` owns the task loop, around each engine's inference loop.
+`codeharness-core/src/harness/runtime/` owns the task loop, around each engine's inference loop.
 The kernel runs tools; it does not decide when the task ends or what history is sent to the provider. Claude keeps
 its inference loop in the official binary launched by the public SDK. Codex keeps its loop in the app-server.
 This is not a direct model API client like the harness described by MiaAI_lab.
 
 ```
-Console / CLI / escape-server
+Console / CLI / codeharness-server
              |
              v
- escape-core : context -> candidate -> declared tests -> review -> correction (0..2)
+ codeharness-core : context -> candidate -> declared tests -> review -> correction (0..2)
              |                                          |
              v                                          v
  Engine (Codex / Claude SDK)                    Independent auxiliary engine
@@ -55,25 +55,25 @@ CLI example, after building the bridge:
 ```sh
 bun --cwd apps/desktop run build:sdk
 cd harness
-cargo build --bin escape-harness
-ESCAPE_CLAUDE_SDK=/absolute/path/escape-claude-sdk target/debug/escape-harness run /path/to/project \
-  "Implement the requested change" --engine claude@escape --account cli --data /tmp/runtime-example \
+cargo build --bin codeharness
+CODEHARNESS_CLAUDE_SDK=/absolute/path/codeharness-claude-sdk target/debug/codeharness run /path/to/project \
+  "Implement the requested change" --engine claude@codeharness --account cli --data /tmp/runtime-example \
   --flag runtime.context=on --flag runtime.verify=on
 ```
 
 ## Explicit chat messages
 
 Set `kernel.explicit_messages` to `true` in the harness data directory's `flags.json` or launch with
-`ESCAPE_FLAGS=kernel.explicit_messages=on`. The flag is experimental and defaults to off.
+`CODEHARNESS_FLAGS=kernel.explicit_messages=on`. The flag is experimental and defaults to off.
 
-In Escape mode, `escape.say(text)` publishes progress from a Python cell. `escape.say(text, final=True)` stages
+In codeharness mode, `codeharness.say(text)` publishes progress from a Python cell. `codeharness.say(text, final=True)` stages
 the answer from a successful cell. The harness publishes the final answer after configured verification and the Git
 checkpoint. Provider assistant text is ignored, and Python output appears in the execution activity. If the engine
 ends without staging an answer, the harness requests it once and reports an error if it is still missing.
 
 ## Programmable review
 
-`ReviewConfig` in `escape-core` belongs to the caller, never the model. It is validated then journaled
+`ReviewConfig` in `codeharness-core` belongs to the caller, never the model. It is validated then journaled
 (`verification.configured`) and read for each candidate, including after reopening. Fields: `trigger` (`always`;
 `on_failure`, default; `manual`), `reviewer` (`inherit`, default; `engine` with engine/model/effort; `agent` with
 declared name), `instructions`, `checks`, `maxCells` (0..32, default 24: with 8, reviewers ran out before running the work) and `maxCorrections` (0..2, default 2). If
@@ -90,7 +90,7 @@ requires an explicit `request_review`, consumed once and kept across restart; co
 reviewed. A skipped review remains `unverified`, even if checks pass. A refused check remains `needs_human`.
 `maxCorrections: 0` allows a review without automatic correction.
 
-What the reviewer is asked is escape's own (`REVIEW_GUIDANCE`, `review_prompt` in `runtime/verification.rs`), the
+What the reviewer is asked is codeharness's own (`REVIEW_GUIDANCE`, `review_prompt` in `runtime/verification.rs`), the
 caller's `instructions` coming on top: check each explicit requirement of the objective one by one (output files,
 formats, paths, numbers, constraints) and run the commands or tests it names; and when a result rests on a choice the
 objective leaves open, decide which reading the objective and its materials support, say why and state exactly what
@@ -172,13 +172,13 @@ The user does not need a Bun installation or package resolution. Packages remain
 rules described in [claude-runtime-context.md](claude-runtime-context.md); this implementation does not constitute
 Anthropic's commercial approval.
 
-**Default transport since 12/11/2026.** In escape mode Claude goes through the bridge unless `claude.sdk` is turned
-off (`flags.json`, `ESCAPE_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `escape-harness flags set claude.sdk off`),
-which returns to `claude -p`. The decision aligns escape with T3 Code, Synara and OpenCode, which drive Claude Code
+**Default transport since 12/11/2026.** In codeharness mode Claude goes through the bridge unless `claude.sdk` is turned
+off (`flags.json`, `CODEHARNESS_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `codeharness flags set claude.sdk off`),
+which returns to `claude -p`. The decision aligns codeharness with T3 Code, Synara and OpenCode, which drive Claude Code
 through the same SDK; it is not a measured gain: on 12/11/2026 the two transports were indistinguishable on macOS
 (`BENCH.md`, 30/30 and 20/20 runs). Native and bypass sessions, the model catalogue and the account probe still use the
 CLI directly. A bridge that is missing or does not start is an error that names the places searched and the way back,
-never a silent return to `claude -p`: `escape-harness` run from a build tree needs `ESCAPE_CLAUDE_SDK`. Not yet run on
+never a silent return to `claude -p`: `codeharness` run from a build tree needs `CODEHARNESS_CLAUDE_SDK`. Not yet run on
 Windows, desktop Linux or an SSH machine; an SSH machine whose server predates the change keeps `claude -p`. Under the
 SDK no tool-call timeout is set on Claude Code's side (the CLI path passes one in `--mcp-config`): the kernel's cell
 timeout and the turn deadline, both in Rust, bound a call on either path.

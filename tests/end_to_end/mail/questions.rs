@@ -1,6 +1,6 @@
 //! Questions through the task loop, real engine places and a scripted worker host.
 use super::*;
-use escape_harness::harness::TurnControl;
+use codeharness::harness::TurnControl;
 use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -149,7 +149,8 @@ fn mail_question_answer_continues_with_the_answer_and_never_redelivers_it() {
     let Some((_dir, harness, inbox, mut task)) = setup() else {
         return;
     };
-    let secret = escape_core::engine_env::SecretValue::new("private-answer-value-123456".into());
+    let secret =
+        codeharness_core::engine_env::SecretValue::new("private-answer-value-123456".into());
     harness
         .add_known_secrets(&mut task, "ANSWER_KEY", [&secret])
         .unwrap();
@@ -250,7 +251,7 @@ fn mail_question_one_place_two_workers_and_coordinator_wait_never_deadlock() {
         .unwrap();
     harness.set_engine_limit("scripted", Some(1)).unwrap();
     // Start both while the coordinator holds the only place; wait must lend it.
-    let secret = escape_core::engine_env::SecretValue::new("Which format".into());
+    let secret = codeharness_core::engine_env::SecretValue::new("Which format".into());
     harness
         .add_known_secrets(
             inbox.tasks.lock().unwrap().get_mut("mail-c-w1").unwrap(),
@@ -516,7 +517,8 @@ fn mail_answer_taint_survives_a_crash_before_tool_output_and_acknowledgement() {
     let Some((dir, harness, inbox, mut task)) = setup() else {
         return;
     };
-    let secret = escape_core::engine_env::SecretValue::new("private-answer-value-123456".into());
+    let secret =
+        codeharness_core::engine_env::SecretValue::new("private-answer-value-123456".into());
     harness
         .add_known_secrets(&mut task, "ANSWER_KEY", [&secret])
         .unwrap();
@@ -568,7 +570,7 @@ fn mail_answer_taint_survives_a_crash_before_tool_output_and_acknowledgement() {
     .unwrap();
     let reopened = harness.reopen_task("mail-c-w1").unwrap();
     assert!(reopened.task.taint().iter().any(
-        |s| matches!(s, escape_core::taint::TaintSource::Coordinator { task } if task == "mail-c")
+        |s| matches!(s, codeharness_core::taint::TaintSource::Coordinator { task } if task == "mail-c")
     ));
     let events = harness.journal().task_events("mail-c-w1").unwrap();
     assert!(!events.iter().any(|e| e.kind == "tool.result"));
@@ -721,8 +723,8 @@ fn wait_question_recovery(crash: bool) {
     assert!(output.seq < read.seq);
     if crash {
         for recap in [
-            escape_harness::harness::recap(&events),
-            escape_harness::harness::restart_recap(&events),
+            codeharness::harness::recap(&events),
+            codeharness::harness::restart_recap(&events),
         ] {
             assert!(recap.contains("Which format 0?"), "{recap}");
             assert!(recap.contains("wait"), "{recap}");
@@ -736,8 +738,9 @@ fn wait_question_recovery(crash: bool) {
     assert!(answer(&harness, "mail-c-w1", "ask-0").contains("Still open after wait"));
     if crash {
         let worker_events = harness.journal().task_events("mail-c-w1").unwrap();
-        assert!(escape_harness::harness::restart_recap(&worker_events)
-            .contains("Still open after wait"));
+        assert!(
+            codeharness::harness::restart_recap(&worker_events).contains("Still open after wait")
+        );
     }
     inbox.close("mail-c-w1");
     harness.close_task(task).unwrap();

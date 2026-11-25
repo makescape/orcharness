@@ -13,8 +13,8 @@
     python3 -I -B tools/bench/decisive/decisive.py analyze <protocol.json> <campaign dir> [--out <prefix>]
 
 Standard library only, Python 3.9 (the macOS system interpreter). Reads Harbor trials the way
-tbench/report.py does (`<job>/<trial>/result.json`) and `escape-harness bench` tables through their
-```json escape-bench``` block. The decision rules are the ones in README.md; changing a number
+tbench/report.py does (`<job>/<trial>/result.json`) and `codeharness bench` tables through their
+```json codeharness-bench``` block. The decision rules are the ones in README.md; changing a number
 here or in protocol.json after the first model run invalidates the pre-registration.
 """
 
@@ -29,12 +29,12 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 RUNNERS = {"temoin", "wave", "harbor-claude-code", "wave-claude", "usecase"}
-# escape's review policy (`ReviewConfig.trigger`, crates/escape-core/src/harness/runtime/review.rs).
+# codeharness's review policy (`ReviewConfig.trigger`, crates/codeharness-core/src/harness/runtime/review.rs).
 REVIEW_TRIGGERS = ("always", "on_failure", "manual")
-# Runners that pass an arm's flags and review policy to tbench/escape_agent.py (wave.sh).
+# Runners that pass an arm's flags and review policy to tbench/codeharness_agent.py (wave.sh).
 AGENT_RUNNERS = {"wave", "wave-claude"}
 CORPORA = ("tbench", "modif")
-ESCAPE_ENGINES = ("codex@escape", "claude@escape")
+CODEHARNESS_ENGINES = ("codex@codeharness", "claude@codeharness")
 
 
 class ProtocolError(Exception):
@@ -53,8 +53,8 @@ def load_protocol(path: str | Path) -> dict:
 
 def protocol_problems(p: dict) -> list:
     problems = []
-    if p.get("format") != "escape-decisive/1":
-        problems.append("format is not escape-decisive/1")
+    if p.get("format") != "codeharness-decisive/1":
+        problems.append("format is not codeharness-decisive/1")
     claude = (p.get("models") or {}).get("claude") or {}
     # Repository rule (BENCH.md, 09/11/2026): Claude benchmarks use Opus at medium effort, except
     # Terminal-Bench, which runs Opus at max effort (owner's decision, 16/11/2026).
@@ -117,7 +117,7 @@ def protocol_problems(p: dict) -> list:
 
 
 def agent_option_problems(arm: dict) -> list:
-    """An arm's flags and review policy, as wave.sh hands them to escape_agent.py."""
+    """An arm's flags and review policy, as wave.sh hands them to codeharness_agent.py."""
     problems = []
     flags, review = arm.get("flags", []), arm.get("review")
     if not arm.get("blocked") and arm.get("workers") and not arm.get("worktree"):
@@ -215,7 +215,7 @@ def plan(p: dict, phase: str, unavailable: dict | None = None, *, codex_baseline
     for corpus in corpora:
         arms = [a for a in p["arms"] if corpus in a.get("corpora", [])]
         if codex_baseline:
-            arms = [a for a in arms if a["id"] in ("codex-natif", "codex-escape")]
+            arms = [a for a in arms if a["id"] in ("codex-natif", "codex-codeharness")]
         if workers_only:
             arms = [a for a in arms if a.get("worktree")]
         blocked += [(corpus, a["id"], a["blocked"]) for a in arms if not runnable(a)]
@@ -757,7 +757,7 @@ def component_decision(results: list, providers: list) -> str:
 # ---------------------------------------------------------------- engine versions
 
 
-VERSIONS_FORMAT = "escape-decisive-versions/1"
+VERSIONS_FORMAT = "codeharness-decisive-versions/1"
 
 
 def parse_versions(pairs: list) -> dict:
@@ -811,14 +811,14 @@ def versions(path: Path, values: dict, stamp: str) -> list:
 def bench_records(directory: Path) -> list:
     records = []
     for path in sorted(directory.glob("*.md")):
-        block = re.search(r"```json escape-bench\n(.*?)\n```", path.read_text(), re.S)
+        block = re.search(r"```json codeharness-bench\n(.*?)\n```", path.read_text(), re.S)
         if not block:
             continue
         try:
             record = json.loads(block.group(1))
         except ValueError:
             continue
-        if record.get("format") == "escape-bench/1":
+        if record.get("format") == "codeharness-bench/1":
             record["file"] = path.name
             records.append(record)
     return records
@@ -831,14 +831,14 @@ def guard(p: dict, campaign: Path) -> dict:
     verdict = "PASS" if runs else "NOT_RUN"
     for case in g["cases"] + [g["probe"]]:
         configured = g["probeEngines"] if case == g["probe"] else g["engines"]
-        required = set(configured.split(",")) & set(ESCAPE_ENGINES)
+        required = set(configured.split(",")) & set(CODEHARNESS_ENGINES)
         observed = {r["engine"] for r in runs if r["case"] == case}
         for engine in sorted(required | observed):
             mine = [r for r in runs if r["case"] == case and r["engine"] == engine]
             valid = [r for r in mine if r.get("invalid") is False and isinstance(r.get("passed"), bool)]
             passed = sum(1 for r in valid if r["passed"] is True)
             row = {"case": case, "engine": engine, "runs": len(mine), "valid": len(valid), "passed": passed,
-                   "role": "guard" if engine in ESCAPE_ENGINES else "information"}
+                   "role": "guard" if engine in CODEHARNESS_ENGINES else "information"}
             if row["role"] == "guard":
                 minimum = 1 if case == g["probe"] else g["minValidPerEngine"]
                 if passed < len(valid):
@@ -946,7 +946,7 @@ def coverage(p: dict, campaign: Path, cells: dict, corpora: list, arms: list) ->
 def analyze(p: dict, campaign: Path) -> dict:
     cells = collect(p, campaign)
     arms = arms_by_id(p)
-    out = {"format": "escape-decisive-analysis/1", "protocolVersion": p["version"], "arms": [], "trials": [], "unattributedAttempts": [], "H1": [], "H3": []}
+    out = {"format": "codeharness-decisive-analysis/1", "protocolVersion": p["version"], "arms": [], "trials": [], "unattributedAttempts": [], "H1": [], "H3": []}
     # A launcher or result anomaly must not disappear from accounting simply because
     # the task was outside this attempt's declared scope.
     seen_jobs = set()
@@ -1098,7 +1098,7 @@ def markdown(result: dict) -> str:
             lines.append(f"| {_table_text(attempt['corpus'])} | {_table_text(attempt['arm'])} | {attempt['rep']} | "
                          f"{_table_text(attempt['job'])} | {_table_text(attempt['task'])} | {_usd(attempt['usd'])} |")
     lines += ["", "## H1 non-inferiority and H2 cost", "",
-              "| Provider | Scope | Tasks (excluded) | Escape rate | Native rate | Δ [one-sided 95 % bounds] | H1 | Cost ratio [95 %] | H2 |",
+              "| Provider | Scope | Tasks (excluded) | codeharness rate | Native rate | Δ [one-sided 95 % bounds] | H1 | Cost ratio [95 %] | H2 |",
               "| --- | --- | ---: | ---: | ---: | --- | --- | --- | --- |"]
     for e in result["H1"]:
         if "effect" not in e:
@@ -1160,7 +1160,7 @@ def estimate(p: dict) -> str:
                         totals[1] += b
             else:
                 if corpus == "modif" and not arm.get("workers"):
-                    base = ref["claudeUsdPerTrialModif"]["natif" if arm["harness"] == "natif" else "escape"]
+                    base = ref["claudeUsdPerTrialModif"]["natif" if arm["harness"] == "natif" else "codeharness"]
                     factor = mult["claudeReviewOverContext"] if "runtime.verify=on" in arm.get("flags", []) else 1.0
                     usd = trials * base * factor
                     line = f"{head} x {base} $ (pnl proxy){' x ' + str(factor) if factor != 1 else ''} = {usd:.2f} $"

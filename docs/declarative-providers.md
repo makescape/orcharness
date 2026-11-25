@@ -2,12 +2,12 @@
 
 Experimental, off by default. One compiled, contract-tested driver, `openai-compatible`, reaches any
 OpenAI-compatible HTTPS endpoint, so adding a provider of that family is an entry of the machine's
-`providers.json`, never code. Owner: `host/escape-host/src/providers/declarative.rs`.
+`providers.json`, never code. Owner: `host/codeharness-host/src/providers/declarative.rs`.
 
 ## Contract
 
 - The engine is OpenRouter's direct engine (`engines/openrouter/`) on the instance's address: same
-  transport, tool loop (`run_code` and escape's tools), history, usage reporting and limits (8 MiB per
+  transport, tool loop (`run_code` and codeharness's tools), history, usage reporting and limits (8 MiB per
   response, 180 s per request, no redirect, no retry). OpenRouter keeps its address, ids, events,
   journal fields and messages; only the address and the name in errors are parameters.
 - Protocol `openai-chat`: `POST <baseUrl>/chat/completions` with `stream: true`, `tools`,
@@ -67,12 +67,12 @@ OpenAI-compatible HTTPS endpoint, so adding a provider of that family is an entr
 
 - The id is `openai-compatible-<slug>`; the secret reference is `provider-env-<id>-<variable lowercase>`.
   The `home` folder need not exist (nothing is kept there); removing the instance takes its key out of
-  the vault and never erases that folder, since escape did not make it.
+  the vault and never erases that folder, since codeharness did not make it.
 - `models` is a list (1 to 256; `id` required; `name`, `contextTokens`, `maxOutputTokens`, `images`
   optional; unknown fields refused) or `"discover"`: `GET <baseUrl>/models` with the key, the ids of
   `data[]`, at most 256, read at each model listing and connection.
 - Store the key with the existing call: `harness_provider_instance_update` with `instance` and
-  `apiKey`. Turn the flag on with `flags.json` (`{"providers.declarative": true}`), `ESCAPE_FLAGS` or
+  `apiKey`. Turn the flag on with `flags.json` (`{"providers.declarative": true}`), `CODEHARNESS_FLAGS` or
   `--flag`.
 
 ## Limits (phase 1)

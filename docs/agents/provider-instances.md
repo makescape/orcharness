@@ -1,4 +1,4 @@
-<!-- Decision of 08/11/2026: escape adopts T3 Code's "provider instances" model. Short rule: AGENTS.md. -->
+<!-- Decision of 08/11/2026: codeharness adopts T3 Code's "provider instances" model. Short rule: AGENTS.md. -->
 
 # Provider instances (T3 Code model)
 
@@ -42,12 +42,12 @@ by a read-only Codex review. T3 paths are relative to the repository root.
 - **Adding**: a three-step assistant, Fournisseur → Identité → Config (Provider → Identity → Config) (or "Sign in" for an ACP agent).
 - **Usage**: quotas read per instance, tokens aggregated by provider type.
 
-## What escape adopts
+## What codeharness adopts
 
 The diagram shows what each machine owns and where each identity is resolved.
 
 ```
-  console (UI, ce PC)                         escape-host (une machine : ce PC, escaped ou escape-server)
+  console (UI, ce PC)                         codeharness-host (une machine : ce PC, codeharnessd ou codeharness-server)
  +----------------------------+   ids    +-----------------------------------------------------------------+
  |  Forfait et usage          | -------> |   providers/           registre d'instances de la machine        |
  |    une carte par instance  |  opaques |                                                                 |
@@ -63,7 +63,7 @@ The diagram shows what each machine owns and where each identity is resolved.
                                                   | valeur résolue, jamais journalisée
                                                   v
  +--------------------------+   driver   +--------------------------+   env filtré   +--------------------+
- |  ENGINES (escape-host)   | ---------> |  lancement du moteur     | -------------> |  moteur sandboxé   |
+ |  ENGINES (codeharness-host)   | ---------> |  lancement du moteur     | -------------> |  moteur sandboxé   |
  |  drivers compilés,       |            |  home de l'instance      |  engine_env +  |  Claude Code,      |
  |  testés par contrat      |            |  + variables déclarées   |  masquage des  |  Codex, ACP        |
  +--------------------------+            +--------------------------+  valeurs       +--------------------+
@@ -72,16 +72,16 @@ The diagram shows what each machine owns and where each identity is resolved.
 ```
 
 Key point: an instance configures only an **identity** (home, declared variables, secret). The engine's **rights**
-remain those of escape, whatever the instance: sandbox, `engine_env`, isolation flags.
+remain those of codeharness, whatever the instance: sandbox, `engine_env`, isolation flags.
 
 ### Model
 
-- **Driver**: an `ENGINES` entry (`escape-host/src/engines.rs`), always compiled and contract-tested. No configuration
+- **Driver**: an `ENGINES` entry (`codeharness-host/src/engines.rs`), always compiled and contract-tested. No configuration
   creates a driver. Each driver declares its capabilities: whether it supports multiple instances, sign-in methods
   (`subscription`, `api-key`, `agent-providers`), the variables it accepts (closed list, for example
   `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, initially never a launcher variable or base URL), and quota reading.
 - **Instance**: `{id, driver, label, home: managed | borrowed, auth, environment, enabled}`. It is stored in
-  `<data>/providers.json` on **its machine** (atomic write, no secret), owned by an `escape-host` `providers/` module.
+  `<data>/providers.json` on **its machine** (atomic write, no secret), owned by an `codeharness-host` `providers/` module.
   Its identifiers remain opaque to the console.
 - **Ids**: the default instance uses the driver id (`claude`, `codex`, `opencode`), without a file entry. Others:
   `<driver>-<slug>`, with `-2` appended on collision. A removed id is never reused (tombstone).
@@ -93,19 +93,19 @@ remain those of escape, whatever the instance: sandbox, `engine_env`, isolation 
 
 ### Sign-in, by driver
 
-- **Claude, subscription**: keep what escape does better than T3, sign in within the app (`claude auth login
-  --claudeai`) in the instance's managed home. escape never reads, passes or renews a token. Account and quotas go
-  through the control protocol. The "Compte du CLI" (CLI account) becomes borrowed instance `claude-cli`: escape
+- **Claude, subscription**: keep what codeharness does better than T3, sign in within the app (`claude auth login
+  --claudeai`) in the instance's managed home. codeharness never reads, passes or renews a token. Account and quotas go
+  through the control protocol. The "Compte du CLI" (CLI account) becomes borrowed instance `claude-cli`: codeharness
   never signs it in or out, or deletes it.
 - **Codex, subscription**: a per-instance managed `CODEX_HOME`, signed in outside the sandbox in that home, which
   keeps and renews its own login (keychain on macOS), as `codex-home` always has. The CLI's **borrowed** login passes
   only its access token (`chatgptAuthTokens`), never a copy of `auth.json` (clarified 08/11/2026). We **do not copy**
-  T3's own OAuth (`managed`): escape never holds a refresh token. The CLI login becomes borrowed instance `codex-cli`.
+  T3's own OAuth (`managed`): codeharness never holds a refresh token. The CLI login becomes borrowed instance `codex-cli`.
 - **API key** (Anthropic, OpenAI): a driver that declares it accepts it as an instance method. That instance is billed
   to the API, and the card and selector say so. This decision **replaces** "never an API key" for Claude. It does not
   lift the ban on reading or using Claude Code's OAuth token, or on `setup-token` or `CLAUDE_CODE_OAUTH_TOKEN`.
 - **ACP agents (OpenCode)**: initially one instance per agent. Its providers (OpenRouter, keys, local models) remain
-  its own, signed in through its terminal. escape does not see the key, and the credential group is the agent.
+  its own, signed in through its terminal. codeharness does not see the key, and the credential group is the agent.
 - **Bedrock, Vertex**: not before a separate decision (region, project, renewal, identity files).
 
 ### Secrets
@@ -153,7 +153,7 @@ remain those of escape, whatever the instance: sandbox, `engine_env`, isolation 
   `instance` alias table supports reading. Import is idempotent, published all at once, and deletes nothing.
 - `escape-<provider>-account-v1` (localStorage, per machine) is converted through aliases, and v1 keys are retained
   during the transition. `harness_engine_accounts*` commands and `harness_claude_*` aliases become adapters. With an
-  older `escape-server` without instances, the console falls back to accounts and hides what it cannot do.
+  older `codeharness-server` without instances, the console falls back to accounts and hides what it cannot do.
 - Usage: quotas per instance (read live). Tokens and costs **per instance**, from the journal, not only by type as in
   T3. Two instances on the same subscription say so (`duplicateOf`), since they share quotas.
 
@@ -175,15 +175,15 @@ authentication.
 - `ModelPicker`: the rail lists instances grouped by driver. The instance name replaces account badges.
 - "Réglages → Connexions" (Settings → Connections): the same card per machine, routed to that machine.
 
-## What escape does not adopt from T3
+## What codeharness does not adopt from T3
 
-- **Multiple instances do not mean multiple isolated identities.** Fx and ACP share their login in T3: escape shows
+- **Multiple instances do not mean multiple isolated identities.** Fx and ACP share their login in T3: codeharness shows
   this with the credential group, without implying there are two accounts.
-- **No environment merge without a final filter.** T3 overlays instance variables onto the server environment. escape
+- **No environment merge without a final filter.** T3 overlays instance variables onto the server environment. codeharness
   starts from an emptied environment, then applies `engine_env`.
 - **No direct call using the Claude Code token** (T3 reads it outside macOS for usage and reset:
   `claudeResetCredits.ts`).
-- **No own ChatGPT OAuth** or refresh token held by escape.
+- **No own ChatGPT OAuth** or refresh token held by codeharness.
 - **No vault presented as encrypted if it is not.** OS keychain first.
 - **No variable silently cleared** when its secret source disappears. The instance becomes unavailable.
 - **No confusing configuration removal with deleting a home in use.**
@@ -191,7 +191,7 @@ authentication.
 
 ## Proposed migration order
 
-1. `providers/` in `escape-host`: model, `providers.json`, ids, aliases, import existing accounts, without changing the
+1. `providers/` in `codeharness-host`: model, `providers.json`, ids, aliases, import existing accounts, without changing the
    screen. Old calls become adapters.
 2. Locks and removal per instance, with the credential group.
 3. Thread and journal: `instance` on the session, `task.created.instance`, `fromInstance` and `toInstance`, read via
@@ -200,16 +200,16 @@ authentication.
 5. Vault and `api-key` method, with masking and taint, first for Anthropic and OpenAI.
 6. Console: cards per instance, add assistant, `ModelPicker` rail.
 
-Each step is checked with: reading old journals, repeated or interrupted import, older `escape-server`, accounts with
+Each step is checked with: reading old journals, repeated or interrupted import, older `codeharness-server`, accounts with
 the same name, removal during sign-in or a turn, secret rotation and absence of leaks in events.
 
 ## Migration log
 
-**Step 1, completed on 08/11/2026.** `providers/` module in `escape-host`:
+**Step 1, completed on 08/11/2026.** `providers/` module in `codeharness-host`:
 - `model.rs`: `InstanceId`, `Home` (`managed` relative to data, refused if outside it, or `borrowed`), `AuthMethod`,
   `EnvVar` (a value or secret reference, never both), `Instance`, `Availability`, `InstanceView`.
 - `store.rs`: `providers.json`, version 1. It is written in full through a private temporary file (0600), then
-  replaced by rename. An entry escape cannot read is kept unchanged. An unreadable file is an error, never replaced,
+  replaced by rename. An entry codeharness cannot read is kept unchanged. An unreadable file is an error, never replaced,
   and a file with a newer version is never rewritten. A removed id goes in `removed`.
 - `mod.rs`: implicit instances for each driver (`<driver>-cli` borrowed if `InstanceSpec.borrowed_login`, then
   `<driver>` in `InstanceSpec.home`). Account folder import (`AccountBook.folders`, `AccountBook.home`) is repeated on
@@ -222,13 +222,13 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
 - `InstanceSpec` on each `ENGINES` entry: Claude (`claude-home`, borrowed CLI), Codex (`codex-home`, borrowed CLI) and
   every ACP agent (`acp/<id>`, `agent-providers`).
 - Read: `harness_provider_instances` (Tauri, RPC), and `loadProviderInstances(host)` in the console, which returns
-  `null` for an older `escape-server`. The command is not in `STARTS_WORK`: it is a read, and the import write is only
+  `null` for an older `codeharness-server`. The command is not in `STARTS_WORK`: it is a read, and the import write is only
   a side effect. No screen changes.
 - Tests: `providers::tests` (11), one branch in `rpc::tests`, `tests/provider-instances.test.ts`.
 
 **Step 5, foundations, completed on 08/11/2026.**
-- Machine vault: `providers/vault.rs` in `escape-host`.
-  - On macOS, it is the session keychain: a generic password for service `escape`, with account equal to the reference
+- Machine vault: `providers/vault.rs` in `codeharness-host`.
+  - On macOS, it is the session keychain: a generic password for service `codeharness`, with account equal to the reference
     plus a fingerprint of the data directory. It uses the Security framework (`security-framework`, already in the
     tree through rustls), never `security add-generic-password -w`, which would put the value in arguments.
   - Elsewhere, and in tests: one file per secret in `<data>/secrets/` (0700/0600), written completely then renamed,
@@ -242,7 +242,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   - A missing key makes the instance unavailable ("clé absente du coffre de la machine" (key missing from the
     machine vault)), with no fallback to an inherited variable. Availability never reads the value.
 - `resolve_env` reads the vault at launch. `mask_for_task` passes values to `Harness::add_known_secrets` in
-  `escape-core`:
+  `codeharness-core`:
   - they are masked in all forms, like values from a `.env`;
   - they are kept separate from file values, so rereading the folder does not drop them;
   - values shorter than 8 characters are refused;
@@ -253,14 +253,14 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   (`session.rs`: `resolve_env`, then `mask_for_task` at each opening and restart, then `secret_env`) is connected.
 - Still to do: Codex (same field, and Codex does not yet remove inherited `OPENAI_*`; its app-server may request
   `account/login/start {type:"apiKey"}`, to be checked on the pinned version).
-- Not verified: the keychain from the signed app, from `escaped` or after recompilation. A recompiled unsigned binary
+- Not verified: the keychain from the signed app, from `codeharnessd` or after recompilation. A recompiled unsigned binary
   will likely ask for macOS access.
 
 **Step 3, completed on 08/11/2026: the session and journal carry the instance.**
 - `task.created` writes `instance` next to `account`. `task.engine_changed` writes `fromInstance` and `toInstance`
   next to `fromAccount` and `toAccount`, which remain written so an older app can read new journals.
-- `escape-core` keeps the instance id as an opaque string supplied by the host (`Identity`, `create_task_as`,
-  `create_task_in_folder_as`, `WorkerSource::instance`). It knows no engine and does not depend on `escape-host`,
+- `codeharness-core` keeps the instance id as an opaque string supplied by the host (`Identity`, `create_task_as`,
+  `create_task_in_folder_as`, `WorkerSource::instance`). It knows no engine and does not depend on `codeharness-host`,
   which calculates the instance through `providers::instance_of`.
 - A journal without an instance, or a change written by an older app, is read through this alias (`journaled_alias`,
   passed to `record_engine_change`). Resuming an old journal where it ran writes nothing, and a change records both sides.
@@ -270,7 +270,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   never the same-named account from the other engine.
 - Still account-based until step 6: console (local sessions, importing machine sessions, `ModelPicker`,
   `harness_start`/`harness_resume`, which do not yet take an instance), transcript projection for an engine change,
-  and CLI `escape-harness`, which does not write an instance.
+  and CLI `codeharness`, which does not write an instance.
 - An instance not coming from an account (`codex-cli`, or an instance created by the assistant) will require preferring
   the journaled instance (`task_instance`) over calculating `instance_of` when resuming.
 
@@ -281,7 +281,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
 - A borrowed login (`cli`) is refused by the host for sign-in, sign-out and removal, for every engine and before any
   lock. Previously, only the console hid these actions.
 - A shared credential group (`credentialBinding`) will be part of the lock key.
-- Codex has multiple accounts (`escape-engine-codex/src/accounts.rs`):
+- Codex has multiple accounts (`codeharness-engine-codex/src/accounts.rs`):
   - `default` remains `codex-home`, with its unchanged fallback to the CLI login;
   - others live in `codex-accounts/<id>/` (`account.json` without a secret) and never borrow this login;
   - `cli` borrows it in `codex-cli`, a home without its own login, and is refused if `~/.codex/auth.json` has no
@@ -296,10 +296,10 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
 - Remaining for step 6:
   - one account per session: switching from Claude "Travail" (Work) → Codex → Claude returns to the default account;
   - duplicate display of `default` and `cli` when `codex-home` is not signed in;
-  - fallback with an older `escape-server`, which responds "Codex n’a qu’un compte" (Codex has only one account);
+  - fallback with an older `codeharness-server`, which responds "Codex n’a qu’un compte" (Codex has only one account);
   - console `SEED`, which still says Codex has no accounts.
 - Not verified: an actual sign-in to a second Codex account, and separate keychain entries per `CODEX_HOME`.
-- Codex no longer receives any `OPENAI*` or `CODEX_*` inherited from escape's environment, for either the engine or
+- Codex no longer receives any `OPENAI*` or `CODEX_*` inherited from codeharness's environment, for either the engine or
   CLI login renewal. Sole exception: `CODEX_CA_CERTIFICATE`, which only configures TLS trust.
 - Identity variables read by binary 0.149.1 (`CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_AUTH`) were found with
   `strings`, not in its documentation.
@@ -399,9 +399,9 @@ by the window from `apiEndpoints` in `harness_engines`). Addresses are constants
 key is stored as `OPENROUTER_API_KEY`, masked and tainting like the others. Claude Code uses the gateway according to
 OpenRouter documentation: `ANTHROPIC_BASE_URL=https://openrouter.ai/api`, key in `ANTHROPIC_AUTH_TOKEN`, empty
 `ANTHROPIC_API_KEY`, and aliases `~anthropic/claude-*-latest` in `ANTHROPIC_DEFAULT_*_MODEL` and
-`CLAUDE_CODE_SUBAGENT_MODEL` (value chosen by escape, not specified in the documentation), without fast mode. Its
+`CLAUDE_CODE_SUBAGENT_MODEL` (value chosen by codeharness, not specified in the documentation), without fast mode. Its
 catalog is Claude Code's, mapped to its aliases. Codex receives provider `openrouter` in the instance folder's
-`config.toml`, rewritten at every start (`base_url` from escape, `env_key = "OPENROUTER_API_KEY"`,
+`config.toml`, rewritten at every start (`base_url` from codeharness, `env_key = "OPENROUTER_API_KEY"`,
 `wire_api = "responses"`), and the key only in the environment, never in the file or through a shell. Its catalog comes
 from `GET /api/v1/models` read by the host (text `openai/*` models with tools; low/medium/high efforts assumed for
 reasoning models); a failure is an error, never an invented list. An OpenRouter instance card says
@@ -427,7 +427,7 @@ longer offered for addition when an engine with the endpoint id is present. API 
 commands, preferences, resumes and model caches as accounts, through `hasIdentities`, without claiming these engines
 have a subscription account book (`hasAccounts`).
 
-Execution uses `POST https://openrouter.ai/api/v1/chat/completions` directly, in `escape-host`:
+Execution uses `POST https://openrouter.ai/api/v1/chat/completions` directly, in `codeharness-host`:
 `Driver::Api` shares no program, installation or maintenance lock with OpenCode. Catalog and text/tools filter belong
 to `model_catalog/openrouter.rs`. Session ids remain `openrouter/<OpenRouter id>`; the request sends the official id
 without this internal prefix. The key stays in the vault, then in the HTTPS Authorization header; no agent config file.
@@ -445,7 +445,7 @@ Sources: [OpenRouter streaming](https://openrouter.ai/docs/api-reference/streami
 
 # Local model catalog (09/11/2026)
 
-`escape-host/src/model_catalog/` keeps two embedded public snapshots: `models-dev.json` (community-wide reference,
+`codeharness-host/src/model_catalog/` keeps two embedded public snapshots: `models-dev.json` (community-wide reference,
 `https://models.dev/api.json?type=all`, MIT license retained alongside it) and `openrouter.json` (official catalog,
 `https://openrouter.ai/api/v1/models`). `snapshot.json` keeps download date, URLs and SHA-256 values; tests check
 fingerprints and schemas. `cd apps/desktop && bun run models:update` refreshes snapshots for the next build, without a key
@@ -481,7 +481,7 @@ Comparison reference: [T3 Code, OpenCode documentation](https://github.com/pingd
 and its driver `packages/provider-opencode/src/server/v2`, as well as settings in the app installed on Mac.
 The local contract uses OpenCode 2.2.6 and an isolated fake HTTP provider, without paid inference.
 
-`escape-host/src/opencode_native` starts `opencode serve` on loopback with a random password, or joins the configured
+`codeharness-host/src/opencode_native` starts `opencode serve` on loopback with a random password, or joins the configured
 URL without starting or stopping its server. The usual HOME/XDG profile and CLI providers are retained. This driver
 uses native tools: an explicit exception to the kernel and its isolation rule. Native permissions produce harness
 cards; Plan selects the Plan agent and refuses writes, Ask and Auto keep actions under approval, Full allows tools
@@ -499,10 +499,10 @@ profile and session match, explicit error if the server cannot be reached, new c
 deleted. The private server registry can find an authenticated process after an unexpected stop; an external server
 never belongs to the app. Favorites, order and model visibility are kept in the console's local preferences.
 
-Isolation per session (12/11/2026): `TaskView.isolation` (`Isolation` in `escape-rpc`) is `kernel` (actions only through
+Isolation per session (12/11/2026): `TaskView.isolation` (`Isolation` in `codeharness-rpc`) is `kernel` (actions only through
 `run_code` in the isolated kernel: its sandbox, mode cards, cell journal and taint apply) or `native` (the engine's
 own tools: none of these confine them). `harness_engines` gives the same `isolation` per engine, before a session
-starts. Sole owner: `engines/isolation.rs` in `escape-host`, from the registry entry; every engine start
+starts. Sole owner: `engines/isolation.rs` in `codeharness-host`, from the registry entry; every engine start
 (`Launch::connect`, new, reopened, restarted or worker) checks it against `Engine::uses_native_tools`, refuses a
 mismatch, then journals `engine.<id>.isolation`. An older server sends no `isolation`: a client must not read its
 absence as `kernel`. A kernel session is never offered a native engine for `delegate`, `spawn_task` or `plan_tasks`

@@ -1,0 +1,281 @@
+//! The agents of the Agent Client Protocol, one registry entry each: what the window
+//! shows of them comes from their [`AcpAgent`], and they connect like any engine, with
+//! the task's capabilities, rules, notes and engine sandbox. An agent keeps its own
+//! login: it has no account of codeharness's, its provider is itself.
+use super::{Connection, Driver, Entry, TokenReport, TURN_TIMEOUT};
+use crate::programs::{Choice, Machine, Managed, ProgramSpec};
+use codeharness_core::engine::{Engine, ModelInfo};
+use codeharness_engine_acp::engine::AcpEngine;
+use codeharness_engine_acp::{catalog, AcpAgent, AcpConfig};
+use std::path::Path;
+
+/// The entry of `agent`. Its journal events are `engine.<id>.…`, its usage too.
+pub(super) fn entry(agent: &'static AcpAgent) -> Entry {
+    // Built once per agent, when the registry is.
+    let usage: &'static str = Box::leak(format!("engine.{}.usage", agent.id).into_boxed_str());
+    Entry {
+        id: agent.id,
+        name: agent.name,
+        logo: agent.logo,
+        provider: agent.id,
+        provider_name: agent.name,
+        accounts: None,
+        // Its providers are its own, connected in its terminal; its folder is its home.
+        instances: super::InstanceSpec {
+            home: Box::leak(format!("acp/{}", agent.id).into_boxed_str()),
+            borrowed_login: false,
+            auth: &[crate::providers::AuthMethod::AgentProviders],
+            env: &[],
+            endpoints: &[],
+        },
+        mode_names: &[],
+        usage: TokenReport::PerTurn {
+            kind: usage,
+            tokens: "/usage/totalTokens",
+        },
+        native: false,
+        driver: Driver::Acp(agent),
+        // An agent codeharness sets up has its program chosen like Codex's (DEV-ESC-82).
+        program: agent.setup.map(|setup| ProgramSpec {
+            env: setup.program_env,
+            machine: Machine::OnPath(setup.command),
+            managed: Managed::Release(setup.release),
+            validated: agent.version,
+            contract: match agent.id {
+                "opencode" => Some(&crate::compat::contracts::OPENCODE),
+                _ => None,
+            },
+        }),
+    }
+}
+
+/// The agent as the app runs it: the program chosen on this machine, at its version only.
+/// An agent without a program of its own here (a scripted one) keeps its entry's.
+pub(crate) fn config(
+    agent: &'static AcpAgent,
+    data_dir: &Path,
+    program: Option<&Choice>,
+) -> Result<AcpConfig, String> {
+    let config = AcpConfig::new(agent, data_dir);
+    match program {
+        Some(program) => {
+            let (path, accepted) = program.require()?;
+            Ok(config.with_program(path.into_os_string(), accepted))
+        }
+        None => Ok(config),
+    }
+}
+
+/// The program of `agent` on this machine, when its entry has one.
+pub(crate) fn program(agent: &'static AcpAgent, data_dir: &Path) -> Option<Choice> {
+    super::ENGINES
+        .iter()
+        .find(|entry| entry.id == agent.id && matches!(entry.driver, Driver::Acp(_)))
+        .and_then(|entry| super::EngineChoice(entry).program(data_dir))
+}
+
+pub(super) fn connect(
+    agent: &'static AcpAgent,
+    at: Connection<'_>,
+) -> Result<Box<dyn Engine>, String> {
+    let mut config = config(agent, at.data_dir, at.program.as_ref())?;
+    config.capabilities = at.capabilities;
+    config.sandbox = at.sandbox;
+    config.extra_instructions = at.notes;
+    config.rules = at.rules;
+    let mut engine = AcpEngine::connect(config, TURN_TIMEOUT).map_err(|e| e.0)?;
+    engine.set_cwd(at.worktree.to_path_buf());
+    Ok(Box::new(engine))
+}
+
+pub(super) fn models(agent: &'static AcpAgent, data_dir: &Path) -> Result<Vec<ModelInfo>, String> {
+    catalog::models(&config(agent, data_dir, program(agent, data_dir).as_ref())?)
+}
+
+/// The flags of a data directory whose tests run [`scripted`] (kept in its `flags.json`,
+/// read again by a [`crate::HarnessHost`] opened after): `engine.sandbox` off. The agent is
+/// a script of this repository and logs into a temporary folder, which the engine profile
+/// cannot read (both under denied roots); `codeharness-engine-acp` tests the agent under it.
+#[cfg(all(test, unix))]
+pub(crate) fn unsandboxed(data_dir: &Path) -> codeharness_core::flags::Flags {
+    use codeharness_core::flags::{write_file, Flag, Flags};
+    write_file(data_dir, Flag::EngineSandbox, Some(false)).unwrap();
+    Flags::load(data_dir, None, &[]).unwrap()
+}
+
+/// The scripted agent of `codeharness-engine-acp` as an engine of the registry, for the tests
+/// of this crate: `turn` is its `FAKE_TURN`, and every message it gets is logged to `log`.
+/// It writes its pid to `<log>.pid`, and dies at its start while `<log>.broken` exists.
+#[cfg(all(test, unix))]
+pub(crate) fn scripted(turn: &str, log: &Path) -> super::EngineChoice {
+    let leak = |value: String| -> &'static str { Box::leak(value.into_boxed_str()) };
+    let args: &'static [&'static str] = Box::leak(Box::new([
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/codeharness-engine-acp/tests/fake_acp.py"
+        ),
+        leak(format!("FAKE_TURN={turn}")),
+        leak(format!("FAKE_LOG={}", log.display())),
+        leak(format!("FAKE_PID={}.pid", log.display())),
+        leak(format!("FAKE_BROKEN={}.broken", log.display())),
+    ]));
+    let agent: &'static AcpAgent = Box::leak(Box::new(AcpAgent {
+        id: "scripted",
+        name: "Agent scripté",
+        logo: "scripted",
+        program: |_| {
+            codeharness_kernel::find_python()
+                .map_or_else(|| "python3".into(), |p| p.into_os_string())
+        },
+        args,
+        agent_name: "fake-acp",
+        version: "1.0.0",
+        env: codeharness_engine_acp::no_env,
+        loopback: false,
+        setup: None,
+    }));
+    super::EngineChoice(Box::leak(Box::new(entry(agent))))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::{connect, models, EngineChoice, EngineIdentity};
+    use super::*;
+    use codeharness_core::permissions::{Decision, StaticApprover};
+    use codeharness_core::{Harness, HarnessConfig, NullSink};
+    use serde_json::json;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    /// The scripted agent of `codeharness-engine-acp`, told its turn by its arguments.
+    static SCRIPTED: AcpAgent = AcpAgent {
+        id: "scripted",
+        name: "Agent scripté",
+        logo: "scripted",
+        program: |_| {
+            codeharness_kernel::find_python()
+                .map_or_else(|| "python3".into(), |p| p.into_os_string())
+        },
+        args: &[
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../crates/codeharness-engine-acp/tests/fake_acp.py"
+            ),
+            "FAKE_TURN=tool",
+        ],
+        agent_name: "fake-acp",
+        version: "1.0.0",
+        env: codeharness_engine_acp::no_env,
+        loopback: false,
+        setup: None,
+    };
+
+    fn choice() -> EngineChoice {
+        EngineChoice(Box::leak(Box::new(entry(&SCRIPTED))))
+    }
+
+    #[test]
+    fn an_acp_agent_reaches_the_window_on_trial_without_accounts() {
+        let entry = entry(&SCRIPTED);
+        assert_eq!(
+            serde_json::to_value(&entry).unwrap(),
+            json!({ "id": "scripted", "name": "Agent scripté", "logo": "scripted",
+                    "provider": "scripted", "providerName": "Agent scripté", "accounts": false,
+                    "modeNames": {}, "trial": true, "isolation": "kernel", "apiEndpoints": [] })
+        );
+        assert_eq!(entry.usage.kind(), "engine.scripted.usage");
+        assert!(!choice().has_accounts());
+    }
+
+    /// The registry's own path, `connect` then a turn: a cell, its card, a checkpoint.
+    #[test]
+    fn the_registry_connects_an_acp_agent_that_runs_a_whole_turn() {
+        if codeharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        if codeharness_kernel::find_python().is_none() {
+            codeharness_sandbox::testing::skip(
+                "l’agent scripté est un script Python 3, introuvable ici",
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let harness = Harness::open(
+            HarnessConfig::new(data.clone()),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut task = harness.create_task(&repo, "acp-host", "HEAD").unwrap();
+        let flags = unsandboxed(&data);
+        let mut engine = connect(
+            choice(),
+            &EngineIdentity::default(),
+            &data,
+            &flags,
+            &task.worktree.path,
+            None,
+            Some("# Project rules\nUse tabs.".into()),
+            false,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(engine.name(), "codeharness-scripted");
+        let summary = harness
+            .run_turn(&mut task, "Calcule", engine.as_mut())
+            .unwrap();
+        assert_eq!((summary.executed, summary.denied), (1, 0));
+        assert!(task.worktree.path.join("hello.txt").exists());
+        let kinds: Vec<String> = harness
+            .journal()
+            .events("acp-host", 0, 1000)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        for expected in [
+            "engine.scripted.init",
+            "permission.card",
+            "kernel.result",
+            "engine.scripted.usage",
+            "checkpoint.created",
+            "turn.finished",
+        ] {
+            assert!(
+                kinds.iter().any(|k| k == expected),
+                "{expected} : {kinds:?}"
+            );
+        }
+        // Its catalog: the agent's own choice, since the script declares no model.
+        let catalog = models(choice(), &EngineIdentity::default(), &data).unwrap();
+        assert_eq!(catalog[0].id, "default");
+    }
+}

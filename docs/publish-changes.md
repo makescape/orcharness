@@ -1,21 +1,21 @@
 # Publish a task's change as a pull request (`changes.publish`, 13/11/2026)
 
-Experimental, off by default. Owner: `crates/escape-core/src/harness/publish/` (decision, journal, platform), Git
-plumbing in `crates/escape-git/src/publish.rs`. Spec: escape `docs/agents/module-roadmap.md`, section 5.
+Experimental, off by default. Owner: `crates/codeharness-core/src/harness/publish/` (decision, journal, platform), Git
+plumbing in `crates/codeharness-git/src/publish.rs`. Spec: codeharness `docs/agents/module-roadmap.md`, section 5.
 
 ## Contract
 
-A human publishes a task's change, beside "Appliquer au projet": ONE commit on a new branch `escape/<slug>` pushed
+A human publishes a task's change, beside "Appliquer au projet": ONE commit on a new branch `codeharness/<slug>` pushed
 to the project's `origin`, then a draft pull request or the address to open one. The platform's review is the gate.
 
 - Entry points: `Harness::publish_changes(task, &PublishRequest)` (and `publish_changes_with` for an injected `gh`
-  and timeout), `HarnessHost::publish_changes`, CLI `escape-harness task publish <task> [--branch n] [--message m]
+  and timeout), `HarnessHost::publish_changes`, CLI `codeharness task publish <task> [--branch n] [--message m]
   [--allow-tainted]`.
-  Phase 1: no RPC method, no card, no change to `packages/harness-client`. No model tool, no `escape.*` call.
+  Phase 1: no RPC method, no card, no change to `packages/harness-client`. No model tool, no `codeharness.*` call.
 - `PublishRequest { branch, message, title, allow_tainted }`: the slug is `branch`, else the task id lowercased (`slug_for_task`).
   A given name is validated, never rewritten: `[A-Za-z0-9._-]`, at most 64, no `..`, no leading `.`/`-`, no
   trailing `.`/`.lock`. The message is `message`, else the first line of `title` (72 characters at most), else
-  `Changements de la tâche escape <task>`.
+  `Changements de la tâche codeharness <task>`.
 - The commit: `git commit-tree -p <base> -m <message> <tree of the latest checkpoint>`. Author, committer and
   signing come from the user's Git configuration (system file included, for identity and credential helpers).
 - Branch: `update-ref <ref> <commit> ""`, which only creates. Push: `git push --porcelain --no-verify
@@ -34,7 +34,7 @@ to the project's `origin`, then a draft pull request or the address to open one.
   host also refuses a session `Running`/`Starting` or held (restore, deletion), as for apply.
 - `inPlace` task (a folder worked in place, or a session without project).
 - No checkpoint, or a checkpoint whose tree equals the base's: nothing to publish.
-- Invalid branch name; `escape/<slug>` already a local branch, or present on `origin` (`ls-remote`).
+- Invalid branch name; `codeharness/<slug>` already a local branch, or present on `origin` (`ls-remote`).
 - No `origin`; `origin` unreachable; commit, branch or push failure. A failed push removes the local branch it
   just created (only if it still points at the new commit) and the refusal says so: a retry starts clean.
 
@@ -59,7 +59,7 @@ Checked after the empty-change check and before any commit, branch or network co
   One case passes (13/11/2026, `guard::held_at_base`): a file the task **modified** whose blob at the base already
   held every known value found in the published blob, each in the same form (both blobs read to their end, the
   published patterns a subset of the base's), when the base commit is on `origin` as far as the repository knows
-  (`escape_git::publish::on_origin`: a remote-tracking branch of `origin` contains it; nothing is asked of the
+  (`codeharness_git::publish::on_origin`: a remote-tracking branch of `origin` contains it; nothing is asked of the
   network). The remote shows those bytes already, so nothing new is readable there. Journaled and returned as
   `secretScan.alreadyPublished` / `alreadyPublishedCount`. An added file, a value new to the file or written in a
   new form, a blob read in part, or a base `origin` is not known to have stays refused; in that last case the
@@ -75,16 +75,16 @@ without override first.
 
 ## What is touched, and what is not
 
-- Written: one new ref `refs/heads/escape/<slug>` (and its reflog) in the project, objects of one commit, the
+- Written: one new ref `refs/heads/codeharness/<slug>` (and its reflog) in the project, objects of one commit, the
   same ref on `origin`. Read: the task's journal, its checkpoint ref, `origin`'s configuration.
 - Never touched: the working copy, the index, HEAD, the current branch, existing branches and tags. Checkpoint
-  commits (`refs/escape/checkpoints/<task>`) are never pushed. Hooks never run (`core.hooksPath=/dev/null`).
-- Git runs in the project (never from a worktree), with the filter overrides of `escape-git` and
+  commits (`refs/codeharness/checkpoints/<task>`) are never pushed. Hooks never run (`core.hooksPath=/dev/null`).
+- Git runs in the project (never from a worktree), with the filter overrides of `codeharness-git` and
   `--end-of-options` before user-influenced refs; object ids are checked hexadecimal before use.
 
 ## Credentials and prompts
 
-escape never reads, stores, logs or passes a token: Git uses the user's credential helpers and SSH agent, `gh` its
+codeharness never reads, stores, logs or passes a token: Git uses the user's credential helpers and SSH agent, `gh` its
 own login. Network commands are non-interactive: `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=""`, no `SSH_ASKPASS`,
 `SSH_ASKPASS_REQUIRE=never`, `GCM_INTERACTIVE=never`, `GH_PROMPT_DISABLED=1`, stdin closed, and on Unix a new
 session without a controlling terminal (ssh cannot prompt). Each command has a deadline (120 s by default); past

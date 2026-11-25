@@ -1,6 +1,6 @@
 # Factory reset of this PC (DEV-ESC-119)
 
-The owner is `host/escape-host/src/reset/`. `harness_factory_reset` is a `works`
+The owner is `host/codeharness-host/src/reset/`. `harness_factory_reset` is a `works`
 RPC with `{dataDir}` naming the directory this host opened. Its `ResetReport`
 contains the original directory, quarantine destination, completed phases and
 named leftovers. A completed reset with leftovers is a partial cleanup, not a
@@ -67,7 +67,7 @@ Phases are persisted in this order:
 | `sessions` | Deny cards, interrupt/close/join sessions and background runners; close journals. |
 | `claude_logout` | Run the existing guarded Claude logout for managed homes only. |
 | `keychain` | Remove each known vault reference using the original canonical data path. |
-| `git` | Remove escape worktree registrations and checkpoint refs in known repositories. |
+| `git` | Remove codeharness worktree registrations and checkpoint refs in known repositories. |
 | `quarantine` | Rename the entire data directory to its recorded sibling destination. |
 | `purge` | Make quarantine directories owner-writable and remove the quarantine. |
 
@@ -84,7 +84,7 @@ On file-backed vaults, credential files remain inside data until quarantine and
 purge; the keychain phase does not delete them ahead of a potentially failed rename.
 
 Claude homes are only `claude-home` and `claude-accounts/<id>`. The existing
-`escape-engine-claude::auth::logout` rejects borrowed accounts. Invalid or
+`codeharness-engine-claude::auth::logout` rejects borrowed accounts. Invalid or
 symlinked homes are not signed out. Every failed logout names the account in
 leftovers; keychain and Git failures are likewise named before their phase is
 recorded complete. These best-effort failures do not prevent data cleanup.
@@ -92,7 +92,7 @@ recorded complete. These best-effort failures do not prevent data cleanup.
 Known Git directories come from `task.created.commonDir`; folder/private histories
 inside data are quarantined with it. Unconfirmed repositories are reported and
 skipped. Orphan worktrees without a journaled repository are reported without
-trusting their `.git` pointer. Cleanup uses `escape-git` against the known common directory, never
+trusting their `.git` pointer. Cleanup uses `codeharness-git` against the known common directory, never
 `git -C <task worktree>`. It removes only registrations pointing directly into
 the recorded `worktrees/` root, and only the exact checkpoint refs of the inventoried tasks.
 It leaves worktree files in place until quarantine, preserves unrelated
@@ -112,7 +112,7 @@ recognized without deleting another original directory.
 
 At startup, reconnect to a live owning daemon first. If the desktop has a pending
 app reset marker, send `harness_factory_reset` there to finish recovery. Only once
-no other process owns the data directory, call `escape_host::reset::resume(data_dir)`
+no other process owns the data directory, call `codeharness_host::reset::resume(data_dir)`
 before opening a new harness. It returns an empty phase list when there is no
 pending reset. Otherwise it validates the manifest and completes every
 unfinished phase, including logout and keychain cleanup. Gate and session phases
@@ -123,7 +123,7 @@ quarantine are unexpectedly missing before the quarantine mark.
 
 The desktop must independently freeze and drain its persistence queue, close
 SQLite (including WAL/SHM), clear its own persisted storage and the WebView's
-local/session storage, and explicitly call `escape_host::reset::finish(data_dir)`.
+local/session storage, and explicitly call `codeharness_host::reset::finish(data_dir)`.
 Only `finish` removes the manifest, and it refuses an incomplete purge. Then
 restart the app. Host success or recovery never acknowledges desktop storage
 implicitly. This repository does not implement those consumer-app changes.
@@ -131,18 +131,18 @@ implicitly. This repository does not implement those consumer-app changes.
 ## Never touched
 
 Reset does not sign out or traverse borrowed `cli`/`codex-cli` homes, `~/.claude`,
-`~/.codex`, or the user's rules, skills and agents in `~/.config/escape`. Links
+`~/.codex`, or the user's rules, skills and agents in `~/.config/codeharness`. Links
 inside quarantine are unlinked, their targets stay intact. User project files,
-branches and indexes remain intact; only the documented escape Git metadata is
+branches and indexes remain intact; only the documented codeharness Git metadata is
 removed. Data on remote machines is never reset by this PC's operation.
 Data roots overlapping these personal directories (including the active XDG
-escape configuration directory) are refused, even if a host opened that path.
+codeharness configuration directory) are refused, even if a host opened that path.
 
 ## Ownership and recovery safeguards
 
 Opening a host does not grant ownership of arbitrary data. Before creating any
-host files, opening checks an exact allowlist of top-level escape entries. New
-(empty) directories receive `.escape-data-owner`, containing the versioned escape
+host files, opening checks an exact allowlist of top-level codeharness entries. New
+(empty) directories receive `.codeharness-data-owner`, containing the versioned codeharness
 ownership signature. Legacy directories receive it only when `journal.sqlite3`
 already exists and every top-level entry is recognized. A preseeded configuration
 without a journal receives its marker after the host successfully creates its
@@ -183,6 +183,6 @@ only after that owner exits. No consumer application is changed here.
 
 Each repository's exact task IDs are durably inventoried as `repositoryTasks` in
 the manifest and merged during final inventory refresh. Git cleanup deletes only
-`refs/escape/checkpoints/<recorded-task-id>`; another profile's refs survive even
+`refs/codeharness/checkpoints/<recorded-task-id>`; another profile's refs survive even
 when it uses the same common repository. Older manifests without that inventory
 are read conservatively with no checkpoint refs authorized for deletion.

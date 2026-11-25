@@ -1,0 +1,321 @@
+//! The DTOs and input checks of the harness surface, shared by the Tauri commands
+//! and the RPC of `codeharness-server`. Inputs are checked here, at the border.
+use crate::attachments::{self, AttachmentInput, Turn};
+use crate::session::TaskView;
+use codeharness_core::engine::ModelChoice;
+use codeharness_core::permissions::{Answer, Card, Decision, PermissionMode, Scope};
+use serde::Serialize;
+use std::path::PathBuf;
+
+pub use codeharness_rpc::models::{CatalogModel, ModelCatalogView};
+
+/// Longest consigne accepted from the window.
+const MAX_CONSIGNE: usize = 64 * 1024;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusView {
+    pub runtime_protocol: u32,
+    pub review_protocol: u32,
+    /// Keyed send and resume admissions; absent from older hosts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_protocol: Option<u32>,
+    /// Durable pause, resume and stop controls for an orchestration plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_control_protocol: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub systems_protocol: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_protocol: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_review_protocol: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_projects_protocol: Option<u32>,
+    /// `harness_goal_set`, `harness_goal_control`, `harness_goal_get` (`runtime.goal`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_protocol: Option<u32>,
+    /// The version of the wire this machine speaks (`codeharness_rpc::PROTOCOL_VERSION`).
+    /// Absent from an older machine; announced only, nothing refuses another version.
+    pub rpc_protocol: u32,
+    pub available: bool,
+    pub reason: Option<String>,
+    pub sandbox: Option<&'static str>,
+    /// Why this machine runs without sandbox (`host`, codeharness-server only): what Landlock
+    /// lacks there, or `CODEHARNESS_SANDBOX=host`. Absent from an older codeharness-server.
+    pub sandbox_reason: Option<&'static str>,
+    pub python: Option<String>,
+    pub data_dir: Option<String>,
+    /// Engines start under their own profile: the `engine.sandbox` flag, on a backend
+    /// that confines (`engine_sandboxed`; never on an SSH machine left on `host`).
+    pub engine_sandbox: bool,
+    /// Where the flag's value comes from (`default`, `file`, `env`, `cli`), for
+    /// « Réglages → Sandbox »; `None` when the harness is unavailable.
+    pub engine_sandbox_source: Option<codeharness_core::flags::Source>,
+    /// Version of codeharness on this machine (`codeharness_core::VERSION`), even when the harness is unavailable.
+    pub version: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub tasks: Vec<TaskView>,
+    pub cards: Vec<Card>,
+}
+
+/// Becomes a file and branch name in the harness: letters, digits, `-`, `_`.
+pub fn task_id(value: &str) -> Result<String, String> {
+    let valid = (8..=80).contains(&value.len())
+        && value.starts_with("desk-")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if valid {
+        Ok(value.to_string())
+    } else {
+        Err(format!("identifiant de tâche invalide : {value:?}"))
+    }
+}
+
+/// A path found in the text of a model: only its form is checked here.
+pub fn file_path(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.len() > 4096 || value.contains('\0') {
+        return Err("chemin de fichier invalide".into());
+    }
+    Ok(value.to_string())
+}
+
+/// A folder of the explorer, `""` for the task's folder: only its form is
+/// checked here, `explorer` keeps it inside that folder.
+pub fn dir_path(value: &str) -> Result<String, String> {
+    if value.len() > 4096 || value.contains('\0') {
+        return Err("chemin de dossier invalide".into());
+    }
+    Ok(value.to_string())
+}
+
+/// A checkpoint as the journal names it: a turn number, `base`, or a commit's hex. The
+/// harness resolves it against the journal of the task; only its form is checked here.
+pub fn checkpoint(value: &str) -> Result<String, String> {
+    let valid = (1..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric());
+    if valid {
+        Ok(value.to_string())
+    } else {
+        Err(format!("checkpoint invalide : {value:?}"))
+    }
+}
+
+pub use codeharness_rpc::session::ForkView;
+
+fn consigne(value: String) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("la consigne est vide".into());
+    }
+    if value.len() > MAX_CONSIGNE {
+        return Err(format!("la consigne dépasse {} Kio", MAX_CONSIGNE / 1024));
+    }
+    Ok(value)
+}
+
+/// A message may hold only files; the text is then left empty.
+pub fn turn(
+    consigne: String,
+    attachments: Vec<AttachmentInput>,
+    model: Option<String>,
+    effort: Option<String>,
+    fast: Option<String>,
+    permission_mode: Option<PermissionMode>,
+) -> Result<Turn, String> {
+    let attachments = attachments::decode(attachments)?;
+    let consigne = if attachments.is_empty() || !consigne.trim().is_empty() {
+        self::consigne(consigne)?
+    } else {
+        String::new()
+    };
+    Ok(Turn {
+        runtime: None,
+        review: None,
+        request_review: false,
+        consigne,
+        attachments,
+        model: model_choice(model, effort, fast)?,
+        permission_mode,
+    })
+}
+
+/// They go to an engine's command line: a name of the catalog, nothing else.
+fn model_choice(
+    model: Option<String>,
+    effort: Option<String>,
+    fast: Option<String>,
+) -> Result<Option<ModelChoice>, String> {
+    let name = |value: &String| {
+        let valid = !value.is_empty()
+            && value.len() <= 80
+            && !value.starts_with('-')
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._:-[]".contains(c));
+        match valid {
+            true => Ok(()),
+            false => Err(format!("nom de modèle ou d'effort invalide : {value}")),
+        }
+    };
+    let names = [&model, &effort, &fast];
+    names.into_iter().flatten().try_for_each(name)?;
+    let chosen = names.into_iter().any(Option::is_some);
+    Ok(chosen.then_some(ModelChoice {
+        model,
+        effort,
+        fast,
+    }))
+}
+
+/// An absolute path to an existing folder.
+pub fn folder(value: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(format!("le dossier doit être un chemin absolu : {value}"));
+    }
+    let path =
+        codeharness_platform::canonicalize(&path).map_err(|e| format!("dossier {value} : {e}"))?;
+    if !path.is_dir() {
+        return Err(format!("{} n'est pas un dossier", path.display()));
+    }
+    Ok(path)
+}
+
+/// A project as the trust list names it: absolute, but maybe gone since.
+pub fn project_path(value: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if value.len() > 4096 || value.contains('\0') || !path.is_absolute() {
+        return Err(format!("chemin de projet invalide : {value:?}"));
+    }
+    Ok(path)
+}
+
+/// The sha256 of the declarations the user read before deciding.
+pub fn digests(values: Vec<String>) -> Result<Vec<String>, String> {
+    let valid = |d: &String| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit());
+    if values.is_empty() || values.len() > 1024 || !values.iter().all(valid) {
+        return Err("empreintes de déclarations invalides".into());
+    }
+    Ok(values)
+}
+
+pub fn answer(decision: &str, scope: &str) -> Result<Answer, String> {
+    let decision = match decision {
+        "allow" => Decision::Allow,
+        // Sent back to the model: in English.
+        "deny" => Decision::Deny {
+            reason: "the user refused this request".into(),
+        },
+        other => return Err(format!("décision inconnue : {other}")),
+    };
+    let scope = Scope::parse(scope).ok_or_else(|| format!("portée inconnue : {scope}"))?;
+    Ok(Answer { decision, scope })
+}
+
+/// One journal event as the window lists it; long payloads are cut.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalEventView {
+    pub seq: i64,
+    pub ts_ms: i64,
+    pub task_id: String,
+    pub turn: Option<u32>,
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
+/// Longest payload sent to the window, in characters of JSON.
+const MAX_PAYLOAD: usize = 4 * 1024;
+
+impl From<codeharness_store::journal::Event> for JournalEventView {
+    fn from(event: codeharness_store::journal::Event) -> Self {
+        let text = event.payload.to_string();
+        let payload = if text.chars().count() > MAX_PAYLOAD {
+            serde_json::json!({ "truncated": text.chars().take(MAX_PAYLOAD).collect::<String>() })
+        } else {
+            event.payload
+        };
+        Self {
+            seq: event.seq,
+            ts_ms: event.ts_ms,
+            task_id: event.task_id,
+            turn: event.turn,
+            kind: event.kind,
+            payload,
+        }
+    }
+}
+
+pub use codeharness_rpc::accounts::InstallProgress;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_checkpoint_is_a_turn_base_or_hex_never_an_option() {
+        for good in ["3", "base", "0", "a1b2c3d", &"f".repeat(64)] {
+            assert_eq!(checkpoint(good).as_deref(), Ok(good));
+        }
+        for bad in ["", "-3", "--help", "HEAD~1", "a b", "../x", &"f".repeat(65)] {
+            assert!(checkpoint(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_model_name_cannot_become_an_option() {
+        let name = |value: &str| model_choice(Some(value.into()), None, None);
+        assert!(name("gpt-6.1-sol").is_ok());
+        assert!(name("claude-opus-5-5[1m]").is_ok());
+        assert!(name("--dangerous").is_err());
+        assert!(name("a b").is_err());
+        assert_eq!(model_choice(None, None, None), Ok(None));
+    }
+
+    #[test]
+    fn task_ids_are_safe_file_and_branch_names() {
+        assert!(task_id("desk-1730000000000-ab12cd").is_ok());
+        assert!(task_id("desk-../../etc").is_err());
+        assert!(task_id("run-1730000000").is_err());
+        assert!(task_id("desk-a b").is_err());
+        assert!(task_id("desk-").is_err());
+    }
+
+    #[test]
+    fn only_an_absolute_existing_folder_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(folder("relative/path").is_err());
+        assert!(folder(dir.path().join("absent").to_str().unwrap()).is_err());
+        assert_eq!(
+            folder(dir.path().to_str().unwrap()).unwrap(),
+            codeharness_platform::canonicalize(dir.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn empty_or_huge_consignes_are_refused() {
+        assert!(consigne("  \n".into()).is_err());
+        assert!(consigne("x".repeat(MAX_CONSIGNE + 1)).is_err());
+        assert_eq!(consigne("Bonjour".into()).unwrap(), "Bonjour");
+    }
+
+    #[test]
+    fn answers_are_parsed_strictly() {
+        assert_eq!(
+            answer("allow", "turn").unwrap(),
+            Answer {
+                decision: Decision::Allow,
+                scope: Scope::Turn
+            }
+        );
+        assert!(matches!(
+            answer("deny", "once").unwrap().decision,
+            Decision::Deny { .. }
+        ));
+        assert!(answer("maybe", "once").is_err());
+        assert!(answer("allow", "forever").is_err());
+    }
+}

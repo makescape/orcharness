@@ -12,6 +12,6 @@ deleting it deletes those sessions and removes it from recent folders. `HarnessH
 `resume` are refused until it finishes), stops it first (at most 20 s), and removes the journal last so a failure can be
 retried. Usage read from the journal loses those turns.
 
-Run `escape-harness task delete <task>` to permanently remove a CLI task. Use the same `--data`
-directory as `escape-harness run` if it was overridden. The command reports what was removed and
+Run `codeharness task delete <task>` to permanently remove a CLI task. Use the same `--data`
+directory as `codeharness run` if it was overridden. The command reports what was removed and
 returns an error for an unknown task or when the journal still has an unfinished turn for it.

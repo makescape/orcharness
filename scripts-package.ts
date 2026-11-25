@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
-// Builds the harness package the Escape desktop installs (Réglages → Harness): `escaped`
+// Builds the harness package Codescape installs (Réglages → Extensions): `codeharnessd`
 // and the Claude SDK bridge beside it, with a `harness.json` manifest that pins every file
-// by sha256. Codescape's Extensions page can install the same archive.
+// by sha256.
 //
-//   bun scripts-package.ts [--archive] [--out <dir>] [--sdk <dir with escape-claude-sdk>]
+//   bun scripts-package.ts [--archive] [--out <dir>] [--sdk <dir with codeharness-claude-sdk>]
 //
 // Prints the archive path with `--archive`, otherwise the package folder. The build id is baked
-// into `escaped` (`ESCAPE_BUILD_ID`) and written as the manifest's `version` for the desktop.
+// into `codeharnessd` (`CODEHARNESS_BUILD_ID`) and written as the manifest's `version` for the desktop.
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -39,21 +39,21 @@ const dirty = run(['git', 'status', '--porcelain', '--untracked-files=no']) !== 
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const buildId = `${version}+${revision}${dirty ? `.dirty.${stamp}` : ''}`
 
-console.error(`[package] escaped ${buildId} (${target})`)
+console.error(`[package] codeharnessd ${buildId} (${target})`)
 const build = run(
-  ['cargo', 'build', '--release', '--locked', '--target', target, '-p', 'escape-host', '--bin', 'escaped', '--message-format=json-render-diagnostics'],
-  { ESCAPE_BUILD_ID: buildId },
+  ['cargo', 'build', '--release', '--locked', '--target', target, '-p', 'codeharness-host', '--bin', 'codeharnessd', '--message-format=json-render-diagnostics'],
+  { CODEHARNESS_BUILD_ID: buildId },
 )
 const executables = build.split('\n')
   .filter(line => line.startsWith('{'))
   .flatMap(line => {
     const message = JSON.parse(line) as { reason?: string; target?: { name: string }; executable?: string }
-    return message.reason === 'compiler-artifact' && message.target?.name === 'escaped' && message.executable
+    return message.reason === 'compiler-artifact' && message.target?.name === 'codeharnessd' && message.executable
       ? [message.executable]
       : []
   })
-if (executables.length !== 1) throw new Error(`cargo reported ${executables.length} escaped executables, expected one`)
-const [escaped] = executables
+if (executables.length !== 1) throw new Error(`cargo reported ${executables.length} codeharnessd executables, expected one`)
+const [codeharnessd] = executables
 
 const sdkDir = resolve(option('--sdk') ?? join(root, 'claude-sdk', 'dist'))
 const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string }
@@ -62,7 +62,7 @@ if (sdkManifest.target !== target) throw new Error(`le pont Claude SDK de ${sdkD
 const sdk = join(sdkDir, sdkManifest.executable)
 if (sha256(sdk) !== sdkManifest.sha256) throw new Error(`${sdk} ne correspond pas à son manifest.json : reconstruis-le`)
 
-const id = 'escape-harness'
+const id = 'codeharness'
 const out = resolve(option('--out') ?? join(root, 'dist', 'packages'))
 const name = `${id}-${buildId}-${target}`
 const folder = join(out, name)
@@ -71,7 +71,7 @@ rmSync(staging, { recursive: true, force: true })
 mkdirSync(join(staging, 'bin'), { recursive: true })
 
 const files: Record<string, { sha256: string; executable: boolean }> = {}
-for (const [source, path] of [[escaped, 'bin/escaped'], [sdk, 'bin/escape-claude-sdk']] as const) {
+for (const [source, path] of [[codeharnessd, 'bin/codeharnessd'], [sdk, 'bin/codeharness-claude-sdk']] as const) {
   const destination = join(staging, path)
   copyFileSync(source, destination)
   chmodSync(destination, 0o755)
@@ -81,12 +81,12 @@ for (const [source, path] of [[escaped, 'bin/escaped'], [sdk, 'bin/escape-claude
 const manifest = {
   format: 1,
   id,
-  name: 'Escape Harness',
+  name: 'Codeharness',
   version: buildId,
   target,
-  launch: { protocol: 1, program: 'bin/escaped' },
+  launch: { protocol: 1, program: 'bin/codeharnessd' },
   rpcProtocol: 1,
-  // What the window may ask of this package outside its socket: `escaped --factory-reset`.
+  // What the window may ask of this package outside its socket: `codeharnessd --factory-reset`.
   capabilities: ['factory-reset'],
   components: { claudeSdk: sdkManifest.sdkVersion },
   files,

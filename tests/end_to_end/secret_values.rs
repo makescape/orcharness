@@ -1,13 +1,13 @@
 //! DEV-ESC-84: the values of the task's secret files are masked in every form a
 //! cell may print them in, taint the task, and never reach the journal.
 use crate::support::{git, python, tempdir, Collect};
-use escape_harness::engine::{
+use codeharness::engine::{
     render_result, Engine, EngineError, EngineStep, ScriptedEngine, ToolResult,
 };
-use escape_harness::permissions::{Decision, PermissionMode, StaticApprover};
-use escape_harness::redact::REDACTED;
-use escape_harness::taint::TaintSource;
-use escape_harness::{Harness, HarnessConfig};
+use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
+use codeharness::redact::REDACTED;
+use codeharness::taint::TaintSource;
+use codeharness::{Harness, HarnessConfig};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -76,9 +76,9 @@ pub(crate) fn plain_forms(value: &str) -> Vec<String> {
     ]
 }
 
-/// Every file escape wrote in `data` but the task's folder and its history,
+/// Every file codeharness wrote in `data` but the task's folder and its history,
 /// which hold `.env` itself: the journal (SQLite and its WAL) and the transcripts.
-pub(crate) fn written_by_escape(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+pub(crate) fn written_by_codeharness(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
     let mut folders = vec![data.to_path_buf()];
     while let Some(folder) = folders.pop() {
@@ -99,7 +99,7 @@ pub(crate) fn written_by_escape(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 }
 
 fn assert_absent_from(data: &Path, value: &str) {
-    let files = written_by_escape(data);
+    let files = written_by_codeharness(data);
     assert!(
         files
             .iter()
@@ -120,7 +120,7 @@ fn assert_absent_from(data: &Path, value: &str) {
     }
 }
 
-fn masked_forms(task: &escape_harness::Task) -> Vec<String> {
+fn masked_forms(task: &codeharness::Task) -> Vec<String> {
     let mut forms: Vec<String> = task
         .taint()
         .iter()

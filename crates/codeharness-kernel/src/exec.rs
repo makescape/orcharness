@@ -1,0 +1,417 @@
+//! Executing a cell: timeout, interrupt, host calls, shutdown.
+
+use crate::limits::After;
+use crate::{
+    Breach, Event, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
+    LimitsReport, Outcome,
+};
+use codeharness_protocol::{self as protocol, ExecStatus, FrameError, FromKernel, ToKernel};
+use codeharness_sandbox as sandbox;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+impl InterruptHandle {
+    /// Returns false when no cell is running or the kernel is gone.
+    pub fn interrupt(&self) -> bool {
+        let id = self.current.load(Ordering::SeqCst);
+        if id == 0 {
+            return false;
+        }
+        let Ok(mut writer) = self.writer.lock() else {
+            return false;
+        };
+        let sent = protocol::write_frame(&mut *writer, &ToKernel::Interrupt { id }).is_ok();
+        self.interrupted.fetch_max(id, Ordering::SeqCst);
+        sent
+    }
+}
+
+impl Kernel {
+    pub(crate) fn send(&self, message: &ToKernel) -> Result<(), FrameError> {
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| FrameError::Io(std::io::Error::other("verrou du canal empoisonné")))?;
+        protocol::write_frame(&mut *writer, message)
+    }
+
+    pub fn stderr(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// False once killed, or stopped by its watcher for a cap even between cells.
+    pub fn is_alive(&self) -> bool {
+        self.alive
+            && self
+                .watch
+                .as_ref()
+                .is_none_or(|watch| watch.stopped().is_none())
+    }
+
+    /// Started and not killed by codeharness, whatever happened since.
+    pub(crate) fn started(&self) -> bool {
+        self.alive
+    }
+
+    /// How the caps are held, for `kernel.started`.
+    pub fn limits(&self) -> &LimitsReport {
+        &self.limits
+    }
+
+    /// What the next cell's model reads when this kernel was stopped between
+    /// cells, where no cell's result said so.
+    pub(crate) fn unreported(&self) -> Option<String> {
+        if self.stopped_for.is_some() {
+            return None;
+        }
+        let (_, breach) = self.watch.as_ref()?.stopped()?;
+        Some(breach.message(After::Between))
+    }
+
+    /// The cap this kernel was stopped for, whenever it was.
+    pub fn stopped_for(&self) -> Option<Breach> {
+        self.stopped_for
+            .or_else(|| self.watch.as_ref()?.stopped().map(|(_, breach)| breach))
+    }
+
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        InterruptHandle {
+            writer: Arc::clone(&self.writer),
+            current: Arc::clone(&self.current),
+            interrupted: Arc::clone(&self.interrupted),
+            open: Arc::clone(&self.open),
+        }
+    }
+
+    pub fn exec(
+        &mut self,
+        code: &str,
+        config: &KernelConfig,
+        handler: &mut dyn ExecHandler,
+    ) -> Result<ExecOutcome, KernelError> {
+        self.next_exec += 1;
+        let id = self.next_exec;
+        let started = Instant::now();
+        if handler.cancelled() {
+            self.kill();
+            return Ok(ExecOutcome {
+                status: Outcome::Interrupted,
+                value: None,
+                error: None,
+                duration_ms: 0,
+                limit: None,
+            });
+        }
+        if let Err(error) = self.send(&ToKernel::Exec {
+            id,
+            code: code.to_owned(),
+        }) {
+            // Stopped for a cap since `ensure_started`: the cell did not run.
+            if let Some((_, breach)) = self.watch.as_ref().and_then(|w| w.stopped()) {
+                return Ok(self.over(breach, After::StoppedBefore, started));
+            }
+            return Err(error.into());
+        }
+        self.current.store(id, Ordering::SeqCst);
+        if let Some(watch) = &self.watch {
+            watch.cell_started(id);
+        }
+        let result = self.wait_result(id, started, config, handler);
+        if let Some(watch) = &self.watch {
+            watch.cell_finished();
+        }
+        self.current.store(0, Ordering::SeqCst);
+        result
+    }
+
+    /// The outcome of a cell that went over `breach`, and kills the kernel
+    /// unless the cell's processes survived it.
+    fn over(&mut self, breach: Breach, after: After, started: Instant) -> ExecOutcome {
+        if after != After::Kept {
+            self.kill();
+            self.stopped_for = Some(breach);
+        }
+        ExecOutcome {
+            status: match breach {
+                Breach::Memory { .. } => Outcome::MemoryLimit,
+                Breach::Cpu { .. } => Outcome::CpuLimit,
+            },
+            value: None,
+            error: Some(breach.message(after)),
+            duration_ms: started.elapsed().as_millis() as u64,
+            limit: Some(breach),
+        }
+    }
+
+    fn wait_result(
+        &mut self,
+        id: u64,
+        started: Instant,
+        config: &KernelConfig,
+        handler: &mut dyn ExecHandler,
+    ) -> Result<ExecOutcome, KernelError> {
+        let mut deadline = started + config.exec_timeout;
+        let mut interrupted = false;
+        let mut user_interrupt = false;
+        // The CPU cap the cell went over, once interrupted for it.
+        let mut over_cpu: Option<Breach> = None;
+        let elapsed = || started.elapsed().as_millis() as u64;
+        loop {
+            if handler.cancelled() {
+                self.kill();
+                return Ok(ExecOutcome {
+                    status: Outcome::Interrupted,
+                    value: None,
+                    error: None,
+                    duration_ms: elapsed(),
+                    limit: None,
+                });
+            }
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let wake = handler.wake_in().filter(|wake| *wake < wait);
+            let event = if wait.is_zero() {
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                self.events.recv_timeout(wake.unwrap_or(wait))
+            };
+            match event {
+                Ok(Event::Frame(FromKernel::Output {
+                    exec_id,
+                    stream,
+                    text,
+                })) if exec_id == id => {
+                    handler.on_output(stream, &text);
+                }
+                Ok(Event::Frame(FromKernel::HostCall {
+                    id: call,
+                    exec_id,
+                    method,
+                    params,
+                })) if exec_id == id => {
+                    // A blocked host call pauses the wall clock, including permission cards
+                    // and background command waits. CPU and memory caps still apply.
+                    let paused = Instant::now();
+                    let cancelled = || {
+                        interrupted
+                            || self.interrupted.load(Ordering::SeqCst) == id
+                            || !self.open.load(Ordering::SeqCst)
+                            || self.watch.as_ref().is_some_and(|w| w.limit_reached(id))
+                    };
+                    let Some(result) =
+                        handler.on_interruptible_host_call(&method, &params, &cancelled)
+                    else {
+                        if !interrupted && self.interrupted.load(Ordering::SeqCst) == id {
+                            user_interrupt = true;
+                            interrupted = true;
+                            deadline = Instant::now() + config.interrupt_grace;
+                        } else if !interrupted {
+                            deadline += paused.elapsed();
+                        }
+                        continue;
+                    };
+                    let reply = match result {
+                        Ok(result) => ToKernel::HostReply {
+                            id: call,
+                            ok: true,
+                            result: Some(result),
+                            error: None,
+                        },
+                        Err(error) => ToKernel::HostReply {
+                            id: call,
+                            ok: false,
+                            result: None,
+                            error: Some(error),
+                        },
+                    };
+                    if !interrupted {
+                        deadline += paused.elapsed();
+                    }
+                    self.send(&reply)?;
+                }
+                Ok(Event::Frame(FromKernel::Result {
+                    exec_id,
+                    status,
+                    value,
+                    error,
+                    duration_ms,
+                })) if exec_id == id => {
+                    let status = match status {
+                        ExecStatus::Ok => Outcome::Ok,
+                        ExecStatus::Error => Outcome::Error,
+                        ExecStatus::Interrupted => Outcome::Interrupted,
+                    };
+                    if let (Outcome::Interrupted, Some(breach)) = (status, over_cpu) {
+                        return Ok(self.over(breach, After::Kept, started));
+                    }
+                    // Under a job, an allocation beyond the cap fails in Python.
+                    let refused = (status == Outcome::Error
+                        && error.as_deref().is_some_and(|e| e.contains("MemoryError")))
+                    .then(|| self.watch.as_ref()?.refused_allocation())
+                    .flatten();
+                    if let Some(breach) = refused {
+                        let mut outcome = self.over(breach, After::Kept, started);
+                        outcome.error = Some(format!(
+                            "{}\n{}",
+                            error.unwrap_or_default().trim_end(),
+                            outcome.error.unwrap_or_default()
+                        ));
+                        return Ok(outcome);
+                    }
+                    return Ok(ExecOutcome {
+                        status,
+                        value,
+                        error,
+                        duration_ms,
+                        limit: None,
+                    });
+                }
+                Ok(Event::Limit { exec_id, breach }) => match breach {
+                    // The watcher stopped the kernel already, during this cell or before it.
+                    Breach::Memory { .. } => {
+                        let after = match exec_id == id {
+                            true => After::Stopped,
+                            false => After::StoppedBefore,
+                        };
+                        return Ok(self.over(breach, after, started));
+                    }
+                    Breach::Cpu { .. } if exec_id == id && over_cpu.is_none() => {
+                        over_cpu = Some(breach);
+                        if !interrupted {
+                            interrupted = true;
+                            self.send(&ToKernel::Interrupt { id })?;
+                            deadline = Instant::now() + config.interrupt_grace;
+                        }
+                    }
+                    // Flagged for an earlier cell, just as it ended.
+                    Breach::Cpu { .. } => {}
+                },
+                // Stale frames of an earlier, abandoned cell.
+                Ok(Event::Frame(_)) => {}
+                Ok(Event::Closed(reason)) => {
+                    // Stopped by the watcher or the system for a cap: say which.
+                    let watch = self.watch.as_ref();
+                    let stopped = watch.and_then(|w| w.stopped()).map(|(exec_id, breach)| {
+                        let after = match exec_id == id {
+                            true => After::Stopped,
+                            false => After::StoppedBefore,
+                        };
+                        (breach, after)
+                    });
+                    let stopped = stopped
+                        .or_else(|| Some((watch?.stopped_by_system()?, After::Stopped)))
+                        .or_else(|| over_cpu.map(|breach| (breach, After::Stopped)));
+                    if let Some((breach, after)) = stopped {
+                        return Ok(self.over(breach, after, started));
+                    }
+                    self.kill();
+                    let detail = [reason.unwrap_or_default(), self.stderr()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Ok(ExecOutcome {
+                        status: Outcome::Crashed,
+                        value: None,
+                        error: Some(
+                            format!("The kernel stopped during the cell. {detail}")
+                                .trim()
+                                .to_owned(),
+                        ),
+                        duration_ms: elapsed(),
+                        limit: None,
+                    });
+                }
+                // Before the cell's deadline: the handler asked to be woken.
+                Err(RecvTimeoutError::Timeout) if wake.is_some() => handler.on_wake(),
+                Err(RecvTimeoutError::Timeout) if !interrupted => {
+                    interrupted = true;
+                    self.send(&ToKernel::Interrupt { id })?;
+                    deadline = Instant::now() + config.interrupt_grace;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(breach) = over_cpu {
+                        return Ok(self.over(breach, After::Stopped, started));
+                    }
+                    self.kill();
+                    return Ok(ExecOutcome {
+                        status: if user_interrupt {
+                            Outcome::Interrupted
+                        } else {
+                            Outcome::TimedOut
+                        },
+                        value: None,
+                        error: Some(if user_interrupt {
+                            "Cell ignored the interrupt: kernel killed.".into()
+                        } else {
+                            format!(
+                                "Cell exceeded {} s and ignored the interrupt: kernel killed.",
+                                config.exec_timeout.as_secs()
+                            )
+                        }),
+                        duration_ms: elapsed(),
+                        limit: None,
+                    });
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.kill();
+                    return Err(KernelError::Handshake("lecteur du canal disparu".into()));
+                }
+            }
+        }
+    }
+
+    pub fn shutdown(mut self) {
+        // No kill of the watcher's own once the child may be reaped below.
+        if let Some(watch) = &mut self.watch {
+            watch.stop();
+        }
+        let _ = self.send(&ToKernel::Shutdown);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.alive = false;
+                // Closes a Windows job's last handle, removes a Linux cgroup.
+                drop(self.watch.take());
+                sandbox::release(&self.profile);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.kill();
+    }
+
+    pub(crate) fn kill(&mut self) {
+        if !self.alive {
+            return;
+        }
+        self.alive = false;
+        // The watcher first: no kill of its own once the child may be reaped.
+        let watch = self.watch.take().map(|mut watch| {
+            watch.stop();
+            watch.kill();
+            watch
+        });
+        // SAFETY: plain syscall; the group was created in pre_exec.
+        #[cfg(unix)]
+        unsafe {
+            libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        // On Windows, killing the launcher closes the job and with it the tree.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // Then its cgroup is empty and removed, its job handle closed.
+        drop(watch);
+        sandbox::release(&self.profile);
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}

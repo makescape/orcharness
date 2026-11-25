@@ -1,9 +1,9 @@
 use crate::support::{allow, cell, python, tempdir, Collect, Scripted};
-use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, TokenUsage};
-use escape_harness::flags::Flags;
-use escape_harness::harness::{AgentDeadline, Budget, WebPage};
-use escape_harness::permissions::{Decision, PermissionMode, Scope, StaticApprover};
-use escape_harness::{Harness, HarnessConfig};
+use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, TokenUsage};
+use codeharness::flags::Flags;
+use codeharness::harness::{AgentDeadline, Budget, WebPage};
+use codeharness::permissions::{Decision, PermissionMode, Scope, StaticApprover};
+use codeharness::{Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -68,14 +68,14 @@ fn web_helpers_follow_the_flag_and_journal_masked_untrusted_results() {
             .create_task_in_folder_with(&folder, "web", PermissionMode::Full, None)
             .unwrap();
         let context = task.project_context().unwrap_or_default();
-        for helper in ["escape.fetch", "escape.web_search"] {
+        for helper in ["codeharness.fetch", "codeharness.web_search"] {
             assert_eq!(context.contains(helper), on, "{helper}");
         }
         assert_eq!(
             cell(
                 &harness,
                 &mut task,
-                "(hasattr(escape, 'fetch'), hasattr(escape, 'web_search'))"
+                "(hasattr(codeharness, 'fetch'), hasattr(codeharness, 'web_search'))"
             )["value"],
             if on { "(True, True)" } else { "(False, False)" }
         );
@@ -87,7 +87,7 @@ fn web_helpers_follow_the_flag_and_journal_masked_untrusted_results() {
                 let result = cell(
                     &harness,
                     &mut task,
-                    &format!("escape.call('{method}', {params})"),
+                    &format!("codeharness.call('{method}', {params})"),
                 );
                 assert!(
                     result["error"]
@@ -108,13 +108,13 @@ fn web_helpers_follow_the_flag_and_journal_masked_untrusted_results() {
         let result = cell(
             &harness,
             &mut task,
-            "str(escape.fetch('https://example.test'))",
+            "str(codeharness.fetch('https://example.test'))",
         );
         let returned = result["value"].as_str().unwrap();
         assert!(returned.contains(NOTE) && returned.contains("Fixture page"));
         assert!(!returned.contains(SECRET));
 
-        let query = "escape.web_search('public example', max_results=1)";
+        let query = "codeharness.web_search('public example', max_results=1)";
         let answer = json!([
             {"title": "example", "url": "https://example.test/", "snippet": "public"},
             {"title": "extra", "url": "https://example.test/extra", "snippet": "extra"},
@@ -234,8 +234,11 @@ fn web_task_grants_cover_both_methods_until_tainted() {
         return;
     };
     let calls = [
-        ("web.fetch", "escape.fetch('https://example.test').text"),
-        ("web.search", "escape.web_search('public example')"),
+        (
+            "web.fetch",
+            "codeharness.fetch('https://example.test').text",
+        ),
+        ("web.search", "codeharness.web_search('public example')"),
     ];
     for [first, second] in [calls, [calls[1], calls[0]]] {
         let dir = tempdir();
@@ -307,26 +310,26 @@ fn web_task_grants_cover_both_methods_until_tainted() {
 #[test]
 #[ignore = "utilise un vrai OpenCode configuré et le compte Claude ou Codex pour la recherche web"]
 fn live_web_search_on_opencode_falls_back_to_claude_or_codex() {
-    use escape_harness::acp::{engine::AcpEngine, opencode::OPENCODE, AcpConfig};
-    use escape_harness::engine::Capabilities;
+    use codeharness::acp::{engine::AcpEngine, opencode::OPENCODE, AcpConfig};
+    use codeharness::engine::Capabilities;
     use std::path::PathBuf;
     use std::time::Duration;
 
-    let profile = PathBuf::from(
-        std::env::var_os("ESCAPE_WEB_TEST_ACP_DATA")
-            .expect("set ESCAPE_WEB_TEST_ACP_DATA to data with a configured OpenCode provider"),
-    );
+    let profile =
+        PathBuf::from(std::env::var_os("CODEHARNESS_WEB_TEST_ACP_DATA").expect(
+            "set CODEHARNESS_WEB_TEST_ACP_DATA to data with a configured OpenCode provider",
+        ));
     let dir = tempdir();
     let folder = dir.path().join("project");
     std::fs::create_dir(&folder).unwrap();
     let mut config = HarnessConfig::new(dir.path().join("data"));
-    escape_host::configure_web(&mut config);
+    codeharness_host::configure_web(&mut config);
     let mut acp = AcpConfig::new(&OPENCODE, &profile);
     acp.accepted_versions = vec![acp.installed_version().unwrap().expect("OpenCode version")];
-    acp.model = std::env::var("ESCAPE_WEB_TEST_ACP_MODEL").ok();
+    acp.model = std::env::var("CODEHARNESS_WEB_TEST_ACP_MODEL").ok();
     acp.capabilities = Capabilities::from_flags(&config.flags);
     acp.sandbox =
-        escape_harness::engine::engine_sandbox(&profile, &config.flags, Some(&folder)).unwrap();
+        codeharness::engine::engine_sandbox(&profile, &config.flags, Some(&folder)).unwrap();
     let harness = Harness::open(
         config,
         Arc::new(StaticApprover(Decision::Allow)),
@@ -342,7 +345,7 @@ fn live_web_search_on_opencode_falls_back_to_claude_or_codex() {
     harness
         .run_turn(
             &mut task,
-            "Call run_code with escape.web_search('Python tomllib official documentation') and report the first result URL.",
+            "Call run_code with codeharness.web_search('Python tomllib official documentation') and report the first result URL.",
             &mut engine,
         )
         .unwrap();
@@ -350,7 +353,7 @@ fn live_web_search_on_opencode_falls_back_to_claude_or_codex() {
     let result = &events
         .iter()
         .find(|event| event.kind == "host.result" && event.payload["method"] == "web.search")
-        .expect("the OpenCode task must call escape.web_search")
+        .expect("the OpenCode task must call codeharness.web_search")
         .payload;
     assert_eq!(result["ok"], true, "{result}");
     assert!(

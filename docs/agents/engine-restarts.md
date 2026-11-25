@@ -6,29 +6,29 @@ Finding (DEV-ESC-98, 08/11/2026, on an SSH machine): a session never restarted i
 (crash, kill, program update, sleep, OOM), every following turn failed on "fin de flux" (end of stream) and a new session
 was needed. Since DEV-ESC-100 (08/11/2026), the session restarts its engine on the next turn.
 
-**Detection.** `Engine::exited` (`escape-core`, default `None`) says how the engine process ended: `EngineExit`
+**Detection.** `Engine::exited` (`codeharness-core`, default `None`) says how the engine process ended: `EngineExit`
 (`engine_exit.rs`) with `code`, `signal` (Unix), the last 5 non-empty stderr lines (at most 300 characters each, redacted
-by `escape_store::redact` before the journal, which redacts them again), `reason` (the stream closed, "fin de flux", or the
-reason for a stop by escape) and `cap` (escape stopped it for a cap). Codex (`AppServer::exit`), Claude Code
+by `codeharness_store::redact` before the journal, which redacts them again), `reason` (the stream closed, "fin de flux", or the
+reason for a stop by codeharness) and `cap` (codeharness stopped it for a cap). Codex (`AppServer::exit`), Claude Code
 (`ClaudeProcess::exit`) and ACP agents (`AgentProcess::exit`) read it through `try_wait` on their child; a process whose
 output has closed has 2 s to finish, then is killed (nothing can talk to it anymore). Claude Code and an ACP agent stopped
-by escape retain the cause: an exhausted budget (`abandon_turn`) and turn timeout are caps; a refused session (unknown
+by codeharness retain the cause: an exhausted budget (`abandon_turn`) and turn timeout are caps; a refused session (unknown
 tool, violated rule) is not a cap. Claude Code that dies during its `initialize` (at first turn, it starts on demand) also
 reports it.
 
-**When.** The host (`engine_restart.rs` in `escape-host`, `LiveEngine`) checks `exited` before each turn, after trust and
+**When.** The host (`engine_restart.rs` in `codeharness-host`, `LiveEngine`) checks `exited` before each turn, after trust and
 MCP servers, before the model, and after a failed turn. Death between turns: `task.engine_exited` (no turn), then restart.
 Death during a turn: the turn fails (`turn.failed`, raw engine error), then `task.engine_exited` with that turn number; the
 session error becomes "Codex s’est arrêté pendant le tour (code 3 · fin de flux · …). Le prochain message le relance, avec
 un résumé des tours précédents." (Codex stopped during the turn (code 3 · end of stream · …). The next message restarts it,
 with a summary of previous turns.) The failed turn is never replayed: the next user message restarts it. If stopped by
-escape (cap, refusal), the turn's error remains its own.
+codeharness (cap, refusal), the turn's error remains its own.
 
-**Resume.** Native resume is not possible: escape opens Codex threads as `ephemeral`, launches Claude Code with
-`--no-session-persistence`, and an ACP agent on `session/new` (escape does not use `session/load`). The closest resume is
+**Resume.** Native resume is not possible: codeharness opens Codex threads as `ephemeral`, launches Claude Code with
+`--no-session-persistence`, and an ACP agent on `session/new` (codeharness does not use `session/load`). The closest resume is
 therefore an engine switch: a new engine, its program chosen again (`engine.<id>.program` journaled again), receiving in its
-notes `restart_recap` (`escape-core`, `resume/recap.rs`): turns from the journal as on reopen, prefaced with "Your engine
-process stopped and escape started a new one… The Python kernel was not restarted with the engine". The task's kernel,
+notes `restart_recap` (`codeharness-core`, `resume/recap.rs`): turns from the journal as on reopen, prefaced with "Your engine
+process stopped and codeharness started a new one… The Python kernel was not restarted with the engine". The task's kernel,
 cards, budget and worktree remain: only the engine is new. A worker keeps its coordinator note before this summary. The last
 selected model (`Turn.model`) is reapplied. `task.engine_restarted` journals `number` (session restarts), `recent` (counted
 in the window), `max`, `windowSecs`, `resume: "recap"` and the summary given to the engine.
@@ -37,9 +37,9 @@ in the window), `max`, `windowSecs`, `resume: "recap"` and the summary given to 
 restart after a cap does not count (DEV-ESC-87). One attempt per message. A restart that fails (`task.engine_restart_failed`,
 with error) counts as a crash: "Codex n’a pas pu être relancé (…). Le prochain message réessaie, au plus 3 fois en 5 min."
 (Codex could not be restarted (…). The next message retries, at most 3 times in 5 min.) Beyond that,
-`task.engine_restart_refused` and "Codex a déjà été relancé 3 fois en 5 min : escape ne le relance plus pour l’instant.
+`task.engine_restart_refused` and "Codex a déjà été relancé 3 fois en 5 min : codeharness ne le relance plus pour l’instant.
 Réessaie dans quelques minutes, ou choisis un autre moteur ou compte dans le sélecteur de modèle (reprise avec résumé)."
-(Codex has already been restarted 3 times in 5 min: escape will not restart it for now. Try again in a few minutes, or
+(Codex has already been restarted 3 times in 5 min: codeharness will not restart it for now. Try again in a few minutes, or
 choose another engine or account in the model picker (resume with summary).) A refused restart does not count: when the
 oldest one exits the window, the limit opens again. The session remains open and readable (`Idle` state, transcript,
 journal); changing engine or account closes and reopens the task, with a new budget.
@@ -49,11 +49,11 @@ session lock: a restart, which happens in a turn, therefore cannot overlap it. A
 progress for the same engine (at most `UPDATE_TIMEOUT`), then chooses the program again: a session whose engine died
 while updating restarts on the new program.
 
-**Same everywhere.** The same `escape-host` code runs in the app, in `escaped` (dev `daemon`) and in `escape-server`.
+**Same everywhere.** The same `codeharness-host` code runs in the app, in `codeharnessd` (dev `daemon`) and in `codeharness-server`.
 **Workers** are sessions: same restart. **Sub-agents** (`delegate`) are not restarted: one turn, one engine each; their
 report tells the coordinator, in English, "The sub-agent's engine process ended before its report (signal 9)… A sub-agent
 is not restarted; delegate again if you still need its report." (`agents.rs`, tested in `tests/end_to_end/modes_agents.rs`).
-The CLI (`escape-harness`) does not restart.
+The CLI (`codeharness`) does not restart.
 
 **Console.** The transcript projects the four events as notices (`projection/harness.rs`); `engine-restarts.ts` writes them
 in the thread between turns: "Codex s’est arrêté · signal 9." (Codex stopped · signal 9.), "Moteur relancé · reprise avec
@@ -63,12 +63,12 @@ restarted · …) as errors (red), never amber. The thread omits an exit with ne
 matches the journaled failure of the same turn. The Journal summarizes them and marks the last two as `err`. `journal check`
 warns about an engine exit that is not a cap (`engine.exited`) and a refused restart.
 
-**Tests.** `escape-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
+**Tests.** `codeharness-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
 dies at `initialize` while `<log>.broken` exists, and `FAKE_TURN=crash` dies during the first turn): agent killed between
 turns, then next turn succeeds on a restarted agent that read the summary; agent that dies on every startup, three failed
 restarts then refusal; death during a turn, error with the cause and without the stderr secret, then next turn succeeds
 without replaying the first. Engines: `FAKE_TURN=crash` in `fake_app_server.py` and `fake_claude.py` (code 3, stderr
-redacted), Claude timeout cap. `escape-core`: budget, window and cap, stderr redaction, child status.
+redacted), Claude timeout cap. `codeharness-core`: budget, window and cap, stderr redaction, child status.
 
 **Not verified**: in the real app (no turn with a model), a real Codex or Claude Code killed, Windows (signal does not exist
 there: only exit code), a real SSH machine.
@@ -77,12 +77,12 @@ there: only exit code), a real SSH machine.
 
 Finding (Terminal-Bench, 18/11/2026): Claude Code ended a turn with "API Error: Claude's response exceeded the 128000
 output token maximum"; the turn failed and the task with it, although the session was alive and the task passed 12 of
-its 14 tests. Since then `Engine::continuable_failure` (`escape-core`, default `false`) says that the error `next` just
+its 14 tests. Since then `Engine::continuable_failure` (`codeharness-core`, default `false`) says that the error `next` just
 returned left a session a new turn goes on from. For terminal API errors, Claude sets it only for a response cut by
-the output limit or an overloaded API (`events::continuable` in `escape-engine-claude`). A refusal, a login error,
+the output limit or an overloaded API (`events::continuable` in `codeharness-engine-claude`). A refusal, a login error,
 and a usage limit stay fatal.
 
-In escape mode, a main-thread `message_delta` with `stop_reason: max_tokens` before any `text` or `tool_use`
+In codeharness mode, a main-thread `message_delta` with `stop_reason: max_tokens` before any `text` or `tool_use`
 block normally triggers an interrupt before Claude Code retries from scratch. The direct CLI and the SDK bridge
 use partial stream events with Claude Code's default thinking display. The stop reason and block types suffice even
 with omitted thinking text. After the active prompt's terminal result, a confirmed abort is reported as a
@@ -92,11 +92,11 @@ output limit and the next action. For the main turn, it asks the model to use `r
 
 Claude Code 2.1.331 supports continuing a truncated thinking block via the API beta
 `thinking-resumption-2026-07-17`, gated by the server flag `tengu_thinking_block_resumption`. When `resumable`
-is the boolean `true` on the stream event or its `delta`, escape leaves the request running and records
+is the boolean `true` on the stream event or its `delta`, codeharness leaves the request running and records
 `engine.claude.thinking_resumable` with the request ID and attempt. An assistant frame with
 `resumed_from_incomplete_thinking: true` records `engine.claude.thinking_resumed` with its request ID. These events
 contain only metadata. Each turn allows three cuts to resume in Claude Code, including across follow-up prompts.
-After three, escape interrupts even when the signal is present. A cut without the signal is interrupted immediately.
+After three, codeharness interrupts even when the signal is present. A cut without the signal is interrupted immediately.
 The SDK bridge forwards both fields unchanged. The flag was off on both of the owner's accounts on 24/11/2026.
 The resumable stream has been tested with fake Claude Code through the direct CLI and the SDK bridge.
 
@@ -109,7 +109,7 @@ cell ran. The repeated attempts each took about 20 minutes and cost $2.56.
 | `tb3h-escape-20261124-1329` | Opus 5.5, high | Cut after 25 minutes at 128,000 output tokens, no cell. |
 | `tb3h-escape-20261124-1403` | Opus 5, max | Cut after 14 minutes at 64,000 output tokens, no cell. |
 
-Escape sends no reasoning text in continuation prompts. On Terminal-Bench (`photonic-waveguide-routing`,
+codeharness sends no reasoning text in continuation prompts. On Terminal-Bench (`photonic-waveguide-routing`,
 22/11/2026), a user message containing 121,453 characters of the model's own reasoning was refused as
 `[reasoning_extraction]` four seconds later. Anthropic explains the safeguards, and Claude Code issue reports
 describe refusals after quoting displayed thinking or requesting a checkpoint.
@@ -127,20 +127,20 @@ The tests `a_reasoning_cut_continues_with_a_short_prompt` and
 thinking text appears in any prompt, and that the cell runs. The test
 `the_reasoning_cut_prompt_contains_no_thinking_across_both_transports` checks the prompts independently of the kernel.
 
-A request that stalls can also continue. In escape mode the watchdog measures the absence of foreground progress
-for `ClaudeConfig::stall_timeout` (6 minutes) while escape waits for the model. Pings do not reset it, and the hard
+A request that stalls can also continue. In codeharness mode the watchdog measures the absence of foreground progress
+for `ClaudeConfig::stall_timeout` (6 minutes) while codeharness waits for the model. Pings do not reset it, and the hard
 turn deadline takes precedence. The engine interrupts the request and waits for the active prompt's terminal result.
 It preserves a natural success or failure, refuses tool and permission requests during cancellation, and reports a
 confirmed abort as continuable (`requête Claude figée`). Stream usage and terminal usage are reconciled before any
 continuation. If Claude Code does not confirm the interrupt or the active request never ends, the turn fails.
-Native mode leaves Escape's stall watchdog disabled because Claude Code's own tools can run silently. Claude Code
+Native mode leaves codeharness's stall watchdog disabled because Claude Code's own tools can run silently. Claude Code
 keeps its own API stream watchdog configuration. Measured on Terminal-Bench (22/11/2026): 27 silences of 7 to 20 minutes across the run
 produced almost nothing (the next request's input grew by 62 to 1,163 tokens), the API stream having stalled
 (anthropics/claude-code#54434); no long silence produced more than 9,400 tokens, so no genuine thinking lasted near
 6 minutes. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`,
 `a_stalled_request_is_interrupted_through_the_sdk_bridge` (fake Claude Code `FAKE_TURN=stall_once`).
 
-A refusal ends the turn because escape turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,
+A refusal ends the turn because codeharness turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,
 `ClaudeConfig::refusal_fallback`): a run is answered by the model under test. The flag `claude.refusal_fallback`
 (experimental, off) leaves Claude Code its fallback: a refused answer is retried on another model, kept for the session,
 and journaled as `engine.claude.refusal` with `fallback: true` and both models. Harbor's Claude Code agent leaves the
@@ -164,7 +164,7 @@ Other continuable errors have a separate allowance of four per turn
 applicable allowance. The budget and the runtime's room are checked first,
 as for the final-message request. Tests: `a_response_cut_by_the_output_limit_continues_in_the_same_turn` and
 `a_refusal_ends_the_turn_and_is_never_continued`, `continuations_stop_after_four_and_the_turn_fails`
-(`crates/escape-engine-claude/tests/claude.rs`, fake Claude Code `FAKE_TURN=cut_once`, `cut_always` and `refusal`).
+(`crates/codeharness-engine-claude/tests/claude.rs`, fake Claude Code `FAKE_TURN=cut_once`, `cut_always` and `refusal`).
 A stop requested meanwhile ends the turn before any continuation; only the engine's own error is continued (a pool or
 journal error never is); the failed request is measured before the next starts; Claude Code's "API Error" text is
 not passed on as an agent message. Each continuation opens a new engine timeout, as each tool result already does.

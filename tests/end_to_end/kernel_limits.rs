@@ -3,10 +3,10 @@
 //! bounded on its own: a cap that failed to hold ends the test, never the machine.
 use crate::kernel::{sandbox, Sandbox};
 use crate::support::{cell, python, repo, tempdir, Collect};
-use escape_harness::kernel::{Breach, Cap, ExecHandler, KernelLimits, KernelSupervisor, Outcome};
-use escape_harness::permissions::{Decision, StaticApprover};
-use escape_harness::protocol::Stream;
-use escape_harness::{Harness, HarnessConfig};
+use codeharness::kernel::{Breach, Cap, ExecHandler, KernelLimits, KernelSupervisor, Outcome};
+use codeharness::permissions::{Decision, StaticApprover};
+use codeharness::protocol::Stream;
+use codeharness::{Harness, HarnessConfig};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

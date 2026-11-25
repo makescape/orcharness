@@ -33,7 +33,7 @@ Une réussite égale à moindre coût ne démontre pas une meilleure qualité de
 
 - Protocole v3 : Opus 5.5 **medium**, trois cas × trois répétitions × trois configurations. Le CLI a consigné `claudeEffort: medium` dans les 27 rapports ; un effort absent ou divergent aurait invalidé le passage.
 - 27 audits de journal sans erreur. Hashes des exécutables, du runner, du protocole et des fixtures vérifiés après le dernier passage. [Données publiques](2026-11-09-opus-medium.json).
-- Données brutes privées : `/tmp/escape-native-opus-medium-20261109`. Les résultats low du même jour restent dans `2026-11-09.md` ; ils ne sont pas mélangés à ceux-ci.
+- Données brutes privées : `/tmp/codeharness-native-opus-medium-20261109`. Les résultats low du même jour restent dans `2026-11-09.md` ; ils ne sont pas mélangés à ceux-ci.
 - Cache demandé à 1 h côté SDK, politique native conservée ; modèles auxiliaires et corrections inclus dans le budget normalisé. Aucun repli après refus, aucun mode bypass. Les réglages personnels, hooks et MCP de l'utilisateur sont exclus du natif.
 - Le bras `sdk` n'a pas de revue LLM indépendante, comme le natif. Les tests finaux indépendants sont communs aux trois bras. Ne pas présenter sa fin de tour produit comme `verified`.
 - Corpus interne court Python/CSV : pas de mesure de l'API Hono DDD complète, des gros dépôts, de la qualité générale du code ni du débit de quota OAuth. Trois répétitions ne constituent pas une preuve de supériorité générale.
@@ -60,7 +60,7 @@ un cache 5 min et ne sert à aucune comparaison de coût contre les bras ci-dess
 - `bun run rust:lint`, `bun run rust:test`, format Rust et `bun x tsc -b` dans `console` : succès.
 - 493 tests frontend réussis après le retrait des boutons, dont le refus d'une revue programmable sur un ancien hôte.
 - 11 tests de boucle réussis : reprise d'une demande manuelle, déclenchement conditionnel, limites, relecteur distinct, budget partagé, lecture seule, relecteur hors ligne sans repli.
-- Contrat SDK rejoué avec `ESCAPE_CLAUDE_SDK` et `ESCAPE_CONTRACT_REQUIRED=1` : succès, sans inférence.
+- Contrat SDK rejoué avec `CODEHARNESS_CLAUDE_SDK` et `CODEHARNESS_CONTRACT_REQUIRED=1` : succès, sans inférence.
 - 4 tests du rapport, 5 auto-tests de l'oracle et contrôle négatif refusant low avant toute inférence : succès.
 - Tests réseau/installation/SSH ignorés par les suites ; le test d'image matplotlib est sauté faute de matplotlib dans l'interpréteur sélectionné. Windows et SSH réels non rejoués pour cette modification.
 
