@@ -100,9 +100,17 @@ pub(crate) fn system_path(python: &Path) -> Vec<String> {
         .collect()
 }
 
+/// System directories; on macOS the developer tools first, so that `git` in a cell or
+/// a job runs directly instead of through its `/usr/bin` shim, which looks the tool up
+/// again in every fresh `TMPDIR` (`shell_path::developer_bin`).
 #[cfg(not(windows))]
 fn system_dirs() -> Vec<String> {
-    vec!["/usr/bin".to_owned(), "/bin".to_owned()]
+    codeharness_platform::shell_path::developer_bin()
+        .and_then(|bin| bin.to_str().map(str::to_owned))
+        .filter(|bin| !bin.contains(PATH_SEPARATOR))
+        .into_iter()
+        .chain(["/usr/bin".to_owned(), "/bin".to_owned()])
+        .collect()
 }
 
 /// System directories, then git, which cells expect to find.
