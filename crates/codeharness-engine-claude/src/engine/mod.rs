@@ -74,8 +74,14 @@ fn client_uuid() -> String {
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     );
-    let hash = codeharness_core::harness::runtime_session_key(&seed);
-    let h = &hash[12..];
+    let key = codeharness_core::harness::runtime_session_key(&seed);
+    // The hex digest after the key's prefix, whatever that prefix: slicing at a fixed offset broke
+    // when `escape-task-` became `codeharness-task-` (0.2.0), and the SDK bridge refuses the result.
+    let h = key.rsplit('-').next().unwrap_or_default();
+    assert!(
+        h.len() >= 32 && h.bytes().all(|b| b.is_ascii_hexdigit()),
+        "runtime_session_key must end with a hex digest: {key}"
+    );
     format!(
         "{}-{}-4{}-a{}-{}",
         &h[..8],

@@ -315,3 +315,27 @@ fn a_turn_refused_by_a_used_up_window_says_which_and_when_it_reopens() {
         })
     );
 }
+
+#[test]
+fn client_uuids_are_valid_v4_uuids_the_sdk_bridge_accepts() {
+    // The bridge validates every user message's uuid (`z.uuid()`); since 0.2.0 an invalid one made
+    // it stop reading, and every SDK turn waited for its time limit.
+    let (a, b) = (client_uuid(), client_uuid());
+    for id in [&a, &b] {
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12],
+            "{id}"
+        );
+        assert!(
+            id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()),
+            "{id}"
+        );
+        assert!(
+            parts[2].starts_with('4') && parts[3].starts_with('a'),
+            "{id}"
+        );
+    }
+    assert_ne!(a, b);
+}
