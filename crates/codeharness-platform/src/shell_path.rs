@@ -342,69 +342,17 @@ fn probe() -> Option<OsString> {
 static LOGIN_PATH: Mutex<Option<OsString>> = Mutex::new(None);
 
 /// The login shell's PATH merged with the inherited one, minus the entries inside
-/// the temporary directory ([`without_temporary`]), with the developer tools ahead of
-/// their shims ([`with_developer_tools`]), read once per process: up to a few seconds
-/// the first time.
+/// the temporary directory ([`without_temporary`]), read once per process: up to a
+/// few seconds the first time.
 pub fn login_path() -> OsString {
     let mut cached = LOGIN_PATH.lock().unwrap_or_else(|p| p.into_inner());
     cached
         .get_or_insert_with(|| {
             let inherited = std::env::var_os("PATH");
             let merged = merge_paths(probe().as_deref(), inherited.as_deref());
-            with_developer_tools(&without_temporary(&merged, &std::env::temp_dir()))
+            without_temporary(&merged, &std::env::temp_dir())
         })
         .clone()
-}
-
-/// macOS: the folder of the developer tools behind `/usr/bin`'s shims (`git`, `make`,
-/// `clang`…), as `xcode-select -p` names it, read once per process; `None` without
-/// developer tools and elsewhere. A shim runs its tool through `xcrun`, whose cache
-/// lives in `TMPDIR`: under a sandbox that gives each task a fresh `TMPDIR`, every shim
-/// call then looked the tool up again, 1 to 2 s each (`git status` at Claude Code's
-/// start, `git` in a kernel job).
-pub fn developer_bin() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-        DIR.get_or_init(|| {
-            let output = Command::new("/usr/bin/xcode-select")
-                .arg("-p")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            let dir = String::from_utf8(output.stdout).ok()?;
-            let bin = Path::new(dir.trim()).join("usr/bin");
-            (output.status.success() && bin.join("git").is_file()).then_some(bin)
-        })
-        .clone()
-    }
-    #[cfg(not(target_os = "macos"))]
-    None
-}
-
-/// `path` with [`developer_bin`] just before its first `/usr/bin`: a tool found there
-/// runs directly, the same program its shim would run, while what comes before
-/// `/usr/bin` (Homebrew's git, a virtualenv) still wins. Unchanged without developer
-/// tools, without `/usr/bin`, or when the folder is already listed.
-pub fn with_developer_tools(path: &OsStr) -> OsString {
-    match developer_bin() {
-        Some(bin) => insert_before_usr_bin(path, &bin),
-        None => path.to_owned(),
-    }
-}
-
-fn insert_before_usr_bin(path: &OsStr, bin: &Path) -> OsString {
-    let entries: Vec<PathBuf> = std::env::split_paths(path).collect();
-    let Some(at) = entries.iter().position(|e| e == Path::new("/usr/bin")) else {
-        return path.to_owned();
-    };
-    if entries.iter().any(|e| e == bin) {
-        return path.to_owned();
-    }
-    let mut entries = entries;
-    entries.insert(at, bin.to_path_buf());
-    std::env::join_paths(entries).unwrap_or_else(|_| path.to_owned())
 }
 
 /// The next [`login_path`] asks the shell again: a CLI installed since is found.
@@ -538,31 +486,6 @@ pub fn shim_target(text: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn developer_tools_go_just_before_usr_bin_and_nowhere_else() {
-        let bin = Path::new("/Dev/usr/bin");
-        let path = OsStr::new("/opt/homebrew/bin:/usr/bin:/bin");
-        assert_eq!(
-            insert_before_usr_bin(path, bin),
-            OsString::from("/opt/homebrew/bin:/Dev/usr/bin:/usr/bin:/bin")
-        );
-        // Already listed, or no /usr/bin to shadow: left as it is.
-        let listed = OsStr::new("/Dev/usr/bin:/usr/bin");
-        assert_eq!(insert_before_usr_bin(listed, bin), listed.to_owned());
-        let without = OsStr::new("/opt/homebrew/bin:/bin");
-        assert_eq!(insert_before_usr_bin(without, bin), without.to_owned());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_developer_tools_hold_the_git_the_shim_runs() {
-        // On a Mac with developer tools, the folder holds a real git, not a shim.
-        if let Some(bin) = developer_bin() {
-            assert!(bin.join("git").is_file());
-            assert_ne!(bin, Path::new("/usr/bin"));
-        }
-    }
 
     /// A per-session wrapper directory under the temporary directory (cmux's
     /// `cmux-cli-shims/<id>`) is dropped, written as is or through a link to it;
