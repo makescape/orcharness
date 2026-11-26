@@ -375,22 +375,21 @@ impl Harness {
                         })
                         .and_then(|()| {
                             *attempt += 1;
-                            self.record(
-                                &task.id,
-                                Some(turn),
-                                "runtime.turn_continued",
-                                json!({
-                                    "error": error.to_string(),
-                                    "attempt": *attempt,
-                                    "max": max,
-                                    "cause": match &temporary {
-                                        Some(refusal) => refusal.kind(),
-                                        None if output_cut => "output_cut",
-                                        None => "failure",
-                                    },
-                                    "waitedMs": waited.map(|w| u64::try_from(w.as_millis()).unwrap_or(u64::MAX)),
-                                }),
-                            )?;
+                            let mut continued = json!({
+                                "error": error.to_string(),
+                                "attempt": *attempt,
+                                "max": max,
+                                "cause": match &temporary {
+                                    Some(refusal) => refusal.kind(),
+                                    None if output_cut => "output_cut",
+                                    None => "failure",
+                                },
+                            });
+                            if let Some(waited) = waited {
+                                continued["waitedMs"] =
+                                    json!(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX));
+                            }
+                            self.record(&task.id, Some(turn), "runtime.turn_continued", continued)?;
                             engine.continue_turn(prompt)?;
                             task.spend.start_turn();
                             Ok(())

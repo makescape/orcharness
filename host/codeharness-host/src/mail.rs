@@ -14,6 +14,8 @@ pub(crate) struct Postman {
     machine: Weak<Machine>,
     held: Arc<Mutex<HashMap<String, Hold>>>,
     scheduled: Mutex<HashSet<String>>,
+    /// The tasks whose turn failed, for the quota relay to look at.
+    relays: crate::fallback::relay::Signals,
 }
 
 impl Postman {
@@ -29,6 +31,7 @@ impl Postman {
             machine: Arc::downgrade(machine),
             held,
             scheduled: Mutex::default(),
+            relays: crate::fallback::relay::Signals::default(),
         });
         let weak = Arc::downgrade(&postman);
         harness.set_mail_notifier(move |task| {
@@ -37,6 +40,10 @@ impl Postman {
             }
         });
         postman
+    }
+
+    pub(crate) fn relays(&self) -> &crate::fallback::relay::Signals {
+        &self.relays
     }
 
     pub(crate) fn turn_ended(
@@ -48,6 +55,10 @@ impl Postman {
         // A preparation failure may leave the same mail pending. Retrying it
         // immediately would spin forever for an unavailable worker engine.
         self.queue_plan(coordinator.unwrap_or(task), false);
+        if failed {
+            // A provider's refusal may call for a relay; the relay reads the journal.
+            self.relays.signal(task);
+        }
         if !failed {
             self.notify(task);
         } else if let Some(harness) = self.harness.upgrade() {

@@ -487,6 +487,16 @@ pub struct EngineChoice(&'static Entry);
 
 impl EngineChoice {
     pub fn parse(name: &str) -> Result<Self, String> {
+        #[cfg(all(test, unix))]
+        if let Some(found) = TEST_ENGINES.with(|engines| {
+            engines
+                .borrow()
+                .iter()
+                .find(|choice| choice.id() == name)
+                .copied()
+        }) {
+            return Ok(found);
+        }
         ENGINES
             .iter()
             .find(|entry| entry.id == name)
@@ -1395,4 +1405,21 @@ mod tests {
             .unwrap();
         assert!(refused.contains("hors du noyau isolé"), "{refused}");
     }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Engines a test of this thread names (the scripted ACP agent), found by
+    /// [`EngineChoice::parse`] before the registry: a relay resolves its engine by name.
+    static TEST_ENGINES: std::cell::RefCell<Vec<EngineChoice>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Makes `choice` the engine of its name for this thread's lookups (tests only).
+#[cfg(all(test, unix))]
+pub(crate) fn name_for_this_thread(choice: EngineChoice) {
+    TEST_ENGINES.with(|engines| {
+        let mut engines = engines.borrow_mut();
+        engines.retain(|known| known.id() != choice.id());
+        engines.push(choice);
+    });
 }

@@ -119,8 +119,38 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
                 str_of(info, "status")
             ))]
         }
+        // A relay after a refused turn (`quota_fallback` with a cause): what was decided,
+        // as `relay key=value … · reason` for a window to say in its words.
+        kind if kind.ends_with(".quota_fallback") && !p["cause"].is_null() => {
+            vec![emit.notice(relay_notice(p))]
+        }
         kind => acp(emit, kind),
     }
+}
+
+/// `relay decision=wait from=claude to=- limit=seven_day resets=<ms> due=<ms> · <reason>`:
+/// `-` for what is unknown. The values never hold a space: ids, window names, numbers.
+pub(super) fn relay_notice(p: &Value) -> String {
+    let word = |value: &Value| match value {
+        Value::String(text) if !text.is_empty() => text.replace(char::is_whitespace, "_"),
+        Value::Number(number) => number.to_string(),
+        _ => "-".into(),
+    };
+    let resets = if p["resetsAtMs"].is_null() {
+        &p["window"]["resetsAtMs"]
+    } else {
+        &p["resetsAtMs"]
+    };
+    format!(
+        "relay decision={} from={} to={} limit={} resets={} due={} · {}",
+        word(&p["decision"]),
+        word(&p["from"]),
+        word(&p["to"]),
+        word(&p["cause"]["refusal"]["limit"]),
+        word(resets),
+        word(&p["dueMs"]),
+        str_of(p, "reason")
+    )
 }
 
 /// `engine.<agent>.<what>` of an ACP agent (DEV-ESC-69): its reasoning, a refusal and
@@ -294,6 +324,58 @@ mod tests {
             &entries[3].content[0],
             Block::ToolResult { status, tool_use_id, .. } if status == "error" && tool_use_id == "i1"
         ));
+    }
+
+    #[test]
+    fn a_relay_decision_is_a_notice_and_a_dispatch_decision_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let add = |kind: &str, payload| {
+            journal.append("t", Some(2), kind, payload).unwrap();
+        };
+        // Before a dispatch: said by `task.engine_changed`, not here.
+        add(
+            "engine.claude.quota_fallback",
+            json!({ "decision": "switch", "from": "claude", "to": "codex", "reason": "r" }),
+        );
+        add(
+            "engine.claude.quota_fallback",
+            json!({
+                "decision": "wait", "from": "claude", "to": null, "dueMs": 1_800_000_030_000_i64,
+                "resetsAtMs": 1_800_000_000_000_i64,
+                "reason": "quota de claude épuisé, aucune instance de secours disponible : attente",
+                "cause": { "failedSeq": 7, "refusal": { "kind": "quota", "limit": "seven_day" } },
+            }),
+        );
+        add(
+            "engine.scripted.quota_fallback",
+            json!({
+                "decision": "switch", "from": "scripted", "to": "scripted-b",
+                "window": { "limit": "seven_day", "resetsAtMs": null },
+                "reason": "quota de scripted épuisé : bascule sur scripted-b",
+                "cause": { "failedSeq": 9, "refusal": { "kind": "quota", "limit": "seven_day" } },
+            }),
+        );
+        let entries = project(&journal.task_events("t").unwrap());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].content[0],
+            Block::Notice {
+                kind: "engine.claude.quota_fallback".into(),
+                text: "relay decision=wait from=claude to=- limit=seven_day resets=1800000000000 \
+                    due=1800000030000 · quota de claude épuisé, aucune instance de secours disponible : attente"
+                    .into()
+            }
+        );
+        assert_eq!(
+            entries[1].content[0],
+            Block::Notice {
+                kind: "engine.scripted.quota_fallback".into(),
+                text: "relay decision=switch from=scripted to=scripted-b limit=seven_day resets=- \
+                    due=- · quota de scripted épuisé : bascule sur scripted-b"
+                    .into()
+            }
+        );
     }
 
     #[test]

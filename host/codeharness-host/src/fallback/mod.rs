@@ -14,6 +14,9 @@
 //! [`decide`] is pure; this file is the edge: flag, policy file, instance reads, journal.
 mod decide;
 mod policy;
+pub(crate) mod relay;
+#[cfg(test)]
+mod relay_tests;
 #[cfg(test)]
 mod tests;
 
@@ -96,9 +99,22 @@ pub fn observed_from(view: &InstanceView, account: &AccountView) -> Observed {
             live: account.live,
         }
     };
+    let subscription = account
+        .email
+        .as_deref()
+        .filter(|email| !email.is_empty())
+        .map(|email| {
+            format!(
+                "{}:{}:{}",
+                account.provider,
+                email.to_ascii_lowercase(),
+                account.organization.as_deref().unwrap_or("")
+            )
+        });
     Observed::Ready {
         driver: view.driver.clone(),
         usage,
+        subscription,
     }
 }
 
@@ -339,6 +355,7 @@ impl HarnessHost {
             home: None,
             window: None,
             skipped: Vec::new(),
+            cause: None,
         };
         let mut payload = failed.payload();
         payload["decision"] = "failed".into();
@@ -433,7 +450,22 @@ impl HarnessHost {
         };
         let current = InstanceId::parse(&view.instance)?;
         let busy = view.state != TaskState::Idle;
-        let mut decision = self.quota_decision(task_id, &current, busy, observe)?;
+        let decision = self.quota_decision(task_id, &current, busy, observe)?;
+        self.apply_to_open_session(task_id, &view, &current, decision, turn, identity)
+    }
+
+    /// Applies `decision`, taken for the open session `view` on `current`: a switch closes
+    /// it while idle and reopens it on the decided instance with `turn` as its first;
+    /// anything else is journaled and gives `turn` back, to send as usual.
+    pub(crate) fn apply_to_open_session(
+        &self,
+        task_id: &str,
+        view: &TaskView,
+        current: &InstanceId,
+        mut decision: Decision,
+        turn: Turn,
+        identity: Option<&crate::attachments::RequestIdentity>,
+    ) -> Result<Option<Turn>, String> {
         let Outcome::Switch { to, driver, .. } = decision.outcome.clone() else {
             if let Err(error) = self.journal_decision(task_id, view.engine, &decision) {
                 eprintln!("[codeharness] {error}");

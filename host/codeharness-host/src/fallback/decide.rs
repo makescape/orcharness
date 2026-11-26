@@ -26,6 +26,9 @@ pub enum Observed {
     Ready {
         driver: String,
         usage: Usage,
+        /// The subscription its account signs in to (provider, address, organization),
+        /// when read: two instances of one subscription share its windows.
+        subscription: Option<String>,
     },
 }
 
@@ -122,6 +125,9 @@ pub struct Decision {
     /// The exhausted window that made the task leave `from`.
     pub window: Option<Window>,
     pub skipped: Vec<Skipped>,
+    /// What made the host decide, when it was not a dispatch: the refused turn a relay
+    /// answers (`failedSeq`, `refusal`). Journaled as `cause`.
+    pub cause: Option<Value>,
 }
 
 impl Decision {
@@ -153,6 +159,7 @@ impl Decision {
             "home": self.home,
             "window": self.window,
             "skipped": self.skipped,
+            "cause": self.cause,
         })
     }
 }
@@ -185,6 +192,7 @@ pub fn decide(
         home: home.cloned(),
         window: None,
         skipped: Vec::new(),
+        cause: None,
     };
     if !enabled {
         return decision(Outcome::Untouched, home);
@@ -212,7 +220,7 @@ pub fn decide(
     let mut home_note = None;
     if let Some(home) = home {
         match look(home) {
-            Observed::Ready { driver, usage } => match quota(&usage, standing.now_ms) {
+            Observed::Ready { driver, usage, .. } => match quota(&usage, standing.now_ms) {
                 Quota::Open => {
                     return decision(
                         Outcome::Switch {
@@ -245,8 +253,12 @@ pub fn decide(
     let Some(fallbacks) = policy.fallbacks_of(current) else {
         return stay_on_fallback(home_note);
     };
-    let usage = match look(current) {
-        Observed::Ready { usage, .. } => usage,
+    let (usage, subscription) = match look(current) {
+        Observed::Ready {
+            usage,
+            subscription,
+            ..
+        } => (usage, subscription),
         other => {
             return decision(
                 Outcome::Stay(format!("{current} : {}", unavailable(&other))),
@@ -279,7 +291,14 @@ pub fn decide(
     // 3. Its fallbacks, in the policy's order: the first one ready and open.
     for target in fallbacks {
         let reason = match look(target) {
-            Observed::Ready { driver, usage } => match quota(&usage, standing.now_ms) {
+            // Another sign-in to the same subscription: its windows are the ones used up.
+            Observed::Ready {
+                subscription: Some(theirs),
+                ..
+            } if subscription.as_ref() == Some(&theirs) => {
+                format!("même abonnement que {current} : sa limite est la même")
+            }
+            Observed::Ready { driver, usage, .. } => match quota(&usage, standing.now_ms) {
                 Quota::Open => {
                     decided.outcome = Outcome::Switch {
                         to: target.clone(),

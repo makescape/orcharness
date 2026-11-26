@@ -72,6 +72,8 @@ impl Daemon {
     pub fn listen(self: &Arc<Self>, listener: UnixListener) {
         // Flag `schedules` off: nothing starts, nothing is read.
         crate::schedules::spawn(Arc::clone(self));
+        // Flag `quota.fallback` off: nothing starts, nothing is read.
+        crate::fallback::relay::spawn(Arc::clone(self));
         for stream in listener.incoming().flatten() {
             let daemon = Arc::clone(self);
             // Register synchronously: a reset cannot miss an accepted connection.

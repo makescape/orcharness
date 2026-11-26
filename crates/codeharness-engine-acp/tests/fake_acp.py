@@ -15,9 +15,9 @@ FAKE_TURN=wait           a reply once the file FAKE_RELEASE exists
 FAKE_TURN=hold           one run_code that writes its kernel's pid to kernel.pid, then sleeps
 FAKE_TURN=code           one run_code of the cell in the file FAKE_CODE, its output as the reply
 FAKE_TURN=crash          the first time, dies mid-turn (code 3, a secret on stderr); then a reply
-FAKE_TURN=quota          while the file FAKE_QUOTA exists (default `exhausted` in the agent's own
-                         folder, its instance's home: one account used up, another not), one run_code
-                         that writes partial.txt, then `session/prompt` fails with a weekly limit;
+FAKE_TURN=quota          when the file FAKE_QUOTA exists (default `exhausted` in the agent's folder),
+                         one run_code that writes partial.txt, then the file is removed and
+                         `session/prompt` fails with a weekly limit: the account used up once;
                          otherwise one run_code that copies partial.txt to done.txt, a reply
 FAKE_PID                a file the agent writes its pid to when it starts
 FAKE_BROKEN             a file which, when it exists, makes the agent die at `initialize` (code 4)
@@ -180,6 +180,7 @@ def turn(rid, params):
             code = "codeharness.write_file('partial.txt', 'moitié\\n')\nprint('écrit')"
             state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
             update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "q1", "status": "completed"})
+            os.remove(marker)
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603,
                   "message": "You've hit your weekly limit · resets Nov 30, 4am"}})
             return

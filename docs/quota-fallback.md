@@ -1,7 +1,7 @@
 # Quota fallback (`quota.fallback`)
 
 Experimental, off by default. Owner: `host/codeharness-host/src/fallback/` (`decide.rs` pure decision, `policy.rs` file,
-`mod.rs` host edge). Turn it on per machine: `flags.json` `{"quota.fallback": true}`, `CODEHARNESS_FLAGS` or `--flag`.
+`mod.rs` host edge, `relay.rs` the relay after a refused turn). Turn it on per machine: `flags.json` `{"quota.fallback": true}`, `CODEHARNESS_FLAGS` or `--flag`.
 
 ## Contract
 
@@ -14,6 +14,8 @@ policy file, then real usage, and may move the task to another provider instance
 - Never onto an instance the policy does not list for the current one. An empty list is an explicit refusal.
 - Never during a turn: a running, starting or failed session is left alone; the session is closed under the sessions
   lock only while idle on the instance decided for.
+- Another sign-in to the same subscription (same provider, address and organization, as the account reads) is no
+  fallback: it shares the used-up window. It is skipped with its reason.
 - Unknown usage is unknown, never zero: no reading of the current instance (or only windows without a percentage)
   decides nothing; a fallback whose usage is unknown is skipped.
 - A fallback that is unknown on this machine, disabled, unavailable, signed out or without its engine's program is
@@ -89,3 +91,44 @@ later change chosen in the window ends the chain. This survives a restart: the j
 `fallbacks`, `maxFallbacks`); `harness_quota_fallbacks_save` (works) takes `{fallbacks}`, checks it whole with
 `policy::parse`, then replaces the file (`modules::replace`: written whole; a file that did not read is kept beside as
 `engine-fallbacks.json.illisible`). Refused while the flag is off, naming it, before any file is read. Lines above that say "no RPC" describe phase 1.
+
+## Refused turns (phase 3, 26/11/2026)
+
+**Classification (core).** `Engine::refusal()` says why the provider refused the turn that just failed, journaled as
+`refusal` in `turn.failed` (`codeharness_core::refusal`): `quota` (`limit`, `resetsAtMs`), `rate_limited`
+(`retryAfterMs`), `overloaded`, `connection`, `spend_cap`. Claude reads the turn's `rate_limit_event` whose status is
+`rejected` first (window and reset time), then the assistant `error`, `api_error_status` and the result's words (a plain
+429 is never a quota); Codex reads `codexErrorInfo` (`usageLimitExceeded`, `rateLimitExceeded`, `serverOverloaded`,
+the spend limits, the connection failures) and names the used-up window from the last `account/rateLimits/updated`;
+an ACP agent is read by its error's words.
+
+**Temporary refusals (core).** `rate_limited` and `connection` are waited out, then the same session goes on, within
+the four continuations of a turn (`runtime.turn_continued`, `cause` the kind, `waitedMs`): the provider's delay, else
+15 s doubled at each attempt, never more than 2 min. A stop ends the wait without another request. A quota or a
+spending limit is never retried on the same account. `overloaded` keeps the continuation it already had.
+
+**The relay (host, `relay.rs`).** With the flag on, a session whose turn failed tells the relay (`Postman::turn_ended`);
+a thread of the daemon (`relay::spawn`, next to the schedules) looks at it within 250 ms, and at every pending relay
+every 5 s:
+
+- Only the task's last `turn.failed`, with a `quota` refusal and no `turn.started` since, is answered. A spending
+  limit is never relayed: a billed account needs the user's word.
+- Durable intent: the task is written to `<data>/quota-relays.json` (`{version: 1, relays: {task: {failedSeq,
+  dueMs}}}`) before anything is done, and removed once it went on. A file that does not read stops the relay and is
+  kept as it is. A restart replays the file; an entry whose task took a turn since is dropped, so a relay done before
+  the stop is never done twice.
+- Stopped first: an `engine.execution_unconfirmed` in the refused turn blocks the task (`blocked`, once): the old
+  attempt may still write, the user checks the worktree and resumes it.
+- The decision is `decide`'s, the instance that refused read as exhausted on the refused window whatever its usage
+  says. A switch is the window's engine switch (an idle session closed and reopened, a closed task resumed), with a
+  first prompt saying the previous turn stopped at its account's limit and that the worktree keeps its files; the
+  engine starts from the recap.
+- No relay: the task waits (`wait`, `dueMs`) until the window's reset time plus 30 s, or an hour when the provider gave
+  none; then the turn is sent as a window sends it (`resume`), the dispatch's own fallback applying (home first). A
+  refusal again starts a new cycle.
+- Journal: the decisions are `engine.<engine>.quota_fallback` with `cause: {failedSeq, refusal}`; the transcript shows
+  them as `relay decision=… from=… to=… limit=… resets=… due=… · reason` notices, the ones without a cause stay out.
+
+Tests: `fallback::relay_tests` (journal-only unhappy paths, then a real session of the scripted ACP agent refused for
+its weekly limit after it wrote a file, relayed to a second instance that goes on from that file), `refusals` in
+`tests/end_to_end` (temporary limits), the engines' `refusal` tests.
