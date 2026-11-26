@@ -124,23 +124,6 @@ test('a shutdown read with the tools list starts no Claude Code', async () => {
   expect(existsSync(fake.started)).toBe(false)
 }, 15_000)
 
-test('a large reply reaches a host that reads late, whole, before the bridge exits', async () => {
-  const child = Bun.spawn([process.execPath, main, '--codeharness-sdk-cli', '/bin/true', '--tools', '', '--no-session-persistence'],
-    { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' })
-  // Without a session a control is refused with a reply echoing its id: a 4 MiB id, a 4 MiB reply,
-  // far beyond the pipe's buffer.
-  const id = 'x'.repeat(4 * 1024 * 1024)
-  child.stdin.write(`${JSON.stringify({ type: 'control_request', request_id: id, request: { subtype: 'get_usage' } })}\n`)
-  child.stdin.end()
-  await Bun.sleep(400)
-  const text = await new Response(child.stdout).text()
-  expect(await child.exited).toBe(0)
-  expect(text.endsWith('\n')).toBe(true)
-  const reply = JSON.parse(text.trim())
-  expect(reply.response.request_id).toBe(id)
-  expect(reply.response.subtype).toBe('error')
-}, 15_000)
-
 test('an initialize cut by a shutdown still gets its reply', async () => {
   const fake = fakeCli()
   const child = Bun.spawn([process.execPath, main, '--codeharness-sdk-cli', fake.cli, '--tools', '', '--no-session-persistence'],
@@ -167,4 +150,34 @@ test('an initialize cut by a shutdown still gets its reply', async () => {
     .filter(frame => frame.type === 'control_response' && frame.response.request_id === 'h1')
   expect(replies.map(frame => frame.response.subtype)).toEqual(['error'])
   expect(existsSync(fake.started)).toBe(false)
+}, 15_000)
+
+// A host with a plain pipe (Bun's own spawn reads its children eagerly): a 4 MiB reply, far beyond the
+// pipe's buffer, read after `delay` seconds. Prints the bridge's exit code and the bytes received.
+const lateHost = `
+import json, subprocess, sys, time
+bun, main, delay = sys.argv[1], sys.argv[2], float(sys.argv[3])
+p = subprocess.Popen([bun, main, '--codeharness-sdk-cli', '/bin/true', '--tools', '', '--no-session-persistence'],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+p.stdin.write((json.dumps({'type': 'control_request', 'request_id': 'x' * (4 * 1024 * 1024),
+                           'request': {'subtype': 'get_usage'}}) + '\\n').encode())
+p.stdin.close()
+time.sleep(delay)
+data = p.stdout.read()
+print(json.dumps({'code': p.wait(), 'bytes': len(data), 'whole': data.endswith(b'\\n')}))
+`
+async function lateRead(delay: number) {
+  const host = Bun.spawn(['python3', '-I', '-c', lateHost, process.execPath, main, String(delay)], { stdout: 'pipe', stderr: 'inherit' })
+  return JSON.parse(await new Response(host.stdout).text()) as { code: number; bytes: number; whole: boolean }
+}
+
+test('a large reply reaches a host that reads a little late, whole', async () => {
+  const result = await lateRead(0.3)
+  expect(result).toEqual({ code: 0, bytes: 4 * 1024 * 1024 + 112, whole: true })
+}, 15_000)
+
+test('output the host never read in time is a failure, not a clean exit', async () => {
+  const result = await lateRead(2)
+  expect(result.whole).toBe(false)
+  expect(result.code).toBe(1)
 }, 15_000)

@@ -183,7 +183,12 @@ impl ClaudeProcess {
     pub fn exit(&mut self) -> Option<codeharness_core::engine::EngineExit> {
         let mut ended = self.reaped || exited_unreaped(&mut self.child);
         #[cfg(unix)]
-        if self.tree && !self.reaped && (ended || self.closed.is_some()) {
+        if self.tree && !self.reaped {
+            if !ended && self.closed.is_none() {
+                // Running, its stream open: nothing to learn yet, and nothing below may collect
+                // it (it could end in between, and be collected before its group is ended).
+                return None;
+            }
             // About to be collected below (or killed then collected, once its stream closed):
             // its group goes first, while that id is still its own, so no Claude Code outlives it.
             if !ended {

@@ -15,10 +15,14 @@ const pending = new Map<string, { resolve: (value: unknown) => void; reject: (er
 // a diagnostic the host has not read yet is never cut by the exit.
 let pendingWrites = 0
 let onDrained: (() => void) | undefined
+// Output the host never got (a failed write, a closed pipe): the exit says so.
+let lost = false
 function write(stream: NodeJS.WriteStream, text: string) {
   pendingWrites++
-  stream.write(text, () => { if (--pendingWrites === 0) onDrained?.() })
+  stream.write(text, error => { if (error) lost = true; if (--pendingWrites === 0) onDrained?.() })
 }
+process.stdout.on('error', () => { lost = true })
+process.stderr.on('error', () => { lost = true })
 function send(value: unknown) { write(process.stdout, JSON.stringify(value) + '\n') }
 function reply(id: unknown, value: unknown) {
   send({ type: 'control_response', response: { subtype: 'success', request_id: id, response: value } })
@@ -113,9 +117,9 @@ async function control(frame: Message) {
 // Claude Code is gone (its session's stream ends), or EXIT_GRACE_MS after closing. The host then
 // kills the bridge's process group, so a Claude Code that would not stop never outlives it.
 const EXIT_GRACE_MS = 1000
-// What the host has not read yet (a reply, the fatal diagnostic) gets this long to reach it,
-// within the host's own 2 s grace period.
-const FLUSH_MS = 1500
+// What the host has not read yet (a reply, the fatal diagnostic) gets this long to reach it:
+// EXIT_GRACE_MS and FLUSH_MS together stay within the host's own 2 s grace period.
+const FLUSH_MS = 700
 let finishing = false
 /** The only way out: once, after every write drained (bounded), with the status set so far. */
 function finish() {
@@ -124,9 +128,16 @@ function finish() {
   // The replies of controls that closing just rejected are written by handlers that run after
   // this call: let them run first, then wait for every write.
   setImmediate(() => {
-    const drained = new Promise<void>(resolve => { if (pendingWrites === 0) resolve(); else onDrained = resolve })
-    const bound = new Promise(resolve => setTimeout(resolve, FLUSH_MS))
-    void Promise.race([drained, bound]).then(() => process.exit(process.exitCode ?? 0))
+    const drained = new Promise<boolean>(resolve => {
+      if (pendingWrites === 0) resolve(true)
+      else onDrained = () => resolve(true)
+    })
+    const bound = new Promise<boolean>(resolve => setTimeout(() => resolve(false), FLUSH_MS))
+    void Promise.race([drained, bound]).then(complete => {
+      // Output the host may not have: never a clean exit (a fatal frame's 1 stays 1).
+      if (!complete || lost) process.exitCode = 1
+      process.exit(process.exitCode ?? 0)
+    })
   })
 }
 function close() {

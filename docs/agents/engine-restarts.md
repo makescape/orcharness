@@ -184,15 +184,19 @@ Tests include `two_reasoning_cuts_fail_after_one_continuation`,
 and its group id stays its own until its status is collected: both `exit` (which learns how the bridge ended, then
 collects it) and `Drop` watch it without collecting it (`waitid` with `WNOWAIT`) and kill its whole group first, so a
 Claude Code that outlives its bridge (one that ignores SIGTERM) dies with it; once collected (`reaped`), nothing is
-killed any more. `Drop` sends `shutdown` without blocking (a non-blocking write of one short frame): a bridge that
-stopped reading gets no grace period, it is killed at once; otherwise it gets up to 2 s (`SHUTDOWN_GRACE`). Windows
-keeps its `taskkill /T` of a bridge still running. Once the bridge has ended, the stderr tail waits up to 200 ms for
+killed any more. `exit` leaves a running bridge whose stream is open untouched (it returns `None` without collecting
+anything). `Drop` sends `shutdown` without blocking (a non-blocking write of one short frame): a bridge that stopped
+reading gets no grace period, it is killed at once; otherwise it gets up to 2 s (`SHUTDOWN_GRACE`). Windows keeps its
+`taskkill /T` of a bridge still running, with two limits: the `shutdown` write there can block on a bridge that
+stopped reading, and a bridge that exits first, outside a kill-on-close Job Object, leaves its tree to itself. Once the bridge has ended, the stderr tail waits up to 200 ms for
 its last lines (`STDERR_SETTLE`), read by another thread. Before, once a session had started, the SDK kept the bridge's
 event loop alive after `session.close()`: the bridge never exited and every task closed 2 s late.
 
 The bridge (`claude-sdk/src/main.ts`) counts every write to stdout and stderr until the stream has taken it, and has
 one way out, `finish`: once, after the replies of the controls it just rejected are written and every write drained
-(at most `FLUSH_MS`, 1.5 s), with the status set so far (1 after a fatal frame). It runs as soon as its session's
+(at most `FLUSH_MS`, 700 ms, so that `EXIT_GRACE_MS` and it stay within the host's 2 s), with the status set so far:
+1 after a fatal frame, and 1 when output may not have reached the host (a failed write, or writes still pending at
+the deadline), never a clean exit over lost output. It runs as soon as its session's
 stream ends after closing, `EXIT_GRACE_MS` after closing at the latest, and at once without a session or on SIGTERM. A
 shutdown read while `initialize` waits for the tools list starts no Claude Code and still answers that `initialize`.
 A Claude Code that ends on its own, even cleanly, is a fatal error the host sees at once instead of at its turn limit.
@@ -200,6 +204,7 @@ Claude Code's own graceful stop is kept: it protects the transcript a resumed se
 
 Tests: `claude-sdk/tests/lifecycle.test.ts` (through the fake Claude Code: shutdown with a live session and Claude Code
 gone after it, Claude Code ending cleanly during a turn, a shutdown read with the tools list, an `initialize` cut by a
-shutdown, a 4 MiB reply to a host that reads late, the end of input, a refused frame) and `shutdown_tests` in
+shutdown, a 4 MiB reply through a plain pipe read a little late (whole, status 0) or too late (status 1), the end of
+input, a refused frame) and `shutdown_tests` in
 `stream.rs` (a child ignoring SIGTERM is gone after `Drop` and after `exit`, a bridge that stopped reading with a full
 stdin is killed at once).
