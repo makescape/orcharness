@@ -1,6 +1,6 @@
 # Schedules (flag `schedules`, phase 1)
 
-Owner: `host/escape-host/src/schedules/`. Off by default (`Stage::Experimental`). Off: no thread, no file read.
+Owner: `host/codeharness-host/src/schedules/`. Off by default (`Stage::Experimental`). Off: no thread, no file read.
 
 ## Contract
 
@@ -10,8 +10,8 @@ the queue, budgets, project trust, session placement and the sandbox apply uncha
 listens, no port opens.
 
 The loop (`schedules::spawn`) ticks every 30 s and re-reads the file each tick (applied without restart). Started by
-`Daemon::listen` (`escaped`, `escape-server`). The window's embedded host must call
-`escape_host::schedules::spawn(Arc::clone(&host))` after opening it (desktop change, not done in phase 1).
+`Daemon::listen` (`codeharnessd`, `codeharness-server`). The window's embedded host must call
+`codeharness_host::schedules::spawn(Arc::clone(&host))` after opening it (desktop change, not done in phase 1).
 
 ## File
 
@@ -99,4 +99,4 @@ desktop calls `spawn`. No UI or RPC: phase 2.
 the bounds a form needs. Reading never sets a broken state file aside (`state::peek`); the loop does at its next tick.
 `harness_schedules_save` (works) takes `{schedules}`, checks it whole with `file::parse` (so `full` and unknown
 fields are refused before anything is written), then replaces the file; the loop reads it at its next tick.
-Refused while the flag is off, naming it, before any file is read. Lines above that say "no RPC" describe phase 1. The desktop's embedded host calls `schedules::spawn` after opening (escape `src-tauri/src/harness/mod.rs`).
+Refused while the flag is off, naming it, before any file is read. Lines above that say "no RPC" describe phase 1. The desktop's embedded host calls `schedules::spawn` after opening (codeharness `src-tauri/src/harness/mod.rs`).

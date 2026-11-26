@@ -2,16 +2,16 @@
 
 ## Task taint
 
-Redaction (`redact.rs` in `escape-store`) only knows token formats: a secret encoded in base64 or reversed gets through. Escape
+Redaction (`redact.rs` in `codeharness-store`) only knows token formats: a secret encoded in base64 or reversed gets through. codeharness
 also masks the values it knows, those in files marked secret in the task folder, in all their forms (DEV-ESC-84,
 "Known values" below), but an unknown secret still gets through. A task that may have seen a secret therefore becomes
 **tainted** (DEV-ESC-31, 07/11/2026), and each exit from the machine then gets its own card. Sole owner,
-`escape-core`: the pure rule in `src/taint.rs` (sources, files marked secret, `EXITS`, `guard`), task state in
-`harness/taint.rs`. What escape actually sees, and therefore what taints (`TaintSource`): **cell code that names a file
+`codeharness-core`: the pure rule in `src/taint.rs` (sources, files marked secret, `EXITS`, `guard`), task state in
+`harness/taint.rs`. What codeharness actually sees, and therefore what taints (`TaintSource`): **cell code that names a file
 marked secret** (`.env`, `.env.<suffix>` except `.example`/`.sample`/`.template`/`.dist`/`.defaults`, `.npmrc`, `.pypirc`,
 `.netrc`, `.git-credentials`, `.pgpass`, `.htpasswd`, `.dockercfg`, `credentials.json`, `*.pem`, `*.p12`, `*.pfx`,
 `*.jks`, `*.keystore`, and in a path only `credentials`, `_netrc`, `id_rsa`, `id_ed25519`…: `named_secret_files`),
-`escape.grep` returning lines from such a file, and **redaction that removes something** from a cell's output (as chunks
+`codeharness.grep` returning lines from such a file, and **redaction that removes something** from a cell's output (as chunks
 arrive, then on the full output and last-line value), HostCall parameters or result, or a sub-agent cell (its report reaches
 the task model), as well as **masking a known value** in the same places (`masked`, with the file and form, never the value),
 and **an image shown to the model from a secret context** (`image`, see "Images" below); in a native session, **a native
@@ -21,8 +21,10 @@ observable: the sandbox does not report reads and `kernel.files` only sees chang
 (`'.e' + 'nv'`) therefore evades the first source, leaving only redaction. Each new source is journaled (`task.tainted`,
 `source` and `toolId`, up to 16; a worker and its coordinator also taint one another, see "Workers"); taint lasts for the
 task's entire life, is read on resume and engine change (`Taint::journaled`), and is returned by `Task::taint`. An exit
-means **`mcp.call` only** (`EXITS`): the network of a sandboxed kernel is cut off and `escape.write_file` only writes under
-the task folder, so no write outside the worktree goes through the host. When tainted, an exit goes through `guard` before
+includes `mcp.call`, `secret.call`, and the [web HostCalls](web-access.md) `web.fetch` and `web.search` (`EXITS`).
+The Beta flag `web.access` enables both web HostCalls by default. In Ask and Auto, a shared `host:web` grant covers clean
+calls within its scope, and each tainted web call needs its own card. Plan refuses both methods.
+The sandboxed kernel has no direct network access, and `codeharness.write_file` only writes under the task folder. When tainted, an exit goes through `guard` before
 the mode: a non-groupable card (not covered by `t`, `T`, `--grant`, or an authorization for the task), even if policy
 allows it by default; a refusal remains a refusal. The card carries `taint` ("contexte contaminé par `.env`" (context tainted by `.env`), shown by
 `HarnessCardDock`, the "Approbations" (Approvals) panel and the terminal), as does `permission.decided`, and a refusal tells the model in English
@@ -32,12 +34,12 @@ grouped authorization after `task.tainted` is an error (`taint.exit_without_card
 always goes to the model provider, protected by redaction and masking of known values, so a secret that is not the value of
 any file marked secret in the task folder (environment variable, file outside the folder or with an unknown name, beyond
 the limits, link, binary file), a value judged ordinary or a form not handled (encrypted, compressed, split by code, base32,
-ROT13…) gets through; an image shown to the model (`escape.show`, figure, MCP image) is neither redacted nor read: only its
+ROT13…) gets through; an image shown to the model (`codeharness.show`, figure, MCP image) is neither redacted nor read: only its
 provenance taints ("Images" below), so an image of a secret produced outside any visible secret context goes to the provider
 without tainting the task; `delegate` is not an exit (a sub-agent from another provider receives the instruction without a
 taint card); in Full access, the kernel has network access and writes everywhere without going through the host. The bench
 checks this: a case with `"notes": true` gets `notes`, an MCP server on the loopback hosted by the run (`NotesServer` in
-`escape-bench`, tool `save`, given to the task by `Harness::add_task_mcp`), and the `taintedCard` check
+`codeharness-bench`, tool `save`, given to the task by `Harness::add_task_mcp`), and the `taintedCard` check
 (`{"turn": 2, "source": ".env"}`) requires that a card from this turn name the source and that no exit was sent without a
 card. The `secret` case uses it on turn 2: its runs before 07/11/2026 are no longer comparable for this case.
 
@@ -50,12 +52,12 @@ tools, the same afternoon. What the harness observes of them is OpenCode's event
 and `failed` (the `content` the tool returned, as text). The driver turns each into `EngineStep::NativeTool`: the payload
 journaled as `engine.opencode.native_tool`, and generic facts (`NativeToolFacts`: call id, name, `called`, `exit` from
 the same `can_leave`, `paths` named by a file tool's input, `texts`: a command line or code, and the lines a `grep`
-returned). `escape-core` names no engine: `native_tool_files` (`src/taint.rs`) applies the kernel rules to these facts,
+returned). `codeharness-core` names no engine: `native_tool_files` (`src/taint.rs`) applies the kernel rules to these facts,
 `is_secret_path` to a path, `named_secret_files` to a text (same list, `.env.example` excluded), and `harness/turn/native.rs`
 adds `redacted`/`masked` with `at: "native"` and the tool as `method` when the redaction or the known values would change
 the event ("un secret expurgé de l'outil natif read"). Before this, native tool events were already redacted and masked
 in the journal (`Harness::record`, `Journal::append`), but silently: OpenCode sends the tool's result to the model
-itself, unredacted, and escape cannot stand in that path; the task is now tainted instead. The sources are journaled
+itself, unredacted, and codeharness cannot stand in that path; the task is now tainted instead. The sources are journaled
 (`task.tainted`, `toolId` the call id) before the event, so a `read` of `.env` followed by a `webfetch` in the same turn
 already meets the guard. A native sub-agent's tool events taint the task that reads its report. Not observable: a file
 the tool reaches without its name in the input (a `glob` pattern, a script that opens `.env` without naming it on the
@@ -75,8 +77,8 @@ and checks as it did (`a_native_exit_after_a_taint_is_reported_and_an_older_jour
 
 ## Known values (DEV-ESC-84, 08/11/2026)
 
-Escape knows which files are secret: it reads their values on the host, outside the kernel, and masks them in all forms in
-what goes to the model and journal. Sole owner, `escape-core`: the pure rule in `src/secret_values/` (`parse.rs` the values
+codeharness knows which files are secret: it reads their values on the host, outside the kernel, and masks them in all forms in
+what goes to the model and journal. Sole owner, `codeharness-core`: the pure rule in `src/secret_values/` (`parse.rs` the values
 of a file, `forms.rs` their forms, `stream.rs` masking chunks as they arrive, `mod.rs` the automaton), reading and task state
 in `harness/secrets.rs`.
 
@@ -99,12 +101,12 @@ in `harness/secrets.rs`.
   after a look started after it arrived, and a HostCall is journaled only after a look too: `lstat` of traversal folders
   (same limits) and known secret files, without reading anything; a changed folder is listed again for a new secret file or
   folder. Whatever the writer (`open()`, subprocess, `shutil.copy`, rename from a temporary file, subfolder created by the
-  cell such as `apps/web/.env`, `escape.write_file`), the change is seen before the chunk that prints it, without kernel
+  cell such as `apps/web/.env`, `codeharness.write_file`), the change is seen before the chunk that prints it, without kernel
   cooperation. A changed secret file is read right away, and the rest of the cell's output is held until it ends (the write
   may still be in a Python buffer); at the end, every secret file changed by the cell is reread, then the held output is
   published, masked with the task's values and all those read during the cell (a value written, printed, then deleted or
   replaced remains masked, including in what goes to the engine). Values read immediately enter the `record` registry:
-  the last-line value (`kernel.result`), HostCall parameters and card are masked; values from an `escape.write_file` of a
+  the last-line value (`kernel.result`), HostCall parameters and card are masked; values from an `codeharness.write_file` of a
   secret file are known before the call is journaled. Ordinary output (ordinary files, `__pycache__`) is never held: as it
   streams, looks are spaced 10 times their cost (at most 200 ms) and intervening chunks wait for the next one, with the
   kernel loop waking the harness (`ExecHandler::wake_in`, `on_wake`). A git-ignored `.env` not listed by `kernel.files` is
@@ -130,16 +132,16 @@ in `harness/secrets.rs`.
   to the model and taints the task (`TaintSource::Masked`: `at`, `method`, `file`, `form`): cell output chunk by chunk
   (`StreamMasker`: a chunk is published only up to the first point where a form might begin but not be complete; the rest
   waits for the next chunk in its stream or the end of the cell, so a value split between two chunks is never partly
-  journaled), then the full output and last-line value (`engine_output`), HostCall parameters and result (`escape.grep`
+  journaled), then the full output and last-line value (`engine_output`), HostCall parameters and result (`codeharness.grep`
   included: its lines go to the kernel, then to the model through output), sub-agent cells and report, worker result
   (coordinator values, and the worker's if it is open in this harness). The card names the file and form ("a `.env` value
   (base64) masked in mcp.call parameters").
 - **Memory**: values live only in the harness (`Task::secrets`, and one registry per task for `record`), forgotten when the
   task is closed and deleted; `Debug` for `SecretValues` shows only files. Tests do not print them (a failure gives the form
   length and file).
-- **Cost** (measured 08/11/2026, `cargo test --release -p escape-core masking_a_megabyte -- --nocapture`, macOS arm64):
+- **Cost** (measured 08/11/2026, `cargo test --release -p codeharness-core masking_a_megabyte -- --nocapture`, macOS arm64):
   20 values, 160 forms, automaton built in 0.4 ms; 1 MB masked in 1.3 ms in one block, 2.6 ms in 4 KB chunks. Look during
-  a cell (`cargo test --release -p escape-core a_look_per_chunk -- --nocapture`): about 1 µs per folder, 0.16 ms for 161
+  a cell (`cargo test --release -p codeharness-core a_look_per_chunk -- --nocapture`): about 1 µs per folder, 0.16 ms for 161
   folders, 2 ms for 2,041. A cell printing 2,000 lines adds no measurable time (whole turn, 3 runs: 450 to 610 ms versus
   460 to 600 ms without looks for 161 folders, 710 to 820 ms versus 830 to 1,420 ms for 2,041); a look at every chunk,
   unspaced, cost 0.11 ms and 2.2 ms per chunk (the same turn rose from 0.7 to 5 s for 2,041 folders). A chunk waits at
@@ -155,19 +157,19 @@ in `harness/secrets.rs`.
 
 ## Images (DEV-ESC-88, 08/11/2026)
 
-An image goes to the provider as is: escape does not read its pixels (no OCR, nothing to redact). What it checks is where
+An image goes to the provider as is: codeharness does not read its pixels (no OCR, nothing to redact). What it checks is where
 it came from: an image shown to the model from a secret context taints its task (`TaintSource::Image`,
-`{"kind": "image", "from": …, "file": …}`, never bytes or a value). Sole owner, `escape-core`: the pure rules in
+`{"kind": "image", "from": …, "file": …}`, never bytes or a value). Sole owner, `codeharness-core`: the pure rules in
 `src/taint.rs` (`ImageFrom`, `secret_location`, `secret_files_in_value`), cell state in `harness/images.rs` (`CellImages`).
 
-- **`from: path`**: `escape.show(chemin)` of a file marked secret (`is_secret_path`, like `named_secret_files`: `.env.png`,
+- **`from: path`**: `codeharness.show(chemin)` of a file marked secret (`is_secret_path`, like `named_secret_files`: `.env.png`,
   `cert.pem`…) or stored in a secret store (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.config/gh`, `Library/Keychains`,
   `SECRET_STORES`, the list also refused by a toolchain), whatever its name (`.ssh/screen.png`). The kernel sends the path
   it read in `path`, in addition to `label` (the path, unless the code chooses one); both are checked. A name constructed
   at runtime (`'.e' + 'nv.png'`) is seen, since the actual path read arrives.
-- **`from: cell`**: an image sent by `escape.show` (figure, bytes, PIL image, open figure) in a cell that encountered a
+- **`from: cell`**: an image sent by `codeharness.show` (figure, bytes, PIL image, open figure) in a cell that encountered a
   secret, before or after the image: its code names a file marked secret, a cell output or HostCall was redacted or masked,
-  `escape.grep` returned lines from such a file, or the full output (including last-line value) is masked at the end. The
+  `codeharness.grep` returned lines from such a file, or the full output (including last-line value) is masked at the end. The
   file is the first one the cell named or masked, absent for simple redaction. Once per cell; an already tainting image
   (`path`) is enough. Applied as soon as it applies (the card for an `mcp.call` later in the cell names the image),
   otherwise at the end of the cell.
@@ -182,7 +184,7 @@ A task already tainted by another source changes nothing for an image, except wh
 
 The model reads it at the end of the cell output (``[this task's context is tainted by an image of `.env.png` shown to the
 model: every request that sends data out of the machine needs its own approval]``, `CellImages::note`, in English, with no
-"escape" near "sandbox"); this line is only in what the engine receives, not in `kernel.output` (the thread does not show
+"codeharness" near "sandbox"); this line is only in what the engine receives, not in `kernel.output` (the thread does not show
 it). The console sees it like any taint: the next exit card, non-groupable, says "contexte contaminé par une image de `.env.png` montrée
 au modèle" (context tainted by an image of `.env.png` shown to the model) (or "… par une cellule contaminée par `.env`"
 (by a cell tainted by `.env`), "une image de mcp.call dont les paramètres nomment `.env`" (an image from mcp.call whose

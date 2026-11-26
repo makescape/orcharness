@@ -1,8 +1,8 @@
 # Contract drift: every night, the LATEST released Codex, Claude Code and OpenCode against
 # their contract tests, so a new upstream release that breaks the contract is known within
 # 24 hours. The pins (CODEX_VERSION, CLAUDE_VERSION, OPENCODE_VERSION) are never changed:
-# the tests take the candidate through ESCAPE_<ENGINE>_CONTRACT_VERSION and its program
-# through ESCAPE_<ENGINE>, as local validation does (docs/agents/engine-programs.md).
+# the tests take the candidate through CODEHARNESS_<ENGINE>_CONTRACT_VERSION and its program
+# through CODEHARNESS_<ENGINE>, as local validation does (docs/agents/engine-programs.md).
 # Its own workflow, never on push or PR: a drift is a red nightly run with a job summary,
 # not a blocked merge. Revalidation steps: docs/agents/release.md, "Contract drift".
 name: contract-drift
@@ -88,14 +88,14 @@ jobs:
               program="$dir/package/bin/codex"
               version=$("$program" --version)
               [[ "$version" == *" $VERSION" ]] || { echo "Codex $VERSION attendu, reçu : $version" >&2; exit 1; }
-              echo "ESCAPE_CODEX=$program" >> "$GITHUB_ENV"
+              echo "CODEHARNESS_CODEX=$program" >> "$GITHUB_ENV"
               ;;
             claude)
               curl -fsSL https://claude.ai/install.sh | bash -s "$VERSION"
               program="$HOME/.local/share/claude/versions/$VERSION"
               version=$("$program" --version)
               [[ "$version" == "$VERSION "* ]] || { echo "Claude Code $VERSION attendu, reçu : $version" >&2; exit 1; }
-              echo "ESCAPE_CLAUDE=$program" >> "$GITHUB_ENV"
+              echo "CODEHARNESS_CLAUDE=$program" >> "$GITHUB_ENV"
               echo "DISABLE_AUTOUPDATER=1" >> "$GITHUB_ENV"
               ;;
             opencode)
@@ -108,7 +108,7 @@ jobs:
               chmod +x "$program"
               version=$("$program" --version)
               [[ "$version" == *"$VERSION"* ]] || { echo "OpenCode $VERSION attendu, reçu : $version" >&2; exit 1; }
-              echo "ESCAPE_OPENCODE=$program" >> "$GITHUB_ENV"
+              echo "CODEHARNESS_OPENCODE=$program" >> "$GITHUB_ENV"
               ;;
             *) echo "moteur inconnu : $ENGINE" >&2; exit 1 ;;
           esac
@@ -136,7 +136,7 @@ jobs:
           bun run check
           bun test
           bun run build
-          echo "ESCAPE_CLAUDE_SDK=$PWD/dist/escape-claude-sdk" >> "$GITHUB_ENV"
+          echo "CODEHARNESS_CLAUDE_SDK=$PWD/dist/codeharness-claude-sdk" >> "$GITHUB_ENV"
 
       # OpenCode's turns run cells in the Python kernel, as in harness.yml.
       - uses: actions/setup-python@v7
@@ -150,13 +150,13 @@ jobs:
         env:
           ENGINE: ${{ matrix.engine }}
           VERSION: ${{ steps.resolve.outputs.latest }}
-          ESCAPE_CONTRACT_REQUIRED: '1'
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
         run: |
           set -euo pipefail
           case "$ENGINE" in
-            codex) export ESCAPE_CODEX_CONTRACT_VERSION="$VERSION"; tests=(-p escape-engine-codex --test contract) ;;
-            claude) export ESCAPE_CLAUDE_CONTRACT_VERSION="$VERSION"; tests=(-p escape-engine-claude --test contract --test sdk_contract) ;;
-            opencode) export ESCAPE_OPENCODE_CONTRACT_VERSION="$VERSION"; tests=(-p escape-engine-acp --test opencode) ;;
+            codex) export CODEHARNESS_CODEX_CONTRACT_VERSION="$VERSION"; tests=(-p codeharness-engine-codex --test contract) ;;
+            claude) export CODEHARNESS_CLAUDE_CONTRACT_VERSION="$VERSION"; tests=(-p codeharness-engine-claude --test contract --test sdk_contract) ;;
+            opencode) export CODEHARNESS_OPENCODE_CONTRACT_VERSION="$VERSION"; tests=(-p codeharness-engine-acp --test opencode) ;;
             *) echo "moteur inconnu : $ENGINE" >&2; exit 1 ;;
           esac
           cargo test "${tests[@]}" --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/contract.log"

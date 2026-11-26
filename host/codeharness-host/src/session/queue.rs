@@ -1,0 +1,263 @@
+//! Accepted human requests survive a lost session thread. The journal owns
+//! admission; attachment bytes are flushed before their references are accepted.
+use super::*;
+use crate::attachments::RequestIdentity;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+pub(crate) struct Queue {
+    pub harness: Arc<Harness>,
+    pub dir: PathBuf,
+}
+
+impl Queue {
+    /// Admit the resume request before any recovered turn can run. A crash during
+    /// those turns must not lose the new instruction or its attachment bytes.
+    pub fn reopen(&self, task: &str, first: Turn) -> Result<Vec<(Turn, String)>, String> {
+        self.accept(task, &first)?;
+        self.recover(task)
+    }
+
+    pub fn reopen_keyed(
+        &self,
+        task: &str,
+        first: Turn,
+        identity: &RequestIdentity,
+        response: &Value,
+    ) -> Result<Vec<(Turn, String)>, String> {
+        self.accept_keyed(task, &first, Some(identity), Some(response))?;
+        self.recover(task)
+    }
+
+    pub fn accept(&self, task: &str, turn: &Turn) -> Result<String, String> {
+        self.accept_keyed(task, turn, None, None).map(|(id, _)| id)
+    }
+
+    /// Look up a caller's request without re-enqueueing its turn.
+    pub fn lookup(&self, task: &str, identity: &RequestIdentity) -> Result<Option<String>, String> {
+        self.lookup_event(task, identity)?
+            .map(|event| {
+                event.payload["admissionId"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "admission sans identifiant".to_owned())
+            })
+            .transpose()
+    }
+
+    pub fn lookup_event(
+        &self,
+        task: &str,
+        identity: &RequestIdentity,
+    ) -> Result<Option<codeharness_store::journal::Event>, String> {
+        let events = self
+            .harness
+            .journal()
+            .task_events(task)
+            .map_err(|error| error.to_string())?;
+        let existing = events.into_iter().find(|event| {
+            event.kind == "turn.queued_by_user"
+                && event.payload["idempotencyKeyDigest"] == identity.key_digest
+        });
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        if existing.payload["requestDigest"] != identity.request_digest {
+            return Err("la clé d’idempotence a déjà servi pour une autre demande".into());
+        }
+        Ok(Some(existing))
+    }
+
+    pub fn accept_keyed(
+        &self,
+        task: &str,
+        turn: &Turn,
+        identity: Option<&RequestIdentity>,
+        response: Option<&Value>,
+    ) -> Result<(String, bool), String> {
+        if let Some(existing) = identity
+            .map(|key| self.lookup(task, key))
+            .transpose()?
+            .flatten()
+        {
+            return Ok((existing, false));
+        }
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+        let id = random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let root = self.dir.join("runtime-context").join(task);
+        if !turn.attachments.is_empty() {
+            codeharness_platform::private_dir(&root).map_err(|e| e.to_string())?;
+        }
+        let attachments = turn.persist_attachments(&root, &id)?;
+        let mut request = json!({
+            "admissionId": id, "consigne": turn.consigne, "attachments": attachments,
+            "runtime": turn.runtime, "review": turn.review, "requestReview": turn.request_review,
+            "permissionMode": turn.permission_mode,
+            "model": turn.model.as_ref().map(|m| json!({"model":m.model,"effort":m.effort,"fast":m.fast})),
+        });
+        if let Some(response) = response {
+            request["idempotentResponse"] = response.clone();
+        }
+        if let Some(identity) = identity {
+            let admitted = self.harness.queue_user_turn_idempotent(
+                task,
+                &identity.key_digest,
+                &identity.request_digest,
+                request,
+            );
+            // Only a duplicate or a confirmed conflict proves that this new
+            // attachment directory was not admitted. Other failures can be
+            // ambiguous after a commit and must leave the bytes in place.
+            let discarded = matches!(&admitted, Ok((_, false)))
+                || matches!(
+                    &admitted,
+                    Err(codeharness_core::HarnessError::Journal(
+                        codeharness_store::journal::JournalError::IdempotencyConflict
+                    ))
+                );
+            if discarded && !turn.attachments.is_empty() {
+                let discarded = root.join("queued-turns").join(&id);
+                if let Err(error) = std::fs::remove_dir_all(&discarded) {
+                    eprintln!(
+                        "[codeharness] pièces jointes d’une admission répétée non retirées : {error}"
+                    );
+                }
+            }
+            let (event, created) = admitted.map_err(|error| error.to_string())?;
+            let admitted = event.payload["admissionId"]
+                .as_str()
+                .ok_or("admission sans identifiant")?;
+            return Ok((admitted.into(), created));
+        }
+        self.harness
+            .queue_user_turn(task, request)
+            .map_err(|error| error.to_string())?;
+        Ok((id, true))
+    }
+
+    pub fn recover(&self, task: &str) -> Result<Vec<(Turn, String)>, String> {
+        let events = self
+            .harness
+            .journal()
+            .task_events(task)
+            .map_err(|e| e.to_string())?;
+        let consumed: HashSet<_> = events
+            .iter()
+            .filter(|e| matches!(e.kind.as_str(), "turn.started" | "turn.admission_failed"))
+            .filter_map(|e| e.payload["admissionId"].as_str())
+            .collect();
+        let applied_mode = |event: &codeharness_store::journal::Event| {
+            match event.kind.as_str() {
+                "task.created" => event.payload["permissionMode"].as_str(),
+                "task.mode_changed" => event.payload["to"].as_str(),
+                _ => None,
+            }
+            .and_then(PermissionMode::parse)
+        };
+        let current_mode = events
+            .iter()
+            .rev()
+            .find_map(applied_mode)
+            .unwrap_or_default();
+        // The reverse scan records restrictions that must already be in force
+        // when replay reaches this request. Later pending grants never widen it.
+        let mut ceiling = None;
+        let mut newer_model = false;
+        let mut later_choices = HashMap::new();
+        for event in events.iter().rev() {
+            let p = &event.payload;
+            match event.kind.as_str() {
+                "task.mode_changed" => narrow(&mut ceiling, current_mode),
+                "task.model_selected" => newer_model = true,
+                "turn.queued_by_user" => {
+                    if p["admissionId"]
+                        .as_str()
+                        .is_some_and(|id| !consumed.contains(id))
+                    {
+                        later_choices.insert(event.seq, (ceiling, newer_model));
+                        if let Some(mode) =
+                            p["permissionMode"].as_str().and_then(PermissionMode::parse)
+                        {
+                            narrow(&mut ceiling, mode);
+                        }
+                    }
+                    newer_model |= !p["model"].is_null();
+                }
+                _ => {}
+            }
+        }
+        let mut turns = Vec::new();
+        let mut intended_mode = PermissionMode::default();
+        for event in &events {
+            if let Some(mode) = applied_mode(event) {
+                intended_mode = mode;
+            }
+            if event.kind != "turn.queued_by_user" {
+                continue;
+            }
+            let p = &event.payload;
+            let id = p["admissionId"]
+                .as_str()
+                .ok_or("admission sans identifiant")?;
+            if consumed.contains(id) {
+                continue;
+            }
+            let (ceiling, newer_model) = later_choices[&event.seq];
+            let mut turn = match self.restore_turn(task, p, newer_model) {
+                Ok(turn) => turn,
+                Err(reason) => {
+                    self.harness
+                        .fail_queued_turn(task, id, &reason)
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+            };
+            let chosen_mode = turn.permission_mode;
+            if let Some(mode) = chosen_mode {
+                intended_mode = mode;
+            }
+            if chosen_mode.is_some() || ceiling.is_some() {
+                turn.permission_mode =
+                    Some(intended_mode.narrowest(ceiling.unwrap_or(PermissionMode::Full)));
+            }
+            turns.push((turn, id.into()));
+        }
+        Ok(turns)
+    }
+
+    fn restore_turn(&self, task: &str, p: &Value, newer_model: bool) -> Result<Turn, String> {
+        let mut turn = Turn::mail();
+        turn.consigne = p["consigne"]
+            .as_str()
+            .ok_or("admission sans consigne")?
+            .into();
+        turn.attachments = Turn::recover_attachments(
+            &self.dir.join("runtime-context").join(task),
+            &p["attachments"],
+        )?;
+        turn.runtime = decode(&p["runtime"])?;
+        turn.review = decode(&p["review"])?;
+        turn.request_review = decode(&p["requestReview"])?;
+        turn.permission_mode = decode(&p["permissionMode"])?;
+        if !p["model"].is_null() && !newer_model {
+            turn.model = Some(codeharness_core::engine::ModelChoice {
+                model: decode(&p["model"]["model"])?,
+                effort: decode(&p["model"]["effort"])?,
+                fast: decode(&p["model"]["fast"])?,
+            });
+        }
+        Ok(turn)
+    }
+}
+
+fn narrow(ceiling: &mut Option<PermissionMode>, mode: PermissionMode) {
+    *ceiling = Some(ceiling.map_or(mode, |previous| previous.narrowest(mode)));
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
+    serde_json::from_value(value.clone()).map_err(|e| format!("demande en attente illisible : {e}"))
+}

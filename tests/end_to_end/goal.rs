@@ -1,10 +1,10 @@
 //! The goal loop (`docs/agents/goal-loop.md`) driven as the CLI and the host drive it:
 //! `goal_next` after every turn, with a scripted engine whose prompts are kept.
 use crate::support::{cell, harness_with_flags, python, repo, tempdir};
-use escape_harness::engine::{Engine, EngineError, EngineStep, ToolResult};
-use escape_harness::harness::{GoalAction, GoalLimits, GoalSpec, GoalStatus, GoalStep};
-use escape_harness::permissions::PermissionMode;
-use escape_harness::{Harness, Task};
+use codeharness::engine::{Engine, EngineError, EngineStep, ToolResult};
+use codeharness::harness::{GoalAction, GoalLimits, GoalSpec, GoalStatus, GoalStep};
+use codeharness::permissions::PermissionMode;
+use codeharness::{Harness, Task};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -143,11 +143,11 @@ fn a_claim_is_accepted_only_once_the_checks_pass() {
     let (mut engine, prompts) = Turns::new(vec![
         vec![
             code("open('out.txt', 'w').write('ko')"),
-            code("escape.goal.complete('wrote out.txt')"),
+            code("codeharness.goal.complete('wrote out.txt')"),
         ],
         vec![
             code("open('out.txt', 'w').write('ok')"),
-            code("escape.goal.complete('fixed out.txt')"),
+            code("codeharness.goal.complete('fixed out.txt')"),
         ],
     ]);
     assert_eq!(drive(&h, &mut t, &mut engine, 2), GoalStatus::Completed);
@@ -185,7 +185,7 @@ fn a_claim_on_an_unchanged_worktree_is_not_checked_again_and_three_block_the_goa
     let claim = || {
         vec![
             code("print('looking')"),
-            code("escape.goal.complete('done, I think')"),
+            code("codeharness.goal.complete('done, I think')"),
         ]
     };
     let (mut engine, prompts) = Turns::new(vec![claim(), claim(), claim(), claim()]);
@@ -225,10 +225,10 @@ fn a_turn_that_only_started_a_command_waits_for_it() {
     h.set_goal(&t.id, spec("Build", &["test -f built"]))
         .unwrap();
     let (mut engine, prompts) = Turns::new(vec![
-        vec![code("escape.run('sleep 0.5 && touch built')")],
+        vec![code("codeharness.run('sleep 0.5 && touch built')")],
         vec![
             code("import os; print(os.path.exists('built'))"),
-            code("escape.goal.complete('built')"),
+            code("codeharness.goal.complete('built')"),
         ],
     ]);
     assert_eq!(drive(&h, &mut t, &mut engine, 2), GoalStatus::Completed);
@@ -239,7 +239,7 @@ fn a_turn_that_only_started_a_command_waits_for_it() {
     // The command's end opens the next turn's prompt, once.
     let prompts = prompts.lock().unwrap();
     assert!(
-        prompts[1].contains("[Escape background commands finished]"),
+        prompts[1].contains("[Codeharness background commands finished]"),
         "{}",
         prompts[1]
     );
@@ -345,13 +345,16 @@ fn the_model_cannot_claim_before_working_nor_in_plan_mode_and_may_block() {
     let h = harness_with_flags(directory.path(), &["runtime.goal"], Arc::default());
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "goal-claim", "HEAD").unwrap();
-    assert_eq!(cell(&h, &mut t, "escape.goal.get()")["value"], json!(null));
-    assert!(cell(&h, &mut t, "escape.goal.complete('x')")["error"]
+    assert_eq!(
+        cell(&h, &mut t, "codeharness.goal.get()")["value"],
+        json!(null)
+    );
+    assert!(cell(&h, &mut t, "codeharness.goal.complete('x')")["error"]
         .as_str()
         .unwrap()
         .contains("no active goal"));
     h.set_goal(&t.id, spec("Ship it", &[])).unwrap();
-    let early = cell(&h, &mut t, "escape.goal.complete('done')");
+    let early = cell(&h, &mut t, "codeharness.goal.complete('done')");
     assert!(
         early["error"]
             .as_str()
@@ -359,10 +362,10 @@ fn the_model_cannot_claim_before_working_nor_in_plan_mode_and_may_block() {
             .contains("nothing was done"),
         "{early}"
     );
-    let got = cell(&h, &mut t, "escape.goal.get()['objective']");
+    let got = cell(&h, &mut t, "codeharness.goal.get()['objective']");
     assert_eq!(got["value"], "'Ship it'");
     h.set_mode(&mut t, PermissionMode::Plan).unwrap();
-    let planned = cell(&h, &mut t, "escape.goal.complete('done')");
+    let planned = cell(&h, &mut t, "codeharness.goal.complete('done')");
     assert!(
         planned["error"].as_str().unwrap().contains("plan mode"),
         "{planned}"
@@ -370,7 +373,7 @@ fn the_model_cannot_claim_before_working_nor_in_plan_mode_and_may_block() {
     cell(
         &h,
         &mut t,
-        "escape.goal.block('needs the production password')",
+        "codeharness.goal.block('needs the production password')",
     );
     let goal = h.goal(&t.id).unwrap().unwrap();
     assert_eq!(goal.status, GoalStatus::Blocked);
@@ -395,7 +398,7 @@ fn without_the_flag_there_is_no_goal() {
     let mut t = h.create_task(&root, "goal-off", "HEAD").unwrap();
     assert!(h.set_goal(&t.id, spec("Anything", &[])).is_err());
     assert_eq!(h.goal_next(&mut t).unwrap(), GoalStep::Idle);
-    let missing = cell(&h, &mut t, "escape.goal");
+    let missing = cell(&h, &mut t, "codeharness.goal");
     assert!(
         missing["error"]
             .as_str()

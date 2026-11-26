@@ -1,9 +1,9 @@
-//! The project rules: read once by escape, the same block for every engine,
+//! The project rules: read once by codeharness, the same block for every engine,
 //! journaled with their digests, and given again when they change.
 use crate::support::{git, python, repo, tempdir, Collect};
-use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use escape_harness::permissions::{Decision, PermissionMode, StaticApprover};
-use escape_harness::{Harness, HarnessConfig};
+use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
+use codeharness::{Harness, HarnessConfig};
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,7 @@ impl Engine for Heard {
 #[derive(Default)]
 struct Agents(Mutex<Vec<(String, Option<String>)>>);
 
-impl escape_harness::harness::AgentSource for Agents {
+impl codeharness::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
@@ -63,7 +63,7 @@ fn open(dir: &Path, user: &Path) -> Harness {
 
 #[test]
 fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() {
-    if python().is_none() || escape_harness::sandbox::backend().is_none() {
+    if python().is_none() || codeharness::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -75,7 +75,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     std::fs::write(repo.join("app/CLAUDE.md"), "App rule.\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "rules"]);
-    let user = dir.path().join("config/escape/AGENTS.md");
+    let user = dir.path().join("config/codeharness/AGENTS.md");
     std::fs::create_dir_all(user.parent().unwrap()).unwrap();
     std::fs::write(&user, "Answer in French.\n").unwrap();
 

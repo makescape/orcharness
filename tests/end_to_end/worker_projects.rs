@@ -2,7 +2,7 @@ use crate::{
     support::repo,
     workers::{coordinator, eventually, kinds, setup_with, tool},
 };
-use escape_harness::{
+use codeharness::{
     engine::{EngineStep, ScriptedEngine},
     flags::Flags,
     permissions::{Answer, Decision, PermissionMode, Scope},

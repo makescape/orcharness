@@ -1,0 +1,717 @@
+//! Codex engine and ChatGPT login against a fake app-server
+//! (`tests/fake_app_server.py`): no network, no subscription used.
+#![cfg(unix)]
+use codeharness_core::permissions::{Decision, StaticApprover};
+use codeharness_core::{Harness, HarnessConfig, NullSink};
+use codeharness_engine_codex::auth::{self, LoginPrompt};
+use codeharness_engine_codex::engine::CodexEngine;
+use codeharness_engine_codex::{CodexConfig, MODEL_CATALOG_FILE};
+use serde_json::Value;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct Fake {
+    dir: tempfile::TempDir,
+    config: CodexConfig,
+}
+
+impl Fake {
+    #[track_caller]
+    fn new(env: &[(&str, &str)]) -> Option<Self> {
+        let Some(python) = codeharness_kernel::find_python() else {
+            codeharness_sandbox::testing::skip(
+                "le faux CLI est un script Python 3, introuvable ici",
+            );
+            return None;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CodexConfig::isolated(dir.path());
+        config.program = vec![
+            python.into(),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_app_server.py").into(),
+        ];
+        config.request_timeout = Duration::from_secs(10);
+        // The fake reads its scenario from the environment of this process.
+        std::env::set_var("FAKE_LOG", dir.path().join("fake.log"));
+        for key in FAKE_VARS {
+            std::env::remove_var(key);
+        }
+        for (key, value) in env {
+            std::env::set_var(key, value);
+        }
+        Some(Self { dir, config })
+    }
+
+    fn log(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.path().join("fake.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn received(&self, method: &str) -> Value {
+        self.log()
+            .into_iter()
+            .find_map(|e| e.get("received").filter(|m| m["method"] == method).cloned())
+            .unwrap_or_else(|| panic!("{method} never sent"))
+    }
+}
+
+const FAKE_VARS: &[&str] = &[
+    "FAKE_SIGNED_IN",
+    "FAKE_TURN",
+    "FAKE_TOOLS",
+    "FAKE_VERSION",
+    "FAKE_MODELS",
+    "FAKE_CODE",
+];
+
+// The fake is configured through process env vars: run these tests one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn login_opens_the_browser_flow_and_waits_for_completion_in_an_isolated_codex_home() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "0"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let mut server = fake.config.connect().unwrap();
+    assert!(auth::account(&mut server).unwrap().kind.is_none());
+
+    let mut shown = None;
+    let account = auth::login(&mut server, false, Duration::from_secs(5), |prompt| {
+        shown = Some(prompt.clone())
+    })
+    .unwrap();
+    assert!(account.is_chatgpt());
+    assert_eq!(account.plan.as_deref(), Some("pro"));
+    assert!(
+        matches!(shown, Some(LoginPrompt::Browser { url }) if url.starts_with("https://auth.openai.com/"))
+    );
+
+    let start = &fake.log()[0];
+    let argv: Vec<&str> = start["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(argv[0], "app-server");
+    assert!(argv
+        .windows(2)
+        .any(|w| w == ["-c", "cli_auth_credentials_store=\"keyring\""]));
+    assert!(argv.windows(2).any(|w| w == ["--disable", "shell_tool"]));
+    assert!(argv
+        .windows(2)
+        .any(|w| w == ["-c", "check_for_update_on_startup=false"]));
+    let catalog_path = fake.dir.path().join("codex-home").join(MODEL_CATALOG_FILE);
+    let catalog_arg = format!("model_catalog_json={}", serde_json::json!(catalog_path));
+    assert!(
+        argv.windows(2).any(|w| w == ["-c", catalog_arg.as_str()]),
+        "{argv:?}"
+    );
+    let catalog: Value = serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+    let models = catalog["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    for model in models {
+        assert_eq!(model["multi_agent_version"], "disabled", "{model}");
+        assert!(model.get("multi_agent_reasoning_effort").is_none());
+    }
+    let mode = std::fs::metadata(&catalog_path)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        start["codex_home"],
+        fake.dir
+            .path()
+            .join("codex-home")
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(
+        fake.received("initialize")["params"]["capabilities"]["experimentalApi"],
+        true
+    );
+}
+
+#[test]
+fn engine_refuses_to_start_without_a_chatgpt_account() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "0"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let error = CodexEngine::connect(fake.config.clone(), Duration::from_secs(5))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("codeharness login"), "{error}");
+}
+
+fn repo(dir: &Path) -> PathBuf {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    repo
+}
+
+#[test]
+fn a_codex_turn_runs_the_tool_in_the_kernel_and_declines_codex_native_approvals() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "codex-1", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    assert!(
+        summary.messages[0].contains("status: ok"),
+        "{:?}",
+        summary.messages
+    );
+    assert!(
+        summary.messages[0].contains("total 8") && summary.messages[0].contains("--- value ---\n8")
+    );
+
+    let log = fake.log();
+    let approval = log.iter().find_map(|e| e.get("approval_answer")).unwrap();
+    assert_eq!(approval["result"]["decision"], "decline");
+    let tool = log.iter().find_map(|e| e.get("tool_answer")).unwrap();
+    assert_eq!(tool["result"]["success"], true);
+    let thread = fake.received("thread/start")["params"].clone();
+    assert_eq!(thread["dynamicTools"][0]["name"], "run_code");
+    assert_eq!(thread["experimentalRawEvents"], true);
+    assert_eq!(thread["environments"], serde_json::json!([]));
+    assert_eq!(thread["approvalPolicy"], "untrusted");
+    assert_eq!(thread["cwd"], task.worktree.path.to_string_lossy().as_ref());
+
+    let kinds: Vec<String> = harness
+        .journal()
+        .events("codex-1", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    for expected in [
+        "engine.codex.tools",
+        "engine.codex.declined",
+        "tool.requested",
+        "permission.card",
+        "kernel.result",
+        "engine.message",
+        "turn.finished",
+    ] {
+        assert!(
+            kinds.iter().any(|k| k == expected),
+            "{expected} missing from {kinds:?}"
+        );
+    }
+}
+
+/// A real PNG of 40 x 30, built in the cell without Pillow, shown to the model.
+const SHOW_PNG: &str = r#"import struct, zlib
+def chunk(kind, body):
+    return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body) & 0xffffffff)
+rows = (b'\x00' + b'\xff\x00\x00' * 40) * 30
+data = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 40, 30, 8, 2, 0, 0, 0))
+        + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+codeharness.show(data, label='plot')"#;
+
+#[test]
+fn an_image_shown_by_the_cell_reaches_codex_as_an_input_image() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_CODE", SHOW_PNG)]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "codex-img", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness.run_turn(&mut task, "Trace", &mut engine).unwrap();
+
+    let log = fake.log();
+    let answer = log.iter().find_map(|e| e.get("tool_answer")).unwrap();
+    let items = answer["result"]["contentItems"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{answer}");
+    assert_eq!(items[0]["type"], "inputText");
+    let text = items[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("--- images attached (1) ---\nplot (40x30 PNG"),
+        "{text}"
+    );
+    assert!(
+        text.contains("pass each image item of this result to `image(...)`"),
+        "{text}"
+    );
+    assert_eq!(items[1]["type"], "inputImage");
+    let url = items[1]["imageUrl"].as_str().unwrap();
+    let data = url.strip_prefix("data:image/png;base64,").unwrap();
+    let png = codeharness_core::image::decode_base64(data).unwrap();
+    assert_eq!(
+        codeharness_core::image::sniff(&png),
+        Some((codeharness_core::image::ImageFormat::Png, 40, 30))
+    );
+    // The journal keeps its sha256, never its base64.
+    let events = harness.journal().events("codex-img", 0, 1000).unwrap();
+    assert!(events.iter().any(|e| e.kind == "kernel.image"));
+    assert!(events.iter().all(|e| !e.payload.to_string().contains(data)));
+}
+
+#[test]
+fn a_turn_that_never_ends_is_interrupted_at_the_deadline() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "hang")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "codex-2", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Attends", &mut engine)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("interrompu"), "{error}");
+    fake.received("turn/interrupt");
+    let kinds: Vec<String> = harness
+        .journal()
+        .events("codex-2", 0, 100)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(kinds.contains(&"turn.failed".to_string()));
+}
+
+/// DEV-ESC-100: app-server dies during a turn; the engine says how, stderr redacted.
+#[test]
+fn an_app_server_that_dies_during_a_turn_reports_its_exit() {
+    use codeharness_core::engine::Engine;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "crash")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "codex-crash", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(30)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    assert_eq!(engine.exited(), None);
+    let error = harness
+        .run_turn(&mut task, "Plante", &mut engine)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("fin de flux"), "{error}");
+    let exit = engine.exited().unwrap();
+    assert_eq!(exit.code, Some(3));
+    assert!(!exit.cap);
+    assert!(
+        exit.stderr
+            .ends_with("out of memory, token [secret expurgé]"),
+        "{exit:?}"
+    );
+}
+
+#[test]
+fn native_mode_keeps_codex_tools_and_sandbox_as_the_benchmark_baseline() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "hang")]) else {
+        return;
+    };
+    fake.config.mode = codeharness_engine_codex::Mode::Native;
+    fake.config.trace = true;
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "native-1", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    assert!(harness.run_turn(&mut task, "x", &mut engine).is_err());
+
+    let argv: Vec<String> = fake.log()[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        !argv.iter().any(|a| a == "--disable"),
+        "Codex features stay on: {argv:?}"
+    );
+    assert!(
+        argv.iter().any(|a| a == "web_search=\"disabled\""),
+        "web search off in both modes"
+    );
+    assert!(
+        !argv.iter().any(|a| a.starts_with("model_catalog_json=")),
+        "native Codex keeps its own catalog: {argv:?}"
+    );
+    let thread = fake.received("thread/start")["params"].clone();
+    assert_eq!(thread["sandbox"], "workspace-write");
+    assert_eq!(thread["approvalPolicy"], "never");
+    assert!(thread.get("dynamicTools").is_none() && thread.get("environments").is_none());
+    assert_eq!(thread["experimentalRawEvents"], true);
+}
+
+/// Runs one codeharness turn with the fake; returns the error and the journal kinds.
+fn failed_turn(fake: &Fake, task_id: &str) -> (String, Vec<String>) {
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, task_id, "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .expect_err("the turn must fail")
+        .to_string();
+    let kinds = harness
+        .journal()
+        .events(task_id, 0, 1000)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    (error, kinds)
+}
+
+#[test]
+fn sub_agent_tools_in_the_thread_stop_the_turn_before_anything_runs() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TOOLS", "collab")]) else {
+        return;
+    };
+    let (error, kinds) = failed_turn(&fake, "codex-collab");
+    assert!(error.contains("collaboration.spawn_agent"), "{error}");
+    assert!(kinds.contains(&"turn.failed".to_string()));
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| k == "tool.requested" || k == "kernel.exec"),
+        "{kinds:?}"
+    );
+    fake.received("turn/interrupt");
+}
+
+#[test]
+fn a_tool_call_before_the_tool_list_was_checked_is_refused() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TOOLS", "none")]) else {
+        return;
+    };
+    let (error, kinds) = failed_turn(&fake, "codex-unverified");
+    assert!(error.contains("vérification des outils"), "{error}");
+    assert!(!kinds.iter().any(|k| k == "kernel.exec"), "{kinds:?}");
+    let tool = fake
+        .log()
+        .into_iter()
+        .find_map(|e| e.get("tool_answer").cloned())
+        .unwrap();
+    assert_eq!(tool["result"]["success"], false);
+}
+
+#[test]
+fn codeharness_mode_refuses_a_codex_version_other_than_the_pinned_one() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_VERSION", "0.165.0")]) else {
+        return;
+    };
+    let error = CodexEngine::connect(fake.config.clone(), Duration::from_secs(5))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("0.165.0") && error.contains(codeharness_engine_codex::CODEX_VERSION),
+        "{error}"
+    );
+
+    let mut native = fake.config.clone();
+    native.mode = codeharness_engine_codex::Mode::Native;
+    let engine = CodexEngine::connect(native, Duration::from_secs(5)).unwrap();
+    assert_eq!(engine.version.as_deref(), Some("0.165.0"));
+
+    // The app accepts the version its compatibility manifest supports (DEV-ESC-82).
+    let mut supported = fake.config.clone();
+    supported.accepted_versions = vec!["0.165.0".into()];
+    let engine = CodexEngine::connect(supported, Duration::from_secs(5)).unwrap();
+    assert_eq!(engine.version.as_deref(), Some("0.165.0"));
+}
+
+/// The CLI and the bench (`CodexConfig::on_machine`) run a newer Codex than the validated
+/// one at its own version only: a program replaced between the choice and the start is
+/// refused, and an older one keeps the refusal that names the version to install.
+#[test]
+fn the_cli_runs_a_newer_codex_and_refuses_one_replaced_before_its_start() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_VERSION", "0.167.1")]) else {
+        return;
+    };
+    // `--version` and `initialize` both say FAKE_VERSION, as one installed Codex does.
+    let codex = fake.dir.path().join("codex");
+    let (python, server) = (&fake.config.program[0], &fake.config.program[1]);
+    std::fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo \"codex-cli $FAKE_VERSION\"; exit 0; }}\nexec '{}' '{}' \"$@\"\n",
+            Path::new(python).display(),
+            Path::new(server).display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            std::env::remove_var("CODEHARNESS_CODEX");
+        }
+    }
+    std::env::set_var("CODEHARNESS_CODEX", &codex);
+    let _unset = Unset;
+    let chosen = || {
+        let (mut config, program) = CodexConfig::on_machine(
+            fake.dir.path(),
+            &codeharness_core::compat::Manifest::embedded(),
+        );
+        config.request_timeout = Duration::from_secs(10);
+        (config, program)
+    };
+    let (config, program) = chosen();
+    assert_eq!(config.accepted_versions, ["0.167.1"]);
+    assert_eq!(program.journal()["status"], "unknown");
+    let engine = CodexEngine::connect(config.clone(), Duration::from_secs(5)).unwrap();
+    assert_eq!(engine.version.as_deref(), Some("0.167.1"));
+    drop(engine);
+    // Replaced by another version after the choice: refused, never run unchecked.
+    std::env::set_var("FAKE_VERSION", "0.167.2");
+    let error = CodexEngine::connect(config, Duration::from_secs(5))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("0.167.2") && error.contains("(0.167.1)"),
+        "{error}"
+    );
+    // Older than the validated version: the refusal says which one to install.
+    std::env::set_var("FAKE_VERSION", "0.160.0");
+    let (config, _) = chosen();
+    let error = CodexEngine::connect(config, Duration::from_secs(5))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("0.160.0")
+            && error.contains(&format!(
+                "installer la version {}",
+                codeharness_engine_codex::CODEX_VERSION
+            )),
+        "{error}"
+    );
+}
+
+#[test]
+fn without_a_model_catalog_app_server_is_never_started() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_MODELS", "fail")]) else {
+        return;
+    };
+    let error = CodexEngine::connect(fake.config.clone(), Duration::from_secs(5))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("debug models") && error.contains("catalog unavailable"),
+        "{error}"
+    );
+    assert!(
+        fake.log().is_empty(),
+        "app-server started: {:?}",
+        fake.log()
+    );
+}
+
+#[test]
+fn a_waiting_turn_rechecks_the_stop_guard() {
+    use codeharness_core::engine::{Engine, EngineError};
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "hang")]) else {
+        return;
+    };
+    let Ok(mut engine) = CodexEngine::connect(fake.config.clone(), Duration::from_secs(8)) else {
+        codeharness_sandbox::testing::skip("isolated Codex app-server unavailable");
+        return;
+    };
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Run until stopped").unwrap();
+    let mut checks = 0;
+    let mut guard = || {
+        checks += 1;
+        if checks >= 4 {
+            Err(EngineError("shared limit reached".into()))
+        } else {
+            Ok(())
+        }
+    };
+    let error = loop {
+        match engine.next_guarded(None, &mut guard) {
+            Ok(codeharness_core::engine::EngineStep::Event { .. }) => continue,
+            result => break result,
+        }
+    };
+    assert!(matches!(error, Err(ref e) if e.0 == "shared limit reached"));
+    engine.stop_with_usage("shared limit reached");
+    fake.received("turn/interrupt");
+}
+
+#[test]
+fn repeated_cumulative_usage_is_not_charged_again_during_interruption() {
+    use codeharness_core::engine::{Engine, EngineStep};
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "settle-cumulative")])
+    else {
+        return;
+    };
+    let Ok(mut engine) = CodexEngine::connect(fake.config.clone(), Duration::from_secs(5)) else {
+        codeharness_sandbox::testing::skip("isolated Codex app-server unavailable");
+        return;
+    };
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Count once").unwrap();
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Usage(usage) => {
+                assert_eq!(usage[0].total(), 15);
+                break;
+            }
+            EngineStep::Event { .. } => {}
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+    let stopped = engine.stop_with_usage("budget");
+    assert!(stopped.complete);
+    assert_eq!(stopped.report[0].total(), 25);
+}
+
+#[test]
+fn stopping_drains_only_this_turns_usage_and_requires_a_completed_provider_turn() {
+    use codeharness_core::engine::Engine;
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (mode, complete) in [("settle-completed", true), ("settle-interrupted", false)] {
+        let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", mode)]) else {
+            return;
+        };
+        let Ok(mut engine) = CodexEngine::connect(fake.config.clone(), Duration::from_secs(5))
+        else {
+            codeharness_sandbox::testing::skip("isolated Codex app-server unavailable");
+            return;
+        };
+        engine.set_cwd(fake.dir.path().to_path_buf());
+        engine.start_turn("Run until stopped").unwrap();
+        let receipt = engine.stop_with_usage("budget");
+        assert_eq!(receipt.complete, complete);
+        assert_eq!(receipt.report.len(), 1);
+        assert_eq!(receipt.report[0].input, 12);
+        assert_eq!(receipt.report[0].output, 3);
+        assert!(engine.stop_with_usage("retry").report.is_empty());
+        fake.received("turn/interrupt");
+    }
+}

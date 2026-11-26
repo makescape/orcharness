@@ -1,0 +1,24 @@
+[package]
+name = "codeharness-bench"
+description = "codeharness use cases and bench: case repositories, probes, checks, and reports."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+codeharness-core.workspace = true
+codeharness-engine-codex.workspace = true
+codeharness-git.workspace = true
+codeharness-kernel.workspace = true
+codeharness-mcp.workspace = true
+codeharness-platform.workspace = true
+codeharness-protocol.workspace = true
+codeharness-store.workspace = true
+globset.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

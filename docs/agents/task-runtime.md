@@ -7,16 +7,16 @@ A second exception, granted on 21/11/2026: the goal loop, designed in [goal-loop
 
 ## Scope and ownership
 
-`escape-core/src/harness/runtime/` owns the task loop, around each engine's inference loop.
+`codeharness-core/src/harness/runtime/` owns the task loop, around each engine's inference loop.
 The kernel runs tools; it does not decide when the task ends or what history is sent to the provider. Claude keeps
 its inference loop in the official binary launched by the public SDK. Codex keeps its loop in the app-server.
 This is not a direct model API client like the harness described by MiaAI_lab.
 
 ```
-Console / CLI / escape-server
+Console / CLI / codeharness-server
              |
              v
- escape-core : context -> candidate -> declared tests -> review -> correction (0..2)
+ codeharness-core : context -> candidate -> declared tests -> review -> correction (0..2)
              |                                          |
              v                                          v
  Engine (Codex / Claude SDK)                    Independent auxiliary engine
@@ -55,25 +55,25 @@ CLI example, after building the bridge:
 ```sh
 bun --cwd apps/desktop run build:sdk
 cd harness
-cargo build --bin escape-harness
-ESCAPE_CLAUDE_SDK=/absolute/path/escape-claude-sdk target/debug/escape-harness run /path/to/project \
-  "Implement the requested change" --engine claude@escape --account cli --data /tmp/runtime-example \
+cargo build --bin codeharness
+CODEHARNESS_CLAUDE_SDK=/absolute/path/codeharness-claude-sdk target/debug/codeharness run /path/to/project \
+  "Implement the requested change" --engine claude@codeharness --account cli --data /tmp/runtime-example \
   --flag runtime.context=on --flag runtime.verify=on
 ```
 
 ## Explicit chat messages
 
 Set `kernel.explicit_messages` to `true` in the harness data directory's `flags.json` or launch with
-`ESCAPE_FLAGS=kernel.explicit_messages=on`. The flag is experimental and defaults to off.
+`CODEHARNESS_FLAGS=kernel.explicit_messages=on`. The flag is experimental and defaults to off.
 
-In Escape mode, `escape.say(text)` publishes progress from a Python cell. `escape.say(text, final=True)` stages
+In codeharness mode, `codeharness.say(text)` publishes progress from a Python cell. `codeharness.say(text, final=True)` stages
 the answer from a successful cell. The harness publishes the final answer after configured verification and the Git
 checkpoint. Provider assistant text is ignored, and Python output appears in the execution activity. If the engine
 ends without staging an answer, the harness requests it once and reports an error if it is still missing.
 
 ## Programmable review
 
-`ReviewConfig` in `escape-core` belongs to the caller, never the model. It is validated then journaled
+`ReviewConfig` in `codeharness-core` belongs to the caller, never the model. It is validated then journaled
 (`verification.configured`) and read for each candidate, including after reopening. Fields: `trigger` (`always`;
 `on_failure`, default; `manual`), `reviewer` (`inherit`, default; `engine` with engine/model/effort; `agent` with
 declared name), `instructions`, `checks`, `maxCells` (0..32, default 24: with 8, reviewers ran out before running the work) and `maxCorrections` (0..2, default 2). If
@@ -81,15 +81,16 @@ declared name), `instructions`, `checks`, `maxCells` (0..32, default 24: with 8,
 replaces them. The review prompt states the reviewer's cells and asks it to spend them on running the work
 before reading code. Past `maxCells`, each further cell is refused (`runtime.auxiliary_denied`) with a request for the
 report, so the reviewer can still give its verdict; a fourth call past the limit stops the session, and the turn with
-it, as does a report that is not the expected JSON. An API error the reviewer's session survives (a cut or overloaded
-answer) continues it, at most twice (`runtime.auxiliary_continued`).
+it, as does a report that is not the expected JSON. The reviewer's session can continue once after a reasoning cut
+and up to four times after other continuable failures. `runtime.auxiliary_continued` records `role`, `error`,
+`attempt`, `max` and `cause` (`output_cut` or `failure`). See [engine restarts](engine-restarts.md#continuing-after-a-turn-error-the-session-survives).
 
 Deterministic checks still run even when policy skips review. `on_failure` runs the LLM only if a check fails. `manual`
 requires an explicit `request_review`, consumed once and kept across restart; corrections in the same turn are still
 reviewed. A skipped review remains `unverified`, even if checks pass. A refused check remains `needs_human`.
 `maxCorrections: 0` allows a review without automatic correction.
 
-What the reviewer is asked is escape's own (`REVIEW_GUIDANCE`, `review_prompt` in `runtime/verification.rs`), the
+What the reviewer is asked is codeharness's own (`REVIEW_GUIDANCE`, `review_prompt` in `runtime/verification.rs`), the
 caller's `instructions` coming on top: check each explicit requirement of the objective one by one (output files,
 formats, paths, numbers, constraints) and run the commands or tests it names; and when a result rests on a choice the
 objective leaves open, decide which reading the objective and its materials support, say why and state exactly what
@@ -101,13 +102,23 @@ another route, tries edge cases and the exact formats the objective states, and 
 or claims as evidence (Terminal-Bench, 21/11/2026: reviewers asked for no correction on 9 of the 11 reviewed candidates the benchmark
 then failed, mostly after re-running the agent's checks). Test: `the_reviewer_checks_each_requirement_and_decides_open_choices`.
 
-`runtime.self_check` (experimental, off) asks the model itself, once per turn, to audit its work before the turn ends:
-the first time it ends a turn in which it ran a cell, the harness sends `SELF_CHECK` (`harness/messages.rs`), which asks
-for fresh checks of every file, path, format, name, number and constraint the objective states and their edge cases,
-then a final answer naming the checks run; the event is `runtime.self_check`. It comes before any independent review,
-needs no `runtime.verify`, and a turn that only answered is not audited. Why: the same model with its whole context,
-as Unharnessed's goal mode asks on Terminal-Bench (21/11/2026), where a separate reviewer starting from a summary
-seldom asked for a correction. Test: `a_turn_that_acted_audits_its_work_once_before_it_ends`.
+`runtime.self_check` (experimental, off) asks the same model to audit its work once, before any independent review.
+It applies to turns that ran a tool and either changed a worktree file in a cell or ran a background command.
+Pure chat, read-only turns without background commands, goal turns, and native-tool turns skip it. It does not
+require `runtime.verify`. The `SELF_CHECK` prompt asks for fresh checks of each stated requirement and its implied
+edge cases, in one cell when possible, and limits fixes to failures or omissions those checks uncover.
+
+The journal records `runtime.self_check` when the audit starts and `runtime.self_check.finished` with `changed`
+when it completes. The harness keeps the first answer for a no-change audit and publishes the audit answer
+after a change. Detection uses the worktree trees from `kernel.files` and compares the worktree at the audit
+boundaries, excluding ignored files and caches such as `__pycache__`. If the comparison is inconclusive, the
+harness keeps the audit answer and records `changed: true` with `changesKnown: false`.
+
+The audit exchange stays in the live session on the current engines. A local Claude Code 2.1.330 and Agent SDK
+0.3.318 probe verified transcript forking and targeted resume initialization. Provider cache reuse remains
+unverified. The default Claude session for `runtime.self_check` alone has persistence off. Codex 0.171.0 rejects
+ordinary and prediction-mode forks of the harness's ephemeral threads. Its `thread/revert` requires a persistent
+paginated thread. The `thread/sample` response supplies text and usage, with no way to run kernel checks.
 
 The reviewer can be `codex-review` or any declared and authorized agent already loaded, or a registry engine with an
 explicit model/effort. It uses the machine's agent source (existing identities), without provider fallback. The CLI has
@@ -161,13 +172,13 @@ The user does not need a Bun installation or package resolution. Packages remain
 rules described in [claude-runtime-context.md](claude-runtime-context.md); this implementation does not constitute
 Anthropic's commercial approval.
 
-**Default transport since 12/11/2026.** In escape mode Claude goes through the bridge unless `claude.sdk` is turned
-off (`flags.json`, `ESCAPE_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `escape-harness flags set claude.sdk off`),
-which returns to `claude -p`. The decision aligns escape with T3 Code, Synara and OpenCode, which drive Claude Code
+**Default transport since 12/11/2026.** In codeharness mode Claude goes through the bridge unless `claude.sdk` is turned
+off (`flags.json`, `CODEHARNESS_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `codeharness flags set claude.sdk off`),
+which returns to `claude -p`. The decision aligns codeharness with T3 Code, Synara and OpenCode, which drive Claude Code
 through the same SDK; it is not a measured gain: on 12/11/2026 the two transports were indistinguishable on macOS
 (`BENCH.md`, 30/30 and 20/20 runs). Native and bypass sessions, the model catalogue and the account probe still use the
 CLI directly. A bridge that is missing or does not start is an error that names the places searched and the way back,
-never a silent return to `claude -p`: `escape-harness` run from a build tree needs `ESCAPE_CLAUDE_SDK`. Not yet run on
+never a silent return to `claude -p`: `codeharness` run from a build tree needs `CODEHARNESS_CLAUDE_SDK`. Not yet run on
 Windows, desktop Linux or an SSH machine; an SSH machine whose server predates the change keeps `claude -p`. Under the
 SDK no tool-call timeout is set on Claude Code's side (the CLI path passes one in `--mcp-config`): the kernel's cell
 timeout and the turn deadline, both in Rust, bound a call on either path.

@@ -1,0 +1,458 @@
+//! `codeharnessd`, the daemon of this machine (DEV-ESC-46): the harness out of the window,
+//! with the sandbox of the machine (Seatbelt, AppContainer, Landlock), never the `host`
+//! backend of `codeharness-server`.
+//!
+//! The window starts it as its own executable with [`ARG`] (`codeharnessd` the binary does
+//! the same, for the tests and a machine without window): one build, one set of
+//! features, nothing more to ship. Its socket, lock and log are in the data directory,
+//! private to the user, and it listens on no port.
+//!
+//! [`LOCK`] keeps one harness per data directory: a window that opens its harness in
+//! its own process shares it ([`hold_in_process`]), the daemon takes it alone, so the
+//! two never run tasks on the same journal.
+use super::client::{Client, CALL_LIMIT};
+use super::instance;
+use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The argument that makes the app's executable the daemon.
+pub const ARG: &str = "--codeharnessd";
+pub const SOCKET: &str = "codeharnessd.sock";
+pub const LOCK: &str = "codeharnessd.lock";
+pub const LOG: &str = "codeharnessd.log";
+/// Who answers, in the errors the window shows.
+pub const PEER: &str = "le daemon codeharnessd";
+
+/// Long enough for a first start that opens the journal and the back office.
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// The wait for a replaced daemon to give its socket back.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(40);
+const HELD: &str = "le harness de Ce PC est déjà ouvert, dans une fenêtre de codeharness sans le mode daemon ou par un codeharnessd qui démarre : ferme-la, puis réessaie";
+pub const IN_PROCESS_REFUSED: &str = "le daemon codeharnessd porte déjà le harness de Ce PC : active « Daemon codeharnessd » dans Réglages → Développement, ou arrête-le d’abord";
+pub const UNSUPPORTED: &str = "le daemon codeharnessd ne tourne pas encore sous Windows : il y demanderait un tube nommé restreint à l’utilisateur. Le harness reste dans la fenêtre";
+
+pub fn socket(data: &Path) -> PathBuf {
+    data.join(SOCKET)
+}
+
+pub fn lock(data: &Path) -> PathBuf {
+    data.join(LOCK)
+}
+
+/// The build of this executable. A harness package bakes it in (`CODEHARNESS_BUILD_ID` at
+/// compile time, the same string as its manifest's `version`), so the window that
+/// installed the package recognizes its daemon whatever the file's copy date. Otherwise
+/// its version, size and date: a window and the daemon it started are the same file,
+/// so a different answer means another build.
+pub fn build_id() -> String {
+    if let Some(baked) = option_env!("CODEHARNESS_BUILD_ID").filter(|id| !id.is_empty()) {
+        return baked.to_owned();
+    }
+    let stamp = std::env::current_exe()
+        .and_then(std::fs::metadata)
+        .map(|meta| {
+            let date = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!("{:x}.{date:x}", meta.len())
+        })
+        .unwrap_or_default();
+    format!("{}+{stamp}", codeharness_core::VERSION)
+}
+
+/// The lock a window holds while its harness runs in its own process, or `None`
+/// while `codeharnessd` runs on these data. Kept for the life of that harness.
+pub fn hold_in_process(data: &Path) -> Result<Option<File>, String> {
+    codeharness_platform::private_dir(data).map_err(|e| e.to_string())?;
+    instance::try_share(&lock(data)).map_err(|e| e.to_string())
+}
+
+/// `[--codeharnessd] [--data <dossier>]`: the data directory, else the window's default.
+fn data_dir(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, String> {
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|a| a == ARG) {
+        args.next();
+    }
+    let mut data = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--data") => {
+                let dir = args.next().ok_or("--data attend un dossier")?;
+                let dir = PathBuf::from(dir);
+                if !dir.is_absolute() {
+                    return Err(format!(
+                        "--data attend un chemin absolu : {}",
+                        dir.display()
+                    ));
+                }
+                data = Some(dir);
+            }
+            _ => return Err(format!("argument inconnu : {arg:?} (--data <dossier>)")),
+        }
+    }
+    Ok(data.unwrap_or_else(crate::default_data_dir))
+}
+
+/// `codeharnessd --factory-reset <resume|finish> [--completed] --data <dossier>`: the offline
+/// half of a factory reset, for a window whose harness is an installed package and no
+/// longer in its own process. Answers JSON on stdout: `resume` the report (and, when no
+/// phase ran yet and `--completed` is absent, the reset itself), `finish` `null`.
+pub const RESET_ARG: &str = "--factory-reset";
+
+pub fn factory_reset_command(args: &[OsString]) -> Result<Value, String> {
+    let mut args = args.iter();
+    let step = args
+        .next()
+        .and_then(|a| a.to_str())
+        .ok_or("--factory-reset attend resume ou finish")?
+        .to_owned();
+    let (mut completed, mut data) = (false, None);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--completed") => completed = true,
+            Some("--data") => {
+                let dir = PathBuf::from(args.next().ok_or("--data attend un dossier")?);
+                if !dir.is_absolute() {
+                    return Err(format!(
+                        "--data attend un chemin absolu : {}",
+                        dir.display()
+                    ));
+                }
+                data = Some(dir);
+            }
+            _ => return Err(format!("argument inconnu : {arg:?}")),
+        }
+    }
+    // Never a default here: a reset names the data it erases.
+    let data = data.ok_or("--factory-reset attend --data <dossier>")?;
+    match step.as_str() {
+        "resume" => {
+            let report = crate::reset::resume(&data)?;
+            let report = if report.phases_done.is_empty() && !completed {
+                crate::HarnessHost::open(data.clone()).factory_reset(
+                    codeharness_rpc::reset::FactoryReset {
+                        data_dir: data.display().to_string(),
+                    },
+                )?
+            } else {
+                report
+            };
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "finish" => crate::reset::finish(&data).map(|()| Value::Null),
+        other => Err(format!(
+            "--factory-reset attend resume ou finish, pas {other}"
+        )),
+    }
+}
+
+/// The daemon itself, until the process ends: `args` without the program name.
+pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+    if codeharness_sandbox::HOST_BUILD {
+        return Err("codeharnessd est construit avec le backend host de codeharness-sandbox : il exige le sandbox de la machine".into());
+    }
+    if std::env::var_os(codeharness_sandbox::SANDBOX_ENV)
+        .is_some_and(|v| v == codeharness_sandbox::HOST)
+    {
+        return Err(format!(
+            "codeharnessd ne tourne pas hors sandbox : retire {}={}",
+            codeharness_sandbox::SANDBOX_ENV,
+            codeharness_sandbox::HOST
+        ));
+    }
+    let data = data_dir(args)?;
+    serve(&data)
+}
+
+#[cfg(unix)]
+fn serve(data: &Path) -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+    codeharness_platform::private_dir(data).map_err(|e| e.to_string())?;
+    let path = socket(data);
+    // Held until exit: only its holder removes a dead socket and binds.
+    let answers = || UnixStream::connect(&path).is_ok();
+    let Some(_instance) = instance::claim(&lock(data), answers, START_TIMEOUT, HELD)? else {
+        eprintln!(
+            "codeharnessd : un daemon répond déjà sur {}",
+            path.display()
+        );
+        return Ok(());
+    };
+    let listener = super::bind(&path).map_err(|e| e.to_string())?;
+    eprintln!(
+        "codeharnessd {} : {} (sandbox : {})",
+        build_id(),
+        path.display(),
+        codeharness_sandbox::backend().unwrap_or("aucun")
+    );
+    let host = crate::HarnessHost::open(data.to_path_buf());
+    host.prepare_python_env_in_background();
+    super::Daemon::new(host, build_id(), path).listen(listener);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn serve(_data: &Path) -> Result<(), String> {
+    Err(UNSUPPORTED.into())
+}
+
+/// In the app's `main`, after the sandbox launcher: the daemon when asked, never the window.
+pub fn run_if_asked() {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_none_or(|a| a != ARG) {
+        return;
+    }
+    let code = match run(args) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("codeharnessd : {error}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+/// Out of the window's process group, its output in [`LOG`]: closing the window, or
+/// a Ctrl C in the terminal that started it, leaves it running.
+#[cfg(unix)]
+pub fn start(exe: &Path, data: &Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    codeharness_platform::private_dir(data).map_err(|e| e.to_string())?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data.join(LOG))
+        .map_err(|e| e.to_string())?;
+    let errors = log.try_clone().map_err(|e| e.to_string())?;
+    let mut child = Command::new(exe)
+        .arg(ARG)
+        .arg("--data")
+        .arg(data)
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(errors)
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("codeharnessd ne démarre pas : {e}"))?;
+    // Reaped when it ends, so a daemon stopped while the window lives leaves no zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// The socket of the daemon, which is started first if none answers.
+#[cfg(unix)]
+pub fn reach(exe: &Path, data: &Path) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::net::UnixStream;
+    let path = socket(data);
+    if let Ok(stream) = UnixStream::connect(&path) {
+        return Ok(stream);
+    }
+    start(exe, data)?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        match UnixStream::connect(&path) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if Instant::now() >= deadline => {
+                let log = data.join(LOG);
+                return Err(format!(
+                    "codeharnessd injoignable : {error} (voir {})",
+                    log.display()
+                ));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// A connection to a daemon that runs: its client, and the thread reading it.
+#[cfg(unix)]
+pub struct Connection {
+    pub client: Arc<Client>,
+    stream: std::os::unix::net::UnixStream,
+}
+
+#[cfg(unix)]
+impl Connection {
+    /// `on_event` gets each update, `on_end` once the connection is over.
+    pub fn open(
+        stream: std::os::unix::net::UnixStream,
+        on_event: impl FnMut(Value) + Send + 'static,
+        on_end: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
+        super::widen_buffers(&stream);
+        let input = stream.try_clone().map_err(|e| e.to_string())?;
+        let output = stream.try_clone().map_err(|e| e.to_string())?;
+        let client = Arc::new(Client::new(input, PEER));
+        let reader = Arc::clone(&client);
+        std::thread::spawn(move || {
+            reader.read(output, on_event);
+            on_end();
+        });
+        Ok(Self { client, stream })
+    }
+
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.client.call(method, params, CALL_LIMIT)
+    }
+
+    /// The answer's JSON text, for a window that hands it to its WebView as is.
+    pub fn call_raw(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Box<serde_json::value::RawValue>, String> {
+        self.client.call_raw(method, params, CALL_LIMIT)
+    }
+
+    /// Ends this connection only: the daemon and its agents go on.
+    pub fn close(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Whether the daemon kept running another build, because agents work there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Build {
+    Current,
+    /// Replaced once no session works there, at a later connection.
+    Older,
+}
+
+/// The daemon of this build: started if none runs, and one of another build replaced
+/// unless sessions work there, as for a machine reached over SSH; then it is kept.
+#[cfg(unix)]
+pub fn reach_current(
+    exe: &Path,
+    data: &Path,
+) -> Result<(std::os::unix::net::UnixStream, Build), String> {
+    let probe = Connection::open(reach(exe, data)?, |_| {}, || {})?;
+    let running = probe.call("server_version", Value::Null)?;
+    // The probe reads its own socket: the window gets a connection of its own.
+    if running == json!(build_id()) {
+        probe.close();
+        return Ok((reach(exe, data)?, Build::Current));
+    }
+    let replaced = probe.call("server_shutdown", Value::Null);
+    probe.close();
+    match replaced {
+        Ok(_) => {
+            // It removes its socket, then exits; the new one waits for its lock.
+            let deadline = Instant::now() + EXIT_TIMEOUT;
+            while socket(data).exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok((reach(exe, data)?, Build::Current))
+        }
+        Err(_busy) => Ok((reach(exe, data)?, Build::Older)),
+    }
+}
+
+/// For a window without the mode dev `daemon` that finds `codeharnessd` on its data: an
+/// idle daemon is stopped and the lock of [`hold_in_process`] taken back; one whose
+/// sessions work stays, and the reason says so.
+#[cfg(unix)]
+pub fn take_back(data: &Path) -> Result<File, String> {
+    use std::os::unix::net::UnixStream;
+    let stream = UnixStream::connect(socket(data))
+        .map_err(|_| format!("{IN_PROCESS_REFUSED} (codeharnessd ne répond pas)"))?;
+    let daemon = Connection::open(stream, |_| {}, || {})?;
+    let stopped = daemon.call("server_shutdown", Value::Null);
+    daemon.close();
+    stopped.map_err(|reason| format!("{IN_PROCESS_REFUSED} ({reason})"))?;
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    loop {
+        if let Some(lock) = hold_in_process(data)? {
+            return Ok(lock);
+        }
+        if Instant::now() >= deadline {
+            return Err(IN_PROCESS_REFUSED.into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(unix))]
+pub fn take_back(_data: &Path) -> Result<File, String> {
+    Err(IN_PROCESS_REFUSED.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    /// A reset names the data it erases: no default folder, no relative path, no
+    /// unknown step, and nothing is touched before the arguments read.
+    #[test]
+    fn a_factory_reset_command_refuses_unclear_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let data = data.to_str().unwrap();
+        for (given, refusal) in [
+            (vec![], "attend resume ou finish"),
+            (vec!["resume"], "attend --data"),
+            (vec!["resume", "--data", "relative"], "chemin absolu"),
+            (vec!["purge", "--data", data], "pas purge"),
+            (
+                vec!["finish", "--data", data, "--force"],
+                "argument inconnu",
+            ),
+        ] {
+            let error = factory_reset_command(&args(&given)).unwrap_err();
+            assert!(error.contains(refusal), "{given:?}: {error}");
+        }
+        assert!(!root.path().join("data").exists());
+    }
+
+    #[test]
+    fn the_data_directory_is_given_absolute_or_is_the_default() {
+        let dir = if cfg!(windows) {
+            r"C:\codeharness"
+        } else {
+            "/tmp/esc"
+        };
+        assert_eq!(
+            data_dir(args(&[ARG, "--data", dir])),
+            Ok(PathBuf::from(dir))
+        );
+        assert_eq!(data_dir(args(&["--data", dir])), Ok(PathBuf::from(dir)));
+        assert!(data_dir(args(&["--data", "relative"])).is_err());
+        assert!(data_dir(args(&["--data"])).is_err());
+        assert!(data_dir(args(&["--port", "80"])).is_err());
+        assert_eq!(data_dir(args(&[ARG])), Ok(crate::default_data_dir()));
+    }
+
+    #[test]
+    fn a_build_names_its_version() {
+        let id = build_id();
+        assert!(
+            id.starts_with(&format!("{}+", codeharness_core::VERSION)),
+            "{id}"
+        );
+        assert_eq!(id, build_id());
+    }
+
+    #[test]
+    fn a_window_s_harness_and_the_daemon_exclude_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let window = hold_in_process(&data).unwrap();
+        assert!(window.is_some());
+        assert!(instance::try_hold(&lock(&data)).unwrap().is_none());
+        drop(window);
+        let daemon = instance::claim(&lock(&data), || false, instance::tests::RELEASE, "pris");
+        let daemon = daemon.unwrap();
+        assert!(daemon.is_some());
+        assert!(hold_in_process(&data).unwrap().is_none());
+    }
+}

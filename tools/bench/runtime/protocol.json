@@ -15,11 +15,11 @@
   "versions": {
     "sdk": "0.3.318"
   },
-  "programs": "not pinned: the latest installed Claude Code and Codex, as escape chooses them (escape-harness programs --json), recorded in campaign.json at the start and checked again before every run",
+  "programs": "not pinned: the latest installed Claude Code and Codex, as codeharness chooses them (codeharness programs --json), recorded in campaign.json at the start and checked again before every run",
   "arms": [
     {
       "id": "claude-A",
-      "engine": "claude@escape",
+      "engine": "claude@codeharness",
       "sdk": false,
       "context": false,
       "verify": false,
@@ -27,7 +27,7 @@
     },
     {
       "id": "claude-B",
-      "engine": "claude@escape",
+      "engine": "claude@codeharness",
       "sdk": true,
       "context": false,
       "verify": false,
@@ -35,7 +35,7 @@
     },
     {
       "id": "claude-C",
-      "engine": "claude@escape",
+      "engine": "claude@codeharness",
       "sdk": true,
       "context": true,
       "verify": false,
@@ -43,7 +43,7 @@
     },
     {
       "id": "claude-D",
-      "engine": "claude@escape",
+      "engine": "claude@codeharness",
       "sdk": true,
       "context": true,
       "verify": true,
@@ -52,7 +52,7 @@
     },
     {
       "id": "claude-E",
-      "engine": "claude@escape",
+      "engine": "claude@codeharness",
       "sdk": true,
       "context": true,
       "verify": false,
@@ -60,7 +60,7 @@
     },
     {
       "id": "codex-A",
-      "engine": "codex@escape",
+      "engine": "codex@codeharness",
       "sdk": false,
       "context": false,
       "verify": false,
@@ -68,7 +68,7 @@
     },
     {
       "id": "codex-B",
-      "engine": "codex@escape",
+      "engine": "codex@codeharness",
       "sdk": false,
       "context": true,
       "verify": false,
@@ -76,7 +76,7 @@
     },
     {
       "id": "codex-C",
-      "engine": "codex@escape",
+      "engine": "codex@codeharness",
       "sdk": false,
       "context": true,
       "verify": true,

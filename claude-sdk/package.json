@@ -1,5 +1,5 @@
 {
-  "name": "escape-claude-sdk",
+  "name": "codeharness-claude-sdk",
   "private": true,
   "type": "module",
   "scripts": {

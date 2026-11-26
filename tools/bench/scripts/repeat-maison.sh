@@ -6,12 +6,12 @@
 #   --check               check that the protocol matches the project (cases, engines, CLI options), without building or running
 #   --dry-run             check, build, show programs, accounts, kernel Python, estimate and command, without running anything
 #   --yes                 run without asking for confirmation
-#   --claude-account ID   force a Claude account (default, cli, or an escape account) instead of CLAUDE_ACCOUNTS
+#   --claude-account ID   force a Claude account (default, cli, or an codeharness account) instead of CLAUDE_ACCOUNTS
 #   --engines LIST        play only these engines of the protocol's ENGINES (comma-separated), e.g. the Claude-only
-#                         campaign: --engines claude@escape,claude@natif. Recorded in campagnes.md; such a campaign is
+#                         campaign: --engines claude@codeharness,claude@natif. Recorded in campagnes.md; such a campaign is
 #                         comparable only with campaigns of the same engine set.
-# ESCAPE_BENCH_DATA: harness data directory (default: the app's, where connected accounts are stored).
-# ESCAPE_CLAUDE_SDK: Agent SDK bridge used by claude@escape (default: claude-sdk/dist/escape-claude-sdk, built by
+# CODEHARNESS_BENCH_DATA: harness data directory (default: the app's, where connected accounts are stored).
+# CODEHARNESS_CLAUDE_SDK: Agent SDK bridge used by claude@codeharness (default: claude-sdk/dist/codeharness-claude-sdk, built by
 #                    `bun run build` in claude-sdk).
 #
 # Exit code: that of `bench` (0 valid campaign, therefore a score, even with failed cases; 2 invalid campaign:
@@ -21,10 +21,10 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 DIR="$ROOT/tools/bench/repeat-maison"
-CASE_DIR="$ROOT/crates/escape-bench/fixtures"
+CASE_DIR="$ROOT/crates/codeharness-bench/fixtures"
 RESULTS="$DIR/results"
 CAMPAIGNS="$DIR/campagnes.md"
-BIN="$ROOT/target/release/escape-harness"
+BIN="$ROOT/target/release/codeharness"
 # shellcheck source=../repeat-maison/protocol.env
 . "$DIR/protocol.env"
 
@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --engines)
-      [[ $# -ge 2 && -n "$2" ]] || { echo "--engines attend une liste de moteurs du protocole (ex. claude@escape,claude@natif)" >&2; exit 4; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "--engines attend une liste de moteurs du protocole (ex. claude@codeharness,claude@natif)" >&2; exit 4; }
       SELECTED_ENGINES=$2
       shift
       ;;
@@ -91,21 +91,21 @@ check() {
     }
   done
   # The engines accepted by the CLI, read from its refusal message (engines.rs, `EngineKind::parse`).
-  known=$(sed -n 's/.*moteur inconnu : {name} (\(.*\))".*/\1/p' "$ROOT/src/bin/escape-harness/engines.rs" | tr -d ' ')
+  known=$(sed -n 's/.*moteur inconnu : {name} (\(.*\))".*/\1/p' "$ROOT/src/bin/codeharness/engines.rs" | tr -d ' ')
   [[ -n "$known" ]] || { echo "  ✗ liste des moteurs introuvable dans engines.rs : --check est à revoir"; drift=1; }
   for name in ${ENGINES//,/ }; do
     [[ ",$known," == *",$name,"* ]] || { echo "  ✗ moteur $name inconnu du CLI, ou ancien nom à remplacer ($known)"; drift=1; }
   done
   for option in --yes --repeat --engines --bench-dir --grant --account --data --model --claude-model --claude-effort --json; do
-    grep -q "\"$option\" =>" "$ROOT/src/bin/escape-harness/cli.rs" \
+    grep -q "\"$option\" =>" "$ROOT/src/bin/codeharness/cli.rs" \
       || { echo "  ✗ option $option absente du CLI (cli.rs)"; drift=1; }
   done
-  # The programs a campaign records are the ones escape says it runs (programs.rs), never looked up here.
-  grep -q '\["programs"\]' "$ROOT/src/bin/escape-harness/main.rs" \
+  # The programs a campaign records are the ones codeharness says it runs (programs.rs), never looked up here.
+  grep -q '\["programs"\]' "$ROOT/src/bin/codeharness/main.rs" \
     || { echo "  ✗ commande programs absente du CLI : la campagne ne peut plus enregistrer les programmes des moteurs"; drift=1; }
-  grep -q '\["python-env", "prepare"\]' "$ROOT/src/bin/escape-harness/main.rs" \
+  grep -q '\["python-env", "prepare"\]' "$ROOT/src/bin/codeharness/main.rs" \
     || { echo "  ✗ commande python-env prepare absente du CLI : l'environnement Python du kernel n'est plus préparé"; drift=1; }
-  grep -rq '"escape-bench/1"' "$ROOT/crates/escape-bench/src/usecase/report.rs" \
+  grep -rq '"codeharness-bench/1"' "$ROOT/crates/codeharness-bench/src/usecase/report.rs" \
     || { echo "  ✗ le format du bloc JSON de bench a changé : estimate.ts et le skill sont à revoir"; drift=1; }
   if uses_claude && [[ -z "${CLAUDE_ACCOUNTS// /}" ]]; then
     echo "  ✗ CLAUDE_ACCOUNTS vide alors qu'un moteur Claude est joué"
@@ -119,10 +119,10 @@ check() {
     echo "  ✓ cas, exclusions, moteurs, options et format de sortie à jour"
   fi
   [[ "$ENGINES" == "$PROTOCOL_ENGINES" ]] || echo "  moteurs joués : $ENGINES (sous-ensemble de $PROTOCOL_ENGINES, --engines)"
-  # Programs are not pinned (latest installed, decision of 12/11/2026): the campaign records the ones escape runs.
-  echo "  Versions validées par les tests de contrat : Codex $(sed -n 's/.*CODEX_VERSION: &str = "\(.*\)";/\1/p' "$ROOT/crates/escape-engine-codex/src/release.rs")" \
-    "· Claude Code $(sed -n 's/.*CLAUDE_VERSION: &str = "\(.*\)";/\1/p' "$ROOT/crates/escape-engine-claude/src/lib.rs")" \
-    "(la campagne enregistre les programmes que lance escape : escape-harness programs)"
+  # Programs are not pinned (latest installed, decision of 12/11/2026): the campaign records the ones codeharness runs.
+  echo "  Versions validées par les tests de contrat : Codex $(sed -n 's/.*CODEX_VERSION: &str = "\(.*\)";/\1/p' "$ROOT/crates/codeharness-engine-codex/src/release.rs")" \
+    "· Claude Code $(sed -n 's/.*CLAUDE_VERSION: &str = "\(.*\)";/\1/p' "$ROOT/crates/codeharness-engine-claude/src/lib.rs")" \
+    "(la campagne enregistre les programmes que lance codeharness : codeharness programs)"
   return $drift
 }
 
@@ -135,17 +135,17 @@ estimate() {
 
 data_args=()
 blocker=""
-[[ -n "${ESCAPE_BENCH_DATA:-}" ]] && data_args=(--data "$ESCAPE_BENCH_DATA")
+[[ -n "${CODEHARNESS_BENCH_DATA:-}" ]] && data_args=(--data "$CODEHARNESS_BENCH_DATA")
 
-# What each engine would run, asked of escape (`programs`): the record of the campaign is by construction what runs.
+# What each engine would run, asked of codeharness (`programs`): the record of the campaign is by construction what runs.
 programs() { # file: writes the JSON, prints Claude Code's and Codex's program and version
-  "$BIN" programs --json "${data_args[@]+"${data_args[@]}"}" >"$1" || fail 4 "escape-harness programs a échoué"
+  "$BIN" programs --json "${data_args[@]+"${data_args[@]}"}" >"$1" || fail 4 "codeharness programs a échoué"
   bun -e '
     const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))
     const line = (e) => `${e.path ?? "introuvable"} ${e.version ?? "version illisible"} (${e.status ?? "?"}${e.locallyValidated ? ", validée sur cette machine" : ""})`
     console.log(`  Claude Code : ${line(p.claude)}`)
     console.log(`  Codex       : ${line(p.codex)}`)
-    console.log(`  SDK Claude  : ${p.claudeSdk?.path ?? "introuvable (ESCAPE_CLAUDE_SDK)"}`)
+    console.log(`  SDK Claude  : ${p.claudeSdk?.path ?? "introuvable (CODEHARNESS_CLAUDE_SDK)"}`)
   ' "$1"
 }
 field() { bun -e 'const v = process.argv[2].split(".").reduce((o, k) => o?.[k], JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))); console.log(v ?? "")' "$1" "$2"; }
@@ -154,12 +154,12 @@ accounts() {
   title "Comptes et quotas"
   # Codex's account and quotas only when a Codex engine is played: a Claude-only campaign never reaches ChatGPT.
   if uses_codex; then
-    "$BIN" status "${data_args[@]+"${data_args[@]}"}" || fail 4 "escape-harness status a échoué"
+    "$BIN" status "${data_args[@]+"${data_args[@]}"}" || fail 4 "codeharness status a échoué"
   fi
   if uses_claude; then
-    # The first connected account in CLAUDE_ACCOUNTS is used for claude@escape and claude@natif.
+    # The first connected account in CLAUDE_ACCOUNTS is used for claude@codeharness and claude@natif.
     local listing id line tried=""
-    listing=$("$BIN" accounts "${data_args[@]+"${data_args[@]}"}") || fail 4 "escape-harness accounts a échoué"
+    listing=$("$BIN" accounts "${data_args[@]+"${data_args[@]}"}") || fail 4 "codeharness accounts a échoué"
     for id in $CLAUDE_ACCOUNTS; do
       line=$(awk -v id="$id" '$1 == id' <<<"$listing")
       if [[ -z "$line" ]]; then
@@ -173,7 +173,7 @@ accounts() {
         return 0
       fi
     done
-    blocker="aucun compte Claude connecté parmi :$tried. Connecter le compte d'escape (escape-harness login --engine claude) ou Claude Code sur ce Mac (claude auth login, compte cli)"
+    blocker="aucun compte Claude connecté parmi :$tried. Connecter le compte de codeharness (codeharness login --engine claude) ou Claude Code sur ce Mac (claude auth login, compte cli)"
     # A dry run still shows the estimate and command, then exits with 4.
     [[ $MODE == dry ]] || fail 4 "$blocker"
     echo "  ⚠ $blocker"
@@ -199,24 +199,24 @@ fi
 [[ $MODE == check ]] && exit 0
 
 title "Compilation (release)"
-(cd "$ROOT" && cargo build --release --locked -q --bin escape-harness) || fail 4 "compilation d'escape-harness impossible"
+(cd "$ROOT" && cargo build --release --locked -q --bin codeharness) || fail 4 "compilation de codeharness impossible"
 echo "  $BIN"
-# claude@escape goes through the Agent SDK bridge by default (flag claude.sdk, 12/11/2026). A harness run from
+# claude@codeharness goes through the Agent SDK bridge by default (flag claude.sdk, 12/11/2026). A harness run from
 # target/ has no bridge beside it: the campaign names the one built in this tree and stops if it is not built,
 # rather than failing run after run.
-if [[ ",$ENGINES," == *",claude@escape,"* ]]; then
-  export ESCAPE_CLAUDE_SDK="${ESCAPE_CLAUDE_SDK:-$ROOT/claude-sdk/dist/escape-claude-sdk}"
-  [[ -f "$ESCAPE_CLAUDE_SDK" ]] \
-    || fail 4 "pont Claude Agent SDK absent ($ESCAPE_CLAUDE_SDK) : le construire (cd claude-sdk && bun run build) ou définir ESCAPE_CLAUDE_SDK"
+if [[ ",$ENGINES," == *",claude@codeharness,"* ]]; then
+  export CODEHARNESS_CLAUDE_SDK="${CODEHARNESS_CLAUDE_SDK:-$ROOT/claude-sdk/dist/codeharness-claude-sdk}"
+  [[ -f "$CODEHARNESS_CLAUDE_SDK" ]] \
+    || fail 4 "pont Claude Agent SDK absent ($CODEHARNESS_CLAUDE_SDK) : le construire (cd claude-sdk && bun run build) ou définir CODEHARNESS_CLAUDE_SDK"
 fi
 PROGRAMS_FILE=$(mktemp "${TMPDIR:-/tmp}/repeat-maison-programs.XXXXXX")
 trap 'rm -f "$PROGRAMS_FILE"' EXIT
 title "Programmes des moteurs (les derniers installés, enregistrés pour la campagne)"
 programs "$PROGRAMS_FILE"
 accounts
-# The Python environment escape's kernels will use (DEV-ESC-83): no network here, prepared just before the campaign.
+# The Python environment codeharness's kernels will use (DEV-ESC-83): no network here, prepared just before the campaign.
 title "Python du kernel"
-"$BIN" python-env "${data_args[@]+"${data_args[@]}"}" || fail 4 "escape-harness python-env a échoué"
+"$BIN" python-env "${data_args[@]+"${data_args[@]}"}" || fail 4 "codeharness python-env a échoué"
 estimate
 command_line
 title "Commande"
@@ -233,21 +233,21 @@ fi
 
 commit=$(git -C "$ROOT" rev-parse --short HEAD)
 git -C "$ROOT" diff --quiet HEAD 2>/dev/null || commit="$commit (modifié)"
-# Recorded from escape's own choice, and pinned for the campaign: both arms of a provider run this very program.
+# Recorded from codeharness's own choice, and pinned for the campaign: both arms of a provider run this very program.
 claude_version="$(field "$PROGRAMS_FILE" claude.version) ($(field "$PROGRAMS_FILE" claude.path))"
-export ESCAPE_CLAUDE ESCAPE_CODEX
-ESCAPE_CLAUDE=$(field "$PROGRAMS_FILE" claude.path)
-ESCAPE_CODEX=$(field "$PROGRAMS_FILE" codex.path)
-[[ -n "$ESCAPE_CLAUDE" ]] || unset ESCAPE_CLAUDE
-[[ -n "$ESCAPE_CODEX" ]] || unset ESCAPE_CODEX
+export CODEHARNESS_CLAUDE CODEHARNESS_CODEX
+CODEHARNESS_CLAUDE=$(field "$PROGRAMS_FILE" claude.path)
+CODEHARNESS_CODEX=$(field "$PROGRAMS_FILE" codex.path)
+[[ -n "$CODEHARNESS_CLAUDE" ]] || unset CODEHARNESS_CLAUDE
+[[ -n "$CODEHARNESS_CODEX" ]] || unset CODEHARNESS_CODEX
 before=$(ls "$RESULTS"/*.md 2>/dev/null || true)
 started=$(date '+%Y-%m-%d %H:%M')
 
 # Prepared outside turns (downloaded the first time, ~30 s): otherwise a campaign would mix runs
 # with and without pandas, numpy, matplotlib, pillow, and python-dotenv.
-title "Python du kernel : environnement d'escape"
+title "Python du kernel : environnement de codeharness"
 "$BIN" python-env prepare "${data_args[@]+"${data_args[@]}"}" \
-  || fail 4 "environnement Python du kernel non préparé (escape-harness python-env prepare, ou flag kernel.python_env=off)"
+  || fail 4 "environnement Python du kernel non préparé (codeharness python-env prepare, ou flag kernel.python_env=off)"
 
 title "Campagne"
 set +e
@@ -273,7 +273,7 @@ passed=""
 if [[ -n "$file" ]]; then
   passed=$(bun -e '
     const text = require("fs").readFileSync(process.argv[1], "utf8")
-    const runs = JSON.parse(text.match(/```json escape-bench\n([\s\S]*?)\n```/)[1]).runs
+    const runs = JSON.parse(text.match(/```json codeharness-bench\n([\s\S]*?)\n```/)[1]).runs
     console.log(`${runs.filter((run) => run.passed).length}/${runs.length} réussis`)
   ' "$RESULTS/$file" 2>/dev/null || true)
 fi

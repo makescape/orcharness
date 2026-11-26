@@ -4,8 +4,8 @@
 
 A task on a repository writes to a detached worktree: nothing reaches the project without a decision (request from
 06/11/2026). "Appliquer au projet" (apply to the project; right column, `harness_apply_changes`, in `STARTS_WORK`) writes the
-diff to the repository's working copy, without index or commit. The rule is in `harness/apply.rs` of `escape-core`, git in
-`escape-git/src/apply.rs`: `git apply` is all or nothing; if a changed or untracked file in the project is affected, the
+diff to the repository's working copy, without index or commit. The rule is in `harness/apply.rs` of `codeharness-core`, git in
+`codeharness-git/src/apply.rs`: `git apply` is all or nothing; if a changed or untracked file in the project is affected, the
 whole operation is refused (`ApplyError::Dirty`); a project that has moved is also refused (`Conflict`), and never during a
 turn. `task.changes_applied` retains the applied checkpoint: the next time starts from it, not the base. A session working
 in a folder is already working there: no button.
@@ -39,6 +39,6 @@ different tree needs new verification and acceptance before it can be applied.
 Attachment paths are excluded from new snapshots by host-owned Git pathspecs, including the Unicode long-s aliases
 that case-insensitive APFS resolves to the reserved directory. The exclusions are fixed before Git starts and do not
 depend on enumerating the mutable worktree. Applying, combining or publishing an
-older change containing `.escape-attachments` is refused before its effects, including when its ignore file is absent.
+older change containing `.codeharness-attachments` is refused before its effects, including when its ignore file is absent.
 If a legacy base already tracks that directory, creating a new checkpoint is refused with an explicit error; existing
 files stay in place, and the project index must be corrected before checkpointing can resume.

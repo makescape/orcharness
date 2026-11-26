@@ -1,9 +1,9 @@
 use crate::support::{cell, harness_with_flags, python, repo, tempdir, Collect};
-use escape_harness::engine::{
+use codeharness::engine::{
     Engine, EngineError, EngineStep, ScriptedEngine, TokenUsage, ToolResult,
 };
-use escape_harness::harness::{AgentDeadline, AgentSource, Budget};
-use escape_harness::permissions::PermissionMode;
+use codeharness::harness::{AgentDeadline, AgentSource, Budget};
+use codeharness::permissions::PermissionMode;
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -48,28 +48,30 @@ fn json_state_reopens_at_a_checkpoint_and_is_invalidated_by_restore() {
     let h = harness_with_flags(directory.path(), &["kernel.rlm_state"], Arc::default());
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "state", "HEAD").unwrap();
-    let data = "escape.state.save('rows', [{'count': 7}])";
+    let data = "codeharness.state.save('rows', [{'count': 7}])";
     assert_eq!(cell(&h, &mut t, data)["status"], "ok");
     let refused = cell(
         &h,
         &mut t,
-        "escape.state.save('large', 'x' * (1024 * 1024))",
+        "codeharness.state.save('large', 'x' * (1024 * 1024))",
     );
     assert!(refused["error"].as_str().unwrap().contains("1 MiB"));
     h.close_task(t).unwrap();
     let mut reopened = h.reopen_task("state").unwrap();
-    assert!(reopened.recap.contains("escape.state.load(name): rows"));
+    assert!(reopened
+        .recap
+        .contains("codeharness.state.load(name): rows"));
     assert_eq!(
         cell(
             &h,
             &mut reopened.task,
-            "escape.state.load('rows')[0]['count']"
+            "codeharness.state.load('rows')[0]['count']"
         )["value"],
         "7"
     );
     h.restore_checkpoint(&mut reopened.task, "base").unwrap();
     assert_eq!(
-        cell(&h, &mut reopened.task, "escape.state.load('rows')")["status"],
+        cell(&h, &mut reopened.task, "codeharness.state.load('rows')")["status"],
         "error"
     );
     h.close_task(reopened.task).unwrap();
@@ -88,7 +90,7 @@ fn jobs_are_on_by_default_write_the_worktree_and_keep_their_own_scratch() {
         &h,
         &mut t,
         r#"
-job = escape.start_job(['/bin/sh', '-c', 'sleep 1; echo written > made.txt; echo marker > "$ESCAPE_JOB_SCRATCH/output"; cat "$ESCAPE_JOB_SCRATCH/output"'])
+job = codeharness.start_job(['/bin/sh', '-c', 'sleep 1; echo written > made.txt; echo marker > "$CODEHARNESS_JOB_SCRATCH/output"; cat "$CODEHARNESS_JOB_SCRATCH/output"'])
 job.id
 "#,
     );
@@ -130,6 +132,129 @@ job.id
     h.close_task(t).unwrap();
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn harness_with_short_cells(dir: &Path) -> codeharness::Harness {
+    use codeharness::permissions::{Decision, StaticApprover};
+    use codeharness::{Harness, HarnessConfig};
+    let mut config = HarnessConfig::new(dir.join("data"));
+    config.exec_timeout = std::time::Duration::from_secs(1);
+    Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn job_wait_pauses_the_cell_wall_clock_only_while_blocked() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_short_cells(directory.path());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "wait-job", "HEAD").unwrap();
+    h.set_mode(&mut t, PermissionMode::Full).unwrap();
+    // Gate the command on a file so a slow test runner cannot complete it before the short wait.
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+from pathlib import Path
+h = codeharness.run('while [ ! -f go ]; do sleep 0.05; done; sleep 2; exit 7', timeout=15)
+h.wait(0.15)['status']
+"#,
+    );
+    assert_eq!(result["value"], "'running'", "{result}");
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+Path('go').touch()
+status = h.wait()
+status['status'], status['exitCode']
+"#,
+    );
+    assert_eq!(result["value"], "('failed', 7)", "{result}");
+    assert_eq!(cell(&h, &mut t, "status['exitCode']")["value"], "7");
+    let result = cell(
+        &h,
+        &mut t,
+        "import time; h.wait(); time.sleep(3); print('too late')",
+    );
+    assert_eq!(result["status"], "interrupted", "{result}");
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_interrupt_or_turn_stop_releases_a_pending_job_wait() {
+    use std::time::{Duration, Instant};
+    let Some(_) = python() else { return };
+    for stop in [false, true] {
+        let directory = tempdir();
+        let h = harness_with_short_cells(directory.path());
+        let root = repo(directory.path());
+        let mut t = h.create_task(&root, "interrupt-job", "HEAD").unwrap();
+        h.set_mode(&mut t, PermissionMode::Full).unwrap();
+        let result = cell(
+            &h,
+            &mut t,
+            "h = codeharness.run('sleep 20', timeout=25); h.id",
+        );
+        assert_eq!(result["value"], "'1-1'", "{result}");
+        let interrupter = t.interrupter();
+        let control = t.turn_control();
+        let task_id = t.id.clone();
+        std::thread::scope(|scope| {
+            let signal = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !h
+                    .journal()
+                    .task_events(&task_id)
+                    .unwrap()
+                    .iter()
+                    .any(|event| {
+                        event.kind == "host.call" && event.payload["method"] == "rlm.job_wait"
+                    })
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the host never received the wait"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if stop {
+                    control.stop("test stop");
+                } else {
+                    assert!(interrupter.interrupt());
+                }
+                Instant::now()
+            });
+            let mut engine =
+                ScriptedEngine::from_cells(&["h.wait(); raise AssertionError('wait returned')"]);
+            let run = h.run_turn(&mut t, "Wait for the command", &mut engine);
+            assert!(signal.join().unwrap().elapsed() < Duration::from_secs(2));
+            if stop {
+                assert!(run.unwrap_err().to_string().contains("test stop"));
+            } else {
+                assert_eq!(run.unwrap().executed, 1);
+            }
+        });
+        let events = h.journal().task_events(&t.id).unwrap();
+        let result = events
+            .iter()
+            .rfind(|event| event.kind == "kernel.result")
+            .unwrap();
+        assert_eq!(result.payload["outcome"]["status"], "interrupted");
+        if !stop {
+            let result = cell(&h, &mut t, "h.status()['status']");
+            assert_eq!(result["value"], "'running'", "{result}");
+        }
+        h.close_task(t).unwrap();
+    }
+}
+
 /// What the engine received for each `run_code` call.
 struct Recording(ScriptedEngine, Arc<Mutex<Vec<String>>>);
 impl Engine for Recording {
@@ -149,7 +274,85 @@ impl Engine for Recording {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn escape_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
+fn polling_job_status_reuses_host_replies_including_completed_waits() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &[], Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "poll-job", "HEAD").unwrap();
+    h.set_mode(&mut t, PermissionMode::Full).unwrap();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = Recording(
+        ScriptedEngine::from_cells(&[
+            "job = codeharness.run('while [ ! -f go ]; do sleep 0.05; done; exit 7', timeout=30)",
+            r#"
+from pathlib import Path
+import time
+same_job = codeharness.job(job.id)
+assert same_job.running
+time.sleep(0.3)  # Expire the kernel's cache while the job is still running.
+before = codeharness._next
+for _ in range(12):
+    assert same_job.running
+    assert codeharness.call('rlm.job_status', id=job.id)['status'] == 'running'
+assert 1 <= codeharness._next - before < 8
+assert job.wait(0.05)['status'] == 'running'
+Path('go').touch()
+print(job.wait(10)['exitCode'])
+"#,
+            r#"
+before = codeharness._next
+for _ in range(12):
+    result = same_job.status()
+    assert result['status'] == 'failed'
+    result['status'] = 'running'
+    assert job.wait(5)['exitCode'] == 7
+assert codeharness._next == before
+print('terminal status reused')
+"#,
+        ]),
+        Arc::clone(&results),
+    );
+    h.run_turn(&mut t, "Wait for the job", &mut engine).unwrap();
+    let results = results.lock().unwrap();
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert!(results[0].contains("job.wait(timeout=5)"), "{results:?}");
+    assert!(results[1].contains('7'), "{results:?}");
+    assert!(results[2].contains("terminal status reused"), "{results:?}");
+    assert!(results[1..]
+        .iter()
+        .all(|output| !output.contains("job.wait(timeout=5)")));
+
+    let events = h.journal().task_events(&t.id).unwrap();
+    for method in ["rlm.job_status", "rlm.job_wait"] {
+        let count = |kind| {
+            events
+                .iter()
+                .filter(|e| e.kind == kind && e.payload["method"] == method)
+                .count()
+        };
+        let calls = count("host.call");
+        if method == "rlm.job_wait" {
+            assert_eq!(calls, 2);
+        } else {
+            assert_eq!(calls, 1);
+        }
+        assert_eq!(count("host.result"), calls);
+        let key = format!("host:{method}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "permission.decided" && e.payload["key"] == key)
+                .count(),
+            calls
+        );
+    }
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn codeharness_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
     let Some(_) = python() else { return };
     let directory = tempdir();
     let h = harness_with_flags(directory.path(), &[], Arc::default());
@@ -158,7 +361,7 @@ fn escape_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut engine = Recording(
         ScriptedEngine::from_cells(&[
-            "build = escape.run('sleep 0.3 && echo built > out.txt && echo done', timeout=30)\nprint(build.id)",
+            "build = codeharness.run('sleep 0.3 && echo built > out.txt && echo done', timeout=30)\nprint(build.id)",
             "print(build.wait(10)['status'])",
             "print(open('out.txt').read())",
         ]),
@@ -178,7 +381,7 @@ fn escape_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
     assert!(!results[2].contains("Background commands finished"));
     assert!(results[2].contains("built"), "{}", results[2]);
     drop(results);
-    let tail = cell(&h, &mut t, "escape.job('1-1').output()");
+    let tail = cell(&h, &mut t, "codeharness.job('1-1').output()");
     assert!(tail["value"].as_str().unwrap().contains("done"), "{tail}");
     h.close_task(t).unwrap();
 }
@@ -192,13 +395,16 @@ fn a_command_keeps_plan_mode_read_only_and_bad_commands_are_refused() {
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "plan-run", "HEAD").unwrap();
     for (code, refusal) in [
-        ("escape.run('')", "nonempty command"),
-        ("escape.run('true', timeout=0)", "timeout from 1 to 86400"),
+        ("codeharness.run('')", "nonempty command"),
         (
-            "escape.run('true', timeout=86401)",
+            "codeharness.run('true', timeout=0)",
             "timeout from 1 to 86400",
         ),
-        ("escape.run(42)", "string or a list"),
+        (
+            "codeharness.run('true', timeout=86401)",
+            "timeout from 1 to 86400",
+        ),
+        ("codeharness.run(42)", "string or a list"),
     ] {
         let refused = cell(&h, &mut t, code);
         assert!(
@@ -210,7 +416,7 @@ fn a_command_keeps_plan_mode_read_only_and_bad_commands_are_refused() {
     let status = cell(
         &h,
         &mut t,
-        "escape.run('echo no > denied.txt').wait(10)['status']",
+        "codeharness.run('echo no > denied.txt').wait(10)['status']",
     );
     assert_eq!(status["value"], "'failed'", "{status}");
     assert!(!t.worktree.path.join("denied.txt").exists());
@@ -224,7 +430,7 @@ fn jobs_off_leave_no_command_helper() {
     let h = harness_with_flags(directory.path(), &["kernel.jobs=off"], Arc::default());
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "no-jobs", "HEAD").unwrap();
-    let missing = cell(&h, &mut t, "escape.run('true')");
+    let missing = cell(&h, &mut t, "codeharness.run('true')");
     assert!(
         missing["error"]
             .as_str()
@@ -294,10 +500,12 @@ fn rlm_requires_budget_uses_bounded_source_and_refuses_unmeasured_followups() {
     h.set_engine_limit("codex", Some(1)).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     t.set_agents(Arc::new(Child(Arc::clone(&calls), false)));
-    assert!(cell(&h, &mut t, "escape.llm_query('Analyze')")["error"]
-        .as_str()
-        .unwrap()
-        .contains("token budget"));
+    assert!(
+        cell(&h, &mut t, "codeharness.llm_query('Analyze')")["error"]
+            .as_str()
+            .unwrap()
+            .contains("token budget")
+    );
     h.set_budget(
         &mut t,
         Budget {
@@ -309,7 +517,7 @@ fn rlm_requires_budget_uses_bounded_source_and_refuses_unmeasured_followups() {
     let result = cell(
         &h,
         &mut t,
-        "escape.llm_query('Analyze', context={'selected': [1, 2]})",
+        "codeharness.llm_query('Analyze', context={'selected': [1, 2]})",
     );
     assert_eq!(result["status"], "ok", "{result}");
     assert!(
@@ -319,7 +527,7 @@ fn rlm_requires_budget_uses_bounded_source_and_refuses_unmeasured_followups() {
             .contains("not available to a sub-agent"),
         "{result}"
     );
-    assert!(cell(&h, &mut t, "escape.llm_query('Again')")["error"]
+    assert!(cell(&h, &mut t, "codeharness.llm_query('Again')")["error"]
         .as_str()
         .unwrap()
         .contains("unknown usage"));
@@ -358,7 +566,7 @@ fn a_measured_query_can_use_and_return_the_only_engine_place() {
     .unwrap();
     t.set_agents(Arc::new(Child(Arc::default(), true)));
     let mut parent = CodexParent(ScriptedEngine::from_cells(&[
-        "escape.llm_query('Measure this')",
+        "codeharness.llm_query('Measure this')",
     ]));
     h.run_turn(&mut t, "Analyze", &mut parent).unwrap();
     let events = h.journal().task_events(&t.id).unwrap();
@@ -390,7 +598,7 @@ fn a_large_combined_output_is_drained_and_reported_as_truncated() {
             &mut t,
             r#"
 import sys
-job = escape.start_job([sys.executable, '-I', '-c', "import sys; print('a' * 1400000); print('b' * 1400000, file=sys.stderr)"], timeout=3)
+job = codeharness.start_job([sys.executable, '-I', '-c', "import sys; print('a' * 1400000); print('b' * 1400000, file=sys.stderr)"], timeout=3)
 job.id
 "#
         )["value"],
@@ -428,13 +636,13 @@ fn job_timeout_kills_descendants_and_masks_split_output() {
         &mut t,
         r#"
 import shlex, sys
-child = 'echo ready > "$ESCAPE_JOB_SCRATCH/child"; sleep 2; touch "$ESCAPE_JOB_SCRATCH/escaped"'
+child = 'echo ready > "$CODEHARNESS_JOB_SCRATCH/child"; sleep 2; touch "$CODEHARNESS_JOB_SCRATCH/escaped"'
 if sys.platform.startswith('linux'):
     descendant = 'setsid /bin/sh -c ' + shlex.quote(child)
 else:
     descendant = '/bin/sh -c ' + shlex.quote(child)
 work = 'v=$(cut -d= -f2 .env); printf "%.10s" "$v"; sleep 0.1; printf "%s\\n" "${v#??????????}"; '
-job = escape.start_job(['/bin/sh', '-c', work + descendant + ' & wait'], timeout=1)
+job = codeharness.start_job(['/bin/sh', '-c', work + descendant + ' & wait'], timeout=1)
 job.id
 "#,
     );
@@ -523,7 +731,7 @@ fn interrupted_job_is_recovered_once_and_corrupt_saved_data_is_reported() {
     );
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "recover", "HEAD").unwrap();
-    cell(&h, &mut t, "escape.state.save('rows', [2, 3])");
+    cell(&h, &mut t, "codeharness.state.save('rows', [2, 3])");
     h.close_task(t).unwrap();
     std::fs::write(
         directory.path().join("data/scratch/recover/rlm-state.json"),

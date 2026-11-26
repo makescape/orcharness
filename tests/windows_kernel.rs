@@ -1,11 +1,11 @@
 //! Real kernel, real AppContainer, real git on Windows. Skipped (with a message)
 //! when no Python 3 is installed.
 #![cfg(windows)]
-use escape_harness::engine::ScriptedEngine;
-use escape_harness::kernel::{self, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
-use escape_harness::permissions::{Answer, Approver, Card, Decision};
-use escape_harness::protocol::Stream;
-use escape_harness::{Harness, HarnessConfig, NullSink};
+use codeharness::engine::ScriptedEngine;
+use codeharness::kernel::{self, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use codeharness::permissions::{Answer, Approver, Card, Decision};
+use codeharness::protocol::Stream;
+use codeharness::{Harness, HarnessConfig, NullSink};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,7 +50,7 @@ struct Fixture {
 fn fixture(python: PathBuf) -> Fixture {
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let data = tempfile::Builder::new()
-        .prefix("escape-test-")
+        .prefix("codeharness-test-")
         .tempdir_in(format!(r"{drive}\"))
         .unwrap();
     let base = data.path().to_path_buf();
@@ -275,7 +275,7 @@ fn write_file_reaches_a_subfolder_and_a_protected_one_asks_a_human() {
 
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let data = tempfile::Builder::new()
-        .prefix("escape-test-")
+        .prefix("codeharness-test-")
         .tempdir_in(format!(r"{drive}\"))
         .unwrap();
     let refused = || Decision::Deny {
@@ -300,7 +300,7 @@ fn write_file_reaches_a_subfolder_and_a_protected_one_asks_a_human() {
 out = []
 for path in ["rapport/mois/total.txt", ".github/ci.yml", r".github\deploy.yml", r"Z:\autre.txt"]:
     try:
-        escape.write_file(path, "x")
+        codeharness.write_file(path, "x")
         out.append("écrit")
     except HostError:
         out.append("refusé")

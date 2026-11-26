@@ -1,10 +1,10 @@
 //! Skills (DEV-ESC-63): the user's, and the project's once trusted, listed the same
-//! way for every engine, loaded in the kernel by `escape.skill`, their folders readable
+//! way for every engine, loaded in the kernel by `codeharness.skill`, their folders readable
 //! by the kernel and never writable.
 use crate::support::{git, python, repo, tempdir, Collect, Scripted};
-use escape_harness::engine::{Engine, EngineStep, ScriptedEngine};
-use escape_harness::permissions::{Decision, PermissionMode};
-use escape_harness::{Harness, HarnessConfig, Task};
+use codeharness::engine::{Engine, EngineStep, ScriptedEngine};
+use codeharness::permissions::{Decision, PermissionMode};
+use codeharness::{Harness, HarnessConfig, Task};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct Agents(Mutex<Vec<(String, Option<String>)>>);
 
-impl escape_harness::harness::AgentSource for Agents {
+impl codeharness::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
@@ -63,7 +63,7 @@ fn setup(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     );
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "skills"]);
-    let user = dir.join("config/escape/skills");
+    let user = dir.join("config/codeharness/skills");
     write(&user, "notes/SKILL.md", &skill_md("notes", "Takes notes."));
     write(
         &user,
@@ -117,7 +117,7 @@ def attempt(action):
 def run(path):
     done = subprocess.run([sys.executable, path], capture_output=True, text=True)
     return done.stdout.strip() or done.stderr.strip()
-review, notes = escape.skill("review"), escape.skill("notes")
+review, notes = codeharness.skill("review"), codeharness.skill("notes")
 out = {
     "review files": review.files,
     "review read": "Run scripts/hello.py." in review.content,
@@ -132,7 +132,7 @@ if os.name != "nt":
     out["review new"] = attempt(lambda: open(".claude/skills/review/new.txt", "w").write("x"))
     out["new skill"] = attempt(lambda: os.makedirs(".agents/skills/planted"))
 try:
-    escape.write_file(".claude/skills/review/SKILL.md", "changed")
+    codeharness.write_file(".claude/skills/review/SKILL.md", "changed")
     out["host write"] = "written"
 except Exception as error:
     out["host write"] = str(error)
@@ -162,7 +162,7 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
             .collect()
     };
     assert_eq!(names(&task), ["notes"]);
-    let refused = printed(&harness, &mut task, "escape.skill('review')");
+    let refused = printed(&harness, &mut task, "codeharness.skill('review')");
     assert!(refused.contains("no skill named `review`"), "{refused}");
     assert!(!task.project_context().unwrap().contains("review"));
 
@@ -203,8 +203,9 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     harness.run_turn(&mut task, "Délègue", &mut engine).unwrap();
     let mut heard = agents.0.lock().unwrap().clone();
     heard.sort();
-    // Only the kernel differs: theirs is read-only (DEV-ESC-101), and has no background
-    // commands, so no paragraph about `escape.run` (`kernel.jobs`).
+    // Only the kernel differs: theirs is read-only (DEV-ESC-101), and has neither background
+    // commands nor web access, so no paragraph about `codeharness.run` (`kernel.jobs`) or about
+    // `codeharness.fetch` and `codeharness.web_search` (`web.access`).
     let jobs = context
         .split("\n\n")
         .find(|paragraph| paragraph.starts_with("Run builds, test suites"))
@@ -217,6 +218,12 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
             1,
         )
         .replacen(&format!("{jobs}\n\n"), "", 1);
+    let web = shown
+        .split("\n\n")
+        .find(|paragraph| paragraph.contains("`codeharness.web_search("))
+        .expect("the task's own kernel has web access")
+        .to_owned();
+    let shown = shown.replacen(&format!("{web}\n\n"), "", 1);
     assert_ne!(shown, context);
     assert_eq!(
         heard,
@@ -295,9 +302,13 @@ fn without_trust_no_skill_of_the_project_is_listed_nor_loaded() {
         .collect();
     assert_eq!(names, ["notes"]);
     assert!(!task.project_context().unwrap().contains("review"));
-    let out = printed(&harness, &mut task, "print(escape.skill('review'))");
+    let out = printed(&harness, &mut task, "print(codeharness.skill('review'))");
     assert!(out.contains("no skill named `review`"), "{out}");
-    let out = printed(&harness, &mut task, "print(escape.skill('notes').files)");
+    let out = printed(
+        &harness,
+        &mut task,
+        "print(codeharness.skill('notes').files)",
+    );
     assert!(out.contains("['SKILL.md', 'scripts/hello.py']"), "{out}");
     harness.close_task(task).unwrap();
 
@@ -322,17 +333,14 @@ fn without_trust_no_skill_of_the_project_is_listed_nor_loaded() {
         fn name(&self) -> &str {
             "heard"
         }
-        fn start_turn(
-            &mut self,
-            consigne: &str,
-        ) -> Result<(), escape_harness::engine::EngineError> {
+        fn start_turn(&mut self, consigne: &str) -> Result<(), codeharness::engine::EngineError> {
             self.0.push(consigne.to_owned());
             Ok(())
         }
         fn next(
             &mut self,
-            _: Option<escape_harness::engine::ToolResult>,
-        ) -> Result<EngineStep, escape_harness::engine::EngineError> {
+            _: Option<codeharness::engine::ToolResult>,
+        ) -> Result<EngineStep, codeharness::engine::EngineError> {
             Ok(EngineStep::Done)
         }
     }

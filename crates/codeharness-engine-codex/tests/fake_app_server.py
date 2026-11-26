@@ -1,0 +1,247 @@
+"""Fake `codex app-server` for tests: same JSONL framing and methods as the
+0.164.0 protocol, scripted turns. Every client message is logged to FAKE_LOG.
+
+FAKE_SIGNED_IN=1   account/read answers with a ChatGPT account
+FAKE_TURN=tool     turn: Codex approval request, one run_code call, a reply
+FAKE_TURN=hang     turn never completes (timeout test)
+FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
+FAKE_TOOLS=ok      tool list (raw `additional_tools` item) reaching run_code only (default)
+FAKE_TOOLS=collab  same list plus the `collaboration` sub-agent namespace
+FAKE_TOOLS=none    no tool list before the tool call
+FAKE_VERSION=x     version announced in `initialize` (default 0.164.0)
+FAKE_MODELS=fail   `debug models` fails
+FAKE_CODE=...      code of the run_code call (default: an addition)
+FAKE_WEB_BAD=1    search returns malformed output
+FAKE_WEB_MCP_KEEP=...  named search server ignores the CLI disable override
+FAKE_WEB_TOOL=x   extra tool advertised by the search thread
+FAKE_WEB_INPUT=x  request user input via RPC (sync) or a raw tool call (async)
+
+`fake_app_server.py debug models` prints a model catalog, like `codex debug models`.
+"""
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+LOG = os.environ["FAKE_LOG"]
+signed_in = os.environ.get("FAKE_SIGNED_IN") == "1"
+lock = threading.Lock()
+waiting = {}
+raw_events = False
+tools_sent = False
+web_search = 'web_search="live"' in sys.argv
+
+
+def log(entry):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def send(message):
+    with lock:
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+
+def ask(request_id, method, params):
+    """Server → client request; blocks until the client answers."""
+    event = threading.Event()
+    waiting[request_id] = [event, None]
+    send({"id": request_id, "method": method, "params": params})
+    if not event.wait(30):
+        raise SystemExit(f"no answer to {method}")
+    return waiting.pop(request_id)[1]
+
+
+def account():
+    if signed_in:
+        return {"account": {"type": "chatgpt", "email": "kevin@example.test", "planType": "pro"}, "requiresOpenaiAuth": True}
+    return {"account": None, "requiresOpenaiAuth": True}
+
+
+def tool_list():
+    if web_search:
+        functions = [
+            {"type": "function", "name": name}
+            for name in ("request_user_input", "request_user_input_async",
+                         "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource")
+        ]
+        if extra := os.environ.get("FAKE_WEB_TOOL"):
+            functions.append({"type": "function", "name": extra})
+        return {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": [
+            {"type": "web_search"},
+            {"type": "namespace", "name": "functions", "tools": functions},
+            {"type": "namespace", "name": "clock",
+             "tools": [{"type": "function", "name": "curr_time"}]},
+        ]}
+    sections = "".join(f"\n### `{name}`\nA tool.\n" for name in ("apply_patch", "run_code"))
+    namespaces = [{"type": "namespace", "name": "functions", "description": "", "tools": [
+        {"type": "custom", "name": "exec", "description": "Run JavaScript code." + sections},
+        {"type": "function", "name": "wait"},
+    ]}]
+    if os.environ.get("FAKE_TOOLS") == "collab":
+        namespaces.append({"type": "namespace", "name": "collaboration", "description": "", "tools": [
+            {"type": "function", "name": "spawn_agent"}]})
+    return {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": namespaces}
+
+
+def run_turn(thread_id, turn_id, prompt):
+    global tools_sent
+    # Like Codex: once per thread, before the model runs, only with raw events.
+    if raw_events and not tools_sent and os.environ.get("FAKE_TOOLS", "ok") != "none":
+        tools_sent = True
+        send({"method": "rawResponseItem/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": tool_list()}})
+    if web_search:
+        if os.environ.get("FAKE_WEB_TOOL"):
+            return
+        if os.environ.get("FAKE_WEB_INPUT") == "sync":
+            answer = ask("web-input", "item/tool/requestUserInput", {
+                "threadId": thread_id, "turnId": turn_id, "questions": []})
+            log({"web_input_answer": answer})
+            return
+        if os.environ.get("FAKE_WEB_INPUT") == "async":
+            send({"method": "rawResponseItem/completed", "params": {
+                "threadId": thread_id, "turnId": turn_id,
+                "item": {"type": "function_call", "namespace": "functions",
+                         "name": "request_user_input_async", "arguments": "{}"}}})
+            return
+        items = [
+            {"type": "webSearch", "id": "ws1", "query": prompt},
+            {"type": "agentMessage", "id": "m1",
+             "text": json.dumps({"results": [{"title": "Codex result", "url": "https://example.test/codex", "snippet": "A result"}]})
+             if os.environ.get("FAKE_WEB_BAD") != "1" else "search results:"},
+        ]
+        for item in items:
+            send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": item}})
+        send_usage(thread_id, turn_id, 12, 3, 12, 3)
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
+    mode = os.environ.get("FAKE_TURN", "tool")
+    if mode == "settle-cumulative":
+        send_usage(thread_id, turn_id, 12, 3, 12, 3)
+        send_usage(thread_id, turn_id, 12, 3, 12, 3)
+        return
+    if mode in ("hang", "settle-completed", "settle-interrupted"):
+        return
+    if mode == "crash":
+        sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")
+        sys.stderr.flush()
+        os._exit(3)
+    approval = ask("s-1", "item/commandExecution/requestApproval",
+                   {"threadId": thread_id, "turnId": turn_id, "itemId": "i1", "command": "rm -rf /"})
+    log({"approval_answer": approval})
+    tool = ask("s-2", "item/tool/call", {"threadId": thread_id, "turnId": turn_id, "callId": "call-1",
+                                         "tool": "run_code", "arguments": {"code": os.environ.get(
+                       "FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")}})
+    log({"tool_answer": tool})
+    text = tool["result"]["contentItems"][0]["text"]
+    send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
+          "item": {"type": "agentMessage", "id": "m1", "text": f"Consigne « {prompt} ». J'ai obtenu :\n{text}"}}})
+    send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed", "items": []}}})
+
+
+def send_usage(thread_id, turn_id, total_input, total_output, last_input, last_output):
+    send({"method": "thread/tokenUsage/updated", "params": {
+        "threadId": thread_id, "turnId": turn_id, "tokenUsage": {
+            "total": {"inputTokens": total_input, "outputTokens": total_output},
+            "last": {"inputTokens": last_input, "outputTokens": last_output},
+        },
+    }})
+
+
+def debug_models():
+    if os.environ.get("FAKE_MODELS") == "fail":
+        sys.stderr.write("catalog unavailable\n")
+        raise SystemExit(1)
+    print(json.dumps({"models": [
+        {"slug": "gpt-test", "multi_agent_version": "v2", "multi_agent_reasoning_effort": "xhigh"},
+        {"slug": "gpt-mini", "multi_agent_version": "v1"},
+    ]}))
+
+
+def search_mcp_servers():
+    path = Path(os.environ["CODEX_HOME"]) / "config.toml"
+    if not path.exists():
+        return {}
+    import tomllib
+
+    servers = tomllib.loads(path.read_text()).get("mcp_servers", {})
+    keep = os.environ.get("FAKE_WEB_MCP_KEEP")
+    for name, server in servers.items():
+        server.setdefault("enabled", True)
+    for flag, argument in zip(sys.argv, sys.argv[1:]):
+        if flag == "-c" and argument.startswith("mcp_servers="):
+            for name, settings in tomllib.loads(argument)["mcp_servers"].items():
+                if name != keep:
+                    servers[name].update(settings)
+    return servers
+
+
+def main():
+    global signed_in, raw_events
+    if sys.argv[1:3] == ["debug", "models"]:
+        debug_models()
+        return
+    log({"argv": sys.argv[1:], "codex_home": os.environ.get("CODEX_HOME")})
+    for line in sys.stdin:
+        message = json.loads(line)
+        log({"received": message})
+        if "method" not in message:  # answer to one of our requests
+            slot = waiting.get(message.get("id"))
+            if slot:
+                slot[1] = message
+                slot[0].set()
+            continue
+        method, request_id, params = message["method"], message.get("id"), message.get("params") or {}
+        if request_id is None:
+            continue
+        if method == "initialize":
+            version = os.environ.get("FAKE_VERSION", "0.164.0")
+            send({"id": request_id, "result": {"userAgent": f"fake/{version} (test)", "codexHome": os.environ.get("CODEX_HOME")}})
+        elif method == "account/read":
+            send({"id": request_id, "result": account()})
+        elif method == "account/login/start":
+            send({"id": request_id, "result": {"type": "chatgpt", "loginId": "L1",
+                                               "authUrl": "https://auth.openai.com/oauth/authorize?state=x"}})
+            signed_in = True
+            send({"method": "account/login/completed", "params": {"loginId": "L1", "success": True, "error": None}})
+        elif method == "config/read" and web_search:
+            servers = search_mcp_servers()
+            log({"search_mcp_servers": servers})
+            send({"id": request_id, "result": {"config": {
+                "web_search": "live", "sandbox_mode": "read-only",
+                "approval_policy": "never", "mcp_servers": servers,
+            }}})
+        elif method == "thread/start":
+            if web_search and any(server["enabled"] for server in search_mcp_servers().values()):
+                send({"id": request_id, "error": {"code": -32603, "message": "MCP server still enabled"}})
+                continue
+            raw_events = params.get("experimentalRawEvents") is True
+            send({"id": request_id, "result": {"thread": {"id": "T1"}}})
+        elif method == "turn/start":
+            send({"id": request_id, "result": {"turn": {"id": "U1", "status": "inProgress", "items": []}}})
+            prompt = params["input"][0]["text"]
+            threading.Thread(target=run_turn, args=("T1", "U1", prompt), daemon=True).start()
+        elif method == "turn/interrupt":
+            send({"id": request_id, "result": {}})
+            mode = os.environ.get("FAKE_TURN")
+            if mode in ("settle-completed", "settle-interrupted"):
+                for turn, tokens in (("older-turn", 1000), ("U1", 12)):
+                    send({"method": "thread/tokenUsage/updated", "params": {
+                        "threadId": "T1", "turnId": turn, "tokenUsage": {
+                            "last": {"inputTokens": tokens, "outputTokens": 3}}}})
+            if mode == "settle-cumulative":
+                send_usage("T1", "U1", 20, 5, 8, 2)
+                send_usage("T1", "U1", 12, 3, 12, 3)
+                send_usage("T1", "U1", 20, 5, 8, 2)
+            terminal = "completed" if mode in ("settle-completed", "settle-cumulative") else "interrupted"
+            send({"method": "turn/completed", "params": {"threadId": "T1", "turn": {"id": "U1", "status": terminal, "items": []}}})
+        else:
+            send({"id": request_id, "error": {"code": -32601, "message": f"unknown {method}"}})
+
+
+if __name__ == "__main__":
+    main()

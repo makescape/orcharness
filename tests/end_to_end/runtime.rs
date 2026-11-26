@@ -1,10 +1,12 @@
 //! Common loop with scripted inference and the real isolated Python kernels.
 use crate::support::{harness, python, repo, tempdir, Collect};
-use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use escape_harness::harness::{
+use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use codeharness::harness::{
     CompletionStatus, ReviewConfig, ReviewTrigger, RuntimeOptions, VerificationCheck,
 };
-use escape_harness::permissions::{Decision, StaticApprover};
+use codeharness::permissions::{Decision, StaticApprover};
+use serde_json::json;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 #[path = "runtime_review.rs"]
 mod review_policy;
@@ -22,8 +24,8 @@ struct Runtime {
     review_cells: Vec<String>,
     /// The reviewer goes on after a refused cell, as a model does, instead of stopping.
     review_persists: bool,
-    /// The reviewer's first answer is cut by an API error the session survives.
-    review_cut_once: bool,
+    /// How many review answers are cut by an API error the session survives.
+    review_cuts: usize,
     review_output_cut: bool,
 }
 impl Runtime {
@@ -37,7 +39,7 @@ impl Runtime {
             review_write: false,
             review_cells: Vec::new(),
             review_persists: false,
-            review_cut_once: false,
+            review_cuts: 0,
             review_output_cut: false,
         }
     }
@@ -89,9 +91,10 @@ impl Engine for Runtime {
             });
         }
         steps.push(EngineStep::Say { text: report });
-        if self.review_cut_once {
-            return Ok(Box::new(CutOnce {
+        if self.review_cuts > 0 {
+            return Ok(Box::new(CutReview {
                 steps: steps.into(),
+                cuts_left: self.review_cuts,
                 cut: false,
                 marker_sent: false,
                 output_cut: self.review_output_cut,
@@ -119,25 +122,26 @@ impl Engine for Persistent {
     }
 }
 
-/// A reviewer whose first answer an API error ends, as an overloaded service or the output
-/// limit does; the session survives and the next turn goes on.
-struct CutOnce {
+/// A reviewer whose first prompts end in API errors the session survives.
+struct CutReview {
     steps: std::collections::VecDeque<EngineStep>,
+    cuts_left: usize,
     cut: bool,
     marker_sent: bool,
     output_cut: bool,
     prompts: Arc<Mutex<Vec<String>>>,
 }
-impl Engine for CutOnce {
+impl Engine for CutReview {
     fn name(&self) -> &str {
         "cut-review"
     }
     fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
         self.prompts.lock().unwrap().push(prompt.into());
+        self.cut = false;
         Ok(())
     }
     fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
-        if !self.cut {
+        if self.cuts_left > 0 {
             if self.output_cut && !self.marker_sent {
                 self.marker_sent = true;
                 return Ok(EngineStep::Event {
@@ -145,8 +149,14 @@ impl Engine for CutOnce {
                     payload: serde_json::json!({"text": REVIEW_REASONING_MARKER}),
                 });
             }
+            self.cuts_left -= 1;
             self.cut = true;
-            return Err(EngineError("API Error: response cut".into()));
+            let error = if self.output_cut {
+                "réflexion coupée par la limite de sortie"
+            } else {
+                "API Error: response cut"
+            };
+            return Err(EngineError(error.into()));
         }
         Ok(self.steps.pop_front().unwrap_or(EngineStep::Done))
     }
@@ -158,14 +168,87 @@ impl Engine for CutOnce {
     }
 }
 
-/// `runtime.self_check`: a turn that acted gets one audit request before it ends, and only one;
-/// a turn that only answered gets none.
+const FIRST_ANSWER: &str = "First answer.";
+const AUDIT_ANSWER: &str = "Audit answer.";
+
+#[derive(Default)]
+struct SelfCheckEngine {
+    steps: VecDeque<EngineStep>,
+    prompts: Vec<String>,
+}
+
+impl SelfCheckEngine {
+    fn queue(&mut self, cells: &[&str], answer: &str) {
+        for code in cells {
+            self.steps.push_back(EngineStep::UseTool {
+                id: format!("cell-{}", self.steps.len()),
+                name: "run_code".into(),
+                input: json!({"code": code}),
+            });
+        }
+        self.steps.push_back(EngineStep::Say {
+            text: answer.into(),
+        });
+        self.steps.push_back(EngineStep::Done);
+    }
+}
+
+impl Engine for SelfCheckEngine {
+    fn name(&self) -> &str {
+        "self-check-test"
+    }
+
+    fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+        self.prompts.push(prompt.into());
+        Ok(())
+    }
+
+    fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        self.steps
+            .pop_front()
+            .ok_or_else(|| EngineError("Unexpected self-check request".into()))
+    }
+}
+
 #[test]
-fn a_turn_that_acted_audits_its_work_once_before_it_ends() {
+fn self_check_skips_chat_without_starting_the_kernel() {
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = crate::support::harness_with_flags(
+        dir.path(),
+        &["runtime.self_check"],
+        Arc::new(Collect::default()),
+    );
+    let mut t = h.create_task(&repo, "self-check-chat", "HEAD").unwrap();
+    let mut e = SelfCheckEngine::default();
+    e.queue(&[], FIRST_ANSWER);
+    let summary = h.run_turn(&mut t, "What is already here?", &mut e).unwrap();
+    assert_eq!(summary.messages, [FIRST_ANSWER]);
+    assert_eq!(e.prompts, ["What is already here?"]);
+    let events = h.journal().task_events(&t.id).unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| { e.kind == "kernel.started" || e.kind.starts_with("runtime.self_check") }));
+    h.close_task(t).unwrap();
+}
+
+#[test]
+fn self_check_uses_the_checked_answer_only_if_the_worktree_changed() {
     if python().is_none() {
         return;
     }
-    for (cells, audits) in [(&["print(1)"][..], 1), (&[][..], 0)] {
+    let initial = "from pathlib import Path\nPath('result.txt').write_text('first')";
+    let cache = "from pathlib import Path\nPath('__pycache__').mkdir(); Path('__pycache__/check.pyc').write_bytes(b'cache')";
+    let checks = ["assert Path('result.txt').read_text() == 'first'", cache];
+    let change = "Path('result.txt').write_text('corrected')";
+    let restore = "Path('result.txt').write_text('first')";
+    for (cells, audit) in [
+        (&["print(1)"][..], None),
+        (&[cache][..], None),
+        (&[initial][..], Some((&checks[..], false))),
+        (&[initial][..], Some((&[change][..], true))),
+        (&[initial][..], Some((&[change, restore][..], true))),
+    ] {
         let dir = tempdir();
         let repo = repo(dir.path());
         let h = crate::support::harness_with_flags(
@@ -174,14 +257,30 @@ fn a_turn_that_acted_audits_its_work_once_before_it_ends() {
             Arc::new(Collect::default()),
         );
         let mut t = h.create_task(&repo, "self-check", "HEAD").unwrap();
-        let mut e = Runtime::new("", cells);
+        let mut e = SelfCheckEngine::default();
+        e.queue(cells, FIRST_ANSWER);
+        if let Some((checks, _)) = audit {
+            e.queue(checks, AUDIT_ANSWER);
+        }
         let summary = h.run_turn(&mut t, "Write it", &mut e).unwrap();
-        // The scripted engine plays its cells again for the audit turn.
-        assert_eq!(summary.executed, cells.len() * (1 + audits));
-        let prompts = e.calls.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 1 + audits, "{prompts:?}");
-        if audits == 1 {
-            assert!(prompts[1].starts_with("Before you finish, audit the current state"));
+        assert_eq!(
+            summary.executed,
+            cells.len() + audit.map_or(0, |(c, _)| c.len())
+        );
+        let expected = if audit.is_some_and(|(_, changed)| changed) {
+            &[FIRST_ANSWER, AUDIT_ANSWER][..]
+        } else {
+            &[FIRST_ANSWER][..]
+        };
+        assert_eq!(summary.messages, expected);
+        assert_eq!(
+            e.prompts.len(),
+            1 + usize::from(audit.is_some()),
+            "{:?}",
+            e.prompts
+        );
+        if audit.is_some() {
+            assert_eq!(e.prompts[1], "Run fresh checks against the current state for each stated requirement and implied edge case, including files, paths, formats, names, numbers, and constraints. Use as few cells as possible, ideally one. Fix only failures or omissions the checks reveal. If you made fixes, give the updated final answer and name the checks. Otherwise, give one short line without repeating your answer.");
         }
         let events = h.journal().task_events(&t.id).unwrap();
         assert_eq!(
@@ -189,14 +288,102 @@ fn a_turn_that_acted_audits_its_work_once_before_it_ends() {
                 .iter()
                 .filter(|e| e.kind == "runtime.self_check")
                 .count(),
-            audits
+            usize::from(audit.is_some()),
         );
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "runtime.self_check.finished")
+            .map(|e| e.payload.clone())
+            .collect();
+        assert_eq!(
+            outcomes,
+            audit
+                .map(|(_, changed)| json!({"changed": changed, "changesKnown": true}))
+                .as_slice(),
+        );
+        let chat: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "engine.message")
+            .map(|e| e.payload["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(chat, expected);
+        assert!(e.steps.is_empty());
         h.close_task(t).unwrap();
     }
 }
 
+#[test]
+fn self_check_preserves_the_first_explicit_answer_without_a_retry() {
+    if python().is_none() {
+        return;
+    }
+    for (audit_cell, answer) in [
+        (
+            "assert Path('result.txt').read_text() == 'first'",
+            FIRST_ANSWER,
+        ),
+        (
+            "Path('result.txt').write_text('fixed')\ncodeharness.say('Audit answer.', final=True)",
+            AUDIT_ANSWER,
+        ),
+    ] {
+        let dir = tempdir();
+        let repo = repo(dir.path());
+        let h = crate::support::harness_with_flags(
+            dir.path(),
+            &["runtime.self_check", "kernel.explicit_messages"],
+            Arc::new(Collect::default()),
+        );
+        let mut t = h.create_task(&repo, "self-check", "HEAD").unwrap();
+        let mut e = SelfCheckEngine::default();
+        e.queue(
+            &["from pathlib import Path\nPath('result.txt').write_text('first')\ncodeharness.say('First answer.', final=True)"],
+            "Provider text",
+        );
+        e.queue(&[audit_cell], "Provider audit text");
+        let summary = h.run_turn(&mut t, "Write it", &mut e).unwrap();
+        assert_eq!(summary.messages, [answer]);
+        assert_eq!(e.prompts.len(), 2, "{:?}", e.prompts);
+        h.close_task(t).unwrap();
+    }
+}
+
+#[test]
+fn self_check_audits_a_background_command_without_file_changes() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = crate::support::harness_with_flags(
+        dir.path(),
+        &["runtime.self_check", "kernel.jobs"],
+        Arc::new(Collect::default()),
+    );
+    if !h.jobs_enabled() {
+        return;
+    }
+    let mut t = h.create_task(&repo, "self-check-job", "HEAD").unwrap();
+    let mut e = SelfCheckEngine::default();
+    e.queue(
+        &["codeharness.run('true', timeout=10).wait(10)"],
+        FIRST_ANSWER,
+    );
+    e.queue(&["print('checked')"], AUDIT_ANSWER);
+    let summary = h.run_turn(&mut t, "Run the command", &mut e).unwrap();
+    assert!(summary.checkpoint.unchanged);
+    assert_eq!(summary.messages, [FIRST_ANSWER]);
+    assert_eq!(e.prompts.len(), 2, "{:?}", e.prompts);
+    let events = h.journal().task_events(&t.id).unwrap();
+    assert!(events.iter().any(|e| e.kind == "kernel.job_finished"));
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "runtime.self_check.finished" && e.payload["changed"] == false));
+    h.close_task(t).unwrap();
+}
+
 /// A review on every candidate, which is not the default (`on_failure`).
-fn review_always(h: &escape_harness::Harness, t: &escape_harness::Task) {
+fn review_always(h: &codeharness::Harness, t: &codeharness::Task) {
     h.configure_review(
         t,
         &ReviewConfig {
@@ -255,7 +442,7 @@ fn by_default_verification_reviews_only_when_a_check_fails() {
 }
 
 /// A review limited to `max_cells` cells.
-fn review_with_cells(h: &escape_harness::Harness, t: &escape_harness::Task, max_cells: u8) {
+fn review_with_cells(h: &codeharness::Harness, t: &codeharness::Task, max_cells: u8) {
     h.configure_review(
         t,
         &ReviewConfig {
@@ -350,7 +537,7 @@ fn a_cut_review_answer_continues_and_still_gives_a_verdict() {
     .unwrap();
     review_always(&h, &t);
     let mut e = Runtime::new(r#"{"status":"ready","summary":"inspected"}"#, &[]);
-    e.review_cut_once = true;
+    e.review_cuts = 1;
     e.review_cells = vec!["print(1)".to_string()];
     h.run_turn(&mut t, "Review work", &mut e).unwrap();
     let events = h.journal().task_events(&t.id).unwrap();
@@ -360,6 +547,8 @@ fn a_cut_review_answer_continues_and_still_gives_a_verdict() {
         .collect();
     assert_eq!(continued.len(), 1);
     assert_eq!(continued[0].payload["role"], "review");
+    assert_eq!(continued[0].payload["max"], 4);
+    assert_eq!(continued[0].payload["cause"], "failure");
     assert!(e
         .calls
         .lock()
@@ -376,6 +565,15 @@ fn a_cut_review_answer_continues_and_still_gives_a_verdict() {
 
 #[test]
 fn a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt() {
+    assert_review_reasoning_cuts(1);
+}
+
+#[test]
+fn two_reasoning_cuts_end_the_review_after_one_continuation() {
+    assert_review_reasoning_cuts(2);
+}
+
+fn assert_review_reasoning_cuts(cuts: usize) {
     let dir = tempdir();
     let repo = repo(dir.path());
     let h = harness(
@@ -399,9 +597,9 @@ fn a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt() {
         r#"{"status":"ready","summary":"verified from the retained evidence"}"#,
         &[],
     );
-    engine.review_cut_once = true;
+    engine.review_cuts = cuts;
     engine.review_output_cut = true;
-    h.run_turn(&mut task, "Review work", &mut engine).unwrap();
+    let result = h.run_turn(&mut task, "Review work", &mut engine);
     let calls = engine.calls.lock().unwrap();
     assert!(calls.iter().all(|p| !p.contains(REVIEW_REASONING_MARKER)));
     assert_eq!(
@@ -417,12 +615,22 @@ fn a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt() {
         .filter(|e| e.kind == "runtime.auxiliary_continued")
         .collect();
     assert_eq!(continued.len(), 1);
+    let error = "moteur : réflexion coupée par la limite de sortie";
     assert_eq!(
         continued[0].payload,
-        serde_json::json!({"role":"review","error":"moteur : API Error: response cut","attempt":1,"max":4}),
+        serde_json::json!({"role":"review","error":error,"attempt":1,"max":1,"cause":"output_cut"}),
     );
-    assert!(events.iter().any(|e| e.kind == "verification.finished"
-        && e.payload["summary"] == "verified from the retained evidence"));
+    if cuts == 1 {
+        result.unwrap();
+        assert!(events.iter().any(|e| e.kind == "verification.finished"
+            && e.payload["summary"] == "verified from the retained evidence"));
+    } else {
+        assert_eq!(result.unwrap_err().to_string(), error);
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "runtime.auxiliary_finished" && e.payload["ok"] == false));
+        assert!(!events.iter().any(|e| e.kind == "verification.finished"));
+    }
     h.close_task(task).unwrap();
 }
 
@@ -517,9 +725,7 @@ fn independent_review_without_declared_checks_does_not_claim_verified() {
     );
     h.close_task(t).unwrap();
     let events = h.journal().events("runtime-review", 0, u32::MAX).unwrap();
-    assert!(escape_harness::analysis::analyze(&events)
-        .findings
-        .is_empty());
+    assert!(codeharness::analysis::analyze(&events).findings.is_empty());
 }
 
 #[test]
@@ -701,16 +907,16 @@ fn the_reviewer_cannot_write_even_when_the_task_approver_allows_tools() {
     h.close_task(t).unwrap();
 }
 
-/// The bench build in its container (`--features tbench`, `ESCAPE_SANDBOX=container`,
+/// The bench build in its container (`--features tbench`, `CODEHARNESS_SANDBOX=container`,
 /// Linux): the reviewer's kernel is the one child confined there, by Landlock
 /// without namespaces. The path does not exist elsewhere (macOS, a product build).
 #[track_caller]
 fn bench_container_or_skip() -> bool {
-    use escape_harness::sandbox;
+    use codeharness::sandbox;
     if sandbox::backend() != Some(sandbox::CONTAINER) {
         sandbox::testing::skip(format_args!(
             "teste le relecteur confiné du conteneur du banc (binaire `tbench`, \
-             ESCAPE_SANDBOX=container, Linux) ; backend ici : {}",
+             CODEHARNESS_SANDBOX=container, Linux) ; backend ici : {}",
             sandbox::backend().unwrap_or("aucun")
         ));
         return false;
@@ -719,7 +925,7 @@ fn bench_container_or_skip() -> bool {
 }
 
 /// Set in the child of the fail-closed test, run alone with a launcher that cannot confine.
-const BROKEN_LAUNCHER_CHILD: &str = "ESCAPE_TEST_BROKEN_LAUNCHER";
+const BROKEN_LAUNCHER_CHILD: &str = "CODEHARNESS_TEST_BROKEN_LAUNCHER";
 
 /// What the reviewer's cell tries on the task, by relative and absolute path, in
 /// its process and in a child: printed as `name=errno` lines.
@@ -839,7 +1045,7 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
                 "--nocapture",
             ])
             .env(BROKEN_LAUNCHER_CHILD, "1")
-            .env("ESCAPE_SANDBOX_LAUNCHER", "/bin/false")
+            .env("CODEHARNESS_SANDBOX_LAUNCHER", "/bin/false")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -889,7 +1095,7 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
 }
 
 /// Set in the child of the credential test, run alone with fake Claude credentials.
-const CREDENTIALS_CHILD: &str = "ESCAPE_TEST_CLAUDE_CREDENTIALS";
+const CREDENTIALS_CHILD: &str = "CODEHARNESS_TEST_CLAUDE_CREDENTIALS";
 
 /// What a review cell sees of the Claude credentials: their names and how many values
 /// carry the fake marker.

@@ -5,8 +5,8 @@
 Text appears while the model writes it: `EngineStep::Delta` (`stream_event` via `--include-partial-messages` for Claude,
 `item/agentMessage/delta` and `item/reasoning/summaryTextDelta` for Codex), `EventSink::delta`, `Update::Delta`. This is the
 only exception to "nothing reaches the window before the journal": a delta is never journaled; the following entry replaces
-it (`settled`, `harness-runs.ts`). The sent message appears immediately (`pending`), until its entry arrives. escape mode
+it (`settled`, `harness-runs.ts`). The sent message appears immediately (`pending`), until its entry arrives. codeharness mode
 instructions (`INSTRUCTIONS`) prohibit em dashes in responses (request from 06/11/2026); what the model reads (instructions,
-mode notes, rules block, refusals) never puts "escape" and "sandbox" in the same sentence (DEV-ESC-60, tested by
-`escape_beside_sandbox`): it says an isolated kernel, without the product name; bench prompts (container, native) stay as
+mode notes, rules block, refusals) never puts "codeharness" and "sandbox" in the same sentence (DEV-ESC-60, tested by
+`codeharness_beside_sandbox`): it says an isolated kernel, without the product name; bench prompts (container, native) stay as
 they are so measurements remain comparable.

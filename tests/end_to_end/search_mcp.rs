@@ -1,13 +1,13 @@
 use crate::support::{cell, harness_with_flags, python, repo, tempdir, Collect, Scripted};
-use escape_harness::engine::ScriptedEngine;
-use escape_harness::journal::Event;
-use escape_harness::permissions::Decision;
-use escape_harness::{Harness, HarnessConfig};
+use codeharness::engine::ScriptedEngine;
+use codeharness::journal::Event;
+use codeharness::permissions::Decision;
+use codeharness::{Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
 #[test]
-fn escape_grep_searches_the_worktree_and_journals_only_a_summary() {
+fn codeharness_grep_searches_the_worktree_and_journals_only_a_summary() {
     if python().is_none() {
         return;
     }
@@ -21,7 +21,7 @@ fn escape_grep_searches_the_worktree_and_journals_only_a_summary() {
         let found = cell(
             &harness,
             &mut task,
-            "r = escape.grep('Nant')\nprint(r)\nr.matches",
+            "r = codeharness.grep('Nant')\nprint(r)\nr.matches",
         );
         assert_eq!(found["status"], "ok", "{flags:?} {found}");
         assert!(
@@ -45,16 +45,16 @@ fn escape_grep_searches_the_worktree_and_journals_only_a_summary() {
         let fresh = cell(
             &harness,
             &mut task,
-            "escape.write_file('notes.md', 'Nantes encore\\n')\n\
+            "codeharness.write_file('notes.md', 'Nantes encore\\n')\n\
              open('data.csv', 'w').write('ville\\nLyon\\n')\n\
-             [m['path'] for m in escape.grep('nantes', ignore_case=True).matches]",
+             [m['path'] for m in codeharness.grep('nantes', ignore_case=True).matches]",
         );
         assert_eq!(fresh["value"], "['notes.md']", "{flags:?}");
 
         let bad = cell(
             &harness,
             &mut task,
-            "try:\n    escape.grep('(')\nexcept HostError as e:\n    r = str(e)\nr",
+            "try:\n    codeharness.grep('(')\nexcept HostError as e:\n    r = str(e)\nr",
         );
         assert!(bad["value"].as_str().unwrap().contains("regex"), "{bad}");
         harness.close_task(task).unwrap();
@@ -74,13 +74,13 @@ fn escape_grep_searches_the_worktree_and_journals_only_a_summary() {
         assert!(results[0].payload.get("result").is_none());
         assert!(!results[0].payload.to_string().contains("Nantes,5"));
         assert_eq!(results[2].payload["ok"], false);
-        let report = escape_harness::analysis::analyze(&events);
+        let report = codeharness::analysis::analyze(&events);
         assert_eq!(report.findings, Vec::new(), "{flags:?}");
     }
 }
 
 #[test]
-fn escape_grep_is_refused_while_its_flag_is_off() {
+fn codeharness_grep_is_refused_while_its_flag_is_off() {
     if python().is_none() {
         return;
     }
@@ -91,7 +91,7 @@ fn escape_grep_is_refused_while_its_flag_is_off() {
     let off = cell(
         &harness,
         &mut task,
-        "try:\n    escape.grep('Lyon')\nexcept HostError as e:\n    r = str(e)\nr",
+        "try:\n    codeharness.grep('Lyon')\nexcept HostError as e:\n    r = str(e)\nr",
     );
     assert!(
         off["value"].as_str().unwrap().contains("search.grep"),
@@ -160,9 +160,9 @@ fn fake_mcp_server_over(name: &str, tls: Option<Arc<rustls::ServerConfig>>) -> S
                     json!({ "content": [
                         { "type": "text", "text": "screenshot" },
                         { "type": "image", "mimeType": "image/png",
-                          "data": escape_harness::image::encode_base64(&super::images::png(64, 48)) },
+                          "data": codeharness::image::encode_base64(&super::images::png(64, 48)) },
                         { "type": "image", "mimeType": "image/png",
-                          "data": escape_harness::image::encode_base64(&super::images::png(4000, 10)) },
+                          "data": codeharness::image::encode_base64(&super::images::png(4000, 10)) },
                     ] })
                 }
                 _ => json!({ "content": [{ "type": "text",
@@ -178,7 +178,7 @@ fn fake_mcp_server_over(name: &str, tls: Option<Arc<rustls::ServerConfig>>) -> S
 
 /// A certificate authority made for the test, its root, and the configuration
 /// of a server whose certificate it signed for 127.0.0.1.
-fn test_authority() -> (escape_harness::mcp::Tls, Arc<rustls::ServerConfig>) {
+fn test_authority() -> (codeharness::mcp::Tls, Arc<rustls::ServerConfig>) {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -201,7 +201,7 @@ fn test_authority() -> (escape_harness::mcp::Tls, Arc<rustls::ServerConfig>) {
         rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
     )
     .unwrap();
-    let client = escape_harness::mcp::Tls::trusting(vec![root]).unwrap();
+    let client = codeharness::mcp::Tls::trusting(vec![root]).unwrap();
     (client, Arc::new(server))
 }
 
@@ -221,7 +221,7 @@ while IFS= read -r line; do
 done
 "#;
 
-/// `escape.mcp_tools()` lists an https server and a stdio server started in its
+/// `codeharness.mcp_tools()` lists an https server and a stdio server started in its
 /// sandbox; a call to the stdio server still takes a card, and the server
 /// cannot read a file of the user's (`canary`, under the temporary root).
 #[test]
@@ -231,7 +231,7 @@ done
 )]
 fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
     // Unwrapped (container, SSH host): no profile holds the server, nothing to check.
-    if python().is_none() || escape_harness::sandbox::unwrapped() {
+    if python().is_none() || codeharness::sandbox::unwrapped() {
         return;
     }
     let dir = tempdir();
@@ -244,16 +244,16 @@ fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
     let approver = Scripted::new(vec![Decision::Allow.into(), Decision::Allow.into()]);
     let mut config = HarnessConfig::new(dir.path().join("data"));
     config.mcp_servers = vec![
-        escape_harness::mcp::ServerSpec::parse(&fake_mcp_server_over("web", Some(server))).unwrap(),
-        escape_harness::mcp::ServerSpec::parse(&stdio).unwrap(),
+        codeharness::mcp::ServerSpec::parse(&fake_mcp_server_over("web", Some(server))).unwrap(),
+        codeharness::mcp::ServerSpec::parse(&stdio).unwrap(),
     ];
     config.mcp_tls = tls;
     let harness = Harness::open(config, approver.clone(), Arc::new(Collect::default())).unwrap();
     let mut task = harness.create_task(&repo, "mcp-2", "HEAD").unwrap();
 
-    let mut engine = ScriptedEngine::from_cells(&["tools = escape.mcp_tools()\n\
+    let mut engine = ScriptedEngine::from_cells(&["tools = codeharness.mcp_tools()\n\
          print(sorted((s, [t['name'] for t in v]) for s, v in tools.items()))\n\
-         print(escape.mcp('local', 'whoami'))"]);
+         print(codeharness.mcp('local', 'whoami'))"]);
     harness
         .run_turn(&mut task, "Liste les outils MCP", &mut engine)
         .unwrap();
@@ -294,7 +294,7 @@ fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
 )]
 fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
     // Unwrapped (container, SSH host): no profile holds the server, nothing to check.
-    if python().is_none() || escape_harness::sandbox::unwrapped() {
+    if python().is_none() || codeharness::sandbox::unwrapped() {
         return;
     }
     let dir = tempdir();
@@ -304,12 +304,12 @@ fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
         "dying=stdio:{}",
         json!(["/bin/sh", "-c", "echo boom >&2; exit 7"])
     );
-    config.mcp_servers = vec![escape_harness::mcp::ServerSpec::parse(&dying).unwrap()];
+    config.mcp_servers = vec![codeharness::mcp::ServerSpec::parse(&dying).unwrap()];
     let approver = Scripted::new(vec![Decision::Allow.into()]);
     let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
     let mut task = harness.create_task(&repo, "mcp-3", "HEAD").unwrap();
     let mut engine =
-        ScriptedEngine::from_cells(&["for _ in range(2):\n    print(escape.mcp_tools())"]);
+        ScriptedEngine::from_cells(&["for _ in range(2):\n    print(codeharness.mcp_tools())"]);
     harness
         .run_turn(&mut task, "Liste les outils MCP", &mut engine)
         .unwrap();
@@ -352,12 +352,12 @@ fn an_mcp_tool_is_called_from_the_kernel_through_a_card_and_the_journal() {
     let sink = Arc::new(Collect::default());
     let approver = Scripted::new(vec![Decision::Allow.into(), Decision::Allow.into()]);
     let mut config = HarnessConfig::new(dir.path().join("data"));
-    config.mcp_servers = vec![escape_harness::mcp::ServerSpec::parse(&fake_mcp_server()).unwrap()];
+    config.mcp_servers = vec![codeharness::mcp::ServerSpec::parse(&fake_mcp_server()).unwrap()];
     let harness = Harness::open(config, approver.clone(), sink).unwrap();
     let mut task = harness.create_task(&repo, "mcp-1", "HEAD").unwrap();
 
     let mut engine = ScriptedEngine::from_cells(&[
-        "print([t['name'] for t in escape.mcp_tools()['db']])\nprint(escape.mcp('db', 'query', sql='select 1'))",
+        "print([t['name'] for t in codeharness.mcp_tools()['db']])\nprint(codeharness.mcp('db', 'query', sql='select 1'))",
     ]);
     harness
         .run_turn(&mut task, "Interroge la base", &mut engine)
@@ -464,7 +464,7 @@ fn a_server_of_the_user_file_is_called_through_a_card_and_its_secret_stays_out()
     let approver = Scripted::new(vec![Decision::Allow.into(), Decision::Allow.into()]);
     let mut config = HarnessConfig::new(&data);
     config.declared_mcp = true;
-    config.mcp_variables = escape_harness::harness::McpVariables(Some(
+    config.mcp_variables = codeharness::harness::McpVariables(Some(
         [("DB_TOKEN".to_string(), TOKEN.to_string())].into(),
     ));
     let harness = Harness::open(config, approver.clone(), Arc::new(Collect::default())).unwrap();
@@ -478,7 +478,7 @@ fn a_server_of_the_user_file_is_called_through_a_card_and_its_secret_stays_out()
     assert!(harness.attach_mcp(&mut task).unwrap());
 
     let mut engine = ScriptedEngine::from_cells(&[
-        "print([t['name'] for t in escape.mcp_tools()['db']])\nprint(escape.mcp('db', 'query', sql='select 1'))",
+        "print([t['name'] for t in codeharness.mcp_tools()['db']])\nprint(codeharness.mcp('db', 'query', sql='select 1'))",
     ]);
     harness
         .run_turn(&mut task, "Interroge la base", &mut engine)

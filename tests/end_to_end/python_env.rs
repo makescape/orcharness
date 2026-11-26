@@ -1,14 +1,14 @@
-//! DEV-ESC-83: a task takes escape's Python environment once it is complete, its
+//! DEV-ESC-83: a task takes codeharness's Python environment once it is complete, its
 //! engine is told what is really there, and `python` in a subprocess is that same
 //! interpreter. The environment is made here without pip (no network): only its
 //! manifest names a package, which is all the engine's note reads.
 use crate::support::{cell, harness_with_flags, python, repo, tempdir, Collect};
-use escape_harness::harness::PythonEnvOutcome;
-use escape_harness::kernel::python_env::{self, Manifest, Package};
-use escape_harness::kernel::{self, Located};
-use escape_harness::permissions::{Decision, PermissionMode, StaticApprover};
-use escape_harness::sandbox::testing::skip;
-use escape_harness::{Harness, HarnessConfig};
+use codeharness::harness::PythonEnvOutcome;
+use codeharness::kernel::python_env::{self, Manifest, Package};
+use codeharness::kernel::{self, Located};
+use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
+use codeharness::sandbox::testing::skip;
+use codeharness::{Harness, HarnessConfig};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,7 +35,7 @@ fn bare_environment(data: &Path, base: &Path) -> Option<(PathBuf, String)> {
         lock_sha256: python_env::lock_sha256(python_env::LOCK),
         base: probe,
         packages: vec![Package {
-            name: "escapetest".into(),
+            name: "codeharnesstest".into(),
             version: "1.0".into(),
         }],
         prepared_at: 0,
@@ -45,7 +45,7 @@ fn bare_environment(data: &Path, base: &Path) -> Option<(PathBuf, String)> {
     Some((python_env::interpreter(&dir), fingerprint))
 }
 
-fn created_python(harness: &escape_harness::Harness, task: &str) -> serde_json::Value {
+fn created_python(harness: &codeharness::Harness, task: &str) -> serde_json::Value {
     let events = harness.journal().task_events(task).unwrap();
     let created = events.iter().find(|e| e.kind == "task.created").unwrap();
     created.payload["python"].clone()
@@ -58,7 +58,7 @@ fn a_task_takes_the_prepared_environment_and_its_engine_is_told_so() {
     }
     let Some(Located::Machine(base)) = kernel::locate_python() else {
         return skip(
-            "le Python du kernel n'est pas celui de la machine (ESCAPE_PYTHON, venv activé)",
+            "le Python du kernel n'est pas celui de la machine (CODEHARNESS_PYTHON, venv activé)",
         );
     };
     let dir = tempdir();
@@ -76,7 +76,7 @@ fn a_task_takes_the_prepared_environment_and_its_engine_is_told_so() {
     assert_eq!(python["executable"], serde_json::json!(base));
     let context = task.project_context().unwrap();
     assert!(context.contains("the machine's Python"), "{context}");
-    assert!(!context.contains("escapetest"));
+    assert!(!context.contains("codeharnesstest"));
     off.close_task(task).unwrap();
     drop(off);
 
@@ -88,7 +88,7 @@ fn a_task_takes_the_prepared_environment_and_its_engine_is_told_so() {
     assert_eq!(python["env"], fingerprint.as_str());
     let context = task.project_context().unwrap();
     assert!(
-        context.contains("with escapetest 1.0 installed"),
+        context.contains("with codeharnesstest 1.0 installed"),
         "{context}"
     );
     // `python` on the kernel's PATH is the environment's, as is the kernel itself.
@@ -117,7 +117,7 @@ fn a_task_takes_the_prepared_environment_and_its_engine_is_told_so() {
 fn prepared_harness(dir: &Path, sink: Arc<Collect>) -> Option<(Harness, PathBuf, PathBuf)> {
     python()?;
     let Some(Located::Machine(base)) = kernel::locate_python() else {
-        skip("le Python du kernel n'est pas celui de la machine (ESCAPE_PYTHON, venv activé)");
+        skip("le Python du kernel n'est pas celui de la machine (CODEHARNESS_PYTHON, venv activé)");
         return None;
     };
     if let Err(error) = python_env::probe(&base).and_then(|p| python_env::check_base(&p)) {
@@ -128,7 +128,7 @@ fn prepared_harness(dir: &Path, sink: Arc<Collect>) -> Option<(Harness, PathBuf,
     std::fs::create_dir_all(&wheels).unwrap();
     let mut config = HarnessConfig::new(dir.join("data"));
     config.python_env = python_env::testing::recipe(&base, &wheels);
-    python_env::testing::wheel(&base, &wheels, "escapeextra");
+    python_env::testing::wheel(&base, &wheels, "codeharnessextra");
     let harness = Harness::open(config, Arc::new(StaticApprover(Decision::Allow)), sink).unwrap();
     match harness.prepare_python_env() {
         Ok(PythonEnvOutcome::Ready(prepared)) => {
@@ -169,7 +169,7 @@ fn a_package_installed_in_full_access_stays_in_its_task() {
         .unwrap();
     let context = full.project_context().unwrap();
     assert!(
-        context.contains("with escapetest 1.0 installed"),
+        context.contains("with codeharnesstest 1.0 installed"),
         "{context}"
     );
     assert!(context.contains("`python -m pip install` adds a package for this task only"));
@@ -177,10 +177,10 @@ fn a_package_installed_in_full_access_stays_in_its_task() {
     let install = format!(
         "import subprocess, sys\n\
          r = subprocess.run([sys.executable, '-m', 'pip', 'install', '--isolated', '--no-cache-dir', \
-         '--disable-pip-version-check', '--no-index', '--find-links', {wheels:?}, 'escapeextra'], \
+         '--disable-pip-version-check', '--no-index', '--find-links', {wheels:?}, 'codeharnessextra'], \
          capture_output=True, text=True)\n\
-         import escapeextra\n\
-         (r.returncode, escapeextra.VALUE, sys.prefix)",
+         import codeharnessextra\n\
+         (r.returncode, codeharnessextra.VALUE, sys.prefix)",
         wheels = wheels.to_str().unwrap(),
     );
     let outcome = cell(&harness, &mut full, &install);
@@ -205,8 +205,8 @@ fn a_package_installed_in_full_access_stays_in_its_task() {
     let outcome = cell(
         &harness,
         &mut auto,
-        "import importlib.util, escapetest\n\
-         (escapetest.VALUE, importlib.util.find_spec('escapeextra') is None)",
+        "import importlib.util, codeharnesstest\n\
+         (codeharnesstest.VALUE, importlib.util.find_spec('codeharnessextra') is None)",
     );
     assert_eq!(outcome["value"], "(42, True)", "{outcome}");
     harness.close_task(auto).unwrap();

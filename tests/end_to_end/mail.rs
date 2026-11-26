@@ -1,11 +1,11 @@
 //! Mail through real turns and worktrees, with a host that retains worker inboxes.
 use crate::support::{python, repo, tempdir};
 use crate::workers::{answer, tool};
-use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use escape_harness::flags::Flags;
-use escape_harness::harness::{WorkerSource, WorkerStart, WorkerState};
-use escape_harness::permissions::{Decision, PermissionMode, StaticApprover};
-use escape_harness::{Harness, HarnessConfig, NullSink, Task};
+use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use codeharness::flags::Flags;
+use codeharness::harness::{WorkerSource, WorkerStart, WorkerState};
+use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
+use codeharness::{Harness, HarnessConfig, NullSink, Task};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -180,7 +180,8 @@ fn mail_delivery_taints_the_worker_before_its_engine_starts_and_masks_both_copie
     let Some((_dir, harness, inbox, mut task)) = setup() else {
         return;
     };
-    let secret = escape_core::engine_env::SecretValue::new("private-mail-value-987654321".into());
+    let secret =
+        codeharness_core::engine_env::SecretValue::new("private-mail-value-987654321".into());
     harness
         .add_known_secrets(&mut task, "PROVIDER_KEY", [&secret])
         .unwrap();
@@ -365,7 +366,8 @@ fn mail_completion_report_masking_taints_the_coordinator_after_worker_closure() 
     let Some((_dir, harness, inbox, mut task)) = setup() else {
         return;
     };
-    let secret = escape_core::engine_env::SecretValue::new("private-report-value-123456".into());
+    let secret =
+        codeharness_core::engine_env::SecretValue::new("private-report-value-123456".into());
     {
         let mut tasks = inbox.tasks.lock().unwrap();
         let worker = tasks.get_mut("mail-c-w1").unwrap();
@@ -392,12 +394,12 @@ fn mail_completion_report_masking_taints_the_coordinator_after_worker_closure() 
             && !capture.prompt.contains("private-report-value-123456")
     );
     assert!(task.taint().iter().any(
-        |s| matches!(s, escape_core::taint::TaintSource::Worker { task } if task == "mail-c-w1")
+        |s| matches!(s, codeharness_core::taint::TaintSource::Worker { task } if task == "mail-c-w1")
     ));
     assert!(task
         .taint()
         .iter()
-        .any(|s| matches!(s, escape_core::taint::TaintSource::Masked { .. })));
+        .any(|s| matches!(s, codeharness_core::taint::TaintSource::Masked { .. })));
     let restart = harness.engine_restart_recap("mail-c").unwrap();
     assert!(restart.contains("Workers that finished") && restart.contains("mail-c-w1"));
     harness.close_task(task).unwrap();
@@ -408,7 +410,7 @@ fn mail_completion_report_masking_taints_the_coordinator_after_worker_closure() 
 
 #[test]
 fn human_remarks_are_delivered_with_the_coordinators_review_and_rounds_are_bounded() {
-    use escape_harness::harness::review_loop::Anchor;
+    use codeharness::harness::review_loop::Anchor;
     let Some((_dir, harness, host, mut coordinator)) =
         setup_with_flags("orchestration.mail,orchestration.wake,review.loop")
     else {

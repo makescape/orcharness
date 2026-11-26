@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the interactive Claude Code and Escape SDK comparison on macOS."""
+"""Run the interactive Claude Code and codeharness SDK comparison on macOS."""
 
 import argparse
 import collections
@@ -29,7 +29,7 @@ from workload import PROMPT, check, expected, fixture, snapshot
 
 ROOT = Path(__file__).resolve().parents[3]
 MODEL, EFFORT = "claude-opus-5-5", "medium"
-ARMS = ("native-off", "native-on", "escape-sdk")
+ARMS = ("native-off", "native-on", "codeharness-sdk")
 LIMIT = 120
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*?(?:\x07|\x1b\\)")
 
@@ -170,29 +170,29 @@ def rpc(connection, reader):
     return call
 
 
-def escape_sdk(escaped, sdk, claude, case, env, started):
+def codeharness_sdk(codeharnessd, sdk, claude, case, env, started):
     data = case.parent / "data"
     data.mkdir(mode=0o700)
     task = {"taskId": "desk-code-mode-bench"}
-    config = dict(env, ESCAPE_CLAUDE=str(claude), ESCAPE_CLAUDE_SDK=str(sdk), ESCAPE_COMPAT_URL="off",
-                  ESCAPE_FLAGS="claude.sdk=on,kernel.python_env=off,engine.sandbox=on",
+    config = dict(env, CODEHARNESS_CLAUDE=str(claude), CODEHARNESS_CLAUDE_SDK=str(sdk), CODEHARNESS_COMPAT_URL="off",
+                  CODEHARNESS_FLAGS="claude.sdk=on,kernel.python_env=off,engine.sandbox=on",
                   CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="0")
-    with (case.parent / "escaped.log").open("w", encoding="utf-8") as log, subprocess.Popen(
-        [escaped, "--data", data], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=config,
+    with (case.parent / "codeharnessd.log").open("w", encoding="utf-8") as log, subprocess.Popen(
+        [codeharnessd, "--data", data], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=config,
     ) as daemon:
         try:
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(25)
                 for _ in range(150):
                     if daemon.poll() is not None:
-                        raise RuntimeError("escaped exited at startup")
+                        raise RuntimeError("codeharnessd exited at startup")
                     try:
-                        connection.connect(str(data / "escaped.sock"))
+                        connection.connect(str(data / "codeharnessd.sock"))
                         break
                     except (FileNotFoundError, ConnectionRefusedError):
                         time.sleep(0.08)
                 else:
-                    raise RuntimeError("escaped did not create its socket")
+                    raise RuntimeError("codeharnessd did not create its socket")
                 with connection.makefile("rb") as reader:
                     call = rpc(connection, reader)
                     call("harness_start", dict(task, repo=str(case), engine="claude", account="cli",
@@ -214,7 +214,7 @@ def escape_sdk(escaped, sdk, claude, case, env, started):
                             time.sleep(0.12)
                         else:
                             call("harness_interrupt", task)
-                            raise TimeoutError("Escape did not finish before the deadline")
+                            raise TimeoutError("codeharness did not finish before the deadline")
                     duration = time.monotonic() - started
                     transcript = call("harness_transcript", task)
                     blocks = [b for entry in transcript if entry["role"] == "assistant" for b in entry["content"]]
@@ -229,10 +229,10 @@ def escape_sdk(escaped, sdk, claude, case, env, started):
                         raise RuntimeError("No successful Python cell")
                     if not any(k == "engine.claude.isolation" and p.get("isolation") == "kernel"
                                for k, p in events):
-                        raise RuntimeError("Escape did not report kernel isolation")
+                        raise RuntimeError("codeharness did not report kernel isolation")
                     program = next(p for k, p in events if k == "engine.claude.program")
                     if Path(program["path"]).resolve() != claude.resolve():
-                        raise RuntimeError("Escape ran a different Claude binary")
+                        raise RuntimeError("codeharness ran a different Claude binary")
                     models = [p["model"] for k, p in events if k == "engine.claude.model"]
                     approvals = sum(k == "permission.decided" and p.get("by") == "human"
                                     for k, p in events)
@@ -265,18 +265,18 @@ def main():
     parser.add_argument("--repeat", type=int, choices=range(1, 7), default=3)
     parser.add_argument("--arm", choices=ARMS, action="append", help="Run a subset for diagnosis")
     parser.add_argument("--out", type=Path, required=True, help="Write compact JSON evidence here")
-    parser.add_argument("--escaped", type=Path, default=ROOT / "target/debug/escaped")
-    parser.add_argument("--sdk", type=Path, default=ROOT / "claude-sdk/dist/escape-claude-sdk")
+    parser.add_argument("--codeharnessd", type=Path, default=ROOT / "target/debug/codeharnessd")
+    parser.add_argument("--sdk", type=Path, default=ROOT / "claude-sdk/dist/codeharness-claude-sdk")
     args = parser.parse_args()
     claude = shutil.which("claude")
     if not claude:
         parser.error("claude is missing from PATH")
     claude = Path(claude).absolute()
-    escaped, sdk = args.escaped.resolve(), args.sdk.resolve()
+    codeharnessd, sdk = args.codeharnessd.resolve(), args.sdk.resolve()
     arms = tuple(dict.fromkeys(args.arm)) if args.arm else ARMS
     binaries = {"claude": claude}
-    if "escape-sdk" in arms:
-        binaries.update(escaped=escaped, sdk=sdk)
+    if "codeharness-sdk" in arms:
+        binaries.update(codeharnessd=codeharnessd, sdk=sdk)
     for binary in binaries.values():
         if not os.access(binary, os.X_OK):
             parser.error(f"Missing executable {binary}")
@@ -307,7 +307,7 @@ def main():
                 if any(digest(path) != digests[name] for name, path in binaries.items()):
                     raise RuntimeError("Benchmark executable changed during the campaign")
                 started = time.monotonic()
-                run.update(escape_sdk(escaped, sdk, claude, case, env, started) if arm == "escape-sdk"
+                run.update(codeharness_sdk(codeharnessd, sdk, claude, case, env, started) if arm == "codeharness-sdk"
                            else native(claude, case, arm == "native-on", env, started))
                 if run["model"] != MODEL:
                     raise RuntimeError(f"Model mismatch: {run['model']}")

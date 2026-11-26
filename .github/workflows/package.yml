@@ -1,4 +1,4 @@
-name: Escape Harness package
+name: Codeharness package
 
 on:
   push:

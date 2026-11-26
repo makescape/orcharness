@@ -2,11 +2,11 @@
 //! checkpoint, what it used stays journaled, and a turn without a free place of its
 //! engine waits in line instead of starting.
 use crate::support::{git, python, repo, tempdir, Collect};
-use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use escape_harness::harness::Budget;
-use escape_harness::permissions::{Decision, StaticApprover};
-use escape_harness::usage::TokenUsage;
-use escape_harness::{Harness, HarnessConfig, HarnessError, Task};
+use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use codeharness::harness::Budget;
+use codeharness::permissions::{Decision, StaticApprover};
+use codeharness::usage::TokenUsage;
+use codeharness::{Harness, HarnessConfig, HarnessError, Task};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,7 +51,7 @@ fn kinds(harness: &Harness, task: &str) -> Vec<String> {
         .collect()
 }
 
-fn last<'a>(events: &'a [escape_harness::journal::Event], kind: &str) -> &'a serde_json::Value {
+fn last<'a>(events: &'a [codeharness::journal::Event], kind: &str) -> &'a serde_json::Value {
     &events
         .iter()
         .rev()
@@ -78,7 +78,7 @@ fn a_turn_over_its_budget_stops_after_its_checkpoint() {
         EngineStep::UseTool {
             id: "c1".into(),
             name: "run_code".into(),
-            input: json!({ "code": "escape.write_file('notes.md', 'avant')" }),
+            input: json!({ "code": "codeharness.write_file('notes.md', 'avant')" }),
         },
         usage(800, 50),
         usage(1100, 100),
@@ -314,7 +314,7 @@ fn a_turn_without_a_free_place_waits_in_line_instead_of_starting() {
 #[cfg(feature = "orchestration")]
 fn a_worker_gets_the_budget_of_its_coordinator_which_lends_its_place_while_it_waits() {
     use crate::workers::{answer, coordinator, kinds, setup_with, tool, write};
-    use escape_harness::harness::WorkerSource;
+    use codeharness::harness::WorkerSource;
     let budget = Budget {
         tokens: Some(5000),
         usd: None,
@@ -386,7 +386,7 @@ impl Engine for Reporting {
 
 struct Agents;
 
-impl escape_harness::harness::AgentSource for Agents {
+impl codeharness::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
@@ -491,7 +491,7 @@ fn a_tool_result_is_not_sent_when_the_next_request_would_exceed_the_pool() {
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -526,8 +526,8 @@ fn a_tool_result_is_not_sent_when_the_next_request_would_exceed_the_pool() {
 #[test]
 fn a_delegate_reports_before_finishing_and_preserves_its_stop_receipt() {
     use crate::workers::{coordinator, setup_with, tool};
-    use escape_harness::engine::StoppedUsage;
-    use escape_harness::harness::AgentSource;
+    use codeharness::engine::StoppedUsage;
+    use codeharness::harness::AgentSource;
 
     struct LiveAgent(u8);
     impl Engine for LiveAgent {
@@ -574,7 +574,7 @@ fn a_delegate_reports_before_finishing_and_preserves_its_stop_receipt() {
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -631,11 +631,11 @@ fn a_delegate_reports_before_finishing_and_preserves_its_stop_receipt() {
 #[test]
 fn shared_usage_survives_worker_deletion_and_reopen() {
     use crate::workers::{coordinator, eventually, setup_with, tool};
-    use escape_harness::harness::{WorkerSource, WorkerState};
+    use codeharness::harness::{WorkerSource, WorkerState};
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -699,7 +699,7 @@ fn reopening_an_accepted_turn_without_usage_marks_the_pool_incomplete_once() {
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -742,7 +742,7 @@ fn a_failed_turn_with_intermediate_usage_keeps_the_pool_incomplete_after_reopen(
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -791,7 +791,7 @@ fn an_interrupted_turn_with_intermediate_usage_keeps_its_known_cost_and_blocks()
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -863,7 +863,7 @@ fn reopening_a_legacy_failed_turn_with_partial_usage_marks_it_incomplete() {
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -909,7 +909,7 @@ fn reopening_a_legacy_failed_turn_with_partial_usage_marks_it_incomplete() {
 #[cfg(feature = "orchestration")]
 #[test]
 fn settled_budget_failure_retains_the_last_delta_and_its_completeness_after_reopen() {
-    use escape_harness::engine::StoppedUsage;
+    use codeharness::engine::StoppedUsage;
 
     struct Settling(bool);
     impl Engine for Settling {
@@ -935,7 +935,7 @@ fn settled_budget_failure_retains_the_last_delta_and_its_completeness_after_reop
 
     let Some(at) = crate::workers::setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;

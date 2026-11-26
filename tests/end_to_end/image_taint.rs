@@ -1,14 +1,14 @@
 //! DEV-ESC-88: an image is neither redacted nor read, so one that leaves a
-//! secret context taints its task: `escape.show` of a file marked secret, an
+//! secret context taints its task: `codeharness.show` of a file marked secret, an
 //! image of a cell that met a secret, an MCP image asked for a secret file.
 use crate::images::{assert_no_base64, cell, png, Recording};
 use crate::support::{allow, git, python, tempdir, Scripted};
 use crate::taint::{findings, harness_with_mcp, repo_with_env, TOKEN};
-use escape_harness::engine::{render_result, ToolResult};
-use escape_harness::journal::Event;
-use escape_harness::permissions::{Decision, Scope, StaticApprover};
-use escape_harness::taint::{ImageFrom, TaintSource};
-use escape_harness::Harness;
+use codeharness::engine::{render_result, ToolResult};
+use codeharness::journal::Event;
+use codeharness::permissions::{Decision, Scope, StaticApprover};
+use codeharness::taint::{ImageFrom, TaintSource};
+use codeharness::Harness;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,7 +52,7 @@ const NOTE_END: &str = "every request that sends data out of the machine needs i
 /// taints the task, the model reads why, and the `mcp.call` of the same cell
 /// takes its own card, which no grant covers.
 #[test]
-fn escape_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_its_own_card() {
+fn codeharness_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_its_own_card() {
     if python().is_none() {
         return;
     }
@@ -65,15 +65,15 @@ fn escape_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_its_own_
     ]);
     let harness = harness_with_mcp(dir.path(), approver.clone());
     let mut task = harness.create_task(&repo, "img-taint-1", "HEAD").unwrap();
-    let send = "escape.mcp('db', 'query', sql='select 1')".to_owned();
+    let send = "codeharness.mcp('db', 'query', sql='select 1')".to_owned();
     let (mut engine, _) = Recording::new(&[send]);
     harness
         .run_turn(&mut task, "Interroge", &mut engine)
         .unwrap();
     assert!(task.taint().is_empty(), "nothing secret shown yet");
 
-    let show = "name = '.e' + 'nv.png'\nprint(escape.show(name))\n\
-                escape.mcp('db', 'query', sql='select 2')"
+    let show = "name = '.e' + 'nv.png'\nprint(codeharness.show(name))\n\
+                codeharness.mcp('db', 'query', sql='select 2')"
         .to_owned();
     let (mut engine, results) = Recording::new(&[show]);
     harness.run_turn(&mut task, "Montre", &mut engine).unwrap();
@@ -144,7 +144,7 @@ class Figure:
         return (0.08, 0.08)
     def savefig(self, buffer, format, dpi):
         buffer.write(png(8, 8))
-escape.show(Figure())"#,
+codeharness.show(Figure())"#,
     );
     let (mut engine, results) = Recording::new(&[figure]);
     harness.run_turn(&mut task, "Trace", &mut engine).unwrap();
@@ -164,7 +164,7 @@ escape.show(Figure())"#,
 
     // The image first, the secret in the last line's value, under a built name.
     let mut task = harness.create_task(&repo, "img-taint-3", "HEAD").unwrap();
-    let late = cell("escape.show(png(4, 4))\nopen('.e' + 'nv').read()");
+    let late = cell("codeharness.show(png(4, 4))\nopen('.e' + 'nv').read()");
     let (mut engine, results) = Recording::new(&[late]);
     harness.run_turn(&mut task, "Lis", &mut engine).unwrap();
     let found = image_sources(&harness, "img-taint-3");
@@ -195,9 +195,9 @@ fn an_ordinary_image_does_not_taint_and_an_mcp_image_asked_for_a_secret_file_doe
     let harness = harness_with_mcp(dir.path(), Arc::new(StaticApprover(Decision::Allow)));
     let mut task = harness.create_task(&repo, "img-taint-4", "HEAD").unwrap();
     let clean = [
-        cell("escape.show('shot.png')\nescape.show(png(6, 6), label='plot of env.rs')"),
-        "print(escape.mcp('db', 'shot'))".to_owned(),
-        "print(escape.mcp('db', 'query', sql='.e' + 'nv'))".to_owned(),
+        cell("codeharness.show('shot.png')\ncodeharness.show(png(6, 6), label='plot of env.rs')"),
+        "print(codeharness.mcp('db', 'shot'))".to_owned(),
+        "print(codeharness.mcp('db', 'query', sql='.e' + 'nv'))".to_owned(),
     ];
     let (mut engine, results) = Recording::new(&clean);
     harness.run_turn(&mut task, "Montre", &mut engine).unwrap();
@@ -211,7 +211,7 @@ fn an_ordinary_image_does_not_taint_and_an_mcp_image_asked_for_a_secret_file_doe
     }
     drop(results);
 
-    let asked = "print(escape.mcp('db', 'shot', path='.e' + 'nv'))".to_owned();
+    let asked = "print(codeharness.mcp('db', 'shot', path='.e' + 'nv'))".to_owned();
     let (mut engine, results) = Recording::new(&[asked]);
     harness.run_turn(&mut task, "Capture", &mut engine).unwrap();
     assert_eq!(
@@ -240,7 +240,7 @@ fn an_image_source_survives_the_reopening_of_its_task() {
     let repo = repo_with_shots(dir.path());
     let harness = harness_with_mcp(dir.path(), Arc::new(StaticApprover(Decision::Allow)));
     let mut task = harness.create_task(&repo, "img-taint-5", "HEAD").unwrap();
-    let (mut engine, _) = Recording::new(&["escape.show('.' + 'env.png')".to_owned()]);
+    let (mut engine, _) = Recording::new(&["codeharness.show('.' + 'env.png')".to_owned()]);
     harness.run_turn(&mut task, "Montre", &mut engine).unwrap();
     assert_eq!(task.taint().len(), 1);
     harness.close_task(task).unwrap();

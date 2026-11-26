@@ -1,0 +1,850 @@
+//! `Engine` over one long-lived `claude -p` process (stream-json both ways).
+//! One process per task: the conversation, like a Codex thread, spans turns.
+//!
+//! Codeharness mode: codeharness hosts the MCP server `kernel` on the control channel
+//! (`mcp_message` requests) and exposes `run_code`, plus `delegate` when the task
+//! can delegate. Each `tools/call`
+//! becomes a harness `UseTool`; the answer goes back as the MCP result. Any
+//! permission prompt (`can_use_tool`, ours aside in plan mode) or other host request is refused, and a
+//! session that reports any other tool is stopped: fail closed.
+//! Dropping the engine kills the process, which ends any request in flight.
+//!
+//! - [`mcp`]: what codeharness's MCP server answers outside a tool call
+//! - [`control`]: the session check and the requests of Claude Code
+//! - [`events`]: what Claude Code says during a turn
+//! - [`usage`]: tokens of a turn and of a session
+//! - [`catalog`]: the models it declares
+//! - [`account`]: who is signed in and the quotas left, from `get_usage`
+mod account;
+mod catalog;
+mod control;
+mod events;
+mod mcp;
+mod usage;
+
+pub use account::{probe, AccountProbe};
+pub use catalog::models;
+pub use mcp::mcp_reply;
+
+use crate::stream::ClaudeProcess;
+use crate::{auth, context, ClaudeConfig, Mode, MCP_SERVER};
+use catalog::DEFAULT_MODEL;
+use codeharness_core::engine::{
+    Engine, EngineError, EngineExit, EngineStep, ModelChoice, StoppedUsage, TokenUsage, ToolResult,
+};
+use codeharness_core::permissions::PermissionMode;
+use mcp::{answer_during_interrupt, answer_outside_turn, tool_result};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const TOOL_NAME: &str = "run_code";
+/// Name Claude Code gives the tool of codeharness's MCP server.
+pub const TOOL_ID: &str = "mcp__kernel__run_code";
+/// Same, for `delegate`, present when the task can delegate.
+pub const DELEGATE_ID: &str = "mcp__kernel__delegate";
+
+/// Whether Claude Code's `id` is a tool of codeharness's server that this session offers:
+/// `run_code`, and `delegate` or the worker tools when the task has them.
+pub fn is_ours(capabilities: codeharness_core::engine::Capabilities, id: &str) -> bool {
+    id.strip_prefix(&format!("mcp__{}__", crate::MCP_SERVER))
+        .is_some_and(|name| capabilities.offers(name))
+}
+
+/// `--allowedTools`: leave run_code for Claude's Auto classifier on every turn.
+pub fn allowed_tools(capabilities: codeharness_core::engine::Capabilities) -> String {
+    capabilities
+        .tools()
+        .iter()
+        .map(|tool| format!("mcp__{}__{}", crate::MCP_SERVER, tool.name))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn client_uuid() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let seed = format!(
+        "{:?}:{}:{}",
+        std::time::SystemTime::now(),
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    );
+    let hash = codeharness_core::harness::runtime_session_key(&seed);
+    let h = &hash[12..];
+    format!(
+        "{}-{}-4{}-a{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[13..16],
+        &h[17..20],
+        &h[20..32]
+    )
+}
+
+const CLI_NOT_LOGGED_IN: &str =
+    "le Claude Code de la machine n’est plus connecté : `claude auth login` dans un terminal, ou choisis un autre compte";
+const NOT_LOGGED_IN: &str =
+    "aucun compte Claude connecté : se connecter dans Forfait et usage, ou lancer `codeharness login --engine claude`";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaudePermissionMode {
+    Default,
+    Plan,
+    Auto,
+}
+
+impl ClaudePermissionMode {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+enum PendingCall {
+    Tool {
+        request_id: Value,
+        rpc_id: Value,
+    },
+    Permission {
+        request_id: Value,
+        tool_use_id: String,
+        input: Value,
+    },
+}
+
+pub struct ClaudeEngine {
+    config: ClaudeConfig,
+    process: Option<ClaudeProcess>,
+    cwd: Option<PathBuf>,
+    web_search: Option<codeharness_core::engine::WebSearchSandbox>,
+    web_search_version: Option<String>,
+    turn_timeout: Duration,
+    deadline: Option<Instant>,
+    /// Foreground progress, or when codeharness last gave Claude Code a prompt or tool result.
+    last_progress: Instant,
+    /// A main-thread response in codeharness mode has started without a text or tool block.
+    awaiting_answer: bool,
+    /// That response hit the output limit before producing an answer: `next` interrupts
+    /// Claude Code, which would otherwise retry with the reasoning dropped.
+    reasoning_cut: bool,
+    /// Reasoning cuts left to Claude Code in the current harness turn.
+    thinking_resumptions: u8,
+    /// The cut left the session usable and calls for the short continuation.
+    output_cut_before_answer: bool,
+    prompt_accepted: bool,
+    pending_call: Option<PendingCall>,
+    steps: VecDeque<EngineStep>,
+    session_id: Option<String>,
+    prompt_id: Option<String>,
+    /// `total_cost_usd` of the last result: Claude Code reports the running
+    /// total of the session, the journal gets each turn's share.
+    session_cost_usd: Option<f64>,
+    /// The turn's context breakdown was asked for: once per turn.
+    context_read: bool,
+    auth_failed: bool,
+    /// Model of the last assistant message: Claude Code can switch mid-session.
+    model: Option<String>,
+    /// API requests already journaled: Claude Code repeats a request's id
+    /// and usage on each of its content blocks.
+    requests: HashSet<String>,
+    /// The settled tokens of the turn, per model, for the task's budget.
+    turn_tokens: Option<Vec<TokenUsage>>,
+    /// Cumulative tokens announced by each request until the terminal usage is settled.
+    request_usage: BTreeMap<String, TokenUsage>,
+    streaming_request: Option<String>,
+    /// Tool ids answered by the host or already reported as refused by Claude Code.
+    handled_permissions: HashSet<String>,
+    /// Error text for denials recorded in result.permission_denials without an advisory frame.
+    tool_errors: BTreeMap<String, String>,
+    /// Set once the process is stopped mid-turn: its late messages would leak into the next turn.
+    stopped: Option<String>,
+    /// How the process ended, once it has: a stop, or its own end (DEV-ESC-100).
+    exit: Option<EngineExit>,
+    /// Failed turn: returned once the events queued before it (usage, refusal) are journaled.
+    failed: Option<String>,
+    /// The failed turn left a session a new turn goes on from (`events::continuable`).
+    continuable: bool,
+    permission_mode: ClaudePermissionMode,
+    applied_permission_mode: Option<ClaudePermissionMode>,
+    pub account: auth::Status,
+}
+
+fn err(error: impl std::fmt::Display) -> EngineError {
+    EngineError(error.to_string())
+}
+
+impl ClaudeEngine {
+    /// Refuses to go on without a Claude sign-in. Call `set_cwd` with the
+    /// task worktree before the first turn.
+    /// Without codeharness's sandbox nothing is spawned, not even `claude auth status`.
+    pub fn connect(config: ClaudeConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
+        codeharness_sandbox::require().map_err(err)?;
+        let account = auth::status(&config).map_err(err)?;
+        if !account.logged_in {
+            return Err(EngineError(if config.account.is_cli() {
+                CLI_NOT_LOGGED_IN.into()
+            } else {
+                NOT_LOGGED_IN.into()
+            }));
+        }
+        Ok(Self {
+            config,
+            process: None,
+            cwd: None,
+            web_search: None,
+            web_search_version: None,
+            turn_timeout,
+            deadline: None,
+            last_progress: Instant::now(),
+            awaiting_answer: false,
+            reasoning_cut: false,
+            thinking_resumptions: 0,
+            output_cut_before_answer: false,
+            prompt_accepted: false,
+            pending_call: None,
+            steps: VecDeque::new(),
+            session_id: None,
+            prompt_id: None,
+            session_cost_usd: None,
+            context_read: false,
+            auth_failed: false,
+            model: None,
+            requests: HashSet::new(),
+            turn_tokens: None,
+            request_usage: BTreeMap::new(),
+            streaming_request: None,
+            handled_permissions: HashSet::new(),
+            tool_errors: BTreeMap::new(),
+            stopped: None,
+            exit: None,
+            failed: None,
+            continuable: false,
+            permission_mode: ClaudePermissionMode::Default,
+            applied_permission_mode: Some(ClaudePermissionMode::Default),
+            account,
+        })
+    }
+
+    pub fn connect_web_search(
+        mut config: ClaudeConfig,
+        worktree: &Path,
+        deadline: &codeharness_core::harness::AgentDeadline,
+    ) -> Result<Self, EngineError> {
+        if config.gateway.is_some() {
+            return Err(EngineError(
+                "ce fournisseur Claude n’offre pas de recherche native".into(),
+            ));
+        }
+        let search = codeharness_core::engine::WebSearchSandbox::new(worktree)?;
+        config.sandbox = Some(search.profile_paths());
+        config.mode = Mode::Codeharness;
+        config.sdk_bridge = None;
+        config.request_timeout = config
+            .request_timeout
+            .min(deadline.remaining().map_err(err)?);
+        let mut engine = Self::connect(config, deadline.remaining().map_err(err)?)?;
+        let mut probe = engine.config.clone();
+        probe.request_timeout = Duration::from_secs(5).min(deadline.remaining().map_err(err)?);
+        engine.web_search_version = auth::installed_version(&probe).ok().flatten();
+        engine.config.request_timeout = engine
+            .config
+            .request_timeout
+            .min(deadline.remaining().map_err(err)?);
+        engine.cwd = Some(search.cwd.clone());
+        engine.web_search = Some(search);
+        Ok(engine)
+    }
+
+    /// Working directory of the Claude process: the task worktree. Fixed once it runs.
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        if self.process.is_none() {
+            self.cwd = Some(cwd);
+        }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    fn ensure_process(&mut self) -> Result<&mut ClaudeProcess, EngineError> {
+        if self.process.is_none() {
+            let cwd = self
+                .cwd
+                .clone()
+                .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
+            let command = if let Some(search) = &self.web_search {
+                self.config.web_search_command(&cwd, &search.worktree)
+            } else {
+                self.config.agent_command(&cwd, self.turn_timeout)
+            }
+            .map_err(err)?;
+            let mut process = ClaudeProcess::spawn(command).map_err(err)?;
+            let mut request = json!({ "subtype": "initialize" });
+            if self.config.mode == Mode::Codeharness && self.web_search.is_none() {
+                request["sdkMcpServers"] = json!([MCP_SERVER]);
+            }
+            let initialized = process.control(
+                request,
+                self.config.request_timeout,
+                &mut answer_outside_turn(self.config.capabilities),
+            );
+            if let Err(error) = initialized {
+                // Said like any end of the process: the host starts another one.
+                let error = error.to_string();
+                self.exit = Some(
+                    process
+                        .exit()
+                        .unwrap_or_else(|| EngineExit::stopped(&error, false)),
+                );
+                return Err(EngineError(error));
+            }
+            if self.config.sdk_bridge.is_some() {
+                let initialized = initialized.map_err(err)?;
+                if initialized["bridgeVersion"].as_u64() != Some(crate::sdk::PROTOCOL_VERSION)
+                    || initialized["sdkVersion"] != crate::sdk::version().map_err(err)?
+                {
+                    return Err(EngineError(
+                        "protocole ou version du SDK Claude incompatible".into(),
+                    ));
+                }
+            }
+            self.process = Some(process);
+        }
+        Ok(self.process.as_mut().expect("process just set"))
+    }
+
+    /// Interrupts the running turn, then stops the process: the conversation
+    /// cannot go on cleanly, later turns fail with `reason`. `cap`: stopped for a cap
+    /// (budget, time limit), which is not a crash.
+    fn stop(&mut self, reason: &str, cap: bool) {
+        if let Some(mut process) = self.process.take() {
+            // Ended on its own: that is the cause. Otherwise codeharness stops it now.
+            self.exit = process.exit();
+            if self.exit.is_none() {
+                let _ = process.control(
+                    json!({ "subtype": "interrupt" }),
+                    Duration::from_secs(10),
+                    &mut answer_during_interrupt(self.config.capabilities),
+                );
+            }
+        }
+        if self.exit.is_none() {
+            self.exit = Some(EngineExit::stopped(reason, cap));
+        }
+        self.deadline = None;
+        self.pending_call = None;
+        self.stopped = Some(reason.to_owned());
+    }
+}
+
+impl ClaudeEngine {
+    fn recover_request(&mut self, reason: &str) -> Result<(), EngineError> {
+        match self.interrupt_request(reason) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                self.stop(reason, true);
+                Err(EngineError(reason.to_owned()))
+            }
+            Err(error) => {
+                self.stop(&error.0, false);
+                Err(error)
+            }
+        }
+    }
+
+    /// A receipt acknowledges the command. Only the active prompt's terminal result settles it.
+    fn interrupt_request(&mut self, reason: &str) -> Result<bool, EngineError> {
+        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
+        let until = (Instant::now() + timeout).min(self.deadline.expect("active request"));
+        let mut answer = answer_during_interrupt(capabilities);
+        let confirmed = self
+            .process
+            .as_mut()
+            .expect("active process")
+            .control(
+                json!({ "subtype": "interrupt" }),
+                until.saturating_duration_since(Instant::now()),
+                &mut answer,
+            )
+            .is_ok();
+        loop {
+            let process = self.process.as_mut().expect("active process");
+            let wait = until.saturating_duration_since(Instant::now());
+            let message = if confirmed && !wait.is_zero() {
+                process.next(wait).ok().flatten()
+            } else {
+                // Preserve a natural result buffered before a late or failed receipt.
+                process.next_queued()
+            };
+            let Some(message) = message else {
+                return Ok(false);
+            };
+            if message["type"] == "control_request" {
+                answer(process, &message).map_err(err)?;
+                continue;
+            }
+            if !self.matches_active_turn(&message) {
+                continue;
+            }
+            let ended = message["type"] == "result";
+            let aborted = ended && events::was_interrupted(&message);
+            self.handle(message, true)?;
+            if ended {
+                if aborted && confirmed && !self.auth_failed {
+                    self.continuable = true;
+                    self.failed = Some(reason.to_owned());
+                }
+                return Ok(true);
+            }
+        }
+    }
+
+    fn matches_active_turn(&self, message: &Value) -> bool {
+        if message["type"] == "result" && !message["parent_tool_use_id"].is_null() {
+            return false;
+        }
+        if let Some(id) = self.prompt_id.as_deref() {
+            if let Some(ids) = message["user_message_uuids"]
+                .as_array()
+                .filter(|ids| !ids.is_empty())
+            {
+                return ids.iter().any(|value| value == id);
+            }
+            if let Some(echo) = message["user_message_uuid"].as_str() {
+                return echo == id;
+            }
+        }
+        // Older CLIs omit the prompt echo. Codeharness submits only one prompt at a time.
+        message["type"] != "result"
+            || (matches!(message["origin"]["kind"].as_str(), None | Some("human"))
+                && self
+                    .session_id
+                    .as_deref()
+                    .zip(message["session_id"].as_str())
+                    .is_none_or(|(active, reported)| active == reported))
+    }
+
+    /// Between two turns Claude Code is idle, so this costs a few milliseconds.
+    /// The turn is over: a failure here only leaves the breakdown out.
+    fn read_context(&mut self) -> Option<EngineStep> {
+        if std::mem::replace(&mut self.context_read, true) {
+            return None;
+        }
+        let capabilities = self.config.capabilities;
+        let report = self
+            .process
+            .as_mut()?
+            .control(
+                json!({ "subtype": "get_context_usage" }),
+                CONTEXT_TIMEOUT,
+                &mut answer_outside_turn(capabilities),
+            )
+            .ok()?;
+        Some(EngineStep::Event {
+            kind: "claude.context".into(),
+            payload: context::snapshot(report)?,
+        })
+    }
+
+    fn announced_usage(&self) -> Vec<TokenUsage> {
+        let mut report = Vec::new();
+        for usage in self
+            .request_usage
+            .values()
+            .filter(|usage| usage.total() > 0)
+        {
+            codeharness_core::usage::add_to(&mut report, usage);
+        }
+        report
+    }
+}
+
+impl Engine for ClaudeEngine {
+    fn cli_version(&self) -> Option<&str> {
+        self.web_search_version.as_deref()
+    }
+
+    fn auxiliary(&self, instructions: &str) -> Result<Box<dyn Engine>, EngineError> {
+        let mut config = self.config.clone();
+        config.capabilities.agents = false;
+        config.capabilities.workers = false;
+        config.extra_instructions = Some(instructions.to_owned());
+        config.resume_session = None;
+        config.requested_session = None;
+        config.persist_session = false;
+        let mut engine = Self::connect(config, self.turn_timeout)?;
+        engine.set_cwd(
+            self.cwd
+                .clone()
+                .ok_or_else(|| EngineError("dossier absent".into()))?,
+        );
+        Ok(Box::new(engine))
+    }
+    fn web_search(
+        &self,
+        worktree: &Path,
+        deadline: &codeharness_core::harness::AgentDeadline,
+    ) -> Option<Result<Box<dyn Engine>, EngineError>> {
+        (self.config.mode == Mode::Codeharness).then(|| {
+            let mut config = self.config.clone();
+            if let Some(model) = &self.model {
+                config.model = Some(model.clone());
+            }
+            Self::connect_web_search(config, worktree, deadline)
+                .map(|engine| Box::new(engine) as Box<dyn Engine>)
+        })
+    }
+
+    fn supports_runtime(&self) -> bool {
+        self.config.sdk_bridge.is_some()
+    }
+    fn runtime_identity(&self) -> String {
+        format!(
+            "claude:{:?}:{:?}",
+            self.config.config_dir, self.config.program
+        )
+    }
+    fn enable_runtime(&mut self, task_id: &str) -> Result<(), EngineError> {
+        self.config.persist_session = true;
+        let _ = task_id;
+        Ok(())
+    }
+    fn reserve_runtime_session(&mut self) -> Result<(), EngineError> {
+        if !self.config.persist_session || self.session_id.is_some() {
+            return Ok(());
+        }
+        if let Some(id) = &self.config.resume_session {
+            self.session_id = Some(id.clone());
+            return Ok(());
+        }
+        let id = client_uuid();
+        self.config.requested_session = Some(id.clone());
+        self.session_id = Some(id);
+        Ok(())
+    }
+    fn runtime_cache_paths(&self) -> Vec<PathBuf> {
+        // Register the provider root plus the task's exact session id even
+        // before Claude flushes its first transcript. Do not guess its cwd key.
+        vec![self.config.config_dir.join("projects")]
+    }
+    fn runtime_session(&self) -> Option<String> {
+        self.session_id.clone()
+    }
+    fn restore_session(&mut self, session: &str) -> Result<(), EngineError> {
+        if self.process.is_some() {
+            return Err(EngineError("Claude est déjà démarré".into()));
+        }
+        self.config.resume_session = Some(session.to_owned());
+        Ok(())
+    }
+    fn reset_context(&mut self) -> Result<(), EngineError> {
+        if self.pending_call.is_some() {
+            return Err(EngineError("appel d'outil encore en attente".into()));
+        }
+        self.process = None;
+        self.applied_permission_mode = Some(ClaudePermissionMode::Default);
+        self.session_id = None;
+        self.config.resume_session = None;
+        self.config.requested_session = None;
+        self.requests.clear();
+        self.session_cost_usd = None;
+        self.steps.clear();
+        Ok(())
+    }
+    fn takes_rules(&self) -> bool {
+        self.config.mode == Mode::Codeharness
+    }
+
+    fn name(&self) -> &str {
+        self.config.mode.name()
+    }
+
+    fn id(&self) -> &str {
+        "claude"
+    }
+
+    fn withheld_env(&self) -> Vec<String> {
+        codeharness_core::engine_env::withheld()
+    }
+
+    /// Claude Code cannot be told to drop a turn and go on: its process stops, and
+    /// the session must be reopened.
+    fn abandon_turn(&mut self, reason: &str) {
+        self.stop(reason, true);
+    }
+
+    /// A stopped turn may never send a result. Report at least what its requests announced.
+    fn stop_with_usage(&mut self, reason: &str) -> StoppedUsage {
+        let complete = self
+            .turn_tokens
+            .as_ref()
+            .is_some_and(|usage| !usage.is_empty());
+        let mut report = self.turn_tokens.clone().unwrap_or_default();
+        for announced in self.announced_usage() {
+            codeharness_core::usage::add_to(&mut report, &announced);
+        }
+        self.request_usage.clear();
+        self.abandon_turn(reason);
+        StoppedUsage { report, complete }
+    }
+
+    fn exited(&mut self) -> Option<EngineExit> {
+        if self.exit.is_none() {
+            self.exit = self.process.as_mut().and_then(ClaudeProcess::exit);
+        }
+        self.exit.clone()
+    }
+
+    /// Before the first turn it only sets the command line. Afterwards the
+    /// conversation lives in the process: it changes through the control protocol.
+    fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
+        let model = choice.model.clone().filter(|name| name != DEFAULT_MODEL);
+        let fast = choice.fast.is_some();
+        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
+        if let Some(process) = self.process.as_mut() {
+            if model != self.config.model {
+                let name = model.as_deref().unwrap_or(DEFAULT_MODEL);
+                let request = json!({ "subtype": "set_model", "model": name });
+                process
+                    .control(request, timeout, &mut answer_outside_turn(capabilities))
+                    .map_err(err)?;
+                // Claude can leave Auto when the selected model changes.
+                if self.applied_permission_mode == Some(ClaudePermissionMode::Auto) {
+                    self.applied_permission_mode = None;
+                }
+            }
+            if choice.effort != self.config.effort {
+                let settings = json!({ "effortLevel": choice.effort });
+                let request = json!({ "subtype": "apply_flag_settings", "settings": settings });
+                process
+                    .control(request, timeout, &mut answer_outside_turn(capabilities))
+                    .map_err(err)?;
+            }
+            if fast != self.config.fast {
+                let settings = json!({ "fastMode": fast.then_some(true) });
+                let request = json!({ "subtype": "apply_flag_settings", "settings": settings });
+                process
+                    .control(request, timeout, &mut answer_outside_turn(capabilities))
+                    .map_err(err)?;
+            }
+        }
+        self.config.model = model;
+        self.config.effort = choice.effort.clone();
+        self.config.fast = fast;
+        Ok(())
+    }
+
+    fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
+        self.permission_mode = match mode {
+            PermissionMode::Plan => ClaudePermissionMode::Plan,
+            PermissionMode::Auto if self.config.mode == Mode::Codeharness => {
+                if self.config.sdk_bridge.is_some() && self.config.auto_may_skip_classifier {
+                    ClaudePermissionMode::Default
+                } else {
+                    ClaudePermissionMode::Auto
+                }
+            }
+            _ => ClaudePermissionMode::Default,
+        };
+        Ok(())
+    }
+
+    fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.thinking_resumptions = 0;
+        self.continue_turn(consigne)
+    }
+
+    fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.prompt_accepted = false;
+        self.continuable = false;
+        self.awaiting_answer = false;
+        self.reasoning_cut = false;
+        self.output_cut_before_answer = false;
+        self.auth_failed = false;
+        if let Some(reason) = &self.stopped {
+            return Err(EngineError(format!("session Claude arrêtée : {reason}")));
+        }
+        let session = self.session_id.clone().unwrap_or_default();
+        let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
+        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
+        let process = self.ensure_process()?;
+        if Some(mode) != applied {
+            process
+                .control(
+                    json!({ "subtype": "set_permission_mode", "mode": mode.wire() }),
+                    timeout,
+                    &mut answer_outside_turn(capabilities),
+                )
+                .map_err(err)?;
+            self.applied_permission_mode = Some(mode);
+        }
+        let prompt_id = client_uuid();
+        let process = self.ensure_process()?;
+        process
+            .send(&json!({
+                "type": "user",
+                "message": { "role": "user", "content": consigne },
+                "parent_tool_use_id": null,
+                "session_id": session,
+                "uuid": prompt_id,
+            }))
+            .map_err(err)?;
+        self.steps.clear();
+        self.prompt_id = Some(prompt_id);
+        self.turn_tokens = None;
+        self.request_usage.clear();
+        self.streaming_request = None;
+        self.handled_permissions.clear();
+        self.tool_errors.clear();
+        self.context_read = false;
+        self.last_progress = Instant::now();
+        self.deadline = Some(self.last_progress + self.turn_timeout);
+        Ok(())
+    }
+
+    fn prompt_accepted(&self) -> bool {
+        self.prompt_accepted
+    }
+
+    fn continuable_failure(&self) -> bool {
+        self.continuable
+    }
+
+    fn output_cut_before_answer(&self) -> bool {
+        self.output_cut_before_answer
+    }
+
+    fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if let Some(result) = last {
+            let pending = self
+                .pending_call
+                .take()
+                .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
+            // A sub-agent or a card can take minutes: the limit is on the engine's own time.
+            self.last_progress = Instant::now();
+            self.deadline = Some(self.last_progress + self.turn_timeout);
+            let process = self
+                .process
+                .as_mut()
+                .ok_or_else(|| EngineError("Claude Code non démarré".into()))?;
+            match pending {
+                PendingCall::Tool { request_id, rpc_id } => {
+                    let reply =
+                        json!({ "jsonrpc": "2.0", "id": rpc_id, "result": tool_result(&result) });
+                    process
+                        .respond(&request_id, json!({ "mcp_response": reply }))
+                        .map_err(err)?;
+                }
+                PendingCall::Permission {
+                    request_id,
+                    tool_use_id,
+                    input,
+                } => {
+                    let reply = match result {
+                        ToolResult::Completed { id, .. } if id == tool_use_id => json!({
+                            "behavior": "allow", "updatedInput": input, "toolUseID": tool_use_id,
+                        }),
+                        ToolResult::Denied { id, reason } if id == tool_use_id => json!({
+                            "behavior": "deny", "message": reason, "toolUseID": tool_use_id,
+                        }),
+                        _ => {
+                            return Err(EngineError(
+                                "réponse à une autre demande d’autorisation Claude".into(),
+                            ))
+                        }
+                    };
+                    process.respond(&request_id, reply).map_err(err)?;
+                }
+            }
+        }
+        loop {
+            if let Some(step) = self.steps.pop_front() {
+                if matches!(step, EngineStep::Done) {
+                    if let Some(context) = self.read_context() {
+                        self.steps.push_front(step);
+                        return Ok(context);
+                    }
+                }
+                return Ok(step);
+            }
+            if let Some(text) = self.failed.take() {
+                // A failed turn filled the context too: a prompt too long is the
+                // case where its breakdown matters most.
+                if let Some(context) = self.read_context() {
+                    self.failed = Some(text);
+                    return Ok(context);
+                }
+                return Err(EngineError(text));
+            }
+            let Some(deadline) = self.deadline else {
+                return Ok(EngineStep::Done);
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let reason = format!(
+                    "tour Claude de plus de {} s : interrompu",
+                    self.turn_timeout.as_secs()
+                );
+                self.stop(&reason, true);
+                return Err(EngineError(reason));
+            }
+            let watch_stall = self.config.mode == Mode::Codeharness && self.pending_call.is_none();
+            let wait = if watch_stall {
+                remaining.min(
+                    self.config
+                        .stall_timeout
+                        .saturating_sub(self.last_progress.elapsed()),
+                )
+            } else {
+                remaining
+            };
+            let message = self
+                .process
+                .as_mut()
+                .ok_or_else(|| EngineError("Claude Code non démarré".into()))?
+                .next(wait)
+                .map_err(err)?;
+            if let Some(message) = message.filter(|message| self.matches_active_turn(message)) {
+                if events::foreground_progress(&message) {
+                    self.last_progress = Instant::now();
+                }
+                if let Err(error) = self.handle(message, false) {
+                    // A refused session must not keep running.
+                    if self.deadline.is_some() {
+                        self.stop(&error.0, false);
+                    }
+                    return Err(error);
+                }
+                if std::mem::take(&mut self.reasoning_cut) {
+                    // Interrupt Claude Code's retry and settle usage before the harness continues.
+                    self.recover_request("réflexion coupée par la limite de sortie")?;
+                    self.output_cut_before_answer = self.continuable;
+                    continue;
+                }
+            }
+            // Give ready progress a chance to reset the timer, and the hard deadline priority.
+            if watch_stall
+                && self.deadline.is_some()
+                && self.pending_call.is_none()
+                && Instant::now() < deadline
+                && self.last_progress.elapsed() >= self.config.stall_timeout
+            {
+                let reason = format!(
+                    "requête Claude figée : aucune progression depuis {} min",
+                    self.config.stall_timeout.as_secs() / 60
+                );
+                self.recover_request(&reason)?;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

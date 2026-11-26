@@ -1,11 +1,11 @@
 //! Workers (DEV-ESC-71): a scripted coordinator starts workers that write, each a real
 //! task on its own worktree, run here by a scripted host ([`Workers`]).
 use crate::support::{git, python, repo, tempdir, Collect};
-use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use escape_harness::harness::{WorkerSource, WorkerStart, WorkerState};
-use escape_harness::kernel::Interrupter;
-use escape_harness::permissions::{Answer, Approver, Card, Decision, PermissionMode, Scope};
-use escape_harness::{Harness, HarnessConfig, Task};
+use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use codeharness::harness::{WorkerSource, WorkerStart, WorkerState};
+use codeharness::kernel::Interrupter;
+use codeharness::permissions::{Answer, Approver, Card, Decision, PermissionMode, Scope};
+use codeharness::{Harness, HarnessConfig, Task};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -88,7 +88,7 @@ impl Approver for Gate {
 struct Run {
     state: Arc<Mutex<WorkerState>>,
     interrupter: Interrupter,
-    control: escape_harness::harness::TurnControl,
+    control: codeharness::harness::TurnControl,
     stop: Arc<AtomicBool>,
 }
 
@@ -160,7 +160,7 @@ impl Engine for CompleteOnRelease {
 fn worker_engine(prompt: &str) -> ScriptedEngine {
     if prompt == "report-60-tokens" {
         return ScriptedEngine::new(vec![EngineStep::Usage(vec![
-            escape_harness::usage::TokenUsage {
+            codeharness::usage::TokenUsage {
                 input: 60,
                 ..Default::default()
             },
@@ -335,7 +335,7 @@ pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 pub(crate) fn write(path: &str, text: &str) -> String {
-    format!("escape.write_file({path:?}, {text:?})")
+    format!("codeharness.write_file({path:?}, {text:?})")
 }
 
 #[test]
@@ -480,7 +480,7 @@ fn a_worker_card_goes_to_the_human_and_the_coordinator_cannot_answer_it() {
     // are a closed list. Its turns end with the card still pending.
     assert_eq!(at.workers.state("coord-2-w1"), WorkerState::Working);
     let code = format!(
-        "try:\n    escape.call('card.answer', card={:?}, decision='allow')\nexcept Exception as e:\n    print('refusé', e)",
+        "try:\n    codeharness.call('card.answer', card={:?}, decision='allow')\nexcept Exception as e:\n    print('refusé', e)",
         cards[0].id
     );
     let mut engine =
@@ -585,7 +585,7 @@ fn interrupting_the_coordinator_stops_its_workers_and_keeps_their_worktrees() {
 fn narrowing_coordinator_permissions_stops_active_workers() {
     let Some(at) = setup_with(|config| {
         config.flags =
-            escape_harness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
+            codeharness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
                 .unwrap();
     }) else {
         return;
@@ -636,14 +636,14 @@ fn narrowing_coordinator_permissions_stops_active_workers() {
 /// Sub-agents of the coordinator: only there for its declared agents (`codex-review`).
 struct NoAgents;
 
-impl escape_harness::harness::AgentSource for NoAgents {
+impl codeharness::harness::AgentSource for NoAgents {
     fn connect(
         &self,
         engine: &str,
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn escape_harness::engine::Engine>, String> {
+    ) -> Result<Box<dyn codeharness::engine::Engine>, String> {
         Err(format!("{engine} absent du test"))
     }
 
@@ -740,14 +740,14 @@ impl WorkerSource for KernelWorkers {
 /// The same coordinator's sub-agents, which also withhold `native`.
 struct KernelAgents;
 
-impl escape_harness::harness::AgentSource for KernelAgents {
+impl codeharness::harness::AgentSource for KernelAgents {
     fn connect(
         &self,
         engine: &str,
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn escape_harness::engine::Engine>, String> {
+    ) -> Result<Box<dyn codeharness::engine::Engine>, String> {
         Err(format!("{engine} absent du test"))
     }
 
@@ -825,7 +825,7 @@ fn a_kernel_coordinator_starts_no_native_worker() {
 /// engine's defaults, and a model the call names wins.
 #[test]
 fn a_worker_inherits_the_coordinator_model_on_its_engine_only() {
-    use escape_harness::engine::ModelChoice;
+    use codeharness::engine::ModelChoice;
     let Some(at) = setup() else { return };
     let mut task = coordinator(&at, "coord-m");
     task.set_model(&ModelChoice {
@@ -1052,11 +1052,11 @@ fn an_interruption_between_two_tools_holds_until_the_turn_ends() {
 /// stop holds for the session, it is not forgotten when the turn starts.
 #[test]
 fn a_stop_between_kernel_start_and_cell_dispatch_cannot_be_lost() {
-    use escape_harness::journal::Event;
-    use escape_harness::permissions::StaticApprover;
-    use escape_harness::EventSink;
+    use codeharness::journal::Event;
+    use codeharness::permissions::StaticApprover;
+    use codeharness::EventSink;
 
-    struct StopAtStart(Mutex<Option<(escape_harness::harness::TurnControl, Interrupter)>>);
+    struct StopAtStart(Mutex<Option<(codeharness::harness::TurnControl, Interrupter)>>);
     impl EventSink for StopAtStart {
         fn publish(&self, event: &Event) {
             if event.kind == "kernel.started" {
@@ -1106,8 +1106,8 @@ fn a_stopped_silent_cell_ends_even_if_the_interrupt_frame_was_missed() {
     let repository = repo(dir.path());
     let harness = Harness::open(
         HarnessConfig::new(dir.path().join("data")),
-        Arc::new(escape_harness::permissions::StaticApprover(Decision::Allow)),
-        Arc::new(escape_harness::harness::NullSink),
+        Arc::new(codeharness::permissions::StaticApprover(Decision::Allow)),
+        Arc::new(codeharness::harness::NullSink),
     )
     .unwrap();
     let mut task = harness

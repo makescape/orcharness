@@ -20,16 +20,16 @@ export function argumentsFor(args: string[]) {
   const switches = new Set(['-p', '--verbose', '--no-session-persistence', '--disable-slash-commands',
     '--include-partial-messages', '--strict-mcp-config', '--exclude-dynamic-system-prompt-sections',
     '--setting-sources=', '--safe-mode'])
-  const pairs = new Set(['--escape-sdk-cli', '--output-format', '--input-format', '--model', '--effort',
+  const pairs = new Set(['--codeharness-sdk-cli', '--output-format', '--input-format', '--model', '--effort',
     '--fast-mode', '--append-system-prompt', '--tools', '--mcp-config', '--permission-mode',
-    '--permission-prompt-tool', '--allowedTools', '--escape-sdk-resume', '--escape-sdk-session'])
+    '--permission-prompt-tool', '--allowedTools', '--codeharness-sdk-resume', '--codeharness-sdk-session'])
   for (let i = 0; i < args.length; i++) {
     const key = args[i]
     if (switches.has(key)) continue
     if (!pairs.has(key) || i + 1 === args.length) throw new Error(`Unsupported SDK bridge argument: ${key}`)
     values.set(key, args[++i])
   }
-  const executable = values.get('--escape-sdk-cli')
+  const executable = values.get('--codeharness-sdk-cli')
   if (!executable || !executable.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(executable)) {
     throw new Error('An absolute Claude Code executable is required')
   }

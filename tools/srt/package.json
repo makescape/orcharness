@@ -1,5 +1,5 @@
 {
-  "name": "escape-harness-srt",
+  "name": "codeharness-srt",
   "private": true,
   "description": "Claude Code's sandbox runtime (srt), pinned, for the frontiere probe case",
   "dependencies": {

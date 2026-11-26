@@ -2,9 +2,9 @@
 //! hard bound, whatever kind of action it repeats; its coordinator's turn goes on with
 //! what it said.
 use crate::support::{harness, repo, tempdir, Collect};
-use escape_harness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use escape_harness::harness::AgentSource;
-use escape_harness::permissions::{Decision, StaticApprover};
+use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use codeharness::harness::AgentSource;
+use codeharness::permissions::{Decision, StaticApprover};
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};

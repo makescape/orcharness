@@ -11,4 +11,4 @@ Do not commit or push unless requested. Keep unrelated changes intact.
 
 Validation: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
 then `cargo test --workspace`. For the bridge: `cd claude-sdk && bun run check && bun test && bun run build`.
-The generated TypeScript contract belongs to `packages/harness-client`; its freshness test runs in `escape-rpc`.
+The generated TypeScript contract belongs to `packages/harness-client`; its freshness test runs in `codeharness-rpc`.

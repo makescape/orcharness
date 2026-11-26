@@ -3,7 +3,7 @@
 #   K=2 N=2 setsid nohup tbench/temoin.sh <job> <task…> > <log> 2>&1 &
 # Optional environment (defaults reproduce the 1/11 audit): DATASET (Harbor dataset), TASK_PREFIX (task name
 # prefix in -i filters), JOBS (Harbor jobs directory), SETUP, AGENT_TIMEOUT, K, N, CODEX_VERSION (the Codex release Harbor
-# installs; tools/bench/decisive/run.sh passes the one recorded for the campaign, the same as escape's side).
+# installs; tools/bench/decisive/run.sh passes the one recorded for the campaign, the same as codeharness's side).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 job=$1; shift

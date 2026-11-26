@@ -3,14 +3,14 @@
 //! on it waits for the end of the cell, when the file's value is known, and
 //! leaves masked. No chunk, no host call and no event shown to the console
 //! carries the value, whatever wrote the file.
-use crate::secret_values::{plain_forms, written_by_escape, Recording};
+use crate::secret_values::{plain_forms, written_by_codeharness, Recording};
 use crate::support::{git, python, tempdir, Collect};
-use escape_harness::kernel::{ExecHandler, KernelSupervisor, Outcome};
-use escape_harness::permissions::{Decision, PermissionMode, StaticApprover};
-use escape_harness::protocol::Stream;
-use escape_harness::redact::REDACTED;
-use escape_harness::taint::TaintSource;
-use escape_harness::{Harness, HarnessConfig, Task};
+use codeharness::kernel::{ExecHandler, KernelSupervisor, Outcome};
+use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
+use codeharness::protocol::Stream;
+use codeharness::redact::REDACTED;
+use codeharness::taint::TaintSource;
+use codeharness::{Harness, HarnessConfig, Task};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
@@ -89,7 +89,7 @@ fn base64_is_pythons() {
 /// No form of `value` in the journal (SQLite and WAL), the transcripts, nor
 /// any event the console was shown.
 fn assert_nowhere(data: &Path, sink: &Collect, value: &str) {
-    let files = written_by_escape(data);
+    let files = written_by_codeharness(data);
     assert!(files
         .iter()
         .any(|(p, _)| p.to_string_lossy().contains("journal.sqlite3")));
@@ -153,13 +153,13 @@ fn a_dotenv_written_then_printed_in_the_same_cell_never_reaches_the_journal() {
          open('pkg/notes.md', 'w').write('ordinary')\n\
          print('second')\n\
          time.sleep(0.4)\n\
-         escape.info()\n\
+         codeharness.info()\n\
          open('.e' + 'nv', 'w').write('API_TOKEN=' + v + '\\n')\n\
          print('raw', v)\n\
          sys.stdout.write('cut ' + v[:7]); sys.stdout.flush(); time.sleep(0.2)\n\
          sys.stdout.write(v[7:] + ' end\\n'); sys.stdout.flush()\n\
          print('b64', base64.b64encode(v.encode()).decode())\n\
-         escape.info()\n\
+         codeharness.info()\n\
          print('last')\n\
          v",
         make_value("dotenv")
@@ -253,7 +253,7 @@ fn a_dotenv_written_then_printed_in_the_same_cell_never_reaches_the_journal() {
 /// Inside the sandbox, every other way a cell may write a secret file: a
 /// subprocess in new folders, `shutil.copy`, a rename from a temporary file,
 /// a write still in the buffer when it prints (its value cut between two
-/// chunks), a file removed before the end of the cell, and `escape.write_file`.
+/// chunks), a file removed before the end of the cell, and `codeharness.write_file`.
 #[test]
 fn a_secret_file_written_any_other_way_is_masked_before_its_value_is_journaled() {
     if python().is_none() {
@@ -306,7 +306,7 @@ fn a_secret_file_written_any_other_way_is_masked_before_its_value_is_journaled()
             // a file gone before the host reads the output is not known (limit).
             "open('.e' + 'nv.staging', 'w').write('SESSION_SECRET=' + v)\n\
              print('removed', v)\n\
-             escape.info()\n\
+             codeharness.info()\n\
              os.remove('.e' + 'nv.staging')"
                 .into(),
         ),
@@ -314,7 +314,7 @@ fn a_secret_file_written_any_other_way_is_masked_before_its_value_is_journaled()
             "host",
             "deploy/.env.ci",
             "os.makedirs('deploy')\n\
-             escape.write_file('deploy/.e' + 'nv.ci', 'CI_TOKEN=' + v + '\\n')\n\
+             codeharness.write_file('deploy/.e' + 'nv.ci', 'CI_TOKEN=' + v + '\\n')\n\
              print('host', v)"
                 .into(),
         ),
@@ -348,7 +348,7 @@ fn a_secret_file_written_any_other_way_is_masked_before_its_value_is_journaled()
         .unwrap();
     assert!(
         call.payload.to_string().contains(REDACTED),
-        "escape.write_file is masked before it runs"
+        "codeharness.write_file is masked before it runs"
     );
     let values: Vec<String> = cells
         .iter()
