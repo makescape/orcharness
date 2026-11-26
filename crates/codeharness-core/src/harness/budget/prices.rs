@@ -4,7 +4,7 @@
 use crate::usage::TokenUsage;
 
 /// When the prices below were read, journaled with every cost (`pricesAsOf`).
-pub const PRICES_AS_OF: &str = "2026-11-22";
+pub const PRICES_AS_OF: &str = "2026-11-26";
 
 /// Dollars per million tokens. `None`: the provider bills no such tokens, or the
 /// price is not known; tokens of that kind then leave the cost unknown.
@@ -25,7 +25,10 @@ pub struct Price {
 /// Code fell back to after Opus 5.5 refusals with `claude.refusal_fallback` (Opus 4.8
 /// for a `cyber` refusal); cache writes at 1.25× the input for 5 minutes and 2× for one hour,
 /// which the costs Claude Code journaled confirm for Opus 5.5 in `BENCH.md`),
-/// OpenAI through LiteLLM as Harbor counts Codex (`BENCH.md`, Terminal-Bench).
+/// OpenAI through LiteLLM as Harbor counts Codex (`BENCH.md`, Terminal-Bench);
+/// gpt-6.2-sol and gpt-6.2-astra from OpenAI's API pricing page and model pages,
+/// read 2026-11-26 (standard tier). Astra's long-context rate (input over 272K
+/// tokens per request) is not modelled: a request that large is priced too low.
 /// Claude Haiku 5.5 is left out: its price depends on the size of each prompt,
 /// which a turn's total does not tell. Fast tiers are left out too.
 const PRICES: &[(&str, Price)] = &[
@@ -97,6 +100,26 @@ const PRICES: &[(&str, Price)] = &[
             cache_write: None,
             cache_write_long: None,
             output: 10.0,
+        },
+    ),
+    (
+        "gpt-6.2-sol",
+        Price {
+            input: 2.0,
+            cache_read: 0.10,
+            cache_write: None,
+            cache_write_long: None,
+            output: 10.0,
+        },
+    ),
+    (
+        "gpt-6.2-astra",
+        Price {
+            input: 8.0,
+            cache_read: 0.40,
+            cache_write: None,
+            cache_write_long: None,
+            output: 40.0,
         },
     ),
 ];
@@ -177,5 +200,16 @@ mod tests {
             ..usage(Some("gpt-6.1-sol"))
         };
         assert!((cost(&codex).unwrap() - 12.1).abs() < 1e-9);
+        // 2 + 0.10 + 10: GPT-6.2 Sol keeps 6.1's prices; 8 + 0.40 + 40 for Astra.
+        let sol = TokenUsage {
+            model: Some("gpt-6.2-sol".into()),
+            ..codex.clone()
+        };
+        assert!((cost(&sol).unwrap() - 12.1).abs() < 1e-9);
+        let astra = TokenUsage {
+            model: Some("gpt-6.2-astra".into()),
+            ..codex
+        };
+        assert!((cost(&astra).unwrap() - 48.4).abs() < 1e-9);
     }
 }
