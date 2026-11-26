@@ -64,6 +64,8 @@ async function initialize() {
   void (async () => {
     try { for await (const event of current) send(event) }
     catch (error) { if (!closing) fatal(error) }
+    // Claude Code is gone: a closing bridge ends now instead of keeping the host waiting.
+    if (closing) process.exit(process.exitCode ?? 0)
   })()
   const initialized = await current.initializationResult()
   if (args.values.has('--effort')) await current.applyFlagSettings({ effortLevel: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).parse(args.values.get('--effort')) })
@@ -95,6 +97,9 @@ async function control(frame: Message) {
   }
   reply(frame.request_id, result)
 }
+// The SDK keeps the event loop alive after its session closed: without an explicit exit, the
+// bridge outlived every `shutdown` and the host waited its whole grace period (2 s per task).
+const EXIT_GRACE_MS = 1000
 function close() {
   if (closing) return
   closing = true
@@ -102,10 +107,13 @@ function close() {
   for (const handler of pending.values()) handler.reject(new Error('SDK bridge closed'))
   pending.clear()
   session?.close()
+  // Ends when the session's stream does (above); no session, or one slow to stop: shortly anyway.
+  setTimeout(() => process.exit(process.exitCode ?? 0), session ? EXIT_GRACE_MS : 20)
 }
 function fatal(error: unknown) {
   process.stderr.write(`SDK bridge: ${error instanceof Error ? error.message : String(error)}\n`)
-  close(); process.exitCode = 1
+  process.exitCode = 1
+  close()
   reader.close()
 }
 const reader = frameReader(process.stdin, 64 * 1024 * 1024)
