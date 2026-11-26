@@ -123,3 +123,48 @@ test('a shutdown read with the tools list starts no Claude Code', async () => {
   await Bun.sleep(500)
   expect(existsSync(fake.started)).toBe(false)
 }, 15_000)
+
+test('a large reply reaches a host that reads late, whole, before the bridge exits', async () => {
+  const child = Bun.spawn([process.execPath, main, '--codeharness-sdk-cli', '/bin/true', '--tools', '', '--no-session-persistence'],
+    { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' })
+  // Without a session a control is refused with a reply echoing its id: a 4 MiB id, a 4 MiB reply,
+  // far beyond the pipe's buffer.
+  const id = 'x'.repeat(4 * 1024 * 1024)
+  child.stdin.write(`${JSON.stringify({ type: 'control_request', request_id: id, request: { subtype: 'get_usage' } })}\n`)
+  child.stdin.end()
+  await Bun.sleep(400)
+  const text = await new Response(child.stdout).text()
+  expect(await child.exited).toBe(0)
+  expect(text.endsWith('\n')).toBe(true)
+  const reply = JSON.parse(text.trim())
+  expect(reply.response.request_id).toBe(id)
+  expect(reply.response.subtype).toBe('error')
+}, 15_000)
+
+test('an initialize cut by a shutdown still gets its reply', async () => {
+  const fake = fakeCli()
+  const child = Bun.spawn([process.execPath, main, '--codeharness-sdk-cli', fake.cli, '--tools', '', '--no-session-persistence'],
+    { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore', env: { ...process.env, FAKE_SIGNED_IN: '1', FAKE_LOG: fake.log } })
+  child.stdin.write(`${JSON.stringify({ type: 'control_request', request_id: 'h1', request: { subtype: 'initialize' } })}\n`)
+  child.stdin.flush()
+  // The bridge asks for the tools list; the host shuts it down instead of answering.
+  const reader = child.stdout.getReader()
+  let seen = ''
+  while (!seen.includes('tools/list')) {
+    const { value, done } = await reader.read()
+    if (done) break
+    seen += new TextDecoder().decode(value)
+  }
+  child.stdin.write(`${JSON.stringify({ type: 'shutdown' })}\n`)
+  child.stdin.end()
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    seen += new TextDecoder().decode(value)
+  }
+  expect(await child.exited).toBe(0)
+  const replies = seen.split('\n').filter(Boolean).map(line => JSON.parse(line))
+    .filter(frame => frame.type === 'control_response' && frame.response.request_id === 'h1')
+  expect(replies.map(frame => frame.response.subtype)).toEqual(['error'])
+  expect(existsSync(fake.started)).toBe(false)
+}, 15_000)

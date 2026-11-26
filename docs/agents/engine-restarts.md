@@ -180,20 +180,26 @@ Tests include `two_reasoning_cuts_fail_after_one_continuation`,
 
 ## Closing the SDK bridge (26/11/2026)
 
-`ClaudeProcess` sends `shutdown` to the bridge and waits up to 2 s (`SHUTDOWN_GRACE`) for it to exit, watching it
-without reaping it (`waitid` with `WNOWAIT`), then always kills its process group: a Claude Code that outlives its
-bridge (one that ignores SIGTERM) is killed with it, and the group id cannot belong to anyone else meanwhile. Before,
-once a session had started, the SDK kept the bridge's event loop alive after `session.close()`: the bridge never
-exited and every task closed 2 s late (2.3 s against 0.25 s natively).
+`ClaudeProcess` (`stream.rs`) never kills a process group it no longer owns. On Unix the bridge leads its own group,
+and its group id stays its own until its status is collected: both `exit` (which learns how the bridge ended, then
+collects it) and `Drop` watch it without collecting it (`waitid` with `WNOWAIT`) and kill its whole group first, so a
+Claude Code that outlives its bridge (one that ignores SIGTERM) dies with it; once collected (`reaped`), nothing is
+killed any more. `Drop` sends `shutdown` without blocking (a non-blocking write of one short frame): a bridge that
+stopped reading gets no grace period, it is killed at once; otherwise it gets up to 2 s (`SHUTDOWN_GRACE`). Windows
+keeps its `taskkill /T` of a bridge still running. Once the bridge has ended, the stderr tail waits up to 200 ms for
+its last lines (`STDERR_SETTLE`), read by another thread. Before, once a session had started, the SDK kept the bridge's
+event loop alive after `session.close()`: the bridge never exited and every task closed 2 s late.
 
-The bridge (`claude-sdk/src/main.ts`) now has one way out, `finish`: once, after stdout and stderr drained (at most
-`FLUSH_MS`), with the status set so far (1 after a fatal frame). It runs as soon as its session's stream ends after
-closing, `EXIT_GRACE_MS` after closing at the latest, and at once without a session or on SIGTERM. A shutdown read
-while `initialize` waits for the tools list starts no Claude Code. A Claude Code that ends on its own, even cleanly,
-is a fatal error the host sees at once instead of at its turn limit. Claude Code's own graceful stop (about 0.5 s) is
-kept: it protects the transcript a resumed session reads. On the host side, an end of stream waits up to 200 ms for the
-last stderr lines (`STDERR_SETTLE`), read by another thread, so the bridge's diagnostic is not lost.
+The bridge (`claude-sdk/src/main.ts`) counts every write to stdout and stderr until the stream has taken it, and has
+one way out, `finish`: once, after the replies of the controls it just rejected are written and every write drained
+(at most `FLUSH_MS`, 1.5 s), with the status set so far (1 after a fatal frame). It runs as soon as its session's
+stream ends after closing, `EXIT_GRACE_MS` after closing at the latest, and at once without a session or on SIGTERM. A
+shutdown read while `initialize` waits for the tools list starts no Claude Code and still answers that `initialize`.
+A Claude Code that ends on its own, even cleanly, is a fatal error the host sees at once instead of at its turn limit.
+Claude Code's own graceful stop is kept: it protects the transcript a resumed session reads.
 
 Tests: `claude-sdk/tests/lifecycle.test.ts` (through the fake Claude Code: shutdown with a live session and Claude Code
-gone after it, a clean exit of Claude Code during a turn, a shutdown read with the tools list, the end of input, a
-refused frame) and `shutdown_tests` in `stream.rs` (a bridge that leaves a child ignoring SIGTERM: the child is gone).
+gone after it, Claude Code ending cleanly during a turn, a shutdown read with the tools list, an `initialize` cut by a
+shutdown, a 4 MiB reply to a host that reads late, the end of input, a refused frame) and `shutdown_tests` in
+`stream.rs` (a child ignoring SIGTERM is gone after `Drop` and after `exit`, a bridge that stopped reading with a full
+stdin is killed at once).

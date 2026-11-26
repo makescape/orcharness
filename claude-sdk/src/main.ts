@@ -11,7 +11,15 @@ let permissionMode: PermissionMode = 'default'
 let serial = 0
 let closing = false
 const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
-function send(value: unknown) { process.stdout.write(JSON.stringify(value) + '\n') }
+// Every write is counted until the stream has taken it: `finish` waits for them, so a reply or
+// a diagnostic the host has not read yet is never cut by the exit.
+let pendingWrites = 0
+let onDrained: (() => void) | undefined
+function write(stream: NodeJS.WriteStream, text: string) {
+  pendingWrites++
+  stream.write(text, () => { if (--pendingWrites === 0) onDrained?.() })
+}
+function send(value: unknown) { write(process.stdout, JSON.stringify(value) + '\n') }
 function reply(id: unknown, value: unknown) {
   send({ type: 'control_response', response: { subtype: 'success', request_id: id, response: value } })
 }
@@ -60,7 +68,7 @@ async function initialize() {
     systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
     canUseTool: createCanUseTool(new Set(tools.map(t => `mcp__kernel__${t.name}`)),
       () => permissionMode, permission => request(() => permission)),
-    stderr: text => process.stderr.write(text),
+    stderr: text => write(process.stderr, text),
   } })
   const current = session
   void (async () => {
@@ -105,19 +113,21 @@ async function control(frame: Message) {
 // Claude Code is gone (its session's stream ends), or EXIT_GRACE_MS after closing. The host then
 // kills the bridge's process group, so a Claude Code that would not stop never outlives it.
 const EXIT_GRACE_MS = 1000
-// What the host has not read yet (a reply, the fatal diagnostic) gets this long to reach it.
-const FLUSH_MS = 500
+// What the host has not read yet (a reply, the fatal diagnostic) gets this long to reach it,
+// within the host's own 2 s grace period.
+const FLUSH_MS = 1500
 let finishing = false
-function drained(stream: NodeJS.WriteStream): Promise<void> {
-  return new Promise(resolve => { stream.write('', () => resolve()) })
-}
-/** The only way out: once, after stdout and stderr drained (bounded), with the status set so far. */
+/** The only way out: once, after every write drained (bounded), with the status set so far. */
 function finish() {
   if (finishing) return
   finishing = true
-  const flushed = Promise.all([drained(process.stdout), drained(process.stderr)])
-  const bound = new Promise(resolve => setTimeout(resolve, FLUSH_MS))
-  void Promise.race([flushed, bound]).then(() => process.exit(process.exitCode ?? 0))
+  // The replies of controls that closing just rejected are written by handlers that run after
+  // this call: let them run first, then wait for every write.
+  setImmediate(() => {
+    const drained = new Promise<void>(resolve => { if (pendingWrites === 0) resolve(); else onDrained = resolve })
+    const bound = new Promise(resolve => setTimeout(resolve, FLUSH_MS))
+    void Promise.race([drained, bound]).then(() => process.exit(process.exitCode ?? 0))
+  })
 }
 function close() {
   if (closing) return
@@ -130,7 +140,7 @@ function close() {
   setTimeout(finish, EXIT_GRACE_MS)
 }
 function fatal(error: unknown) {
-  process.stderr.write(`SDK bridge: ${error instanceof Error ? error.message : String(error)}\n`)
+  write(process.stderr, `SDK bridge: ${error instanceof Error ? error.message : String(error)}\n`)
   process.exitCode = 1
   close()
   reader.close()
