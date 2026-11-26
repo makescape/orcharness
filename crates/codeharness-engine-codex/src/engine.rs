@@ -188,6 +188,10 @@ pub struct CodexEngine {
     thread_id: Option<String>,
     turn_id: Option<String>,
     turn_completed: bool,
+    /// The last `account/rateLimits/updated` snapshot: names a used-up window.
+    rate_limits: Option<Value>,
+    /// Why the provider refused the failed turn ([`crate::refusal::classify`]).
+    refusal: Option<codeharness_core::refusal::Refusal>,
     deadline: Option<Instant>,
     /// Server request waiting for the harness' tool result.
     pending_call: Option<Value>,
@@ -319,6 +323,8 @@ impl CodexEngine {
             thread_id: None,
             turn_id: None,
             turn_completed: false,
+            rate_limits: None,
+            refusal: None,
             deadline: None,
             pending_call: None,
             tools: None,
@@ -672,9 +678,18 @@ impl CodexEngine {
                         _ => {
                             let detail =
                                 turn.get("error").map(Value::to_string).unwrap_or_default();
+                            self.refusal = turn.get("error").and_then(|error| {
+                                crate::refusal::classify(error, self.rate_limits.as_ref())
+                            });
                             return Err(EngineError(format!("tour Codex en échec {detail}")));
                         }
                     }
+                }
+                "account/rateLimits/updated" => {
+                    if let Some(limits) = params.get("rateLimits").filter(|l| !l.is_null()) {
+                        self.rate_limits = Some(limits.clone());
+                    }
+                    self.trace(method, params)
                 }
                 _ => self.trace(method, params),
             }),
@@ -909,8 +924,13 @@ impl Engine for CodexEngine {
         Ok(())
     }
 
+    fn refusal(&self) -> Option<codeharness_core::refusal::Refusal> {
+        self.refusal.clone()
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.turn_completed = false;
+        self.refusal = None;
         let thread = self.ensure_thread()?;
         let mut params =
             json!({ "threadId": thread, "input": [{ "type": "text", "text": consigne }] });

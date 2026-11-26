@@ -657,6 +657,12 @@ pub trait Engine: Send {
     fn output_cut_before_answer(&self) -> bool {
         false
     }
+    /// Why the provider refused the turn `next` just failed, when the engine can tell
+    /// ([`crate::refusal`]): a quota used up, a temporary 429, an overload, a broken
+    /// connection or a spending limit. `None` for any other failure. Reset for each turn.
+    fn refusal(&self) -> Option<crate::refusal::Refusal> {
+        None
+    }
     /// `last` answers the previous tool call or permission request, if any.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError>;
     /// Drivers with a bounded receive loop also check the guard while waiting.

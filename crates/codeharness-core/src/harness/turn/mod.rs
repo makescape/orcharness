@@ -22,6 +22,27 @@ use serde_json::{json, Value};
 pub(super) const MAX_CONTINUED: u32 = 4;
 /// Reasoning cuts have their own allowance: on Terminal-Bench, repeated cuts produced no cells.
 pub(super) const MAX_CONTINUED_AFTER_CUT: u32 = 1;
+/// First wait before a turn refused by a temporary limit or a broken connection is continued,
+/// when the provider gave no delay; doubled at each attempt, never more than
+/// [`MAX_RETRY_WAIT`]. A used-up quota or a spending limit is never retried here.
+const RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long to wait before continuing after `refusal`, at the `attempt`-th continuation (0
+/// first): the provider's delay when it gave one, else a doubling wait.
+fn retry_wait(refusal: &crate::refusal::Refusal, attempt: u32) -> std::time::Duration {
+    let asked = match refusal {
+        crate::refusal::Refusal::RateLimited {
+            retry_after_ms: Some(ms),
+        } => Some(std::time::Duration::from_millis(
+            u64::try_from(*ms).unwrap_or(0),
+        )),
+        _ => None,
+    };
+    asked
+        .unwrap_or_else(|| RETRY_WAIT.saturating_mul(1 << attempt.min(8)))
+        .min(MAX_RETRY_WAIT)
+}
 
 struct SelfCheck {
     before: Option<String>,
@@ -200,6 +221,9 @@ impl Harness {
                 if let Some(reason) = error.reason() {
                     failed["reason"] = json!(reason);
                 }
+                if let Some(refusal) = engine.refusal() {
+                    failed["refusal"] = refusal.payload();
+                }
                 // Best effort: the journal itself may be the failing part.
                 if self
                     .record(&task.id, Some(turn), "turn.failed", failed)
@@ -294,7 +318,21 @@ impl Harness {
             let step = match step {
                 // Only the engine's own error: a pool or journal error is never the session's to
                 // continue from, even when the engine flagged its last failure as continuable.
-                Err(HarnessError::Engine(error)) if engine.continuable_failure() => {
+                Err(HarnessError::Engine(error))
+                    if engine.continuable_failure()
+                        || engine.refusal().is_some_and(|refusal| {
+                            matches!(
+                                refusal,
+                                crate::refusal::Refusal::RateLimited { .. }
+                                    | crate::refusal::Refusal::Connection
+                            )
+                        }) =>
+                {
+                    // A temporary limit or a broken stream: waited out before the same
+                    // session goes on, within the same bounded count of continuations.
+                    let temporary = (!engine.continuable_failure())
+                        .then(|| engine.refusal())
+                        .flatten();
                     let output_cut = engine.output_cut_before_answer();
                     let (attempt, max, prompt) = if output_cut {
                         (
@@ -308,6 +346,17 @@ impl Harness {
                     if *attempt >= max {
                         return Err(error.into());
                     }
+                    let waited = match &temporary {
+                        Some(refusal) => {
+                            let wait = retry_wait(refusal, *attempt);
+                            if let Err(stop) = wait_unless_stopped(task, wait) {
+                                stopped = Some(stop);
+                                break;
+                            }
+                            Some(wait)
+                        }
+                        None => None,
+                    };
                     // Stopped meanwhile: no new request for a task the user ended.
                     if let Some(reason) = task.turn_control.stopped() {
                         stopped = Some(HarnessError::Stopped(reason));
@@ -334,7 +383,12 @@ impl Harness {
                                     "error": error.to_string(),
                                     "attempt": *attempt,
                                     "max": max,
-                                    "cause": if output_cut { "output_cut" } else { "failure" },
+                                    "cause": match &temporary {
+                                        Some(refusal) => refusal.kind(),
+                                        None if output_cut => "output_cut",
+                                        None => "failure",
+                                    },
+                                    "waitedMs": waited.map(|w| u64::try_from(w.as_millis()).unwrap_or(u64::MAX)),
                                 }),
                             )?;
                             engine.continue_turn(prompt)?;
@@ -656,5 +710,20 @@ impl Harness {
             }
         }
         Ok(summary)
+    }
+}
+
+/// Sleeps `wait`, ending early with the stop when the task is stopped meanwhile.
+fn wait_unless_stopped(task: &Task, wait: std::time::Duration) -> Result<(), HarnessError> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if let Some(reason) = task.turn_control.stopped() {
+            return Err(HarnessError::Stopped(reason));
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
     }
 }

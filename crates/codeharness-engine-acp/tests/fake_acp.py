@@ -15,6 +15,10 @@ FAKE_TURN=wait           a reply once the file FAKE_RELEASE exists
 FAKE_TURN=hold           one run_code that writes its kernel's pid to kernel.pid, then sleeps
 FAKE_TURN=code           one run_code of the cell in the file FAKE_CODE, its output as the reply
 FAKE_TURN=crash          the first time, dies mid-turn (code 3, a secret on stderr); then a reply
+FAKE_TURN=quota          while the file FAKE_QUOTA exists (default `exhausted` in the agent's own
+                         folder, its instance's home: one account used up, another not), one run_code
+                         that writes partial.txt, then `session/prompt` fails with a weekly limit;
+                         otherwise one run_code that copies partial.txt to done.txt, a reply
 FAKE_PID                a file the agent writes its pid to when it starts
 FAKE_BROKEN             a file which, when it exists, makes the agent die at `initialize` (code 4)
 """
@@ -168,6 +172,22 @@ def turn(rid, params):
         result = state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"})
         text(session, " ".join(part.get("text", "") for part in result["result"]["content"]))
+    elif kind == "quota":
+        marker = os.environ.get("FAKE_QUOTA") or os.path.join(os.getcwd(), "exhausted")
+        call = {"toolCallId": "q1", "title": "run_code", "kind": "other", "status": "pending"}
+        update(session, dict(call, sessionUpdate="tool_call"))
+        if os.path.exists(marker):
+            code = "codeharness.write_file('partial.txt', 'moitié\\n')\nprint('écrit')"
+            state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
+            update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "q1", "status": "completed"})
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603,
+                  "message": "You've hit your weekly limit · resets Nov 30, 4am"}})
+            return
+        code = ("text = open('partial.txt').read()\n"
+                "codeharness.write_file('done.txt', text + 'fin\\n')\nprint(text.strip())")
+        result = state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "q1", "status": "completed"})
+        text(session, "Repris : " + result["result"]["content"][0]["text"].split("\n")[0])
     elif kind == "crash" and not os.path.exists(LOG + ".crashed"):
         open(LOG + ".crashed", "w").close()
         text(session, "Je commence…")

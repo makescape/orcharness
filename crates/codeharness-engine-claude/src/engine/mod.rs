@@ -20,6 +20,7 @@ mod catalog;
 mod control;
 mod events;
 mod mcp;
+mod refusal;
 mod usage;
 
 pub use account::{probe, AccountProbe};
@@ -171,6 +172,12 @@ pub struct ClaudeEngine {
     failed: Option<String>,
     /// The failed turn left a session a new turn goes on from (`events::continuable`).
     continuable: bool,
+    /// `rate_limit_info` of this turn's last `rejected` rate-limit event.
+    rejected_window: Option<Value>,
+    /// `error` of this turn's last assistant message that had one.
+    assistant_error: Option<String>,
+    /// Why the provider refused the failed turn ([`refusal::classify`]).
+    refusal: Option<codeharness_core::refusal::Refusal>,
     permission_mode: ClaudePermissionMode,
     applied_permission_mode: Option<ClaudePermissionMode>,
     pub account: auth::Status,
@@ -226,6 +233,9 @@ impl ClaudeEngine {
             exit: None,
             failed: None,
             continuable: false,
+            rejected_window: None,
+            assistant_error: None,
+            refusal: None,
             permission_mode: ClaudePermissionMode::Default,
             applied_permission_mode: Some(ClaudePermissionMode::Default),
             account,
@@ -664,6 +674,9 @@ impl Engine for ClaudeEngine {
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.prompt_accepted = false;
         self.continuable = false;
+        self.rejected_window = None;
+        self.assistant_error = None;
+        self.refusal = None;
         self.awaiting_answer = false;
         self.reasoning_cut = false;
         self.output_cut_before_answer = false;
@@ -719,6 +732,10 @@ impl Engine for ClaudeEngine {
 
     fn output_cut_before_answer(&self) -> bool {
         self.output_cut_before_answer
+    }
+
+    fn refusal(&self) -> Option<codeharness_core::refusal::Refusal> {
+        self.refusal.clone()
     }
 
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {

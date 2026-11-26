@@ -5,6 +5,7 @@ FAKE_SIGNED_IN=1   account/read answers with a ChatGPT account
 FAKE_TURN=tool     turn: Codex approval request, one run_code call, a reply
 FAKE_TURN=hang     turn never completes (timeout test)
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
+FAKE_TURN=usage-limit  the weekly window is used up: a rate-limit update, then the turn fails
 FAKE_TOOLS=ok      tool list (raw `additional_tools` item) reaching run_code only (default)
 FAKE_TOOLS=collab  same list plus the `collaboration` sub-agent namespace
 FAKE_TOOLS=none    no tool list before the tool call
@@ -125,6 +126,17 @@ def run_turn(thread_id, turn_id, prompt):
         send_usage(thread_id, turn_id, 12, 3, 12, 3)
         return
     if mode in ("hang", "settle-completed", "settle-interrupted"):
+        return
+    if mode == "usage-limit":
+        send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "limitId": "codex",
+            "primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 1800000000},
+            "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 1800500000}}}})
+        error = {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}
+        send({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id,
+              "willRetry": False, "error": error}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "failed", "error": error, "items": []}}})
         return
     if mode == "crash":
         sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")

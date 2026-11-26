@@ -82,6 +82,8 @@ pub struct AcpEngine {
     exit: Option<EngineExit>,
     /// A failed turn, returned once the steps before it are journaled.
     failed: Option<String>,
+    /// Why the agent's provider refused the failed turn, read from its error's words.
+    refusal: Option<codeharness_core::refusal::Refusal>,
 }
 
 impl AcpEngine {
@@ -127,6 +129,7 @@ impl AcpEngine {
             stopped: None,
             exit: None,
             failed: None,
+            refusal: None,
         })
     }
 
@@ -370,8 +373,13 @@ impl Engine for AcpEngine {
         self.tracker.clear();
         self.context = None;
         self.failed = None;
+        self.refusal = None;
         self.deadline = Some(Instant::now() + self.turn_timeout);
         Ok(())
+    }
+
+    fn refusal(&self) -> Option<codeharness_core::refusal::Refusal> {
+        self.refusal.clone()
     }
 
     fn prompt_accepted(&self) -> bool {

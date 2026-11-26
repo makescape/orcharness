@@ -107,6 +107,9 @@ impl ClaudeEngine {
                 if message["error"] == "authentication_failed" {
                     self.auth_failed = true;
                 }
+                if let Some(error) = message["error"].as_str() {
+                    self.assistant_error = Some(error.to_owned());
+                }
                 // Init, synthetic errors and a local transport write do not prove
                 // that the provider accepted this prompt.
                 if message["error"].is_null()
@@ -417,6 +420,14 @@ impl ClaudeEngine {
                         format!("tour Claude en échec : {detail}")
                     };
                     self.continuable = !self.auth_failed && continuable(&detail);
+                    if !self.auth_failed {
+                        self.refusal = super::refusal::classify(&super::refusal::Failed {
+                            detail: &detail,
+                            status: message["api_error_status"].as_i64(),
+                            assistant_error: self.assistant_error.as_deref(),
+                            rejected: self.rejected_window.as_ref(),
+                        });
+                    }
                     self.failed = Some(text);
                     return Ok(());
                 }
@@ -443,6 +454,9 @@ impl ClaudeEngine {
             }
             // Signed with the account: the quotas of one must not be read as another's.
             Some("rate_limit_event") => {
+                if message["rate_limit_info"]["status"] == "rejected" {
+                    self.rejected_window = Some(message["rate_limit_info"].clone());
+                }
                 let mut payload = message;
                 payload["account"] = json!(self.config.account.as_str());
                 self.steps.push_back(EngineStep::Event {

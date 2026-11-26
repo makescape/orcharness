@@ -186,7 +186,9 @@ impl AcpEngine {
         let result = match rpc::answer("session/prompt", message) {
             Ok(result) => result,
             Err(error) => {
-                self.failed = Some(error.to_string());
+                let text = error.to_string();
+                self.refusal = codeharness_core::refusal::classify_text(&text);
+                self.failed = Some(text);
                 return;
             }
         };

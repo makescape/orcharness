@@ -64,6 +64,7 @@ pub static CONTRACT: codeharness_core::compat::validation::Contract =
             codeharness_core::contract_source!("src/engine/events.rs"),
             codeharness_core::contract_source!("src/engine/mcp.rs"),
             codeharness_core::contract_source!("src/engine/mod.rs"),
+            codeharness_core::contract_source!("src/engine/refusal.rs"),
             codeharness_core::contract_source!("src/engine/tests.rs"),
             codeharness_core::contract_source!("src/engine/usage.rs"),
             codeharness_core::contract_source!("src/lib.rs"),

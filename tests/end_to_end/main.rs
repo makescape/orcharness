@@ -22,6 +22,7 @@ mod plan_combine;
 mod plans;
 mod publish_rebase;
 mod python_env;
+mod refusals;
 mod rlm;
 mod rules;
 #[cfg(feature = "orchestration")]

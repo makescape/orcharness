@@ -57,6 +57,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
         stopped: None,
         exit: None,
         failed: None,
+        refusal: None,
     })
 }
 

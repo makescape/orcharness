@@ -9,6 +9,7 @@
 
 mod catalog;
 mod config;
+mod refusal;
 mod release;
 
 pub use catalog::MODEL_CATALOG_FILE;
@@ -41,6 +42,7 @@ pub static CONTRACT: Contract = Contract::new(
         contract_source!("src/catalog.rs"),
         contract_source!("src/auth.rs"),
         contract_source!("src/accounts.rs"),
+        contract_source!("src/refusal.rs"),
         contract_source!("src/release.rs"),
         contract_source!("tests/contract.rs"),
         contract_source!("Cargo.toml"),

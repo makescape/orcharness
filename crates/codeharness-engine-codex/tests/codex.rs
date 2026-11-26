@@ -715,3 +715,43 @@ fn stopping_drains_only_this_turns_usage_and_requires_a_completed_provider_turn(
         fake.received("turn/interrupt");
     }
 }
+
+/// A used-up weekly window fails the turn as a quota, with the window and its reset time.
+#[test]
+fn a_turn_refused_by_a_used_up_window_is_journaled_as_a_quota() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "usage-limit")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "codex-quota", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .expect_err("the turn must fail");
+    let failed = harness
+        .journal()
+        .events("codex-quota", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "turn.failed")
+        .expect("turn.failed");
+    assert_eq!(
+        failed.payload["refusal"],
+        serde_json::json!({
+            "kind": "quota",
+            "limit": "codex-secondary",
+            "resetsAtMs": 1_800_500_000_000_i64,
+        })
+    );
+}
