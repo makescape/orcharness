@@ -71,7 +71,7 @@ impl Harness {
         let worker_state = if accepted.is_some() {
             super::WorkerState::Idle
         } else {
-            source.state(&record.task)
+            self.worker_state_now(&events, source.state(&record.task))
         };
         let status = worker_status(record, &events, &worker_state);
         let mut text = vec![format!(

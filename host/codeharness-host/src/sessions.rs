@@ -413,6 +413,32 @@ impl HarnessHost {
         self.hold(task_id, Hold::Deletion, |_| Ok(()))
     }
 
+    /// The instance the workers of a coordinator on `bound` take by default: the one the
+    /// coordinator fell back from when it runs on a quota relay (its workers keep the
+    /// identity their plan approved, and are relayed themselves when refused), else its own.
+    fn workers_bound(
+        &self,
+        task_id: &str,
+        engine: EngineChoice,
+        bound: &providers::Bound,
+    ) -> providers::Bound {
+        let Ok(ready) = self.ready_ref() else {
+            return bound.clone();
+        };
+        let home = ready
+            .harness
+            .journal()
+            .task_events(task_id)
+            .ok()
+            .and_then(|events| crate::fallback::journaled_home(&events, &bound.id));
+        match home {
+            Some(home) => self
+                .bind_instance(engine, Some(&home), &crate::engines::AccountId::default())
+                .unwrap_or_else(|_| bound.clone()),
+            None => bound.clone(),
+        }
+    }
+
     /// Where the workers of a coordinator on `home` run; `None` when only stopping them.
     fn host_workers(
         &self,
@@ -628,7 +654,9 @@ impl HarnessHost {
             )
             .map_err(|e| e.to_string())?;
         let workers = workers
-            .then(|| self.host_workers(Some((engine, bound.clone()))))
+            .then(|| {
+                self.host_workers(Some((engine, self.workers_bound(&task_id, engine, &bound))))
+            })
             .transpose()?;
         let session = Session::spawn_keyed(
             Arc::clone(&ready.harness),

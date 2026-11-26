@@ -282,13 +282,30 @@ impl HarnessHost {
         };
         let policy = policy::read(&ready.data_dir);
         let home = journaled_home(&events, &current);
+        // A worker goes on only on the relays approved with its route (journaled in its
+        // `task.created`); a coordinator keeps its workers' tools across the relay.
+        let worker = events
+            .iter()
+            .find(|e| e.kind == "task.created")
+            .map(|e| &e.payload["worker"])
+            .filter(|w| !w.is_null());
+        let approved: Option<Vec<&str>> = worker.map(|w| {
+            w["relays"]
+                .as_array()
+                .map(|list| list.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default()
+        });
+        let coordinates = coordinates_workers(&events);
         let mut observe_refused = |id: &InstanceId| {
-            let observed = observe(id);
             if id == &current {
-                exhausted(observed, limit.as_deref(), *resets_at_ms)
-            } else {
-                observed
+                return exhausted(observe(id), limit.as_deref(), *resets_at_ms);
             }
+            if let Some(approved) = &approved {
+                if home.as_ref() != Some(id) && !approved.contains(&id.as_str()) {
+                    return Observed::Unavailable("relais non approuvé pour ce travailleur".into());
+                }
+            }
+            observe(id)
         };
         let mut decision = decide(
             true,
@@ -304,14 +321,33 @@ impl HarnessHost {
         decision.cause = Some(cause);
         if let Outcome::Switch { to, driver, .. } = decision.outcome.clone() {
             let turn = Turn::goal(CONTINUE_ON_RELAY.into());
+            let relay = |turn| {
+                self.relay_closed(
+                    task_id,
+                    &engine_id,
+                    &to,
+                    &driver,
+                    &decision,
+                    turn,
+                    coordinates,
+                )
+            };
             let switched = match view.as_ref().filter(|v| v.state == TaskState::Idle) {
+                // A worker or a coordinator: its session is closed, then resumed as a
+                // closed task is (a send would lose the coordinator's workers tools).
+                Some(_) if worker.is_some() || coordinates => self
+                    .close_idle_session(task_id, &current)
+                    .and_then(|closed| if closed { relay(turn) } else { Ok(false) }),
                 Some(view) => self
                     .apply_to_open_session(task_id, view, &current, decision.clone(), turn, None)
                     .map(|left| left.is_none()),
-                None => self.relay_closed(task_id, &engine_id, &to, &driver, &decision, turn),
+                None => relay(turn),
             };
             match switched {
                 Ok(true) => return Ok(Step::Done),
+                // No longer idle (a turn sent meanwhile), or the reopening was refused and
+                // journaled as a stay: looked at again on the next tick.
+                Ok(false) if worker.is_some() || coordinates => return Ok(Step::Later),
                 Ok(false) => {}
                 Err(error) => {
                     eprintln!("[codeharness] relais de {task_id} vers {to} : {error}");
@@ -331,7 +367,8 @@ impl HarnessHost {
     }
 
     /// A closed task reopened on the relay's instance with `turn` first, the decision
-    /// journaled right before, as a resume would.
+    /// journaled right before, as a resume would; `workers`: with the coordinator's tools.
+    #[allow(clippy::too_many_arguments)]
     fn relay_closed(
         &self,
         task_id: &str,
@@ -340,6 +377,7 @@ impl HarnessHost {
         driver: &str,
         decision: &Decision,
         turn: Turn,
+        workers: bool,
     ) -> Result<bool, String> {
         let target = self.engine_named(driver)?;
         self.refuse_during_update(target.id())?;
@@ -352,7 +390,7 @@ impl HarnessHost {
             None,
             Some(to.clone()),
             turn,
-            false,
+            workers,
         )
         .inspect_err(|error| self.switch_failed(task_id, engine_id, error))?;
         Ok(true)
@@ -380,13 +418,19 @@ impl HarnessHost {
             Some(_) => self.send_with_quota_fallback(task_id, turn)?,
             None => {
                 let engine = self.engine_named(engine_id)?;
+                let events = self
+                    .ready_ref()?
+                    .harness
+                    .journal()
+                    .task_events(task_id)
+                    .map_err(|e| e.to_string())?;
                 self.resume_with_quota_fallback(
                     task_id.to_owned(),
                     engine,
                     None,
                     None,
                     turn,
-                    false,
+                    coordinates_workers(&events),
                 )
                 .map(drop)?;
             }
@@ -445,6 +489,11 @@ impl HarnessHost {
         }
         Ok(())
     }
+}
+
+/// A coordinator has spawned workers: its resume keeps their tools.
+fn coordinates_workers(events: &[Event]) -> bool {
+    events.iter().any(|e| e.kind == "worker.spawned")
 }
 
 fn wait_payload(decision: &Decision, resets_at_ms: Option<i64>, due_ms: i64) -> Value {

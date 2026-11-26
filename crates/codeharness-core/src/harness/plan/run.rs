@@ -274,7 +274,8 @@ tasks that wait for them.\n{}",
         {
             if let Some(worker) = &view.task {
                 let events = self.events_of(worker)?;
-                view.state = worker_node_state(&events, &source.state(worker));
+                let state = self.worker_state_now(&events, source.state(worker));
+                view.state = worker_node_state(&events, &state);
             }
         }
         Ok(plan_views(plans))
@@ -400,7 +401,8 @@ tasks that wait for them.\n{}",
                     continue;
                 }
                 let events = self.events_of(&worker)?;
-                let mut now = worker_node_state(&events, &source.state(&worker));
+                let state = self.worker_state_now(&events, source.state(&worker));
+                let mut now = worker_node_state(&events, &state);
                 if plan.automatic.is_some() {
                     if let Some(accepted) = intent_seq.and_then(|seq| {
                         completed_attempt(&events, &task.id, &plan.view.id, &view.node.id, seq)
@@ -605,7 +607,8 @@ inspect and reconcile that attempt before starting a replacement"
                     match self.start_worker(task, turn, tool_id, &spawn, Some(slot)) {
                         Ok(started) if started.recovered || started.stopped => {
                             let events = self.events_of(&started.id)?;
-                            let mut state = worker_node_state(&events, &source.state(&started.id));
+                            let live = self.worker_state_now(&events, source.state(&started.id));
+                            let mut state = worker_node_state(&events, &live);
                             if automatic.is_some() && state == NodeState::Done {
                                 state = NodeState::Uncertain;
                             }

@@ -306,6 +306,53 @@ fn a_relays_file_that_does_not_read_is_kept_and_nothing_is_done() {
     assert!(decisions(&host, "t-7").is_empty());
 }
 
+#[test]
+fn a_worker_goes_on_only_on_a_relay_approved_with_its_route() {
+    let (dir, host) = host_with(
+        true,
+        Some(r#"{"fallbacks": {"claude": ["claude-cli", "codex"]}}"#),
+    );
+    let task = "t-8";
+    append(
+        &host,
+        task,
+        None,
+        "task.created",
+        json!({ "account": "default", "instance": "claude",
+            "worker": { "coordinator": "c-1", "title": "A", "relays": ["codex-perso"] } }),
+    );
+    append(&host, task, Some(1), "engine.claude.init", json!({}));
+    append(&host, task, Some(2), "turn.started", json!({}));
+    append(
+        &host,
+        task,
+        Some(2),
+        "turn.failed",
+        json!({ "error": "refusé", "refusal": quota().payload() }),
+    );
+    append(&host, task, None, "task.closed", json!({}));
+    // Both listed now, both open: neither was approved with the worker's route.
+    let seen = [
+        ("claude", ready("claude", 100.0)),
+        ("claude-cli", ready("claude", 0.0)),
+        ("codex", ready("codex", 0.0)),
+    ];
+    tick(&host, &[task], NOW, &seen);
+    let journaled = decisions(&host, task);
+    assert_eq!(journaled.len(), 1, "{journaled:?}");
+    assert_eq!(journaled[0]["decision"], "wait");
+    for skipped in journaled[0]["skipped"].as_array().unwrap() {
+        assert!(
+            skipped["reason"].as_str().unwrap().contains("non approuvé"),
+            "{skipped}"
+        );
+    }
+    assert_eq!(
+        relays(&dir)[task].due_ms,
+        Some(RESET + relay::RESET_GRACE_MS)
+    );
+}
+
 #[cfg(unix)]
 mod end_to_end {
     use super::*;

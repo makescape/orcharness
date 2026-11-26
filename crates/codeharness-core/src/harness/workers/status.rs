@@ -192,7 +192,8 @@ impl Harness {
             .iter()
             .map(|record| {
                 let events = self.journal.task_events(&record.task)?;
-                Ok(worker_status(record, &events, &source.state(&record.task)))
+                let state = self.worker_state_now(&events, source.state(&record.task));
+                Ok(worker_status(record, &events, &state))
             })
             .collect()
     }
@@ -377,5 +378,50 @@ impl Harness {
                 *plans = self.advance_plans(task, turn, tool_id)?;
             }
         })
+    }
+}
+
+/// A worker whose last turn its provider refused for a used-up quota, the quota relay on
+/// and the relay not blocked: it is not failed, it goes on on a relay or once the quota
+/// reopens (the host's `fallback::relay`). Read from its journal alone, so no plan marks
+/// it failed in the moment before the relay decides.
+pub(in crate::harness) fn awaiting_relay(events: &[Event], relay_on: bool) -> bool {
+    if !relay_on {
+        return false;
+    }
+    // The first end of the last turn started: a late second end of the same turn (an old
+    // attempt's) never replaces the refusal.
+    let Some(start) = events.iter().rposition(|e| e.kind == "turn.started") else {
+        return false;
+    };
+    let Some(last) = events[start + 1..].iter().find(|e| {
+        matches!(e.kind.as_str(), "turn.finished" | "turn.failed") && e.turn == events[start].turn
+    }) else {
+        return false;
+    };
+    last.kind == "turn.failed"
+        && last.payload["refusal"]["kind"] == "quota"
+        && !events.iter().any(|e| {
+            e.kind.ends_with(".quota_fallback")
+                && e.payload["decision"] == "blocked"
+                && e.payload["cause"]["failedSeq"] == last.seq
+        })
+}
+
+impl crate::harness::Harness {
+    /// `state` as a plan and a coordinator read it: a worker awaiting its quota relay works.
+    pub(in crate::harness) fn worker_state_now(
+        &self,
+        events: &[Event],
+        state: super::WorkerState,
+    ) -> super::WorkerState {
+        if awaiting_relay(
+            events,
+            self.config.flags.on(crate::flags::Flag::QuotaFallback),
+        ) {
+            super::WorkerState::Working
+        } else {
+            state
+        }
     }
 }

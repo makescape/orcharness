@@ -129,6 +129,23 @@ every 5 s:
 - Journal: the decisions are `engine.<engine>.quota_fallback` with `cause: {failedSeq, refusal}`; the transcript shows
   them as `relay decision=… from=… to=… limit=… resets=… due=… · reason` notices, the ones without a cause stay out.
 
+**Workers and plans.**
+
+- A worker's relays are approved with it: `WorkerSource::relays` gives the policy's list for its instance (flag on),
+  journaled as `worker.relays` in its `task.created` and part of its route digest (only when not empty, so a route
+  approved before keeps its digest). The relay of a worker uses only those (the instance it fell back from too); the
+  others are skipped as `relais non approuvé pour ce travailleur`.
+- A worker or a coordinator is relayed by closing its idle session, then resuming it as a closed task; a coordinator
+  keeps its workers tools. Workers it starts while on a relay take the instance it fell back from (the identity
+  their plan approved) and are relayed themselves when refused.
+- While a worker awaits its relay (its last turn's first end is a `quota` refusal, the flag on, no `blocked` decision),
+  the plan and `wait`/`result` read it as working, never failed: a node after it waits. A later second end of the
+  refused turn (an old attempt's) changes nothing, and an accepted checkpoint is only a turn that started and ended
+  on the engine now journaled (`task.engine_changed` closes any turn left open).
+
 Tests: `fallback::relay_tests` (journal-only unhappy paths, then a real session of the scripted ACP agent refused for
-its weekly limit after it wrote a file, relayed to a second instance that goes on from that file), `refusals` in
-`tests/end_to_end` (temporary limits), the engines' `refusal` tests.
+its weekly limit after it wrote a file, relayed to a second instance that goes on from that file; a worker held to its
+approved relays), `refusals` in `tests/end_to_end` (temporary limits), `plans::an_automatic_plan_waits_for_a_worker_
+relayed_after_its_quota_ran_out` (worker A refused after writing, B done, the integration waiting, a late end of the old
+A ignored, a restart in the middle of the relay, A going on from its file, then the integration on A's and B's accepted
+results), the engines' `refusal` tests.

@@ -67,6 +67,13 @@ pub trait WorkerSource: Send + Sync {
         Ok(None)
     }
 
+    /// The instances a worker on `engine` may go on on when its account's quota is used
+    /// up (the host's quota relay), in their order: approved with the worker's route and
+    /// journaled with it, so a relay never leaves what was approved. None by default.
+    fn relays(&self, _engine: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
     /// Runs the session of the worker on `task`, which the harness created: connects
     /// its engine and sends `start.prompt` as its first message, in the background.
     /// A failure after this returns is the session's: [`Self::state`] says it.
