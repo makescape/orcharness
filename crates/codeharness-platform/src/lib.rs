@@ -14,6 +14,7 @@ pub mod shell_path;
 pub mod terminal;
 #[cfg(windows)]
 mod windows;
+pub mod xcrun;
 #[cfg(windows)]
 pub use windows::user_sid;
 

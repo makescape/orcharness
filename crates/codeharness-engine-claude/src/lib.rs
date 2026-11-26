@@ -444,6 +444,7 @@ impl ClaudeConfig {
                 })?;
                 let tmp = self.work_dir.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
+                codeharness_platform::xcrun::seed_cache(&tmp);
                 codeharness_platform::restrict_dir(&self.work_dir)?;
                 let mut writable = vec![self.config_dir.clone()];
                 if cli {

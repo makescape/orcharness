@@ -231,6 +231,9 @@ impl Kernel {
             _ => config.python.clone(),
         };
         std::fs::create_dir_all(&config.scratch_dir).map_err(KernelError::Spawn)?;
+        // The scratch folder is the kernel's TMPDIR when it is sandboxed: `git` in a cell or a
+        // job then finds the tools `xcrun` already knows instead of looking them up again.
+        codeharness_platform::xcrun::seed_cache(&config.scratch_dir);
         let (writable, worktree) = match config.read_only {
             true => (
                 vec![config.scratch_dir.clone()],
