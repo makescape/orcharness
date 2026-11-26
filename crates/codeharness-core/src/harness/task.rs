@@ -261,7 +261,7 @@ const JOBS_NOTE: &str = "Run builds, test suites, servers and any program that m
 with `codeharness.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
 rights of this kernel. It returns a handle at once. Wait with `handle.wait()`, never with `sleep`: it returns as soon \
 as the command ends, and the cell time limit pauses while waiting (`handle.wait(seconds)` to wait for less). \
-`handle.status()`, `handle.tail(lines=50)`, `handle.output()` and `handle.cancel()` work at any time, and \
+`handle.status()[\"status\"]` reads the current status. `handle.tail(lines=50)`, `handle.output()` and `handle.cancel()` work at any time, and \
 `codeharness.job(id)` finds a handle again. A command you do not wait for goes on: you are told when it ends, with the \
 next tool result or at the next turn, which starts by itself when the session is idle. Up to 8 commands run at once, \
 each up to `timeout` seconds (`None`: 24 h). Each command has its own scratch directory in `CODEHARNESS_JOB_SCRATCH`.";

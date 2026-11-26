@@ -97,6 +97,7 @@ struct Job {
     ended: Receiver<()>,
     completion: Option<Completion>,
     journaled: bool,
+    status_reported_turn: Option<u32>,
 }
 
 /// How a goal's check ended.
@@ -237,6 +238,7 @@ impl Jobs {
             ended,
             completion,
             journaled: false,
+            status_reported_turn: None,
         });
         self.collect(harness, task).map_err(|e| e.to_string())?;
         Ok(json!({"id": id}))
@@ -282,6 +284,31 @@ impl Jobs {
         Ok(())
     }
 
+    /// Reuse a status already authorized and reported for this job. A pending
+    /// completion takes the regular path, which records it before replying.
+    pub(in crate::harness) fn reported_status(&self, turn: u32, params: &Value) -> Option<Value> {
+        let id = status_id(params)?;
+        self.entries
+            .iter()
+            .find(|job| {
+                job.id == id
+                    && job.status_reported_turn == Some(turn)
+                    && job
+                        .thread
+                        .as_ref()
+                        .is_none_or(|thread| !thread.is_finished())
+            })
+            .map(Job::status)
+    }
+
+    pub(in crate::harness) fn mark_status_reported(&mut self, turn: u32, params: &Value) {
+        if let Some(job) =
+            status_id(params).and_then(|id| self.entries.iter_mut().find(|job| job.id == id))
+        {
+            job.status_reported_turn = Some(turn);
+        }
+    }
+
     pub(in crate::harness) fn operation(
         &mut self,
         harness: &Harness,
@@ -309,14 +336,7 @@ impl Jobs {
             return Err("job log is unavailable (closed session or expired retention)".into());
         };
         match method {
-            "rlm.job_status" | "rlm.job_wait" => Ok(job
-                .completion
-                .as_ref()
-                .map_or_else(
-                    || json!({"id": id, "status": "running"}),
-                    |finished| finished.payload(id),
-                )
-                .into()),
+            "rlm.job_status" | "rlm.job_wait" => Ok(job.status().into()),
             "rlm.job_cancel" => {
                 if job.completion.is_none() {
                     job.cancel.store(true, Ordering::Release);
@@ -456,8 +476,16 @@ impl Jobs {
 }
 
 impl Job {
+    fn status(&self) -> Value {
+        self.completion.as_ref().map_or_else(
+            || json!({"id": self.id, "status": "running"}),
+            |finished| finished.payload(&self.id),
+        )
+    }
+
     fn finish(&mut self) {
         if let Some(thread) = self.thread.take() {
+            self.status_reported_turn = None;
             self.completion = Some(thread.join().unwrap_or(Completion {
                 status: "interrupted",
                 exit_code: None,
@@ -465,6 +493,11 @@ impl Job {
             }));
         }
     }
+}
+
+fn status_id(params: &Value) -> Option<&str> {
+    let fields = params.as_object().filter(|fields| fields.len() == 1)?;
+    fields.get("id")?.as_str()
 }
 
 pub(in crate::harness) fn supported() -> bool {

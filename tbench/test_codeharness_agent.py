@@ -476,15 +476,31 @@ class ClaudeRun(unittest.TestCase):
             asyncio.run(codeharness.run("Fix it", environment, types.SimpleNamespace()))
             (call,) = environment.calls
             script = call["command"]
-            loop = script.index(f"{agent.JOURNAL_SNAPSHOT} --interval 60 &")
+            loop = script.index(f"{agent.JOURNAL_SNAPSHOT} --interval 60 2>> {agent.JOURNAL_SNAPSHOT_LOG} &")
             run = script.index("> /logs/agent/codeharness.txt")
             stop = script.index("\nstop_journal_snapshots\n")
-            final = script.rindex(agent.JOURNAL_SNAPSHOT)
+            final = script.rindex(agent.FINAL_JOURNAL_SNAPSHOT)
             self.assertLess(script.index('wait "$snapshots"'), loop)
             self.assertLess(loop, run)
             self.assertLess(run, stop)
             self.assertLess(stop, final)
             subprocess.run(["sh", "-n"], input=script, text=True, check=True)
+
+    def test_cancellation_attempts_a_final_snapshot_in_a_separate_exec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codeharness = agent.CodeharnessAgent(logs_dir=tmp)
+            environment = FakeEnvironment()
+            codeharness.exec_as_agent = mock.AsyncMock(side_effect=[
+                asyncio.CancelledError(), types.SimpleNamespace(return_code=1),
+            ])
+            with self.assertLogs(agent.__name__, "WARNING") as log:
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(codeharness._exec_trial(environment, "run"))
+            self.assertEqual(codeharness.exec_as_agent.await_args_list, [
+                mock.call(environment, command="run", env=None),
+                mock.call(environment, command=agent.FINAL_JOURNAL_SNAPSHOT, timeout_sec=150),
+            ])
+            self.assertIn(str(agent.JOURNAL_SNAPSHOT_LOG), log.output[0])
 
     def test_run_and_post_run(self):
         with tempfile.TemporaryDirectory() as tmp:

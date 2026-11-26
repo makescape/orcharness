@@ -11,6 +11,7 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct Runtime {
     pub(super) jobs: jobs::Jobs,
+    pub(super) job_wait_noticed: bool,
     pub(super) state: state::State,
     pub(super) query_turn: u32,
     pub(super) query_count: u32,

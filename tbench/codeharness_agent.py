@@ -75,7 +75,9 @@ call checked and journaled. A stdio server is refused (it would run outside
 codeharness's sandbox), and so is an https URL (no TLS in codeharness's MCP client).
 """
 
+import asyncio
 import json
+import logging
 import os
 import re
 import shlex
@@ -429,6 +431,8 @@ def claude_usage(db: sqlite3.Connection) -> dict:
 
 # Harbor collects the logs of cancelled trials too. The last published copy survives cancellation.
 JOURNAL_SNAPSHOT = f"python3 {SNAPSHOT_PROGRAM} {DATA}/journal.sqlite3 {LOGS}/journal.sqlite3"
+JOURNAL_SNAPSHOT_LOG = LOGS / "journal-snapshot.log"
+FINAL_JOURNAL_SNAPSHOT = f"{JOURNAL_SNAPSHOT} 2>> {JOURNAL_SNAPSHOT_LOG}"
 JOURNAL_SNAPSHOTS = f"""
 stop_journal_snapshots() {{
     [ -n "${{snapshots:-}}" ] || return 0
@@ -436,7 +440,7 @@ stop_journal_snapshots() {{
     wait "$snapshots" 2>/dev/null || true
     snapshots=
 }}
-{JOURNAL_SNAPSHOT} --interval 60 &
+{JOURNAL_SNAPSHOT} --interval 60 2>> {JOURNAL_SNAPSHOT_LOG} &
 snapshots=$!
 trap stop_journal_snapshots EXIT
 trap 'exit 129' HUP
@@ -658,7 +662,7 @@ cp {SKILLS} {LOGS}/skills.txt
 }} > {LOGS}/codeharness.txt 2>&1
 echo "$?" > {LOGS}/exit-code.txt
 stop_journal_snapshots
-{JOURNAL_SNAPSHOT} || true
+{FINAL_JOURNAL_SNAPSHOT} || true
 rm -f {auth}
 exit 0
 """
@@ -667,7 +671,7 @@ exit 0
             await environment.upload_file(self._auth_json(), str(auth))
             owner = getattr(self, "_owner", "0:0")
             await self.exec_as_root(environment, command=f"chown {owner} {auth} && chmod 600 {auth}")
-            await self.exec_as_agent(environment, command=script)
+            await self._exec_trial(environment, script)
         finally:
             await self.exec_as_root(environment, command=f"rm -f {auth}")
 
@@ -714,10 +718,29 @@ export PATH="$HOME/.local/bin:$PATH"
 CODEHARNESS_SANDBOX=container CODEHARNESS_CLAUDE="$(command -v claude)" {command} > {LOGS}/codeharness.txt 2>&1
 echo "$?" > {LOGS}/exit-code.txt
 stop_journal_snapshots
-{JOURNAL_SNAPSHOT} || true
+{FINAL_JOURNAL_SNAPSHOT} || true
 exit 0
 """
-        await self.exec_as_agent(environment, command=script, env=env)
+        await self._exec_trial(environment, script, env=env)
+
+    async def _exec_trial(self, environment, script, env=None):
+        try:
+            await self.exec_as_agent(environment, command=script, env=env)
+        except (asyncio.CancelledError, TimeoutError):
+            # Harbor can cancel the exec before the shell reaches its final copy.
+            # Use a separate exec while the trial container is still available.
+            try:
+                result = await self.exec_as_agent(
+                    environment, command=FINAL_JOURNAL_SNAPSHOT, timeout_sec=150,
+                )
+                if result.return_code != 0:
+                    logging.getLogger(__name__).warning(
+                        "Échec de la sauvegarde finale du journal (code %s, voir %s)",
+                        result.return_code, JOURNAL_SNAPSHOT_LOG,
+                    )
+            except Exception:
+                logging.getLogger(__name__).exception("Impossible de lancer la sauvegarde finale du journal")
+            raise
 
     def _mcp_args(self) -> list[str]:
         """`--mcp` options for the task's MCP servers; refuses what codeharness cannot reach."""

@@ -274,6 +274,84 @@ impl Engine for Recording {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn polling_job_status_reuses_host_replies_including_completed_waits() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &[], Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "poll-job", "HEAD").unwrap();
+    h.set_mode(&mut t, PermissionMode::Full).unwrap();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = Recording(
+        ScriptedEngine::from_cells(&[
+            "job = codeharness.run('while [ ! -f go ]; do sleep 0.05; done; exit 7', timeout=30)",
+            r#"
+from pathlib import Path
+import time
+same_job = codeharness.job(job.id)
+assert same_job.running
+time.sleep(0.3)  # Expire the kernel's cache while the job is still running.
+before = codeharness._next
+for _ in range(12):
+    assert same_job.running
+    assert codeharness.call('rlm.job_status', id=job.id)['status'] == 'running'
+assert 1 <= codeharness._next - before < 8
+assert job.wait(0.05)['status'] == 'running'
+Path('go').touch()
+print(job.wait(10)['exitCode'])
+"#,
+            r#"
+before = codeharness._next
+for _ in range(12):
+    result = same_job.status()
+    assert result['status'] == 'failed'
+    result['status'] = 'running'
+    assert job.wait(5)['exitCode'] == 7
+assert codeharness._next == before
+print('terminal status reused')
+"#,
+        ]),
+        Arc::clone(&results),
+    );
+    h.run_turn(&mut t, "Wait for the job", &mut engine).unwrap();
+    let results = results.lock().unwrap();
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert!(results[0].contains("job.wait(timeout=5)"), "{results:?}");
+    assert!(results[1].contains('7'), "{results:?}");
+    assert!(results[2].contains("terminal status reused"), "{results:?}");
+    assert!(results[1..]
+        .iter()
+        .all(|output| !output.contains("job.wait(timeout=5)")));
+
+    let events = h.journal().task_events(&t.id).unwrap();
+    for method in ["rlm.job_status", "rlm.job_wait"] {
+        let count = |kind| {
+            events
+                .iter()
+                .filter(|e| e.kind == kind && e.payload["method"] == method)
+                .count()
+        };
+        let calls = count("host.call");
+        if method == "rlm.job_wait" {
+            assert_eq!(calls, 2);
+        } else {
+            assert_eq!(calls, 1);
+        }
+        assert_eq!(count("host.result"), calls);
+        let key = format!("host:{method}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "permission.decided" && e.payload["key"] == key)
+                .count(),
+            calls
+        );
+    }
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn codeharness_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
     let Some(_) = python() else { return };
     let directory = tempdir();

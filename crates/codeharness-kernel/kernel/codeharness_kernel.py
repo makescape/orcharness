@@ -216,16 +216,54 @@ def _ends_lines_with_crlf(path):
 
 
 class Host:
-    """`codeharness` in user code: every call is checked and journaled by the harness."""
+    """`codeharness` in user code: the harness checks and journals calls it receives."""
 
     def __init__(self):
         self._next = 0
         self._pending = {}
         self._lock = threading.Lock()
+        self._job_statuses = {}
 
     def call(self, method, **params):
         if method == "rlm.job_wait" and threading.current_thread() is not threading.main_thread():
             raise HostError("wait for background commands on the main thread of the cell")
+        if method in ("rlm.job_status", "rlm.job_wait") and type(params.get("id")) is str:
+            if params.keys() == {"id"}:
+                return self._job_status(method, params)
+            if method == "rlm.job_wait" and params.keys() == {"id", "timeout"}:
+                timeout = params["timeout"]
+                if (timeout is None or (type(timeout) is float and math.isfinite(timeout))
+                        or (type(timeout) is int and timeout.bit_length() <= 64)):
+                    return self._job_status(method, params)
+        return self._call(method, params)
+
+    def _job_status(self, method, params):
+        job_id = params["id"]
+        with self._lock:
+            cached = self._job_statuses.get(job_id)
+        if cached is not None:
+            refreshed, result = cached
+            nonblocking = method == "rlm.job_status" or (
+                params.get("timeout") is not None and params["timeout"] <= 0
+            )
+            if result["status"] != "running" or (nonblocking and time.monotonic() - refreshed < 0.25):
+                # Yield on repeated reads, including waits on jobs that have already ended.
+                time.sleep(0.01)
+                return result.copy()
+
+        result = self._call(method, params)
+        with self._lock:
+            previous = self._job_statuses.pop(job_id, None)
+            # A running reply and a completion can be delivered to different cell threads.
+            if previous is not None and previous[1]["status"] != "running":
+                self._job_statuses[job_id] = previous
+            else:
+                self._job_statuses[job_id] = (time.monotonic(), result.copy())
+            if len(self._job_statuses) > 32:
+                del self._job_statuses[next(iter(self._job_statuses))]
+        return result
+
+    def _call(self, method, params):
         with self._lock:
             self._next += 1
             call_id = self._next

@@ -93,6 +93,7 @@ impl Harness {
         // The kernel may have rewritten a secret file since the last cell.
         self.refresh_secrets(task, Look::Known)?;
         self.collect_rlm_jobs(task)?;
+        let jobs_before = task.rlm.jobs.launch_sequence();
         let job_config = self.jobs_enabled().then(|| task.kernel.config.clone());
         let query = if self.rlm_enabled() {
             super::agents::QueryLaunches::new(task)
@@ -190,7 +191,15 @@ impl Harness {
             cell_images.added(&source);
             self.taint(&task.id, turn, &mut task.taint, source, tool_id)?;
         }
-        for note in cell_images.note().into_iter().chain(jobs_note) {
+        let wait_note = (task.rlm.jobs.launch_sequence() != jobs_before && !task.rlm.job_wait_noticed)
+            .then_some("[codeharness] Utilisez `job.wait()` pour attendre la fin d’une commande, ou `job.wait(timeout=5)` pour limiter l’attente. Le champ `status` indique si elle tourne encore (`running`).");
+        task.rlm.job_wait_noticed |= wait_note.is_some();
+        for note in cell_images
+            .note()
+            .into_iter()
+            .chain(jobs_note)
+            .chain(wait_note.map(str::to_owned))
+        {
             let stdout = output["stdout"].as_str().unwrap_or_default();
             let separator = if stdout.is_empty() || stdout.ends_with('\n') {
                 ""

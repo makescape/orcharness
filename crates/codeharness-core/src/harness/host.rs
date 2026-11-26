@@ -1,6 +1,6 @@
 //! Host calls of a running cell (`codeharness.write_file`, `codeharness.info`,
-//! `codeharness.grep`, `codeharness.skill`, `codeharness.show`): each one journaled, authorized, executed by
-//! the harness, and its result journaled (in summary when it is file content).
+//! `codeharness.grep`, `codeharness.skill`, `codeharness.show`): journaled, authorized and executed by
+//! the harness. Unchanged job status replies reuse the previously authorized and journaled result.
 use super::authorize::journal_preview;
 use super::fs::write_beneath;
 use super::images::{show_params_summary, without_image_data, CellImages, ImageBudget};
@@ -589,6 +589,16 @@ impl TurnHandler<'_> {
         // file the cell wrote is masked from the call and its card, and the
         // value `codeharness.write_file` writes is known before the call is journaled.
         self.look();
+        if method == "rlm.job_status" && self.job_config.is_some() && self.failure.is_none() {
+            if let Some(status) = self
+                .rlm
+                .jobs
+                .reported_status(self.turn, params)
+                .filter(|status| self.secrets.values().find_in_value(status).is_empty())
+            {
+                return Ok(status);
+            }
+        }
         if method == "fs.write" {
             let field = |name: &str| params.get(name).and_then(Value::as_str);
             if let (Some(path), Some(text)) = (field("path"), field("text")) {
@@ -798,6 +808,9 @@ impl TurnHandler<'_> {
         };
         if !recorded {
             return Err("journal unavailable: result not recorded".into());
+        }
+        if method == "rlm.job_status" && result.is_ok() {
+            self.rlm.jobs.mark_status_reported(self.turn, params);
         }
         result.map(|reply| reply.value)
     }
