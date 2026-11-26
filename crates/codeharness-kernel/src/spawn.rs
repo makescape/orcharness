@@ -316,7 +316,6 @@ impl Kernel {
                 command
                     .env("HOME", &config.scratch_dir)
                     .env("TMPDIR", &config.scratch_dir);
-                codeharness_platform::xcrun::seed_cache(&config.scratch_dir);
             }
         } else {
             command
@@ -327,9 +326,6 @@ impl Kernel {
                 )
                 .env("HOME", &config.scratch_dir)
                 .env("TMPDIR", &config.scratch_dir);
-            // Its TMPDIR is the scratch folder: `git` in a cell or a job finds the tools `xcrun`
-            // already knows instead of looking them up again (`codeharness_platform::xcrun`).
-            codeharness_platform::xcrun::seed_cache(&config.scratch_dir);
             // What a Windows process cannot start without.
             #[cfg(windows)]
             for name in ["SystemRoot", "windir", "ComSpec", "PATHEXT"] {
