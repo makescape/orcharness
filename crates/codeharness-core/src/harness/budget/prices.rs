@@ -27,8 +27,10 @@ pub struct Price {
 /// which the costs Claude Code journaled confirm for Opus 5.5 in `BENCH.md`),
 /// OpenAI through LiteLLM as Harbor counts Codex (`BENCH.md`, Terminal-Bench);
 /// gpt-6.2-sol and gpt-6.2-astra from OpenAI's API pricing page and model pages,
-/// read 2026-11-26 (standard tier). Astra's long-context rate (input over 272K
-/// tokens per request) is not modelled: a request that large is priced too low.
+/// read 2026-11-26 (standard tier). Not modelled for either: the long-context rate of
+/// a request over 272K input tokens (input and cache doubled, output 1.5×), so such a
+/// request is priced too low and a dollar budget crossed later than it should; and
+/// their cache writes (30 min and 12 h), whose tokens leave the cost unknown.
 /// Claude Haiku 5.5 is left out: its price depends on the size of each prompt,
 /// which a turn's total does not tell. Fast tiers are left out too.
 const PRICES: &[(&str, Price)] = &[
