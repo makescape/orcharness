@@ -449,15 +449,17 @@ impl HarnessHost {
         let dir = self.ready_ref()?.data_dir.clone();
         let mut relays = read(&dir)?;
         let before = relays.clone();
-        for task in signaled {
-            relays.entry(task).or_default();
+        for task in &signaled {
+            relays.entry(task.clone()).or_default();
         }
         if relays != before {
             write(&dir, &relays)?;
         }
         let mut changed = false;
         for (task, pending) in relays.clone() {
-            if pending.due_ms.is_some_and(|due| now_ms < due) {
+            // A signaled task is looked at even while it waits: its turn just failed, maybe
+            // refused again (`relay_step` tells a new refusal from the one it waits for).
+            if pending.due_ms.is_some_and(|due| now_ms < due) && !signaled.contains(&task) {
                 continue;
             }
             let step = self

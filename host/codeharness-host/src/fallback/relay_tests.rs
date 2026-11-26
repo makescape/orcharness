@@ -212,11 +212,31 @@ fn with_no_relay_the_task_waits_until_the_reset_and_a_turn_taken_meanwhile_ends_
     tick(&host, &["t-3"], NOW + 120_000, &seen);
     assert_eq!(decisions(&host, "t-3").len(), 1);
     assert_eq!(relays(&dir)["t-3"], pending);
-    // The user took a turn meanwhile: the wait is over without a resume.
+    // Refused again meanwhile (a turn sent by the user): looked at afresh at once.
     append(&host, "t-3", Some(3), "turn.started", json!({}));
+    append(
+        &host,
+        "t-3",
+        Some(3),
+        "turn.failed",
+        json!({ "error": "refusé", "refusal": quota().payload() }),
+    );
+    tick(&host, &["t-3"], NOW + 180_000, &seen);
+    let journaled = decisions(&host, "t-3");
+    assert_eq!(journaled.len(), 2, "{journaled:?}");
+    assert_ne!(
+        journaled[1]["cause"]["failedSeq"],
+        journaled[0]["cause"]["failedSeq"]
+    );
+    assert_eq!(
+        relays(&dir)["t-3"].failed_seq,
+        journaled[1]["cause"]["failedSeq"].as_i64().unwrap()
+    );
+    // The user took a turn meanwhile: the wait is over without a resume.
+    append(&host, "t-3", Some(4), "turn.started", json!({}));
     tick(&host, &[], RESET + relay::RESET_GRACE_MS, &seen);
     assert!(relays(&dir).is_empty());
-    assert_eq!(decisions(&host, "t-3").len(), 1);
+    assert_eq!(decisions(&host, "t-3").len(), 2);
 }
 
 #[test]
