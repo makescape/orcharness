@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -41,26 +41,31 @@ test('a refused frame ends the bridge with an error the host can read', async ()
   expect(result.ms).toBeLessThan(2000)
 })
 
-// With a live session: Claude Code is the engine's fake CLI (stream-json and the control protocol).
+// With a live session: Claude Code is the engine's fake CLI (stream-json and the control protocol), behind a
+// wrapper that records its process id and marks that it started.
 const fake = join(import.meta.dir, '../../crates/codeharness-engine-claude/tests/fake_claude.py')
-function fakeCli(): { cli: string; log: string } {
+type Fake = { cli: string; log: string; pidFile: string; started: string }
+function fakeCli(): Fake {
   const dir = mkdtempSync(join(tmpdir(), 'bridge-lifecycle-'))
-  const cli = join(dir, 'claude')
-  writeFileSync(cli, `#!/bin/sh\nexec python3 -B ${JSON.stringify(fake)} "$@"\n`)
+  const cli = join(dir, 'claude'), pidFile = join(dir, 'pid'), started = join(dir, 'started')
+  writeFileSync(cli, `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\ntouch ${JSON.stringify(started)}\nexec python3 -B ${JSON.stringify(fake)} "$@"\n`)
   chmodSync(cli, 0o755)
-  return { cli, log: join(dir, 'log') }
+  return { cli, log: join(dir, 'log'), pidFile, started }
 }
 
-test('a shutdown ends the bridge as soon as its Claude Code session is closed', async () => {
-  const { cli, log } = fakeCli()
-  const child = Bun.spawn([process.execPath, main, '--codeharness-sdk-cli', cli, '--tools', '', '--no-session-persistence'],
-    { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, FAKE_SIGNED_IN: '1', FAKE_LOG: log } })
-  const send = (value: unknown) => { child.stdin.write(`${JSON.stringify(value)}\n`); child.stdin.flush() }
+/** A bridge on the fake CLI, initialized as the host does: it answers the tools list. `withToolsList` can send
+ * more frames in the same write as that answer. */
+async function bridge(fake: Fake, env: Record<string, string> = {}, withToolsList: unknown[] = []) {
+  const child = Bun.spawn([process.execPath, main, '--codeharness-sdk-cli', fake.cli, '--tools', '', '--no-session-persistence'],
+    { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, FAKE_SIGNED_IN: '1', FAKE_LOG: fake.log, ...env } })
+  const send = (...values: unknown[]) => {
+    child.stdin.write(values.map(value => `${JSON.stringify(value)}\n`).join('')); child.stdin.flush()
+  }
   const timer = setTimeout(() => child.kill('SIGKILL'), 10_000)
   send({ type: 'control_request', request_id: 'h1', request: { subtype: 'initialize' } })
-  let buffer = '', initialized = false
+  let buffer = '', initialized: string | null = null
   const reader = child.stdout.getReader()
-  while (!initialized) {
+  while (initialized === null) {
     const { value, done } = await reader.read()
     if (done) break
     buffer += new TextDecoder().decode(value)
@@ -69,19 +74,52 @@ test('a shutdown ends the bridge as soon as its Claude Code session is closed', 
       const frame = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1)
       if (frame.type === 'control_request' && frame.request.subtype === 'mcp_message') {
         send({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id,
-          response: { mcp_response: { jsonrpc: '2.0', id: frame.request.message.id, result: { tools: [] } } } } })
+          response: { mcp_response: { jsonrpc: '2.0', id: frame.request.message.id, result: { tools: [] } } } } },
+        ...withToolsList)
       } else if (frame.type === 'control_response' && frame.response.request_id === 'h1') {
-        expect(frame.response.error ?? frame.response.subtype).toBe('success')
-        initialized = true
+        initialized = frame.response.error ?? frame.response.subtype
       }
     }
   }
-  expect(initialized).toBe(true)
   reader.releaseLock()
+  return { child, send, initialized, done: () => clearTimeout(timer) }
+}
+
+const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+
+test('a shutdown ends the bridge as soon as its Claude Code session is closed, and Claude Code with it', async () => {
+  const fake = fakeCli()
+  const { child, send, initialized, done } = await bridge(fake)
+  expect(initialized).toBe('success')
+  const pid = Number(readFileSync(fake.pidFile, 'utf8'))
   const started = performance.now()
   send({ type: 'shutdown' })
   const code = await child.exited
-  clearTimeout(timer)
+  done()
   expect(code).toBe(0)
   expect(performance.now() - started).toBeLessThan(1500)
+  expect(alive(pid)).toBe(false)
+}, 15_000)
+
+test('Claude Code ending on its own, even cleanly, ends the bridge with an error the host can read', async () => {
+  const fake = fakeCli()
+  const { child, send, initialized, done } = await bridge(fake, { FAKE_TURN: 'exit' })
+  expect(initialized).toBe('success')
+  send({ type: 'user', message: { role: 'user', content: 'hello' } })
+  const code = await child.exited
+  done()
+  expect(code).toBe(1)
+  expect(await new Response(child.stderr).text()).toContain('SDK bridge:')
+}, 15_000)
+
+test('a shutdown read with the tools list starts no Claude Code', async () => {
+  const fake = fakeCli()
+  const { child, initialized, done } = await bridge(fake, {}, [{ type: 'shutdown' }])
+  const code = await child.exited
+  done()
+  expect(initialized).not.toBe('success')
+  expect(code).toBe(0)
+  // A Claude Code started at the last moment marks it a little later, even past the bridge's exit.
+  await Bun.sleep(500)
+  expect(existsSync(fake.started)).toBe(false)
 }, 15_000)

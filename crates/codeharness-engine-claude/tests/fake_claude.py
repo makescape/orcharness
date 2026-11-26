@@ -15,6 +15,7 @@ FAKE_TURN=hang     turn never completes (timeout test)
 interrupt          like Claude Code: answered with `still_queued`, and a running turn
                    ends at once with an `error_during_execution` result
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
+FAKE_TURN=exit     the process ends cleanly during the turn (code 0, nothing said)
 FAKE_TURN=cut_once the first turn ends on the output-token limit, later ones as `tool`
 FAKE_TURN=cut_always every turn ends on the output-token limit
 FAKE_TURN=refusal  every turn ends on a safeguards refusal
@@ -261,6 +262,9 @@ def run_turn(prompt):
         sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")
         sys.stderr.flush()
         os._exit(3)
+    if mode == "exit":
+        sys.stdout.flush()
+        os._exit(0)
     if mode == "auth":
         assistant([{"type": "text", "text": "Not logged in · Please run /login"}], error="authentication_failed")
         result(is_error=True, text="Not logged in · Please run /login")

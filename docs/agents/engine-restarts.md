@@ -177,3 +177,23 @@ Tests include `two_reasoning_cuts_fail_after_one_continuation`,
 `the_fourth_resumable_reasoning_cut_interrupts_and_the_limit_survives_the_continuation`,
 `a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt` and
 `two_reasoning_cuts_end_the_review_after_one_continuation`.
+
+## Closing the SDK bridge (26/11/2026)
+
+`ClaudeProcess` sends `shutdown` to the bridge and waits up to 2 s (`SHUTDOWN_GRACE`) for it to exit, watching it
+without reaping it (`waitid` with `WNOWAIT`), then always kills its process group: a Claude Code that outlives its
+bridge (one that ignores SIGTERM) is killed with it, and the group id cannot belong to anyone else meanwhile. Before,
+once a session had started, the SDK kept the bridge's event loop alive after `session.close()`: the bridge never
+exited and every task closed 2 s late (2.3 s against 0.25 s natively).
+
+The bridge (`claude-sdk/src/main.ts`) now has one way out, `finish`: once, after stdout and stderr drained (at most
+`FLUSH_MS`), with the status set so far (1 after a fatal frame). It runs as soon as its session's stream ends after
+closing, `EXIT_GRACE_MS` after closing at the latest, and at once without a session or on SIGTERM. A shutdown read
+while `initialize` waits for the tools list starts no Claude Code. A Claude Code that ends on its own, even cleanly,
+is a fatal error the host sees at once instead of at its turn limit. Claude Code's own graceful stop (about 0.5 s) is
+kept: it protects the transcript a resumed session reads. On the host side, an end of stream waits up to 200 ms for the
+last stderr lines (`STDERR_SETTLE`), read by another thread, so the bridge's diagnostic is not lost.
+
+Tests: `claude-sdk/tests/lifecycle.test.ts` (through the fake Claude Code: shutdown with a live session and Claude Code
+gone after it, a clean exit of Claude Code during a turn, a shutdown read with the tools list, the end of input, a
+refused frame) and `shutdown_tests` in `stream.rs` (a bridge that leaves a child ignoring SIGTERM: the child is gone).

@@ -29,6 +29,8 @@ async function mcpRequest(method: string, params = {}) {
 async function initialize() {
   if (session) throw new Error('SDK bridge already initialized')
   const response = z.object({ result: z.object({ tools: z.array(toolDefinition) }) }).parse(await mcpRequest('tools/list'))
+  // A shutdown read with the tools list: no Claude Code to start any more.
+  if (closing) throw new Error('SDK bridge closed')
   const tools = response.result.tools.map(definition => {
     const schema = z.fromJSONSchema(definition.inputSchema)
     if (!(schema instanceof z.ZodObject)) throw new Error(`Object schema required: ${definition.name}`)
@@ -64,8 +66,10 @@ async function initialize() {
   void (async () => {
     try { for await (const event of current) send(event) }
     catch (error) { if (!closing) fatal(error) }
-    // Claude Code is gone: a closing bridge ends now instead of keeping the host waiting.
-    if (closing) process.exit(process.exitCode ?? 0)
+    // Claude Code is gone. Closing, the bridge ends now; otherwise Claude Code stopped on its
+    // own, which the host must learn now rather than at its turn limit.
+    if (closing) finish()
+    else fatal(new Error('Claude Code ended the session'))
   })()
   const initialized = await current.initializationResult()
   if (args.values.has('--effort')) await current.applyFlagSettings({ effortLevel: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).parse(args.values.get('--effort')) })
@@ -97,18 +101,33 @@ async function control(frame: Message) {
   }
   reply(frame.request_id, result)
 }
-// The SDK keeps the event loop alive after its session closed: without an explicit exit, the
-// bridge outlived every `shutdown` and the host waited its whole grace period (2 s per task).
+// The SDK keeps the event loop alive after its session closed, so the bridge ends itself: once
+// Claude Code is gone (its session's stream ends), or EXIT_GRACE_MS after closing. The host then
+// kills the bridge's process group, so a Claude Code that would not stop never outlives it.
 const EXIT_GRACE_MS = 1000
+// What the host has not read yet (a reply, the fatal diagnostic) gets this long to reach it.
+const FLUSH_MS = 500
+let finishing = false
+function drained(stream: NodeJS.WriteStream): Promise<void> {
+  return new Promise(resolve => { stream.write('', () => resolve()) })
+}
+/** The only way out: once, after stdout and stderr drained (bounded), with the status set so far. */
+function finish() {
+  if (finishing) return
+  finishing = true
+  const flushed = Promise.all([drained(process.stdout), drained(process.stderr)])
+  const bound = new Promise(resolve => setTimeout(resolve, FLUSH_MS))
+  void Promise.race([flushed, bound]).then(() => process.exit(process.exitCode ?? 0))
+}
 function close() {
   if (closing) return
   closing = true
   input.close()
   for (const handler of pending.values()) handler.reject(new Error('SDK bridge closed'))
   pending.clear()
-  session?.close()
-  // Ends when the session's stream does (above); no session, or one slow to stop: shortly anyway.
-  setTimeout(() => process.exit(process.exitCode ?? 0), session ? EXIT_GRACE_MS : 20)
+  if (!session) return finish()
+  session.close()
+  setTimeout(finish, EXIT_GRACE_MS)
 }
 function fatal(error: unknown) {
   process.stderr.write(`SDK bridge: ${error instanceof Error ? error.message : String(error)}\n`)
@@ -144,5 +163,5 @@ reader.on('line', line => {
 })
 reader.on('error', fatal)
 reader.on('close', close)
-process.on('SIGTERM', () => { close(); process.exit(0) })
-process.on('SIGINT', () => { close(); process.exit(0) })
+process.on('SIGTERM', () => { close(); finish() })
+process.on('SIGINT', () => { close(); finish() })
