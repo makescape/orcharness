@@ -686,3 +686,37 @@ fn a_module_of_the_worktree_imports_like_python_started_there() {
     assert_eq!(result.status, Outcome::Ok, "{:?}", result.error);
     assert_eq!(result.value.as_deref(), Some("(3, '1')"));
 }
+
+#[test]
+fn running_the_tests_leaves_no_bytecode_in_the_worktree() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness.create_task(&repo, "bytecode", "HEAD").unwrap();
+    // Imported by the kernel itself and by a test run it starts.
+    let outcome = cell(
+        &harness,
+        &mut task,
+        "open('calc.py', 'w').write('def f():\\n    return 1\\n')\n\
+         import calc, subprocess, sys\n\
+         subprocess.run([sys.executable, '-c', 'import calc'], check=True)\n\
+         import os\n\
+         sorted(os.listdir('.'))",
+    );
+    assert!(
+        !outcome["value"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("__pycache__"),
+        "{outcome}"
+    );
+    assert!(!task.worktree.path.join("__pycache__").exists());
+    harness.close_task(task).unwrap();
+}

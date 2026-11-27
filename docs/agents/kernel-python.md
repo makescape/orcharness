@@ -51,6 +51,10 @@ as before). On Windows, in `C:\codeharness\runtime\python-env\…`, interpreter 
 - **`bin`** only keeps interpreters (`python`, `python3`, `python3.N`): pip and package scripts refer to the `.part`
   folder, which the rename removes from their path. A package is run with `python -m`. Since the kernel puts this `bin`
   first on its PATH, `python` and `python3` in a subprocess are the kernel interpreter: this fixes "`python` not found".
+- **Bytecode** (28/11/2026): every kernel sets `PYTHONPYCACHEPREFIX` to `<scratch>/pycache`, so neither the kernel nor
+  the tests it runs write `__pycache__` into the worktree, where it would join the task's diff in a repository without
+  a `.gitignore` for it (seen on the `bug` bench case, which Codex natively leaves clean). Outside the sandbox, a prefix
+  the user's terminal already sets is kept.
 - Measured 08/11/2026 on macOS arm64, Homebrew Python 3.14.9: 22 s, 205 MB, pandas 3.1.1, numpy 2.5.4, matplotlib
   3.11.2, pillow 13.0.0, python-dotenv 1.2.4.
 

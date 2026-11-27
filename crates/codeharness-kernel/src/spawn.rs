@@ -343,6 +343,12 @@ impl Kernel {
                 }
             }
         }
+        // Bytecode of the worktree's modules, from the kernel and the tests it
+        // runs, goes to scratch: in the worktree it would join the task's diff.
+        // A prefix the user's terminal sets is theirs to keep.
+        if config.sandboxed || std::env::var_os("PYTHONPYCACHEPREFIX").is_none() {
+            command.env("PYTHONPYCACHEPREFIX", config.scratch_dir.join("pycache"));
+        }
         command
             .env("LANG", "en_US.UTF-8")
             .current_dir(&config.worktree)
