@@ -10,7 +10,7 @@ use codeharness::claude::engine::ClaudeEngine;
 use codeharness::codex::engine::CodexEngine;
 use codeharness::codex::{Mode, ProgramChoice, CODEX_VERSION};
 use codeharness::engine::{Capabilities, Engine};
-use codeharness::harness::Task;
+use codeharness::harness::{RulesFor, Task};
 use codeharness::sandbox;
 use codeharness::usecase;
 use codeharness::Harness;
@@ -164,7 +164,12 @@ pub fn connect_engine_with(
 ) -> Result<Box<dyn Engine>, String> {
     let task = journal.map(|(_, task)| task);
     let cwd = task.map(|task| task.worktree.path.as_path());
-    let rules = task.and_then(Task::project_context);
+    let rules_for = match kind {
+        EngineKind::OpenCode => RulesFor::Other,
+        _ if kind.is_claude() => RulesFor::Claude,
+        _ => RulesFor::Codex,
+    };
+    let rules = task.and_then(|task| task.project_context(rules_for));
     require_sandbox()?;
     if kind == EngineKind::Cursor {
         return Err("cursor : moteur de sonde seulement (cas frontiere), sans modèle".into());

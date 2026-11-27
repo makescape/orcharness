@@ -430,11 +430,11 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
             None => inherit(&engine),
         };
         return Launch {
+            context: task.agent_context(&task.skills, &engine),
             engine,
             choice,
             inherited,
             notes: AGENT_NOTE.to_owned(),
-            context: task.agent_context(&task.skills),
             skills: task.skills.clone(),
             profile: None,
         };
@@ -471,7 +471,7 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
         choice,
         inherited,
         notes,
-        context: task.agent_context(&skills),
+        context: task.agent_context(&skills, &agent.runs_on.engine),
         skills,
         profile: Some(profile),
     }

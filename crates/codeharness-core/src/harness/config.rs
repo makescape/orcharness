@@ -122,6 +122,9 @@ pub struct HarnessConfig {
     /// The user's rules file, read for every task besides the project's
     /// (`user_rules_path`); `None` reads only the project's, as the CLI and the bench do.
     pub user_rules: Option<PathBuf>,
+    /// The user's files Claude Code and Codex read natively, each given to its own engine
+    /// only ([`super::native_user_rules`]); empty, as for the CLI and the bench, reads none.
+    pub native_user_rules: Vec<super::NativeUserRules>,
     /// The user's skills folder, for every task besides the project's trusted skills
     /// (`user_skills_path`); `None` loads only the project's, as the CLI and the bench do.
     pub user_skills: Option<PathBuf>,
@@ -212,6 +215,7 @@ impl HarnessConfig {
             declared_mcp: false,
             mcp_variables: super::McpVariables::default(),
             user_rules: None,
+            native_user_rules: Vec::new(),
             user_skills: None,
             user_agents: None,
             budget: super::Budget::default(),

@@ -295,8 +295,8 @@ impl Task {
         self.worker_project.is_some()
     }
 
-    /// The project rules, for the instructions of an engine in codeharness mode: every
-    /// engine gets this same block ([`crate::engine::compose_instructions`]).
+    /// The project rules, for the instructions of an engine in codeharness mode: each
+    /// engine gets its block ([`Rules::block`], [`crate::engine::compose_instructions`]).
     pub fn rules(&self) -> &Rules {
         &self.rules
     }
@@ -329,9 +329,10 @@ impl Task {
 
     /// What codeharness adds of the task to the instructions of an engine in codeharness mode: what
     /// holds the kernel in the task's mode (DEV-ESC-101), the kernel's Python, the rules,
-    /// the list of skills, then the declared agents. Every engine gets this same text
-    /// ([`crate::engine::compose_instructions`]); `None` without any.
-    pub fn project_context(&self) -> Option<String> {
+    /// the list of skills, then the declared agents. Every engine gets this text, with
+    /// the rules it reads natively ([`rules::RulesFor`], [`crate::engine::compose_instructions`]);
+    /// `None` without any.
+    pub fn project_context(&self, engine: rules::RulesFor) -> Option<String> {
         let agents = self.declared_agents.block();
         let kernel = Confinement::current().map(|c| self.mode.kernel_note(c));
         let python = self.python_note.as_deref();
@@ -353,7 +354,7 @@ impl Task {
                 .as_ref()
                 .filter(|_| self.system_ready)
                 .and_then(BoundSystem::rules),
-            self.rules.block(),
+            self.rules.block(engine),
             self.skills.block(),
             agents,
         ])
@@ -385,10 +386,12 @@ impl Task {
 
     /// The same for a sub-agent, which cannot delegate and runs the same Python in a
     /// read-only kernel whatever the task's mode: the rules and `skills`, those it may load.
-    pub(super) fn agent_context(&self, skills: &Skills) -> Option<String> {
+    /// `engine` is the sub-agent's.
+    pub(super) fn agent_context(&self, skills: &Skills, engine: &str) -> Option<String> {
         let kernel = Confinement::current().map(|c| PermissionMode::Plan.kernel_note(c));
         let python = self.python_note.as_deref();
-        Self::context(&[kernel, python, self.rules.block(), skills.block()])
+        let rules = self.rules.block(rules::RulesFor::of(engine));
+        Self::context(&[kernel, python, rules, skills.block()])
     }
 
     fn context(parts: &[Option<&str>]) -> Option<String> {
@@ -649,7 +652,7 @@ impl Harness {
         dir: &Path,
         task_id: &str,
         python: KernelPython,
-        user: Option<UserRules>,
+        user: Vec<UserRules>,
         start: Start,
     ) -> Result<Task, HarnessError> {
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
@@ -762,7 +765,7 @@ impl Harness {
             system,
         }: Start,
         // The folder of the session under the task's, and the user's rules read before.
-        (dir, user): (&str, Option<UserRules>),
+        (dir, user): (&str, Vec<UserRules>),
     ) -> Result<Task, HarnessError> {
         let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         if system.is_some() && sandbox::host_reason().is_some() {
@@ -774,7 +777,7 @@ impl Harness {
             worker["system"] = json!(system.binding);
             worker["systemMaxMode"] = json!(mode);
         }
-        let rules = Rules::read(&worktree.path, dir, user.as_ref());
+        let rules = Rules::read(&worktree.path, dir, &user);
         // A worktree task: the git dir no session in place may reach (`check_folder`).
         let in_place = worktree.repo == worktree.path;
         let common_dir = (git_dir.is_none() && !in_place)

@@ -107,7 +107,8 @@ impl Harness {
             self.refresh_mcp(task)?;
         }
         // Before the message it applies to, like a change of mode.
-        self.refresh_rules(task, engine.takes_rules())?;
+        let rules_for = super::RulesFor::of(engine.id());
+        self.refresh_rules(task, engine.takes_rules(), rules_for)?;
         self.refresh_skills(task, engine.takes_rules())?;
         self.refresh_agents(task, engine.takes_rules())?;
         // The kernel may have written a secret file since: found before the turn's first cell.

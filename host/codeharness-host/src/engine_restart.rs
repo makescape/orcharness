@@ -100,7 +100,9 @@ impl Launch {
         {
             return Err("Une mission interprojet exige un moteur isolé.".into());
         }
-        let mut context = task.project_context();
+        // Each engine with the rules it reads natively (its user file, its project file).
+        let rules_for = codeharness_core::harness::RulesFor::of(self.engine.id());
+        let mut context = task.project_context(rules_for);
         if self.workers
             && self.flags.on(codeharness_core::flags::Flag::Schedules)
             && self

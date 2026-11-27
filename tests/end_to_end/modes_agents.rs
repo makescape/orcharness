@@ -49,7 +49,9 @@ fn only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks() 
             .unwrap();
         assert_eq!(cell(&harness, &mut task, &code)["value"], expected, "{id}");
         // DEV-ESC-101: the engine is told what the cell just met, first in the task's context.
-        let context = task.project_context().unwrap();
+        let context = task
+            .project_context(codeharness::harness::RulesFor::Codex)
+            .unwrap();
         assert!(context.starts_with(told), "{id}: {context}");
         let events = harness.journal().task_events(id).unwrap();
         let created = events.iter().find(|e| e.kind == "task.created").unwrap();

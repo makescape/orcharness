@@ -149,7 +149,7 @@ fn explicit_messages_reach_chat_while_provider_text_and_stdout_stay_out_of_bubbl
         .create_task(&repo, "explicit-messages", "HEAD")
         .unwrap();
     assert!(task
-        .project_context()
+        .project_context(codeharness::harness::RulesFor::Codex)
         .unwrap()
         .contains("codeharness.say(text, final=True)"));
     let mut engine = ScriptedEngine::new(vec![

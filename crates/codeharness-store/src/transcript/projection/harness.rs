@@ -395,15 +395,18 @@ pub(super) fn engine_change(p: &Value) -> String {
 
 /// `project rules: (user), AGENTS.md, app/CLAUDE.md`, `project rules: none`, and
 /// ` (cut at 32768 bytes)` when the model did not get them whole. `(user)` is the
-/// user's own file, whose path says nothing of the project.
+/// user's own file, whose path says nothing of the project; `(user, Claude)` and
+/// `(user, Codex)` the one that agent reads natively, for that engine only.
 pub(super) fn rules(p: &Value) -> String {
     let files: Vec<&str> = p["files"]
         .as_array()
         .map(|files| {
             files
                 .iter()
-                .filter_map(|f| match f["origin"].as_str() {
-                    Some("user") => Some("(user)"),
+                .filter_map(|f| match (f["origin"].as_str(), f["for"].as_str()) {
+                    (Some("user"), Some("claude")) => Some("(user, Claude)"),
+                    (Some("user"), Some("codex")) => Some("(user, Codex)"),
+                    (Some("user"), _) => Some("(user)"),
                     _ => f["path"].as_str(),
                 })
                 .collect()
@@ -572,9 +575,11 @@ mod tests {
         assert_eq!(
             rules(&json!({ "files": [
                 { "path": "/home/k/.config/codeharness/AGENTS.md", "origin": "user" },
+                { "path": "/home/k/.claude/CLAUDE.md", "origin": "user", "for": "claude" },
+                { "path": "/home/k/.codex/AGENTS.md", "origin": "user", "for": "codex" },
                 { "path": "AGENTS.md", "origin": "project" }, { "path": "app/CLAUDE.md" },
             ] })),
-            "project rules: (user), AGENTS.md, app/CLAUDE.md"
+            "project rules: (user), (user, Claude), (user, Codex), AGENTS.md, app/CLAUDE.md"
         );
         assert_eq!(rules(&json!({ "files": [] })), "project rules: none");
         assert_eq!(

@@ -169,8 +169,10 @@ impl HarnessHost {
         let mut config = HarnessConfig::new(&data_dir);
         config.flags = flags.clone();
         configure_web(&mut config);
-        // The user's rules of this machine, besides each project's.
+        // The user's rules of this machine, besides each project's: codeharness's for
+        // every engine, and the file each agent reads natively for that engine.
         config.user_rules = codeharness_core::harness::user_rules_path();
+        config.native_user_rules = codeharness_core::harness::native_user_rules();
         // MCP servers of `mcp.json` in the data directory and of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
         config.user_skills = codeharness_core::harness::user_skills_path();

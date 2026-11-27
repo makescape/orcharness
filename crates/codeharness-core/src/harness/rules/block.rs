@@ -11,7 +11,8 @@ use std::path::Path;
 pub const RULES_LIMIT: usize = 32 * 1024;
 /// Read of one file, for its digest; what the model gets is cut at [`RULES_LIMIT`].
 pub(super) const FILE_LIMIT: u64 = 256 * 1024;
-/// In each folder, the first one found; `CLAUDE.md` serves only without `AGENTS.md`.
+/// The rule files of a folder. With both, each engine reads the one it reads
+/// natively: Claude Code `CLAUDE.md`, the others `AGENTS.md`; one alone serves all.
 const NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// `@path` inclusions within inclusions.
 pub(super) const MAX_DEPTH: usize = 4;
@@ -39,6 +40,62 @@ pub enum Origin {
     Project,
 }
 
+/// The engine a block of rules is for: through codeharness, each gets the files it
+/// would read natively ([`Audience`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesFor {
+    Claude,
+    Codex,
+    Other,
+}
+
+impl RulesFor {
+    const ALL: [RulesFor; 3] = [RulesFor::Claude, RulesFor::Codex, RulesFor::Other];
+
+    /// From an engine's id in the registry: `claude`, `codex`, an ACP agent's.
+    pub fn of(engine: &str) -> Self {
+        match engine {
+            "claude" => RulesFor::Claude,
+            "codex" => RulesFor::Codex,
+            _ => RulesFor::Other,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The engines a rule file reaches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Audience {
+    #[default]
+    All,
+    /// A file only Claude Code reads natively: the user's `CLAUDE.md`, or a project
+    /// `CLAUDE.md` beside an `AGENTS.md`.
+    Claude,
+    /// The user's `AGENTS.md` of Codex.
+    Codex,
+    /// A project `AGENTS.md` beside a `CLAUDE.md`.
+    NotClaude,
+}
+
+impl Audience {
+    pub(super) fn reaches(self, engine: RulesFor) -> bool {
+        match self {
+            Audience::All => true,
+            Audience::Claude => engine == RulesFor::Claude,
+            Audience::Codex => engine == RulesFor::Codex,
+            Audience::NotClaude => engine != RulesFor::Claude,
+        }
+    }
+
+    fn is_all(&self) -> bool {
+        *self == Audience::All
+    }
+}
+
 /// One file read, as the journal keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleFile {
@@ -47,6 +104,9 @@ pub struct RuleFile {
     pub origin: Origin,
     pub sha256: String,
     pub bytes: usize,
+    /// Absent: every engine.
+    #[serde(rename = "for", skip_serializing_if = "Audience::is_all")]
+    pub audience: Audience,
 }
 
 /// A file of the folder that is there but was not read: a link, a folder, a read error.
@@ -63,10 +123,11 @@ pub struct Rules {
     pub dir: String,
     pub files: Vec<RuleFile>,
     pub skipped: Vec<Skipped>,
-    /// Text given to the model; `None` without any rule.
-    block: Option<String>,
-    /// Bytes of rule text in the block.
+    /// Text given to each engine ([`RulesFor`]); `None` without any rule for it.
+    blocks: [Option<String>; 3],
+    /// Bytes of rule text in the largest block.
     pub bytes: usize,
+    /// Whether a block was cut.
     pub truncated: bool,
 }
 
@@ -82,6 +143,15 @@ pub struct RulesError {
 pub struct UserRules {
     path: String,
     data: Vec<u8>,
+    audience: Audience,
+}
+
+impl UserRules {
+    /// For the engines of `audience` only: the file an agent reads natively.
+    pub fn for_engines(mut self, audience: Audience) -> Self {
+        self.audience = audience;
+        self
+    }
 }
 
 /// The user's file at `path`, read on the host, links followed: it is the user's.
@@ -105,6 +175,7 @@ pub fn read_user(path: Option<&Path>) -> Result<Option<UserRules>, RulesError> {
     Ok(Some(UserRules {
         path: path.display().to_string(),
         data,
+        audience: Audience::All,
     }))
 }
 
@@ -116,23 +187,25 @@ pub(super) struct Read {
 
 impl Rules {
     /// Reads the rules of the folder `root`, from its root down to `dir`, after the
-    /// user's file (read before, [`read_user`]). A file of the folder that cannot be
+    /// user's files (read before, [`read_user`]). A file of the folder that cannot be
     /// read is left out and listed in `skipped`.
-    pub fn read(root: &Path, dir: &str, user: Option<&UserRules>) -> Self {
-        let mut reads: Vec<Read> = user
-            .map(|user| read_of(user.path.clone(), Origin::User, &user.data))
-            .into_iter()
+    pub fn read(root: &Path, dir: &str, users: &[UserRules]) -> Self {
+        let mut reads: Vec<Read> = users
+            .iter()
+            .map(|user| {
+                let mut read = read_of(user.path.clone(), Origin::User, &user.data);
+                read.file.audience = user.audience;
+                read
+            })
             .collect();
         let mut skipped = Vec::new();
         let mut seen = Vec::new();
         for folder in folders(dir) {
+            let mut found = Vec::new();
             for name in NAMES {
                 let path = join(&folder, name);
                 match read_beneath(root, &path, FILE_LIMIT) {
-                    Ok((data, _)) => {
-                        include(root, path, &data, 0, &mut seen, &mut reads, &mut skipped);
-                        break;
-                    }
+                    Ok((data, _)) => found.push((name, path, data)),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => skipped.push(Skipped {
                         path,
@@ -140,11 +213,54 @@ impl Rules {
                     }),
                 }
             }
+            let both = found.len() == NAMES.len();
+            for (name, path, data) in found {
+                let audience = match (both, name) {
+                    (false, _) => Audience::All,
+                    (true, "CLAUDE.md") => Audience::Claude,
+                    (true, _) => Audience::NotClaude,
+                };
+                let at = (root, audience);
+                include(at, path, &data, 0, &mut seen, &mut reads, &mut skipped);
+            }
         }
         Self::assemble(dir, reads, skipped)
     }
 
     fn assemble(dir: &str, reads: Vec<Read>, skipped: Vec<Skipped>) -> Self {
+        let (mut bytes, mut truncated) = (0, false);
+        let blocks = RulesFor::ALL.map(|engine| {
+            // A file two of its folder's files include comes once.
+            let mut paths = Vec::new();
+            let mine: Vec<&Read> = reads
+                .iter()
+                .filter(|r| r.file.audience.reaches(engine))
+                .filter(|r| {
+                    let new = !paths.contains(&r.file.path);
+                    paths.push(r.file.path.clone());
+                    new
+                })
+                .collect();
+            let (block, size, cut) = Self::block_of(&mine)?;
+            bytes = bytes.max(size);
+            truncated |= cut;
+            Some(block)
+        });
+        Self {
+            dir: dir.to_owned(),
+            blocks,
+            files: reads.into_iter().map(|r| r.file).collect(),
+            skipped,
+            bytes,
+            truncated,
+        }
+    }
+
+    /// The block of `reads`, its bytes of rule text and whether it was cut.
+    fn block_of(reads: &[&Read]) -> Option<(String, usize, bool)> {
+        if reads.is_empty() {
+            return None;
+        }
         let mut block = String::from(HEADER);
         let (mut bytes, mut truncated) = (0, false);
         for (index, read) in reads.iter().enumerate() {
@@ -174,19 +290,12 @@ the rest of {}. Read them with `run_code` if you need them.]\n</rules>",
             }
             block += "\n</rules>";
         }
-        Self {
-            dir: dir.to_owned(),
-            block: (!reads.is_empty()).then_some(block),
-            files: reads.into_iter().map(|r| r.file).collect(),
-            skipped,
-            bytes,
-            truncated,
-        }
+        Some((block, bytes, truncated))
     }
 
-    /// For the engine's instructions; `None` without any rule.
-    pub fn block(&self) -> Option<&str> {
-        self.block.as_deref()
+    /// For the instructions of `engine`; `None` without any rule for it.
+    pub fn block(&self, engine: RulesFor) -> Option<&str> {
+        self.blocks[engine.index()].as_deref()
     }
 
     /// The same files with the same content: the engine has nothing new to learn.
@@ -219,9 +328,9 @@ the rest of {}. Read them with `run_code` if you need them.]\n</rules>",
         })
     }
 
-    /// For the engine, ahead of the next message, once the rules changed.
-    pub fn change_note(&self) -> String {
-        match self.block() {
+    /// For `engine`, ahead of the next message, once the rules changed.
+    pub fn change_note(&self, engine: RulesFor) -> String {
+        match self.block(engine) {
             Some(block) => format!("{CHANGED}\n\n{block}"),
             None => REMOVED.to_owned(),
         }
@@ -240,6 +349,7 @@ pub(super) fn read_of(path: String, origin: Origin, data: &[u8]) -> Read {
             origin,
             sha256,
             bytes: data.len(),
+            audience: Audience::All,
         },
         text,
     }
@@ -285,25 +395,38 @@ mod tests {
     }
 
     #[test]
-    fn agents_md_is_read_down_to_the_session_folder_and_claude_md_only_without_it() {
+    fn each_engine_reads_down_to_the_session_folder_the_file_it_reads_natively() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        assert_eq!(Rules::read(root, "", None).block(), None);
+        assert_eq!(Rules::read(root, "", &[]).block(RulesFor::Codex), None);
         write(root, "AGENTS.md", "Root rule.\n");
-        write(root, "CLAUDE.md", "Never read: AGENTS.md is there.");
+        write(root, "CLAUDE.md", "Claude root rule.");
         write(root, "app/CLAUDE.md", "App rule.");
         write(root, "app/web/AGENTS.md", "Web rule.");
         write(root, "other/AGENTS.md", "Not on the way.");
-        let rules = Rules::read(root, "app/web", None);
+        let rules = Rules::read(root, "app/web", &[]);
         assert_eq!(
             paths(&rules),
-            ["AGENTS.md", "app/CLAUDE.md", "app/web/AGENTS.md"]
+            [
+                "AGENTS.md",
+                "CLAUDE.md",
+                "app/CLAUDE.md",
+                "app/web/AGENTS.md"
+            ]
         );
-        let block = rules.block().unwrap();
+        assert_eq!(rules.journal()["files"][0]["for"], "not_claude");
+        assert_eq!(rules.journal()["files"][1]["for"], "claude");
+        assert!(rules.journal()["files"][2].get("for").is_none());
+        let block = rules.block(RulesFor::Codex).unwrap();
         assert!(block.starts_with("# Project rules"));
         assert!(block.contains("<rules path=\"AGENTS.md\">\nRoot rule.\n</rules>"));
         assert!(block.contains("App rule.") && block.contains("Web rule."));
-        assert!(!block.contains("Never read") && !block.contains("Not on the way"));
+        assert!(!block.contains("Claude root rule") && !block.contains("Not on the way"));
+        assert_eq!(rules.block(RulesFor::Other), Some(block));
+        // Claude Code reads CLAUDE.md where both are; a file alone serves every engine.
+        let claude = rules.block(RulesFor::Claude).unwrap();
+        assert!(claude.contains("Claude root rule.") && !claude.contains("Root rule.\n"));
+        assert!(claude.contains("App rule.") && claude.contains("Web rule."));
         assert!(block.find("Root rule").unwrap() < block.find("Web rule").unwrap());
         assert_eq!(rules.files[0].sha256.len(), 64);
         assert_eq!(rules.files[0].bytes, "Root rule.\n".len());
@@ -320,9 +443,9 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("AGENTS.md")).unwrap();
         write(&root, "CLAUDE.md", "Claude rule. @linked.md");
         std::os::unix::fs::symlink(&outside, root.join("linked.md")).unwrap();
-        let rules = Rules::read(&root, "", None);
+        let rules = Rules::read(&root, "", &[]);
         assert_eq!(paths(&rules), ["CLAUDE.md"]);
-        assert!(!rules.block().unwrap().contains("OUTSIDE"));
+        assert!(!rules.block(RulesFor::Codex).unwrap().contains("OUTSIDE"));
         let skipped: Vec<&str> = rules.skipped.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(skipped, ["AGENTS.md", "linked.md"]);
     }
@@ -334,13 +457,13 @@ mod tests {
         write(&root, "AGENTS.md", "Project rule.");
         let missing = read_user(Some(&user)).unwrap();
         assert!(missing.is_none());
-        assert_eq!(paths(&Rules::read(&root, "", None)), ["AGENTS.md"]);
+        assert_eq!(paths(&Rules::read(&root, "", &[])), ["AGENTS.md"]);
         write(dir.path(), "user/AGENTS.md", "User rule. @AGENTS.md");
-        let user = read_user(Some(&user)).unwrap();
-        let rules = Rules::read(&root, "", user.as_ref());
+        let user: Vec<UserRules> = read_user(Some(&user)).unwrap().into_iter().collect();
+        let rules = Rules::read(&root, "", &user);
         assert_eq!(rules.files[0].origin, Origin::User);
         assert_eq!(rules.files.len(), 2, "no inclusion from the user's file");
-        let block = rules.block().unwrap();
+        let block = rules.block(RulesFor::Codex).unwrap();
         assert!(block.contains(" scope=\"user\">\nUser rule."));
         assert!(block.find("User rule.").unwrap() < block.find("Project rule.").unwrap());
         // A folder in its place cannot be read: an error to act on, not rules left out.
@@ -351,15 +474,56 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_s_own_user_file_reaches_that_engine_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        write(&root, "AGENTS.md", "Project rule.");
+        write(dir.path(), "common/AGENTS.md", "Common rule.");
+        write(dir.path(), "claude/CLAUDE.md", "Claude user rule.");
+        write(dir.path(), "codex/AGENTS.md", "Codex user rule.");
+        let read = |path: &str, audience| {
+            read_user(Some(&dir.path().join(path)))
+                .unwrap()
+                .unwrap()
+                .for_engines(audience)
+        };
+        let users = [
+            read("common/AGENTS.md", Audience::All),
+            read("claude/CLAUDE.md", Audience::Claude),
+            read("codex/AGENTS.md", Audience::Codex),
+        ];
+        let rules = Rules::read(&root, "", &users);
+        let block = |engine| rules.block(engine).unwrap().to_owned();
+        let (claude, codex, other) = (
+            block(RulesFor::Claude),
+            block(RulesFor::Codex),
+            block(RulesFor::Other),
+        );
+        assert!(claude.contains("Claude user rule.") && !claude.contains("Codex user rule."));
+        assert!(codex.contains("Codex user rule.") && !codex.contains("Claude user rule."));
+        assert!(!other.contains("Claude user rule.") && !other.contains("Codex user rule."));
+        for block in [&claude, &codex, &other] {
+            let common = block.find("Common rule.").unwrap();
+            assert!(common < block.find("Project rule.").unwrap());
+        }
+        // Common, then the agent's own, then the project's.
+        assert!(claude.find("Claude user rule.").unwrap() < claude.find("Project rule.").unwrap());
+        assert_eq!(rules.journal()["files"][1]["for"], "claude");
+        assert_eq!(rules.journal()["files"][2]["for"], "codex");
+        assert_eq!(RulesFor::of("claude"), RulesFor::Claude);
+        assert_eq!(RulesFor::of("opencode"), RulesFor::Other);
+    }
+
+    #[test]
     fn the_rules_are_cut_at_the_limit_and_the_model_is_told() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write(root, "AGENTS.md", &"é".repeat(RULES_LIMIT / 2 - 10));
         write(root, "sub/AGENTS.md", &"x".repeat(RULES_LIMIT));
-        let rules = Rules::read(root, "sub", None);
+        let rules = Rules::read(root, "sub", &[]);
         assert!(rules.truncated);
         assert_eq!(rules.bytes, RULES_LIMIT);
-        let block = rules.block().unwrap();
+        let block = rules.block(RulesFor::Codex).unwrap();
         assert!(
             block.contains("cut here, at 32768 bytes in all. Left out: the rest of sub/AGENTS.md.")
         );
@@ -379,16 +543,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write(root, "AGENTS.md", "One.");
-        let before = Rules::read(root, "", None);
+        let before = Rules::read(root, "", &[]);
         assert!(before.same_as(&before.journal()));
         write(root, "AGENTS.md", "Two.");
-        let after = Rules::read(root, "", None);
+        let after = Rules::read(root, "", &[]);
         assert!(!after.same_as(&before.journal()));
-        assert!(after.change_note().contains("Two."));
+        assert!(after.change_note(RulesFor::Codex).contains("Two."));
         std::fs::remove_file(root.join("AGENTS.md")).unwrap();
-        let gone = Rules::read(root, "", None);
+        let gone = Rules::read(root, "", &[]);
         assert!(!gone.same_as(&after.journal()));
-        assert!(gone.change_note().contains("no longer apply"));
+        assert!(gone
+            .change_note(RulesFor::Codex)
+            .contains("no longer apply"));
         // A journal older than the rules: no file known, none read.
         assert!(gone.same_as(&Value::Null));
     }

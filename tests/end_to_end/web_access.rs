@@ -67,7 +67,9 @@ fn web_helpers_follow_the_flag_and_journal_masked_untrusted_results() {
         let mut task = harness
             .create_task_in_folder_with(&folder, "web", PermissionMode::Full, None)
             .unwrap();
-        let context = task.project_context().unwrap_or_default();
+        let context = task
+            .project_context(codeharness::harness::RulesFor::Codex)
+            .unwrap_or_default();
         for helper in ["codeharness.fetch", "codeharness.web_search"] {
             assert_eq!(context.contains(helper), on, "{helper}");
         }
@@ -339,7 +341,7 @@ fn live_web_search_on_opencode_falls_back_to_claude_or_codex() {
     let mut task = harness
         .create_task_in_folder_with(&folder, "opencode-search", PermissionMode::Ask, None)
         .unwrap();
-    acp.rules = task.project_context();
+    acp.rules = task.project_context(codeharness::harness::RulesFor::Codex);
     let mut engine = AcpEngine::connect(acp, Duration::from_secs(120)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     harness

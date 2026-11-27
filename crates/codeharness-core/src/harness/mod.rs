@@ -115,8 +115,8 @@ pub use python::{KernelPython, PythonEnvOutcome, PythonSource};
 pub use rebase::{moves_base, task_base, unresolved_rebase, Bases, Conflicted, Rebased};
 pub use resume::{recap, restart_recap, unfinished_turn, Reopened};
 pub use rules::{
-    read_user, user_rules_path, Origin, RuleFile, Rules, RulesError, Skipped, UserRules,
-    RULES_LIMIT,
+    native_user_rules, read_user, user_rules_path, Audience, NativeUserRules, Origin, RuleFile,
+    Rules, RulesError, RulesFor, Skipped, UserRules, RULES_LIMIT,
 };
 pub use runtime::{
     runtime_session_key, CompletionStatus, ReviewConfig, ReviewTrigger, Reviewer, RuntimeOptions,
