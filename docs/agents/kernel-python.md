@@ -148,9 +148,12 @@ may take a moment." to output when this takes over 5 s (slow disk).
   are excluded. The cache and `fonts.json` (folders searched or containing a font, outside the environment, with their
   modification times) go in the environment's `codeharness-fonts/`, read-only. Failure does not fail preparation
   (`fonts: "failed: …"` in `python.env`): kernels then build their own, as before.
-- **At sandboxed kernel startup** (`spawn.rs`, `fonts::seed`): the cache is copied into `<kernel HOME>/.matplotlib`
-  (full copy then rename), and `MPLCONFIGDIR` points there; never over one the task already has. Nothing new is opened
-  for writing: this is the kernel HOME. A read-only folder would not work: matplotlib needs a writable `MPLCONFIGDIR`,
+- **At sandboxed kernel startup**: the host only names the cache (`spawn.rs`, `fonts::fresh_cache`, in
+  `CODEHARNESS_FONT_CACHE`) and points `MPLCONFIGDIR` at `<kernel HOME>/.matplotlib`; the kernel copies it there itself
+  (`_seed_font_cache`, full copy then rename), never over one the task already has. Until 28/11/2026 the host made that
+  copy, outside the sandbox, into a folder a cell can replace with a link, under a temporary name it could predict: a
+  cell could make the host overwrite any file of the user at the next kernel start. The host now writes nothing there.
+  Nothing new is opened for writing: this is the kernel HOME. A read-only folder would not work: matplotlib needs a writable `MPLCONFIGDIR`,
   otherwise it creates a temporary one with a warning. Copy: 0.2 ms. In Full access, nothing is copied: matplotlib uses
   the user's cache (`~/.matplotlib`), built once and for all.
 - **Invalidation**: if the timestamp of a `fonts.json` folder changes (font added or removed, folder appeared or

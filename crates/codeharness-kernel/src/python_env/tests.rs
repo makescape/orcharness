@@ -373,15 +373,9 @@ fn the_real_lock_installs_from_pypi_and_imports() {
     }
     // DEV-ESC-96: matplotlib's font cache made with it, ready to copy.
     assert_eq!(prepared.fonts, Fonts::Made);
-    let mpl = dir.path().join("home").join(".matplotlib");
-    assert!(fonts::seed(&prepared.env.dir, &mpl).unwrap());
-    let copied: Vec<String> = std::fs::read_dir(&mpl)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        matches!(copied.as_slice(), [name] if name.starts_with("fontlist-v")),
-        "{copied:?}"
-    );
+    let cache = fonts::fresh_cache(&prepared.env.dir).expect("a cache to copy");
+    let name = cache.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("fontlist-v"), "{name}");
+    assert!(cache.is_file());
     remove(&prepared.env.dir).unwrap();
 }

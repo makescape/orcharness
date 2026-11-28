@@ -212,6 +212,67 @@ mod tests {
         assert!(KERNEL_SOURCE.contains("\nMAX_FRAME = 8 * 1024 * 1024\n"));
     }
 
+    /// The kernel, not the host, copies matplotlib's font cache into its own folder:
+    /// whole, never over the task's own, and a planted link is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn the_kernel_copies_the_font_cache_itself_and_keeps_what_is_there() {
+        let python = super::find_python().expect("Python 3 required for kernel regressions");
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(python)
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import os, sys
+
+sys.path.insert(0, sys.argv[1])
+from codeharness_kernel import _seed_font_cache
+
+root = sys.argv[2]
+source = os.path.join(root, 'env', 'fontlist-v1.json')
+os.makedirs(os.path.dirname(source))
+open(source, 'w').write('{"fonts": 1}')
+os.chmod(source, 0o400)
+
+def seed(config):
+    os.environ.update(CODEHARNESS_FONT_CACHE=source, MPLCONFIGDIR=config)
+    _seed_font_cache()
+    assert 'CODEHARNESS_FONT_CACHE' not in os.environ
+
+config = os.path.join(root, 'home', '.matplotlib')
+seed(config)
+copied = os.path.join(config, 'fontlist-v1.json')
+assert open(copied).read() == '{"fonts": 1}' and os.listdir(config) == ['fontlist-v1.json']
+assert os.stat(copied).st_mode & 0o200, 'matplotlib writes it again'
+# The task's own is kept.
+open(copied, 'w').write('{"own": 1}')
+seed(config)
+assert open(copied).read() == '{"own": 1}'
+# A link planted in its place is not written through.
+outside = os.path.join(root, 'outside.json')
+planted = os.path.join(root, 'planted')
+os.makedirs(planted)
+os.symlink(outside, os.path.join(planted, 'fontlist-v1.json'))
+seed(planted)
+assert not os.path.exists(outside)
+# No cache named, or no folder: nothing happens.
+os.environ.pop('MPLCONFIGDIR')
+_seed_font_cache()
+"#,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/kernel"),
+                &dir.path().to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn fetched_web_pages_have_named_fields_and_print_untrusted_text() {

@@ -335,12 +335,17 @@ impl Kernel {
             }
             sandbox::set_home(&mut command, &config.scratch_dir, &config.scratch_dir);
             // Its own HOME: matplotlib would list every font of the machine at
-            // the first figure. A copy that fails only leaves it to do so.
-            if let Some(env) = &config.python_env {
-                let mpl = config.scratch_dir.join(".matplotlib");
-                if python_env::fonts::seed(&env.shared, &mpl).unwrap_or(false) {
-                    command.env("MPLCONFIGDIR", &mpl);
-                }
+            // the first figure. The kernel copies the environment's cache itself,
+            // inside the sandbox: this folder is its own, and a cell can make it a
+            // link the host must never write through.
+            if let Some(cache) = config
+                .python_env
+                .as_ref()
+                .and_then(|env| python_env::fonts::fresh_cache(&env.shared))
+            {
+                command
+                    .env("MPLCONFIGDIR", config.scratch_dir.join(".matplotlib"))
+                    .env("CODEHARNESS_FONT_CACHE", cache);
             }
         }
         // Bytecode of the worktree's modules, from the kernel and the tests it

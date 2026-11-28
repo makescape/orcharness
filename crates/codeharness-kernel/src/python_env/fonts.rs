@@ -4,7 +4,8 @@
 //! "Matplotlib is building the font cache" in the cell's output on a slow disk).
 //! The cache is now made when the environment is prepared, kept in it
 //! (`codeharness-fonts/`), and copied into the task's `MPLCONFIGDIR` when its kernel
-//! starts: nothing new is writable for the kernel.
+//! starts, by the kernel itself: nothing new is writable for it, and the host
+//! writes nothing in a folder a cell controls.
 //!
 //! The cache names the machine's fonts. Each directory it was made from is kept
 //! with its modification time (a font added or removed changes it): a cache
@@ -157,7 +158,7 @@ pub(super) fn add(part: &Path, work: &Path, recipe: &Recipe, timeout: Duration) 
 /// made again, under the installation lock, in place of the old one. `work` is
 /// removed on the way out.
 pub(super) fn keep_fresh(env: &ManagedEnv, recipe: &Recipe, work: &Path) -> Fonts {
-    if !wanted(recipe) || fresh(&env.dir).is_some() {
+    if !wanted(recipe) || fresh_cache(&env.dir).is_some() {
         return Fonts::Unchanged;
     }
     let _ = integrity::remove(work);
@@ -189,8 +190,11 @@ fn replace(env: &Path, staged: &Path) -> std::io::Result<()> {
     replaced.and(locked)
 }
 
-/// The cache of `env` when it still holds: no font directory changed since.
-fn fresh(env: &Path) -> Option<PathBuf> {
+/// The cache of `env` when it still holds: no font directory changed since. A
+/// sandboxed kernel is given its path and copies it into its own `MPLCONFIGDIR`.
+/// The host never does: that folder is the kernel's, a cell can put a link in it,
+/// and a copy made outside the sandbox would follow it anywhere the user can write.
+pub fn fresh_cache(env: &Path) -> Option<PathBuf> {
     let dir = env.join(DIR);
     let state: State = serde_json::from_slice(&std::fs::read(dir.join(STATE)).ok()?).ok()?;
     let unchanged = state
@@ -199,50 +203,6 @@ fn fresh(env: &Path) -> Option<PathBuf> {
         .all(|(path, time)| modified(path) == *time);
     let cache = dir.join(&state.cache);
     (unchanged && cache.is_file()).then_some(cache)
-}
-
-/// When a kernel starts in the sandbox: the environment's cache copied into its
-/// `MPLCONFIGDIR`, unless one is there already (the task's own, made or copied
-/// before). False when there is none to copy: matplotlib makes it, as before.
-pub fn seed(env: &Path, mpl_config: &Path) -> std::io::Result<bool> {
-    let Some(cache) = fresh(env) else {
-        return Ok(false);
-    };
-    let Some(name) = cache.file_name() else {
-        return Ok(false);
-    };
-    let target = mpl_config.join(name);
-    if target.is_file() {
-        return Ok(true);
-    }
-    std::fs::create_dir_all(mpl_config)?;
-    // Whole or not at all: a kernel never reads half a cache.
-    let partial = mpl_config.join(format!(
-        ".{}.{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    std::fs::copy(&cache, &partial)?;
-    // The copy keeps the read-only bit of the environment's file: matplotlib
-    // writes it again when a font it names is gone.
-    writable(&partial)?;
-    std::fs::rename(&partial, &target)?;
-    Ok(true)
-}
-
-#[cfg(unix)]
-fn writable(file: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(windows)]
-fn writable(file: &Path) -> std::io::Result<()> {
-    let mut permissions = std::fs::metadata(file)?.permissions();
-    // On Windows this clears the read-only attribute: no Unix mode is widened.
-    #[allow(clippy::permissions_set_readonly_false)]
-    permissions.set_readonly(false);
-    std::fs::set_permissions(file, permissions)
 }
 
 #[cfg(test)]
@@ -260,31 +220,23 @@ mod tests {
         std::fs::write(dir.join(STATE), serde_json::to_string(&state).unwrap()).unwrap();
     }
 
-    /// Copied when a kernel starts while no font directory changed, never over
-    /// the task's own; not copied once one did (matplotlib makes its own).
+    /// Given to a kernel only while no font directory changed; none once one did
+    /// (matplotlib makes its own), nor without a cache at all.
     #[test]
-    fn the_cache_is_copied_only_while_the_font_directories_are_unchanged() {
+    fn the_cache_is_offered_only_while_the_font_directories_are_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let (env, fonts) = (dir.path().join("env"), dir.path().join("fonts"));
         std::fs::create_dir_all(&fonts).unwrap();
         write_state(&env, &fonts, modified(&fonts));
-        let mpl = dir.path().join("home").join(".matplotlib");
-        assert!(seed(&env, &mpl).unwrap());
-        let copied = mpl.join("fontlist-v1.json");
-        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "{}");
-        assert!(!std::fs::metadata(&copied).unwrap().permissions().readonly());
-        // The task's own is kept.
-        std::fs::write(&copied, "{\"own\": 1}").unwrap();
-        assert!(seed(&env, &mpl).unwrap());
-        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "{\"own\": 1}");
-        assert_eq!(std::fs::read_dir(&mpl).unwrap().count(), 1);
-        // A font directory changed since: nothing copied.
+        assert_eq!(
+            fresh_cache(&env),
+            Some(env.join(DIR).join("fontlist-v1.json"))
+        );
+        // A font directory changed since: nothing to copy.
         write_state(&env, &fonts, Some(1));
-        let other = dir.path().join("other").join(".matplotlib");
-        assert!(!seed(&env, &other).unwrap());
-        assert!(!other.exists());
+        assert_eq!(fresh_cache(&env), None);
         // None at all (an environment without matplotlib).
-        assert!(!seed(&dir.path().join("vide"), &other).unwrap());
+        assert_eq!(fresh_cache(&dir.path().join("vide")), None);
     }
 
     #[test]

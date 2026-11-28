@@ -738,6 +738,38 @@ class _PyplotShow:
         return spec
 
 
+def _seed_font_cache():
+    """matplotlib's font cache of the environment, copied into this kernel's own
+    MPLCONFIGDIR unless one is there already (the task's own, made or copied before).
+
+    The kernel does it, never the host: the folder is this kernel's, a cell can
+    replace it with a link, and only the sandbox bounds where a copy then lands.
+    A copy that fails leaves matplotlib to build its cache, as before."""
+    source = os.environ.pop("CODEHARNESS_FONT_CACHE", None)
+    config = os.environ.get("MPLCONFIGDIR")
+    if not source or not config:
+        return
+    target = os.path.join(config, os.path.basename(source))
+    partial = f"{target}.{os.getpid()}.part"
+    try:
+        if os.path.lexists(target):
+            return
+        with open(source, "rb") as cache:
+            data = cache.read()
+        os.makedirs(config, exist_ok=True)
+        # Whole or not at all: matplotlib never reads half a cache. Owner-writable:
+        # it writes the file again when a font it names is gone.
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.replace(partial, target)
+    except OSError:
+        try:
+            os.unlink(partial)
+        except OSError:
+            pass
+
+
 def _prepare_images(host):
     """codeharness.show for the figures a cell leaves open; no screen for matplotlib."""
     _images["host"] = host
@@ -1061,6 +1093,7 @@ def main():
     # terminal disposition. Set this once: a cell may still change its handler
     # and the harness will kill it if it ignores the interrupt grace period.
     signal.signal(signal.SIGINT, _on_sigint)
+    _seed_font_cache()
     os.chdir(init["worktree"])
     # Like `python3` started in the worktree (or a notebook there): its modules
     # import. Added after the kernel's own imports, so a module of the
