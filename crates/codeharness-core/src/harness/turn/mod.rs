@@ -1,7 +1,7 @@
 //! One turn: budget and place → consigne → engine → tool requests → decisions →
 //! cells → checkpoint. A refusal goes back to the engine and nothing runs; a budget
 //! spent stops the turn after its checkpoint.
-use super::{Harness, HarnessError, Task};
+use super::{Harness, HarnessError, LimitCheckpoint, Task};
 mod completion;
 mod native;
 mod phases;
@@ -17,11 +17,62 @@ use completion::ReviewLoop;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-/// Continuations for other recoverable errors. One Terminal-Bench turn met five stalled API
-/// streams (freight-dispatch-shift, 22/11/2026).
+/// Continuations of the same engine session after a continuable failure that is not a
+/// reasoning cut: a response cut by the output limit after it began its answer (Claude
+/// Code's "exceeded the … output token maximum"), an overloaded API, a stalled stream, a
+/// temporary rate limit or a broken connection. Each sends [`CONTINUE_AFTER_FAILURE`]
+/// (or waits, then sends it, for a temporary refusal) as a new prompt in the session: one
+/// more request that reads the whole context again. Raised from 2 to 4 on 22/11/2026
+/// (commit 94728aa): one Terminal-Bench turn met five stalled API streams
+/// (freight-dispatch-shift). Past it the turn fails with the engine's own error.
 pub(super) const MAX_CONTINUED: u32 = 4;
-/// Reasoning cuts have their own allowance: on Terminal-Bench, repeated cuts produced no cells.
+/// Continuations after a response cut by the output limit while the model was still
+/// reasoning, before any text or tool call (`Engine::output_cut_before_answer`), counted
+/// apart from [`MAX_CONTINUED`]. Claude Code drops that reasoning and codeharness sends none
+/// of it back, so the continuation [`CONTINUE_TASK_AFTER_CUT`] starts the model again from
+/// its context. On Terminal-Bench `photonic-waveguide-routing` (24/11/2026, commit d66e0cb)
+/// every repeated cut came back cut again, about 20 minutes and 128,000 output tokens each,
+/// with no cell run: one continuation, then the turn fails.
 pub(super) const MAX_CONTINUED_AFTER_CUT: u32 = 1;
+/// Calls left in a turn under which each tool result says how many remain
+/// ([`HarnessConfig::max_tool_calls`](super::HarnessConfig::max_tool_calls)): the last five
+/// calls carry the note, the earlier ones nothing. A margin chosen, not measured: meant to
+/// leave room to check the work, give the final answer (in explicit mode `codeharness.say`
+/// takes a call of its own) and redo a failed cell, with nothing showing it suffices. With
+/// the default of 64, a turn of 59 calls or fewer never sees it. The note goes only with a
+/// new tool result: the instructions and earlier messages, and so the provider's prompt
+/// cache, do not change.
+pub(super) const TOOL_CALLS_WARNING: usize = 5;
+
+/// The note for the result of the `call`-th tool call of a turn allowed `max`, or `None`
+/// while [`TOOL_CALLS_WARNING`] calls or more remain after it.
+fn tool_calls_note(call: usize, max: usize, explicit: bool) -> Option<String> {
+    let left = max.checked_sub(call)?;
+    if left >= TOOL_CALLS_WARNING {
+        return None;
+    }
+    let answer = if explicit {
+        "give your final answer with `codeharness.say(text, final=True)`"
+    } else {
+        "give your final answer"
+    };
+    let stop = "A tool call past the limit is not run and stops the turn; the user can then continue it with a new message.";
+    Some(match left {
+        // In explicit mode the answer itself is a call: past the last one it no longer runs.
+        0 if explicit => format!(
+            "[codeharness] That was the last tool call of this turn (limit {max} per turn). Even `codeharness.say` is a tool call: {stop}"
+        ),
+        0 => format!(
+            "[codeharness] That was the last tool call of this turn (limit {max} per turn). Do not call a tool again: {answer} now. {stop}"
+        ),
+        1 => format!(
+            "[codeharness] 1 tool call left in this turn (limit {max} per turn). Use it to {answer}. {stop}"
+        ),
+        left => format!(
+            "[codeharness] {left} tool calls left in this turn (limit {max} per turn). Wrap up: check your work, then {answer}. {stop}"
+        ),
+    })
+}
 /// First wait before a turn refused by a temporary limit or a broken connection is continued,
 /// when the provider gave no delay; doubled at each attempt, never more than
 /// [`MAX_RETRY_WAIT`]. A used-up quota or a spending limit is never retried here.
@@ -178,7 +229,7 @@ impl Harness {
                 self.finish_mail_turn(task, &mail)?;
                 Ok(summary)
             }
-            Err(error) => {
+            Err(mut error) => {
                 self.discard_staged_rlm_state(task);
                 if accepted {
                     self.settle_stopped_usage(task, engine, &error.to_string(), "main")?;
@@ -199,8 +250,12 @@ impl Harness {
                                     "checkpoint.created",
                                     serde_json::to_value(checkpoint).unwrap_or(Value::Null),
                                 );
+                                error = error.with_limit_checkpoint(LimitCheckpoint::Created {
+                                    jobs_running: false,
+                                });
                             }
                             Err(checkpoint_error) => {
+                                error = error.with_limit_checkpoint(LimitCheckpoint::Failed);
                                 let _ = self.record(
                                     &task.id,
                                     Some(turn),
@@ -210,6 +265,7 @@ impl Harness {
                             }
                         }
                     } else {
+                        error = error.with_limit_checkpoint(LimitCheckpoint::Unconfirmed);
                         let _ = self.record(
                             &task.id,
                             Some(turn),
@@ -607,14 +663,22 @@ impl Harness {
                     }
                     tool_calls += 1;
                     if tool_calls > self.config.max_tool_calls {
-                        return Err(HarnessError::StepLimit(self.config.max_tool_calls));
+                        // Returned, not `stopped`: the engine's own tools may still run, so the
+                        // checkpoint waits until it confirms they stopped (`run_admitted_turn`).
+                        return Err(HarnessError::StepLimit(
+                            self.config.max_tool_calls,
+                            LimitCheckpoint::Pending,
+                        ));
                     }
                     last =
                         Some(self.native_permission(task, id, name, input, exit, &mut denied)?);
                 }
                 EngineStep::ToolPermission { id, name, input } => {
                     if tool_calls >= self.config.max_tool_calls {
-                        stopped = Some(HarnessError::StepLimit(self.config.max_tool_calls));
+                        stopped = Some(HarnessError::StepLimit(
+                            self.config.max_tool_calls,
+                            LimitCheckpoint::Pending,
+                        ));
                         continue;
                     }
                     match self.tool_permission(task, id, name, input, &mut denied) {
@@ -644,19 +708,36 @@ impl Harness {
                          unless a smaller step is refused too."
                     ));
                     if tool_calls > self.config.max_tool_calls {
-                        stopped = Some(HarnessError::StepLimit(self.config.max_tool_calls));
+                        stopped = Some(HarnessError::StepLimit(
+                            self.config.max_tool_calls,
+                            LimitCheckpoint::Pending,
+                        ));
                     }
                 }
                 EngineStep::UseTool { id, name, input } => {
                     tool_calls += 1;
                     if tool_calls > self.config.max_tool_calls {
-                        return Err(HarnessError::StepLimit(self.config.max_tool_calls));
+                        // Not run. The turn ends like any other stop, after the checkpoint of
+                        // what the earlier calls wrote; the engine's stop drops this call.
+                        stopped = Some(HarnessError::StepLimit(
+                            self.config.max_tool_calls,
+                            LimitCheckpoint::Pending,
+                        ));
+                        continue;
                     }
                     let mode = task.mode;
-                    let (result, stop) =
+                    let (mut result, stop) =
                         self.turn_tool(task, id, name, input, explicit.as_mut(), Some(engine))?;
                     if task.mode != mode {
                         engine.set_mode(task.mode)?;
+                    }
+                    if let (ToolResult::Completed { output, .. }, Some(note)) = (
+                        &mut result,
+                        tool_calls_note(tool_calls, self.config.max_tool_calls, explicit.is_some()),
+                    ) {
+                        if let Some(output) = output.as_object_mut() {
+                            output.insert("turnLimit".into(), json!(note));
+                        }
                     }
                     stopped = stop.or(stopped);
                     match &result {
@@ -725,5 +806,39 @@ fn wait_unless_stopped(task: &Task, wait: std::time::Duration) -> Result<(), Har
             return Ok(());
         }
         std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{tool_calls_note, TOOL_CALLS_WARNING};
+
+    #[test]
+    fn only_the_last_calls_of_a_turn_carry_the_note() {
+        let noted: Vec<usize> = (1..=64)
+            .filter(|call| tool_calls_note(*call, 64, false).is_some())
+            .collect();
+        assert_eq!(
+            noted,
+            (64 - TOOL_CALLS_WARNING + 1..=64).collect::<Vec<_>>()
+        );
+        assert!(tool_calls_note(60, 64, false)
+            .unwrap()
+            .contains("4 tool calls left in this turn (limit 64 per turn)"));
+        assert!(tool_calls_note(64, 64, false)
+            .unwrap()
+            .contains("That was the last tool call"));
+        // In explicit mode the final answer is a call of its own.
+        assert!(tool_calls_note(63, 64, true)
+            .unwrap()
+            .contains("Use it to give your final answer with `codeharness.say(text, final=True)`"));
+        assert!(tool_calls_note(64, 64, true)
+            .unwrap()
+            .contains("Even `codeharness.say` is a tool call"));
+        // A limit below the threshold: every call says it; none past the limit.
+        assert!(tool_calls_note(1, 2, false)
+            .unwrap()
+            .contains("1 tool call left"));
+        assert!(tool_calls_note(3, 2, false).is_none());
     }
 }

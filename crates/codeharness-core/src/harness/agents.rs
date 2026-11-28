@@ -29,7 +29,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Cells of one sub-agent, as a bound on what a run away model can spend.
+/// Cells of one sub-agent, as a bound on what a run away model can spend. No reason is
+/// written for 60: it came with the extraction of this repository (commit 9e2372e,
+/// 11/11/2026), unmeasured, a little under the main turn's 64
+/// ([`super::HarnessConfig::max_tool_calls`]). Past it each call is refused with a request
+/// for the report, so the sub-agent can still answer, unlike the main turn, which stops.
 const MAX_CELLS: usize = 60;
 /// Calls refused after [`MAX_CELLS`] before the sub-agent is stopped (DEV-ESC-117): a
 /// model that keeps calling would otherwise hold `delegate` and spend without end.

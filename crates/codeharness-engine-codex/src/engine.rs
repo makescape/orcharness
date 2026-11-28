@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 pub const TOOL_NAME: &str = "run_code";
 
 pub use codeharness_core::engine::{
-    render_result, Capabilities, INSTRUCTIONS, NATIVE_INSTRUCTIONS, TOOL_DESCRIPTION,
+    render_result, turn_limit_note, Capabilities, INSTRUCTIONS, NATIVE_INSTRUCTIONS,
+    TOOL_DESCRIPTION,
 };
 
 pub fn tool_spec(capabilities: Capabilities) -> Value {
@@ -782,6 +783,13 @@ fn tool_response(result: &ToolResult) -> Value {
             .as_array_mut()
             .expect("built above")
             .push(json!({ "type": "inputImage", "imageUrl": image.data_url() }));
+    }
+    // The harness's turn-limit note, an item apart from what the cell printed.
+    if let Some(note) = turn_limit_note(result) {
+        response["contentItems"]
+            .as_array_mut()
+            .expect("built above")
+            .push(json!({ "type": "inputText", "text": note }));
     }
     response
 }

@@ -2,18 +2,22 @@
 use super::TOOL_NAME;
 use crate::stream::{ClaudeProcess, StreamError};
 use crate::MCP_SERVER;
-use codeharness_core::engine::{render_result, Capabilities, ToolResult};
+use codeharness_core::engine::{render_result, turn_limit_note, Capabilities, ToolResult};
 use serde_json::{json, Value};
 
 /// `CallToolResult` of `run_code`: its text, then each image it showed as an
 /// MCP `ImageContent` (`type`, base64 `data`, `mimeType`), which Claude Code
-/// hands the model as an image block.
+/// hands the model as an image block, then the harness's turn-limit note as a text
+/// block of its own, apart from what the cell printed.
 pub fn tool_result(result: &ToolResult) -> Value {
     let (success, text) = render_result(result);
     let mut content = vec![json!({ "type": "text", "text": text })];
     for image in result.images() {
         content
             .push(json!({ "type": "image", "data": image.base64(), "mimeType": image.mime_type }));
+    }
+    if let Some(note) = turn_limit_note(result) {
+        content.push(json!({ "type": "text", "text": note }));
     }
     json!({ "content": content, "isError": !success })
 }

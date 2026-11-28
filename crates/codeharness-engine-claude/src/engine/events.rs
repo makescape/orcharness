@@ -8,6 +8,10 @@ use crate::Mode;
 use codeharness_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
 use serde_json::{json, Value};
 
+/// Cuts of one turn left to Claude Code's own thinking resumption (`resumable: true`),
+/// including across follow-up prompts; past them codeharness interrupts, as for a cut without
+/// the signal. Set with commit d66e0cb (24/11/2026) without a measurement: the server flag
+/// behind the signal was off on both of the owner's accounts, so no real resumption was seen.
 const MAX_THINKING_RESUMPTIONS: u8 = 3;
 
 pub(super) fn foreground_progress(message: &Value) -> bool {

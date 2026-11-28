@@ -28,6 +28,11 @@ FAKE_TURN=reasoning_cut_always every prompt is cut while reasoning
 FAKE_TURN=reasoning_resumable one resumable cut, followed by a resumed tool call in the same prompt
 FAKE_TURN=reasoning_resumable_limit four resumable cuts in one prompt, then one on each follow-up prompt
 FAKE_CUT_FOLLOWUP=text answer the continuation with text instead of a cell
+FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (default 1; code FAKE_CODE, else a print), the text
+                   of each answer's content blocks logged, then a reply
+FAKE_TURN=cut_tool  the first FAKE_CUTS prompts (default 1) stream a response cut by the output limit
+                   while it writes a run_code call's arguments, and fail as Claude Code reports it;
+                   later prompts as `tool`; counted in `<FAKE_LOG>.cuts`, across processes
 FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests during interruption
 FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
 FAKE_TURN=stall_success / stall_auth a natural result arrives before the interrupt receipt
@@ -240,6 +245,42 @@ def run_turn(prompt):
     if mode == "ping_once":
         assistant([{"type": "text", "text": "Answer after the pings."}])
         result()
+        return
+    if mode == "tools":
+        calls = int(os.environ.get("FAKE_CALLS", "1"))
+        for n in range(1, calls + 1):
+            tool_id = f"tu-{requests[0] + 1}-{n}"
+            code = {"code": os.environ.get("FAKE_CODE", f"print('call {n}')")}
+            assistant([{"type": "tool_use", "id": tool_id, "name": "mcp__kernel__run_code", "input": code}],
+                      api=request(0, 0))
+            answer = mcp({"jsonrpc": "2.0", "id": 100 + n, "method": "tools/call", "params": {
+                "name": "run_code", "arguments": code, "_meta": {"claudecode/toolUseId": tool_id}}})
+            log({"tool_answers": [block.get("text") for block in answer["response"]["mcp_response"]["result"]["content"]]})
+        assistant([{"type": "text", "text": f"{calls} appels faits."}], api=request(0, 0))
+        result()
+        return
+    cuts_file = LOG + ".cuts"
+    cuts_made = int(open(cuts_file).read()) if os.path.exists(cuts_file) else 0
+    if mode == "cut_tool" and cuts_made < int(os.environ.get("FAKE_CUTS", "1")):
+        with open(cuts_file, "w") as f:
+            f.write(str(cuts_made + 1))
+        api = {**request(0, 0), "model": "claude-opus-5-5"}
+
+        def event(e):
+            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+                  "uuid": str(uuid.uuid4())})
+
+        event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+        event({"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "tu-cut", "name": "mcp__kernel__run_code", "input": {}}})
+        event({"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": "{\"code\": \"open('big.txt', 'w').write('"}})
+        event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
+        event({"type": "message_stop"})
+        text = ("API Error: Claude's response exceeded the 128000 output token maximum. To configure this "
+                "behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.")
+        assistant([{"type": "text", "text": text}], error="unknown")
+        result(is_error=True, text=text)
         return
     if mode == "cut_always" or (mode == "cut_once" and not cut_done):
         cut_done = True

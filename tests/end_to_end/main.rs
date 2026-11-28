@@ -36,6 +36,7 @@ mod support;
 #[cfg(feature = "orchestration")]
 mod systems;
 mod taint;
+mod tool_call_limit;
 mod web_access;
 #[cfg(feature = "orchestration")]
 mod worker_projects;

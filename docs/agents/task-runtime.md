@@ -217,6 +217,106 @@ above 80%: a conservative bound, especially after reset. Without a provider meas
 unmeasured in the journal. Exact preflight counting with a provider tokenizer, mid-turn compaction and chunked compaction
 remain to be completed before general activation.
 
+## Turn limits
+
+These limits belong to every turn (`harness/turn/mod.rs`), with or without the experimental loop. The turn-limit note
+below was added on 28/11/2026 at the owner's request; it is not part of the frozen loop.
+
+**Tool calls per turn.** `HarnessConfig::max_tool_calls`, 64 by default. A call that runs, a call refused by the policy
+or by the engine, and a native permission each count; an approved `run_code` counts once, when its call arrives. No
+reason for 64 is written anywhere: it came unmeasured with the extraction of this repository (commit 9e2372e,
+11/11/2026). The native-comparison campaigns of 09/11 and 26/11/2026 (`tools/bench/native-comparison/results/*.json`,
+126 runs) used at most 12 actions in a whole run. It bounds a model that loops inside one turn, and what that spends:
+each call is another provider request that reads the whole context again. The CLI sets it with `--max-tool-calls <n>`;
+the machine host (desktop, SSH) has no setting and keeps 64; Terminal-Bench lifts it to 2000
+(`tbench/codeharness_agent.py`).
+
+- **Warning.** On the last `TOOL_CALLS_WARNING` (5) calls of a turn, each completed result carries a note in
+  English, headed `--- turn limit ---`: how many calls remain and the limit, a request to wrap up and give the final
+  answer (with `codeharness.say(text, final=True)` when `kernel.explicit_messages` is on; after the last call it says
+  that even `codeharness.say` is a call), and that a call past the limit is not run and stops the turn. The turn loop
+  sets it as the field `turnLimit` of the result; `turn_limit_note` (`engine.rs`) gives it to each engine apart from
+  the cell's text. Claude Code (direct CLI and SDK bridge) and ACP agents get it as a separate MCP text block after
+  the cell's text and images; Codex as a separate `inputText` item of the dynamic tool response. The direct OpenRouter
+  engine has one text per tool message: there the note stays text, appended after the cut output
+  (`render_result_with_note`). In every case it is still text the model reads, not a structured signal. A line of the
+  cell's stdout, value or error that holds the header is rewritten `--- turn limit (printed by the cell) ---`, so
+  the output cannot carry a second real header; a cell can still print a sentence starting with `[codeharness]`.
+  Earlier results carry nothing, and the instructions do not change: the prompt cache is not affected. A refused call
+  carries no note. Five is a margin chosen, not measured: meant to leave room to check the work, give the answer (a
+  call of its own in explicit mode) and redo a failed cell.
+- **At the limit.** The call past it is not run and not journaled as `tool.requested`. Through `run_code`, the turn
+  ends like any other stop: its usage is settled and the worktree gets the same checkpoint as any end of turn
+  (`checkpoint.created`); background commands (`kernel.jobs`) outlive it, as at any end of turn
+  ([kernel-rlm.md](kernel-rlm.md)). Then `turn.failed` records `reason: tool_call_limit` and a French error that
+  says what became of the checkpoint (`LimitCheckpoint`): "Tour arrêté : le modèle a atteint la limite de N appels
+  d'outil dans un tour." followed by "Les fichiers écrits jusque-là sont dans le checkpoint du tour.", or, when a
+  background command was still running, "Checkpoint du tour fait, mais une commande de fond tournait encore : ce
+  qu'elle écrit ensuite n'y est pas.", then "Envoie un message pour qu'il continue." Until 28/11/2026 this path
+  returned before the checkpoint. A native permission past the limit still returns at once: the checkpoint waits for
+  the engine to confirm its own tools stopped (`execution_confirmed_stopped`), as for any failed native turn, and the
+  message says "Aucun checkpoint : l'arrêt des outils du moteur n'est pas confirmé, des fichiers peuvent encore
+  changer." when it does not, or "Le checkpoint du tour a échoué : …" when its creation fails. If the ordinary
+  checkpoint itself fails, the turn fails with that Git error instead.
+- **What each engine receives.** No answer to the call. Claude Code is interrupted and its process stopped as a cap
+  (`EngineExit { cap: true }`, which the restart budget does not count); the same session refuses another prompt
+  ("session Claude arrêtée"), so the host starts a new Claude Code with the journal's summary in its instructions on
+  the next message (`engine-restarts.md`). Codex receives `turn/interrupt` and keeps its thread: the next message is a
+  new turn on it. The call left pending is never answered. What a real app-server does with it is an unverified
+  assumption: the fake keeps it pending and the test checks no late answer is sent; the 0.172.0 schema has a
+  `serverRequest/resolved` notification (which the engine ignores), but no observation shows an interrupt emits it.
+- **Next message.** A new turn with its own count.
+
+Sub-agents (`delegate`) have their own bound, `MAX_CELLS` (60, unmeasured, `harness/agents.rs`): past it each call is
+refused with a request for the report, and the sub-agent is stopped after five more (`MAX_DENIED_AFTER_LIMIT`). The
+reviewer has `maxCells` (above).
+
+**A response cut by the output limit.** codeharness never sees the provider's request; it reads what the engine
+reports and continues the same engine session with a new prompt:
+
+| Case | Continuations per turn | Prompt sent | `cause` |
+| --- | --- | --- | --- |
+| Claude cut while reasoning, before any text or tool call (`output_cut_before_answer`) | 1 (`MAX_CONTINUED_AFTER_CUT`) | `CONTINUE_TASK_AFTER_CUT` | `output_cut` |
+| Claude cut after its answer began, including in a tool call's arguments ("exceeded the … output token maximum"), an overloaded API, a stalled stream | 4 (`MAX_CONTINUED`), shared with temporary rate limits and broken connections | `CONTINUE_AFTER_FAILURE` | `failure` (or the refusal's kind) |
+| Claude cut while reasoning with `resumable: true` | up to 3 left to Claude Code itself (`MAX_THINKING_RESUMPTIONS`), then as the first row | none | none |
+| Codex | none: a failed Codex turn fails | none | none |
+
+The values: 1 since 24/11/2026 (commit d66e0cb): on Terminal-Bench `photonic-waveguide-routing` every repeated cut
+was cut again, with no cell; the attempts each took about 20 minutes and 128,000 output tokens
+(`engine-restarts.md` records their cost as $2.56). 4 since 22/11/2026
+(commit 94728aa, was 2): one turn met five stalled API streams. 3 with d66e0cb, unmeasured (the server flag behind
+`resumable` was off). What a continuation costs: one more request that reads the session's whole context again
+(mostly from the cache), plus what the model writes. What is lost: a reasoning cut loses the reasoning; Claude Code
+drops it and codeharness sends none of it back (a prompt quoting it was refused as `[reasoning_extraction]`). A cut
+tool call never reaches the kernel: Claude Code reports the error instead of the call, nothing runs, and the
+continuation says so. Whether Claude Code keeps the cut text in its own history is not verified. Each continuation
+journals `runtime.turn_continued` (`error`, `attempt`, `max`, `cause`) after the budget and the runtime's room are
+checked. When the allowance is spent, the turn fails with the engine's own error and no `reason`; the thread shows the
+French notice for a second reasoning cut ([engine restarts](engine-restarts.md#continuing-after-a-turn-error-the-session-survives))
+and the engine's error otherwise. The prompt had been accepted, so the turn's stop ends Claude Code as above; the next
+message runs on a new session with the summary.
+
+Codex runs its own loop in the app-server; its protocol (0.172.0) has no error code for an output cut, and a dynamic
+tool call reaches codeharness only with its complete arguments. A turn Codex reports as failed is not continued; the
+next message goes on in the same thread. What Codex does itself with a cut response is not verified. The direct
+OpenRouter engine fails the turn on `finish_reason: length`.
+
+Tests: `tests/end_to_end/tool_call_limit.rs` (scripted engine: the note on the last five calls only, the call past the
+limit not run, checkpoint before `turn.failed`, the next message); in `codeharness-engine-claude/tests/claude.rs`
+(fake Claude Code `FAKE_TURN=tools`, `cut_tool`, `cut_once`, `cut_always`)
+`the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_session`,
+`a_tool_call_cut_in_its_arguments_never_runs_and_the_turn_continues`,
+`after_the_continuations_are_spent_the_next_message_runs_on_a_new_session`,
+`a_response_cut_by_the_output_limit_continues_in_the_same_turn`, `continuations_stop_after_four_and_the_turn_fails`,
+`two_reasoning_cuts_fail_after_one_continuation`; in `codeharness-engine-codex/tests/codex.rs` (fake app-server
+`FAKE_TURN=tools`, `fail_once`) `the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_thread`
+and `a_failed_codex_turn_is_not_continued_and_the_next_message_keeps_the_thread`. The end-to-end tests also cover a
+background command running at the limit and a native turn with a confirmed and an unconfirmed stop; the engine tests
+check that a cell printing a forged note cannot pass for it. The fakes model Claude Code and Codex; no real engine was
+run against these paths. The Claude test gives the summary to the new session through `extra_instructions`, the field
+the host's `connect_claude` sets, and checks it reaches `--append-system-prompt`; the host's restart chain itself
+(`EngineSession::ready`) is tested with the scripted ACP agent (`engine_restart/tests.rs`), not with Claude Code.
+
 ## Validation and bench
 
 Scripted tests: corrupted private states, actions without results, deletion out of scope, review without criteria, lack

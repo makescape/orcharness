@@ -91,7 +91,7 @@ pub use budget::{
     WARNING_RATIO,
 };
 pub use checkpoints::{CheckpointRestored, Forked};
-pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus};
+pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus, LimitCheckpoint};
 pub use declared_agents::{
     user_agents_path, AgentOrigin, AgentWarning, DeclaredAgent, DeclaredAgents, Resolved, Role,
     AGENTS_LIMIT,

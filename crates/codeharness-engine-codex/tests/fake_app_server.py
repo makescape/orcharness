@@ -7,6 +7,15 @@ FAKE_TURN=hang     turn never completes (timeout test)
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
 FAKE_TURN=usage-limit  the weekly window is used up: a rate-limit update, then the turn fails
 FAKE_TURN=compaction  Codex compacts the thread (item and deprecated notification), then as `tool`
+FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (code FAKE_CODE, else a print), then a reply; FAKE_CALLS=7,2 makes 7 in the
+                   first turn and 2 in the next ones (default 1). Each turn has its own id (`U<n>`)
+                   and interruption. `turn/interrupt` stops the turn's worker, which records the
+                   call still waiting (`pending_at_interrupt`) and leaves it pending; only then is
+                   `turn/completed` (interrupted) sent. An answer that comes for it later is
+                   logged as `late_answer`. That a real app-server drops such a call is an
+                   assumption: its schema (0.172.0) only has a `serverRequest/resolved`
+                   notification, never observed on an interrupt here.
+FAKE_TURN=fail_once the first turn fails (`turn/completed` with `status: failed`), later ones as `tool`
 FAKE_TOOLS=ok      tool list (raw `additional_tools` item) reaching run_code only (default)
 FAKE_TOOLS=collab  same list plus the `collaboration` sub-agent namespace
 FAKE_TOOLS=none    no tool list before the tool call
@@ -33,6 +42,11 @@ lock = threading.Lock()
 waiting = {}
 raw_events = False
 tools_sent = False
+turns_started = 0
+# Per turn of `tools`: its interruption, and the worker's word that it saw it.
+interrupts = {}
+stopped_workers = {}
+abandoned = set()
 web_search = 'web_search="live"' in sys.argv
 
 
@@ -47,14 +61,20 @@ def send(message):
         sys.stdout.flush()
 
 
-def ask(request_id, method, params):
-    """Server → client request; blocks until the client answers."""
+def ask(request_id, method, params, interrupt=None):
+    """Server → client request; blocks until the client answers. With `interrupt` (an
+    event of the turn): `None` once it is set, the request left pending."""
     event = threading.Event()
     waiting[request_id] = [event, None]
     send({"id": request_id, "method": method, "params": params})
-    if not event.wait(30):
-        raise SystemExit(f"no answer to {method}")
-    return waiting.pop(request_id)[1]
+    for _ in range(600):
+        if event.wait(0.05):
+            return waiting.pop(request_id)[1]
+        if interrupt is not None and interrupt.is_set():
+            abandoned.add(request_id)
+            log({"pending_at_interrupt": request_id})
+            return None
+    raise SystemExit(f"no answer to {method}")
 
 
 def account():
@@ -139,6 +159,31 @@ def run_turn(thread_id, turn_id, prompt):
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "failed", "error": error, "items": []}}})
         return
+    if mode == "fail_once" and turns_started == 1:
+        error = {"message": "stream ended before the response completed", "codexErrorInfo": "other"}
+        send({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id,
+              "willRetry": False, "error": error}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "failed", "error": error, "items": []}}})
+        return
+    if mode == "tools":
+        counts = os.environ.get("FAKE_CALLS", "1").split(",")
+        calls = int(counts[min(int(turn_id[1:]), len(counts)) - 1])
+        for n in range(1, calls + 1):
+            code = os.environ.get("FAKE_CODE", f"print('call {n}')")
+            call = f"call-{turn_id}-{n}"
+            tool = ask(call, "item/tool/call", {
+                "threadId": thread_id, "turnId": turn_id, "callId": call,
+                "tool": "run_code", "arguments": {"code": code}}, interrupt=interrupts[turn_id])
+            if tool is None:
+                stopped_workers[turn_id].set()
+                return
+            log({"tool_answers": [item.get("text") for item in tool["result"]["contentItems"]]})
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
+              "item": {"type": "agentMessage", "id": f"m{turns_started}", "text": f"{calls} appels faits."}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
     if mode == "crash":
         sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")
         sys.stderr.flush()
@@ -201,7 +246,7 @@ def search_mcp_servers():
 
 
 def main():
-    global signed_in, raw_events
+    global signed_in, raw_events, turns_started
     if sys.argv[1:3] == ["debug", "models"]:
         debug_models()
         return
@@ -210,6 +255,8 @@ def main():
         message = json.loads(line)
         log({"received": message})
         if "method" not in message:  # answer to one of our requests
+            if message.get("id") in abandoned:
+                log({"late_answer": message.get("id")})
             slot = waiting.get(message.get("id"))
             if slot:
                 slot[1] = message
@@ -242,9 +289,21 @@ def main():
             raw_events = params.get("experimentalRawEvents") is True
             send({"id": request_id, "result": {"thread": {"id": "T1"}}})
         elif method == "turn/start":
-            send({"id": request_id, "result": {"turn": {"id": "U1", "status": "inProgress", "items": []}}})
+            turns_started += 1
+            turn_id = f"U{turns_started}" if os.environ.get("FAKE_TURN") == "tools" else "U1"
+            interrupts[turn_id] = threading.Event()
+            stopped_workers[turn_id] = threading.Event()
+            send({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}})
             prompt = params["input"][0]["text"]
-            threading.Thread(target=run_turn, args=("T1", "U1", prompt), daemon=True).start()
+            threading.Thread(target=run_turn, args=("T1", turn_id, prompt), daemon=True).start()
+        elif method == "turn/interrupt" and os.environ.get("FAKE_TURN") == "tools":
+            turn_id = params["turnId"]
+            send({"id": request_id, "result": {}})
+            interrupts[turn_id].set()
+            # The worker sees the interruption before the turn is said complete.
+            log({"worker_stopped": turn_id, "seen": stopped_workers[turn_id].wait(5)})
+            send({"method": "turn/completed", "params": {"threadId": "T1",
+                  "turn": {"id": turn_id, "status": "interrupted", "items": []}}})
         elif method == "turn/interrupt":
             send({"id": request_id, "result": {}})
             mode = os.environ.get("FAKE_TURN")

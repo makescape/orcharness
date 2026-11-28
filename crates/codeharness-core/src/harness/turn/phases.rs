@@ -118,7 +118,12 @@ impl Harness {
             serde_json::to_value(&checkpoint).unwrap_or(Value::Null),
         )?;
         if let Some(error) = stopped {
-            return Err(error);
+            // The same checkpoint as any end of turn: background commands outlive it.
+            return Err(
+                error.with_limit_checkpoint(super::super::LimitCheckpoint::Created {
+                    jobs_running: task.has_rlm_jobs(),
+                }),
+            );
         }
         self.save_runtime(task, engine, true)?;
         Ok(TurnSummary {

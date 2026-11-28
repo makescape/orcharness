@@ -5,8 +5,9 @@ use super::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use codeharness_core::engine::{
-    compose_instructions, render_result, tool_input_schema, Capabilities, DeltaKind, Engine,
-    EngineError, EngineExit, EngineStep, ModelChoice, TokenUsage, ToolResult, TOOL_DESCRIPTION,
+    compose_instructions, render_result_with_note, tool_input_schema, Capabilities, DeltaKind,
+    Engine, EngineError, EngineExit, EngineStep, ModelChoice, TokenUsage, ToolResult,
+    TOOL_DESCRIPTION,
 };
 use codeharness_core::engine_env::SecretValue;
 use codeharness_core::image::ToolImage;
@@ -202,7 +203,8 @@ impl Direct {
                     self.service.name()
                 )));
             }
-            let (_, text) = render_result(&result);
+            // One text per tool message: the turn-limit note stays text, after the output.
+            let (_, text) = render_result_with_note(&result);
             self.history
                 .push(json!({"role":"tool","tool_call_id":id,"content":text}));
             self.images.extend(result.images().iter().cloned());
