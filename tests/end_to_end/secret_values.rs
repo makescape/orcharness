@@ -311,3 +311,42 @@ fn a_dotenv_rewritten_by_a_cell_has_its_new_value_masked_at_the_next_turn() {
     harness.close_task(task).unwrap();
     assert_absent_from(&dir.path().join("data"), &new_value);
 }
+
+/// A long output whose known value the masking hid is not kept: the file would
+/// hold it in clear, and read back once the value changed it would no longer be
+/// masked.
+#[test]
+fn a_long_output_holding_a_masked_value_is_not_kept() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let env = format!("DB_PASSWORD={VALUE}\n");
+    let repo = repo_with_env(dir.path(), &env);
+    let harness = crate::support::harness_with_flags(
+        dir.path(),
+        &["kernel.keep_outputs"],
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness.create_task(&repo, "masked-kept", "HEAD").unwrap();
+    let cell = format!(
+        "{READ_VALUE}for i in range(100):\n    print(i, 'y' * 500)\nprint(v)\nprint('z' * 500)"
+    );
+    let (mut engine, read) = Recording::new(&[&cell]);
+    harness.run_turn(&mut task, "Affiche", &mut engine).unwrap();
+    let shown = read.lock().unwrap().join("\n");
+    assert!(!shown.contains(VALUE));
+    assert!(
+        shown.contains("was not saved: it held a secret value, masked above."),
+        "{shown}"
+    );
+    // Settled by the kernel before it reads the next frame: shut down first.
+    harness.close_task(task).unwrap();
+    let outputs = dir.path().join("data/scratch/masked-kept/home/outputs");
+    let left: Vec<_> = std::fs::read_dir(&outputs)
+        .expect("the kernel wrote the output, then deleted it")
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

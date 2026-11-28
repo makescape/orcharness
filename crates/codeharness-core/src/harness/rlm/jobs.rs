@@ -191,6 +191,8 @@ impl Jobs {
             serde_json::to_string(&serde_json::to_string(&argv).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
         config.helpers.push("job_runner".into());
+        // The job's output is read through its handle, never cut for a model.
+        config.keep_outputs = false;
         let code = format!("_codeharness_run_job({encoded})");
         harness
             .record(

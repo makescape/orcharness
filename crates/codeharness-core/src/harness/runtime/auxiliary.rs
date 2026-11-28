@@ -120,6 +120,8 @@ impl Harness {
         config.sandboxed = true;
         config.read_only = true;
         config.confined_in_container = true;
+        // Only the task's own cells keep a long output (`kernel-python.md`).
+        config.keep_outputs = false;
         config
             .helpers
             .retain(|helper| helper != "say" && helper != "web");

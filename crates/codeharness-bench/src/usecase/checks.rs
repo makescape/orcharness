@@ -157,6 +157,8 @@ pub(super) fn run_check(ctx: &Context<'_>, check: &Check) -> CheckResult {
         CheckKind::Cell { cell } => {
             let mut config = ctx.task.kernel_config().clone();
             config.readable_roots.push(ctx.case_dir.to_path_buf());
+            // Shares the task's scratch directory: it must not touch its kept outputs.
+            config.keep_outputs = false;
             let cell = fill(cell).replace("{case}", &probe_path(ctx.case_dir));
             let mut kernel = KernelSupervisor::new(config);
             let result = kernel

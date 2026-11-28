@@ -4,6 +4,7 @@ use crate::{
     Breach, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
     LimitsReport,
 };
+use codeharness_protocol::ToKernel;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -118,6 +119,24 @@ impl KernelSupervisor {
                 KernelError::Handshake("kernel non démarré : appeler ensure_started".into())
             })?;
         kernel.exec(code, &self.config, handler)
+    }
+
+    /// Settles a `pending` kept output of the last cell: renamed into place, or
+    /// deleted, by the kernel itself. Gone kernel: nothing to settle (the next one
+    /// deletes the `.part` when it starts). False when the word could not be sent.
+    pub fn settle_kept_output(&mut self, number: u64, keep: bool) -> bool {
+        self.kernel
+            .as_mut()
+            .filter(|k| k.is_alive())
+            .is_some_and(|kernel| kernel.send(&ToKernel::KeepOutput { number, keep }).is_ok())
+    }
+
+    /// Where the kernel keeps a pending output once settled with `keep`.
+    pub fn kept_output_path(&self, number: u64) -> std::path::PathBuf {
+        self.config
+            .scratch_dir
+            .join(crate::OUTPUTS_DIR)
+            .join(format!("{number}.txt"))
     }
 
     pub fn shutdown(&mut self) {

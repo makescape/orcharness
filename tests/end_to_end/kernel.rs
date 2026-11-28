@@ -77,6 +77,7 @@ pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
         startup_timeout: Duration::from_secs(15),
         limits: kernel::KernelLimits::NONE,
         helpers: Vec::new(),
+        keep_outputs: false,
     };
     Sandbox {
         _dir: dir,
@@ -718,5 +719,80 @@ fn running_the_tests_leaves_no_bytecode_in_the_worktree() {
         "{outcome}"
     );
     assert!(!task.worktree.path.join("__pycache__").exists());
+    harness.close_task(task).unwrap();
+}
+
+/// A cell's output past what the model reads is kept whole by the kernel, in its
+/// scratch directory: the result names the file and a later cell reads it back.
+#[test]
+fn a_cut_output_is_kept_whole_for_a_later_cell() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = crate::support::harness_with_flags(
+        dir.path(),
+        &["kernel.keep_outputs"],
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness.create_task(&repo, "sortie-gardee", "HEAD").unwrap();
+    // About 1 MB, under the kernel's 1 MiB cap: the harness sees all of it too.
+    let print = "for i in range(1000):\n    print(f'{i:04d} ' + 'x' * 1000)";
+    let (mut engine, read) = crate::secret_values::Recording::new(&[print]);
+    harness.run_turn(&mut task, "Affiche", &mut engine).unwrap();
+    let shown = read.lock().unwrap().pop().unwrap();
+    assert!(shown.len() < 26 * 1024, "{} bytes shown", shown.len());
+    assert!(shown.contains("0000 x"), "{shown}");
+
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let kept = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "kernel.result")
+        .unwrap()
+        .payload["outcome"]["keptOutput"]
+        .clone();
+    let expected_bytes = 1000 * 1006;
+    assert_eq!(kept["bytes"], expected_bytes, "{kept}");
+    assert_eq!(kept["status"], "pending", "{kept}");
+    // The path is the harness's own, from its configuration, never the kernel's.
+    let path = shown
+        .split_once("is saved in ")
+        .and_then(|(_, rest)| rest.split_once(": read"))
+        .map(|(path, _)| PathBuf::from(path))
+        .expect("a kept file");
+    assert!(path.is_absolute(), "{}", path.display());
+    assert!(
+        path.ends_with(format!("home/outputs/{}.txt", kept["number"])),
+        "{}",
+        path.display()
+    );
+    assert!(!path.starts_with(&task.worktree.path), "{}", path.display());
+
+    let check = format!(
+        "expected = ''.join(f'{{i:04d}} ' + 'x' * 1000 + '\\n' for i in range(1000))\n\
+         text = open({path:?}, encoding='utf-8').read()\n\
+         (text == expected, len(text))",
+        path = path.to_str().unwrap()
+    );
+    let outcome = cell(&harness, &mut task, &check);
+    assert_eq!(
+        outcome["value"],
+        format!("(True, {expected_bytes})"),
+        "{outcome}"
+    );
+    // Neither in the worktree nor in its diff.
+    let status = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(&task.worktree.path)
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "");
     harness.close_task(task).unwrap();
 }

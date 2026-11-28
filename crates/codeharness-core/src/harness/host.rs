@@ -68,6 +68,29 @@ pub(super) struct TurnHandler<'a> {
     pub turn_control: &'a super::TurnControl,
     pub messages: Option<&'a mut super::messages::ExplicitMessages>,
     pub cell_final: Option<String>,
+    /// Something of this cell's output was redacted or masked: the copy the
+    /// kernel kept of it is deleted, never kept (`kernel-python.md`).
+    pub withheld: bool,
+    /// The end of each stream, for a secret format cut between two chunks.
+    pub tails: [String; 2],
+}
+
+/// Longer than any token format the redaction knows.
+const TAIL_BYTES: usize = 1024;
+
+/// The largest char boundary of `text` at or before `at`.
+fn floor_boundary(text: &str, at: usize) -> usize {
+    (0..=at.min(text.len()))
+        .rev()
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(0)
+}
+
+/// The smallest char boundary of `text` at or after `at`.
+fn ceil_boundary(text: &str, at: usize) -> usize {
+    (at..=text.len())
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(text.len())
 }
 
 /// What a host method returns to the kernel, and what the journal keeps of
@@ -244,6 +267,7 @@ impl TurnHandler<'_> {
 
     /// Output masked by the values of the task: kept for the engine and journaled.
     fn published(&mut self, stream: Stream, text: &str, hits: Vec<crate::secret_values::Hit>) {
+        self.withheld |= !hits.is_empty();
         for hit in &hits {
             self.taint(TaintSource::masked("cell", None, hit));
         }
@@ -527,9 +551,22 @@ impl ExecHandler for TurnHandler<'_> {
     fn on_output(&mut self, stream: Stream, text: &str) {
         // At once, for a host call later in this cell. A secret cut between two
         // chunks is found in the whole output, once the cell returns.
-        if crate::taint::holds_secret(text) {
+        let redacted = crate::taint::holds_secret(text);
+        if redacted {
             self.taint(TaintSource::redacted("cell", None));
         }
+        // Where two chunks meet: the end of the last one and the start of this one.
+        let index = usize::from(stream == Stream::Stderr);
+        let head = &text[..floor_boundary(text, TAIL_BYTES)];
+        let junction = format!("{}{head}", self.tails[index]);
+        self.withheld |= redacted || crate::taint::holds_secret(&junction);
+        let joined = if text.len() >= TAIL_BYTES {
+            text
+        } else {
+            &junction
+        };
+        let start = ceil_boundary(joined, joined.len().saturating_sub(TAIL_BYTES));
+        self.tails[index] = joined[start..].to_owned();
         // The cell may have just written a secret file it prints: published
         // only after a look at the secret files that started after it came
         // (at once, or within a few milliseconds while output pours), and held

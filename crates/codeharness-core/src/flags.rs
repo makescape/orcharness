@@ -31,6 +31,8 @@ pub enum Flag {
     /// Background commands in the task kernel's profile, with completion notices and wakes.
     KernelJobs,
     KernelRlmState,
+    /// A cut cell output kept whole in a file of the kernel's scratch, named in the result.
+    KernelKeepOutputs,
     KernelExplicitMessages,
     /// Engine processes (codex app-server, Claude Code) under their own sandbox profile.
     EngineSandbox,
@@ -180,6 +182,16 @@ pub const FLAGS: &[FlagSpec] = &[
     },
     FlagSpec { flag: Flag::KernelRlmState, name: "kernel.rlm_state", default: false, stage: Stage::Experimental,
         block: "Noyau", summary: "Sauvegarde explicite de données Python structurées par session." },
+    FlagSpec {
+        flag: Flag::KernelKeepOutputs,
+        name: "kernel.keep_outputs",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Noyau",
+        summary: "Quand la sortie d'une cellule est coupée, le kernel la garde en entier dans un fichier \
+                  de son dossier de travail et le résultat le nomme. Défauts connus, à laisser éteint : \
+                  un secret masqué dans le résultat peut rester en clair dans ce fichier.",
+    },
     FlagSpec {
         flag: Flag::EngineSandbox,
         name: "engine.sandbox",
@@ -515,6 +527,7 @@ impl Flags {
                         | Flag::ScheduleProposals
                         | Flag::ReviewLoop
                         | Flag::QuotaWait
+                        | Flag::KernelKeepOutputs
                 ) || *on
                     || *source != Source::Default
             })

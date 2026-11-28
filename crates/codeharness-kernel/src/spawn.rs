@@ -2,7 +2,7 @@
 
 use crate::limits::Setup;
 use crate::python::{kernel_path, python_prefix, system_path};
-use crate::{python_env, Event, Kernel, KernelConfig, KernelError, KERNEL_SOURCE};
+use crate::{python_env, Event, Kernel, KernelConfig, KernelError, KERNEL_SOURCE, OUTPUTS_DIR};
 use codeharness_protocol::{self as protocol, FromKernel, ToKernel};
 use codeharness_sandbox::{self as sandbox, SandboxError, SandboxProfile};
 use std::io::{PipeReader, PipeWriter, Read};
@@ -178,6 +178,11 @@ impl Kernel {
             task_id: config.task_id.clone(),
             worktree: config.worktree.to_string_lossy().into_owned(),
             helpers: config.helpers.clone(),
+            // Not UTF-8: no path the kernel could be given, so nothing is kept.
+            outputs: config
+                .keep_outputs
+                .then(|| config.scratch_dir.join(OUTPUTS_DIR))
+                .and_then(|dir| dir.to_str().map(str::to_owned)),
         })?;
         match kernel.events.recv_timeout(config.startup_timeout) {
             Ok(Event::Frame(FromKernel::Ready {

@@ -563,6 +563,8 @@ impl Run<'_> {
             .join("home");
         config.sandboxed = true;
         config.read_only = true;
+        // Only the task's own cells keep a long output (`kernel-python.md`).
+        config.keep_outputs = false;
         // A sub-agent sends nothing out: no service call.
         config.helpers.clear();
         config

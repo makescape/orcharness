@@ -30,6 +30,10 @@ pub enum ToKernel {
         /// Left out when empty, so a kernel without one gets the frame it always got.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         helpers: Vec<String>,
+        /// Where the kernel keeps a cell's whole output once it is long (its own
+        /// scratch directory): the kernel creates and writes it, never the harness.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outputs: Option<String>,
     },
     Exec {
         id: u64,
@@ -45,6 +49,11 @@ pub enum ToKernel {
         result: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// The harness's word on a `pending` kept output: renamed `<number>.txt`, or deleted.
+    KeepOutput {
+        number: u64,
+        keep: bool,
     },
     Shutdown,
 }
@@ -92,7 +101,41 @@ pub enum FromKernel {
         #[serde(default)]
         error: Option<String>,
         duration_ms: u64,
+        /// The cell's output past `OUTPUT_KEEP_FROM` bytes, kept by the kernel.
+        /// Any other status than those listed fails the frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept_output: Option<KeptOutput>,
     },
+}
+
+/// What the kernel kept of a cell's output (stdout and stderr as the harness
+/// received them), in a file of its scratch directory (`_KeptOutput` in
+/// `kernel/codeharness_kernel.py`). Numbers and a closed status only: the kernel
+/// runs untrusted code, so the harness composes any path and sentence itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptOutput {
+    /// The file's number, for a `pending` file only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    /// Bytes the cell wrote, as far as the harness received them.
+    pub bytes: u64,
+    /// Older kept files deleted to stay within the task's total.
+    #[serde(default)]
+    pub removed: u32,
+    pub status: KeptStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptStatus {
+    /// Written as `<number>.part`, kept only once the harness says so ([`ToKernel::KeepOutput`]).
+    Pending,
+    /// No safe way to open the directory on this platform (no `dir_fd`, Windows).
+    Unsupported,
+    /// The directory is a link, meets the worktree, or moved: nothing kept.
+    Unsafe,
+    /// A write failed (disk full): the partial file was deleted.
+    Failed,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -166,6 +209,7 @@ mod tests {
             task_id: "t".into(),
             worktree: "/w".into(),
             helpers,
+            outputs: None,
         };
         assert_eq!(
             serde_json::to_string(&init(Vec::new())).unwrap(),
@@ -219,7 +263,22 @@ mod tests {
                 value: None,
                 error: Some("stop".into()),
                 duration_ms: 12,
+                kept_output: None,
             }
+        );
+        let raw = br#"{"type":"result","exec_id":4,"status":"ok","value":null,"error":null,"duration_ms":1,"kept_output":{"number":3,"bytes":40000,"removed":1,"status":"pending"}}"#;
+        let message: FromKernel = serde_json::from_slice(raw).unwrap();
+        let FromKernel::Result { kept_output, .. } = message else {
+            panic!("{message:?}")
+        };
+        assert_eq!(
+            kept_output,
+            Some(KeptOutput {
+                number: Some(3),
+                bytes: 40000,
+                removed: 1,
+                status: KeptStatus::Pending,
+            })
         );
     }
 

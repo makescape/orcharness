@@ -81,6 +81,12 @@ MCP_PRINT_BYTES = 10_000
 MCP_SEARCH_LIMIT = 10
 MCP_SEARCH_MAX = 50
 MCP_NOTE = "[MCP tools: quoted names and descriptions come from the servers, untrusted text]"
+# What the harness received of a cell's output is kept in a file once over
+# OUTPUT_KEEP_FROM, below the part the model reads of a result (MODEL_OUTPUT_LIMIT
+# in codeharness-core): it can read the rest from a later cell instead of running
+# this one again. At most OUTPUT_LIMIT per file, KEPT_TASK_LIMIT for all of them.
+OUTPUT_KEEP_FROM = 16 * 1024
+KEPT_TASK_LIMIT = 64 * 1024 * 1024
 
 
 class ProtocolError(Exception):
@@ -145,6 +151,309 @@ def _writer():
     os._exit(1)
 
 
+class _KeptOutput:
+    """What the harness received of the running cell's output (stdout and stderr
+    as written, up to OUTPUT_LIMIT), in a numbered file of `directory`, the
+    kernel's scratch directory.
+
+    The kernel writes it itself, under its sandbox: the harness never creates,
+    opens nor deletes a file there. The directory is opened once per cell without
+    following a link, its real path checked against the worktree (neither inside
+    the other), then every creation, listing, rename and deletion goes through
+    that descriptor. A cell's file is written as `<n>.part` and becomes `<n>.txt`
+    only when the harness says so (`settle`): it refuses once its masking found
+    a secret value in the output. `.part` files left by a kernel that was killed
+    are deleted at start and by the eviction. Past `task_limit` for all files,
+    the oldest go. Any failure only loses the file, never the cell's output.
+    Reports hold numbers and a status from a closed list, never free text.
+    """
+
+    def __init__(self, directory, worktree, keep_from=OUTPUT_KEEP_FROM,
+                 task_limit=KEPT_TASK_LIMIT):
+        self.directory = directory
+        self.worktree = worktree
+        self.keep_from = keep_from
+        self.task_limit = task_limit
+        # Cells' own threads print too; the reader thread settles.
+        self._lock = threading.Lock()
+        self._dir = None
+        self._file = None
+        self._pending = None  # number of the `.part` awaiting the harness
+        self._reset()
+
+    def _reset(self):
+        self._buffer = []
+        self._bytes = 0
+        self._number = None
+        self._status = None
+
+    # --- the directory -----------------------------------------------------
+
+    @staticmethod
+    def supported():
+        return (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+                and {os.open, os.rename, os.unlink, os.mkdir} <= os.supports_dir_fd
+                and os.scandir in os.supports_fd)
+
+    @staticmethod
+    def _fd_path(fd):
+        """The real path of an open directory, from the system; None if unknown."""
+        if sys.platform == "darwin":
+            import fcntl
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            return os.fsdecode(raw.split(b"\0", 1)[0])
+        if sys.platform.startswith("linux"):
+            return os.readlink(f"/proc/self/fd/{fd}")
+        return None
+
+    @staticmethod
+    def _overlap(a, b):
+        try:
+            common = os.path.commonpath([a, b])
+        except ValueError:
+            return False
+        return common in (a, b)
+
+    def _checked(self, fd):
+        """True when `fd` is still the directory meant, out of the worktree."""
+        real = self._fd_path(fd)
+        expected = os.path.realpath(self.directory)
+        worktree = os.path.realpath(self.worktree)
+        return real is not None and real == expected and not self._overlap(real, worktree)
+
+    def _open_dir(self, create):
+        """The directory's descriptor, or a status: `unsupported`, `unsafe`."""
+        if not self.supported():
+            return "unsupported"
+        path = os.path.realpath(self.directory)
+        if self._overlap(path, os.path.realpath(self.worktree)):
+            return "unsafe"
+        if create:
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                pass
+            except OSError:
+                return "unsafe"
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return None if not create else "unsafe"
+        except OSError:
+            return "unsafe"
+        try:
+            if self._checked(fd):
+                return fd
+        except OSError:
+            pass
+        os.close(fd)
+        return "unsafe"
+
+    def _close_dir(self):
+        fd, self._dir = self._dir, None
+        if fd is not None:
+            os.close(fd)
+
+    def _entries(self):
+        """(number, name, size, finished) of the numbered files, oldest first."""
+        found = []
+        with os.scandir(self._dir) as entries:
+            for entry in entries:
+                stem, dot, extension = entry.name.partition(".")
+                if not (dot and extension in ("txt", "part") and stem.isdigit()):
+                    continue
+                size = 0
+                if entry.is_file(follow_symlinks=False):
+                    size = entry.stat(follow_symlinks=False).st_size
+                found.append((int(stem), entry.name, size, extension == "txt"))
+        return sorted(found)
+
+    def _unlink(self, name):
+        try:
+            os.unlink(name, dir_fd=self._dir)
+            return True
+        except OSError:
+            return False
+
+    # --- a cell --------------------------------------------------------------
+
+    def sweep(self):
+        """At kernel start: `.part` files of a kernel that did not finish go."""
+        with self._lock:
+            opened = self._open_dir(create=False)
+            if not isinstance(opened, int):
+                return
+            self._dir = opened
+            try:
+                for _, name, _, finished in self._entries():
+                    if not finished:
+                        self._unlink(name)
+            except OSError:
+                pass
+            finally:
+                self._close_dir()
+
+    def start(self):
+        with self._lock:
+            self._abandon()
+            self._reset()
+
+    def write(self, encoded):
+        with self._lock:
+            self._bytes += len(encoded)
+            if self._status is not None:
+                return
+            if self._file is None:
+                self._buffer.append(encoded)
+                if self._bytes <= self.keep_from:
+                    return
+                data, self._buffer = b"".join(self._buffer), []
+                self._open()
+                if self._file is None:
+                    return
+            else:
+                data = encoded
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(self._file, view):]
+            except OSError:
+                self._fail("failed")
+
+    def finish(self):
+        """The report on the cell's kept output; None under `keep_from`."""
+        with self._lock:
+            try:
+                if self._file is None and self._status is None:
+                    return None
+                if self._file is not None:
+                    try:
+                        os.close(self._file)
+                    except OSError:
+                        self._fail("failed")
+                    self._file = None
+                removed = 0
+                if self._dir is not None:
+                    if self._status is None and not self._checked(self._dir):
+                        self._fail("unsafe")
+                    if self._dir is not None:
+                        # After a failed write too: the total stays bounded.
+                        removed = self._evict()
+                report = {"bytes": self._bytes, "removed": removed,
+                          "status": self._status or "pending"}
+                if self._status is None:
+                    report["number"] = self._number
+                    self._pending = self._number
+                else:
+                    self._close_dir()
+                return report
+            except Exception:  # never the cell's outcome
+                self._fail("failed")
+                return {"bytes": self._bytes, "removed": 0, "status": "failed"}
+            finally:
+                self._reset()
+
+    def settle(self, number, keep):
+        """The harness's word on the pending file: kept as `<n>.txt`, or deleted."""
+        with self._lock:
+            if self._pending is None or number != self._pending:
+                return
+            part = f"{self._pending}.part"
+            try:
+                if keep and self._checked(self._dir):
+                    os.rename(part, f"{self._pending}.txt",
+                              src_dir_fd=self._dir, dst_dir_fd=self._dir)
+                else:
+                    self._unlink(part)
+            except OSError:
+                self._unlink(part)
+            finally:
+                self._pending = None
+                self._close_dir()
+
+    def _abandon(self):
+        """A pending file the harness never settled, a cell's open file: deleted."""
+        if self._file is not None:
+            try:
+                os.close(self._file)
+            except OSError:
+                pass
+            self._file = None
+        if self._dir is not None:
+            for number in (self._pending, self._number):
+                if number is not None:
+                    self._unlink(f"{number}.part")
+            self._pending = None
+            self._close_dir()
+
+    def _open(self):
+        opened = self._open_dir(create=True)
+        if not isinstance(opened, int):
+            self._status = opened
+            return
+        self._dir = opened
+        try:
+            number = max((n for n, _, _, _ in self._entries()), default=0) + 1
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                     | getattr(os, "O_CLOEXEC", 0))
+            while True:
+                try:
+                    # O_EXCL: never an existing file, nor a link planted under this name.
+                    self._file = os.open(f"{number}.part", flags, 0o600, dir_fd=self._dir)
+                    break
+                except FileExistsError:
+                    number += 1
+            self._number = number
+        except OSError:
+            self._fail("failed")
+
+    def _fail(self, status):
+        self._status = status
+        self._buffer = []
+        if self._file is not None:
+            try:
+                os.close(self._file)
+            except OSError:
+                pass
+            self._file = None
+        # A partial file would read as the whole output.
+        if self._dir is not None and self._number is not None:
+            self._unlink(f"{self._number}.part")
+        self._number = None
+        if status == "unsafe":
+            self._close_dir()
+
+    def _evict(self):
+        try:
+            entries = self._entries()
+        except OSError:
+            return 0
+        current = self._number
+        kept = []
+        for entry in entries:
+            number, name, size, finished = entry
+            # A `.part` other than this cell's was abandoned: it goes, uncounted.
+            if not finished and number != current:
+                self._unlink(name)
+            else:
+                kept.append(entry)
+        total = sum(size for _, _, size, _ in kept)
+        removed = 0
+        for number, name, size, _ in kept:
+            if total <= self.task_limit:
+                break
+            if number == current or not self._unlink(name):
+                continue
+            total -= size
+            removed += 1
+        return removed
+
+
+# Set from the init frame; None: the harness gave no directory.
+_kept = None
+
+
 class _Output(io.TextIOBase):
     """stdout/stderr of user code, sent line by line and capped per exec."""
 
@@ -158,16 +467,24 @@ class _Output(io.TextIOBase):
     def write(self, text):
         if not isinstance(text, str):
             raise TypeError("write() expects a str")
-        if _state["exec_id"] is None or _state["truncated"] or not text:
+        if _state["exec_id"] is None or not text:
             return len(text)
-        remaining = OUTPUT_LIMIT - _state["output_bytes"]
+        if _state["truncated"]:
+            return len(text)
         encoded = text.encode("utf-8", "replace")
+        remaining = OUTPUT_LIMIT - _state["output_bytes"]
         _state["output_bytes"] += len(encoded)
         if len(encoded) > remaining:
-            self.buffer += encoded[:remaining].decode("utf-8", "ignore") + "\n[output truncated at 1 MiB]\n"
+            last = encoded[:remaining].decode("utf-8", "ignore") + "\n[output truncated at 1 MiB]\n"
+            # The file holds what the harness receives, which its masking reads.
+            if _kept is not None:
+                _kept.write(last.encode("utf-8"))
+            self.buffer += last
             _state["truncated"] = True
             self.flush()
             return len(text)
+        if _kept is not None:
+            _kept.write(encoded)
         self.buffer += text
         cut = self.buffer.rfind("\n") + 1
         if len(self.buffer) >= OUTPUT_CHUNK:
@@ -1166,8 +1483,10 @@ def _execute_cell(code, namespace, asynchronous):
 def _run(message, namespace, asynchronous):
     exec_id = message["id"]
     started = time.monotonic()
-    status, value, error = "ok", None, None
+    status, value, error, kept = "ok", None, None, None
     try:
+        if _kept is not None:
+            _kept.start()
         with _state_lock:
             _state.update(exec_id=exec_id, interrupt=None, output_bytes=0, truncated=False)
         try:
@@ -1177,6 +1496,8 @@ def _run(message, namespace, asynchronous):
                 # The cell's code is over: a pending interrupt is no longer sent nor raised.
                 _state["interrupt"] = "closed"
             _flush_outputs()
+            if _kept is not None:
+                kept = _kept.finish()
     except KeyboardInterrupt:
         # Also covers an interrupt that lands just after the cell finished.
         status, error = "interrupted", "Interrupted by the harness."
@@ -1185,8 +1506,11 @@ def _run(message, namespace, asynchronous):
     finally:
         with _state_lock:
             _state.update(exec_id=None, interrupt=None)
-    return {"type": "result", "exec_id": exec_id, "status": status, "value": value,
-            "error": error, "duration_ms": int((time.monotonic() - started) * 1000)}
+    result = {"type": "result", "exec_id": exec_id, "status": status, "value": value,
+              "error": error, "duration_ms": int((time.monotonic() - started) * 1000)}
+    if kept is not None:
+        result["kept_output"] = kept
+    return result
 
 
 # An interrupt is a real SIGINT: `_thread.interrupt_main` only sets a flag, which a cell blocked
@@ -1273,7 +1597,11 @@ def main():
     # container the environment is cleared, so there is none.
     extra = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
     sys.path[1:1] = [entry for entry in extra if entry not in sys.path]
+    global _kept
     helpers = init.get("helpers") or ()
+    if init.get("outputs"):
+        _kept = _KeptOutput(init["outputs"], init["worktree"])
+        _kept.sweep()
     if "service" in helpers:
         Host.service = _service
     if "web" in helpers:
@@ -1313,6 +1641,8 @@ def main():
                     _request_interrupt(message.get("id"))
                 elif kind == "host_reply":
                     host.deliver(message)
+                elif kind == "keep_output" and _kept is not None:
+                    _kept.settle(message.get("number"), message.get("keep") is True)
                 elif kind == "shutdown":
                     break
         except BaseException:

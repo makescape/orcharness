@@ -956,6 +956,8 @@ impl Harness {
             startup_timeout: Duration::from_secs(15),
             limits: self.kernel_limits(),
             helpers,
+            // Off by default: review left the kept file's guarantees open (kernel-python.md).
+            keep_outputs: self.config.flags.on(Flag::KernelKeepOutputs),
         });
         let search = self.search_for(&worktree, common_dir, task_id);
         let mut task = Task {

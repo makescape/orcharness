@@ -140,9 +140,12 @@ impl Harness {
             turn_control: &task.turn_control,
             messages: messages.as_deref_mut(),
             cell_final: None,
+            withheld: false,
+            tails: Default::default(),
         };
         let outcome = task.kernel.exec(code, &mut handler)?;
         handler.flush();
+        let withheld = handler.withheld;
         let (failure, output, images) = (handler.failure, handler.output, handler.images);
         let mut cell_images = handler.cell_images;
         let cell_final = handler.cell_final;
@@ -178,6 +181,10 @@ impl Harness {
         // with the values read during the cell too: the file may be gone since.
         let values = task.secrets.values_with(&seen);
         let (mut output, held) = engine_output(&outcome, &output, state_lost, &values);
+        if let Some(kept) = outcome.kept_output {
+            let withheld = withheld || held.redacted || !held.masked.is_empty();
+            output["keptOutput"] = settle_kept_output(&mut task.kernel, kept, withheld);
+        }
         // Stopped for a cap between two cells: the model learns why its state is gone.
         if let Some(notice) = restarted {
             output["kernelRestarted"] = json!(notice);
@@ -261,6 +268,40 @@ impl Harness {
         self.record(&task.id, Some(turn), "kernel.files", payload)?;
         Ok(paths)
     }
+}
+
+/// What the model is told of the output the kernel kept, composed here: the kernel's
+/// report holds only numbers and a closed status. A file whose output the masking
+/// or the redaction changed is deleted, never kept: its value would read in clear
+/// from the file once the value changed and the masking no longer knew it.
+fn settle_kept_output(
+    kernel: &mut codeharness_kernel::KernelSupervisor,
+    kept: codeharness_kernel::KeptOutput,
+    withheld: bool,
+) -> Value {
+    use codeharness_kernel::KeptStatus;
+    let status = match (kept.status, kept.number) {
+        (KeptStatus::Pending, Some(number)) => {
+            let sent = kernel.settle_kept_output(number, !withheld);
+            match (withheld, sent) {
+                (true, _) => "withheld",
+                (false, true) => {
+                    let path = kernel.kept_output_path(number);
+                    return json!({
+                        "status": "kept",
+                        "path": path.to_string_lossy(),
+                        "bytes": kept.bytes,
+                        "removed": kept.removed,
+                    });
+                }
+                (false, false) => "failed",
+            }
+        }
+        (KeptStatus::Pending, None) | (KeptStatus::Failed, _) => "failed",
+        (KeptStatus::Unsafe, _) => "unsafe",
+        (KeptStatus::Unsupported, _) => "unsupported",
+    };
+    json!({ "status": status, "bytes": kept.bytes, "removed": kept.removed })
 }
 
 /// Private index of the cell snapshots: in the scratch directory, outside the

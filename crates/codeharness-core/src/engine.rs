@@ -774,6 +774,37 @@ fn cut(text: &str, limit: usize) -> String {
     )
 }
 
+/// Where the rest of a cut result is: what the harness made of the output the
+/// kernel kept (`keptOutput`, composed by `harness/cell.rs`, see
+/// `docs/agents/kernel-python.md`). Bounded: a host path and numbers.
+fn kept_note(kept: &Value) -> String {
+    let number = |key: &str| kept.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (bytes, removed) = (number("bytes"), number("removed"));
+    let mut note = String::from("\n--- full output ---\n");
+    match (
+        kept.get("status").and_then(Value::as_str),
+        kept.get("path").and_then(Value::as_str),
+    ) {
+        (Some("kept"), Some(path)) => {
+            note += &format!(
+                "The output of this cell (stdout and stderr, {bytes} bytes) is saved in {path}: \
+             read or search it from a later cell instead of running this one again."
+            )
+        }
+        (Some("withheld"), _) => {
+            note += "The output of this cell was not saved: it held a \
+             secret value, masked above."
+        }
+        _ => note += "The output of this cell could not be saved.",
+    }
+    if removed > 0 {
+        note += &format!(
+            " {removed} older saved outputs of this task were deleted to stay within its limit."
+        );
+    }
+    note
+}
+
 /// Text the model reads after a `run_code` call.
 pub fn render_result(result: &ToolResult) -> (bool, String) {
     match result {
@@ -800,7 +831,13 @@ pub fn render_result(result: &ToolResult) -> (bool, String) {
                     text += &format!("\n--- {label} ---\n{value}");
                 }
             }
-            let mut text = cut(&text, MODEL_OUTPUT_LIMIT);
+            let note = output
+                .get("keptOutput")
+                .filter(|kept| text.len() > MODEL_OUTPUT_LIMIT && kept.is_object())
+                .map(kept_note)
+                .unwrap_or_default();
+            // The note counts in what the model reads.
+            let mut text = cut(&text, MODEL_OUTPUT_LIMIT.saturating_sub(note.len())) + &note;
             if !images.is_empty() {
                 // After the cut: the model must learn what it is about to see.
                 text += &format!("\n--- images attached ({}) ---", images.len());
@@ -1135,5 +1172,53 @@ mod tests {
         let long = "é".repeat(MODEL_OUTPUT_LIMIT);
         let cut_text = cut(&long, MODEL_OUTPUT_LIMIT);
         assert!(cut_text.len() < long.len() && cut_text.contains("octets omis"));
+    }
+
+    #[test]
+    fn a_cut_result_names_the_file_that_keeps_the_whole_output() {
+        let render = |kept: Value, stdout: &str| {
+            render_result(&ToolResult::Completed {
+                id: "c".into(),
+                output: json!({ "status": "ok", "stdout": stdout, "durationMs": 3, "keptOutput": kept }),
+                images: Vec::new(),
+            })
+            .1
+        };
+        let long = "x".repeat(2 * MODEL_OUTPUT_LIMIT);
+        let kept = json!({ "status": "kept", "path": "/s/home/outputs/1.txt", "bytes": 49152, "removed": 0 });
+        let text = render(kept.clone(), &long);
+        // The note fits in what the model reads (beside the cut's own marker).
+        assert!(text.len() <= MODEL_OUTPUT_LIMIT + 64, "{}", text.len());
+        assert!(
+            text.ends_with("--- full output ---\nThe output of this cell (stdout and stderr, 49152 bytes) is saved in /s/home/outputs/1.txt: read or search it from a later cell instead of running this one again."),
+            "{text}"
+        );
+        // Nothing was cut: the model already read everything.
+        assert!(!render(kept, "court").contains("full output"));
+        let removed = render(
+            json!({ "status": "kept", "path": "/s/o/2.txt", "bytes": 9000, "removed": 2 }),
+            &long,
+        );
+        assert!(
+            removed.contains("2 older saved outputs of this task were deleted"),
+            "{removed}"
+        );
+        let withheld = render(
+            json!({ "status": "withheld", "bytes": 49152, "removed": 0 }),
+            &long,
+        );
+        assert!(
+            withheld.ends_with("it held a secret value, masked above."),
+            "{withheld}"
+        );
+        // Whatever else, no free text: one fixed sentence.
+        let unsafe_dir = render(
+            json!({ "status": "unsafe", "bytes": 1, "removed": 0, "path": "x".repeat(1 << 20) }),
+            &long,
+        );
+        assert!(unsafe_dir.ends_with("could not be saved."), "{unsafe_dir}");
+        assert!(unsafe_dir.len() <= MODEL_OUTPUT_LIMIT + 64);
+        // A cut without a kept file reads as before.
+        assert!(!render(Value::Null, &long).contains("full output"));
     }
 }
