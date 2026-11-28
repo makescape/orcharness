@@ -87,7 +87,8 @@ mod workers;
 pub use agents::{AgentDeadline, AgentSource};
 pub use apply::{last_applied, pending_apply, Applied};
 pub use budget::{
-    cost, price, Budget, Crossing, Limit, PoolView, Price, Spend, PRICES_AS_OF, WARNING_RATIO,
+    cost, price, Budget, Cost, Crossing, Limit, PoolView, Price, Rates, Spend, Tier, PRICES_AS_OF,
+    WARNING_RATIO,
 };
 pub use checkpoints::{CheckpointRestored, Forked};
 pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus};

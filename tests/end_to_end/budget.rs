@@ -215,6 +215,49 @@ fn a_failed_turn_keeps_its_usage_and_an_unknown_price_is_said() {
     harness.close_task(task).unwrap();
 }
 
+/// 300 000 uncached input tokens of GPT-6.2 Sol: 1.20 $ at its long-context rate,
+/// 0.60 $ at the standard rate only.
+fn long_request() -> ScriptedEngine {
+    ScriptedEngine::new(vec![
+        EngineStep::Usage(vec![TokenUsage {
+            model: Some("gpt-6.2-sol".into()),
+            input: 300_000,
+            ..TokenUsage::default()
+        }]),
+        EngineStep::Say {
+            text: "never said".into(),
+        },
+    ])
+}
+
+#[test]
+fn a_long_request_crosses_the_dollar_limit() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let usd = Budget {
+        tokens: None,
+        usd: Some(1.0),
+    };
+    let harness = open(dir.path(), usd, &[]);
+    let mut task = harness.create_task(&repo, "budget-tiers", "HEAD").unwrap();
+    let error = harness
+        .run_turn(&mut task, "Lis", &mut long_request())
+        .unwrap_err();
+    assert!(matches!(error, HarnessError::Budget(_)), "{error}");
+    let events = harness.journal().task_events("budget-tiers").unwrap();
+    let spent = last(&events, "budget.usage");
+    assert!(
+        (spent["usd"].as_f64().unwrap() - 1.2).abs() < 1e-9,
+        "{spent}"
+    );
+    assert_eq!(spent["estimated"], true);
+    assert_eq!(last(&events, "budget.exceeded")["limit"], "usd");
+    harness.close_task(task).unwrap();
+}
+
 /// Holds its turn until the test lets it end.
 struct Held(mpsc::Receiver<()>);
 

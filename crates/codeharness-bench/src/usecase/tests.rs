@@ -82,6 +82,27 @@ fn a_run_counts_its_workers_and_adds_what_they_spent() {
     assert_eq!((run.tokens, run.cost_usd), (Some(1800), None));
 }
 
+/// A cost codeharness marked estimated stays so in the report, workers included.
+#[test]
+fn an_estimated_cost_is_reported_as_such() {
+    let usage = |estimated: Option<bool>| {
+        let mut payload =
+            serde_json::json!({ "tokens": 10, "usd": 1.0, "priced": true, "models": [] });
+        if let Some(estimated) = estimated {
+            payload["estimated"] = estimated.into();
+        }
+        event("budget.usage", payload)
+    };
+    // A journal from before `estimated` reads as exact.
+    let mut run = metrics(&[usage(None)], 1.0);
+    assert!(!run.cost_estimated);
+    run.add_worker(&metrics(&[usage(Some(false))], 0.0));
+    assert!(!run.cost_estimated);
+    run.add_worker(&metrics(&[usage(Some(true))], 0.0));
+    assert!(run.cost_estimated);
+    assert_eq!(run.cost_usd, Some(3.0));
+}
+
 /// A review arm is judged on what the journal proves: the trigger configured last, the
 /// candidates verified and the reviewer sessions that really started.
 #[test]
@@ -287,6 +308,13 @@ fn the_cold_cost_bills_carried_tokens_as_cache_writes() {
         1.0,
     );
     assert_eq!(cold.cold_cost_usd, Some(1.0));
+    // A cost at a tier: the standard rates would not rebuild it, so the cold cost is
+    // unknown.
+    let mut tiered = budget(0, 10, 1.0);
+    tiered.payload["estimated"] = true.into();
+    let m = metrics(&[request.clone(), tiered], 1.0);
+    assert_eq!(m.cold_cost_usd, None);
+    assert_eq!(m.cost_usd, Some(1.0));
 }
 
 #[test]

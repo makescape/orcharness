@@ -3,7 +3,8 @@
 //! sub-agents, journaled at each report (`budget.usage`) and read again when the
 //! task is reopened. The engine never knows the rule.
 //!
-//! - [`prices`]: the one table of prices per model, with the date it was read
+//! - [`prices`]: the one table of prices per model, with the date it was read and
+//!   its tiers by prompt size
 //! - [`spend`]: what a task spent, warnings at 80 % and the limit, pure
 //!
 //! At 80 % of a limit, `budget.warning`; at 100 %, `budget.exceeded`, and the turn
@@ -16,7 +17,7 @@ mod prices;
 mod spend;
 
 pub use pool::PoolView;
-pub use prices::{cost, price, Price, PRICES_AS_OF};
+pub use prices::{cost, price, Cost, Price, Rates, Tier, PRICES_AS_OF};
 pub use spend::{Budget, Crossing, Limit, Spend, WARNING_RATIO};
 
 use super::{Harness, HarnessError, Task};
@@ -223,8 +224,9 @@ impl Harness {
         }
         payload["models"] = json!(usages);
         let pool_stop = if self.pool_enabled() {
-            let priced: f64 = usages.iter().filter_map(cost).sum();
-            let delta = json!({ "tokens": added.tokens, "usd": added.usd, "knownUsd": priced });
+            let delta = json!({
+                "tokens": added.tokens, "usd": added.usd, "knownUsd": added.known_usd,
+            });
             self.record_pool_usage(ids, turn, payload, source, delta)?
         } else {
             self.record(ids.0, Some(turn), "budget.usage", payload)?;

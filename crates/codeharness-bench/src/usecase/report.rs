@@ -231,6 +231,7 @@ pub fn bench_record(reports: &[RunReport], meta: Value) -> Value {
                 "failedActions": m.failed_actions,
                 "cards": m.cards,
                 "costUsd": m.cost_usd,
+                "costEstimated": m.cost_estimated,
                 "changedFiles": m.changed_files,
                 "tracedFiles": m.traced_files,
                 "workers": m.workers,
