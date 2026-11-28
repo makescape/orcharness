@@ -1,0 +1,39 @@
+# cargo-deny configuration for the Codeharness workspace.
+# CI runs `cargo deny check advisories bans sources` (harness.yml, job `dependencies`).
+# Locally: `cargo deny check advisories bans sources`.
+
+[graph]
+# Every feature, so optional crates (the `server` and `acp` builds) are audited too.
+all-features = true
+
+[advisories]
+version = 2
+# A yanked crate in Cargo.lock fails the check like a vulnerability.
+yanked = "deny"
+# Each exception names the advisory, why it does not apply or cannot be fixed yet,
+# and the date it was reviewed. Remove the entry as soon as a fixed release lands.
+ignore = [
+  # chrono is declared unmaintained; no vulnerability is reported and no release fixes it.
+  # Only codeharness-host uses it (schedules, Windows account dates). Replacing it with jiff
+  # or time is its own change. Reviewed 2026-11-28; revisit on any chrono advisory or by 2027-02-28.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, not a vulnerability; migration off chrono not done yet (reviewed 2026-11-28)" },
+]
+
+[licenses]
+# Not enforced yet: the workspace declares no license of its own and the maintainers
+# have not chosen an allow-list. CI does not run this section.
+version = 2
+allow = []
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+# Every dependency comes from crates.io; Cargo.lock has no git dependency
+# (checked 2026-11-28). A new git or registry source fails the check.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -73,6 +73,10 @@ Rust clients pin `codeharness-host`, `codeharness-rpc`, `codeharness-platform`, 
 
 Codescape pins the repository, version, and revision in [`harness.lock`](https://github.com/makescape/codescape/blob/main/harness.lock). Its `make harness` target builds the pinned revision and installs the package. The native Claude bridge can also be supplied separately as `claude-sdk/dist/codeharness-claude-sdk` with its `manifest.json`. [Bridge packaging](claude-sdk/README.md)
 
+## Security
+
+Model-written code runs in a sandboxed kernel whose limits depend on the permission mode and the platform. [Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
+
 ## Repository layout
 
 - Core runtime, engines, kernels, containment, Git, and storage. [crates/](crates/)

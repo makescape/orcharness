@@ -43,9 +43,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: latest
 
@@ -121,7 +121,7 @@ jobs:
           rustup default stable
           rustc --version
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.resolve.outputs.run == 'true'
         with:
           workspaces: . -> target
@@ -139,7 +139,7 @@ jobs:
           echo "CODEHARNESS_CLAUDE_SDK=$PWD/dist/codeharness-claude-sdk" >> "$GITHUB_ENV"
 
       # OpenCode's turns run cells in the Python kernel, as in harness.yml.
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         if: steps.resolve.outputs.run == 'true' && matrix.engine == 'opencode'
         with:
           python-version: '3.13'
