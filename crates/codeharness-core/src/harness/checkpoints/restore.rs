@@ -129,6 +129,8 @@ impl Harness {
             .record(&task.id, None, "checkpoint.restored", payload)?
             .seq;
         self.invalidate_rlm_state(task, epoch)?;
+        // The kept variables describe files that went back: none in the new kernel.
+        task.rlm.variables.discard();
         task.add_note(note);
         Ok(restored)
     }

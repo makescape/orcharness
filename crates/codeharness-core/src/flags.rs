@@ -33,6 +33,9 @@ pub enum Flag {
     KernelRlmState,
     /// A cut cell output kept whole in a file of the kernel's scratch, named in the result.
     KernelKeepOutputs,
+    /// The namespace's top-level JSON variables, kept in the host's memory after each cell
+    /// and set again in a kernel that restarts within the session (`harness::rlm::variables`).
+    KernelRlmVariables,
     KernelExplicitMessages,
     /// Engine processes (codex app-server, Claude Code) under their own sandbox profile.
     EngineSandbox,
@@ -182,6 +185,10 @@ pub const FLAGS: &[FlagSpec] = &[
     },
     FlagSpec { flag: Flag::KernelRlmState, name: "kernel.rlm_state", default: false, stage: Stage::Experimental,
         block: "Noyau", summary: "Sauvegarde explicite de données Python structurées par session." },
+    FlagSpec { flag: Flag::KernelRlmVariables, name: "kernel.rlm_variables", default: false, stage: Stage::Experimental,
+        block: "Noyau", summary: "Les variables Python de premier niveau en JSON pur sont gardées en mémoire par \
+                  l'hôte et remises dans un kernel qui redémarre pendant la session ; rien n'est écrit \
+                  sur disque ni rendu à la réouverture." },
     FlagSpec {
         flag: Flag::KernelKeepOutputs,
         name: "kernel.keep_outputs",
@@ -646,6 +653,7 @@ mod tests {
                 "kernel.rlm": { "on": false, "source": "default" },
                 "kernel.jobs": { "on": true, "source": "default" },
                 "kernel.rlm_state": { "on": false, "source": "default" },
+                "kernel.rlm_variables": { "on": false, "source": "default" },
                 "secrets.broker": { "on": false, "source": "default" },
                 "providers.declarative": { "on": false, "source": "default" },
                 "schedules": { "on": false, "source": "default" },

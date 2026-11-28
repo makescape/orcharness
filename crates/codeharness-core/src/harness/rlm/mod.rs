@@ -2,6 +2,8 @@
 mod jobs;
 pub(super) use jobs::shown_command;
 mod state;
+mod variables;
+pub(super) use variables::restored_note;
 
 use super::{Harness, HarnessError, Task};
 use crate::flags::Flag;
@@ -13,6 +15,8 @@ pub(super) struct Runtime {
     pub(super) jobs: jobs::Jobs,
     pub(super) job_wait_noticed: bool,
     pub(super) state: state::State,
+    /// In memory only: for a kernel that restarts within this session.
+    pub(super) variables: variables::Variables,
     pub(super) query_turn: u32,
     pub(super) query_count: u32,
     pub(super) query_unmeasured: bool,
@@ -25,6 +29,11 @@ impl Harness {
 
     pub(super) fn rlm_state_enabled(&self) -> bool {
         self.config.flags.on(Flag::KernelRlmState)
+    }
+
+    /// The namespace's JSON variables, kept in memory for a kernel that restarts.
+    pub(super) fn rlm_variables_enabled(&self) -> bool {
+        self.config.flags.on(Flag::KernelRlmVariables)
     }
 
     /// Background commands asked for: `kernel.jobs`, or `kernel.rlm` which includes them.

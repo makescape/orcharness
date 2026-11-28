@@ -1,7 +1,8 @@
 # Experimental Python runtime
 
 Set `kernel.rlm=on` for top-level `await` and bounded model subcalls; it includes background commands. Set
-`kernel.rlm_state=on` independently for explicit JSON persistence. Both flags default off. Background commands have
+`kernel.rlm_state=on` independently for explicit JSON persistence, and `kernel.rlm_variables=on` to keep the
+namespace's JSON variables through a kernel restart. These flags default off. Background commands have
 their own flag, `kernel.jobs`, on by default since 21/11/2026. Reopen the session after changing machine flags.
 
 ## Cells
@@ -68,4 +69,52 @@ A task token budget is required. Queries run sequentially, at most four per turn
 
 `codeharness.state.save(name, value)` stages JSON data for the next successful checkpoint. `codeharness.state.load(name)` reads it by name. codeharness saves up to 1 MiB per entry and 8 MiB per session in a private, atomically replaced file. It checks for detected secrets and refuses staging in a tainted task. Reopen lists the names available at the current checkpoint. Restore and rebase invalidate the previous state, and a fork starts with empty state. Python code, functions, imports and process handles are never deserialized.
 
+## Variables through a kernel restart
+
+`kernel.rlm_variables` is independent of `kernel.rlm_state` and of the `rlm.state_save` permission: it writes nothing
+to disk. With its final result, each cell that Python ends, failed or not, carries the namespace's top-level variables
+whose value is pure JSON: `int` within 64 bits, `float` finite and under 2^63, `str`, `bool`, `None`, and `list` and
+`dict` of these with string keys, nested at most 32 deep. Exact types only, compared by identity: a tuple, a subclass
+(numpy scalar, `IntEnum`, `OrderedDict`), an object, a function, a module, a DataFrame or an array is left out, never
+converted, and no hook of the cell's classes runs (the cyclic collector is off during the walk). Private names
+(`_x`), keywords, non-ASCII names and the kernel's own (`codeharness`, `HostError`) are left out.
+
+The host keeps the last snapshot in memory, the task's only. It checks it again as untrusted input (names, nesting,
+1 MiB per variable, 256 variables, 4 MiB in all, the largest left out first; integers out of range refused, not read
+as floats) and drops every variable whose name, key, decoded string or number holds a secret, of a known format or
+from the task's secret files. A snapshot replaces the previous one whole, so a deleted variable does not come back. A
+result without one keeps the previous; an interrupted or timed-out cell drops it; a crash or a cap keeps it. A
+tainted session keeps none and drops what it had as soon as it is seen tainted; a checkpoint restore or a rebase drops
+it too.
+
+When the kernel restarts within the session (crash, memory or CPU cap, mode change), the snapshot is checked again
+against the secrets known then and set in the new kernel's namespace before its first cell, through the init frame,
+read with the JSON parser; the kernel itself refuses its own, private and keyword names. That cell's result tells the
+model how many variables came back, never their names, and that imports, functions, other objects and open files must
+be redone; the note goes through the result's normal masking. With nothing to set, the loss warning stays.
+
+What it does not do: nothing survives closing the task or stopping the host; a reopened or forked task starts with
+an empty kernel, as before. The init frame is written by a thread, under the kernel's start deadline. The kernel bounds
+its walk (about a million elements, a container counting 16) before allocating; measured on macOS with 2.6 MiB of
+variables and 100 000 other objects: about 24 ms per cell in the kernel.
+
 See the [corpus benchmark](../../tools/bench/rlm/README.md) for the comparison with `run_code` alone.
+
+### Known defects: keep `kernel.rlm_variables` off (review of 28/11/2026)
+
+Two rounds of review left these open, and the flag was merged off by default for that reason. With it on:
+
+- Data from a Full access kernel crosses into a confined one: a cell in Full access can load a credential from the
+  user's home into a variable, and after a switch to Auto or Plan the confined kernel gets it back, although its
+  sandbox denies the file. A snapshot is not bound to the confinement that produced it.
+- A secret the host rejected can be replayed: the init of a new kernel uses the cached secrets before refreshing
+  them, and filtering leaves the cached snapshot whole; once the secret file is removed or rotated, a later restart
+  can give the old value back.
+- A startup process that sends `Result` before `Ready` gets its raw variables into the client's status error, outside
+  the journal's masking; a restore or rebase whose bookkeeping fails after the worktree changed can keep stale
+  variables; a snapshot encoded after the cell's interrupt window can outlast its deadline and still be accepted.
+- With the flag off the host still decodes the `variables` field of a result frame it receives (bounded by the frame
+  size) before dropping it.
+
+To come back to: a snapshot bound to the confinement profile that produced it and dropped at any change of it,
+secrets refreshed before every init, and decoding bounded before any work in the host.

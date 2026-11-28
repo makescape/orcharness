@@ -759,3 +759,213 @@ fn interrupted_job_is_recovered_once_and_corrupt_saved_data_is_reported() {
     assert_eq!(stopped[0].payload["status"], "interrupted");
     h.close_task(reopened.task).unwrap();
 }
+
+const VARIABLES: &[&str] = &["kernel.rlm_variables"];
+const CRASH: &str = "import os\nos._exit(1)";
+const KEY: &str = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+
+/// Plays `cells` in one turn and returns what the model read of each result.
+fn read_turn(
+    h: &codeharness::Harness,
+    task: &mut codeharness::Task,
+    cells: &[&str],
+) -> Vec<String> {
+    let (mut engine, read) = crate::secret_values::Recording::new(cells);
+    h.run_turn(task, "Calcule", &mut engine).unwrap();
+    let read = read.lock().unwrap().clone();
+    read
+}
+
+fn harness_with(dir: &Path, flags: &[&str], cell_timeout: u64) -> codeharness::Harness {
+    use codeharness::permissions::{Decision, StaticApprover};
+    let data = dir.join("data");
+    let mut config = codeharness::HarnessConfig::new(&data);
+    let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+    config.flags = codeharness::flags::Flags::load(&data, None, &flags).unwrap();
+    config.exec_timeout = std::time::Duration::from_secs(cell_timeout);
+    codeharness::Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_restarted_kernel_gets_the_json_variables_back_and_is_told_how_many() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), VARIABLES, Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "restart", "HEAD").unwrap();
+    let define = format!(
+        r#"
+import json
+rows = [{{'city': 'Lyon', 'sales': 3, 'share': 0.25, 'ok': True, 'note': None}}]
+total = 8
+deleted = 'soon gone'
+changed = [1]
+obj = object()
+pair = (1, 2)
+keyed = {{1: 'a'}}
+nan = float('nan')
+huge = 2 ** 70
+large_float = 1e30
+deep = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+_private = 1
+def helper():
+    return 1
+key = {KEY:?}
+pem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1c2Vjb25kIGxpbmUgb2YgYSBrZXk\n-----END RSA PRIVATE KEY-----\n'
+class Meta(type):
+    def __hash__(cls):
+        raise RuntimeError('a hook of the cell ran')
+    def __eq__(cls, other):
+        raise RuntimeError('a hook of the cell ran')
+class Odd(metaclass=Meta):
+    pass
+odd = [Odd()]
+"#
+    );
+    let check =
+        "[name for name in ('rows', 'total', 'deleted', 'changed', 'obj', 'pair', 'keyed', \
+                 'nan', 'huge', 'large_float', 'deep', '_private', 'helper', 'key', 'pem', 'odd', \
+                 'json') if name in globals()], rows[0]['share'], total";
+    let read = read_turn(
+        &h,
+        &mut t,
+        &[
+            &define,
+            "del deleted\nchanged = object()\n1 / 0",
+            CRASH,
+            check,
+        ],
+    );
+    assert!(read[0].starts_with("status: ok"), "{}", read[0]);
+    assert!(read[1].starts_with("status: error"), "{}", read[1]);
+    let last = read.last().unwrap();
+    assert!(last.contains("(['rows', 'total'], 0.25, 8)"), "{last}");
+    assert!(
+        last.contains("NOTE: 2 JSON variable(s) of earlier cells were set again"),
+        "{last}"
+    );
+    assert!(!last.contains("WARNING"), "{last}");
+    assert!(
+        !read
+            .iter()
+            .any(|text| text.contains("a hook of the cell ran")),
+        "{read:?}"
+    );
+    let events = h.journal().task_events("restart").unwrap();
+    let started = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "kernel.started")
+        .unwrap();
+    assert_eq!(started.payload["restored"], 2);
+    h.close_task(t).unwrap();
+
+    // Closed, then reopened: nothing comes back, nothing was written.
+    let mut reopened = h.reopen_task("restart").unwrap();
+    assert!(reopened
+        .recap
+        .contains("variables, imports and files kept in memory by earlier cells are gone"));
+    let after = cell(&h, &mut reopened.task, "'rows' in globals()");
+    assert_eq!(after["value"], "False");
+    assert!(!directory
+        .path()
+        .join("data/scratch/restart/rlm-state.json")
+        .exists());
+    h.close_task(reopened.task).unwrap();
+}
+
+#[test]
+fn a_missing_snapshot_keeps_the_last_and_an_interrupted_cell_drops_it() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with(directory.path(), VARIABLES, 1);
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "missing", "HEAD").unwrap();
+    // The second cell breaks the kernel's walk: no snapshot comes with its result.
+    let read = read_turn(
+        &h,
+        &mut t,
+        &[
+            "kept = 1",
+            "import sys\nsys.modules['__main__']._json_variables = None\nlater = 2",
+            CRASH,
+            "'kept' in globals(), 'later' in globals()",
+        ],
+    );
+    assert!(read[1].starts_with("status: ok"), "{read:?}");
+    assert!(read.last().unwrap().contains("(True, False)"), "{read:?}");
+    let read = read_turn(
+        &h,
+        &mut t,
+        &["import time\ntime.sleep(30)", CRASH, "'kept' in globals()"],
+    );
+    assert!(read[0].starts_with("status: interrupted"), "{}", read[0]);
+    let last = read.last().unwrap();
+    assert!(last.contains("False"), "{last}");
+    assert!(last.contains("WARNING: the kernel restarted"), "{last}");
+    h.close_task(t).unwrap();
+}
+
+#[test]
+fn a_tainted_session_keeps_no_variable() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), VARIABLES, Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "tainted", "HEAD").unwrap();
+    let read = read_turn(
+        &h,
+        &mut t,
+        &[
+            "early = 1",
+            &format!("late = 2\nprint({KEY:?})"),
+            CRASH,
+            "'early' in globals(), 'late' in globals()",
+        ],
+    );
+    assert!(!t.taint().is_empty());
+    let last = read.last().unwrap();
+    assert!(last.contains("(False, False)"), "{last}");
+    assert!(last.contains("WARNING"), "{last}");
+    h.close_task(t).unwrap();
+}
+
+#[test]
+fn a_restore_drops_the_variables_and_the_flag_off_changes_nothing() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), VARIABLES, Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "restored", "HEAD").unwrap();
+    cell(&h, &mut t, "kept = [1]");
+    h.restore_checkpoint(&mut t, "base").unwrap();
+    assert_eq!(cell(&h, &mut t, "'kept' in globals()")["value"], "False");
+    h.close_task(t).unwrap();
+
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &["kernel.rlm_state"], Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "off", "HEAD").unwrap();
+    let read = read_turn(
+        &h,
+        &mut t,
+        &[
+            "kept = [1]\ncodeharness.state.save('rows', [1])",
+            CRASH,
+            "'kept' in globals()",
+        ],
+    );
+    let last = read.last().unwrap();
+    assert!(last.contains("False") && last.contains("WARNING"), "{last}");
+    h.close_task(t).unwrap();
+    // The explicit state's file is the one it always was.
+    let path = directory.path().join("data/scratch/off/rlm-state.json");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let keys: Vec<_> = saved.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["checkpoint", "epoch", "task", "values", "version"]);
+}

@@ -243,7 +243,12 @@ impl Kernel {
                     error,
                     duration_ms,
                     kept_output,
+                    variables,
                 })) if exec_id == id => {
+                    // With the final result only: one snapshot per cell, never one mid-cell.
+                    if let Some(values) = variables {
+                        handler.on_variables(values);
+                    }
                     let status = match status {
                         ExecStatus::Ok => Outcome::Ok,
                         ExecStatus::Error => Outcome::Error,

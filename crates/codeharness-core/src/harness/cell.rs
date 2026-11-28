@@ -63,9 +63,22 @@ impl Harness {
         let turn = task.turn;
         let mut state_lost = false;
         let mut restarted = None;
-        if let Some(start) = task.kernel.ensure_started()? {
+        let variables = self.rlm_variables_enabled();
+        let mut restored = 0;
+        // A tainted session keeps nothing, from the moment it is marked.
+        if !task.taint.sources().is_empty() {
+            task.rlm.variables.discard();
+        }
+        // Only for a kernel that starts now: the variables kept in memory, checked against
+        // the secrets known now, before its first cell.
+        let restore = || match variables {
+            true => task.rlm.variables.restore(&task.secrets.values()),
+            false => Default::default(),
+        };
+        if let Some(start) = task.kernel.ensure_started_with(restore)? {
             state_lost = start.state_lost;
             restarted = start.notice.clone();
+            restored = start.restored;
             self.record(
                 &task.id,
                 Some(turn),
@@ -142,6 +155,7 @@ impl Harness {
             cell_final: None,
             withheld: false,
             tails: Default::default(),
+            variables: None,
         };
         let outcome = task.kernel.exec(code, &mut handler)?;
         handler.flush();
@@ -149,6 +163,7 @@ impl Harness {
         let (failure, output, images) = (handler.failure, handler.output, handler.images);
         let mut cell_images = handler.cell_images;
         let cell_final = handler.cell_final;
+        let reported = handler.variables.take();
         let provided = handler.secrets.take_provided();
         let (touched, seen) = handler.secrets.into_parts();
         // A credential the broker sent stays masked for the rest of the task.
@@ -180,7 +195,7 @@ impl Harness {
         // The whole output, and the value of the last line, which no chunk carried,
         // with the values read during the cell too: the file may be gone since.
         let values = task.secrets.values_with(&seen);
-        let (mut output, held) = engine_output(&outcome, &output, state_lost, &values);
+        let (mut output, held) = engine_output(&outcome, &output, state_lost, restored, &values);
         if let Some(kept) = outcome.kept_output {
             let withheld = withheld || held.redacted || !held.masked.is_empty();
             output["keptOutput"] = settle_kept_output(&mut task.kernel, kept, withheld);
@@ -214,6 +229,19 @@ impl Harness {
                 "\n"
             };
             output["stdout"] = json!(format!("{stdout}{separator}{note}"));
+        }
+        if variables {
+            use codeharness_kernel::Outcome;
+            match outcome.status {
+                // After the taint of this very cell: a session it tainted keeps nothing.
+                _ if !task.taint.sources().is_empty() => task.rlm.variables.discard(),
+                // A cell Python ended, failed or not: its namespace is what the next sees.
+                Outcome::Ok | Outcome::Error => task.rlm.variables.received(reported, &values),
+                // What an interrupted cell left half done is not kept.
+                Outcome::Interrupted | Outcome::TimedOut => task.rlm.variables.discard(),
+                // A crash or a cap: the kernel restarts with what the last cell left.
+                Outcome::Crashed | Outcome::MemoryLimit | Outcome::CpuLimit => {}
+            }
         }
         if outcome.status == codeharness_kernel::Outcome::Ok {
             if let (Some(messages), Some(text)) = (messages, cell_final) {
@@ -337,11 +365,16 @@ pub(super) fn engine_output(
     outcome: &ExecOutcome,
     output: &str,
     state_lost: bool,
+    restored: usize,
     values: &SecretValues,
 ) -> (Value, Held) {
     let mut value = serde_json::to_value(outcome).unwrap_or(Value::Null);
     value["stdout"] = json!(output);
     value["stateLost"] = json!(state_lost);
+    // Before the masking below, like the rest of what the model reads.
+    if restored > 0 {
+        value["variablesRestored"] = json!(super::rlm::restored_note(restored));
+    }
     let redacted = crate::taint::value_holds_secret(&value);
     let masked = values.mask_value(&mut value);
     if redacted {

@@ -345,6 +345,7 @@ impl Task {
             helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
             helpers.iter().any(|helper| helper == "web").then_some(super::web::INSTRUCTIONS),
             helpers.iter().any(|helper| helper == "rlm_state").then_some("Use `codeharness.state.save(name, value)` for explicit JSON data saved on a successful checkpoint; reload with `codeharness.state.load(name)`."),
+            helpers.iter().any(|helper| helper == "rlm_variables").then_some("If the kernel restarts within this session, top-level variables holding plain JSON (numbers, strings, booleans, None, lists and string-keyed dicts of them) are set again in the new one, within limits; objects, imports, functions and open files are not. Nothing is kept once the session is closed."),
             helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `codeharness.goal.get()` returns it (or `None`); `codeharness.goal.complete(summary)` claims it done, `codeharness.goal.block(reason)` says only the user can lift what stops it."),
             self.system
                 .as_ref()
@@ -856,7 +857,15 @@ impl Harness {
         let mut note = mode.change_note(Confinement::current());
         if restarted {
             note.push_str(
-                " The kernel restarted: variables and imports of earlier cells are gone.",
+                if self.rlm_variables_enabled()
+                    && !task.rlm.variables.is_empty()
+                    && task.taint.sources().is_empty()
+                {
+                    " The kernel restarted: the JSON variables of earlier cells are set again before \
+                     the next cell; imports, functions and other objects of earlier cells are gone."
+                } else {
+                    " The kernel restarted: variables and imports of earlier cells are gone."
+                },
             );
             self.stop_rlm_jobs(task)?;
         }
@@ -933,6 +942,9 @@ impl Harness {
         }
         if self.rlm_state_enabled() {
             helpers.push("rlm_state".into());
+        }
+        if self.rlm_variables_enabled() {
+            helpers.push("rlm_variables".into());
         }
         if self.goal_enabled() {
             helpers.push("goal".into());

@@ -822,7 +822,10 @@ pub fn render_result(result: &ToolResult) -> (bool, String) {
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
             );
-            if output.get("stateLost").and_then(Value::as_bool) == Some(true) {
+            // Saved variables came back: said instead of the loss.
+            if let Some(note) = output.get("variablesRestored").and_then(Value::as_str) {
+                text += &format!("\nNOTE: {note}");
+            } else if output.get("stateLost").and_then(Value::as_bool) == Some(true) {
                 text += "\nWARNING: the kernel restarted, variables from earlier cells are lost.";
             }
             for (label, key) in [("stdout", "stdout"), ("value", "value"), ("error", "error")] {

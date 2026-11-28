@@ -124,7 +124,7 @@ impl Harness {
         config.keep_outputs = false;
         config
             .helpers
-            .retain(|helper| helper != "say" && helper != "web");
+            .retain(|helper| !matches!(helper.as_str(), "say" | "web" | "rlm_variables"));
         let mut kernel = KernelSupervisor::new(config);
         self.record(
             &task.id,
@@ -298,8 +298,13 @@ impl Harness {
                             output: String::new(),
                         };
                         let result = kernel.exec(code, &mut reader)?;
-                        let (output, held) =
-                            engine_output(&result, &reader.output, false, &task.secrets.values());
+                        let (output, held) = engine_output(
+                            &result,
+                            &reader.output,
+                            false,
+                            0,
+                            &task.secrets.values(),
+                        );
                         for source in held.sources("verification") {
                             self.taint(&task.id, task.turn, &mut task.taint, source, &id)?;
                         }

@@ -796,3 +796,35 @@ fn a_cut_output_is_kept_whole_for_a_later_cell() {
     assert_eq!(String::from_utf8_lossy(&status.stdout), "");
     harness.close_task(task).unwrap();
 }
+
+/// Given back in the init frame, a name the kernel set itself, a private one or a
+/// keyword never replaces anything, whatever the harness sent.
+#[test]
+fn restored_variables_never_replace_the_kernels_own_names() {
+    let Some(python) = python() else { return };
+    let mut sb = sandbox(python, Duration::from_secs(10));
+    sb.config.helpers = vec!["rlm_variables".into()];
+    let mut kernel = KernelSupervisor::new(sb.config.clone());
+    let sent = json!({"codeharness": 1, "HostError": 2, "_x": 3, "None": 4, "kept": [5]});
+    let start = kernel
+        .ensure_started_with(|| sent.as_object().unwrap().clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        start.restored, 5,
+        "what the harness sent: it checks its own side"
+    );
+    let mut out = Recorder::default();
+    let result = kernel
+        .exec(
+            "type(codeharness).__name__, HostError.__name__, '_x' in globals(), \
+             globals().get('None'), kept",
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(
+        result.value.as_deref(),
+        Some("('Host', 'HostError', False, None, [5])")
+    );
+    kernel.shutdown();
+}

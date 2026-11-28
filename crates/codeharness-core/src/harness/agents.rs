@@ -791,7 +791,7 @@ impl Run<'_> {
         let outcome = kernel
             .exec(code, &mut handler)
             .map_err(|e| Failure::Engine(e.to_string()))?;
-        let (output, held) = engine_output(&outcome, &handler.output, state_lost, self.values);
+        let (output, held) = engine_output(&outcome, &handler.output, state_lost, 0, self.values);
         for source in held.sources("agent") {
             self.tainted(source);
         }

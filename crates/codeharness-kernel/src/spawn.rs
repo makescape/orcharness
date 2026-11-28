@@ -5,7 +5,7 @@ use crate::python::{kernel_path, python_prefix, system_path};
 use crate::{python_env, Event, Kernel, KernelConfig, KernelError, KERNEL_SOURCE, OUTPUTS_DIR};
 use codeharness_protocol::{self as protocol, FromKernel, ToKernel};
 use codeharness_sandbox::{self as sandbox, SandboxError, SandboxProfile};
-use std::io::{PipeReader, PipeWriter, Read};
+use std::io::{PipeReader, PipeWriter, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(unix)]
@@ -81,6 +81,14 @@ struct Launched {
 
 impl Kernel {
     pub fn spawn(config: &KernelConfig) -> Result<Self, KernelError> {
+        Self::spawn_with(config, serde_json::Map::new())
+    }
+
+    /// [`Self::spawn`], with JSON `variables` set in the namespace before the first cell.
+    pub fn spawn_with(
+        config: &KernelConfig,
+        variables: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, KernelError> {
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut setup = Setup::prepare(config.limits);
         let launched = match Self::launch(config, &setup) {
@@ -173,7 +181,7 @@ impl Kernel {
             executable,
             pid,
         };
-        kernel.send(&ToKernel::Init {
+        let init = ToKernel::Init {
             protocol: protocol::PROTOCOL_VERSION,
             task_id: config.task_id.clone(),
             worktree: config.worktree.to_string_lossy().into_owned(),
@@ -183,7 +191,19 @@ impl Kernel {
                 .keep_outputs
                 .then(|| config.scratch_dir.join(OUTPUTS_DIR))
                 .and_then(|dir| dir.to_str().map(str::to_owned)),
-        })?;
+            variables,
+        };
+        // Encoded here, written by a thread: a kernel that does not read its init (several
+        // MiB with variables, over a pipe's buffer) cannot block the start past its
+        // deadline. Killed then, the kernel closes the pipe and the write ends.
+        let mut frame = Vec::new();
+        protocol::write_frame(&mut frame, &init)?;
+        let writer = Arc::clone(&kernel.writer);
+        std::thread::spawn(move || {
+            if let Ok(mut writer) = writer.lock() {
+                let _ = writer.write_all(&frame).and_then(|()| writer.flush());
+            }
+        });
         match kernel.events.recv_timeout(config.startup_timeout) {
             Ok(Event::Frame(FromKernel::Ready {
                 protocol, python, ..

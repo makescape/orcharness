@@ -73,6 +73,8 @@ pub(super) struct TurnHandler<'a> {
     pub withheld: bool,
     /// The end of each stream, for a secret format cut between two chunks.
     pub tails: [String; 2],
+    /// The variables of the cell's final result, unchecked (`rlm::variables` checks them).
+    pub variables: Option<Value>,
 }
 
 /// Longer than any token format the redaction knows.
@@ -546,6 +548,10 @@ pub(super) fn load_skill(skills: &Skills, params: &Value) -> Result<Reply, Strin
 impl ExecHandler for TurnHandler<'_> {
     fn cancelled(&self) -> bool {
         self.turn_control.stopped().is_some()
+    }
+
+    fn on_variables(&mut self, values: Value) {
+        self.variables = Some(values);
     }
 
     fn on_output(&mut self, stream: Stream, text: &str) {
