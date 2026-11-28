@@ -1,0 +1,25 @@
+{
+  "format": "codeharness-ladder-protocol/1",
+  "version": 1,
+  "tiers": [
+    { "id": "L1", "cases": ["slug", "wordfreq"], "maxRunUsd": 1 },
+    { "id": "L2", "cases": ["bug", "ventes"], "maxRunUsd": 1.5 },
+    { "id": "L3", "cases": ["inventory", "ratelimit"], "maxRunUsd": 2 },
+    { "id": "L4", "cases": ["ledger", "slots"], "maxRunUsd": 3 },
+    { "id": "L5", "cases": ["exprcalc", "orders"], "maxRunUsd": 4 }
+  ],
+  "caseSources": {
+    "bug": "crates/codeharness-bench/fixtures/bug",
+    "ventes": "crates/codeharness-bench/fixtures/ventes",
+    "inventory": "tools/bench/native-comparison/cases/inventory"
+  },
+  "rounds": { "saturated": 1, "discriminating": 3 },
+  "inheritSaturation": true,
+  "maxCampaignUsd": 50,
+  "turnTimeout": 1200,
+  "budgetTokens": 4000000,
+  "claudeAccount": "cli",
+  "claudeCacheTtl": "1h",
+  "codexQuotaStopPercent": 90,
+  "providerErrorStreak": 3
+}
