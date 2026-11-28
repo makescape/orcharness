@@ -234,6 +234,10 @@ pub struct Task {
     pub(super) system_ready: bool,
     /// The project rules as the engine last got them.
     pub(super) rules: Rules,
+    /// Claude Code's memory index (`claude.native_memory`): what was last journaled of
+    /// it, and the engine and block last given it. Kept apart from every instruction:
+    /// it reaches the model only with a message of a Claude turn ([`super::native_memory`]).
+    pub(super) native_memory: super::native_memory::Delivery,
     /// Whether the user said « not now » to the project's declarations in this session.
     pub(super) trust: super::trust::TaskTrust,
     /// The skills as the engine last got them.
@@ -299,6 +303,12 @@ impl Task {
     /// engine gets its block ([`Rules::block`], [`crate::engine::compose_instructions`]).
     pub fn rules(&self) -> &Rules {
         &self.rules
+    }
+
+    /// A new engine process or session for this task: Claude Code's notes, if any, go
+    /// again with its first message (the host calls it before each connection).
+    pub fn engine_session_changed(&mut self) {
+        self.native_memory.forget();
     }
 
     /// The skills of the task: the user's, and the project's the user trusted.
@@ -998,6 +1008,7 @@ impl Harness {
             system: None,
             system_ready: false,
             rules: Rules::default(),
+            native_memory: Default::default(),
             trust: Default::default(),
             skills: Skills::default(),
             declared_agents: DeclaredAgents::default(),

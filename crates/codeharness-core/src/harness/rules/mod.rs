@@ -38,13 +38,7 @@ pub struct NativeUserRules {
 /// too: `$CLAUDE_CONFIG_DIR/CLAUDE.md` (else `~/.claude/CLAUDE.md`), and in
 /// `$CODEX_HOME` (else `~/.codex`) `AGENTS.override.md`, else `AGENTS.md`.
 pub fn native_user_rules() -> Vec<NativeUserRules> {
-    let dir = |var: &str, default: &str| {
-        std::env::var_os(var)
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-            .or_else(|| codeharness_platform::home_dir().map(|home| home.join(default)))
-    };
+    let dir = agent_home;
     let mut files = Vec::new();
     if let Some(claude) = dir("CLAUDE_CONFIG_DIR", ".claude") {
         files.push(NativeUserRules {
@@ -59,6 +53,15 @@ pub fn native_user_rules() -> Vec<NativeUserRules> {
         });
     }
     files
+}
+
+/// An agent's own folder of the user's: `$var` when absolute, else `~/<default>`.
+pub(super) fn agent_home(var: &str, default: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| codeharness_platform::home_dir().map(|home| home.join(default)))
 }
 
 /// Codeharness's folder of the user's configuration: `$XDG_CONFIG_HOME/codeharness`, else

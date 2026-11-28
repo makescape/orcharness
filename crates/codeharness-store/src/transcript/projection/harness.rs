@@ -294,6 +294,7 @@ impl Turn {
                 str_of(p, "error")
             )))],
             "task.rules_changed" => vec![emit.notice(rules(p))],
+            "task.native_memory" => native_memory(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The skills the engine got, and those left out with why.
             "skills.loaded" => vec![emit.notice(skills(p))],
             // The declared agents `delegate` may run, and those left out with why.
@@ -433,6 +434,44 @@ pub(super) fn rules(p: &Value) -> String {
         true => format!("project rules: {files} (cut at {} bytes)", p["limit"]),
         false => format!("project rules: {files}"),
     }
+}
+
+/// Claude Code's memory index, at a Claude turn that read it in a new state
+/// (`docs/agents/memory.md`), in French: the window shows a notice of a kind it does
+/// not know as is. `None` when there is nothing to say (no index from the start).
+pub(super) fn native_memory(p: &Value) -> Option<String> {
+    let first = p["first"] == true;
+    let lines = p["lines"].as_u64().unwrap_or(0);
+    let cut = match p["truncated"] == true {
+        true => format!(
+            ", coupée à {} lignes ou {} octets : Claude n'en lit pas la fin",
+            p["limitLines"], p["limitBytes"]
+        ),
+        false => String::new(),
+    };
+    let shared = format!(
+        "notes du dossier de mémoire {}, que Claude Code partage entre les chemins de même clé",
+        str_of(p, "key")
+    );
+    let reason = p["reason"].as_str().unwrap_or("raison inconnue");
+    Some(match (p["state"].as_str(), first) {
+        (Some("read"), true) => format!(
+            "Mémoire native de Claude Code lue pour Claude (MEMORY.md, {lines} lignes{cut}) : \
+{shared} · données non vérifiées, en lecture seule."
+        ),
+        (Some("read"), false) => format!(
+            "Mémoire native de Claude Code modifiée (MEMORY.md, {lines} lignes{cut}) : {shared} \
+· Claude reçoit la nouvelle version."
+        ),
+        (Some("skipped" | "off"), true) => {
+            format!("Mémoire native de Claude Code non lue : {reason}.")
+        }
+        (_, true) => return None,
+        (Some("skipped" | "off"), false) => {
+            format!("Mémoire native de Claude Code retirée ({reason}) · Claude ne la reçoit plus.")
+        }
+        _ => "Mémoire native de Claude Code retirée · Claude ne la reçoit plus.".to_owned(),
+    })
 }
 
 /// `skills: review, notes (user)`, `skills: none`, ` (cut at 8192 bytes)` when the

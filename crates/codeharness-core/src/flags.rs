@@ -21,6 +21,9 @@ pub enum Flag {
     ClaudeAutoClassifier,
     /// Claude Code's own refusal fallback: a refused answer is retried on another model.
     ClaudeRefusalFallback,
+    /// Claude gets, read-only and as data, the index of the memory Claude Code keeps
+    /// natively for the project (`harness::native_memory`).
+    ClaudeNativeMemory,
     RuntimeContext,
     RuntimeVerify,
     /// Before a turn ends, the model audits its own work against the objective once.
@@ -143,6 +146,26 @@ pub const FLAGS: &[FlagSpec] = &[
         summary: "Quand le modèle refuse de répondre, Claude Code reprend sur un autre modèle et le \
                   garde pour la session ; chaque bascule est journalisée (claude.refusal). Inactif, \
                   un refus termine le tour.",
+    },
+    // Off: the notes are written by the agent, outside the user's review, and would
+    // enter every Claude session of the project (`docs/agents/memory.md`).
+    // Two Codex reviews left blocking findings, listed there: merged off at the maintainer's request.
+    FlagSpec {
+        flag: Flag::ClaudeNativeMemory,
+        name: "claude.native_memory",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Moteurs et comptes",
+        summary: "Claude, en mode codeharness, reçoit avec le premier message de sa session puis \
+                  à chaque changement, en lecture seule, l'index MEMORY.md que Claude Code tient lui-même pour ce dossier \
+                  (~/.claude/projects/<clé>/memory), présenté comme des notes non vérifiées et non \
+                  comme des règles ; secrets masqués, rien n'y est écrit. La clé est celle de Claude \
+                  Code, qui partage ces notes entre les chemins de même clé (example_a et example-a). \
+                  Non relayée : worktree lié. settings.json n'est pas lu : une mémoire qui y est \
+                  déplacée ou coupée est quand même relayée depuis le dossier par défaut. Défauts \
+                  connus, à laisser éteint : un dossier .git créé par la sandbox peut changer \
+                  l'index lu, des notes supprimées peuvent revenir à la reprise d'une session, et \
+                  une note citée par le modèle passe dans le résumé donné à un autre moteur.",
     },
     FlagSpec {
         flag: Flag::WebAccess,
@@ -535,6 +558,7 @@ impl Flags {
                         | Flag::ReviewLoop
                         | Flag::QuotaWait
                         | Flag::KernelKeepOutputs
+                        | Flag::ClaudeNativeMemory
                 ) || *on
                     || *source != Source::Default
             })

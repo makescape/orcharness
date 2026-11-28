@@ -12,3 +12,11 @@ Measured on 27/11/2026 (Codescape report `2026-11-26-harness-contre-natif.md`, s
 - **A project folder with both files**: Claude reads `CLAUDE.md`, the other engines read `AGENTS.md`. A file alone still serves every engine. Inclusions come with the file that includes them, and each comes once per block.
 - **The journal**: `task.created.rules` and `task.rules_changed` list every file read. A file that reaches only some engines carries `"for": "claude" | "codex" | "not_claude"`. `bytes` is that of the largest block, and `truncated` is true when any block was cut. A sub-agent gets the block of its own engine, and a change note is written for the engine of the turn.
 
+
+### Claude Code's own memory (28/11/2026)
+
+Besides its rule files, native Claude Code loads the index of notes it writes for itself (`MEMORY.md` under
+`~/.claude/projects/<key>/memory/`). With the experimental flag `claude.native_memory` (off), codeharness reads that
+index at Claude's turns for the folder the user opened and gives it to Claude only, read-only, with the turn's message
+and never with the rules or any instruction. Key (and its collisions), what is not read, limits, journal and taint:
+[memory.md](memory.md).

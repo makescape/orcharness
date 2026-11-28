@@ -51,6 +51,8 @@ impl Launch {
     ) -> Result<Box<dyn Engine>, String> {
         let (identity, resolved) = self.bound.identity(&self.data_dir)?;
         providers::mask(harness, task, &self.bound, &resolved)?;
+        // A new engine process: Claude Code's notes go again with its first message.
+        task.engine_session_changed();
         if task.system_binding().is_some() && self.engine.is_native() {
             return Err(
                 "Ce moteur natif ne peut pas appliquer les restrictions du système d’orchestration"

@@ -174,6 +174,8 @@ impl HarnessHost {
         // every engine, and the file each agent reads natively for that engine.
         config.user_rules = codeharness_core::harness::user_rules_path();
         config.native_user_rules = codeharness_core::harness::native_user_rules();
+        // Claude Code's own memory index, read for Claude only once `claude.native_memory` is on.
+        config.native_memory = codeharness_core::harness::native_memory_source();
         // MCP servers of `mcp.json` in the data directory and of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
         config.user_skills = codeharness_core::harness::user_skills_path();

@@ -15,6 +15,7 @@ mod kernel_limits;
 #[cfg(feature = "orchestration")]
 mod mail;
 mod modes_agents;
+mod native_memory;
 mod permissions;
 #[cfg(feature = "orchestration")]
 mod plan_combine;

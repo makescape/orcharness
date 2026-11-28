@@ -55,6 +55,7 @@ mod images;
 pub mod mail;
 mod mcp_servers;
 mod messages;
+mod native_memory;
 pub mod placement;
 mod places;
 #[cfg(feature = "orchestration")]
@@ -104,6 +105,10 @@ pub use goal::{GoalAction, GoalLimits, GoalMessage, GoalSpec, GoalState, GoalSta
 pub use mcp_servers::{
     McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
     ProjectMcpServers,
+};
+pub use native_memory::{
+    native_memory_source, project_key, NativeMemory, NativeMemorySource,
+    State as NativeMemoryState, MEMORY_LIMIT, MEMORY_LINES,
 };
 pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]

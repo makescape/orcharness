@@ -151,6 +151,10 @@ pub struct HarnessConfig {
     /// The user's files Claude Code and Codex read natively, each given to its own engine
     /// only ([`super::native_user_rules`]); empty, as for the CLI and the bench, reads none.
     pub native_user_rules: Vec<super::NativeUserRules>,
+    /// Where Claude Code keeps its own memory, read for Claude only with the flag
+    /// `claude.native_memory` ([`super::native_memory_source`]); `None`, as for the CLI
+    /// and the bench, reads none.
+    pub native_memory: Option<super::NativeMemorySource>,
     /// The user's skills folder, for every task besides the project's trusted skills
     /// (`user_skills_path`); `None` loads only the project's, as the CLI and the bench do.
     pub user_skills: Option<PathBuf>,
@@ -287,6 +291,7 @@ impl HarnessConfig {
             mcp_variables: super::McpVariables::default(),
             user_rules: None,
             native_user_rules: Vec::new(),
+            native_memory: None,
             user_skills: None,
             user_agents: None,
             budget: super::Budget::default(),
