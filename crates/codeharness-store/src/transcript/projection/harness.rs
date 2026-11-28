@@ -253,6 +253,19 @@ impl Turn {
             ))],
             "turn.placed" => vec![emit.notice(str_of(p, "engine").to_owned())],
             "task.closed" => vec![emit.notice("task closed".into())],
+            // A request refused for its quota, waiting in its session (`quota.wait`):
+            // `quota wait decision=… resets=<ms> wake=n/max · reason`.
+            "task.quota_wait" => {
+                let number = |key: &str| p[key].as_i64().map_or("-".into(), |n| n.to_string());
+                vec![emit.notice(format!(
+                    "quota wait decision={} resets={} wake={}/{} · {}",
+                    str_of(p, "decision"),
+                    number("resetsAtMs"),
+                    number("wake"),
+                    number("maxWakes"),
+                    str_of(p, "reason")
+                ))]
+            }
             "task.mode_changed" => {
                 let restarted = p["kernelRestarted"].as_bool() == Some(true);
                 let tail = if restarted { ", kernel restarted" } else { "" };

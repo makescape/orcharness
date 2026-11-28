@@ -1,5 +1,6 @@
 """Daemon lifecycle scenarios using the existing, kernel-based Codex test protocol."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -26,7 +27,38 @@ original_turn = agent.run_turn
 scenario = os.environ.get("FAKE_TURN")
 
 
+def refuse_for_quota(thread, turn):
+    """`FAKE_QUOTA_DIR/refuse` (JSON) makes this turn refused for a used-up window, once:
+    `act` runs a cell first, `snapshot` (default true) sends the window's reset time two
+    seconds ahead, `message` is the error's text."""
+    plan = Path(os.environ["FAKE_QUOTA_DIR"]) / "refuse"
+    if not plan.exists():
+        return False
+    settings = json.loads(plan.read_text() or "{}")
+    plan.unlink()
+    if settings.get("act"):
+        # Codex lists its tools once per thread before the model runs; codeharness checks them.
+        if agent.raw_events and not agent.tools_sent:
+            agent.tools_sent = True
+            agent.send({"method": "rawResponseItem/completed", "params": {
+                "threadId": thread, "turnId": turn, "item": agent.tool_list()}})
+        agent.ask("q-1", "item/tool/call", {"threadId": thread, "turnId": turn, "callId": "call-q",
+                                           "tool": "run_code", "arguments": {"code": "print('agi')"}})
+    if settings.get("snapshot", True):
+        agent.send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "limitId": "codex",
+            "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": int(time.time()) + 2},
+            "secondary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": int(time.time()) + 600000}}}})
+    error = {"message": settings.get("message", "You've hit your usage limit."),
+             "codexErrorInfo": "usageLimitExceeded"}
+    agent.send({"method": "turn/completed", "params": {"threadId": thread,
+                "turn": {"id": turn, "status": "failed", "error": error, "items": []}}})
+    return True
+
+
 def run_turn(thread, turn, prompt):
+    if scenario == "quota" and refuse_for_quota(thread, turn):
+        return
     if scenario == "wait":
         while not Path(os.environ["FAKE_RELEASE"]).exists():
             time.sleep(0.025)

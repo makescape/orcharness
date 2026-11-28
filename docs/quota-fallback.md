@@ -149,3 +149,99 @@ approved relays), `refusals` in `tests/end_to_end` (temporary limits), `plans::a
 relayed_after_its_quota_ran_out` (worker A refused after writing, B done, the integration waiting, a late end of the old
 A ignored, a restart in the middle of the relay, A going on from its file, then the integration on A's and B's accepted
 results), the engines' `refusal` tests.
+
+## Waiting for the quota in the session (`quota.wait`, 28/11/2026)
+
+Experimental, off by default, settable from a window. Separate from the relay above, which it does not change and
+whose file it never uses. Owner: `host/codeharness-host/src/quota_wait.rs` (decision, wake loop, start-up sweep) and
+the admission state of `session.rs`. With both flags on, both run: the relay answers from its file as described above,
+and the session's wait does what this section says.
+
+**Reset time: structured fields only.** `resetsAtMs` of a `quota` refusal comes from Claude Code's `rate_limit_event`
+with status `rejected` (`resetsAt`) or from Codex's last `account/rateLimits/updated` (the used-up window's
+`resetsAt`). An error's words never give a time (`classify_text` always leaves it empty), so an ACP agent never waits.
+The delay is `resetsAtMs` minus the wall clock, checked (no overflow, strictly ahead, at most 7 days with the grace).
+
+**When a refused turn parks.** At the end of the turn, under the session's admission lock, all of these hold:
+`quota.wait` on, not a worker; the turn is the task's last and its `turn.failed` carries a `quota` refusal with a reset
+time in range; no interruption since the turn was admitted; no other turn admitted meanwhile; the turn journaled only
+bookkeeping (`turn.*` lifecycle, `engine.message`, `budget.*`, `session.engine_ready`, `task.engine_exited`,
+`engine.<x>.init|usage|context|isolation|rate_limits|rate_limit`; any other kind, known or not, is an action); and the
+request can be sent again as it was (text only: no attachment, no review, no `/command`, not a goal's or mail's turn).
+
+- A refusal without a reset time, or with one already past, changes nothing and is not journaled.
+- Interrupted: `cancelled`. Another turn admitted: `replaced`. Actions, or a request that cannot be resent:
+  `no_wake`, with the reset time in the reason and on the status line. Past a cap: `gave_up`.
+- Parked: `wait`. The idle session's status line (`TaskView.error`, through the usual `Status` update) reads
+  `En attente de quota jusqu'à HH:MM` (local time; `jusqu'au JJ/MM à HH:MM` on another day). No RPC or contract change.
+
+**Wake.** The due time is a monotonic `Instant`: the reset delay plus 10 s from parking. A wall-clock jump after
+parking neither advances nor delays it. A thread of the daemon (`quota_wait::spawn`, started only with the flag on)
+looks every second at the open sessions alone: no provider instance, account, usage or secret is read. A due wait goes
+through `HarnessHost::wake_quota`: the reset gate, the holds (deletion, apply, publication) and an engine update
+refuse it as they refuse a send, and it is tried again at the next tick. Then `Session::claim_quota_wake`, under the
+admission lock, checks the wait is still there and due, the session idle with nothing queued and not closing, and the
+deadline not passed. It journals `resume`, then admits `Turn::goal(consigne)` through the same admission as a send.
+The engine, model and permission mode are the session's, and the budget applies as to any turn.
+
+**Bounds.** A request (its first refused turn, `originSeq`) wakes at most 3 times. All its waits end within 7 days of
+its first parking, grace included, with no extra margin. A woken turn refused again (no action) parks again with the
+same origin and count. Beyond either cap: `gave_up`, and the task stays failed.
+
+**What ends a wait.**
+
+- The user's interruption (`harness_interrupt`): `cancelled`, the status line says `Attente du quota annulée`.
+- Any admitted turn, a message sent by the user or queued durably, a mail or a goal's turn: `replaced`. The admission
+  takes the wait away before the turn is queued, so a wake can never send a replaced request.
+- An interruption while the woken turn runs: that turn is interrupted as usual, and if it is refused again it does not
+  park (`cancelled`).
+- Closing the session: `abandoned`.
+- A stop of the daemon: the wait is in memory and is gone. At the next start with the flag on, a task whose last
+  `task.quota_wait` is a `wait` gets an `abandoned` entry (journal entries of the last 14 days). With the flag off at
+  restart, nothing is journaled.
+
+**Journal and thread.** Every decision is a `task.quota_wait` event (`decision`: `wait`, `resume`, `cancelled`,
+`replaced`, `no_wake`, `gave_up`, `abandoned`; `reason` in French; for a wait and what ends it, `failedSeq`,
+`originSeq`, `resetsAtMs`, `wake`, `maxWakes`). It appears in the thread as a
+`quota wait decision=… resets=… wake=n/3 · reason` notice. A failed journal write is printed on stderr and does not
+stop the wait.
+
+**Tests.**
+
+- `quota_wait::tests`: the range check (past, now, the 7-day edge with the grace, overflow); bookkeeping versus actions;
+  the parked request; no reset time (including a time in an error's words), a past one, a spending limit, another
+  turn's refusal; each reason said (interrupted, replaced, not resendable, acted, wake cap, deadline, beyond 7 days);
+  the start-up sweep, once.
+- `session::quota_wait_tests`: wake once at its time with its own text, and a refusal again keeps the origin and
+  counts a wake; cancel before the wake, interruption during the woken turn, interruption before the park; a message
+  replaces the wait and only its own request wakes after its refusal; close abandons; a deadline passed during a hold
+  gives up.
+- `tests/quota_wait.rs`, `codeharnessd` with the scripted Codex on the non-default instance `codex-b`, reset two
+  seconds ahead, real clock: parked with its status line, woken, the second prompt the fake received equal to the
+  first, journal `turn.failed`, `wait`, `resume`, `turn.started`, `turn.finished` in order, no engine change; a
+  message replacing the wait, refused in turn, the only one woken; a turn that ran a cell (`no_wake`) and a time in
+  an error's words (nothing); an interruption (no wake); the daemon killed and started again (`abandoned`, no wake).
+
+**Limits.** Text-only requests are woken: a turn with attachments, a review, a command, or a goal's or mail's turn
+gets `no_wake`. A worker never waits. The wake sends the same text again, so an engine that kept the refused prompt in
+its own session sees it twice. The window has no dedicated state or cancel button: the status line, the thread notices
+and "Interrompre" are all it has. Not tried against a real used-up account, Claude Code included (its structured
+event is covered by `codeharness-engine-claude`'s classification tests only).
+
+### Known defects: keep `quota.wait` off (review of 28/11/2026)
+
+Two rounds of review left these open, and the flag was merged off by default for that reason. With it on:
+
+- An interrupt or a close can lose to a wake-up that is already queued: the turn starts although the user cancelled.
+- With orchestration mail or wakes enabled, a claimed wake-up goes through the durable queue and can run after a
+  daemon restart, before a newer instruction, even with the flag turned off since.
+- A message that replaces the parked one, and is itself rejected before a turn starts (a refused model change), can
+  inherit the earlier refusal and be sent later without that model choice.
+- If the engine exits while parked and the user signs the same instance into another account, the wake-up runs on
+  that account.
+- A worker refused on its first prompt can start another turn after its plan recorded the failure.
+- A replacement whose durable write fails still clears the parked request and its wake-up count; with
+  `quota.fallback` also on, each flag can retry the same refusal; the embedded (in-process) host parks without a timer;
+  the notices are appended to the journal directly and miss the live transcript.
+
+The review is in the Codescape report `2026-11-28-pi-unharnessed-comparaison.md` (« Suite donnée »).

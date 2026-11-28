@@ -79,6 +79,7 @@ pub mod modules;
 pub mod places;
 pub mod programs;
 pub mod providers;
+pub mod quota_wait;
 pub mod rebase;
 pub mod reset;
 pub mod rpc;

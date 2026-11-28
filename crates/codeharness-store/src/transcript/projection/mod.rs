@@ -337,6 +337,31 @@ mod tests {
     }
 
     #[test]
+    fn a_quota_wait_decision_is_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        journal
+            .append(
+                "t9",
+                None,
+                "task.quota_wait",
+                json!({ "decision": "wait", "resetsAtMs": 1_800_000_000_000_i64, "wake": 0,
+                    "maxWakes": 3, "reason": "quota épuisé : en attente jusqu'à 14:05" }),
+            )
+            .unwrap();
+        let entries = project(&journal.task_events("t9").unwrap());
+        assert_eq!(
+            entries[0].content[0],
+            Block::Notice {
+                kind: "task.quota_wait".into(),
+                text: "quota wait decision=wait resets=1800000000000 wake=0/3 · quota épuisé : \
+                    en attente jusqu'à 14:05"
+                    .into()
+            }
+        );
+    }
+
+    #[test]
     fn an_interrupted_turn_closes_its_cells_and_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());

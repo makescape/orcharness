@@ -74,6 +74,8 @@ impl Daemon {
         crate::schedules::spawn(Arc::clone(self));
         // Flag `quota.fallback` off: nothing starts, nothing is read.
         crate::fallback::relay::spawn(Arc::clone(self));
+        // Flag `quota.wait` off: nothing starts, nothing is read.
+        crate::quota_wait::spawn(Arc::clone(self));
         for stream in listener.incoming().flatten() {
             let daemon = Arc::clone(self);
             // Register synchronously: a reset cannot miss an accepted connection.

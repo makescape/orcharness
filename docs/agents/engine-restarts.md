@@ -80,7 +80,9 @@ output token maximum"; the turn failed and the task with it, although the sessio
 its 14 tests. Since then `Engine::continuable_failure` (`codeharness-core`, default `false`) says that the error `next` just
 returned left a session a new turn goes on from. For terminal API errors, Claude sets it only for a response cut by
 the output limit or an overloaded API (`events::continuable` in `codeharness-engine-claude`). A refusal, a login error,
-and a usage limit stay fatal.
+and a usage limit stay fatal: the turn fails. With `quota.wait` on, a usage limit whose reset time came in a structured
+field may then wait in the open session and send the same request again (`docs/quota-fallback.md`, "Waiting for the
+quota in the session").
 
 In codeharness mode, a main-thread `message_delta` with `stop_reason: max_tokens` before any `text` or `tool_use`
 block normally triggers an interrupt before Claude Code retries from scratch. The direct CLI and the SDK bridge

@@ -776,7 +776,8 @@ impl HarnessHost {
         session.send_keyed(turn, identity)
     }
 
-    /// Refuses the waiting cards and stops the running cell, and the workers it started.
+    /// Refuses the waiting cards and stops the running cell, and the workers it started;
+    /// a request waiting for its quota stops waiting.
     pub fn interrupt(&self, task_id: &str) -> Result<bool, String> {
         let ready = self.ready_ref()?;
         ready
@@ -785,8 +786,11 @@ impl HarnessHost {
         // An OpenCode server that does not answer must not keep the task from stopping
         // here: its turn is abandoned locally, and marked unconfirmed by the engine.
         let native = crate::opencode_native::forms::interrupt(&ready.data_dir, task_id);
-        let interrupted =
-            self.with_session(task_id, Session::interrupt)? || matches!(native, Ok(true));
+        // A request waiting for its quota (`quota.wait`) stops waiting.
+        let interrupted = self.with_session(task_id, |s| {
+            let cancelled = s.cancel_quota_wait();
+            s.interrupt() || cancelled
+        })? || matches!(native, Ok(true));
         self.stop_workers(task_id, "interrompu")?;
         if let Err(error) = native {
             return Err(format!(

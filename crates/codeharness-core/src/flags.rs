@@ -43,6 +43,10 @@ pub enum Flag {
     /// Before a turn, a task whose instance's quota is exhausted switches to a fallback
     /// instance the machine's `engine-fallbacks.json` lists (codeharness-host `fallback`).
     QuotaFallback,
+    /// In an open session, a turn refused for a used-up window whose reset time the engine
+    /// gave in a structured field is sent again on the same account once it reopens
+    /// (codeharness-host `quota_wait`).
+    QuotaWait,
     /// `codeharness.service(...)`: HTTPS calls under a declared identity whose credential the
     /// harness adds (`harness::secret_broker`).
     SecretsBroker,
@@ -232,6 +236,18 @@ pub const FLAGS: &[FlagSpec] = &[
                   bascule sur une instance de secours listée dans engine-fallbacks.json, par le \
                   changement de moteur habituel (reprise avec résumé) ; chaque décision est \
                   journalisée. Usage inconnu : aucune bascule.",
+    },
+    FlagSpec {
+        flag: Flag::QuotaWait,
+        name: "quota.wait",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Moteurs et comptes",
+        summary: "Dans une session ouverte, un tour refusé parce que le quota de l'abonnement est \
+                  épuisé, quand le moteur donne l'heure de retour dans un champ structuré et que le \
+                  tour n'a rien fait, attend cette heure (plus 10 s) puis renvoie la même demande \
+                  sur le même compte : trois réveils et sept jours au plus, annulé par \
+                  l'interruption, un autre message ou la fermeture, abandonné au redémarrage.",
     },
     FlagSpec {
         flag: Flag::SecretsBroker,
@@ -498,6 +514,7 @@ impl Flags {
                         | Flag::CrossProjectWorkers
                         | Flag::ScheduleProposals
                         | Flag::ReviewLoop
+                        | Flag::QuotaWait
                 ) || *on
                     || *source != Source::Default
             })
