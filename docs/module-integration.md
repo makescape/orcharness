@@ -64,7 +64,8 @@ combine) and B (fallback, broker, providers, schedules).
   `secret_broker::tests::a_broker_value_a_cell_wrote_into_the_change_is_never_published` (fails if the guard ignores
   the registry).
 - `Capabilities`: every full literal carries `combine` and `service` (claude `control.rs` `NONE`); the others use
-  `..Capabilities::from_flags`. Both snapshot suites pass byte for byte with every flag off, unchanged:
+  `..Capabilities::from_flags`. Both snapshot suites pass byte for byte with every flag off (their snapshots follow the base instructions when
+  those change on purpose, last on 28/11/2026 with the sentence on grouping steps):
   `plan::combine::tests::flag_off_the_engines_get_the_tools_they_always_got` (`tools_off.json`,
   `instructions_off.txt`) and `secret_broker::tests::flag_off_the_engines_read_what_they_always_read`
   (`capabilities_off.json`).

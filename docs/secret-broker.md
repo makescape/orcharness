@@ -84,7 +84,9 @@ the declared hosts, the header it may not set, the redirect it should replace by
 be called, its secret is never visible, only its hosts, a human approves each call) and names the helper in
 `run_code`'s description; sub-agents get neither (`Flags::without`). Off, instructions, `run_code`'s description and
 tools are byte for byte those of 319c157 for every combination of grep, MCP, delegate and workers
-(`secret_broker/capabilities_off.json`, dumped from the pinned code). Wording rule: never put "codeharness" and "sandbox" in
+(`secret_broker/capabilities_off.json`, dumped from the pinned code), but for the base instructions' later changes,
+made the same way in the snapshot: the MCP helpers' wording, and on 28/11/2026 one sentence on grouping steps and
+keeping what was read in variables. Wording rule: never put "codeharness" and "sandbox" in
 one model-facing sentence; say "an isolated kernel".
 
 ## Journal

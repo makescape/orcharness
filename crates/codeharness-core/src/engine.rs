@@ -96,7 +96,8 @@ impl WebSearchSandbox {
 pub const INSTRUCTIONS: &str = "You are working in a harness that runs your code in a Python kernel. \
 Every action (reading or writing files, computing, running a command) goes through the `run_code` tool: it \
 runs a Python cell in a persistent kernel (variables, imports and DataFrames stay in memory across calls and across \
-turns). The working directory is the task's git worktree: read files there with Python. The `codeharness` object is \
+turns). Each call is a round trip: put in one cell the steps that do not need a result you have not seen yet, and keep what you read or compute in named variables instead of reading it again. \
+The working directory is the task's git worktree: read files there with Python. The `codeharness` object is \
 already defined in the kernel (do not import it). Write files with Python (`open()`) or with \
 `codeharness.write_file(relative_path, text)`, which keeps CRLF line endings and is needed for protected paths (`.env`, CI \
 files, lockfiles) that `open()` may not write: the harness then asks a human. To look at an image (a plot, a render, \
@@ -120,7 +121,8 @@ fn container_instructions(cell_timeout_secs: u64) -> String {
     format!(
         "You are working inside codeharness, a harness that runs your code in a Python kernel. Every action (reading or \
 writing files, computing, running a command) goes through the `run_code` tool: it runs a Python cell in a persistent \
-kernel (variables, imports and DataFrames stay in memory across calls and across turns). The working directory is the \
+kernel (variables, imports and DataFrames stay in memory across calls and across turns). Each call is a round trip: put in one cell the steps that do not need a result you have not seen yet, and keep what you read or compute in named variables instead of reading it again. \
+The working directory is the \
 task directory. The `codeharness` object is already defined in the kernel (do not import it); \
 `codeharness.write_file(path, text)` writes a file of the task directory (a relative path, or an absolute one inside it) \
 and `codeharness.grep` searches only that directory: for files elsewhere (`/tmp`, data directories), use `open()` and \
