@@ -1312,6 +1312,13 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
 /// Every combination of the other helpers, as `capabilities_off.json` holds them: taken
 /// from the code at 319c157, before the broker existed.
 fn engine_view(flags: &crate::flags::Flags) -> Value {
+    // MCP search and describe are an intentional addition, independent of the flag.
+    const MCP_SEARCH_SENTENCE: &str =
+        "with its tools, briefly; `codeharness.mcp_search(query)` finds tools by words, \
+        and `codeharness.mcp_describe(server, tool)` gives one tool's input schema. Call";
+    const MCP_LISTING_SENTENCE: &str = "with its tools and their input schemas; call";
+    const MCP_SEARCH_HELPERS: &str =
+        " codeharness.mcp_search(query), codeharness.mcp_describe(server, tool),";
     use crate::engine::Capabilities;
     let mut out = Vec::new();
     for bits in 0..16u8 {
@@ -1336,8 +1343,9 @@ fn engine_view(flags: &crate::flags::Flags) -> Value {
             "instructions": caps.instructions()
                 .replace(&format!(" {}", crate::engine_tools::ORCHESTRATION_MATRIX), "")
                 .replace("When a question is independently answerable, give it to the sub-agent promptly.", "Delegate at once, without reading the code first: a sub-agent finds its way by itself.")
-                .replace("Use them when the user asks for workers or when a change has distinct writing scopes:", "Use them when the user asks for workers or for a change split into parts:"),
-            "toolDescription": caps.tool_description(),
+                .replace("Use them when the user asks for workers or when a change has distinct writing scopes:", "Use them when the user asks for workers or for a change split into parts:")
+                .replace(MCP_SEARCH_SENTENCE, MCP_LISTING_SENTENCE),
+            "toolDescription": caps.tool_description().replace(MCP_SEARCH_HELPERS, ""),
             "tools": tools,
         }));
     }

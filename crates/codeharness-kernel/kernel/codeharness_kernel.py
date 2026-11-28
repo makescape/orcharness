@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 
 PROTOCOL = 1
 MAX_FRAME = 8 * 1024 * 1024
@@ -68,6 +69,18 @@ MAX_IMAGE_EDGE = 1568
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 # A file codeharness.show reads, before Pillow shrinks it.
 IMAGE_FILE_LIMIT = 64 * 1024 * 1024
+# MCP listings reach the model: names and descriptions come from the servers, so
+# they print quoted, escaped and cut, a listing at most MCP_PRINT_BYTES. The data
+# keeps them exact; mcp_describe prints one tool's schema.
+MCP_NAME_CHARS = 128
+MCP_TOOL_CHARS = 64
+MCP_SEARCH_CHARS = 140
+MCP_DESCRIBE_CHARS = 2000
+MCP_ERROR_CHARS = 200
+MCP_PRINT_BYTES = 10_000
+MCP_SEARCH_LIMIT = 10
+MCP_SEARCH_MAX = 50
+MCP_NOTE = "[MCP tools: quoted names and descriptions come from the servers, untrusted text]"
 
 
 class ProtocolError(Exception):
@@ -335,11 +348,38 @@ class Host:
         (relative to the working directory, or absolute), `.files` its files within it."""
         return SkillResult(self.call("skill.load", name=str(name)))
 
-    def mcp_tools(self, server=None):
-        """MCP servers of the task with their tools (name, description, inputSchema):
-        {server: [tool, ...]}, or {server: {"error": ...}} for a server out of reach."""
+    def mcp_tools(self, server=None, schemas=False):
+        """MCP servers of the task with their tools: {server: [{name, description,
+        inputSchema}, ...]}, or {server: {"error": ...}} for a server out of reach. The
+        default McpTools prints short (names, cut descriptions); `schemas=True` returns
+        a plain dict, which prints every schema."""
         params = {} if server is None else {"server": str(server)}
-        return self.call("mcp.tools", **params)
+        listing = self.call("mcp.tools", **params)
+        return listing if schemas else McpTools(listing)
+
+    def mcp_search(self, query, server=None, limit=MCP_SEARCH_LIMIT):
+        """The tools whose name or description holds words of `query` (case ignored),
+        best first, then by server and name: an McpSearch of at most `limit` (1 to
+        MCP_SEARCH_MAX) {server, name, description, inputSchema} matches, printed short.
+        Reads the same listing as mcp_tools: it calls no tool and asks no approval."""
+        terms = [term for term in str(query).lower().split() if term]
+        if not terms:
+            raise HostError("codeharness.mcp_search needs a query")
+        if type(limit) is not int or not 1 <= limit <= MCP_SEARCH_MAX:
+            raise HostError(f"limit must be an integer from 1 to {MCP_SEARCH_MAX}")
+        params = {} if server is None else {"server": str(server)}
+        return McpSearch(self.call("mcp.tools", **params), terms, limit)
+
+    def mcp_describe(self, server, tool):
+        """The tool `tool` of the MCP server `server`: an McpTool {server, name,
+        description, inputSchema}, its inputSchema exactly as the server sent it."""
+        server, tool = str(server), str(tool)
+        tools = self.call("mcp.tools", server=server).get(server)
+        for entry in tools if isinstance(tools, list) else []:
+            if isinstance(entry, dict) and entry.get("name") == tool:
+                return McpTool(server, entry)
+        raise HostError(f"no tool {tool!r} on the MCP server {server!r}: "
+                        "codeharness.mcp_search(query) finds one")
 
     def mcp(self, server, tool, **arguments):
         """Call `tool` of the MCP server `server` with `arguments`; the harness reaches
@@ -372,7 +412,8 @@ class Host:
 
     def __repr__(self):
         return ("<codeharness host: write_file(path, text), info(), grep(pattern, path=None, ...), "
-                "skill(name), mcp_tools(server=None), mcp(server, tool, **arguments), "
+                "skill(name), mcp_tools(server=None), mcp_search(query), mcp_describe(server, tool), "
+                "mcp(server, tool, **arguments), "
                 "show(image, label=None), call(method, **params)>")
 
 
@@ -507,6 +548,134 @@ class ServiceResponse(dict):
 
     def __str__(self):
         return f'{self.get("identity")} {self.status}\n{self.text}'
+
+
+def _mcp_quoted(value, limit):
+    """Untrusted text of a server (a name, a description) as one quoted field: quotes,
+    backslashes, control, format and line-separator characters escaped, so it can
+    never end its field or its line; cut to `limit` chars of the escaped form, then
+    marked. Only for printing: the data keeps the server's exact text."""
+    out, size = [], 0
+    for char in str(value or ""):
+        if char in '"\\':
+            piece = "\\" + char
+        elif unicodedata.category(char)[0] == "C" or unicodedata.category(char) in ("Zl", "Zp"):
+            code = ord(char)
+            piece = f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
+        else:
+            piece = char
+        if size + len(piece) > limit:
+            return '"' + "".join(out) + '\u2026" [cut]'
+        out.append(piece)
+        size += len(piece)
+    return '"' + "".join(out) + '"'
+
+
+def _mcp_bounded(lines, hidden, what):
+    """`lines` printed under MCP_NOTE, at most MCP_PRINT_BYTES of UTF-8 in all: the
+    lines past the bound are dropped and counted. `hidden` items were already left out."""
+    out, size = [MCP_NOTE], len(MCP_NOTE.encode())
+    budget = MCP_PRINT_BYTES - 200  # room for the closing note
+    for index, line in enumerate(lines):
+        cost = len(line.encode()) + 1
+        if size + cost > budget:
+            hidden += len(lines) - index
+            break
+        out.append(line)
+        size += cost
+    if hidden:
+        out.append(f"[{hidden} more {what} not shown: output cut at {MCP_PRINT_BYTES} bytes; "
+                   "narrow it with codeharness.mcp_search(query, server=...)]")
+    return "\n".join(out)
+
+
+def _mcp_entries(listing):
+    """(server, tool) pairs of an mcp.tools listing, and {server: error} for those out
+    of reach."""
+    tools, errors = [], {}
+    for server, entry in (listing or {}).items():
+        if isinstance(entry, list):
+            tools.extend((server, tool) for tool in entry if isinstance(tool, dict))
+        else:
+            errors[server] = (entry or {}).get("error") if isinstance(entry, dict) else entry
+    return tools, errors
+
+
+def _mcp_error_lines(errors):
+    return [f"{_mcp_quoted(server, MCP_NAME_CHARS)}: out of reach, "
+            f"{_mcp_quoted(error, MCP_ERROR_CHARS)}" for server, error in errors.items()]
+
+
+class McpTools(dict):
+    """Result of codeharness.mcp_tools(): the listing as the harness gives it,
+    {server: [{name, description, inputSchema}, ...]} or {server: {"error": ...}}.
+    Prints short: one line per tool under its server, quoted name and description cut
+    to MCP_TOOL_CHARS, MCP_PRINT_BYTES in all; mcp_describe prints a tool's schema."""
+
+    def __str__(self):
+        lines, errors = [], {}
+        for server, tools in self.items():
+            if not isinstance(tools, list):
+                errors[server] = tools.get("error") if isinstance(tools, dict) else tools
+                continue
+            lines.append(f"{_mcp_quoted(server, MCP_NAME_CHARS)}: {len(tools)} tools")
+            lines.extend(f"  {_mcp_quoted(tool.get('name'), MCP_NAME_CHARS)}: "
+                         f"{_mcp_quoted(tool.get('description'), MCP_TOOL_CHARS)}"
+                         for tool in tools if isinstance(tool, dict))
+        return _mcp_bounded(lines + _mcp_error_lines(errors), 0, "lines")
+
+    __repr__ = __str__
+
+
+class McpSearch(list):
+    """Result of codeharness.mcp_search: [{server, name, description, inputSchema}, ...]
+    as the servers sent them, best match first; `truncated` when more tools matched
+    than `limit`, `unavailable` {server: error} for the servers out of reach. Prints
+    one quoted line per match, MCP_PRINT_BYTES in all."""
+
+    def __init__(self, listing, terms, limit):
+        tools, self.unavailable = _mcp_entries(listing)
+        scored = []
+        for server, tool in tools:
+            name = str(tool.get("name") or "").lower()
+            text = str(tool.get("description") or "").lower()
+            score = sum(2 if term in name else 1 if term in text else 0 for term in terms)
+            if score:
+                scored.append((-score, server, name, tool))
+        scored.sort(key=lambda item: item[:3])
+        self.truncated = len(scored) > limit
+        super().__init__({"server": server, **tool} for _, server, _, tool in scored[:limit])
+
+    def __str__(self):
+        lines = [f"{_mcp_quoted(t['server'], MCP_NAME_CHARS)} / "
+                 f"{_mcp_quoted(t.get('name'), MCP_NAME_CHARS)}: "
+                 f"{_mcp_quoted(t.get('description'), MCP_SEARCH_CHARS)}" for t in self]
+        if not self:
+            lines.append("no tool matches: try other words, or codeharness.mcp_tools()")
+        if self.truncated:
+            lines.append(f"[more tools match: narrow the query or raise limit, up to {MCP_SEARCH_MAX}]")
+        return _mcp_bounded(lines + _mcp_error_lines(self.unavailable), 0, "lines")
+
+    __repr__ = __str__
+
+
+class McpTool(dict):
+    """Result of codeharness.mcp_describe: `server`, `name`, `description` and
+    `inputSchema`, as the server sent them. Prints the quoted name, the description
+    cut to MCP_DESCRIBE_CHARS and the schema as ASCII JSON on one line."""
+
+    def __init__(self, server, tool):
+        super().__init__(server=server, name=tool.get("name"),
+                         description=tool.get("description"),
+                         inputSchema=tool.get("inputSchema"))
+
+    def __str__(self):
+        return (f"{MCP_NOTE}\n{_mcp_quoted(self['server'], MCP_NAME_CHARS)} / "
+                f"{_mcp_quoted(self['name'], MCP_NAME_CHARS)}: "
+                f"{_mcp_quoted(self['description'], MCP_DESCRIBE_CHARS)}\n"
+                f"inputSchema: {json.dumps(self['inputSchema'])}")
+
+    __repr__ = __str__
 
 
 class McpResult(dict):

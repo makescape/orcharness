@@ -158,7 +158,8 @@ identity's declared hosts are reachable, and each call waits for a human's appro
 `.headers`, `.text` and `.json()`.";
 
 pub(crate) const MCP_INSTRUCTIONS: &str = "MCP servers are attached to this task. `codeharness.mcp_tools()` lists each server \
-with its tools and their input schemas; call a tool with `codeharness.mcp(server, tool, **arguments)`. It returns the MCP \
+with its tools, briefly; `codeharness.mcp_search(query)` finds tools by words, and `codeharness.mcp_describe(server, tool)` \
+gives one tool's input schema. Call a tool with `codeharness.mcp(server, tool, **arguments)`. It returns the MCP \
 result: `.text` joins its text parts, `['content']` holds every part (images as base64 `data`, also shown to you with the result of the cell), and \
 `.is_error` tells whether the tool failed. A server keeps its state (a browser page, a session) across calls and cells.";
 
@@ -326,8 +327,10 @@ impl Capabilities {
             );
         }
         if self.mcp {
-            helpers
-                .push_str(", codeharness.mcp_tools(), codeharness.mcp(server, tool, **arguments)");
+            helpers.push_str(
+                ", codeharness.mcp_tools(), codeharness.mcp_search(query), \
+                 codeharness.mcp_describe(server, tool), codeharness.mcp(server, tool, **arguments)",
+            );
         }
         if self.service {
             helpers.push_str(", codeharness.service(identity, url, method=\"GET\", …)");
@@ -979,9 +982,13 @@ mod tests {
             ..Capabilities::default()
         };
         assert!(on.instructions().contains("codeharness.mcp_tools()"));
-        assert!(on
+        assert!(on.instructions().contains("codeharness.mcp_search(query)"));
+        assert!(on.tool_description().contains(
+            "codeharness.mcp_describe(server, tool), codeharness.mcp(server, tool, **arguments)"
+        ));
+        assert!(!Capabilities::default()
             .tool_description()
-            .contains("codeharness.mcp(server, tool, **arguments)"));
+            .contains("mcp_search"));
     }
 
     #[test]
