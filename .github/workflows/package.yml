@@ -16,7 +16,7 @@ jobs:
   package:
     name: Package for macOS (Apple Silicon)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -26,6 +26,11 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
+
+      # The kernel and the scripted agents of the smoke test are Python processes.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -44,6 +49,15 @@ jobs:
           test -f "$archive"
           tar -tzf "$archive"
           printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+
+      # The archive as shipped, installed in a throwaway folder: one Claude turn through its
+      # bridge and one Codex turn, each with run_code, against scripted agents. A package whose
+      # turn fails is never uploaded (docs/agents/release.md).
+      - name: Smoke-test the installable archive
+        env:
+          CODEHARNESS_PACKAGE: ${{ steps.package.outputs.archive }}
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
+        run: cargo test --locked -p codeharness-host --test package_smoke
 
       - uses: actions/upload-artifact@v7
         with:

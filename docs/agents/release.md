@@ -38,6 +38,48 @@ CODEHARNESS_TEST_HOST=esc90 CODEHARNESS_TEST_OLD_SERVER=<ancien codeharness-serv
 
 Not verified: a `release` build signed by Developer ID and notarized (the update then replaces a signed `.app`), Windows (NSIS installer launched by the plugin) and Linux (AppImage), a real release on `makescape/escape-releases`, `codeharnessd` replaced after an actual installation (the refusal by its gate and `reach_current` are the parts already tested), and a real SSH machine.
 
+## Package smoke test
+
+`.github/workflows/package.yml` builds the installable archive, then runs
+`host/codeharness-host/tests/package_smoke.rs` on it before uploading it; a red test means no artifact.
+Locally:
+
+```sh
+(cd claude-sdk && bun install --frozen-lockfile && bun run build)
+archive=$(bun scripts-package.ts --archive)
+CODEHARNESS_PACKAGE="$archive" CODEHARNESS_CONTRACT_REQUIRED=1 cargo test -p codeharness-host --test package_smoke
+```
+
+`CODEHARNESS_PACKAGE` names the archive or a package folder; without it the test is skipped, and
+`CODEHARNESS_CONTRACT_REQUIRED=1` turns any skip (no package, no sandbox, no Python 3) into a failure.
+
+What it proves, on the machine that runs it: the archive unpacks into a throwaway folder and every file
+matches its `harness.json` digest and executable bit; `launch.program` starts as Codescape starts it
+(`--codeharnessd --data <folder>`) and answers `server_version` with the manifest's `version`; with
+`CODEHARNESS_CLAUDE_SDK` removed, a Claude session finds the bridge beside the packaged daemon (the
+scripted CLI records that its parent is `bin/codeharness-claude-sdk` of the installed copy) and completes a
+turn in which `run_code` runs in the sandboxed kernel and its output reaches the answer; a Codex session
+completes a turn whose `run_code` writes a file. The agents are the scripted `fake_claude.py` and
+`daemon_codex.py`: no model call, no account. Each test has one 180 s deadline for its whole cycle: the
+daemon's socket, every RPC (each waits only for what is left, never the client's own 300 s), the turn,
+`server_shutdown`, the daemon's exit and the exit of every process it started. A failed turn or an expired
+deadline fails the test with the daemon log and the agent log. The daemon runs in its own process group
+and a sampler records every descendant (with its start time, so a reused pid is never touched), including
+those in another group or left to `launchd`; on any way out the tree is stopped, killed and waited for (at
+most 10 s more) before the temporary folder goes, and a clean run fails if one of them outlives the
+daemon's exit. It catches the 0.2.0 regression: with the fixed-offset `client_uuid` of 0.2.0 put back,
+the Claude turn fails with the bridge's `Invalid input` (checked on 28/11/2026). The 0.2.0 bridge stopped
+reading and stayed alive instead; `a_bridge_that_hangs_fails_within_the_cycle_and_leaves_no_process`
+replaces the installed bridge by a script that never reads and keeps a child, and checks that the cycle
+fails at its deadline (20 s there) and that neither process survives.
+
+What it does not prove: the real Claude Code and Codex releases (the contract tests and
+`contract-drift.yml` cover those), a sign-in, a model answer, the engine sandbox (off, as in
+`codeharnessd.rs`, because the scripted agents live in the checkout), the Python environment download,
+Codescape's installer, catalog signature and upgrade path, or any target but the runner's. It does not
+replace the real turn per engine through the candidate package in a disposable Codescape profile, required
+before a release (Codescape `docs/codeharness-release.md`).
+
 ## Contract drift
 
 `.github/workflows/contract-drift.yml` runs nightly (03:17 UTC) and on `workflow_dispatch`, never on push or PR: on `macos-latest` it installs the latest released Codex, Claude Code and OpenCode and runs each engine's contract tests against it through `CODEHARNESS_<ENGINE>` and `CODEHARNESS_<ENGINE>_CONTRACT_VERSION` with `CODEHARNESS_CONTRACT_REQUIRED=1` (`scripts-contract-drift.ts` resolves versions and writes the job summary). An engine whose latest release is its pinned version is reported and not rerun.
