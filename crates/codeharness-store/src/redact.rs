@@ -51,7 +51,13 @@ fn redact_pem(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("-----BEGIN ") {
-        let header_end = rest[start..].find("-----\n").map(|i| start + i);
+        // The header line ends with LF or CRLF: a key copied from Windows is a key all the same.
+        let header = &rest[start..];
+        let header_end = [header.find("-----\n"), header.find("-----\r\n")]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|i| start + i);
         let is_private = header_end.is_some_and(|end| rest[start..end].contains("PRIVATE KEY"));
         if !is_private {
             out.push_str(&rest[..start + 11]);
@@ -173,6 +179,15 @@ mod tests {
         assert!(!out.contains("ghp_abc"));
         assert!(out.contains("sk-learn"));
         assert!(out.starts_with("clé [secret expurgé] fin"));
+    }
+
+    #[test]
+    fn a_private_key_with_windows_line_ends_is_redacted() {
+        let pem = "a\r\n-----BEGIN RSA PRIVATE KEY-----\r\nMIIEowIBAAKCAQEA\r\n-----END RSA PRIVATE KEY-----\r\nz";
+        assert_eq!(redact(pem), format!("a\r\n{REDACTED}\r\nz"));
+        // A certificate is public: left as it is, whatever its line ends.
+        let cert = "-----BEGIN CERTIFICATE-----\r\nMIIB\r\n-----END CERTIFICATE-----\r\n";
+        assert_eq!(redact(cert), cert);
     }
 
     #[test]
