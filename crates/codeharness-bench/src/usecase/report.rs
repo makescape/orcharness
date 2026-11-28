@@ -217,7 +217,7 @@ pub fn bench_record(reports: &[RunReport], meta: Value) -> Value {
                 })).collect::<Vec<_>>(),
                 "turnErrors": r.turns.iter().filter_map(|t| t.outcome.as_ref().err()).collect::<Vec<_>>(),
                 "seconds": (m.seconds * 10.0).round() / 10.0,
-                "runtime": {"compactions":m.compactions,"resumes":m.resumes,"reconstructions":m.reconstructions,"reviews":m.reviews,"verifications":m.reviews,"reviewSessions":m.review_sessions,"reviewTrigger":m.review_trigger,"corrections":m.corrections,"completion":m.completion},
+                "runtime": {"compactions":m.compactions,"engineCompactions":m.engine_compactions,"resumes":m.resumes,"reconstructions":m.reconstructions,"reviews":m.reviews,"verifications":m.reviews,"reviewSessions":m.review_sessions,"reviewTrigger":m.review_trigger,"corrections":m.corrections,"completion":m.completion},
                 "tokens": m.tokens,
                 "inputTokens": m.input_tokens,
                 "cachedTokens": m.cached_tokens,

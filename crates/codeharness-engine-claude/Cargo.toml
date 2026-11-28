@@ -25,4 +25,5 @@ libc.workspace = true
 [dev-dependencies]
 codeharness-kernel.workspace = true
 codeharness-sandbox.workspace = true
+codeharness-store.workspace = true
 tempfile.workspace = true

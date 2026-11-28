@@ -108,6 +108,24 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
             flat_text(&p["model"]),
             flat_text(&p["previous"])
         ))],
+        // The engine's own compaction, not the harness's (`runtime.compacted`).
+        kind @ ("engine.claude.compacted"
+        | "engine.claude.compaction_failed"
+        | "engine.codex.compacted") => compaction(&kind["engine.".len()..], p)
+            .map(|text| vec![emit.notice(text)])
+            .unwrap_or_default(),
+        // An auxiliary session's events stay out of the thread, except its compactions: they
+        // say which session's context the engine compacted.
+        "runtime.auxiliary_event" => compaction(str_of(p, "kind"), &p["payload"])
+            .map(|text| {
+                let role = match str_of(p, "role") {
+                    "review" => "Relecteur".to_owned(),
+                    "summary" => "Résumé du contexte".to_owned(),
+                    other => format!("Session auxiliaire {other}"),
+                };
+                vec![emit.notice(format!("{role} · {text}"))]
+            })
+            .unwrap_or_default(),
         "engine.codex.error" => vec![emit.notice(flat_text(&p["error"]))],
         "engine.codex.warning" => vec![emit.notice(capped(&flat_text(&p["message"])))],
         // Only the limits that stopped or slowed the engine.
@@ -151,6 +169,39 @@ pub(super) fn relay_notice(p: &Value) -> String {
         word(&p["dueMs"]),
         str_of(p, "reason")
     )
+}
+
+/// The notice of an engine compaction, by the engine event's kind without `engine.`
+/// (as an auxiliary session journals it); `None` for any other event.
+fn compaction(kind: &str, p: &Value) -> Option<String> {
+    Some(match kind {
+        "claude.compacted" => claude_compaction(p),
+        "claude.compaction_failed" => match p["error"].as_str().filter(|e| !e.trim().is_empty()) {
+            Some(error) => format!(
+                "Échec de la compaction du contexte par Claude Code : {}",
+                capped(error)
+            ),
+            None => "Échec de la compaction du contexte par Claude Code.".into(),
+        },
+        "codex.compacted" => "Contexte compacté par Codex.".into(),
+        _ => return None,
+    })
+}
+
+/// `Contexte compacté par Claude Code (automatique) : 181000 → 42000 jetons.`, with only
+/// what the boundary said: no trigger, no size after, or neither.
+fn claude_compaction(p: &Value) -> String {
+    let trigger = match p["trigger"].as_str() {
+        Some("auto") => " (automatique)",
+        Some("manual") => " (manuelle)",
+        _ => "",
+    };
+    let sizes = match (p["preTokens"].as_u64(), p["postTokens"].as_u64()) {
+        (Some(pre), Some(post)) => format!(" : {pre} → {post} jetons"),
+        (Some(pre), None) => format!(" : {pre} jetons avant"),
+        _ => String::new(),
+    };
+    format!("Contexte compacté par Claude Code{trigger}{sizes}.")
 }
 
 /// `engine.<agent>.<what>` of an ACP agent (DEV-ESC-69): its reasoning, a refusal and
@@ -324,6 +375,94 @@ mod tests {
             &entries[3].content[0],
             Block::ToolResult { status, tool_use_id, .. } if status == "error" && tool_use_id == "i1"
         ));
+    }
+
+    #[test]
+    fn an_engine_compaction_is_a_notice_with_what_the_engine_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let add = |kind: &str, payload| {
+            journal.append("t", Some(1), kind, payload).unwrap();
+        };
+        add(
+            "engine.claude.compacted",
+            json!({ "trigger": "auto", "preTokens": 181000, "postTokens": 42000, "durationMs": 9100 }),
+        );
+        add(
+            "engine.claude.compacted",
+            json!({ "trigger": "manual", "preTokens": 90000, "postTokens": null, "durationMs": null }),
+        );
+        add(
+            "engine.claude.compacted",
+            json!({ "trigger": null, "preTokens": null, "postTokens": null, "durationMs": null }),
+        );
+        add(
+            "engine.claude.compaction_failed",
+            json!({ "error": "trop long" }),
+        );
+        add("engine.claude.compaction_failed", json!({ "error": null }));
+        add(
+            "engine.codex.compacted",
+            json!({ "id": "cc-1", "turnId": "U1" }),
+        );
+        let notices: Vec<_> = project(&journal.task_events("t").unwrap())
+            .into_iter()
+            .map(|entry| match &entry.content[0] {
+                Block::Notice { text, .. } => text.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                "Contexte compacté par Claude Code (automatique) : 181000 → 42000 jetons.",
+                "Contexte compacté par Claude Code (manuelle) : 90000 jetons avant.",
+                "Contexte compacté par Claude Code.",
+                "Échec de la compaction du contexte par Claude Code : trop long",
+                "Échec de la compaction du contexte par Claude Code.",
+                "Contexte compacté par Codex.",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_auxiliary_session_compaction_is_a_notice_that_names_its_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let add = |payload| {
+            journal
+                .append("t", Some(1), "runtime.auxiliary_event", payload)
+                .unwrap();
+        };
+        add(json!({ "role": "review", "kind": "claude.compacted",
+            "payload": { "trigger": "auto", "preTokens": 150000, "postTokens": 30000, "durationMs": 5000 } }));
+        add(
+            json!({ "role": "summary", "kind": "codex.compacted", "payload": { "id": "cc-2", "turnId": "U2" } }),
+        );
+        add(
+            json!({ "role": "review", "kind": "claude.compaction_failed", "payload": { "error": "trop long" } }),
+        );
+        add(json!({ "role": "other", "kind": "codex.compacted", "payload": { "id": "cc-3" } }));
+        // Every other event of an auxiliary session stays out of the thread.
+        add(
+            json!({ "role": "review", "kind": "claude.reasoning", "payload": { "text": "secret" } }),
+        );
+        let notices: Vec<_> = project(&journal.task_events("t").unwrap())
+            .into_iter()
+            .map(|entry| match &entry.content[0] {
+                Block::Notice { text, .. } => text.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                "Relecteur · Contexte compacté par Claude Code (automatique) : 150000 → 30000 jetons.",
+                "Résumé du contexte · Contexte compacté par Codex.",
+                "Relecteur · Échec de la compaction du contexte par Claude Code : trop long",
+                "Session auxiliaire other · Contexte compacté par Codex.",
+            ]
+        );
     }
 
     #[test]

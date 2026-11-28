@@ -6,6 +6,7 @@ FAKE_TURN=tool     turn: Codex approval request, one run_code call, a reply
 FAKE_TURN=hang     turn never completes (timeout test)
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
 FAKE_TURN=usage-limit  the weekly window is used up: a rate-limit update, then the turn fails
+FAKE_TURN=compaction  Codex compacts the thread (item and deprecated notification), then as `tool`
 FAKE_TOOLS=ok      tool list (raw `additional_tools` item) reaching run_code only (default)
 FAKE_TOOLS=collab  same list plus the `collaboration` sub-agent namespace
 FAKE_TOOLS=none    no tool list before the tool call
@@ -142,6 +143,13 @@ def run_turn(thread_id, turn_id, prompt):
         sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")
         sys.stderr.flush()
         os._exit(3)
+    if mode == "compaction":
+        # As the app-server schema has it: a `contextCompaction` item (id only), then the
+        # deprecated `thread/compacted` notification for the same compaction.
+        item = {"type": "contextCompaction", "id": "cc-1"}
+        send({"method": "item/started", "params": {"threadId": thread_id, "turnId": turn_id, "item": item}})
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": item}})
+        send({"method": "thread/compacted", "params": {"threadId": thread_id, "turnId": turn_id}})
     approval = ask("s-1", "item/commandExecution/requestApproval",
                    {"threadId": thread_id, "turnId": turn_id, "itemId": "i1", "command": "rm -rf /"})
     log({"approval_answer": approval})

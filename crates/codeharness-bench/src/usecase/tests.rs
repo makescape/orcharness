@@ -685,3 +685,55 @@ fn runtime_metrics_count_every_session_and_auxiliary_once() {
     assert_eq!(m.input_tokens, Some(30));
     assert_eq!(m.cost_usd, Some(0.3));
 }
+
+#[test]
+fn engine_compactions_are_counted_apart_from_the_harness_ones() {
+    let events = vec![
+        event("runtime.compacted", serde_json::json!({})),
+        event(
+            "engine.claude.compacted",
+            serde_json::json!({"trigger":"auto","preTokens":181000,"postTokens":42000}),
+        ),
+        event(
+            "engine.claude.compaction_failed",
+            serde_json::json!({"error":"x"}),
+        ),
+        event("engine.codex.compacted", serde_json::json!({"id":"cc-1"})),
+        event(
+            "engine.codex.item",
+            serde_json::json!({"type":"commandExecution","item":{}}),
+        ),
+    ];
+    let m = metrics(&events, 1.0);
+    assert_eq!((m.compactions, m.engine_compactions), (1, 2));
+}
+
+#[test]
+fn auxiliary_and_worker_engine_compactions_count_in_the_run() {
+    let aux = |role: &str, kind: &str| {
+        event(
+            "runtime.auxiliary_event",
+            serde_json::json!({"role":role,"kind":kind,"payload":{}}),
+        )
+    };
+    let mut run = metrics(
+        &[
+            event("engine.claude.compacted", serde_json::json!({})),
+            aux("review", "claude.compacted"),
+            aux("summary", "codex.compacted"),
+            aux("review", "claude.compaction_failed"),
+            aux("review", "claude.reasoning"),
+        ],
+        1.0,
+    );
+    assert_eq!(run.engine_compactions, 3);
+    let worker = metrics(
+        &[
+            event("engine.codex.compacted", serde_json::json!({})),
+            aux("review", "codex.compacted"),
+        ],
+        0.0,
+    );
+    run.add_worker(&worker);
+    assert_eq!(run.engine_compactions, 5);
+}

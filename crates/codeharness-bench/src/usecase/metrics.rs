@@ -7,7 +7,12 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Default)]
 pub struct Metrics {
     pub seconds: f64,
+    /// Compactions the harness ran (`runtime.compacted`, `runtime.context` only).
     pub compactions: usize,
+    /// Compactions the engine ran on its own context and reported (`engine.claude.compacted`,
+    /// `engine.codex.compacted`). Kept apart from [`Self::compactions`]: another mechanism.
+    /// An auxiliary session's (`runtime.auxiliary_event`) and the workers' count too.
+    pub engine_compactions: usize,
     pub resumes: usize,
     pub reconstructions: usize,
     /// Candidates verified (`verification.started`); kept under this name for older tables.
@@ -276,6 +281,7 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .iter()
             .filter(|e| e.kind == "runtime.compacted")
             .count(),
+        engine_compactions: events.iter().filter(|e| engine_compaction(e)).count(),
         resumes: events
             .iter()
             .filter(|e| e.kind == "runtime.resumed")
@@ -381,6 +387,16 @@ pub(super) fn percent(rate: Option<f64>) -> String {
     rate.map_or("—".into(), |r| format!("{:.0} %", r * 100.0))
 }
 
+/// A compaction the engine reported, in the task's own session or nested in an auxiliary
+/// one (reviewer, summary), which journals its engine events without the `engine.` prefix.
+fn engine_compaction(e: &Event) -> bool {
+    let kind = match e.kind.as_str() {
+        "runtime.auxiliary_event" => e.payload["kind"].as_str().unwrap_or_default(),
+        kind => kind.strip_prefix("engine.").unwrap_or_default(),
+    };
+    matches!(kind, "claude.compacted" | "codex.compacted")
+}
+
 /// One decimal, rounded down: 99.96 % must not read as 100 %.
 pub(super) fn percent_tenth(rate: Option<f64>) -> String {
     rate.map_or("—".into(), |r| {
@@ -418,6 +434,7 @@ impl Metrics {
             } else {
                 sum(self.cold_cost_usd, worker.cold_cost_usd)
             };
+        self.engine_compactions += worker.engine_compactions;
         self.actions += worker.actions;
         self.failed_actions += worker.failed_actions;
         self.cards += worker.cards;

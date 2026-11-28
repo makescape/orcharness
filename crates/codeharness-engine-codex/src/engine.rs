@@ -630,6 +630,13 @@ impl CodexEngine {
                                 payload: json!({ "summary": summary }),
                             })
                         }
+                        // Codex compacted the thread. The item carries only its id: no trigger
+                        // nor sizes. The deprecated `thread/compacted` that follows it is the
+                        // same compaction, left to the trace.
+                        Some("contextCompaction") => Some(EngineStep::Event {
+                            kind: "codex.compacted".into(),
+                            payload: json!({ "id": item["id"], "turnId": params["turnId"] }),
+                        }),
                         // Our own tool and the echo of the user message are journaled elsewhere.
                         Some("dynamicToolCall") | Some("userMessage") | None => None,
                         Some(other) => Some(EngineStep::Event {

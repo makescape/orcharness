@@ -755,3 +755,55 @@ fn a_turn_refused_by_a_used_up_window_is_journaled_as_a_quota() {
         })
     );
 }
+
+/// Codex compacting its thread: one `contextCompaction` item is one journaled compaction
+/// (the deprecated `thread/compacted` that follows is not a second one), shown as a notice.
+#[test]
+fn an_engine_compaction_is_journaled_once_and_shown_in_the_thread() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "compaction")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let id = "codex-compaction";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    let events = harness.journal().events(id, 0, 1000).unwrap();
+    let compactions: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "engine.codex.compacted")
+        .collect();
+    assert_eq!(compactions.len(), 1, "{events:?}");
+    assert_eq!(compactions[0].payload["id"], "cc-1");
+    assert!(compactions[0].payload["turnId"].is_string());
+    assert!(!events
+        .iter()
+        .any(|e| e.kind == "engine.codex.item" && e.payload["type"] == "contextCompaction"));
+    let notices: Vec<_> = codeharness_store::transcript::project(&events)
+        .into_iter()
+        .flat_map(|entry| entry.content)
+        .filter_map(|block| match block {
+            codeharness_store::transcript::Block::Notice { kind, text }
+                if kind == "engine.codex.compacted" =>
+            {
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices, ["Contexte compacté par Codex."]);
+}

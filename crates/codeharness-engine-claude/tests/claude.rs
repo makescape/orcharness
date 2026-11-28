@@ -1417,6 +1417,71 @@ fn a_refusal_answered_on_the_fallback_model_goes_on_and_is_journaled() {
     assert_eq!(refusal.payload["fallbackModel"], "claude-opus-5");
 }
 
+/// Claude Code compacting its own context mid-turn: each boundary is journaled with its
+/// trigger and sizes, a failed compaction too, and both reach the thread as notices.
+#[test]
+fn an_engine_compaction_is_journaled_and_shown_in_the_thread() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "compaction")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-compaction";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    let events = harness.journal().events(id, 0, 1000).unwrap();
+    let compactions: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind.starts_with("engine.claude.compact"))
+        .map(|e| (e.kind.as_str(), e.payload.clone()))
+        .collect();
+    assert_eq!(
+        compactions,
+        [
+            (
+                "engine.claude.compacted",
+                serde_json::json!({"trigger":"auto","preTokens":181000,"postTokens":42000,"durationMs":9100}),
+            ),
+            (
+                "engine.claude.compaction_failed",
+                serde_json::json!({"error":"Conversation too long to summarize"}),
+            ),
+        ]
+    );
+    // The status frames also carry the permission mode, which still matches: no event.
+    assert!(!events
+        .iter()
+        .any(|e| e.kind == "engine.claude.permission_mode"));
+    let notices: Vec<_> = codeharness_store::transcript::project(&events)
+        .into_iter()
+        .flat_map(|entry| entry.content)
+        .filter_map(|block| match block {
+            codeharness_store::transcript::Block::Notice { kind, text }
+                if kind.starts_with("engine.claude.compact") =>
+            {
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            "Contexte compacté par Claude Code (automatique) : 181000 → 42000 jetons.",
+            "Échec de la compaction du contexte par Claude Code : Conversation too long to summarize",
+        ]
+    );
+}
+
 #[test]
 fn a_refusal_ends_the_turn_and_is_never_continued() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

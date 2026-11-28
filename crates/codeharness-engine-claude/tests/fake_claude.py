@@ -32,6 +32,7 @@ FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests duri
 FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
 FAKE_TURN=stall_success / stall_auth a natural result arrives before the interrupt receipt
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
+FAKE_TURN=compaction  Claude Code compacts its context once, fails a second time, then the turn goes on as `tool`
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
 """
@@ -256,6 +257,18 @@ def run_turn(prompt):
         send({"type": "system", "subtype": "model_refusal_fallback", "original_model": "claude-opus-5-5",
               "fallback_model": "claude-opus-5", "api_refusal_category": "bio", "api_refusal_explanation": None,
               "scope": "session", "session_id": "S1", "uuid": "u-fallback"})
+    if mode == "compaction":
+        # Frames as the Agent SDK types them (`SDKStatusMessage`, `SDKCompactBoundaryMessage`).
+        send({"type": "system", "subtype": "status", "status": "compacting", "permissionMode": permission_mode,
+              "session_id": "S1", "uuid": str(uuid.uuid4())})
+        send({"type": "system", "subtype": "compact_boundary", "session_id": "S1", "uuid": str(uuid.uuid4()),
+              "compact_metadata": {"trigger": "auto", "pre_tokens": 181000, "post_tokens": 42000,
+                                   "duration_ms": 9100}})
+        send({"type": "system", "subtype": "status", "status": None, "compact_result": "success",
+              "permissionMode": permission_mode, "session_id": "S1", "uuid": str(uuid.uuid4())})
+        send({"type": "system", "subtype": "status", "status": None, "compact_result": "failed",
+              "compact_error": "Conversation too long to summarize", "permissionMode": permission_mode,
+              "session_id": "S1", "uuid": str(uuid.uuid4())})
     if mode == "hang":
         return
     if mode == "crash":

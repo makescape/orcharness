@@ -89,10 +89,29 @@ impl ClaudeEngine {
                 });
                 self.check_init(&message)?;
             }
-            Some("system")
-                if message["subtype"] == "status" && message["permissionMode"].is_string() =>
-            {
-                if message["permissionMode"] != self.permission_mode.wire() {
+            // Claude Code's own compaction (`SDKCompactBoundaryMessage`): codeharness neither
+            // starts nor prevents it here, it only records each one with what the SDK says of it.
+            Some("system") if message["subtype"] == "compact_boundary" => {
+                let meta = &message["compact_metadata"];
+                self.steps.push_back(EngineStep::Event {
+                    kind: "claude.compacted".into(),
+                    payload: json!({
+                        "trigger": meta["trigger"], "preTokens": meta["pre_tokens"],
+                        "postTokens": meta["post_tokens"], "durationMs": meta["duration_ms"],
+                    }),
+                });
+            }
+            Some("system") if message["subtype"] == "status" => {
+                // A compaction that failed leaves no boundary: only this status says so.
+                if message["compact_result"] == "failed" {
+                    self.steps.push_back(EngineStep::Event {
+                        kind: "claude.compaction_failed".into(),
+                        payload: json!({ "error": message["compact_error"] }),
+                    });
+                }
+                if message["permissionMode"].is_string()
+                    && message["permissionMode"] != self.permission_mode.wire()
+                {
                     // The requested mode still governs host prompts when Claude falls back.
                     self.steps.push_back(EngineStep::Event {
                         kind: "claude.permission_mode".into(),
