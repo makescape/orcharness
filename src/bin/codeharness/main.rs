@@ -168,6 +168,8 @@ Options
                         le modèle testé reste le même et le refus apparaît dans le bench)
   --data <dossier>      Données codeharness (défaut : ~/Library/Application Support/codeharness)
   --codex-home <dir>    Réutilise un CODEX_HOME existant (ex. ~/.codex) au lieu du compte isolé
+  --user-rules          Lit les règles de l'utilisateur comme Codescape : ~/.config/codeharness/AGENTS.md,
+                        puis celles de l'agent natif (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md)
   --credentials <mode>  keyring (défaut) | file | auto : stockage des jetons par Codex
   --claude-home <dir>   CLAUDE_CONFIG_DIR à utiliser au lieu du compte isolé
   --account <id>        Compte Claude (login, logout, status, run) : default, cli ou un compte ajouté

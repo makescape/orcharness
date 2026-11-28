@@ -21,6 +21,8 @@ use std::time::Duration;
 #[derive(Clone, Default)]
 pub struct Options {
     pub yes: bool,
+    /// Reads the user's rule files, codeharness's and each agent's own, as Codescape does.
+    pub user_rules: bool,
     pub grant: Option<Scope>,
     pub device: bool,
     pub model: Option<String>,
@@ -118,6 +120,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         };
         match arg.as_str() {
             "--yes" => options.yes = true,
+            "--user-rules" => options.user_rules = true,
             "--with-conflicts" => options.with_conflicts = true,
             "--allow-tainted" => options.allow_tainted = true,
             "--grant" => {
