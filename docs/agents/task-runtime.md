@@ -246,6 +246,14 @@ the machine host (desktop, SSH) has no setting and keeps 64; Terminal-Bench lift
   Earlier results carry nothing, and the instructions do not change: the prompt cache is not affected. A refused call
   carries no note. Five is a margin chosen, not measured: meant to leave room to check the work, give the answer (a
   call of its own in explicit mode) and redo a failed cell.
+- **Budget note** (29/11/2026). A task with a budget whose limit is at 80% or more gets a note of the same kind on
+  the next completed result, once per limit and turn (`budget_note`, details in
+  [budgets-and-places.md](budgets-and-places.md), "Model note"). It travels in the same `turnLimit` field, under the
+  one header: the budget note first, the calls left last, each its own `[codeharness]` paragraph. A task without a
+  budget never sees it.
+- **Rebuilt context.** With `runtime.context` on, the result is journaled with its `turnLimit` (`tool.result`), but
+  the context rebuilt from the journal leaves the field out (`project_range`, `harness/runtime/context.rs`): a note
+  on calls left or on the budget speaks of the turn as it was, and a later turn must not read it as current.
 - **At the limit.** The call past it is not run and not journaled as `tool.requested`. Through `run_code`, the turn
   ends like any other stop: its usage is settled and the worktree gets the same checkpoint as any end of turn
   (`checkpoint.created`); background commands (`kernel.jobs`) outlive it, as at any end of turn

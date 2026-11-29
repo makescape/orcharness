@@ -988,8 +988,8 @@ pub const TURN_LIMIT_HEADER: &str = "--- turn limit ---";
 /// What a header the cell printed itself becomes in [`render_result`].
 const PRINTED_TURN_LIMIT_HEADER: &str = "--- turn limit (printed by the cell) ---";
 
-/// The harness's own note on the calls left in the turn (`turnLimit`, set by the turn loop
-/// on its last calls), apart from what the cell printed. An engine whose result has several
+/// The harness's own note on the calls left in the turn and on the task's budget
+/// (`turnLimit`, set by the turn loop), apart from what the cell printed. An engine whose result has several
 /// content parts gives it a part of its own; [`render_result_with_note`] appends it to the text.
 pub fn turn_limit_note(result: &ToolResult) -> Option<String> {
     match result {

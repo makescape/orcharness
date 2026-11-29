@@ -241,6 +241,15 @@ impl Spend {
         (warnings, self.exceeded())
     }
 
+    /// Each limit that applies and is used to [`WARNING_RATIO`] or more now, whether or
+    /// not its `budget.warning` was journaled: what the model is told of (`turn/mod.rs`).
+    pub fn near_limits(&self) -> Vec<Crossing> {
+        self.levels()
+            .into_iter()
+            .filter(|c| c.used >= c.budget * WARNING_RATIO)
+            .collect()
+    }
+
     /// The first limit wholly spent: no turn starts, and a running one stops.
     pub fn exceeded(&self) -> Option<Crossing> {
         self.levels().into_iter().find(|c| c.used >= c.budget)

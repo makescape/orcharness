@@ -1,7 +1,9 @@
 //! Budgets of a task (DEV-ESC-32): tokens and API-equivalent dollars, counted from
 //! what its engine reports ([`crate::engine::EngineStep::Usage`]) and from its
 //! sub-agents, journaled at each report (`budget.usage`) and read again when the
-//! task is reopened. The engine never knows the rule.
+//! task is reopened. The engine never applies the rule: the harness counts and stops.
+//! The model is only told, in a note on a tool result, once a limit of the task's own
+//! budget is at 80 % (`budget_note` in `turn/mod.rs`); its instructions never name it.
 //!
 //! - [`prices`]: the one table of prices per model, with the date it was read and
 //!   its tiers by prompt size

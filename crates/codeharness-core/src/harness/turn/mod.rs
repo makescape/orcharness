@@ -6,6 +6,7 @@ mod completion;
 mod native;
 mod phases;
 mod tools;
+use super::budget::{Limit, Spend};
 use super::cell::{snapshot_worktree, WorktreeChanges};
 use super::messages::{
     ExplicitMessages, CONTINUE_AFTER_FAILURE, CONTINUE_TASK_AFTER_CUT, REQUEST_FINAL, SELF_CHECK,
@@ -51,11 +52,7 @@ fn tool_calls_note(call: usize, max: usize, explicit: bool) -> Option<String> {
     if left >= TOOL_CALLS_WARNING {
         return None;
     }
-    let answer = if explicit {
-        "give your final answer with `codeharness.say(text, final=True)`"
-    } else {
-        "give your final answer"
-    };
+    let answer = final_answer(explicit);
     let stop = "A tool call past the limit is not run and stops the turn; the user can then continue it with a new message.";
     Some(match left {
         // In explicit mode the answer itself is a call: past the last one it no longer runs.
@@ -72,6 +69,76 @@ fn tool_calls_note(call: usize, max: usize, explicit: bool) -> Option<String> {
             "[codeharness] {left} tool calls left in this turn (limit {max} per turn). Wrap up: check your work, then {answer}. {stop}"
         ),
     })
+}
+
+fn final_answer(explicit: bool) -> &'static str {
+    if explicit {
+        "give your final answer with `codeharness.say(text, final=True)`"
+    } else {
+        "give your final answer"
+    }
+}
+
+/// The note on the task's own budget for the next completed tool result of a turn, or
+/// `None`. Each limit at [`WARNING_RATIO`](super::budget::WARNING_RATIO) or more is told
+/// once per turn (`told`, empty at the start of each turn), whether it was crossed in this
+/// turn or in an earlier one: the model of a later turn may not have the earlier note in
+/// its context (a new engine session, a restarted engine, a compacted context), and an
+/// engine that reports its usage only at the end of a prompt (ACP) crosses the share after
+/// the last tool result of that prompt, so its first chance to be told is the next turn.
+/// Once per limit and turn keeps it off every result. Like [`tool_calls_note`] it travels
+/// only with a new tool result: the instructions and earlier messages, and so the
+/// provider's prompt cache, do not change. The numbers are what the engine reported so far,
+/// which may lag behind what it already used: the note says so and gives no amount left.
+/// The budget the task shares with its sub-agents and workers (`budget/pool.rs`) is not
+/// told here.
+fn budget_note(spend: &Spend, told: &mut Vec<Limit>, explicit: bool) -> Option<String> {
+    let new: Vec<_> = spend
+        .near_limits()
+        .into_iter()
+        .filter(|crossing| !told.contains(&crossing.limit))
+        .collect();
+    if new.is_empty() {
+        return None;
+    }
+    told.extend(new.iter().map(|crossing| crossing.limit));
+    // Cents from a dollar up; below, enough decimals to show two significant digits, so a
+    // small amount never reads as zero nor as its limit.
+    let dollars = |usd: f64| {
+        if usd >= 1.0 || usd <= 0.0 {
+            return format!("${usd:.2}");
+        }
+        let decimals = ((-usd.log10()).ceil() as usize + 1).clamp(4, 12);
+        format!("${usd:.decimals$}")
+    };
+    let used: Vec<String> = new
+        .iter()
+        .map(|crossing| {
+            // Floored: never more spent than reported, never "100 %" before the limit.
+            let share = (crossing.used / crossing.budget * 100.0).floor() as u64;
+            match crossing.limit {
+                Limit::Tokens => format!(
+                    "{} tokens of its budget of {} tokens ({share} %)",
+                    crossing.used as u64, crossing.budget as u64
+                ),
+                Limit::Usd => format!(
+                    "{} of its budget of {} in API-equivalent cost ({share} %{})",
+                    dollars(crossing.used),
+                    dollars(crossing.budget),
+                    if spend.estimated() {
+                        ", an estimate that may be above the bill"
+                    } else {
+                        ""
+                    }
+                ),
+            }
+        })
+        .collect();
+    Some(format!(
+        "[codeharness] By the usage the engine reported so far, this task has used {}. Reports can lag, so the real figure may already be higher. When a budget limit is reached, the turn is stopped after its checkpoint, even before your final answer. Wrap up: finish the step in progress, check your work, then {}. The user can then raise the budget and continue the task.",
+        used.join(" and "),
+        final_answer(explicit)
+    ))
 }
 /// First wait before a turn refused by a temporary limit or a broken connection is continued,
 /// when the provider gave no delay; doubled at each attempt, never more than
@@ -327,6 +394,8 @@ impl Harness {
         let (mut executed, mut denied, mut messages) = (0, 0, Vec::new());
         let mut last = None;
         let mut tool_calls = 0;
+        // Budget limits the model was told of in this turn (`budget_note`).
+        let mut budget_told = Vec::new();
         // Set when the budget is spent: the turn ends after its checkpoint.
         let mut stopped = None;
         let verify =
@@ -746,12 +815,25 @@ impl Harness {
                     if task.mode != mode {
                         engine.set_mode(task.mode)?;
                     }
-                    if let (ToolResult::Completed { output, .. }, Some(note)) = (
-                        &mut result,
-                        tool_calls_note(tool_calls, self.config.max_tool_calls, explicit.is_some()),
-                    ) {
+                    // Only a result that can carry the note decides it: a budget limit not
+                    // told now is told with the next one. The budget note comes first, the
+                    // calls left last, under the one `turnLimit` header.
+                    if let ToolResult::Completed { output, .. } = &mut result {
                         if let Some(output) = output.as_object_mut() {
-                            output.insert("turnLimit".into(), json!(note));
+                            let notes: Vec<String> = [
+                                budget_note(&task.spend, &mut budget_told, explicit.is_some()),
+                                tool_calls_note(
+                                    tool_calls,
+                                    self.config.max_tool_calls,
+                                    explicit.is_some(),
+                                ),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                            if !notes.is_empty() {
+                                output.insert("turnLimit".into(), json!(notes.join("\n")));
+                            }
                         }
                     }
                     stopped = stop.or(stopped);
@@ -826,7 +908,137 @@ fn wait_unless_stopped(task: &Task, wait: std::time::Duration) -> Result<(), Har
 
 #[cfg(test)]
 mod tests {
-    use super::{tool_calls_note, TOOL_CALLS_WARNING};
+    use super::{budget_note, tool_calls_note, Limit, Spend, TOOL_CALLS_WARNING};
+    use crate::harness::Budget;
+    use crate::usage::TokenUsage;
+
+    fn spent(budget: Budget, model: Option<&str>, input: u64, output: u64) -> Spend {
+        let mut spend = Spend::new(budget);
+        spend.add(&[TokenUsage {
+            model: model.map(str::to_owned),
+            input,
+            output,
+            ..TokenUsage::default()
+        }]);
+        spend
+    }
+
+    fn tokens(n: u64) -> Budget {
+        Budget {
+            tokens: Some(n),
+            usd: None,
+        }
+    }
+
+    #[test]
+    fn the_budget_note_comes_at_eighty_percent_once_per_limit_and_turn() {
+        // Below the share: nothing, and nothing marked as told.
+        let mut told = Vec::new();
+        assert_eq!(
+            budget_note(&spent(tokens(1000), None, 799, 0), &mut told, false),
+            None
+        );
+        assert!(told.is_empty());
+        // At the share: told once, with the numbers reported and no amount left.
+        let spend = spent(tokens(1000), None, 850, 0);
+        let note = budget_note(&spend, &mut told, false).unwrap();
+        assert!(note.starts_with("[codeharness] By the usage the engine reported so far, this task has used 850 tokens of its budget of 1000 tokens (85 %)."), "{note}");
+        assert!(note.contains("the real figure may already be higher"));
+        assert!(note.contains("the turn is stopped after its checkpoint"));
+        assert!(note.contains("then give your final answer."));
+        assert!(note.contains("The user can then raise the budget and continue the task."));
+        assert!(!note.contains("left"), "{note}");
+        assert_eq!(told, [Limit::Tokens]);
+        // Not repeated in the same turn, even as more is used.
+        let more = spent(tokens(1000), None, 990, 0);
+        assert_eq!(budget_note(&more, &mut told, false), None);
+        // A new turn starts with nothing told: the same limit is told again, once.
+        let mut next_turn = Vec::new();
+        assert!(budget_note(&more, &mut next_turn, false)
+            .unwrap()
+            .contains("990 tokens of its budget of 1000 tokens (99 %)"));
+    }
+
+    #[test]
+    fn the_budget_note_names_dollars_and_both_limits() {
+        // 1 M output tokens of Opus 5.5: 20 $.
+        let usd = Budget {
+            tokens: None,
+            usd: Some(24.0),
+        };
+        let note = budget_note(
+            &spent(usd, Some("claude-opus-5-5"), 0, 1_000_000),
+            &mut Vec::new(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            note.contains("$20.00 of its budget of $24.00 in API-equivalent cost (83 %)."),
+            "{note}"
+        );
+        assert!(!note.contains("tokens of its budget"));
+        // Both limits crossed at once: one note naming both.
+        let both = Budget {
+            tokens: Some(1_200_000),
+            usd: Some(24.0),
+        };
+        let mut told = Vec::new();
+        let spend = spent(both.clone(), Some("claude-opus-5-5"), 0, 1_000_000);
+        let note = budget_note(&spend, &mut told, false).unwrap();
+        assert!(
+            note.contains("1000000 tokens of its budget of 1200000 tokens (83 %) and $20.00 of its budget of $24.00"),
+            "{note}"
+        );
+        assert_eq!(told, [Limit::Tokens, Limit::Usd]);
+        // One told, the other crossed later: only the new one.
+        let mut told = vec![Limit::Tokens];
+        let note = budget_note(&spend, &mut told, false).unwrap();
+        assert!(!note.contains("tokens of its budget"), "{note}");
+        assert!(note.contains("$20.00 of its budget of $24.00"));
+        // A small amount keeps two significant digits (2 output tokens of Opus 5.5 against
+        // a limit of $0.00005): four decimals would read "$0.0000 of its budget of $0.0001".
+        let small = Budget {
+            tokens: None,
+            usd: Some(0.00005),
+        };
+        let note = budget_note(
+            &spent(small, Some("claude-opus-5-5"), 0, 2),
+            &mut Vec::new(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            note.contains("$0.000040 of its budget of $0.000050 in API-equivalent cost (80 %)."),
+            "{note}"
+        );
+        // A dollar budget that does not apply (a model without a price) is not told.
+        let unpriced = spent(
+            Budget {
+                tokens: None,
+                usd: Some(0.0001),
+            },
+            Some("local"),
+            10,
+            0,
+        );
+        assert_eq!(budget_note(&unpriced, &mut Vec::new(), false), None);
+    }
+
+    #[test]
+    fn the_budget_note_asks_for_the_explicit_answer_and_reads_with_the_calls_note() {
+        let spend = spent(tokens(1000), None, 900, 0);
+        let note = budget_note(&spend, &mut Vec::new(), true).unwrap();
+        assert!(
+            note.contains("then give your final answer with `codeharness.say(text, final=True)`."),
+            "{note}"
+        );
+        // Joined as the turn loop joins them: the budget first, the calls left last,
+        // each a whole `[codeharness]` paragraph of its own.
+        let calls = tool_calls_note(63, 64, true).unwrap();
+        let joined = [note.clone(), calls.clone()].join("\n");
+        assert_eq!(joined.matches("[codeharness]").count(), 2);
+        assert!(joined.starts_with(&note) && joined.ends_with(&calls));
+    }
 
     #[test]
     fn only_the_last_calls_of_a_turn_carry_the_note() {
