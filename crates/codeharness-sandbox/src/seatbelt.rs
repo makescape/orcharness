@@ -38,6 +38,40 @@ const NETWORK_MACH_SERVICES: &[&str] = &[
     "com.apple.logd",
 ];
 
+/// The kernel and stdio MCP servers see only the processes of their own sandbox:
+/// without it, a cell read the command line of every process of the user (a
+/// `--token`, an `Authorization` header passed to curl). `deny default` does not
+/// cover `process-info` (libproc's `proc_pidinfo`, `proc_pidpath`,
+/// `proc_listpids`): it is denied, then given back for the same sandbox, as
+/// Codex's base policy does. The sysctls that list or read other processes
+/// (`kern.proc.*`, `kern.procargs`, `kern.procargs2`) are a deny-list: it covers
+/// what it names and nothing else; every other sysctl stays readable, because the
+/// runtimes read many (`hw.*`, `machdep.cpu.*`, `kern.osrelease`…). Measured on
+/// macOS 26: with both rules, these sysctls still answer for a process of the
+/// same sandbox (`tests/seatbelt.rs`). The engine profiles do not get it: no
+/// engine was run under it.
+const PROCESSES_OF_ITS_OWN: &str = "(deny process-info*)\n\
+     (allow process-info* (target same-sandbox))\n\
+     (deny sysctl-read (sysctl-name-prefix \"kern.proc.\") (sysctl-name-prefix \"kern.procargs\"))\n";
+
+/// `fcntl` commands that change a file through a descriptor opened read-only,
+/// which `file-write*` does not see and `deny default` does not cover: APFS
+/// compression in place (`F_MAKECOMPRESSED`, 80), which truncated a protected
+/// path and a file of a readable root under this profile, and the transfer of a
+/// file's extents to another (`F_TRANSFEREXTENTS`, 110). Denied to every profile:
+/// an engine reads worktrees it may not write. Technique seen in Codex's Seatbelt
+/// policy (`tests/seatbelt.rs` proves the bypass and its end).
+const CHANGES_THROUGH_FCNTL: &str = "(deny system-fcntl (fcntl-command 80) (fcntl-command 110))\n";
+
+// Left closed, as on `hotfix/QoL`: POSIX named semaphores (so `multiprocessing.Lock`,
+// `Pool`, `ProcessPoolExecutor`, joblib), POSIX shared memory and pseudo-terminals.
+// A named semaphore outlives the kernel that made it (killing it closes its handles,
+// not its names) and counts against a machine-wide quota: a cell could leave enough
+// behind for unrelated applications to get `ENOSPC`, and codeharness can neither bound
+// nor reclaim them. A named segment, even under a fixed shape such as OpenMP's
+// `/__KMP_REGISTERED_LIB_<pid>`, is a byte channel between sandboxes of the same user.
+// `tests/seatbelt.rs` keeps `multiprocessing.Lock()` failing.
+
 /// Files of the home an engine reads for its login: the keychains and their
 /// settings. Everything else in the home stays denied.
 pub fn engine_home_paths() -> Vec<PathBuf> {
@@ -162,6 +196,13 @@ pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError>
         "(version 1)\n(deny default)\n(allow process-exec)\n(allow process-fork)\n\
          (allow signal (target same-sandbox))\n(allow sysctl-read)\n(allow file-read*)\n",
     );
+    policy += CHANGES_THROUGH_FCNTL;
+    if !matches!(
+        profile.services,
+        Services::Engine | Services::EngineLoopback
+    ) {
+        policy += PROCESSES_OF_ITS_OWN;
+    }
     if !denied.is_empty() {
         // Contents and metadata: not even the existence or size of a file leaks.
         policy += &format!("(deny file-read* {})\n", filter("subpath", &denied));
@@ -346,6 +387,9 @@ mod tests {
         };
         let policy = seatbelt_policy(&kernel).unwrap();
         assert!(!policy.contains("network") && !policy.contains("mach-lookup"));
+        // Processes of its own sandbox only: the kernel's rule, never run under an engine.
+        assert!(policy.contains(PROCESSES_OF_ITS_OWN));
+        assert!(!seatbelt_policy(&engine).unwrap().contains("process-info"));
 
         // A program given the network: any port, but no keychain and no preferences.
         let network = SandboxProfile {

@@ -5,13 +5,14 @@ use crate::python::{kernel_path, python_prefix, system_path};
 use crate::{python_env, Event, Kernel, KernelConfig, KernelError, KERNEL_SOURCE, OUTPUTS_DIR};
 use codeharness_protocol::{self as protocol, FromKernel, ToKernel};
 use codeharness_sandbox::{self as sandbox, SandboxError, SandboxProfile};
+use std::ffi::{OsStr, OsString};
 use std::io::{PipeReader, PipeWriter, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -309,70 +310,16 @@ impl Kernel {
         let child_out: OwnedFd = from_kernel_w.into();
         #[cfg(unix)]
         let (in_fd, out_fd) = (child_in.as_raw_fd(), child_out.as_raw_fd());
-        if !config.sandboxed {
-            // A terminal of the user, without what belongs to the engines.
-            let inherited = std::env::var("PATH").unwrap_or_default();
-            command.env(
-                "PATH",
-                kernel_path(&python, &config.tool_dirs, &[inherited]),
-            );
-            for (name, _) in std::env::vars_os() {
-                if is_engine_variable(&name) {
-                    command.env_remove(name);
-                }
-            }
-        } else if sandbox::unwrapped() {
-            // The container is the sandbox: cells see the image's environment
-            // (PATH, CARGO_HOME, JAVA_HOME…) like a shell in it would.
-            // The image's PATH order is kept: no /usr/bin ahead of it.
-            let inherited = std::env::var("PATH").unwrap_or_default();
-            command.env(
-                "PATH",
-                kernel_path(&python, &config.tool_dirs, &[inherited]),
-            );
-            // The confined read-only kernel keeps the image's toolchains, but
-            // writes only where the product's would: its scratch directory.
-            if confined_in_container {
-                for (name, _) in std::env::vars_os() {
-                    if is_engine_variable(&name) {
-                        command.env_remove(name);
-                    }
-                }
-                command
-                    .env("HOME", &config.scratch_dir)
-                    .env("TMPDIR", &config.scratch_dir);
-            }
-        } else {
-            command
-                .env_clear()
-                .env(
-                    "PATH",
-                    kernel_path(&python, &config.tool_dirs, &system_path(&python)),
-                )
-                .env("HOME", &config.scratch_dir)
-                .env("TMPDIR", &config.scratch_dir);
-            // What a Windows process cannot start without.
-            #[cfg(windows)]
-            for name in ["SystemRoot", "windir", "ComSpec", "PATHEXT"] {
-                if let Some(value) = std::env::var_os(name) {
-                    command.env(name, value);
-                }
-            }
-            sandbox::set_home(&mut command, &config.scratch_dir, &config.scratch_dir);
-            // Its own HOME: matplotlib would list every font of the machine at
-            // the first figure. The kernel copies the environment's cache itself,
-            // inside the sandbox: this folder is its own, and a cell can make it a
-            // link the host must never write through.
-            if let Some(cache) = config
-                .python_env
-                .as_ref()
-                .and_then(|env| python_env::fonts::fresh_cache(&env.shared))
-            {
-                command
-                    .env("MPLCONFIGDIR", config.scratch_dir.join(".matplotlib"))
-                    .env("CODEHARNESS_FONT_CACHE", cache);
-            }
-        }
+        set_environment(
+            &mut command,
+            config,
+            &python,
+            // Asked only of a sandboxed kernel, as before: Full access never probes the
+            // backend, whose launcher may be slow or stuck.
+            config.sandboxed && sandbox::unwrapped(),
+            confined_in_container,
+            &std::env::vars_os().collect::<Vec<_>>(),
+        );
         // Bytecode of the worktree's modules, from the kernel and the tests it
         // runs, goes to scratch: in the worktree it would join the task's diff.
         // A prefix the user's terminal sets is theirs to keep.
@@ -440,6 +387,115 @@ impl Kernel {
     }
 }
 
+/// Windows names a variable without regard to ASCII case (`Path` is `PATH`), as
+/// `std::env::var` reads it there; Unix exactly.
+const NAMES_IGNORE_CASE: bool = cfg!(windows);
+
+/// What a Windows process cannot start without, kept in a confined kernel.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ESSENTIALS: [&str; 4] = ["SystemRoot", "windir", "ComSpec", "PATHEXT"];
+
+/// Whether the inherited `name` is the variable `wanted`, by the platform's rule.
+fn same_variable(name: &OsStr, wanted: &str, ignore_case: bool) -> bool {
+    match ignore_case {
+        true => name
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(wanted)),
+        false => name == wanted,
+    }
+}
+
+/// The value of `wanted` in `inherited`, by the platform's rule.
+fn lookup<'a>(
+    inherited: &'a [(OsString, OsString)],
+    wanted: &str,
+    ignore_case: bool,
+) -> Option<&'a OsStr> {
+    inherited
+        .iter()
+        .find(|(name, _)| same_variable(name, wanted, ignore_case))
+        .map(|(_, value)| value.as_os_str())
+}
+
+/// The kernel's environment, by where it runs: outside the sandbox (full access),
+/// unwrapped where the container or the host is the sandbox (`unwrapped`), or in
+/// the sandbox from an emptied environment. `inherited`: this process's environment,
+/// as `std::env::vars_os` gives it.
+fn set_environment(
+    command: &mut Command,
+    config: &KernelConfig,
+    python: &Path,
+    unwrapped: bool,
+    confined_in_container: bool,
+    inherited: &[(OsString, OsString)],
+) {
+    let path = || {
+        lookup(inherited, "PATH", NAMES_IGNORE_CASE)
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let withhold_engine_variables = |command: &mut Command| {
+        for (name, _) in inherited {
+            if is_engine_variable(name) {
+                command.env_remove(name);
+            }
+        }
+    };
+    if !config.sandboxed {
+        // A terminal of the user, without what belongs to the engines.
+        command.env("PATH", kernel_path(python, &config.tool_dirs, &[path()]));
+        withhold_engine_variables(command);
+    } else if unwrapped {
+        // The container or the host is the sandbox: cells inherit the image's
+        // environment (PATH, CARGO_HOME, JAVA_HOME…) like a shell in it would, but
+        // not the engines' variables (provider keys), as in full access; no cell of
+        // the bench or of codeharness-server reads one. This is about inheritance
+        // only: where the OS lets it, an unwrapped cell may still read another
+        // process's initial environment (Linux `/proc/<pid>/environ`).
+        // The image's PATH order is kept: no /usr/bin ahead of it.
+        command.env("PATH", kernel_path(python, &config.tool_dirs, &[path()]));
+        withhold_engine_variables(command);
+        // The confined read-only kernel keeps the image's toolchains, but
+        // writes only where the product's would: its scratch directory.
+        if confined_in_container {
+            command
+                .env("HOME", &config.scratch_dir)
+                .env("TMPDIR", &config.scratch_dir);
+        }
+    } else {
+        command
+            .env_clear()
+            .env(
+                "PATH",
+                kernel_path(python, &config.tool_dirs, &system_path(python)),
+            )
+            .env("HOME", &config.scratch_dir)
+            .env("TMPDIR", &config.scratch_dir);
+        // What a Windows process cannot start without.
+        #[cfg(windows)]
+        for name in WINDOWS_ESSENTIALS {
+            if let Some(value) = lookup(inherited, name, NAMES_IGNORE_CASE) {
+                command.env(name, value);
+            }
+        }
+        sandbox::set_home(command, &config.scratch_dir, &config.scratch_dir);
+        // Its own HOME: matplotlib would list every font of the machine at
+        // the first figure. The kernel copies the environment's cache itself,
+        // inside the sandbox: this folder is its own, and a cell can make it a
+        // link the host must never write through.
+        if let Some(cache) = config
+            .python_env
+            .as_ref()
+            .and_then(|env| python_env::fonts::fresh_cache(&env.shared))
+        {
+            command
+                .env("MPLCONFIGDIR", config.scratch_dir.join(".matplotlib"))
+                .env("CODEHARNESS_FONT_CACHE", cache);
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -465,6 +521,100 @@ mod tests {
             before
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Where the container or the host is the sandbox, a kernel in Ask, Auto or Plan
+    /// inherits the daemon's environment: never its engine variables (provider keys),
+    /// as in full access. The image's other variables stay.
+    #[test]
+    fn a_kernel_the_container_or_host_confines_gets_no_engine_variable() {
+        const KEY: &str = "OPENAI_API_KEY";
+        const KEPT: &str = "JAVA_HOME";
+        // The daemon's environment, given as data: this process's is left alone.
+        let inherited: Vec<(OsString, OsString)> =
+            [(KEY, "sk-test"), (KEPT, "/opt/java"), ("PATH", "/usr/bin")]
+                .map(|(name, value)| (name.into(), value.into()))
+                .into();
+        let dir = tempfile::tempdir().unwrap();
+        let config = KernelConfig {
+            python: PathBuf::from("/usr/bin/python3"),
+            python_env: None,
+            task_id: "t".into(),
+            worktree: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("runtime"),
+            scratch_dir: dir.path().join("home"),
+            denied_roots: Vec::new(),
+            readable_roots: Vec::new(),
+            write_denied: Vec::new(),
+            tool_dirs: Vec::new(),
+            sandboxed: true,
+            read_only: false,
+            confined_in_container: false,
+            exec_timeout: std::time::Duration::from_secs(1),
+            interrupt_grace: std::time::Duration::from_secs(1),
+            startup_timeout: std::time::Duration::from_secs(1),
+            limits: Default::default(),
+            helpers: Vec::new(),
+            keep_outputs: false,
+        };
+        let removed = |config: &KernelConfig, unwrapped: bool, confined: bool| {
+            let mut command = Command::new("/bin/true");
+            set_environment(
+                &mut command,
+                config,
+                &config.python,
+                unwrapped,
+                confined,
+                &inherited,
+            );
+            let envs: Vec<_> = command.get_envs().collect();
+            let key = envs
+                .iter()
+                .any(|(name, value)| *name == KEY && value.is_none());
+            let kept = !envs.iter().any(|(name, _)| *name == KEPT);
+            (key, kept)
+        };
+        // Ask or Auto under `host` or the bench container, then Plan, then full access.
+        assert_eq!(removed(&config, true, false), (true, true));
+        let plan = KernelConfig {
+            read_only: true,
+            ..config.clone()
+        };
+        assert_eq!(removed(&plan, true, false), (true, true));
+        assert_eq!(removed(&plan, true, true), (true, true));
+        let full = KernelConfig {
+            sandboxed: false,
+            ..config
+        };
+        assert_eq!(removed(&full, false, false), (true, true));
+    }
+
+    /// Windows finds its variables whatever their case, as `std::env::var` does there:
+    /// a parent's `Path` is the kernel's search path; Unix compares names exactly.
+    #[test]
+    fn inherited_names_follow_the_platform_rule_of_case() {
+        let inherited: Vec<(OsString, OsString)> = [
+            ("Path", "C:\\bin"),
+            ("WinDir", "C:\\Windows"),
+            ("ComSpec", "cmd.exe"),
+            ("SYSTEMROOT", "C:\\Windows"),
+            ("PathExt", ".EXE"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()))
+        .into();
+        assert_eq!(
+            lookup(&inherited, "PATH", true),
+            Some(OsStr::new("C:\\bin"))
+        );
+        for name in WINDOWS_ESSENTIALS {
+            assert!(lookup(&inherited, name, true).is_some(), "{name}");
+        }
+        assert_eq!(lookup(&inherited, "PATH", false), None);
+        assert_eq!(
+            lookup(&inherited, "Path", false),
+            Some(OsStr::new("C:\\bin"))
+        );
+        assert!(!same_variable(OsStr::new("PATHS"), "PATH", true));
     }
 
     #[test]

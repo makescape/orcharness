@@ -36,7 +36,15 @@ Per platform, for the kernel:
   `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own
   exceptions. Data elsewhere that the user can read (for example under `/opt/homebrew` or `/usr/local`) stays
   readable. No network (`crates/codeharness-sandbox/src/seatbelt.rs`, `default_denied_roots` in
-  `crates/codeharness-sandbox/src/lib.rs`).
+  `crates/codeharness-sandbox/src/lib.rs`). Through libproc and the process sysctls, processes outside the kernel's
+  sandbox can be neither listed nor inspected (command line, process record, path); the sysctls are a deny-list, which
+  covers only what it names, `getpgid` and `getsid` still tell that a pid exists and its group and session ids, and
+  the engine profile does not have this rule. `multiprocessing` primitives built on POSIX named semaphores (`Lock`, `Pool`,
+  `ProcessPoolExecutor`, joblib) do not work in a cell: semaphores stay closed, because one outlives the kernel against
+  a machine-wide quota and a shared name is a channel between sandboxes; threads and `subprocess` work. Two `fcntl`
+  commands that change a file through a descriptor opened read-only are refused to every profile, engines included:
+  `F_MAKECOMPRESSED`, which emptied such a file here, and `F_TRANSFEREXTENTS`, refused with it though its effect was
+  not reproduced ([kernel Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files)).
 - **Linux** (Landlock and seccomp, in user, mount and PID namespaces): denied roots (`/home`, `/root`, `/tmp`,
   `/dev/shm`, `/run/user`, `/media`, `/mnt`, `$HOME`…) appear absent, and the rest of the file system the user can
   read stays readable; no `socket(2)` (no TCP, UDP, Unix or netlink; `socketpair` stays allowed); no kernel keyring,
@@ -59,7 +67,8 @@ exceptions for its program, what its package manager installed beside it and its
 what the user can read stays readable to it, with the same platform nuances as above (`EngineSandbox::profile` in
 `crates/codeharness-sandbox/src/lib.rs`). Full access does not take the engine out of its sandbox; turning
 `engine.sandbox` off or the `host` backend does. Platform differences: on Windows the engine can reach every outbound
-port; on Linux UDP stays open to it ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox),
+port; on Linux UDP stays open to it; on macOS it can list the user's processes and read their command lines, which the
+kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox),
 [Linux](docs/agents/linux.md), [Windows](docs/agents/windows.md)).
 
 ## Out of scope and intended bypasses
@@ -91,7 +100,9 @@ rights. Two recent cases:
 
 - **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and
   TMPDIR (`crates/codeharness-kernel/src/spawn.rs`). In Full access it inherits the user's environment minus engine
-  variables (`ANTHROPIC*`, `CLAUDE*`, `CODEX*`, `OPENAI*`…, `is_engine_variable`). Engines get a filtered environment
+  variables (`ANTHROPIC*`, `CLAUDE*`, `CODEX*`, `OPENAI*`…, `is_engine_variable`). Where the container or the host is
+  the sandbox (`host` on an SSH machine, the bench container), the kernel inherits the daemon's environment minus the
+  same variables, in every mode (until 29/11/2026, Ask and Auto kept them there). Engines get a filtered environment
   (`engine_env`: code-loading variables such as `NODE_OPTIONS --require`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` are
   withheld). A stdio MCP server keeps only PATH, locale and its declared `env`, plus its own HOME and TMPDIR
   (`crates/codeharness-core/src/mcp.rs`).

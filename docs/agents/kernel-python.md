@@ -237,6 +237,41 @@ Idea taken from pi (truncated bash output saved to a file whose path the model g
   bounded result naming the file, read back whole by the next cell, `git status` clean) and
   `a_long_output_holding_a_masked_value_is_not_kept` (`secret_values.rs`).
 
+### What the macOS profile allows besides files
+
+`seatbelt_policy` (`codeharness-sandbox/src/seatbelt.rs`) writes the rule on processes for the kernel and for stdio
+MCP servers (`Services::None` and `Services::Network`), not for engines; the rule on `fcntl` for every profile. Tests run under the real `sandbox-exec`, in
+`codeharness-sandbox/tests/seatbelt.rs`; measured on macOS 26.6.
+
+- **Processes** (29/11/2026): before, a cell read the command line of every process of the user (`KERN_PROCARGS2`)
+  and listed them all (`KERN_PROC_ALL`, `proc_listpids`). Now `process-info*` (libproc) answers only for a process of
+  the same sandbox, and the sysctls `kern.proc.*`, `kern.procargs` and `kern.procargs2` are denied; with both rules,
+  they still answer for the cell's own children. What holds: through libproc and these sysctls, a process outside the
+  kernel's sandbox, another kernel's included, can be neither listed nor inspected (arguments, record, path). What does
+  not: the rule on sysctls is a deny-list, so it covers only the names it lists; `getpgid` and `getsid` still tell that
+  a pid exists and its group and session ids; listing processes fails even for the cell's own children
+  (`proc_listpids`, `KERN_PROC_ALL`, so `psutil.process_iter`), while a child whose pid the cell knows can still be
+  read; `ps` is
+  setuid and never ran under the profile. The engine profiles keep the old rules: no engine was run under the new ones.
+  Tests: `a_cell_neither_lists_nor_inspects_processes_outside_its_sandbox`, and
+  `the_kernel_profile_still_runs_ordinary_programs` for what must keep working (`platform`, `os.cpu_count()`,
+  `multiprocessing.cpu_count()`, `/bin/sh`, `git --version` and `git status`, `uname -a`, `sw_vers`, `node -e` and
+  `cargo --version` when installed, numpy and pandas when `CODEHARNESS_PYTHON` names codeharness's environment).
+
+- **`multiprocessing`**: the primitives built on POSIX named semaphores (`multiprocessing.Lock`, `Pool`,
+  `ProcessPoolExecutor`, joblib) do not work in a confined cell: `Lock()` raises `PermissionError`. They stay closed
+  on purpose (decision of 29/11/2026, after review): a named semaphore outlives the kernel that made it and counts
+  against a machine-wide quota, so a cell could leave enough behind for unrelated applications to get `ENOSPC`, with no
+  way for codeharness to bound or reclaim them; and a shared name, like the shared memory OpenMP registers itself in,
+  is a channel between sandboxes of the same user. POSIX shared memory and pseudo-terminals stay closed too. Threads
+  and `subprocess` work. Test: `multiprocessing_locks_stay_closed_in_a_cell` (an unconfined control succeeds first).
+- **`fcntl`** (29/11/2026): reproduced here, before the fix, under the kernel profile and the engine profile: a file
+  opened read-only, a protected path of the worktree (`Cargo.lock`) or a file of a readable root, was emptied by
+  `fcntl(F_MAKECOMPRESSED)` (APFS compression in place), which `file-write*` does not see. Every profile, engines
+  included, now refuses `F_MAKECOMPRESSED` and `F_TRANSFEREXTENTS` (`EPERM`). What does not hold: only these two
+  commands are named; another way to change a file through a read-only descriptor would not be covered. Test:
+  `files_given_to_reads_cannot_change_through_fcntl`.
+
 ### Gaps and not yet done
 
 - An older codeharness still open (another `codeharnessd` build) can see the environment removed by another lock it uses; conversely,
