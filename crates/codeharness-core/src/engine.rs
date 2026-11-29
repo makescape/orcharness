@@ -546,13 +546,77 @@ pub struct ModelInfo {
 ///
 /// What it bounds: the *detection* of a stop (`TurnControl::stop`: a revoked system or
 /// trust, a stopped coordinator or plan, a reset) while the turn waits on its engine, after
-/// that acceptance was observed, instead of the 900 s turn timeout or the 6 minutes of
+/// that acceptance was observed, instead of the 900 s turn timeout or the 300 s of
 /// Claude's stall watchdog. Before it the stop waits for the engine's next step, as it
 /// always did, so the frame that says the prompt (and its mail) was taken is never missed.
 /// The cleanup that follows has its own bounds, listed with the waits a stop does not cut
 /// in `docs/agents/task-runtime.md`, "Stopping a turn". One second keeps the polling cost
 /// negligible next to a model request.
 pub const STOP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the turn timeout of Claude Code, Codex and an ACP agent waits, once spent, after
+/// the model of the current request last wrote new text or reasoning (each engine's closed
+/// list of activity) before it cuts the turn ([`turn_deadline`]).
+///
+/// - Value: 300 s, pi 1.7.0's `httpIdleTimeoutMs` default
+///   (`packages/coding-agent/docs/settings.md`, applied in
+///   `packages/coding-agent/src/core/http-dispatcher.ts`): pi cuts a model request after
+///   that long without its response headers, or between two chunks of its body.
+/// - What it changes: only the fate of a turn whose prompt was accepted and whose model still
+///   writes past the turn timeout, which is cut later, at most [`ACTIVITY_CEILING`] turn
+///   timeouts after the prompt. A silent turn is cut at the same instant as before. It is never
+///   a cut of its own: nothing measured in this repository says what Codex or an ACP agent
+///   sends while its model reasons at length, so cutting them after 300 s of silence could end
+///   a healthy turn the turn timeout lets live 900 s (`docs/agents/engine-restarts.md`,
+///   "A turn timeout that activity extends").
+/// - Changed: here; the host and the CLI have no setting. Engines bounded by a sub-call's
+///   deadline (a web search, an RLM sub-call) do not use it.
+pub const ACTIVITY_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The latest a turn's activity can carry its deadline: this many turn timeouts after the
+/// prompt or the last tool result (3,600 s with the 900 s default). Chosen without a
+/// measurement, so that an engine that is broken or hostile, or whose frames cannot be told
+/// fresh from late ones (an ACP agent's updates name the session, not the prompt), is always
+/// cut. It follows `--turn-timeout`.
+pub const ACTIVITY_CEILING: u32 = 4;
+
+/// When the turn timeout cuts a turn: `deadline`, the turn timeout (`turn_timeout`) counted
+/// from the prompt or the last tool result, as before. Once the provider is known to have
+/// accepted the prompt (`accepted`, when the turn's stop is also watched), and the model of the
+/// current request wrote new content at `activity`, `window` after that activity if later, and
+/// never past [`ACTIVITY_CEILING`] turn timeouts. Never earlier than `deadline`: before
+/// acceptance, without activity, with a zero `window` or an instant the clock cannot represent,
+/// it is `deadline`.
+pub fn turn_deadline(
+    deadline: std::time::Instant,
+    turn_timeout: std::time::Duration,
+    accepted: bool,
+    activity: Option<std::time::Instant>,
+    window: std::time::Duration,
+) -> std::time::Instant {
+    let extended = activity
+        .filter(|_| accepted && !window.is_zero())
+        .and_then(|at| at.checked_add(window));
+    let ceiling = turn_timeout
+        .checked_mul(ACTIVITY_CEILING - 1)
+        .and_then(|more| deadline.checked_add(more));
+    match (extended, ceiling) {
+        (Some(until), Some(ceiling)) => until.min(ceiling).max(deadline),
+        _ => deadline,
+    }
+}
+
+/// The instant to record as the model's activity for a frame read while waiting for
+/// `deadline`, once that frame is processed: `now`, a single reading of the clock that serves
+/// both the comparison and the record, if the deadline is still ahead of it; `None` once it is
+/// reached, so a frame processed late, or after the host was suspended, never revives an
+/// expired deadline ([`turn_deadline`]).
+pub fn live_activity(
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    (now < deadline).then_some(now)
+}
 
 /// The stop of the running turn, watched by an engine while it waits for its process
 /// ([`Engine::watch_stop`]). An interruption of the cell is not a stop: the turn goes on
@@ -978,6 +1042,50 @@ pub(crate) fn codeharness_beside_sandbox(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::permissions::Confinement;
+
+    /// The turn deadline only moves later, and only so far: no activity, an unaccepted prompt,
+    /// activity before the turn timeout, a zero window and an unrepresentable instant all
+    /// leave it where it was; activity moves it at most to four turn timeouts.
+    #[test]
+    fn the_turn_deadline_is_never_earlier_than_the_turn_timeout_nor_past_its_ceiling() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let timeout = Duration::from_secs(900);
+        let deadline = now + timeout;
+        let window = ACTIVITY_WINDOW;
+        assert_eq!(window, Duration::from_secs(300));
+        let at = |activity, accepted, window| {
+            turn_deadline(deadline, timeout, accepted, activity, window)
+        };
+        assert_eq!(at(None, true, window), deadline);
+        assert_eq!(at(Some(now), true, window), deadline);
+        let late = now + Duration::from_secs(800);
+        assert_eq!(at(Some(late), true, window), late + window);
+        assert_eq!(at(Some(late), false, window), deadline);
+        assert_eq!(at(Some(late), true, Duration::ZERO), deadline);
+        assert_eq!(at(Some(late), true, Duration::MAX), deadline);
+        let last = now + Duration::from_secs(3500);
+        assert_eq!(at(Some(last), true, window), now + 4 * timeout);
+        assert_eq!(
+            turn_deadline(deadline, Duration::MAX, true, Some(late), window),
+            deadline
+        );
+    }
+
+    /// Activity is recorded just before the deadline the frame was waited for, never at it
+    /// or after it, and with the very instant compared.
+    #[test]
+    fn activity_is_recorded_only_while_its_deadline_lives() {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(900);
+        let before = deadline - Duration::from_nanos(1);
+        assert_eq!(live_activity(deadline, before), Some(before));
+        assert_eq!(live_activity(deadline, deadline), None);
+        assert_eq!(
+            live_activity(deadline, deadline + Duration::from_millis(1)),
+            None
+        );
+    }
 
     #[test]
     fn no_sentence_the_model_reads_puts_codeharness_beside_the_sandbox() {

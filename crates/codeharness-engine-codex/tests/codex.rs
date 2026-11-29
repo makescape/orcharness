@@ -70,6 +70,7 @@ const FAKE_VARS: &[&str] = &[
     "FAKE_CODE",
     "FAKE_CALLS",
     "FAKE_LIFETIME",
+    "FAKE_FOR",
 ];
 
 // The fake is configured through process env vars: run these tests one at a time.
@@ -1023,4 +1024,209 @@ fn a_stop_reaches_a_silent_codex_turn_and_a_confirmed_thread_takes_the_next_mess
         .unwrap();
     assert_eq!(summary.executed, 1);
     assert_eq!(sent(&fake, "thread/start").len(), 1);
+}
+
+/// Runs the turn already started until it ends: the step that ended it, the messages said,
+/// and how long after `started` it ended.
+fn until_the_end(
+    engine: &mut CodexEngine,
+    started: std::time::Instant,
+) -> (Result<(), String>, Vec<String>, Duration) {
+    use codeharness_core::engine::{Engine, EngineStep};
+    let mut said = Vec::new();
+    let end = loop {
+        match engine.next(None) {
+            Ok(EngineStep::Done) => break Ok(()),
+            Ok(EngineStep::Say { text }) => said.push(text),
+            Ok(_) => {}
+            Err(error) => break Err(error.0),
+        }
+    };
+    (end, said, started.elapsed())
+}
+
+/// A Codex engine on the fake playing `mode` for `active` seconds, with a 1 s turn timeout
+/// and, unless `None`, a 1 s activity window; the fake ends by itself at 30 s, so a turn
+/// the engine never cuts fails the test instead of hanging it.
+fn short_clocks(mode: &str, active: &str, window: bool) -> Option<(Fake, CodexEngine)> {
+    short_clocks_at(mode, active, 1, if window { 1 } else { 0 })
+}
+
+/// As `short_clocks`, with a turn timeout of `timeout` seconds and, unless 0, an activity
+/// window of `window` seconds.
+fn short_clocks_at(
+    mode: &str,
+    active: &str,
+    timeout: u64,
+    window: u64,
+) -> Option<(Fake, CodexEngine)> {
+    codeharness_sandbox::testing::backend_or_skip()?;
+    let fake = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", mode),
+        ("FAKE_FOR", active),
+        ("FAKE_LIFETIME", "30"),
+    ])?;
+    let mut engine =
+        CodexEngine::connect(fake.config.clone(), Duration::from_secs(timeout)).unwrap();
+    if window > 0 {
+        engine.set_activity_window(Duration::from_secs(window));
+    }
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    Some((fake, engine))
+}
+
+/// A model that keeps writing past the turn timeout is not cut: its answer arrives.
+#[test]
+fn a_codex_turn_that_keeps_producing_past_the_turn_timeout_is_not_cut() {
+    use codeharness_core::engine::Engine;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((fake, mut engine)) = short_clocks("stream", "2.5", false) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris longtemps").unwrap();
+    let (end, said, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(end, Ok(()), "after {elapsed:?}; fake log: {:?}", fake.log());
+    assert_eq!(said, ["Answer after a long stream."]);
+    assert!(elapsed >= Duration::from_millis(2400), "{elapsed:?}");
+    assert!(sent(&fake, "turn/interrupt").is_empty());
+}
+
+/// A turn that sends nothing is cut at the turn timeout, as before the activity window
+/// existed: the same error, `turn/interrupt`, and the thread kept.
+#[test]
+fn a_silent_codex_turn_is_cut_at_the_turn_timeout_as_before() {
+    use codeharness_core::engine::Engine;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((fake, mut engine)) = short_clocks("hang", "0", true) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    engine.start_turn("Attends").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Codex de plus de 1 s : interrompu".to_owned())
+    );
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert_eq!(sent(&fake, "turn/interrupt")[0]["params"]["turnId"], "U1");
+    assert_eq!(engine.exited(), None);
+}
+
+/// Notifications that are not this turn's model producing (another turn's or thread's
+/// deltas, rate limits, a retry announced, a command's output, unknown methods) do not keep
+/// a turn alive: it is cut at the turn timeout while they still come.
+#[test]
+fn codex_notifications_that_are_not_the_model_producing_do_not_extend_the_turn() {
+    use codeharness_core::engine::Engine;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_fake, mut engine)) = short_clocks("noise", "4", true) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    engine.start_turn("Attends").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Codex de plus de 1 s : interrompu".to_owned())
+    );
+    // Counted, the noise would have kept it until 4 s + 1 s.
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+}
+
+/// A turn that wrote past the turn timeout, then fell silent, is cut the activity window
+/// after its last delta, with the turn timeout's error.
+#[test]
+fn a_codex_turn_that_falls_silent_is_cut_the_activity_window_after_its_last_delta() {
+    use codeharness_core::engine::Engine;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_fake, mut engine)) = short_clocks("stream_then_silent", "2", true) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris puis tais-toi").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Codex de plus de 1 s : interrompu".to_owned())
+    );
+    // The last delta near 2 s, then the 1 s window.
+    assert!(elapsed >= Duration::from_millis(2800), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
+}
+
+/// Stops `control` one second after the fake logged `marker` (the end of its stream), and
+/// returns when it did; a fake that never logs it fails the test at 20 s.
+fn stop_after_marker(
+    log: std::path::PathBuf,
+    marker: &'static str,
+    control: codeharness_core::harness::TurnControl,
+) -> std::thread::JoinHandle<std::time::Instant> {
+    std::thread::spawn(move || {
+        let waited = std::time::Instant::now();
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains(marker)
+        {
+            assert!(waited.elapsed() < Duration::from_secs(20), "no {marker}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        control.stop("la session a été fermée");
+        std::time::Instant::now()
+    })
+}
+
+/// A stop is still seen within `STOP_POLL` in a turn its activity extended: the model writes
+/// past the 2 s turn timeout, falls silent with seconds left on the extended deadline, and the
+/// stop comes a second later, while the engine waits with no frame to wake the harness.
+#[test]
+fn a_stop_is_seen_within_a_second_in_a_codex_turn_its_activity_extends() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((fake, mut engine)) = short_clocks_at("stream_then_silent", "2.5", 2, 5) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(&fake, 64);
+    let mut task = harness
+        .create_task(&repo, "codex-active-stop", "HEAD")
+        .unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let stopper = stop_after_marker(
+        fake.dir.path().join("fake.log"),
+        "activity_ended",
+        task.turn_control(),
+    );
+    let error = harness
+        .run_turn(&mut task, "Écris puis tais-toi", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(
+        matches!(error, codeharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    // `STOP_POLL`, then the cleanup; the extended deadline was 4 s after the stop.
+    assert!(after < Duration::from_millis(2500), "{after:?}");
+    harness.close_task(task).unwrap();
+}
+
+/// However long the model writes, the turn is cut four turn timeouts after the prompt.
+#[test]
+fn a_codex_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
+    use codeharness_core::engine::Engine;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_fake, mut engine)) = short_clocks("stream", "10", true) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris sans fin").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Codex de plus de 1 s : interrompu".to_owned())
+    );
+    assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
 }

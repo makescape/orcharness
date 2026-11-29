@@ -174,7 +174,8 @@ Options
   --claude-home <dir>   CLAUDE_CONFIG_DIR à utiliser au lieu du compte isolé
   --account <id>        Compte Claude (login, logout, status, run) : default, cli ou un compte ajouté
   --console             login Claude : facturation Anthropic Console au lieu de l'abonnement
-  --turn-timeout <s>    Durée maximale d'un tour (défaut 900)
+  --turn-timeout <s>    Délai d'un tour entre deux résultats d'outil, prolongé tant que le modèle
+                        écrit encore, jusqu'à 4 fois (défaut 900)
   --cell-timeout <s>    Durée maximale d'une cellule du kernel (défaut 60)
   --kernel-memory <Mio|off>
                         Mémoire d'un kernel et de ses processus (défaut : moitié de la RAM, entre 2 et

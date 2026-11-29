@@ -196,7 +196,15 @@ pub struct CodexEngine {
     rate_limits: Option<Value>,
     /// Why the provider refused the failed turn ([`crate::refusal::classify`]).
     refusal: Option<codeharness_core::refusal::Refusal>,
+    /// The turn timeout, counted from `turn/start` or the last tool result sent back.
     deadline: Option<Instant>,
+    /// [`codeharness_core::engine::ACTIVITY_WINDOW`]; zero for an engine bounded by a
+    /// sub-call's deadline (`connect_until` with one, a web search).
+    activity_window: Duration,
+    /// The last notification of the running turn that carries new output of its model
+    /// ([`MODEL_ACTIVITY`]), since `turn/start` or the last tool result: what extends the
+    /// turn timeout.
+    last_activity: Option<Instant>,
     /// Server request waiting for the harness' tool result.
     pending_call: Option<Value>,
     /// Tool list of the thread, once checked (codeharness mode).
@@ -247,6 +255,11 @@ impl CodexEngine {
         search: Option<WebSearchSandbox>,
     ) -> Result<Self, EngineError> {
         codeharness_sandbox::require().map_err(err)?;
+        // Its turn timeout is then the sub-call's own deadline: activity never extends it.
+        let activity_window = match deadline {
+            Some(_) => Duration::ZERO,
+            None => codeharness_core::engine::ACTIVITY_WINDOW,
+        };
         let check_version = |version: Option<&str>| {
             if config.mode == Mode::Codeharness && !config.accepts(version) {
                 return Err(EngineError(format!(
@@ -331,6 +344,8 @@ impl CodexEngine {
             rate_limits: None,
             refusal: None,
             deadline: None,
+            activity_window,
+            last_activity: None,
             pending_call: None,
             tools: None,
             account,
@@ -357,6 +372,13 @@ impl CodexEngine {
             Some(deadline.clone()),
             Some(search),
         )
+    }
+
+    /// How long the spent turn timeout still waits after the model's last output
+    /// ([`codeharness_core::engine::turn_deadline`]). The host and the CLI keep
+    /// [`codeharness_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
+    pub fn set_activity_window(&mut self, window: Duration) {
+        self.activity_window = window;
     }
 
     /// Working directory of the Codex thread: the task worktree. Fixed once the thread exists.
@@ -736,6 +758,22 @@ fn forbidden_search_call(item: &Value) -> Option<String> {
     }
 }
 
+/// The closed list of notifications that show the model of the running turn writing new
+/// content, and so extend its turn timeout ([`codeharness_core::engine::turn_deadline`]): its
+/// text, plan and reasoning deltas, with a `delta` that is not empty. Each carries `threadId`
+/// and `turnId` in the app-server schema (0.172.0, `codex app-server generate-json-schema`);
+/// only those of this thread and this turn count. Everything else extends nothing: items
+/// starting or completing (a native command's end is not the model writing), a reasoning
+/// part announced, rate limits, token usage, warnings, an `error` announcing a retry, a
+/// command's output, raw response items, server requests, another turn's or thread's
+/// notifications, and any method not listed here.
+const MODEL_ACTIVITY: &[&str] = &[
+    "item/agentMessage/delta",
+    "item/plan/delta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+];
+
 /// Already journaled in another form, or pure progress.
 const IGNORED: &[&str] = &[
     "item/started",
@@ -809,6 +847,7 @@ impl Engine for CodexEngine {
         config.capabilities.workers = false;
         config.extra_instructions = Some(instructions.to_owned());
         let mut engine = Self::connect(config, self.turn_timeout)?;
+        engine.activity_window = self.activity_window;
         engine.cwd = self.cwd.clone();
         engine.set_model(&self.turn_model)?;
         Ok(Box::new(engine))
@@ -1007,6 +1046,7 @@ impl Engine for CodexEngine {
             .and_then(Value::as_str)
             .ok_or_else(|| EngineError(format!("turn/start sans id : {result}")))?;
         self.turn_id = Some(turn.to_owned());
+        self.last_activity = None;
         self.deadline = Some(Instant::now() + self.turn_timeout);
         self.turn_tokens.clear();
         self.last_request_tokens = None;
@@ -1050,6 +1090,7 @@ impl Engine for CodexEngine {
                 .take()
                 .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
+            self.last_activity = None;
             self.deadline = Some(Instant::now() + self.turn_timeout);
             self.server
                 .respond(&id, tool_response(&result))
@@ -1061,7 +1102,7 @@ impl Engine for CodexEngine {
             if let Some(step) = self.queued.take() {
                 return Ok(step);
             }
-            let Some(deadline) = self.deadline else {
+            let Some(deadline) = self.turn_deadline() else {
                 return Ok(EngineStep::Done);
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1077,7 +1118,17 @@ impl Engine for CodexEngine {
                 .server
                 .next_message(remaining.min(Duration::from_secs(1)))
                 .map_err(err)?;
-            if let Some(step) = message.map(|m| self.handle(m)).transpose()?.flatten() {
+            // Classified before `handle`, which forgets the turn once it completes; recorded
+            // after it, never once the deadline the message was waited for has passed.
+            let fresh = message.as_ref().is_some_and(|m| self.model_activity(m));
+            let step = message.map(|m| self.handle(m)).transpose()?.flatten();
+            if fresh {
+                if let Some(at) = codeharness_core::engine::live_activity(deadline, Instant::now())
+                {
+                    self.last_activity = Some(at);
+                }
+            }
+            if let Some(step) = step {
                 return Ok(step);
             }
         }
@@ -1085,6 +1136,38 @@ impl Engine for CodexEngine {
 }
 
 impl CodexEngine {
+    /// Whether `message` is the model of the running turn producing ([`MODEL_ACTIVITY`]).
+    fn model_activity(&self, message: &Message) -> bool {
+        let Message::Notification { method, params } = message else {
+            return false;
+        };
+        let ours = |key: &str, id: Option<&str>| {
+            id.is_some() && params.get(key).and_then(Value::as_str) == id
+        };
+        MODEL_ACTIVITY.contains(&method.as_str())
+            && ours("turnId", self.turn_id.as_deref())
+            && ours("threadId", self.thread_id.as_deref())
+            && params["delta"]
+                .as_str()
+                .is_some_and(|delta| !delta.is_empty())
+    }
+
+    /// When the running turn is cut: the turn timeout, or the activity window after the
+    /// model's last new output, whichever is later, up to the ceiling. `None` between turns.
+    /// A turn is accepted once `turn/start` was answered, which is when its deadline is set
+    /// and its stop watched (`stopped_turn`). Only the receive loop waits for it.
+    fn turn_deadline(&self) -> Option<Instant> {
+        self.deadline.map(|deadline| {
+            codeharness_core::engine::turn_deadline(
+                deadline,
+                self.turn_timeout,
+                true,
+                self.last_activity,
+                self.activity_window,
+            )
+        })
+    }
+
     /// The stop of a started turn, as an error with its reason; `Ok` before the turn
     /// started or once it ended.
     fn stopped_turn(&self) -> Result<(), EngineError> {

@@ -58,7 +58,14 @@ pub struct AcpEngine {
     cwd: Option<PathBuf>,
     session: Option<Session>,
     turn_timeout: Duration,
+    /// The turn timeout, counted from the prompt or the last tool result sent back.
     deadline: Option<Instant>,
+    /// [`codeharness_core::engine::ACTIVITY_WINDOW`].
+    activity_window: Duration,
+    /// The last update of this session's running prompt, once accepted, that carries new
+    /// text or reasoning of its model (`turn::model_activity`), since the prompt or the last
+    /// tool result: what extends the turn timeout.
+    last_activity: Option<Instant>,
     prompt_accepted: bool,
     /// Id of the `session/prompt` of the running turn.
     prompt: Option<Value>,
@@ -115,6 +122,8 @@ impl AcpEngine {
             session: None,
             turn_timeout,
             deadline: None,
+            activity_window: codeharness_core::engine::ACTIVITY_WINDOW,
+            last_activity: None,
             prompt_accepted: false,
             prompt: None,
             steps: VecDeque::new(),
@@ -135,6 +144,13 @@ impl AcpEngine {
             refusal: None,
             stop_probe: Default::default(),
         })
+    }
+
+    /// How long the spent turn timeout still waits after the model's last update
+    /// ([`codeharness_core::engine::turn_deadline`]). The host and the CLI keep
+    /// [`codeharness_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
+    pub fn set_activity_window(&mut self, window: Duration) {
+        self.activity_window = window;
     }
 
     /// The task folder, where the session opens. Fixed once it is open.
@@ -284,6 +300,21 @@ impl AcpEngine {
         Ok(())
     }
 
+    /// When the running prompt is cut: the turn timeout, or, once the prompt was accepted, the
+    /// activity window after the model's last new output, whichever is later, up to the
+    /// ceiling. `None` between turns.
+    pub(super) fn turn_deadline(&self) -> Option<Instant> {
+        self.deadline.map(|deadline| {
+            codeharness_core::engine::turn_deadline(
+                deadline,
+                self.turn_timeout,
+                self.prompt_accepted,
+                self.last_activity,
+                self.activity_window,
+            )
+        })
+    }
+
     /// Cancels the running turn, then stops the agent: later turns fail with `reason`.
     /// `cap`: stopped for a cap (budget, time limit), which is not a crash.
     fn stop(&mut self, reason: &str, cap: bool) {
@@ -378,6 +409,7 @@ impl Engine for AcpEngine {
         self.context = None;
         self.failed = None;
         self.refusal = None;
+        self.last_activity = None;
         self.deadline = Some(Instant::now() + self.turn_timeout);
         Ok(())
     }
@@ -408,6 +440,7 @@ impl Engine for AcpEngine {
                 .take()
                 .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
             // A card or a sub-agent can take minutes: the limit is on the agent's own time.
+            self.last_activity = None;
             self.deadline = Some(Instant::now() + self.turn_timeout);
             match waiting {
                 Waiting::Call(call) => call.answer(&result),
@@ -435,7 +468,7 @@ impl Engine for AcpEngine {
                     continue;
                 }
             }
-            let Some(deadline) = self.deadline else {
+            let Some(deadline) = self.turn_deadline() else {
                 return Ok(EngineStep::Done);
             };
             if self.prompt_accepted {

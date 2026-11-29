@@ -191,6 +191,14 @@ in `harness/secrets.rs`.
   between chunks, not the ends of a token around a value. The card of a permission is sanitized after
   `journal_preview` has cut each string at 2,000 bytes: a value across the cut leaves its first bytes in the card and
   its journal; its summary (`summarize`) is built from the input itself, and a web search's query appears in it as is.
+- **Known defect, not fixed: live deltas are neither redacted nor masked** (read in the code on `hotfix/QoL`, 29/11/2026,
+  not tested). The turn loop gives each `EngineStep::Delta` to `EventSink::delta` as the engine wrote it
+  (`harness/turn/mod.rs`: reasoning always, text when neither explicit messages nor audit are on), and the host's
+  `Hub::delta` (`codeharness-host/src/hub.rs`) sends it to the subscribed window as `Update::Delta`. Nothing of
+  `sanitize` or the known values runs on that path; the journal is not affected, since a delta is never journaled
+  ([streaming.md](streaming.md)). A model that repeats a known secret, or a token of a known format, in its text or
+  reasoning shows it in cleartext in the window while it streams; the complete message that follows is journaled masked.
+  A fix would mask each task's deltas as a stream before publishing them, values split across deltas included.
 
 ## Images (DEV-ESC-88, 08/11/2026)
 

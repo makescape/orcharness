@@ -41,6 +41,9 @@ impl Fake {
         std::env::remove_var("FAKE_CUT_FOLLOWUP");
         std::env::remove_var("FAKE_CALLS");
         std::env::remove_var("FAKE_CUTS");
+        std::env::remove_var("FAKE_FOR");
+        std::env::remove_var("FAKE_ABORT_DELAY");
+        std::env::remove_var("FAKE_LIFETIME");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
             codeharness_engine_claude::CLAUDE_VERSION,
@@ -1204,6 +1207,375 @@ fn the_hard_turn_deadline_takes_priority_over_the_stall_watchdog() {
         }
     }
     assert_eq!(prompts(&fake).len(), 1);
+}
+
+/// Runs the turn already started until it ends: the step that ended it, the messages said,
+/// and how long after `started` it ended.
+fn until_the_end(
+    engine: &mut ClaudeEngine,
+    started: std::time::Instant,
+) -> (Result<(), String>, Vec<String>, Duration) {
+    let mut said = Vec::new();
+    let end = loop {
+        match engine.next(None) {
+            Ok(EngineStep::Done) => break Ok(()),
+            Ok(EngineStep::Say { text }) => said.push(text),
+            Ok(_) => {}
+            Err(error) => break Err(error.0),
+        }
+    };
+    (end, said, started.elapsed())
+}
+
+/// The fake's own lifetime: a turn the engine never cuts fails the test, it never hangs it.
+const LIFETIME: (&str, &str) = ("FAKE_LIFETIME", "30");
+
+/// A model that keeps writing past the turn timeout is not cut: its answer arrives.
+#[test]
+fn a_turn_that_keeps_producing_past_the_turn_timeout_is_not_cut() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stream"),
+        ("FAKE_FOR", "2.5"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris longtemps").unwrap();
+    let (end, said, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(end, Ok(()), "after {elapsed:?}; fake log: {:?}", fake.log());
+    assert_eq!(said, ["Answer after a long stream."]);
+    assert!(elapsed >= Duration::from_millis(2400), "{elapsed:?}");
+    assert!(!fake.received("interrupt"));
+}
+
+/// A turn that sends nothing is cut at the turn timeout, as before the activity window
+/// existed, with the same error and the same capped stop.
+#[test]
+fn a_silent_turn_is_cut_at_the_turn_timeout_as_before() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "hang"), LIFETIME]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_activity_window(Duration::from_secs(1));
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let started = std::time::Instant::now();
+    engine.start_turn("Attends").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+    );
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    // The interrupt, answered at once by the fake, is all that follows the deadline.
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert_eq!(fake.entry("interrupt"), "stopped");
+    let exit = engine.exited().unwrap();
+    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
+}
+
+/// Frames that are not the model producing (API pings, `keep_alive`, a status, a sub-agent's
+/// text, a main-thread block stop, an empty text delta) do not keep a turn alive: it is cut at
+/// the turn timeout while they still come.
+#[test]
+fn frames_that_are_not_the_model_producing_do_not_extend_the_turn() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "noise"),
+        ("FAKE_FOR", "4"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_activity_window(Duration::from_secs(1));
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let started = std::time::Instant::now();
+    engine.start_turn("Attends").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+    );
+    // Counted, the noise would have kept it until 4 s + 1 s.
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert!(engine.exited().unwrap().cap);
+}
+
+/// A turn that wrote past the turn timeout, then fell silent, is cut the activity window after
+/// its last frame, with the turn timeout's error.
+#[test]
+fn a_turn_that_falls_silent_is_cut_the_activity_window_after_its_last_frame() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stream_then_silent"),
+        ("FAKE_FOR", "2"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_activity_window(Duration::from_secs(1));
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris puis tais-toi").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+    );
+    // The last frame near 2 s, then the 1 s window.
+    assert!(elapsed >= Duration::from_millis(2800), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
+    let silent = fake.entry("interrupt_at").as_f64().unwrap()
+        - fake.entry("activity_ended_at").as_f64().unwrap();
+    assert!((0.8..2.0).contains(&silent), "{silent}s");
+    assert!(engine.exited().unwrap().cap);
+}
+
+/// Stops `control` one second after the fake logged `marker` (the end of its stream), and
+/// returns when it did; a fake that never logs it fails the test at 20 s.
+fn stop_after_marker(
+    log: std::path::PathBuf,
+    marker: &'static str,
+    control: codeharness_core::harness::TurnControl,
+) -> std::thread::JoinHandle<std::time::Instant> {
+    std::thread::spawn(move || {
+        let waited = std::time::Instant::now();
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains(marker)
+        {
+            assert!(waited.elapsed() < Duration::from_secs(20), "no {marker}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        control.stop("la session a été fermée");
+        std::time::Instant::now()
+    })
+}
+
+/// A stop is still seen within `STOP_POLL` in a turn its activity extended: the model writes
+/// past the 2 s turn timeout, falls silent with seconds left on the extended deadline, and the
+/// stop comes a second later, while the engine waits with no frame to wake the harness.
+#[test]
+fn a_stop_is_seen_within_a_second_in_a_turn_its_activity_extends() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stream_then_silent"),
+        ("FAKE_FOR", "2.5"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-active-stop", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(2)).unwrap();
+    // Extended to 5 s after the last delta, under the 8 s ceiling.
+    engine.set_activity_window(Duration::from_secs(5));
+    engine.set_cwd(task.worktree.path.clone());
+    let stopper = stop_after_marker(
+        fake.dir.path().join("fake.log"),
+        "activity_ended_at",
+        task.turn_control(),
+    );
+    let error = harness
+        .run_turn(&mut task, "Écris puis tais-toi", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(
+        matches!(error, codeharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    // `STOP_POLL`, then the interrupt; the extended deadline was 4 s after the stop.
+    assert!(after < Duration::from_millis(2500), "{after:?}");
+    harness.close_task(task).unwrap();
+}
+
+/// A main-thread delta of another session, without a prompt echo, is not this turn's: it
+/// neither accepts the prompt nor extends the turn, which is cut at the turn timeout.
+#[test]
+fn another_sessions_output_neither_accepts_nor_extends_the_turn() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "other_session"),
+        ("FAKE_FOR", "4"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_activity_window(Duration::from_secs(1));
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let started = std::time::Instant::now();
+    engine.start_turn("Attends").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+    );
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert!(!engine.prompt_accepted());
+}
+
+/// CPU time of this process, user and system.
+fn cpu_time() -> Duration {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `getrusage` fills the structure it is given.
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: filled above.
+    let usage = unsafe { usage.assume_init() };
+    let time = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+    };
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+/// Past the turn timeout, a turn its activity extended waits for its frames: the stall
+/// watchdog, which only acts before the turn timeout, no longer shortens that wait to zero.
+#[test]
+fn an_extended_turn_waits_without_spinning_once_the_stall_watchdog_is_past() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stream_then_silent"),
+        ("FAKE_FOR", "1.5"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    fake.config.stall_timeout = Duration::from_millis(500);
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    // Extended to 1.5 s + 3 s, cut at the 4 s ceiling: silent from 1.5 s, past the watchdog's
+    // 0.5 s from 2 s.
+    engine.set_activity_window(Duration::from_secs(3));
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let before = cpu_time();
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris puis tais-toi").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+    );
+    assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
+    // Spinning from 2 s to 4 s would take about 2 s of CPU.
+    let spent = cpu_time() - before;
+    assert!(
+        spent < Duration::from_millis(800),
+        "{spent:?} of CPU for the turn"
+    );
+}
+
+/// However long the model writes, the turn is cut four turn timeouts after the prompt.
+#[test]
+fn a_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stream"),
+        ("FAKE_FOR", "10"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_activity_window(Duration::from_secs(1));
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris sans fin").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+    );
+    assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
+    assert!(engine.exited().unwrap().cap);
+}
+
+/// A reasoning cut before the turn timeout whose aborted result comes after it fails the turn
+/// as a cap, as before the activity window: its recovery waits until the turn timeout, never
+/// the extended deadline, so no continuation follows.
+#[test]
+fn a_recovery_never_waits_past_the_turn_timeout() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "reasoning_cut_late"),
+        ("FAKE_FOR", "1.2"),
+        ("FAKE_ABORT_DELAY", "0.8"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let mut engine =
+        ClaudeEngine::connect(fake.config.clone(), Duration::from_millis(1500)).unwrap();
+    // The thinking deltas extend the deadline to about 3.2 s; the abort comes near 2 s.
+    engine.set_activity_window(Duration::from_secs(2));
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let started = std::time::Instant::now();
+    engine.start_turn("Réfléchis").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Err("réflexion coupée par la limite de sortie".to_owned())
+    );
+    assert!(!engine.continuable_failure());
+    assert!(engine.exited().unwrap().cap);
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+}
+
+/// The stall watchdog's value, as the host and the CLI use it: pi 1.7.0's idle timeout.
+#[test]
+fn the_stall_watchdog_waits_300_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        ClaudeConfig::isolated(dir.path()).stall_timeout,
+        Duration::from_secs(300)
+    );
 }
 
 /// The same through the SDK bridge, as on Terminal-Bench: the bridge forwards the interrupt and

@@ -20,6 +20,12 @@ FAKE_TURN=quota          when the file FAKE_QUOTA exists (default `exhausted` in
                          one run_code that writes partial.txt, then the file is removed and
                          `session/prompt` fails with a weekly limit: the account used up once;
                          otherwise one run_code that copies partial.txt to done.txt, a reply
+FAKE_TURN=stream         a text chunk every 0.1 s for FAKE_FOR seconds (default 2.5), then a reply
+FAKE_TURN=stream_then_silent  as stream, then nothing more (until cancelled)
+FAKE_TURN=noise          for FAKE_FOR seconds, every 0.05 s, updates that are not this session's model
+                         producing (usage, mode, commands, plan, a tool call's progress, another
+                         session's text, an empty text chunk, a repeated tool call, an unknown
+                         notification), then nothing more
 FAKE_NEW=silent         `session/new` is never answered
 FAKE_LIFETIME           seconds after which the agent exits by itself, whatever the client waits for
 FAKE_PID                a file the agent writes its pid to when it starts
@@ -163,6 +169,33 @@ def turn(rid, params):
         while not os.path.exists(release) and time.monotonic() < until:
             time.sleep(0.05)
         text(session, "Libéré." if os.path.exists(release) else "Pas libéré.")
+    elif kind in ("stream", "stream_then_silent", "noise"):
+        # A finite time of its own, whatever the client does.
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
+        if kind == "noise":
+            while time.monotonic() < until and not state.get("cancelled"):
+                update(session, {"sessionUpdate": "usage_update", "used": 10, "size": 200000})
+                update(session, {"sessionUpdate": "current_mode_update", "currentModeId": "build"})
+                update(session, {"sessionUpdate": "available_commands_update", "availableCommands": []})
+                update(session, {"sessionUpdate": "plan", "entries": []})
+                update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "n1",
+                                 "status": "in_progress"})
+                text("S0", "another session")
+                text(session, "")
+                update(session, {"sessionUpdate": "tool_call", "toolCallId": "n1", "title": "noise",
+                                 "kind": "other", "status": "pending"})
+                send({"jsonrpc": "2.0", "method": "made/up", "params": {"sessionId": session}})
+                time.sleep(0.05)
+            log({"noise_ended": True})
+            return
+        while time.monotonic() < until and not state.get("cancelled"):
+            text(session, ".")
+            time.sleep(0.1)
+        log({"activity_ended": True})
+        if kind == "stream_then_silent" or state.get("cancelled"):
+            return
+        update(session, {"sessionUpdate": "agent_message_chunk", "messageId": "m2",
+                         "content": {"type": "text", "text": "Answer after a long stream."}})
     elif kind == "hold":
         call = {"toolCallId": "h1", "title": "run_code", "kind": "other", "status": "pending"}
         update(session, dict(call, sessionUpdate="tool_call"))
@@ -249,6 +282,8 @@ def handle(message):
             "protocolVersion": 1, "agentCapabilities": capabilities, "authMethods": [],
             "agentInfo": {"name": os.environ.get("FAKE_NAME", "fake-acp"),
                           "version": os.environ.get("FAKE_VERSION", "1.0.0")}}})
+    elif method == "session/cancel":
+        state["cancelled"] = True
     elif method == "session/new" and os.environ.get("FAKE_NEW") == "silent":
         log({"session_new_unanswered": rid})
     elif method == "session/new":

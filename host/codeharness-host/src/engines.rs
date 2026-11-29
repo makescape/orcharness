@@ -51,8 +51,12 @@ pub use codeharness_engine_claude::accounts::AccountId;
 /// its turn, as in the CLI (`--turn-timeout`, 900 by default).
 ///
 /// - Measures: the engine's own time, from the prompt (`start_turn`, a continuation) and
-///   again from each tool result codeharness sends back, whatever the engine sends
-///   meanwhile; a cell, a card or a `delegate` waited on is not counted.
+///   again from each tool result codeharness sends back; a cell, a card or a `delegate`
+///   waited on is not counted. Once it is spent and the prompt accepted, a turn whose model
+///   still writes (each engine's closed list of activity) is cut only after
+///   [`codeharness_core::engine::ACTIVITY_WINDOW`] (300 s) without it, and at the latest at
+///   [`codeharness_core::engine::ACTIVITY_CEILING`] (4) turn timeouts: a silent turn is cut
+///   at the same instant as before.
 /// - Origin: no reason is written in this repository; the value was already in the snapshot
 ///   imported when it was extracted (commit 9e2372e, 11/11/2026). The CLI has the same default.
 /// - At expiry: Claude Code is interrupted then stopped as a cap ("tour Claude de plus de

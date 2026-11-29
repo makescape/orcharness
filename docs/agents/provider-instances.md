@@ -489,8 +489,9 @@ without a card. An answer for the turn or the task covers the same action on the
 covers another command); a request without a readable `resources` list is asked card by card. Native forms are tied to
 the task, shown in the thread and answered through the OpenCode protocol. An interruption must be confirmed by the
 server before the run is considered stopped; a server that does not answer never keeps the task from being
-interrupted, closed or deleted locally, and the turn is journaled as unconfirmed. A turn has the same 900 s of the
-engine's own time as Codex, Claude and ACP (reset after each card), then is abandoned.
+interrupted, closed or deleted locally, and the turn is journaled as unconfirmed. A turn has 900 s of the engine's own
+time (reset after each card), then is abandoned, whatever it still sends: unlike Codex, Claude and ACP, whose turn timeout
+the model's activity extends, up to four times, since 29/11/2026 ([engine-restarts.md](engine-restarts.md#a-turn-timeout-that-activity-extends)).
 
 `opencode-native.json` stores activation, name, binary path, URL, secret references, variables and custom models.
 Secret values remain in the vault, never in IPC responses or this JSON. Changes are refused during an OpenCode turn.

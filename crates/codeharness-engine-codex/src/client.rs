@@ -218,7 +218,13 @@ impl AppServer {
         until: Instant,
     ) -> Result<Result<T, RecvTimeoutError>, ClientError> {
         let Some(control) = self.deadline.as_ref() else {
-            return Ok(receiver.recv_timeout(until.saturating_duration_since(Instant::now())));
+            // `recv_timeout` of zero still takes a queued frame: a server that keeps the queue
+            // ready would hold the wait past `until`.
+            let wait = until.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Ok(Err(RecvTimeoutError::Timeout));
+            }
+            return Ok(receiver.recv_timeout(wait));
         };
         loop {
             let remaining = control.remaining().map_err(ClientError::Control)?;
@@ -400,6 +406,34 @@ impl Drop for AppServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server (here a `sleep` that ends by itself) whose replies keep the queue ready: unrelated
+    /// answers already queued when the wait is over are not taken, so `next_message` and
+    /// `request` (`turn/start`, `turn/interrupt`) end at their deadline and leave them.
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_queue_does_not_keep_a_wait_past_its_deadline() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10");
+        let mut server = AppServer::spawn(command).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        server.incoming = receiver;
+        let unrelated = || Incoming::Response {
+            id: json!(-1),
+            outcome: Ok(json!({})),
+        };
+        for _ in 0..1000 {
+            sender.send(unrelated()).unwrap();
+        }
+        assert!(matches!(server.next_message(Duration::ZERO), Ok(None)));
+        assert!(server.incoming.try_recv().is_ok(), "the queue was drained");
+        let result = server.request("turn/interrupt", json!({}), Duration::ZERO);
+        assert!(
+            matches!(result, Err(ClientError::Timeout { .. })),
+            "{result:?}"
+        );
+        assert!(server.incoming.try_recv().is_ok(), "the queue was drained");
+    }
 
     #[cfg(unix)]
     #[test]

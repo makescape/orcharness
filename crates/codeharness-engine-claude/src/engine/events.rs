@@ -40,6 +40,24 @@ pub(super) fn foreground_progress(message: &Value) -> bool {
     }
 }
 
+/// The closed list of what extends the turn timeout ([`codeharness_core::engine::turn_deadline`]):
+/// new content of the model for the current request, a main-thread `stream_event` delta of text
+/// (`text_delta`) or reasoning (`thinking_delta`) that is not empty. Nothing else: no block or
+/// message start or stop, no complete `assistant` frame, no tool call's arguments, no ping,
+/// `keep_alive`, status, MCP ping, sub-agent's frame or background task. Stricter than
+/// [`foreground_progress`], which the stall watchdog keeps.
+pub(super) fn fresh_output(message: &Value) -> bool {
+    let delta = &message["event"]["delta"];
+    message["type"] == "stream_event"
+        && message["parent_tool_use_id"].is_null()
+        && message["event"]["type"] == "content_block_delta"
+        && match delta["type"].as_str() {
+            Some("text_delta") => delta["text"].as_str().is_some_and(|t| !t.is_empty()),
+            Some("thinking_delta") => delta["thinking"].as_str().is_some_and(|t| !t.is_empty()),
+            _ => false,
+        }
+}
+
 pub(super) fn was_interrupted(message: &Value) -> bool {
     matches!(
         message["terminal_reason"].as_str(),

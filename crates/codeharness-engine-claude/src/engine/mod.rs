@@ -133,7 +133,15 @@ pub struct ClaudeEngine {
     web_search: Option<codeharness_core::engine::WebSearchSandbox>,
     web_search_version: Option<String>,
     turn_timeout: Duration,
+    /// The turn timeout, counted from the prompt or the last tool result sent back.
     deadline: Option<Instant>,
+    /// [`codeharness_core::engine::ACTIVITY_WINDOW`]; zero for a web search, bounded by its
+    /// own deadline.
+    activity_window: Duration,
+    /// The last new text or reasoning of the current request once its prompt was accepted
+    /// (`events::fresh_output`), since the prompt or the last tool result: what extends the
+    /// turn timeout.
+    last_activity: Option<Instant>,
     /// Foreground progress, or when codeharness last gave Claude Code a prompt or tool result.
     last_progress: Instant,
     /// A main-thread response in codeharness mode has started without a text or tool block.
@@ -218,6 +226,8 @@ impl ClaudeEngine {
             web_search_version: None,
             turn_timeout,
             deadline: None,
+            activity_window: codeharness_core::engine::ACTIVITY_WINDOW,
+            last_activity: None,
             last_progress: Instant::now(),
             awaiting_answer: false,
             reasoning_cut: false,
@@ -279,7 +289,16 @@ impl ClaudeEngine {
             .min(deadline.remaining().map_err(err)?);
         engine.cwd = Some(search.cwd.clone());
         engine.web_search = Some(search);
+        // Its turn timeout is the search's own deadline: activity never extends it.
+        engine.activity_window = Duration::ZERO;
         Ok(engine)
+    }
+
+    /// How long the spent turn timeout still waits after the model's last new output
+    /// ([`codeharness_core::engine::turn_deadline`]). The host and the CLI keep
+    /// [`codeharness_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
+    pub fn set_activity_window(&mut self, window: Duration) {
+        self.activity_window = window;
     }
 
     /// Working directory of the Claude process: the task worktree. Fixed once it runs.
@@ -362,6 +381,22 @@ impl ClaudeEngine {
         self.pending_call = None;
         self.stopped = Some(reason.to_owned());
     }
+
+    /// When the running request is cut: the turn timeout, or, once the prompt was accepted,
+    /// the activity window after the model's last new output, whichever is later, up to the
+    /// ceiling. `None` between turns. Only the receive loop waits for it: a recovery keeps the
+    /// turn timeout.
+    fn turn_deadline(&self) -> Option<Instant> {
+        self.deadline.map(|deadline| {
+            codeharness_core::engine::turn_deadline(
+                deadline,
+                self.turn_timeout,
+                self.prompt_accepted,
+                self.last_activity,
+                self.activity_window,
+            )
+        })
+    }
 }
 
 impl ClaudeEngine {
@@ -382,6 +417,10 @@ impl ClaudeEngine {
     /// A receipt acknowledges the command. Only the active prompt's terminal result settles it.
     fn interrupt_request(&mut self, reason: &str) -> Result<bool, EngineError> {
         let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
+        // The turn timeout, never the deadline activity extended, bounds the receipt of new
+        // frames, as before: a recovery that has not ended by then fails as a cap. A terminal
+        // result already buffered can still be settled after it when the receipt never came
+        // (`next_queued` below), then the engine is torn down.
         let until = (Instant::now() + timeout).min(self.deadline.expect("active request"));
         let mut answer = answer_during_interrupt(capabilities);
         let confirmed = self
@@ -429,6 +468,19 @@ impl ClaudeEngine {
     fn matches_active_turn(&self, message: &Value) -> bool {
         if message["type"] == "result" && !message["parent_tool_use_id"].is_null() {
             return false;
+        }
+        // A frame that names another session than the one `system/init` announced is not this
+        // turn's, whatever its echo. A frame that names none (control requests) is still
+        // matched below: without an echo, codeharness relies on running one prompt at a time.
+        let init = message["type"] == "system" && message["subtype"] == "init";
+        if let (false, Some(active), Some(reported)) = (
+            init,
+            self.session_id.as_deref(),
+            message["session_id"].as_str(),
+        ) {
+            if active != reported {
+                return false;
+            }
         }
         if let Some(id) = self.prompt_id.as_deref() {
             if let Some(ids) = message["user_message_uuids"]
@@ -500,6 +552,7 @@ impl Engine for ClaudeEngine {
         config.requested_session = None;
         config.persist_session = false;
         let mut engine = Self::connect(config, self.turn_timeout)?;
+        engine.activity_window = self.activity_window;
         engine.set_cwd(
             self.cwd
                 .clone()
@@ -728,6 +781,7 @@ impl Engine for ClaudeEngine {
         self.tool_errors.clear();
         self.context_read = false;
         self.last_progress = Instant::now();
+        self.last_activity = None;
         self.deadline = Some(self.last_progress + self.turn_timeout);
         Ok(())
     }
@@ -770,6 +824,7 @@ impl Engine for ClaudeEngine {
                 .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
             self.last_progress = Instant::now();
+            self.last_activity = None;
             self.deadline = Some(self.last_progress + self.turn_timeout);
             let process = self
                 .process
@@ -824,7 +879,7 @@ impl Engine for ClaudeEngine {
                 }
                 return Err(EngineError(text));
             }
-            let Some(deadline) = self.deadline else {
+            let Some(deadline) = self.turn_deadline() else {
                 return Ok(EngineStep::Done);
             };
             if self.prompt_accepted {
@@ -839,7 +894,11 @@ impl Engine for ClaudeEngine {
                 self.stop(&reason, true);
                 return Err(EngineError(reason));
             }
-            let watch_stall = self.config.mode == Mode::Codeharness && self.pending_call.is_none();
+            // Only before the turn timeout, where it may act: past it, a turn its activity extended
+            // waits for its frames, never a zero wait on a silence the watchdog no longer judges.
+            let watch_stall = self.config.mode == Mode::Codeharness
+                && self.pending_call.is_none()
+                && self.deadline.is_some_and(|base| Instant::now() < base);
             let wait = if watch_stall {
                 remaining.min(
                     self.config
@@ -864,12 +923,22 @@ impl Engine for ClaudeEngine {
                 if events::foreground_progress(&message) {
                     self.last_progress = Instant::now();
                 }
+                let fresh = events::fresh_output(&message);
                 if let Err(error) = self.handle(message, false) {
                     // A refused session must not keep running.
                     if self.deadline.is_some() {
                         self.stop(&error.0, false);
                     }
                     return Err(error);
+                }
+                // Read after `handle`, which marks the acceptance this frame may bring; never
+                // once the deadline the frame was waited for has passed.
+                if fresh && self.prompt_accepted {
+                    if let Some(at) =
+                        codeharness_core::engine::live_activity(deadline, Instant::now())
+                    {
+                        self.last_activity = Some(at);
+                    }
                 }
                 if std::mem::take(&mut self.reasoning_cut) {
                     // Interrupt Claude Code's retry and settle usage before the harness continues.
@@ -882,7 +951,7 @@ impl Engine for ClaudeEngine {
             if watch_stall
                 && self.deadline.is_some()
                 && self.pending_call.is_none()
-                && Instant::now() < deadline
+                && self.deadline.is_some_and(|base| Instant::now() < base)
                 && self.last_progress.elapsed() >= self.config.stall_timeout
             {
                 let reason = format!(

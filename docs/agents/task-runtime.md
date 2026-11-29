@@ -329,8 +329,8 @@ starts) and a *stop* (`stop(reason)`, for good: the session that receives it is 
 sends the running cell a real SIGINT (`message-queue.md`).
 
 **Where a stop is seen.** Before 29/11/2026, only between two steps of the turn loop: while an engine sent nothing, the
-loop waited in `Engine::next` until the next frame or the engine's own timeout (900 s, or the 6 minutes of Claude's
-stall watchdog). Since then, **once the engine has shown that its provider took the turn's prompt**
+loop waited in `Engine::next` until the next frame or the engine's own timeout (900 s, or the 6 minutes, now 300 s, of
+Claude's stall watchdog). Since then, **once the engine has shown that its provider took the turn's prompt**
 (`Engine::prompt_accepted`: Claude Code's first text, thinking or tool frame; an ACP agent's first content, tool call or
 permission request; for Codex, `turn/start` answered), its own receive loop looks at the stop, and only at the stop,
 at least every `STOP_POLL` (1 s, `engine.rs`): `Engine::watch_stop`, armed by the turn before its start. Seeing it, the
@@ -400,7 +400,9 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
 
 **Known defects, not fixed.**
 - Close raises the stop only with plans or RLM on. Otherwise it queues `Close` behind the running turn: a turn that keeps
-  streaming, or stays silent, keeps the session open until it ends, up to the turn timeout.
+  streaming, or stays silent, keeps the session open until it ends. A silent turn ends at the turn timeout; since
+  29/11/2026 a turn whose model still writes goes on past it, up to four turn timeouts
+  ([engine-restarts.md](engine-restarts.md#a-turn-timeout-that-activity-extends)).
 - Codex reuses its thread after `turn/interrupt` even when `turn/completed` never came within its 3 s drain. It also
   reuses it after a `turn/start` whose answer timed out. Closing or retiring its server kills only its direct child:
   behind the npm launcher, the native server can outlive it.
@@ -449,7 +451,8 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
 - the model chosen for a fresh engine before the turn arms its stop (`set_model`, 30 s per control);
 - a sub-agent's engine connection, before its stop is armed (the host's connect, 30 s per request);
 - the kernel's start handshake (15 s); a reviewer's and the compaction summary's waits on their engine (their requests,
-  30 s each, their receive loops until the turn timeout) and a reviewer's cell (the cell timeout, 60 s);
+  30 s each, their receive loops until the turn timeout, which their model's activity extends) and a reviewer's cell
+  (the cell timeout, 60 s);
 - calls nested in a cell: an MCP server request (`mcp_timeout`: the cell timeout, at most 300 s) and the secret
   broker's service (30 s);
 - Claude Code's web search start (its request timeout);

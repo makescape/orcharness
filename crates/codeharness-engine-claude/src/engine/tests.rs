@@ -24,6 +24,8 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         web_search_version: None,
         turn_timeout,
         deadline: None,
+        activity_window: codeharness_core::engine::ACTIVITY_WINDOW,
+        last_activity: None,
         last_progress: Instant::now(),
         awaiting_answer: false,
         reasoning_cut: false,

@@ -40,6 +40,8 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
         session: None,
         turn_timeout,
         deadline: None,
+        activity_window: codeharness_core::engine::ACTIVITY_WINDOW,
+        last_activity: None,
         prompt_accepted: false,
         prompt: None,
         steps: VecDeque::new(),

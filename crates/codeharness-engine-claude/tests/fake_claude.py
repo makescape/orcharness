@@ -40,6 +40,17 @@ FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then 
 FAKE_TURN=compaction  Claude Code compacts its context once, fails a second time, then the turn goes on as `tool`
 FAKE_TURN=started_hang  the model starts answering (a text frame), then nothing more
 FAKE_TURN=late_start_hang  silent for 1.5 s, then the text frame, then nothing more
+FAKE_TURN=stream   the model writes a text delta every 0.1 s for FAKE_FOR seconds (default 2.5),
+                   then its answer and the result
+FAKE_TURN=stream_then_silent  as stream, then nothing more (until interrupted)
+FAKE_TURN=noise    for FAKE_FOR seconds, every 0.05 s, frames that are not the model producing
+                   (API pings, keep_alive, a status, a sub-agent's text, a main-thread block stop
+                   and empty text delta), then nothing more
+FAKE_TURN=other_session  for FAKE_FOR seconds, every 0.1 s, a main-thread text delta of another
+                   session (`S2`, no prompt echo), then nothing more
+FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, then a cut by the
+                   output limit before any answer; the retry hangs until interrupted
+FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
@@ -315,6 +326,71 @@ def run_turn(prompt):
               "session_id": "S1", "uuid": str(uuid.uuid4())})
     if mode == "hang":
         return
+    if mode == "other_session":
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
+        while time.monotonic() < until and not interrupted.is_set():
+            send({"type": "stream_event", "parent_tool_use_id": None, "session_id": "S2",
+                  "uuid": str(uuid.uuid4()), "event": {"type": "content_block_delta", "index": 0,
+                                                     "delta": {"type": "text_delta", "text": "other"}}})
+            time.sleep(0.1)
+        return
+    if mode in ("stream", "stream_then_silent", "noise"):
+        # A finite time of its own, whatever the client does.
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
+
+        def frame(event, parent=None):
+            if interrupted.is_set():
+                raise Interrupted
+            send({"type": "stream_event", "event": event, "parent_tool_use_id": parent,
+                  "session_id": "S1", "uuid": str(uuid.uuid4())})
+
+        if mode == "noise":
+            while time.monotonic() < until:
+                frame({"type": "ping"})
+                send({"type": "keep_alive"})
+                send({"type": "system", "subtype": "status", "status": None, "session_id": "S1",
+                      "uuid": str(uuid.uuid4())})
+                frame({"type": "content_block_delta", "index": 0,
+                       "delta": {"type": "text_delta", "text": "sub-agent"}}, parent="tu-sub")
+                frame({"type": "content_block_stop", "index": 0})
+                frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ""}})
+                time.sleep(0.05)
+            log({"noise_ended_at": time.monotonic()})
+            return
+        api = {**request(0, 0), "model": "claude-fake"}
+        frame({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+        frame({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+        while time.monotonic() < until:
+            frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "."}})
+            time.sleep(0.1)
+        log({"activity_ended_at": time.monotonic()})
+        if mode == "stream_then_silent":
+            return
+        frame({"type": "content_block_stop", "index": 0})
+        frame({"type": "message_stop"})
+        assistant([{"type": "text", "text": "Answer after a long stream."}], api=api)
+        result()
+        return
+    if mode == "reasoning_cut_late":
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "1"))
+        api = {**request(0, 0), "model": "claude-opus-5-5"}
+
+        def event(e):
+            if interrupted.is_set():
+                raise Interrupted
+            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+                  "uuid": str(uuid.uuid4())})
+
+        event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+        event({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
+        while time.monotonic() < until:
+            event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "."}})
+            time.sleep(0.1)
+        event({"type": "content_block_stop", "index": 0})
+        event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
+        event({"type": "message_stop"})
+        log({"cut_at": time.monotonic()})
+        return  # Claude Code's own retry: it hangs until interrupted
     if mode in ("started_hang", "late_start_hang"):
         if mode == "late_start_hang":
             time.sleep(1.5)
@@ -445,6 +521,8 @@ def stream():
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
                                                                "response": reply}})
                 if stopped:
+                    if os.environ.get("FAKE_ABORT_DELAY"):
+                        time.sleep(float(os.environ["FAKE_ABORT_DELAY"]))
                     if os.environ.get("FAKE_TURN") == "reasoning_retry_tool":
                         log({"obsolete_permission": ask({"subtype": "can_use_tool",
                              "tool_name": "mcp__kernel__run_code", "input": {}, "tool_use_id": "obsolete"},

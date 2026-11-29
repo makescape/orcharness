@@ -17,6 +17,13 @@ FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (code FAKE_CODE, else a pr
                    notification, never observed on an interrupt here.
 FAKE_TURN=fail_once the first turn fails (`turn/completed` with `status: failed`), later ones as `tool`
 FAKE_TURN=hang_once the first turn never completes until interrupted, later ones as `tool`
+FAKE_TURN=stream   the model writes a text delta every 0.1 s for FAKE_FOR seconds (default 2.5),
+                   then its message and `turn/completed`
+FAKE_TURN=stream_then_silent  as stream, then nothing more (until interrupted)
+FAKE_TURN=noise    for FAKE_FOR seconds, every 0.05 s, notifications that are not this turn's
+                   model producing (another turn's and another thread's deltas, rate limits, a
+                   retry announced, a command's output, a native command's item started and
+                   completed, an empty delta of this turn, an unknown method), then nothing more
 FAKE_LIFETIME=s    the fake exits by itself after s seconds, whatever the client waits for
 FAKE_TOOLS=ok      tool list (raw `additional_tools` item) reaching run_code only (default)
 FAKE_TOOLS=collab  same list plus the `collaboration` sub-agent namespace
@@ -149,6 +156,47 @@ def run_turn(thread_id, turn_id, prompt):
         send_usage(thread_id, turn_id, 12, 3, 12, 3)
         return
     if mode in ("hang", "settle-completed", "settle-interrupted"):
+        return
+    if mode in ("stream", "stream_then_silent", "noise"):
+        # A finite time of its own, whatever the client does.
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
+        stopped = interrupts[turn_id]
+        ours = {"threadId": thread_id, "turnId": turn_id}
+        if mode == "noise":
+            while time.monotonic() < until and not stopped.is_set():
+                send({"method": "item/agentMessage/delta", "params": {
+                    "threadId": thread_id, "turnId": "U0", "itemId": "old", "delta": "late"}})
+                send({"method": "item/agentMessage/delta", "params": {
+                    "threadId": "T2", "turnId": turn_id, "itemId": "other", "delta": "other thread"}})
+                send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+                    "limitId": "codex", "primary": {"usedPercent": 1}}}})
+                send({"method": "error", "params": {**ours, "willRetry": True,
+                      "error": {"message": "Reconnecting... 1/5", "codexErrorInfo": "other"}}})
+                send({"method": "item/commandExecution/outputDelta", "params": {
+                    **ours, "itemId": "cmd", "delta": "output"}})
+                send({"method": "thread/status/changed", "params": {"threadId": thread_id}})
+                command = {"type": "commandExecution", "id": "cmd", "command": "ls", "status": "completed"}
+                send({"method": "item/started", "params": {**ours, "startedAtMs": 1, "item": command}})
+                send({"method": "item/completed", "params": {**ours, "completedAtMs": 1, "item": command}})
+                send({"method": "item/agentMessage/delta", "params": {**ours, "itemId": "m0", "delta": ""}})
+                send({"method": "item/reasoning/summaryPartAdded", "params": {
+                    **ours, "itemId": "r0", "summaryIndex": 0}})
+                send({"method": "made/up", "params": ours})
+                time.sleep(0.05)
+            log({"noise_ended": True})
+            return
+        item = {"type": "agentMessage", "id": "m1", "text": ""}
+        send({"method": "item/started", "params": {**ours, "startedAtMs": 1, "item": item}})
+        while time.monotonic() < until and not stopped.is_set():
+            send({"method": "item/agentMessage/delta", "params": {**ours, "itemId": "m1", "delta": "."}})
+            time.sleep(0.1)
+        log({"activity_ended": True})
+        if mode == "stream_then_silent" or stopped.is_set():
+            return
+        send({"method": "item/completed", "params": {**ours, "completedAtMs": 1,
+              "item": {"type": "agentMessage", "id": "m1", "text": "Answer after a long stream."}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
     if mode == "hang_once" and turn_id == "U1":
         return
@@ -317,6 +365,8 @@ def main():
                 "id": params["turnId"], "status": "interrupted", "items": []}}})
         elif method == "turn/interrupt":
             send({"id": request_id, "result": {}})
+            if params.get("turnId") in interrupts:
+                interrupts[params["turnId"]].set()
             mode = os.environ.get("FAKE_TURN")
             if mode in ("settle-completed", "settle-interrupted"):
                 for turn, tokens in (("older-turn", 1000), ("U1", 12)):
