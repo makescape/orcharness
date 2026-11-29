@@ -3,6 +3,7 @@
 //! spent stops the turn after its checkpoint.
 use super::{Harness, HarnessError, LimitCheckpoint, Task};
 mod completion;
+mod deltas;
 mod native;
 mod phases;
 mod tools;
@@ -420,6 +421,7 @@ impl Harness {
         let job_sequence = task.rlm.jobs.launch_sequence();
         let jobs_at_start = task.rlm.jobs.active();
         let mut audit: Option<SelfCheck> = None;
+        let mut deltas = deltas::LiveDeltas::new(self, &task.id);
         while stopped.is_none() {
             // Stopped from outside: the result of the last tool is not given to the
             // engine, which would go on from it (an interrupted cell run again).
@@ -430,6 +432,9 @@ impl Harness {
             self.check_task_system(task)?;
             let step =
                 self.next_budgeted(task.coordinator().unwrap_or(&task.id), engine, last.take());
+            // A step that ends the model's writing, an error included: what waited goes
+            // before that step is handled. Metadata between two deltas keeps it waiting.
+            deltas.before(&step);
             // The engine returned on the turn's stop (`StopProbe::check`), with the reason it
             // saw: whatever the step says and whatever stop is requested now, the turn ends
             // as when the stop is seen between two steps, below. A revocation found after it
@@ -695,7 +700,7 @@ impl Harness {
                 }
                 EngineStep::Delta { kind, text } => {
                     if kind != DeltaKind::Text || (explicit.is_none() && audit.is_none()) {
-                        self.sink.delta(&task.id, kind, &text);
+                        deltas.push(kind, &text);
                     }
                 }
                 // Only the host can create a chat message in explicit mode.
@@ -865,6 +870,7 @@ impl Harness {
                 }
             }
         }
+        deltas.flush();
         let final_message = explicit.and_then(|explicit| {
             messages = explicit.progress;
             explicit.final_message

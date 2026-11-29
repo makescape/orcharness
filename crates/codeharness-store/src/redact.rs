@@ -59,6 +59,33 @@ pub fn ranges(text: &str) -> Vec<Range<usize>> {
     merge(found)
 }
 
+/// The earliest place a token of a known format that reaches `at` in `text` may start:
+/// the start of the run of token characters that ends at `at`, moved back over each
+/// prefix that holds a character outside a token (`Bearer `) and the run before it.
+/// Text cut there and redacted piece by piece, as a stream does, hides every token
+/// [`ranges`] would find in the whole text up to `at`, wherever the next pieces cut it.
+/// `at` must be a char boundary of `text`.
+pub fn token_start(text: &str, at: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut start = at;
+    loop {
+        while start > 0 && is_token_char(char::from(bytes[start - 1])) {
+            start -= 1;
+        }
+        // Only `Bearer ` holds a character outside a token, and only as its last one
+        // (`a_prefix_leaves_a_token_only_at_its_end`): the run before it is all that remains.
+        let bridged = PREFIXES
+            .iter()
+            .map(|(prefix, _)| *prefix)
+            .filter(|prefix| !prefix.chars().all(is_token_char))
+            .find(|prefix| text[..start].ends_with(prefix));
+        match bridged {
+            Some(prefix) => start -= prefix.len(),
+            None => return start,
+        }
+    }
+}
+
 /// `ranges` sorted, those that overlap or touch made one.
 pub fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.sort_by_key(|range| range.start);
@@ -318,6 +345,33 @@ mod tests {
             replace("abcdef", &[1..2, 4..6]),
             format!("a{REDACTED}cd{REDACTED}")
         );
+    }
+
+    /// `token_start` moves back over a prefix only when its one character outside a
+    /// token is its last: a prefix with one inside would bridge runs it does not see.
+    #[test]
+    fn a_prefix_leaves_a_token_only_at_its_end() {
+        for (prefix, _) in PREFIXES {
+            let inside = prefix.char_indices().filter(|(_, c)| !is_token_char(*c));
+            for (at, c) in inside {
+                assert_eq!(at + c.len_utf8(), prefix.len(), "{prefix:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_start_is_found_back_over_its_run_and_bearer() {
+        let text = "voici (sk-ant-abc";
+        assert_eq!(token_start(text, text.len()), 7);
+        assert_eq!(token_start("fin. ", 5), 5);
+        assert_eq!(token_start("", 0), 0);
+        let text = "x Bearer ";
+        assert_eq!(token_start(text, text.len()), 2);
+        // Glued to a word, chained: back to the start of the first run.
+        let text = "a xyBearer Bearer tok";
+        assert_eq!(token_start(text, text.len()), 2);
+        // `at` inside a run: the start of that run.
+        assert_eq!(token_start("é abc def", 6), 3);
     }
 
     #[test]

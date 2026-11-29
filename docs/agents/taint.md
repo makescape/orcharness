@@ -191,14 +191,76 @@ in `harness/secrets.rs`.
   between chunks, not the ends of a token around a value. The card of a permission is sanitized after
   `journal_preview` has cut each string at 2,000 bytes: a value across the cut leaves its first bytes in the card and
   its journal; its summary (`summarize`) is built from the input itself, and a web search's query appears in it as is.
-- **Known defect, not fixed: live deltas are neither redacted nor masked** (read in the code on `hotfix/QoL`, 29/11/2026,
-  not tested). The turn loop gives each `EngineStep::Delta` to `EventSink::delta` as the engine wrote it
-  (`harness/turn/mod.rs`: reasoning always, text when neither explicit messages nor audit are on), and the host's
-  `Hub::delta` (`codeharness-host/src/hub.rs`) sends it to the subscribed window as `Update::Delta`. Nothing of
-  `sanitize` or the known values runs on that path; the journal is not affected, since a delta is never journaled
-  ([streaming.md](streaming.md)). A model that repeats a known secret, or a token of a known format, in its text or
-  reasoning shows it in cleartext in the window while it streams; the complete message that follows is journaled masked.
-  A fix would mask each task's deltas as a stream before publishing them, values split across deltas included.
+- **Live deltas** (29/11/2026): the text a model streams (`EngineStep::Delta`) is shown in the window before the journal
+  has it ([streaming.md](streaming.md)); the turn loop masks it as two streams, text and reasoning, before
+  `EventSink::delta` (`harness/turn/deltas.rs`, `secret_values/deltas.rs`, `DeltaMasker`), against the registry `record`
+  uses for the task (`Harness::secret_values`, read at each delta: a value a cell of the turn registers counts from the
+  next delta on). When a stream is scanned, the ranges `sanitize_all` would replace (known formats and known values,
+  merged) are found in its whole buffer; a range found is masked, whatever comes next. The cut is what `ready_end` holds
+  for the values (a form that may still be growing), then, for the formats, the run of token characters (ASCII letters,
+  digits, `-`, `_`, `.`) before it, moved back over a `Bearer ` (`redact::token_start`), at most `FORMAT_HOLD_BYTES`
+  (1,024 bytes) before what the values let go. What lies before the cut is shown, each range as one mask; a range that
+  crosses the cut is masked to its end at once, so the cut never moves back over a match. What was shown stays in the
+  buffer as context, never shown again, so that a range reaching into it (an overlapping value, a token or a private key
+  still growing) extends the last mask; context older than `context_bytes` (the longest form of the task's values less
+  one, and at least 1,024 bytes) is dropped. After a scan the buffer holds at most `DeltaMasker::bound`:
+  `context_bytes + 3` (a character kept whole) `+ 1,024 + 2 × longest form` bytes (tested over 20,000 deltas, and with a
+  4-byte character before a long run); an oversized allocation is given back.
+  - **Cost.** A stream is scanned only when its next scan is due: at the first delta, then no sooner than
+    `MIN_SCAN_INTERVAL` (40 ms) after the last scan, and no sooner than `SCAN_DUTY` (9) times what that scan took. A
+    delta that comes before only joins the buffer, scanned with the next due delta or at the flush: nothing is shown
+    unscanned. Ordinary scans thus take about a tenth of the wall time at most, whatever the registry and the stream;
+    what a slow scan costs is latency, and the buffer then grows between two scans by what arrives meanwhile. A flush
+    always scans at once, whatever is due: that forced scan is the exception to the bound, once per engine step that is
+    not a delta, a usage report or a `.usage` event; it is charged like any other, so the next ordinary scan waits for it, across the end
+    of a preview, and a fast flush never brings forward the time a slow scan set (tested with a fake clock). One scan
+    costs what `sanitize_all` costs over the buffer (linear in its length times the matches found at each place, the
+    order `record` already pays once on the committed message), plus the search for a form that may still be growing
+    at the end (`ready_end`: for each of the last bytes of the buffer, as many as the longest form has, when that byte
+    may start a form, a binary search among the sorted forms, each step a string comparison, then a prefix check, as
+    cell output pays per chunk; a long value and text that nearly matches its end make it the larger part). Nothing more is claimed: no
+    bound on the time of one scan. Both streams waiting at a flush go in the order their oldest byte still
+    waiting came. Known limit: a notice the turn loop publishes before it gets the step back (a system revoked,
+    `system.revoked`, found by `check_task_system` at the top of the loop) reaches the window before a tail that was
+    held, which goes when the loop leaves; on `hotfix/QoL` the raw delta came first.
+  - **When what waits goes**: before every step but a delta, a usage report or an event whose kind ends with
+    `.usage` (`Say`, every other event, every tool step, `Done`, an engine error), at the end of the loop and on an early return (`Drop`), both streams, before
+    the step is handled. The window thus has the whole preview before any entry that step could become, whatever the
+    projection makes of it, and nothing has to be kept in step with the projection or with what the window settles.
+    `Usage` and `<engine>.usage` hold: OpenRouter queues both between two chunks of one answer, and a usage figure
+    makes no entry that settles a preview (tested against the projection, `harness/turn/deltas.rs`). An early return
+    while a panic unwinds shows nothing more: flushing into a sink that panicked would abort the process. An empty delta
+    (OpenCode's heartbeat on a quiet turn) is passed on as it is, the buffers untouched. A new masker is made for each
+    turn of each task; sub-agents' deltas are dropped, not shown (`harness/agents.rs`). A hit in a delta does nothing
+    else: no taint, no event, since the complete message that follows is journaled, sanitized and accounted for by
+    `record`, as before.
+  - **Promised** (tested in `secret_values/deltas.rs`, `harness/turn/deltas.rs` and `tests/end_to_end/live_deltas.rs`):
+    a known value, or a token of a known format within the bound, is never shown when its pieces come in consecutive
+    deltas of one stream, with at most usage reports and `.usage` events between them. For every cut in two and for one character per
+    delta, scanned at each delta or only at the flush, what is shown is exactly what `sanitize_all` makes of the whole
+    text, for: every form `forms.rs` makes (raw, reversed, hex, base64 and URL-safe base64, URL encoding, JSON escaping)
+    of a value whose encodings all differ from it, a value with a space, overlapping repeats of a value (`AbAbAbAb` in
+    `Ab` × 50), a value overlapping a token of a known format, and tokens of a known format (`sk-ant-`, `Bearer `, glued
+    to a word) whose run of token characters, from its start (moved back over a `Bearer ` and the run before it) to the
+    token's end, is at most 1,024 bytes. With each delta scanned: a token of 1,024 bytes ending in `Bearer` then ` abc`,
+    and a private key cut off after one body line, in one delta. Text without a known value or a token of a known format
+    is shown byte for byte, at most 1,024 bytes later than it came, plus what the values hold back, and no sooner than
+    the next delta of its stream that is due, or the flush (a delta that comes just before the due time waits for the
+    one after it).
+    What waits before a message, a tool entry, an engine error or an early return is shown masked before that entry (end
+    to end for the message, the tool entry and the engine error; the early return is a unit test of the guard, its order
+    before `turn.failed` read in `run_admitted_turn`).
+  - **Not promised**: when any other step comes between two pieces of a value or a token (a tool call, a committed
+    message, a reasoning entry, an engine event), each piece is shown as it stood (tested, as a limit: an event between
+    two halves of a value, and a `Say` between two halves of a value in the reasoning, show the whole value). A token
+    longer than 1,024 bytes streamed in small deltas loses its prefix from the context and its last bytes show (tested,
+    as a limit); a run of token characters longer than the bound before a token releases its start before the token is
+    known. A private key streamed over many deltas: its body is masked while its `-----BEGIN` header is within the
+    context (tested for ten 64-byte lines), and its later lines show once the header has left it (tested: thirty
+    lines); its header may show in part when it was let through before its `PRIVATE KEY` arrived. A value registered
+    after a part of it was shown. Text and reasoning are never joined: a secret whose halves come one in each stream is
+    shown as two halves. The tail of a stream that pauses between two scans waits, unshown, until the next delta or
+    step. The bound of what the values hold back is read in the code, not tested.
 
 ## Images (DEV-ESC-88, 08/11/2026)
 

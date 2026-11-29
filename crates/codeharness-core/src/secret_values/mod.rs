@@ -8,11 +8,13 @@
 //! - [`parse`]: the values of a file, by its kind, and what is too banal to mask
 //! - [`forms`]: as is, reversed, hex, base64 at its three alignments, URL, JSON
 //! - [`stream`]: the same over a cell's output, chunk by chunk
+//! - [`deltas`]: the same over the text a model streams, before the window shows it
 //! - [`SecretValues::sanitize`]: the redaction of known formats and this masking in one
 //!   pass, over the union of their ranges in the original text
 //!
 //! The values live in the harness's memory only: never journaled, never in an
 //! error. What is journaled of a match is its file and its form ([`Hit`]).
+pub mod deltas;
 pub mod forms;
 pub mod parse;
 pub mod stream;

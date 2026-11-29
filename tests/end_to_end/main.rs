@@ -12,6 +12,7 @@ mod images;
 mod journal;
 mod kernel;
 mod kernel_limits;
+mod live_deltas;
 #[cfg(feature = "orchestration")]
 mod mail;
 mod modes_agents;
