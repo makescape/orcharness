@@ -1,6 +1,7 @@
 //! The parent's side: finding the launcher, saying whether this machine can
 //! sandbox at all, and the command that runs a program through the launcher.
 
+use super::diagnose::{landlock_refusal, Machine};
 use super::plan::{Plan, PROBE};
 use super::rules::{kernel_abi, MIN_ABI};
 use crate::{SandboxError, SandboxProfile, Services};
@@ -57,28 +58,8 @@ pub(crate) fn status() -> Result<(), &'static str> {
     *STATUS.get_or_init(|| check().map_err(|reason| &*Box::leak(reason.into_boxed_str())))
 }
 
-/// The refusal for the kernel's answer to the Landlock version query.
-fn landlock_refusal(abi: &std::io::Result<i32>) -> Option<String> {
-    match abi {
-        Ok(abi) if *abi >= MIN_ABI => None,
-        Ok(abi) => Some(format!(
-            "Linux : Landlock ABI {abi}, il faut l'ABI {MIN_ABI} (noyau 6.7 ou plus récent) pour \
-             couper le TCP du kernel et limiter celui des moteurs"
-        )),
-        Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => Some(
-            "Linux : Landlock est compilé dans le noyau mais désactivé au démarrage : ajouter \
-             `landlock` à la liste `lsm=` de la ligne de commande du noyau"
-                .to_owned(),
-        ),
-        Err(error) => Some(format!(
-            "Linux : noyau sans Landlock ({error}) : il faut un noyau 6.7 ou plus récent, compilé \
-             avec CONFIG_SECURITY_LANDLOCK=y et `landlock` dans `lsm=`"
-        )),
-    }
-}
-
 fn check() -> Result<(), String> {
-    if let Some(refusal) = landlock_refusal(&kernel_abi()) {
+    if let Some(refusal) = landlock_refusal(&kernel_abi(), MIN_ABI, Machine::read) {
         return Err(refusal);
     }
     let mut probe = launcher_command().ok_or_else(|| {
@@ -179,19 +160,6 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
 mod tests {
     use super::*;
     use crate::Services;
-
-    #[test]
-    fn a_kernel_without_landlock_is_told_what_to_enable() {
-        let refusal = |abi| landlock_refusal(&abi).unwrap_or_default();
-        let missing = refusal(Err(std::io::Error::from_raw_os_error(libc::ENOSYS)));
-        assert!(missing.contains("CONFIG_SECURITY_LANDLOCK=y"), "{missing}");
-        let disabled = refusal(Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
-        assert!(disabled.contains("lsm="), "{disabled}");
-        let old = refusal(Ok(3));
-        assert!(old.contains("ABI 3") && old.contains("6.7"), "{old}");
-        assert!(landlock_refusal(&Ok(MIN_ABI)).is_none());
-        assert!(landlock_refusal(&Ok(10)).is_none());
-    }
 
     #[test]
     fn the_loopback_of_an_engine_is_refused_before_any_launch() {

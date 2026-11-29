@@ -4,17 +4,11 @@
 //! protected paths bound read-only over themselves, and a /proc of the
 //! namespace's own processes. Nothing of it reaches the user's mount namespace.
 
+use super::diagnose::{userns_refusal, Machine, Step};
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-
-/// What to enable when an unprivileged user namespace is refused, or comes
-/// without the capabilities it should hold inside (Ubuntu's AppArmor).
-const USERNS_HELP: &str = "il faut les espaces de noms utilisateur non privilégiés : sysctl \
-    kernel.unprivileged_userns_clone=1 ; sous Ubuntu 23.10 et plus, \
-    kernel.apparmor_restrict_unprivileged_userns=0 ou un profil AppArmor `userns,` pour \
-    codeharness ; dans Docker, --security-opt seccomp=unconfined";
 
 /// What to enable when the namespace's own /proc is refused.
 pub(crate) const PROC_HELP: &str = "/proc du sandbox refusé : un /proc partiellement masqué \
@@ -23,28 +17,32 @@ pub(crate) const PROC_HELP: &str = "/proc du sandbox refusé : un /proc partiell
 /// New user, mount and PID namespaces (the latter for the children), with the
 /// same uid and gid inside. The mount namespace is private.
 pub(crate) fn enter() -> Result<(), String> {
-    let refused = |what: &str, e: std::io::Error| format!("{what} : {e} ; {USERNS_HELP}");
+    // Named from the machine's files, read only once a step has failed.
+    let refused = |step: Step, e: std::io::Error| {
+        let machine = Machine::read();
+        userns_refusal(step, &e, &machine, machine.launcher())
+    };
     // SAFETY: plain syscalls.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
     // SAFETY: plain syscall; the launcher has a single thread.
     if unsafe { libc::unshare(flags) } != 0 {
         let error = std::io::Error::last_os_error();
-        return Err(refused("espace de noms utilisateur refusé", error));
+        return Err(refused(Step::Unshare, error));
     }
     // Before gid_map, which an unprivileged process may only write after it.
     match std::fs::write("/proc/self/setgroups", "deny") {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(refused("/proc/self/setgroups", e));
+            return Err(refused(Step::Setgroups, e));
         }
         _ => {}
     }
     std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))
-        .map_err(|e| refused("/proc/self/uid_map", e))?;
+        .map_err(|e| refused(Step::UidMap, e))?;
     std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))
-        .map_err(|e| refused("/proc/self/gid_map", e))?;
+        .map_err(|e| refused(Step::GidMap, e))?;
     mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE)
-        .map_err(|e| refused("espace de noms de montage", e))
+        .map_err(|e| refused(Step::PrivateMounts, e))
 }
 
 /// Covers each denied root with an empty read-only tmpfs, then binds back the

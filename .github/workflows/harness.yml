@@ -232,3 +232,67 @@ jobs:
         env:
           CODEHARNESS_CONTRACT_REQUIRED: '1'
         run: cargo test --locked -p codeharness-sandbox
+
+  # What is meant to work on Windows (AppContainer): the sandbox, kernel and platform crates,
+  # the fail-closed tests, the real-kernel AppContainer tests and the kernel limits. Written on
+  # 29/11/2026 from the Linux job and never run (GitHub Actions refused for this account):
+  # see docs/agents/windows.md.
+  windows:
+    name: windows (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # An AppContainer cannot stat anything under C:\Users, where the runner's TEMP is: the
+      # tests' temporary folders go to the runner's own (the runner context is not readable
+      # in a job's env, hence this step).
+      - name: Temporary folders outside C:\Users
+        shell: pwsh
+        run: |
+          "TEMP=$env:RUNNER_TEMP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$env:RUNNER_TEMP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: . -> target
+      - name: cargo clippy (sandbox, kernel, platform)
+        run: cargo clippy --locked -p codeharness-sandbox -p codeharness-kernel -p codeharness-platform --all-targets -- -D warnings
+      # As on Linux: test binaries do not sit beside the launcher, which no earlier step builds.
+      - name: Windows sandbox launcher
+        shell: pwsh
+        run: |
+          cargo build --locked -p codeharness-sandbox --bin codeharness-sandbox-launch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $launcher = Join-Path $PWD 'target\debug\codeharness-sandbox-launch.exe'
+          if (-not (Test-Path -LiteralPath $launcher)) { throw "missing $launcher" }
+          "CODEHARNESS_SANDBOX_LAUNCHER=$launcher" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Sandbox, kernel and platform tests
+        env:
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
+        run: cargo test --locked -p codeharness-sandbox -p codeharness-kernel -p codeharness-platform
+      - name: Fail-closed tests
+        run: cargo test --locked --test fail_closed
+      - name: Real kernel in AppContainer
+        run: cargo test --locked --test windows_kernel
+      # Alone in its own step: it watches a folder every kernel of the machine writes to.
+      - name: Closed kernels leave no AppContainer profile
+        run: cargo test --locked --test windows_kernel_release
+      - name: Kernel limits
+        env:
+          CODEHARNESS_CONTRACT_REQUIRED: '1'
+        run: 'cargo test --locked --test end_to_end kernel_limits::'
