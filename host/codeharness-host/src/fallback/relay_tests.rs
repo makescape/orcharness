@@ -151,6 +151,40 @@ fn only_the_last_failed_turn_with_no_turn_since_is_answered() {
     assert_eq!(relay::refused_turn(&events), None);
 }
 
+/// A turn ended by a stop (the user's Stop, an interruption in line) is never relayed, even
+/// with a refusal in its `turn.failed`.
+#[test]
+fn a_stopped_turn_is_never_relayed() {
+    let (_dir, host) = host_with(true, None);
+    append(
+        &host,
+        "t-stop",
+        None,
+        "task.created",
+        json!({ "account": "default", "instance": "claude" }),
+    );
+    append(&host, "t-stop", Some(1), "turn.started", json!({}));
+    append(
+        &host,
+        "t-stop",
+        Some(1),
+        "turn.failed",
+        json!({
+            "error": "tour arrêté avant sa fin : arrêté par l’utilisateur",
+            "reason": "interrupted",
+            "refusal": quota().payload(),
+        }),
+    );
+    let events = host
+        .ready_ref()
+        .unwrap()
+        .harness
+        .journal()
+        .task_events("t-stop")
+        .unwrap();
+    assert_eq!(relay::refused_turn(&events), None);
+}
+
 #[test]
 fn the_refusal_wins_over_a_usage_reading_that_says_open() {
     // The account read says 20 %: the provider just refused the turn, so it is used up.

@@ -136,7 +136,9 @@ pub use sink::{EventSink, NullSink};
 pub use skills::{
     is_skill_path, user_skills_path, Skill, SkillOrigin, SkillWarning, Skills, SKILLS_LIMIT,
 };
-pub use task::{folder_history, written_by_a_task, Identity, Task, TurnControl, Written};
+pub use task::{
+    folder_history, written_by_a_task, AdmittedTurn, Identity, Task, TurnControl, Written,
+};
 pub use trust::{
     project_of, Declaration, DeclarationKind, Declarations, ProjectTrust, Settled,
     SkippedDeclaration, TrustRecord, TrustState,

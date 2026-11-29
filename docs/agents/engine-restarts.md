@@ -141,8 +141,8 @@ sending listed frames, or whose frames cannot be told fresh from late ones (ACP)
 without calling a tool is cut at four turn timeouts, with the turn timeout's error. Within the ceiling it is also bounded
 by the budget in tokens and dollars as far as the engine reports usage during the turn (an ACP agent reports its tokens
 only in its final answer to `session/prompt`: its turn can cross the budget before that answer), the tool-call limit (`max_tool_calls`, [task-runtime.md](task-runtime.md#turn-limits)),
-the model's output limit and a stop of the turn (`Session::stop_turn`, seen within `STOP_POLL`, 1 s, once the provider
-took the prompt). An interruption does not end the turn, and a close raises the stop only with plans or RLM on
+the model's output limit and a stop of the turn (`Session::stop_turn`, or the user's `harness_stop`, seen within
+`STOP_POLL`, 1 s, once the provider took the prompt). An interruption does not end the turn, and a close raises the stop only with plans or RLM on
 ([task-runtime.md](task-runtime.md#stopping-a-turn)): such a close can now wait up to the ceiling instead of the turn
 timeout.
 

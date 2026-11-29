@@ -371,7 +371,7 @@ impl Harness {
     ) -> Result<TurnSummary, HarnessError> {
         // Stopped before it began (a worker stopped right after its spawn): the engine
         // is not even given the message.
-        if let Some(reason) = task.turn_control.stopped() {
+        if let Some(reason) = task.turn_control.turn_stopped() {
             return Err(HarnessError::Stopped(reason));
         }
         self.check_task_system(task)?;
@@ -425,7 +425,7 @@ impl Harness {
         while stopped.is_none() {
             // Stopped from outside: the result of the last tool is not given to the
             // engine, which would go on from it (an interrupted cell run again).
-            if let Some(reason) = task.turn_control.stopped() {
+            if let Some(reason) = task.turn_control.turn_stopped() {
                 stopped = Some(HarnessError::Stopped(reason));
                 break;
             }
@@ -504,7 +504,7 @@ impl Harness {
                         None => None,
                     };
                     // Stopped meanwhile: no new request for a task the user ended.
-                    if let Some(reason) = task.turn_control.stopped() {
+                    if let Some(reason) = task.turn_control.turn_stopped() {
                         stopped = Some(HarnessError::Stopped(reason));
                         break;
                     }
@@ -515,7 +515,7 @@ impl Harness {
                         .turn_measured(task, turn, engine.name())
                         .and_then(|()| self.budget_left(task))
                         .and_then(|()| self.check_runtime_room(task, prompt))
-                        .and_then(|()| match task.turn_control.stopped() {
+                        .and_then(|()| match task.turn_control.turn_stopped() {
                             Some(reason) => Err(HarnessError::Stopped(reason)),
                             None => Ok(()),
                         })
@@ -553,7 +553,7 @@ impl Harness {
                     | EngineStep::ToolPermission { .. }
                     | EngineStep::NativePermission { .. }
             );
-            if let Some(reason) = task.turn_control.stopped().filter(|_| acts) {
+            if let Some(reason) = task.turn_control.turn_stopped().filter(|_| acts) {
                 stopped = Some(HarnessError::Stopped(reason));
                 break;
             }
@@ -566,7 +566,7 @@ impl Harness {
                         let guidance = std::mem::take(&mut refused_cells).join("\n");
                         let retry = self.budget_left(task).and_then(|()| {
                             self.check_runtime_room(task, &guidance)?;
-                            if let Some(reason) = task.turn_control.stopped() {
+                            if let Some(reason) = task.turn_control.turn_stopped() {
                                 return Err(HarnessError::Stopped(reason));
                             }
                             if task.turn_control.interrupted() {
@@ -622,7 +622,7 @@ impl Harness {
                         }
                     }
                     if let Some(explicit) = explicit.as_ref() {
-                        if let Some(reason) = task.turn_control.stopped() {
+                        if let Some(reason) = task.turn_control.turn_stopped() {
                             stopped = Some(HarnessError::Stopped(reason));
                             break;
                         }
@@ -657,6 +657,11 @@ impl Harness {
                         self_check = false;
                         let start = self.budget_left(task).and_then(|()| {
                             self.check_runtime_room(task, SELF_CHECK)?;
+                            // No fresh inference once the turn was asked to stop, as before
+                            // the other prompts that continue it.
+                            if let Some(reason) = task.turn_control.turn_stopped() {
+                                return Err(HarnessError::Stopped(reason));
+                            }
                             let before = snapshot_worktree(task).ok();
                             self.record(
                                 &task.id,
@@ -901,7 +906,7 @@ impl Harness {
 fn wait_unless_stopped(task: &Task, wait: std::time::Duration) -> Result<(), HarnessError> {
     let until = std::time::Instant::now() + wait;
     loop {
-        if let Some(reason) = task.turn_control.stopped() {
+        if let Some(reason) = task.turn_control.turn_stopped() {
             return Err(HarnessError::Stopped(reason));
         }
         let left = until.saturating_duration_since(std::time::Instant::now());

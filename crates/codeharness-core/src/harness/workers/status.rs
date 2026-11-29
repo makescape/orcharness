@@ -406,7 +406,11 @@ pub(in crate::harness) fn awaiting_relay(events: &[Event], relay_on: bool) -> bo
     }) else {
         return false;
     };
+    // A turn ended by a stop or an interruption is never relayed (the host's
+    // `fallback::relay::refused_turn`), whatever refusal an earlier attempt left on it:
+    // it is failed, not awaiting.
     last.kind == "turn.failed"
+        && last.payload["reason"] != "interrupted"
         && last.payload["refusal"]["kind"] == "quota"
         && !events.iter().any(|e| {
             e.kind.ends_with(".quota_fallback")

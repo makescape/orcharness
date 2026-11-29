@@ -142,6 +142,39 @@ fn a_refusal_with_a_structured_reset_time_ahead_parks_its_request() {
     assert!(parked.due <= parked.deadline);
 }
 
+/// A turn ended by a stop (the user's Stop, an interruption in line) is never parked, even
+/// with a refusal in its `turn.failed` and the interruption flag not seen.
+#[test]
+fn a_stopped_turn_is_never_parked() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness(dir.path());
+    let journal = harness.journal();
+    journal
+        .append(
+            "t-stop",
+            Some(2),
+            "turn.started",
+            json!({ "consigne": "Fais-le" }),
+        )
+        .unwrap();
+    journal
+        .append(
+            "t-stop",
+            Some(2),
+            "turn.failed",
+            json!({
+                "error": "tour arrêté avant sa fin : arrêté par l’utilisateur",
+                "reason": "interrupted",
+                "refusal": quota(Some(NOW_MS + 60_000)),
+            }),
+        )
+        .unwrap();
+    assert!(matches!(
+        decide(ended(&harness, "t-stop")),
+        Outcome::Nothing
+    ));
+}
+
 #[test]
 fn a_refusal_without_a_reset_time_or_past_it_is_left_as_it_was() {
     let dir = tempfile::tempdir().unwrap();

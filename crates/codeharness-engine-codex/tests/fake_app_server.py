@@ -25,6 +25,10 @@ FAKE_TURN=noise    for FAKE_FOR seconds, every 0.05 s, notifications that are no
                    retry announced, a command's output, a native command's item started and
                    completed, an empty delta of this turn, an unknown method), then nothing more
 FAKE_LIFETIME=s    the fake exits by itself after s seconds, whatever the client waits for
+FAKE_STRICT=1      every turn has its own id (`U<n>`) and request ids (`s-1-U<n>`, `s-2-U<n>`);
+                   `turn/interrupt` drops the turn's pending request (`pending_at_interrupt`)
+                   before `turn/completed`, and `turn/start` is refused while a request of an
+                   earlier turn is neither answered nor dropped (`turn_refused_pending`)
 FAKE_TOOLS=ok      tool list (raw `additional_tools` item) reaching run_code only (default)
 FAKE_TOOLS=collab  same list plus the `collaboration` sub-agent namespace
 FAKE_TOOLS=none    no tool list before the tool call
@@ -52,6 +56,9 @@ waiting = {}
 raw_events = False
 tools_sent = False
 turns_started = 0
+# Each `thread/start` gets its own id (`T<n>`); turns run in the last one started.
+threads_started = 0
+current_thread = "T1"
 # Per turn of `tools`: its interruption, and the worker's word that it saw it.
 interrupts = {}
 stopped_workers = {}
@@ -80,10 +87,17 @@ def ask(request_id, method, params, interrupt=None):
         if event.wait(0.05):
             return waiting.pop(request_id)[1]
         if interrupt is not None and interrupt.is_set():
-            abandoned.add(request_id)
+            # Logged before the request counts as dropped: the turn's completion, which
+            # waits for that, can then never be published ahead of this line.
             log({"pending_at_interrupt": request_id})
+            abandoned.add(request_id)
             return None
     raise SystemExit(f"no answer to {method}")
+
+
+def pending_requests():
+    """Requests sent to the client, neither answered nor dropped at an interrupt."""
+    return [rid for rid, slot in list(waiting.items()) if slot[1] is None and rid not in abandoned]
 
 
 def account():
@@ -247,12 +261,21 @@ def run_turn(thread_id, turn_id, prompt):
         send({"method": "item/started", "params": {"threadId": thread_id, "turnId": turn_id, "item": item}})
         send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": item}})
         send({"method": "thread/compacted", "params": {"threadId": thread_id, "turnId": turn_id}})
-    approval = ask("s-1", "item/commandExecution/requestApproval",
-                   {"threadId": thread_id, "turnId": turn_id, "itemId": "i1", "command": "rm -rf /"})
+    strict = os.environ.get("FAKE_STRICT") == "1"
+    ids = (f"s-1-{turn_id}", f"s-2-{turn_id}") if strict else ("s-1", "s-2")
+    dropped = interrupts.get(turn_id) if strict else None
+    approval = ask(ids[0], "item/commandExecution/requestApproval",
+                   {"threadId": thread_id, "turnId": turn_id, "itemId": "i1", "command": "rm -rf /"},
+                   interrupt=dropped)
+    if approval is None:
+        return
     log({"approval_answer": approval})
-    tool = ask("s-2", "item/tool/call", {"threadId": thread_id, "turnId": turn_id, "callId": "call-1",
+    tool = ask(ids[1], "item/tool/call", {"threadId": thread_id, "turnId": turn_id, "callId": "call-1",
                                          "tool": "run_code", "arguments": {"code": os.environ.get(
-                       "FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")}})
+                       "FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")}},
+               interrupt=dropped)
+    if tool is None:
+        return
     log({"tool_answer": tool})
     text = tool["result"]["contentItems"][0]["text"]
     send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
@@ -298,7 +321,7 @@ def search_mcp_servers():
 
 
 def main():
-    global signed_in, raw_events, turns_started
+    global signed_in, raw_events, turns_started, tools_sent, threads_started, current_thread
     if sys.argv[1:3] == ["debug", "models"]:
         debug_models()
         return
@@ -341,28 +364,50 @@ def main():
                 send({"id": request_id, "error": {"code": -32603, "message": "MCP server still enabled"}})
                 continue
             raw_events = params.get("experimentalRawEvents") is True
-            send({"id": request_id, "result": {"thread": {"id": "T1"}}})
+            # Like Codex, a new thread lists its tools again before its first turn.
+            tools_sent = False
+            threads_started += 1
+            current_thread = f"T{threads_started}"
+            send({"id": request_id, "result": {"thread": {"id": current_thread}}})
         elif method == "turn/start":
+            strict = os.environ.get("FAKE_STRICT") == "1"
+            if strict and pending_requests():
+                log({"turn_refused_pending": pending_requests()})
+                send({"id": request_id, "error": {"code": -32600,
+                      "message": f"requests still pending: {pending_requests()}"}})
+                continue
             turns_started += 1
-            numbered = os.environ.get("FAKE_TURN") in ("tools", "hang_once")
+            numbered = os.environ.get("FAKE_TURN") in ("tools", "hang_once") or strict
             turn_id = f"U{turns_started}" if numbered else "U1"
             interrupts[turn_id] = threading.Event()
             stopped_workers[turn_id] = threading.Event()
             send({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}})
             prompt = params["input"][0]["text"]
-            threading.Thread(target=run_turn, args=("T1", turn_id, prompt), daemon=True).start()
+            threading.Thread(target=run_turn, args=(current_thread, turn_id, prompt), daemon=True).start()
         elif method == "turn/interrupt" and os.environ.get("FAKE_TURN") == "tools":
             turn_id = params["turnId"]
             send({"id": request_id, "result": {}})
             interrupts[turn_id].set()
             # The worker sees the interruption before the turn is said complete.
             log({"worker_stopped": turn_id, "seen": stopped_workers[turn_id].wait(5)})
-            send({"method": "turn/completed", "params": {"threadId": "T1",
+            send({"method": "turn/completed", "params": {"threadId": current_thread,
                   "turn": {"id": turn_id, "status": "interrupted", "items": []}}})
         elif method == "turn/interrupt" and os.environ.get("FAKE_TURN") == "hang_once":
             send({"id": request_id, "result": {}})
-            send({"method": "turn/completed", "params": {"threadId": "T1", "turn": {
+            send({"method": "turn/completed", "params": {"threadId": current_thread, "turn": {
                 "id": params["turnId"], "status": "interrupted", "items": []}}})
+        elif method == "turn/interrupt" and os.environ.get("FAKE_STRICT") == "1":
+            turn_id = params["turnId"]
+            send({"id": request_id, "result": {}})
+            if turn_id in interrupts:
+                interrupts[turn_id].set()
+            # Its pending request is dropped before the turn is said complete.
+            for _ in range(100):
+                if not pending_requests():
+                    break
+                time.sleep(0.05)
+            send({"method": "turn/completed", "params": {"threadId": current_thread, "turn": {
+                "id": turn_id, "status": "interrupted", "items": []}}})
         elif method == "turn/interrupt":
             send({"id": request_id, "result": {}})
             if params.get("turnId") in interrupts:
@@ -371,14 +416,14 @@ def main():
             if mode in ("settle-completed", "settle-interrupted"):
                 for turn, tokens in (("older-turn", 1000), ("U1", 12)):
                     send({"method": "thread/tokenUsage/updated", "params": {
-                        "threadId": "T1", "turnId": turn, "tokenUsage": {
+                        "threadId": current_thread, "turnId": turn, "tokenUsage": {
                             "last": {"inputTokens": tokens, "outputTokens": 3}}}})
             if mode == "settle-cumulative":
-                send_usage("T1", "U1", 20, 5, 8, 2)
-                send_usage("T1", "U1", 12, 3, 12, 3)
-                send_usage("T1", "U1", 20, 5, 8, 2)
+                send_usage(current_thread, "U1", 20, 5, 8, 2)
+                send_usage(current_thread, "U1", 12, 3, 12, 3)
+                send_usage(current_thread, "U1", 20, 5, 8, 2)
             terminal = "completed" if mode in ("settle-completed", "settle-cumulative") else "interrupted"
-            send({"method": "turn/completed", "params": {"threadId": "T1", "turn": {"id": "U1", "status": terminal, "items": []}}})
+            send({"method": "turn/completed", "params": {"threadId": current_thread, "turn": {"id": "U1", "status": terminal, "items": []}}})
         else:
             send({"id": request_id, "error": {"code": -32601, "message": f"unknown {method}"}})
 

@@ -142,6 +142,16 @@ fn a_worker_refused_for_its_quota_awaits_its_relay_unless_blocked_or_off() {
     let events = [started.clone(), refused.clone()];
     assert!(awaiting_relay(&events, true));
     assert!(!awaiting_relay(&events, false), "the relay off: failed");
+    // Stopped or interrupted while it carried an earlier quota refusal: the relay skips
+    // it, so it is failed, not working for ever.
+    let stopped = event(
+        3,
+        Some(1),
+        "turn.failed",
+        json!({ "error": "stop", "reason": "interrupted",
+            "refusal": { "kind": "quota", "limit": "seven_day" } }),
+    );
+    assert!(!awaiting_relay(&[started.clone(), stopped], true));
     // Another failure is a failure.
     let other = event(3, Some(1), "turn.failed", json!({ "error": "boom" }));
     assert!(!awaiting_relay(&[started.clone(), other], true));

@@ -758,6 +758,22 @@ impl Session {
         }
     }
 
+    /// Ends the turn the thread admitted, if one is, as [`Self::stop_turn`] does, for that
+    /// turn alone: the session stays open and its next turn runs. `false` with no turn
+    /// admitted: nothing is kept for a later one.
+    ///
+    /// Never on native OpenCode (`Isolation::Native`): there the interruption already aborts
+    /// the remote turn, and the stopped path would send a second abort of its own that can
+    /// land on the next turn of the same remote session. Stop is the interruption there.
+    pub fn stop_admitted_turn(&self, reason: &str) -> bool {
+        if self.shared.view().isolation == engines::Isolation::Native {
+            return false;
+        }
+        self.turn_control()
+            .as_ref()
+            .is_some_and(|control| control.stop_admitted(reason))
+    }
+
     /// Rechecked under the host's sessions lock immediately before an
     /// automatic worker can enter the host.
     pub(crate) fn blocks_plan_admission(&self) -> bool {
@@ -1212,6 +1228,9 @@ fn run(harness: &Arc<Harness>, shared: &Shared, mut spec: Spec, inbox: Receiver<
         if !shared.take_turn(harness, &task.id, mail) {
             continue;
         }
+        // The user's stop (`harness_stop`) holds from here to the turn's end, its
+        // preparation included, and for this turn alone.
+        let admitted = task.turn_control().admit();
         // `quota.wait`: the request as it may be sent again, text only.
         let resend = (quota_wait
             && !mail
@@ -1287,6 +1306,8 @@ fn run(harness: &Arc<Harness>, shared: &Shared, mut spec: Spec, inbox: Receiver<
             }
             Err(error) => Some(error),
         };
+        // The turn is over: a stop from now on finds none, and the goal loop below is not cut.
+        drop(admitted);
         let error = match (admission_id.as_deref(), error) {
             (Some(id), Some(error)) => match harness.fail_queued_turn(&task.id, id, &error) {
                 Ok(()) => Some(error),
@@ -1383,6 +1404,34 @@ mod mail_tests;
 
 #[cfg(test)]
 mod tests {
+    /// On native OpenCode a Stop raises no stop of the turn (the interruption alone aborts
+    /// its remote turn); on a kernel-isolated session it does.
+    #[cfg(all(not(windows), not(feature = "server")))]
+    #[test]
+    fn a_user_stop_raises_no_turn_stop_on_native_opencode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = super::Session::reset_fixture(dir.path().into(), "native", None);
+        let control = codeharness_core::harness::TurnControl::default();
+        *session.shared.turn_control.lock().unwrap() = Some(control.clone());
+        let _admitted = control.admit();
+        session.shared.view().isolation = engines::Isolation::Native;
+        // What the turn loop and the engine read of a stop: the probe.
+        let raised = || control.stop_probe().check().is_err();
+        assert!(!session.stop_admitted_turn("arrêté"));
+        assert!(!raised());
+        session.shared.view().isolation = engines::Isolation::Kernel;
+        assert!(session.stop_admitted_turn("arrêté"));
+        assert!(raised());
+        // The stop of this turn alone is not the stop for good that blocks admissions.
+        assert!(!control.blocks_admission());
+        session.close();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !session.join_if_finished().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+
     #[cfg(all(not(windows), not(feature = "server")))]
     #[test]
     fn closing_an_automatic_coordinator_blocks_worker_admission_immediately() {

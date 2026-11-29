@@ -77,6 +77,9 @@ fn plan_control_lock(data: &Path, task_id: &str) -> Result<std::fs::File, String
 /// when it answers: past this, the task closes by itself and a retry deletes it.
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Why a turn the user stopped (`harness_stop`) ended, in its `turn.failed` error.
+pub const USER_STOP: &str = "arrêté par l’utilisateur";
+
 /// Why a task is held: until it is over, nothing starts, resumes or sends on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hold {
@@ -798,6 +801,24 @@ impl HarnessHost {
             ));
         }
         Ok(interrupted)
+    }
+
+    /// The user's Stop: everything [`Self::interrupt`] does, and the end of the turn the
+    /// session admitted, by the path of a stopped turn (checkpoint, `turn.failed` with
+    /// `reason: interrupted`, the engine ended as for a cap). Unlike [`Session::stop_turn`],
+    /// for that turn alone: the session stays open and the next message runs. The turn's
+    /// stop is raised first, so that the cell the interruption ends gives the model no result.
+    /// Only that stop is bound to the admitted turn: the interruption is `harness_interrupt`'s,
+    /// unchanged, raised after it and outside the admission, with the races it has at a turn
+    /// boundary (`task-runtime.md`, "Stopping a turn"). `true` when a turn was admitted or
+    /// something was interrupted.
+    pub fn stop(&self, task_id: &str) -> Result<bool, String> {
+        // Without a session here, `interrupt` still refuses the task's cards, then returns
+        // the same error: this one is left to it.
+        let stopped = self
+            .with_session(task_id, |s| s.stop_admitted_turn(USER_STOP))
+            .unwrap_or(false);
+        Ok(self.interrupt(task_id)? || stopped)
     }
 
     /// Its workers go on: a close is also how the window switches the engine of a task,

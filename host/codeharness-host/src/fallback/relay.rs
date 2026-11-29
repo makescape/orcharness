@@ -115,8 +115,8 @@ pub(crate) fn write(dir: &Path, relays: &BTreeMap<String, Pending>) -> Result<()
     crate::modules::write_whole(&dir.join(RELAYS_FILE), &body)
 }
 
-/// The turn a relay answers: the task's last `turn.failed`, with no turn started since,
-/// and why its provider refused it.
+/// The turn a relay answers: the task's last `turn.failed`, with no turn started since, not
+/// ended by a stop (`reason: interrupted`), and why its provider refused it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refused {
     pub seq: i64,
@@ -135,6 +135,11 @@ pub fn refused_turn(events: &[Event]) -> Option<Refused> {
         return None;
     }
     let event = &events[failed];
+    // Ended by a stop or an interruption (the user's Stop included): whatever refused an
+    // earlier attempt, no automatic recovery starts another inference.
+    if event.payload["reason"] == "interrupted" {
+        return None;
+    }
     let refusal = Refusal::from_payload(&event.payload["refusal"])?;
     let unconfirmed = event.turn.is_some()
         && events

@@ -331,8 +331,13 @@ the host's `connect_claude` sets, and checks it reaches `--append-system-prompt`
 The section below was added on 29/11/2026 at the owner's request; it is not part of the frozen loop. It says what each
 command of the user does to a running turn, as the code does it.
 
-**Two signals.** `TurnControl` (`harness/task.rs`) carries an *interruption* (`interrupt`, forgotten when the next turn
-starts) and a *stop* (`stop(reason)`, for good: the session that receives it is meant to be closed by its caller).
+**Three signals.** `TurnControl` (`harness/task.rs`) carries an *interruption* (`interrupt`, forgotten when the next turn
+starts), a *stop* (`stop(reason)`, for good: the session that receives it is meant to be closed by its caller), and a
+*stop of the admitted turn* (`stop_admitted(reason)`, the user's Stop, below), which holds for one turn only. The
+stop for good is read as before, everywhere (`TurnControl::stopped`). The admitted turn's stop is read by two places
+only (`TurnControl::turn_stopped`, the stop for good first): the turn loop and the engine's receive loop. A
+background command (`rlm/jobs.rs`) and the kernel's cancellation of a running cell (`TurnHandler::cancelled`, which
+kills the kernel process and its variables) therefore never see it.
 `Task::agents_stop` is the interruption as sub-agents, `wait` and a place in line read it. The kernel's `Interrupter`
 sends the running cell a real SIGINT (`message-queue.md`).
 
@@ -390,11 +395,129 @@ add up):
 | Command | What it raises | Claude Code | Codex | ACP agent | The tool call in progress | Next message |
 | --- | --- | --- | --- | --- | --- | --- |
 | Interrupt (`harness_interrupt`) | cards refused, a quota wait cancelled, the interruption, `agents_stop`, SIGINT to the cell, workers stopped | nothing: the turn goes on | nothing | nothing | the cell's result, `status: interrupted` (the error the kernel gives, no further note); a sub-agent's cell is killed | waits for the turn's end, then runs on the same engine |
+| Stop (`harness_stop`, since 29/11/2026) | the stop of the admitted turn (`arrêté par l’utilisateur`), then everything Interrupt raises, through `harness_interrupt`'s own code; on native OpenCode, the interruption only | interrupted, then stopped as a cap | `turn/interrupt`, thread kept (with `runtime.context` on, the context is rebuilt in a new thread, as after any failed turn) | `session/cancel`, then stopped as a cap | no answer: the turn ends after its checkpoint | the session stays open: runs as a normal turn, on Codex in the kept thread (or the rebuilt context), on Claude Code and an ACP agent on an engine the host starts again from a summary |
 | Stop the turn (`Session::stop_turn`: a revoked system or trust, a stopped plan, a worker whose coordinator stopped, a reset) | the stop, with an interruption and a close by every caller except a stopped plan | interrupted, then stopped as a cap | `turn/interrupt`, thread kept | `session/cancel`, then stopped as a cap | no answer: the turn ends after its checkpoint | the session is closed; the task reopened starts its engine again from a summary |
 | Close (`harness_close`) | cards refused, the interruption; the stop only with plans or RLM on; `Close` queued behind the turn | as a stop only when the stop is raised | | | | reopened (`harness_resume`), a new engine from a summary |
 | Delete (`harness_delete`) | the close, workers stopped, then the interruption and a look at the session's state every 100 ms, up to 20 s (`STOP_TIMEOUT`) counted after the close and the workers' stop | as a close | | | | none: the task is removed once its session's state is terminal; past 20 s without it the delete refuses with "la session finit son tour : réessaie dans un instant". Unchanged by this work: see the known defects |
 | Revoke a system (`harness_system_revoke`) | the stop, the interruption, cards refused, the close of every bound session | as a stop | as a stop | as a stop | as a stop | the task cannot run under the revoked system |
 | A message sent during a turn | queued in the console (`message-queue.md`), or behind the running turn (`Command::Turn`); never injected into it | | | | | runs after the turn, as its own turn |
+
+**The user's Stop (`harness_stop`).** `{ "taskId": string }`, answered `true` when a turn was admitted (and is now
+asked to stop) or the interruption reached something (a cell, a quota wait, an OpenCode turn), `false` otherwise, as
+`harness_interrupt` answers; an unknown task is the same error as for `harness_interrupt`. Declared in `METHODS` as a
+call that starts no work, so it passes a reserved shutdown. The turn then ends by the stopped path above, unchanged: `turn.failed` with `reason: interrupted` and the error
+`tour arrêté avant sa fin : arrêté par l’utilisateur`, which tells a user's Stop from another stop when the turn loop
+or the engine's wait saw it; no event changes shape. Where the interruption ends the turn first, the error is that
+path's own, as with `harness_interrupt`: a turn in line for its engine's place records the queue's interruption, and a
+worker stopped in `ask_coordinator` the mail's, without the stopped path's checkpoint. The transcript shows that error as the turn's notice (tested with Codex); for Claude Code and an ACP agent it
+hides the capped exit whose reason repeats it, as for any stop (read in the code).
+
+*How.* The session's thread opens an admission (`TurnControl::admit`, an `AdmittedTurn` guard) when it takes a turn,
+before its preparation (an engine started again, a model set), and drops it once the turn's result is known, before
+the goal loop is asked. `Host::stop` raises the admitted turn's stop (`stop_admitted`, kept only while that admission is
+open and dropped with it), then calls `Host::interrupt` as it is: the cell the SIGINT ends finds the stop already
+raised, and its result never reaches the model. The stop does not kill the kernel: the cell ends by that SIGINT, and the
+kernel and its variables stay for the next turn. **Two readers only** see the admitted turn's stop
+(`TurnControl::turn_stopped`): the turn loop, at each of its steps, and the engine's receive loop (`stop_probe`).
+Everything else still reads the stop for good alone (`TurnControl::stopped`, as before): a cell's host calls, the
+kernel's cancellation, sub-agents, `wait`, the line for an engine's place, web, mail, plans, workers and background
+commands behave under a user's Stop exactly as under the interruption that comes with it on `hotfix/QoL`; the turn
+then ends at the loop's next step. On native OpenCode (`Isolation::Native`, the task's view) no stop is
+raised: Stop is the interruption, unchanged, whose remote abort already ends the turn; the stopped path would send a
+second abort of its own, which a delay could let land on the next turn of the same remote session.
+
+*Promised.*
+- `harness_stop` ends the turn that is admitted in its task when the host handles the call, by the existing stopped
+  path, and leaves the session open; the next message runs (but for a shared budget left incomplete by the stopped
+  turn, in the known defects below). Stop means "what runs in this task now": the call names a
+  task, not a turn, so one delayed in the host (it waits for the sessions' lock, as `harness_interrupt` does, which
+  another task's start can hold) ends the turn admitted by then, the next queued one if the first has ended. The
+  desktop app holds its own queue before it calls.
+- The stop is scoped to that admission: it cannot end a later turn; with no admission open it keeps nothing.
+- A cell it ends (by the SIGINT of its interruption) gets no reply in that turn: the engine is not given its result,
+  so the model cannot go on from it. The kernel with its variables stays. The journal keeps the result
+  (`status: interrupted`): a context rebuilt from the journal (`runtime.context`) shows it in the next turn as
+  recorded and not to be replayed, as it shows any interrupted cell.
+- Background commands of earlier turns are not ended by it.
+- A turn ended by it is never relayed for quota, nor parked by `quota.wait`, and a worker so ended reads as failed,
+  not as awaiting a relay (`awaiting_relay`).
+
+The first reason holds: a second Stop of the same turn does not change it. Each call repeats the interruption,
+though: a second SIGINT can reach a cell still unwinding from the first and cut its cleanup short. The stop for good of the present callers is
+untouched, and is not lifted by an admission.
+
+*Known limits: the interruption that comes with a stop is `harness_interrupt`'s, unchanged, with the same races at a
+turn boundary.*
+- It is raised after the stop and outside the admission's lock: if the stopped turn ends and a queued turn starts in
+  between, that next turn's pending card can be refused, its workers stopped, and its cell can receive the SIGINT
+  (including a SIGINT left pending in a reused kernel); the desktop app holds its own queue on Stop, so this needs a
+  turn queued in the host.
+- A permission card registered just after the sweep stays up until answered or its 15 minutes; the turn ends then.
+- A Stop during the preparation of a turn ends that turn, but its interruption flags are reset as the turn starts, as
+  today: what reads them afterwards (a plan's reconciliation, behind its flags) goes on.
+- A quota refusal that arrives from the provider in the same instant as the stop wins: the turn fails for quota, and
+  with `quota.fallback` on (off by default) the relay may start.
+- With no turn admitted, `harness_stop` is `harness_interrupt` (cards refused, workers stopped), nothing more.
+- A cell that does not yield to the SIGINT (blocked in native code) runs to its own limit (60 s, then the kernel's
+  2 s of grace before it is killed as for any cell past its limit), then the turn ends; the stop itself does not
+  escalate to a kill.
+- A background command's completion notice that was riding on the stopped cell's result is lost with that reply
+  (`kernel.jobs_noticed` is journaled before the reply is withheld): the command's status still shows its end when
+  the model asks.
+- What is not the turn loop or the engine's receive loop does not hear of the stop, only of the interruption: a
+  coordinator in `wait`, a worker in `ask_coordinator`, a sub-agent, a web fetch, a turn in line for its engine's
+  place end or go on as `harness_interrupt` makes them today; the turn ends by the stopped path, with its checkpoint,
+  at the loop's next step after them.
+- The checkpoint is the stopped path's, which a turn reaches once its engine was asked. A turn stopped before that
+  (in line for its engine's place, or while its engine is started again) ends as a turn that never began, as it does
+  for a stop for good: `turn.failed` with `reason: interrupted`, mail pending, no checkpoint of its own. What a
+  background command wrote meanwhile is in the next checkpoint.
+- A stop that arrives while the kernel starts or a cell is being prepared finds no cell to interrupt: that cell then
+  runs, to its end or its limit, and the turn ends after it. On `hotfix/QoL` the cell ran too, and the turn went on.
+- What a withheld reply carried and the journal had already acknowledged is not given again: a background command's
+  completion notice (above), and worker mail a `wait` marked read before its reply was withheld.
+
+*Other limits of the stop itself.*
+- A stop that arrives while an engine prepares its prompt (an ACP agent's model-setting request before
+  `session/prompt`) does not hold the prompt back: it is sent, then the turn loop sees the stop at its next step and
+  cancels, which may be before the agent's acceptance was read: the provider may have taken a prompt whose mail stays
+  pending, the ambiguity already listed between a send and its journaled acceptance.
+- A completion that arrives in the same instant as the stop has no promised outcome: the turn may finish
+  (`turn.finished`) or end as stopped (`turn.failed`, for instance in explicit mode, where the stop is looked at
+  again after the completion). The stop is looked at before three of the prompts that continue a turn (a refusal's
+  guidance, the request for a final message, the self-check), not at the send itself: a stop raised between that
+  look and the send (a Git snapshot and a journal write stand between them) lets that one prompt go, and the loop's
+  next step ends the turn. The correction a failed verification sends (`runtime.verify`) and a review's are not
+  preceded by that look.
+- A stop that arrives during the turn's final checkpoint lets the turn finish (`turn.finished`): what follows is what
+  follows `harness_interrupt` at that instant on `hotfix/QoL`, an active goal loop included.
+
+*After the stopped turn.* The session is not closed. Codex keeps its thread (`exited()` is `None`) and runs the next
+message in it, except with `runtime.context` on: there every `turn.failed` is a boundary of the saved context
+(`runtime/context.rs`), so the next message drops the thread (`reset_context`) and rebuilds the context from the
+journal in a new one, as after any failed turn, with that path's own limits (a journal projection over 96,000 bytes
+is refused before compaction can run, for a stop as for any other failed turn). Claude Code and an ACP agent were stopped as a cap: at the next message `LiveEngine::ready` sees the
+exit, journals it and starts a new engine from the journal's summary, the restart that already followed a cap, which
+does not count in the restart budget. A turn stopped while its engine was started again or its model set does not cut
+that wait: the turn then ends before its prompt is sent (`turn.failed`, `reason: interrupted`, mail left pending). If
+that restart or the setting of the model itself fails (a timeout of Claude Code's `set_model`), the turn ends as that
+failure, not as interrupted, and the stop goes with its admission: what follows a failed turn follows (an active goal loop, behind its flag, may ask again), as after
+`harness_interrupt` there.
+What was queued behind it:
+- a message the host holds (`Command::Turn`, the durable queue) runs after it, as its own turn: the user sent it;
+- the session's own mail is not delivered by a wake, since the turn failed (`Postman::turn_ended`), as after any failed
+  turn; a coordinator is still told;
+- a plan's next step: the interruption that comes with Stop keeps automatic workers from starting (`plan_stopped`,
+  `blocks_admission`) until the next turn starts, as after Interrupt;
+- the goal loop pauses on a turn failed as `interrupted` (`tour interrompu`), as after any stopped turn;
+- a request waiting for its quota is cancelled, and a refusal of the stopped turn parks nothing, as after Interrupt;
+- the quota relay (`quota.fallback`) never answers a turn ended as `interrupted`, whatever refusal it carries
+  (`relay::refused_turn`). Such a turn can carry the previous turn's refusal: an engine forgets it only when a turn
+  starts, and a turn stopped in line for its place never started. On `hotfix/QoL` the same happened with
+  `harness_interrupt` on a turn in line (it ends as `Queued`, `reason: interrupted`), and the relay could start another
+  inference;
+- background commands, of this turn or an earlier one, keep running: they read the stop for good only; with job wakes
+  on, their end can start a turn by itself (known limit below).
 
 **The tool call in progress.** An interruption answers it: the cell ends, and its result, `status: interrupted`, reaches
 the model. A stop does not answer it: running the interrupted cell again is what a stop must prevent. Claude Code and an
@@ -415,12 +538,29 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
   reuses it after a `turn/start` whose answer timed out. Closing or retiring its server kills only its direct child:
   behind the npm launcher, the native server can outlive it.
 - "Plan Stop" (`stop_turn("le plan a été arrêté")`) leaves a permanent stop on a session it does not close: the next
-  message fails at once, and resume refuses the session still open.
-- A revoked system, and a stop met while a mail-enabled `wait` takes its place back, leave the turn through an error
-  path that makes no checkpoint. The revocation's `turn.failed` also has no `reason`.
+  message fails at once, and resume refuses the session still open. Unchanged by `harness_stop`, which does not use that
+  stop (`a_stop_for_good_outlives_the_admitted_turn`).
+- `harness_stop`, besides the limits of its interruption above (read in the code, not tested unless named):
+  - before the provider accepted the prompt nothing changes: an engine mute before its first frame ends at its next
+    frame or its own timeout;
+  - a Stop raised after a message was accepted but before the session's thread admits it finds no turn: that turn then
+    runs. The window is usually milliseconds; it is longer while the thread finishes something between two turns (a
+    goal check, a plan's reconciliation, the collection of background commands). The stop of a running turn never
+    reaches a message queued behind it;
+  - a turn stopped while its engine was started again or its model set does not cut that wait;
+  - the direct OpenRouter engine does not watch the stop in its wait: it ends at its next step; on native OpenCode,
+    Stop is the interruption, unchanged (above);
+  - background commands are not cancelled; with job wakes on (`jobs`, `wake`), their end can start a turn by itself
+    after the user pressed Stop, as after an interruption;
+  - the reviewer and the compaction summary are cut by it no more than by any stop (below).
+- A revoked system, and a stop for good met while a mail-enabled `wait` takes its place back, leave the turn through
+  an error path that makes no checkpoint (a user's Stop is not read there: it goes on as an interruption). The revocation's `turn.failed` also has no `reason`.
 - A stop seen in the engine's wait reads nothing more: a usage frame already queued behind the last one read is lost
   with the engine, as for a stop seen between two steps. The usage is then settled as that path does: when the engine
   has no complete measurement, the turn is recorded as unmeasured and the shared budget stays marked incomplete.
+  With the shared budget on (`orchestration.pool`) and a token or cost ceiling set, an incomplete budget refuses the
+  next turns of the coordinator and its workers before any inference, after a reopening too: for such a task "the
+  next message runs" after a user's Stop only if the stopped turn's usage was complete, as after any stop there.
 - The reviewer and the compaction summary are not cut by a stop while their engine waits: as before, they only see
   the interruption that comes with it (`agents_stop`), between their steps.
 - Native OpenCode reopened while its previous remote turn could not be settled takes that turn for stopped, and the
@@ -479,7 +619,32 @@ Tests (fakes with a lifetime of their own, 20 to 30 s, so a missed stop fails in
 - `plans::a_stop_of_the_turn_ends_wait_at_once`, `mail::mail_accepted_before_a_stop_is_delivered_once_and_not_replayed`;
 - in the engines: `a_stop_reaches_a_silent_agent_and_the_next_message_runs_on_a_new_one`,
   `a_stop_reaches_a_silent_codex_turn_and_a_confirmed_thread_takes_the_next_message`;
-- nothing in the host: the delete is left as it was.
+- nothing in the host for the delete, left as it was;
+- the user's Stop: in `tests/end_to_end/stop.rs`, `a_user_stop_ends_the_turn_and_the_same_task_runs_the_next_one`
+  (a silent engine, within the bound above, checkpoint, `turn.failed` as `interrupted` with the user's reason, a second
+  Stop harmless, the same task's next turn to its end), `a_user_stop_between_two_turns_does_not_reach_the_next_one`,
+  `a_stop_for_good_outlives_the_admitted_turn` and `a_user_stop_during_a_cell_ends_the_turn_without_its_result` (and
+  an interruption alone giving it); in the engines, with the same task never closed,
+  `after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session` (fake Claude Code `started_hang`),
+  `..._on_a_new_agent` (fake ACP agent) and `..._in_the_kept_thread` (fake Codex `hang_once`); in the host,
+  through `codeharnessd` and the scripted Codex (`tests/codeharnessd.rs`),
+  `harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message` (`server_methods` lists it; ended within
+  3 s of the Stop; a second Stop and a Stop with no turn harmless; the next two messages run to their end in the same
+  thread, the message sent at once after an idle Stop gets its cell's whole result),
+  `harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_turn_go_on` (the fake app-server in its
+  strict mode: one id per turn and request, the withheld call dropped by `turn/interrupt`, no turn accepted while a
+  request waits) and `after_harness_stop_with_runtime_context_the_next_message_rebuilds_its_context`. The host's
+  restart of Claude Code or an ACP agent after the Stop is the existing one (`engine_restart/tests.rs`), not run again
+  with `harness_stop`;
+- the reviews of `harness_stop`: `a_user_stop_leaves_a_background_command_of_an_earlier_turn_running` and
+  `a_user_stop_during_a_cell_keeps_the_kernel_and_its_state` (a cell that unwinds for a second after its SIGINT: the
+  next turn's cell runs in the same process and reads a variable of turn 1; one `kernel.started`; the stopped cell's
+  result not given) in `tests/end_to_end/stop.rs`; `fallback::relay_tests::a_stopped_turn_is_never_relayed`,
+  `quota_wait::tests::a_stopped_turn_is_never_parked`,
+  `session::tests::a_user_stop_raises_no_turn_stop_on_native_opencode` (the decision only; the native OpenCode fakes
+  need the real `opencode` program, and no native turn was stopped through `harness_stop`: read in the code). The
+  `codeharnessd` cell test also checks that no reply ever reached the withheld call, and the `runtime.context` one that
+  the next prompt went to a new thread (the fake gives each thread its own id).
 
 The SDK bridge path of Claude Code was not run (bridge not built here), and no real engine was stopped.
 

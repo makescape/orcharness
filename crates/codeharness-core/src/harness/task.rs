@@ -149,14 +149,73 @@ impl Start {
 
 /// What a host asks of a task's running turn from another thread, beside the cell it
 /// interrupts ([`Task::interrupter`]) and the sub-agents it stops ([`Task::agents_stop`]).
-/// An interruption is forgotten when the next turn starts; a stop is for good.
+/// An interruption is forgotten when the next turn starts; a stop is for good; a stop of
+/// the admitted turn ([`TurnControl::stop_admitted`]) holds for that turn alone.
 #[derive(Clone, Default)]
 pub struct TurnControl {
     interrupted: Arc<AtomicBool>,
     stop: Arc<std::sync::Mutex<Option<String>>>,
+    admitted: Arc<std::sync::Mutex<Admitted>>,
+}
+
+/// The turn a host admitted and runs now ([`TurnControl::admit`]), and a stop raised for it.
+#[derive(Default)]
+struct Admitted {
+    /// Counts the admissions: a guard closes only the admission it opened.
+    id: u64,
+    open: bool,
+    stop: Option<String>,
+}
+
+/// Held by the host for as long as the turn it admitted runs: dropped, the turn's own
+/// stop ([`TurnControl::stop_admitted`]) is forgotten and a later stop finds no turn.
+pub struct AdmittedTurn {
+    control: TurnControl,
+    id: u64,
+}
+
+impl Drop for AdmittedTurn {
+    fn drop(&mut self) {
+        let mut admitted = self.control.admitted();
+        if admitted.id == self.id {
+            admitted.open = false;
+            admitted.stop = None;
+        }
+    }
 }
 
 impl TurnControl {
+    /// The host admitted a turn, from before its preparation (an engine started again, a
+    /// model set) to its end: a stop of this turn alone is accepted until the guard drops.
+    pub fn admit(&self) -> AdmittedTurn {
+        let mut admitted = self.admitted();
+        admitted.id += 1;
+        admitted.open = true;
+        admitted.stop = None;
+        AdmittedTurn {
+            control: self.clone(),
+            id: admitted.id,
+        }
+    }
+
+    /// Ends the admitted turn as [`Self::stop`] does, for that turn alone: the session stays
+    /// usable and the next turn runs. With no turn admitted, nothing is kept and `false` is
+    /// returned. The first reason holds; a second stop of the same turn changes nothing.
+    pub fn stop_admitted(&self, reason: &str) -> bool {
+        let mut admitted = self.admitted();
+        if !admitted.open {
+            return false;
+        }
+        if admitted.stop.is_none() {
+            admitted.stop = Some(reason.to_owned());
+        }
+        true
+    }
+
+    fn admitted(&self) -> std::sync::MutexGuard<'_, Admitted> {
+        self.admitted.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// The user interrupted the task. Its turn goes on (the engine decides what comes
     /// next), but its workers were stopped with it: for the rest of this turn no worker
     /// starts, and a `wait` answers at once that the user interrupted.
@@ -185,15 +244,30 @@ impl TurnControl {
         self.interrupted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Why the turn must end now, if it was asked to.
+    /// The stop for good ([`Self::stop`]), as before the admitted turn's stop existed.
+    /// Everything outside the turn loop reads this one (host calls of a cell, sub-agents,
+    /// `wait`, the line for an engine's place, web, mail, plans, background commands, the
+    /// kernel's cancellation): a user's Stop never raises it, so they behave under it
+    /// exactly as under the interruption that comes with it.
     pub(super) fn stopped(&self) -> Option<String> {
         self.stop.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Why the turn must end now, if it was asked to: the stop for good first, then the
+    /// admitted turn's own ([`Self::stop_admitted`]). Read by the turn loop and by the
+    /// engine's receive loop ([`Self::stop_probe`]) only: the turn then ends by the
+    /// stopped path, with its checkpoint, and nothing else is told of a user's stop.
+    pub(super) fn turn_stopped(&self) -> Option<String> {
+        self.stopped().or_else(|| {
+            let admitted = self.admitted();
+            admitted.stop.clone().filter(|_| admitted.open)
+        })
     }
 
     /// The stop as an engine watches it ([`crate::engine::Engine::watch_stop`]).
     pub fn stop_probe(&self) -> crate::engine::StopProbe {
         let control = self.clone();
-        crate::engine::StopProbe::new(move || control.stopped())
+        crate::engine::StopProbe::new(move || control.turn_stopped())
     }
 
     /// A new turn starts: an interruption of the last one does not count. A stop does.

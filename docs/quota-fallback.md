@@ -112,7 +112,9 @@ a thread of the daemon (`relay::spawn`, next to the schedules) looks at it withi
 every 5 s:
 
 - Only the task's last `turn.failed`, with a `quota` refusal and no `turn.started` since, is answered. A spending
-  limit is never relayed: a billed account needs the user's word.
+  limit is never relayed: a billed account needs the user's word. Since 29/11/2026 a turn ended by a stop or an
+  interruption (`reason: interrupted`, the user's Stop included) is never answered, whatever refusal it carries; nor
+  is it parked by `quota.wait` (`quota_wait::refused`).
 - Durable intent: the task is written to `<data>/quota-relays.json` (`{version: 1, relays: {task: {failedSeq,
   dueMs}}}`) before anything is done, and removed once it went on. A file that does not read stops the relay and is
   kept as it is. A restart replays the file; an entry whose task took a turn since is dropped, so a relay done before
@@ -190,7 +192,8 @@ same origin and count. Beyond either cap: `gave_up`, and the task stays failed.
 
 **What ends a wait.**
 
-- The user's interruption (`harness_interrupt`): `cancelled`, the status line says `Attente du quota annulée`.
+- The user's interruption (`harness_interrupt`), or Stop (`harness_stop`, which raises the interruption too): `cancelled`,
+  the status line says `Attente du quota annulée`.
 - Any admitted turn, a message sent by the user or queued durably, a mail or a goal's turn: `replaced`. The admission
   takes the wait away before the turn is queued, so a wake can never send a replaced request.
 - An interruption while the woken turn runs: that turn is interrupted as usual, and if it is refused again it does not

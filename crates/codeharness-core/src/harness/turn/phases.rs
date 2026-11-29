@@ -99,7 +99,7 @@ impl Harness {
             true,
         )?;
         self.check_task_system(task)?;
-        if let Some(reason) = task.turn_control.stopped() {
+        if let Some(reason) = task.turn_control.turn_stopped() {
             return Err(HarnessError::Stopped(reason));
         }
         Ok(permission_result(id, decision, denied))

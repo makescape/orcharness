@@ -1230,3 +1230,63 @@ fn a_codex_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
     assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
     assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
 }
+
+/// The user's Stop (`harness_stop`, a stop of the admitted turn alone) on a silent Codex turn:
+/// `turn/interrupt`, the thread kept, and the same task, never closed, runs the next message
+/// on the same engine and thread.
+#[test]
+fn after_a_user_stop_the_same_task_runs_the_next_message_in_the_kept_thread() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "hang_once"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(&fake, 64);
+    let mut task = harness
+        .create_task(&repo, "codex-user-stop", "HEAD")
+        .unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+        })
+    };
+    let started = std::time::Instant::now();
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(300 + 1000 + 1500),
+        "stop seen after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(&error, codeharness_core::HarnessError::Stopped(r) if r == "arrêté par l’utilisateur"),
+        "{error}"
+    );
+    drop(admitted);
+    assert_eq!(sent(&fake, "turn/interrupt")[0]["params"]["turnId"], "U1");
+    assert_eq!(codeharness_core::engine::Engine::exited(&mut engine), None);
+
+    let _admitted = control.admit();
+    let summary = harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap();
+    assert_eq!((summary.turn, summary.executed), (2, 1));
+    assert_eq!(sent(&fake, "thread/start").len(), 1);
+    assert_eq!(sent(&fake, "turn/start").len(), 2);
+    harness.close_task(task).unwrap();
+}

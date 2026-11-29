@@ -2256,3 +2256,68 @@ fn after_the_continuations_are_spent_the_next_message_runs_on_a_new_session() {
         .unwrap();
     assert_eq!(summary.executed, 1);
 }
+
+/// The user's Stop (`harness_stop`, a stop of the admitted turn alone) once the model started
+/// answering: Claude Code is interrupted then stopped as a cap, as for any stop, and the same
+/// task, never closed, runs the next message on a new session, as the host's restart of an
+/// engine stopped as a cap does (`LiveEngine::ready`).
+#[test]
+fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "started_hang"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-user-stop", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+            std::time::Instant::now()
+        })
+    };
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(after < Duration::from_millis(2500), "{after:?}");
+    assert!(
+        matches!(&error, codeharness_core::HarnessError::Stopped(r) if r == "arrêté par l’utilisateur"),
+        "{error}"
+    );
+    drop(admitted);
+    assert!(fake.received("interrupt"));
+    let exit = engine.exited().expect("Claude Code stopped");
+    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
+    assert_eq!(
+        last_payload(&harness, "claude-user-stop", "turn.failed")["reason"],
+        "interrupted"
+    );
+
+    std::env::set_var("FAKE_TURN", "tools");
+    let mut config = fake.config.clone();
+    config.extra_instructions = Some(harness.engine_restart_recap("claude-user-stop").unwrap());
+    let mut restarted = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
+    restarted.set_cwd(task.worktree.path.clone());
+    let _admitted = control.admit();
+    let summary = harness
+        .run_turn(&mut task, "Continue", &mut restarted)
+        .unwrap();
+    assert_eq!(summary.messages, ["1 appels faits."]);
+    harness.close_task(task).unwrap();
+}

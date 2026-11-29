@@ -88,13 +88,18 @@ pub(crate) fn record(harness: &Harness, task_id: &str, payload: Value) {
 }
 
 /// The `turn.failed` of turn `turn`, when it is the task's last turn event, with its
-/// refusal.
+/// refusal. A turn ended by a stop or an interruption (`reason: interrupted`, the user's
+/// Stop included) is never one: it may carry an earlier turn's refusal, and nothing waits
+/// for it, as the relay does not answer it.
 pub fn refused(events: &[Event], turn: u32) -> Option<(i64, Refusal)> {
     let last = events
         .iter()
         .rposition(|e| e.kind == "turn.started" || e.kind == "turn.failed")?;
     let event = &events[last];
     if event.kind != "turn.failed" || event.turn != Some(turn) {
+        return None;
+    }
+    if event.payload["reason"] == "interrupted" {
         return None;
     }
     Some((event.seq, Refusal::from_payload(&event.payload["refusal"])?))

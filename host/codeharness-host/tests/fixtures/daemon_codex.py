@@ -25,6 +25,9 @@ agent = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(agent)
 original_turn = agent.run_turn
 scenario = os.environ.get("FAKE_TURN")
+if scenario == "hold_once":
+    # Distinct ids per turn, and no turn accepted while an earlier request still waits.
+    os.environ["FAKE_STRICT"] = "1"
 
 
 def refuse_for_quota(thread, turn):
@@ -56,14 +59,22 @@ def refuse_for_quota(thread, turn):
     return True
 
 
+held = []
+
+
 def run_turn(thread, turn, prompt):
     if scenario == "quota" and refuse_for_quota(thread, turn):
+        return
+    if scenario == "hang_once":
+        # The scripted app-server's own: the first turn says nothing until interrupted.
+        original_turn(thread, turn, prompt)
         return
     if scenario == "wait":
         while not Path(os.environ["FAKE_RELEASE"]).exists():
             time.sleep(0.025)
         code = "print('Libéré.')"
-    elif scenario == "hold":
+    elif scenario == "hold" or (scenario == "hold_once" and not held):
+        held.append(turn)
         code = "import os, time\nfrom pathlib import Path\nPath('kernel.pid').write_text(str(os.getpid()))\ntime.sleep(300)"
     else:
         code = "codeharness.write_file('hello.txt', 'bonjour\\n')\nprint(42)"
