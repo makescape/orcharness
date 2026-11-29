@@ -65,7 +65,11 @@ fn install(package: &Path, dir: &Path) -> (PathBuf, Value) {
     let root = dir.join("package");
     std::fs::create_dir_all(&root).unwrap();
     if package.is_dir() {
-        for path in ["harness.json", "bin/codeharnessd", BRIDGE] {
+        // The manifest, then every file it lists: what the archive holds, no more.
+        let listed: Value =
+            serde_json::from_slice(&std::fs::read(package.join("harness.json")).unwrap()).unwrap();
+        let listed = listed["files"].as_object().expect("harness.json: files");
+        for path in std::iter::once("harness.json").chain(listed.keys().map(String::as_str)) {
             let to = root.join(path);
             std::fs::create_dir_all(to.parent().unwrap()).unwrap();
             std::fs::copy(package.join(path), &to)

@@ -162,7 +162,9 @@ class InterruptProtocol(unittest.TestCase):
         child = kernel.exec(
             'import subprocess, sys\n'
             'subprocess.run([sys.executable, "-I", "-c", "import os, signal, time; '
-            'os.kill(os.getpid(), signal.SIGTERM); time.sleep(5)"]).returncode')
+            # Its own disposition first: a runner that ignores SIGTERM hands that down too.
+            'signal.signal(signal.SIGTERM, signal.SIG_DFL); '
+            'os.kill(os.getpid(), signal.SIGTERM); time.sleep(1)"]).returncode')
         self.assertEqual(child['value'], str(-signal.SIGTERM), child)
 
     def test_default_at_launch_still_wakes_sleep(self):
