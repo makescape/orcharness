@@ -79,7 +79,9 @@ followed. The rest of a `.git` directory stays writable, so a cell commits in pl
   the running kernel until the next launch, which binds it in turn. An entry absent at launch (a `commondir`, or a
   `.git` in a folder that had none) can be created.
 - **Windows**: nothing. An AppContainer's rule on a protected path also denies deleting the children of its folder,
-  here `.git`, where git renames and removes its lock files, so no commit could run under it.
+  here `.git`, where git renames and removes its lock files, so no commit could run under it. An unverified version, written
+  without a Windows machine and never run, exists behind the experimental flag `sandbox.windows_guard`, off by default
+  ([Windows](docs/agents/windows.md)).
 
 Not covered anywhere: a `.git`, or a setting, that is a link (git reads what it leads to, which keeps its own rules);
 a `commondir` or `core.hooksPath` that already pointed into a writable place before the cell ran; nested repositories

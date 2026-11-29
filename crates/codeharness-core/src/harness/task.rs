@@ -1050,6 +1050,8 @@ impl Harness {
             readable_roots,
             write_denied: self.config.policy.write_protected(&worktree.path),
             git_protected: self.config.policy.protects_git(),
+            // Off by default: written without a Windows machine, never run there (windows.md).
+            windows_guard: self.config.flags.on(Flag::SandboxWindowsGuard),
             tool_dirs: self.config.toolchains.clone(),
             sandboxed: mode.sandboxed(),
             read_only: mode.read_only(),

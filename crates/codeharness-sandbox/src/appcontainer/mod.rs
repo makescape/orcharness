@@ -16,7 +16,9 @@ mod launch;
 mod profile;
 mod usage;
 
-pub(crate) use launch::{available, command, set_home, unconfined_command, use_self_as_launcher};
+pub(crate) use launch::{
+    available, command, launcher_path, set_home, unconfined_command, use_self_as_launcher,
+};
 pub use launch::{launch, LAUNCH_FLAG};
 pub(crate) use profile::release;
 pub use usage::{limit_job, JobUsage};

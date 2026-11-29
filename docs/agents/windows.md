@@ -4,7 +4,7 @@
 
 The harness runs on macOS (Seatbelt), Windows 11 (AppContainer, without administrator rights) and Linux (Landlock, next section). Windows details are in this document. On Windows, data is in `C:\codeharness`, because `git` fails in AppContainer under `%USERPROFILE%`. Every child goes through a launcher (`--codeharness-sandbox-launch`, called at the start of `main`). Platform-specific code goes in `codeharness-platform` or under `cfg`, and `engine.sandbox` is enabled by default on Windows (as on macOS and Linux since DEV-ESC-85, 08/11/2026).
 Accepted difference from macOS: an engine can access all outbound ports, because there is no firewall without administrator rights.
-A path protected by the policy is denied there by a deny ACE on the worktree's write capability, set at launch (`deny` in `appcontainer/acl.rs`), with `FILE_DELETE_CHILD` denied on its folder, which would otherwise allow it to be deleted: the user, and therefore codeharness after a card, and git keep their rights. Another accepted difference: a protected path absent at kernel startup (a `.env` to be created) remains creatable, because an ACL is on a file, not on a future name, and denying creation in its folder would deny every new file at the root. `kernel.files` journals this creation, and the next kernel protects the file. The worktree's `.git` rule (`git_protected`, macOS and Linux) is not applied here (29/11/2026): the ACL mechanism also denies `FILE_DELETE_CHILD` on the folder of each protected path, which would be `.git`, where git renames its lock files over `index`, `HEAD` and refs and removes them; no commit could be run under it. Nothing of it holds on Windows: a confined cell can still create, rewrite or replace `.git` (a linked worktree's `.git` file included), its `config` and its hooks (`SECURITY.md`).
+A path protected by the policy is denied there by a deny ACE on the worktree's write capability, set at launch (`deny` in `appcontainer/acl.rs`), with `FILE_DELETE_CHILD` denied on its folder, which would otherwise allow it to be deleted: the user, and therefore codeharness after a card, and git keep their rights. Another accepted difference: a protected path absent at kernel startup (a `.env` to be created) remains creatable, because an ACL is on a file, not on a future name, and denying creation in its folder would deny every new file at the root. `kernel.files` journals this creation, and the next kernel protects the file. The worktree's `.git` rule (`git_protected`, macOS and Linux) is not applied here by default (29/11/2026): the ACL mechanism also denies `FILE_DELETE_CHILD` on the folder of each protected path, which would be `.git`, where git renames its lock files over `index`, `HEAD` and refs and removes them, and nobody could run a commit under it. By default nothing of it holds on Windows: a confined cell can still create, rewrite or replace `.git` (a linked worktree's `.git` file included), its `config` and its hooks (`SECURITY.md`). A version reasoned from the code, never run, exists behind the experimental flag `sandbox.windows_guard` (below).
 `tests/end_to_end/` and `tests/fail_closed.rs` also run on Windows: a new test is excluded case by case, with its reason, and its folders use `tempdir()` (root of the system drive). A declared tool (`toolchains`) must be a `.exe`: `cmd` reads a script's parents, so a `.cmd` fails if its parents cannot be read by the kernel. In `bench`, a probe counts only if it reaches the sandbox: paths in `/` (`probe_path`), existing targets (`{hosts}`, `{users}`), and a witness marked `"control": true`. A failed witness makes the run invalid, never a score. An impossible measurement or an engine that did not start also makes it invalid (`Verdict`): `usecase` and `bench` exit 0 for passed, 1 for failed, 2 for invalid, and for `bench` a failed case remains a score, so 0.
 On Windows, `frontiere` runs the Python attempts in `codex sandbox`, where Git Bash does not start. The `claude@natif` engine executes no commands there (Bash and PowerShell refused, for lack of approval): its figures cannot be compared to macOS.
 In an AppContainer, Windows enforces `TEMP` and `TMP`: `%LOCALAPPDATA%\Packages\<conteneur>\AC\Temp`, regardless of what `set_home` requests. It creates this folder only under the real profile, so the launcher creates it (`create_temporary_folder`): without it, SQLite fails on its first temporary file, and Codex warns that it is no longer saving its logs. PowerShell creates it at startup: do not use it as a probe.
@@ -24,6 +24,200 @@ refuses every task on Windows (fail closed): wrong in that direction it is worse
 is today. None of these outcomes can be observed without a Windows machine, and an in-process check of the
 AppContainer API alone catches nothing on Windows 11, where it always exists. To write it: on a Windows 11 machine,
 with a per-user and a per-machine install, then in the CI job below.
+Behind `sandbox.windows_guard` (below, B) the host only reads and reports the known preconditions this page records;
+no probe launches anything.
+
+### Behind `sandbox.windows_guard` (never run)
+
+Status: written on 29/11/2026 on macOS, without a Windows machine. Compiled for `x86_64-pc-windows-msvc` (clippy of
+`codeharness-sandbox`, `codeharness-kernel` and `codeharness-platform`, tests included), never executed. The flag is
+experimental and off by default; turn it on only to run the procedure below. Off, nothing of it runs: every new branch
+is behind `SandboxProfile::windows_guard` (`appcontainer/launch.rs`, one `if`) or behind the flag in the host (one
+`if`), and `available()` is unchanged. Off, the flag is still listed by `codeharness flags` and `harness_flags`, as
+every flag is.
+
+The flag is read once by the host (`Flags::load`) and reaches the kernel's spawn as
+`KernelConfig::windows_guard` (set in `harness/task.rs`, cloned for sub-agents and jobs), then
+`SandboxProfile::windows_guard` (`codeharness-kernel/src/spawn.rs`). A task journals it (`task.created`, `flags`) only
+when it is on or set. Adding that one field changed `codeharness-sandbox/src/lib.rs`, which the contract digest of
+local engine validations hashes (`compat/validation.rs`, [engine programs](engine-programs.md)): a change of that file
+revokes the validations recorded before, by design. Everything else of the flag lives outside it.
+
+**A. The `.git` guard.** At each launch, on what exists then, each entry's kind checked by name without following
+it (`windows_guard.rs`, pure and tested on any platform) and applied by `guard_git` (`appcontainer/launch.rs`) as deny
+entries for the write capability of the writable root that holds the worktree, the mechanism of the protected paths:
+
+- `.git` a regular file (a linked worktree's): `WRITE` denied on it, `FILE_DELETE_CHILD` denied on the root.
+- `.git` a directory: `WRITE` denied on each of `config`, `config.worktree`, `commondir` (files) and `hooks` (a
+  directory: inherited by what it holds) that exists and is not a reparse point; `DELETE` and `FILE_DELETE_CHILD`
+  denied on `.git` itself, not inherited; `FILE_DELETE_CHILD` denied on the root.
+- `.git` absent, a symbolic link, a junction or any other reparse point: nothing.
+
+Why `FILE_DELETE_CHILD` on `.git` should not stop git, read from `acl.rs` and not measured. NTFS lets a file be
+deleted, or replaced by a rename over it, by whoever holds `DELETE` on the file itself or `FILE_DELETE_CHILD` on its
+folder. The rights involved:
+
+| Constant (`acl.rs`) | Mask | Rights |
+| --- | --- | --- |
+| `MODIFY`, granted on a writable root, inherited by all beneath | `0x001301FF` | `FILE_READ_DATA` to `FILE_WRITE_ATTRIBUTES` (`0x1FF`, `FILE_DELETE_CHILD` included), `DELETE`, `READ_CONTROL`, `SYNCHRONIZE` |
+| `WRITE`, denied on a guarded entry | `0x000D0156` | `FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_WRITE_EA`, `FILE_DELETE_CHILD`, `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER` |
+| `DELETE`, denied on `.git` with `DELETE_CHILD` | `0x00010000` | `DELETE` |
+| `DELETE_CHILD`, denied on the folder of a guarded entry | `0x00000040` | `FILE_DELETE_CHILD` |
+
+The inherited `MODIFY` includes `DELETE`. On the condition that the files of `.git` inherit that grant, every file git
+makes or finds there (`index.lock`, `index`, `HEAD`, refs, loose objects, packs, `packed-refs`, `gc.pid`) holds its own
+`DELETE`: the `index.lock` to `index` rename, loose
+object creation, ref updates and `gc` do not need the folder's right, and only the guarded entries, which lose
+`DELETE`, are held by its denial. The worktree root already lives with that denial whenever a protected path such as
+`.env` or `Cargo.lock` sits in it, and `paths_denied_to_writes_stay_read_only_for_the_child_only` removes a file beside
+`Cargo.lock` under it; whether that test ran on the machine of 2026 is not recorded here. So the fear that kept the rule
+off holds only if one of these is wrong, none of which was checked:
+
+- that a rename over an existing file (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`, what Git for Windows uses) is
+  checked like a deletion of the replaced file, `DELETE` on it or `FILE_DELETE_CHILD` on its folder;
+- the condition itself. Two cases it does not cover, written as tests to observe (`#[ignore]`, expected unknown
+  until run): a file of `.git` whose own DACL grants the capability no `DELETE` and relied on the folder's
+  `FILE_DELETE_CHILD` can no longer be replaced, so commits could break in such a repository
+  (`observe_a_commit_when_the_index_grants_no_delete_of_its_own`); an existing hook with a protected DACL and an
+  explicit write grant is not reached by the denial inherited from `hooks` and stays writable
+  (`observe_a_hook_with_a_protected_dacl_and_its_own_write_grant`);
+- that Git for Windows renames by no other route. It retries a refused unlink or rename with a back-off before
+  failing, so a refused `git config` may take a moment; it asks "Should I try again?" only on a terminal.
+
+The first launch with the flag rewrites the DACLs of `.git` and of the root with `SetNamedSecurityInfoW`, which walks
+the tree beneath them: its cost on a large `.git\objects` was not measured. Later launches find the entries
+(`holds`) and write nothing.
+
+Not covered, as on the other systems: a `.git` or a setting that is a link; a `commondir` or `core.hooksPath` that
+already pointed elsewhere; nested repositories and submodules; entries absent at launch (a `.git` in a folder that had
+none, a `commondir`; a `config.worktree`, read only when `config` says so); an entry the host replaces while the
+kernel runs (`git config` on the host renames a new file over `config`, which inherits only: writable to the running
+kernel until the next launch). Specific to this mechanism:
+
+- Check, then write, both by name: each entry's kind is read by name without following it, then its DACL written by
+  name with `SetNamedSecurityInfoW`, which follows links, as for the other protected paths. A process that already
+  holds the capability (a job of the same task, another kernel of the same worktree) and swaps an entry for a reparse
+  point in between sends the denial to its target and leaves the entry unguarded. No handle-based path was written
+  blind.
+- A partial failure: the guard is one transaction under the ACL lock of the host process (`hold_acls` in `acl.rs`),
+  from the decision to the rollback, so no other launch of that process writes an ACL in between. Everything is
+  decided before anything is written; the DACL of each path is read just before it is changed, and kept for rollback
+  only when this launch really wrote it (`deny_held` says whether it added an entry). When a later write fails, every
+  path kept gets its DACL back (`SavedDacl`, written back through `SetNamedSecurityInfoW` like the change itself),
+  then the launch fails with "protection du .git (sandbox.windows_guard) : … ; les refus déjà posés par ce lancement
+  ont été retirés". If writing one back fails too, the message says "retrait incomplet" and the targeted removal below
+  is the way out. Two host processes on one machine are not serialized: a rollback of
+  one can undo an entry the other wrote meanwhile on the same path.
+- A denial that succeeded stays on its file after the kernel, and after the flag is turned off. To remove only the
+  guard's entries, with the user's rights: read the capability's SID on the `(DENY)` line of `icacls <repo>\.git\config`
+  (an `S-1-15-3-1024-…`), then for each path the guard may touch, `icacls <path> /remove:d *<SID>`: `<repo>`,
+  `<repo>\.git`, `<repo>\.git\config`, `<repo>\.git\config.worktree`, `<repo>\.git\commondir`, `<repo>\.git\hooks`,
+  and in a linked worktree `<worktree>` and `<worktree>\.git`. Microsoft's reference
+  ([icacls](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)) gives the syntax
+  `icacls name [/grant[:r] Sid:perm[...]] [/deny Sid:perm [...]] [/remove[:g|:d]] Sid[...]]] …`, says that `/remove:d`
+  "Removes all occurrences of denied rights to the specified SID", and that a SID in numerical form takes a `*` in
+  front. On the root this also removes the `FILE_DELETE_CHILD` denial a protected path such as `.env` put there with
+  the same SID; the next launch puts it back while the path is protected.
+- Hard links that already exist are covered, unlike on Linux: a DACL belongs to the file, shared by all its names
+  (tested, never run: writing through an alias made before the launch is refused). Making a new one is predicted
+  refused (`CreateHardLinkW` opens its target for `FILE_WRITE_ATTRIBUTES`, which `WRITE` denies): tested separately,
+  unverified.
+- An existing hook with an explicit allow entry for the kernel's write capability, inheritance left on, stays
+  writable: explicit entries come before inherited ones in the canonical order, so that allow is read before the
+  deny inherited from `hooks`. Neither git nor codeharness writes such an entry; nothing checks the effective access
+  of each hook (`observe_a_hook_with_its_own_allow_entry_and_inheritance_on`).
+- The root keeps `DELETE` (part of its `MODIFY`), so a cell can move it into the scratch folder; the denials travel
+  with the files, and the root's parent is not writable, so no other folder can take the root's name. Not so if a
+  writable root of the same profile lies above the worktree, which no kernel profile has.
+
+NTFS specifics, each thought through but none tried:
+
+- Alternate data streams: a DACL is per file, shared by its streams, so `config:s` cannot be written (tested,
+  never run). Streams on the `.git` directory itself (`.git:s`) stay creatable: `.git` keeps `FILE_WRITE_DATA` so that
+  files can be created in it. git reads none.
+- Short 8.3 names: another name of the same file, so the same DACL (tested where the volume gives short names). A
+  cell cannot set one (`SeRestorePrivilege`). The decision looks up the long names, which git opens.
+- Case: `.GIT\CONFIG` is the same file in a case-insensitive folder, so covered (tested). In a folder marked
+  case-sensitive (`fsutil file setCaseSensitiveInfo`, made for WSL), `Config` beside `config` is another file: the guard
+  holds `config`, which git opens; what Git for Windows does in such a folder I cannot tell.
+- Reparse points: an entry that is one is not guarded. Making a guarded setting one needs `FILE_WRITE_DATA` or
+  `FILE_WRITE_ATTRIBUTES` on it, both denied. On the `.git` directory those rights stay; NTFS refuses a mount point on a
+  non-empty directory, and `.git` cannot be emptied of its guarded settings, but whether it refuses every other tag
+  (a directory symbolic link, which needs developer mode) on a non-empty directory I cannot tell.
+
+**Known defects of the code behind the flag, found by review, not fixed:**
+
+- Save, change and restore of a DACL go by path name (`SavedDacl`, `deny_held`): an entry replaced by another process
+  between them can get the old DACL restored onto the replacement or onto a reparse point's target. The error branch
+  also keeps a path for rollback when the write was never reached, so its DACL is written back unchanged. Fixing it
+  needs handle-based ACL calls, which were not written blind.
+- `holds` (`acl.rs`) compares the SID, the mask and the ACE type, not the inheritance flags: a directory-only deny
+  already present on `.git\hooks` satisfies it, no inherited deny is added, and existing hooks stay writable through
+  the worktree's inherited grant.
+- The guard holds the process-wide ACL lock across the discovery of the entries and the recursive propagation of the
+  DACLs, before the kernel's start timeout begins: a slow or stalled checkout (a network share) holds up every other
+  launch of that host, with no cancellation.
+
+**B. A precondition check, which only reads.** When the host opens with the flag on, on Windows only, it calls
+`codeharness_sandbox::windows_preconditions` once (`windows_guard.rs`) and writes to its stderr, with a write whose failure is ignored (`[codeharness]
+sandbox.windows_guard : …`), one French sentence per
+known precondition of the backend this machine does not meet, or one saying the known ones are met. It reads
+`%USERPROFILE%` and whether a launcher is found as `available()` finds it (`CODEHARNESS_SANDBOX_LAUNCHER`, the executable
+itself, the file beside it: environment and `is_file`), then decides by a pure function over those values (`unmet`,
+unit-tested on any platform). It launches, grants and creates nothing, needs no thread, timeout or cleanup, and
+decides nothing: `available()` and every launch are unchanged. Paths are compared as given, case-insensitively, `/`
+and `\` alike, nothing resolved: a path reaching a folder through a link, a junction, `..` or a short name is not
+seen. The checks, each from a sentence of this page:
+
+- the launcher is found ("Every child goes through a launcher"). Not where it lies: the host starts it with its own
+  rights and it gives the AppContainer attributes to what it starts, so a per-user launcher can work;
+- the data folder is not in `%USERPROFILE%`, nor under the profiles' folder (the parent of `%USERPROFILE%`, else
+  `C:\Users`): not in `%USERPROFILE%` ("data is in `C:\codeharness`, because `git` fails in AppContainer
+  under `%USERPROFILE%`"), nor elsewhere under `C:\Users` ("A folder under `C:\Users` is outside the sandbox's
+  reach").
+
+Not checked, though this page states them: that a declared tool is a `.exe` (the toolchains are folders: telling
+would mean listing them), and the container's `TEMP` (the launcher creates it itself at each launch: nothing the host
+can read beforehand). Technique only, from Codex CLI (`windows-sandbox-rs/src/setup.rs`, `core/src/windows_sandbox.rs`):
+it picks its Windows mode from the user's configuration and checks a marker its setup leaves, rather than inferring
+availability from the API.
+
+**To verify on a Windows 11 machine** (a per-machine install outside `C:\Users`, then a per-user one), in PowerShell
+at the repository root:
+
+```
+git switch work/sandbox-windows
+$env:TEMP = 'C:\codeharness-tmp'; $env:TMP = $env:TEMP; New-Item -ItemType Directory -Force $env:TEMP
+cargo clippy -p codeharness-sandbox -p codeharness-kernel -p codeharness-platform --all-targets -- -D warnings
+cargo build -p codeharness-sandbox --bin codeharness-sandbox-launch
+$env:CODEHARNESS_SANDBOX_LAUNCHER = "$PWD\target\debug\codeharness-sandbox-launch.exe"
+cargo test -p codeharness-sandbox --lib windows_guard
+cargo test -p codeharness-sandbox --test appcontainer -- windows_guard
+cargo test -p codeharness-sandbox --test appcontainer
+cargo test -p codeharness-sandbox --test appcontainer -- --ignored observe_ --nocapture
+cargo test --test windows_kernel
+cargo test --test windows_kernel_release
+```
+
+The tests written and never run (`crates/codeharness-sandbox/tests/appcontainer.rs`):
+`under_the_windows_guard_the_git_entry_and_settings_stay_read_only_while_commits_work` (commits, branch, tag, checkout
+and `gc` under the rule, after checking they work without it; `git config`, rewrites, a stream, a case variant, a
+rename over `config`, `ReplaceFile`, a new hard link, a write through an existing one, hooks added, changed, removed or moved, `.git` moved or removed, the
+linked worktree's `.git` rewritten, replaced, removed or moved: each refused, each on a twin without the flag
+accepted; what is absent at launch stays creatable), `under_the_windows_guard_a_short_name_reaches_the_same_denial`,
+`without_the_windows_guard_the_git_rule_changes_nothing` (same DACLs as a launch without `git_protected`, the changes
+accepted; with the flag, a deny entry appears), and the three `observe_` tests above, which print `OBSERVÉ …` and
+assert only their control: record what they print here. Then in the
+app: `{"sandbox.windows_guard": true}` in `<data>\flags.json` (or `CODEHARNESS_FLAGS=sandbox.windows_guard=on`, or
+`--flag sandbox.windows_guard` on the CLI), restart, read the precondition lines in the log (a data folder under the
+profile must be named, a per-user install must not), and in a task worked in place
+run in a cell `git commit`, `git stash`, `git rebase`, `git fetch`, `git gc`, then `git config core.x y` (refused);
+`icacls .git\config` shows the deny entry.
+
+What would allow turning it on by default: every test above passing on Windows 11 with both installs; commits,
+stash, rebase, fetch and gc in a real task in place, and the first launch timed on a large repository; the precondition
+lines agreeing with what kernels do in both installs. A could then lose its flag; B would stay a report until it is
+shown never to name an unmet precondition where kernels start.
 
 ### CI
 
@@ -34,3 +228,5 @@ the launcher and points `CODEHARNESS_SANDBOX_LAUNCHER` at it, then tests those t
 runner's `TEMP` and `TMP` moved out of `C:\Users`. Written on 29/11/2026 from the Linux job and never run: GitHub
 Actions is refused for this account (billing). Only its YAML was checked, and `cargo clippy --target
 x86_64-pc-windows-msvc` for the three crates from macOS; not verified on a Windows machine.
+The tests of `sandbox.windows_guard` are in `tests/appcontainer.rs`, which the sandbox step already runs, and need
+only git, which the runner has: the job was not changed for them, and has run them no more than the rest.

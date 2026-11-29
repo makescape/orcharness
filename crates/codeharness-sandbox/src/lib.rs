@@ -20,6 +20,8 @@ mod backend;
 mod seatbelt;
 /// Test support of the whole workspace: one place says why a test is skipped.
 pub mod testing;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows_guard;
 
 #[cfg(feature = "host")]
 pub use backend::settle_server_backend;
@@ -29,6 +31,7 @@ pub use backend::{
     LANDLOCK, NONE, SANDBOX_ENV,
 };
 pub use seatbelt::{engine_home_paths, seatbelt_policy};
+pub use windows_guard::windows_preconditions;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -83,6 +86,8 @@ pub struct SandboxProfile {
     /// on a protected path also denies deleting children of the folder, here `.git`,
     /// where git renames and removes its lock files.
     pub git_protected: Vec<PathBuf>,
+    /// Experimental `sandbox.windows_guard`, off: see `windows_guard.rs`.
+    pub windows_guard: bool,
     /// Readable only, even if located under a denied root (the kernel script).
     pub readable: Vec<PathBuf>,
     /// Never readable (the user's home: keys, tokens, shell history).
@@ -142,6 +147,7 @@ impl EngineSandbox {
             writable_siblings: Vec::new(),
             write_denied: Vec::new(),
             git_protected: Vec::new(),
+            windows_guard: false,
             readable,
             denied: default_denied_roots(),
             services: Services::Engine,

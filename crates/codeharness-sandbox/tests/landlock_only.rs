@@ -78,6 +78,7 @@ fn profile(tree: &Tree) -> SandboxProfile {
         writable_siblings: Vec::new(),
         write_denied: Vec::new(),
         git_protected: Vec::new(),
+        windows_guard: false,
         readable: vec![tree.task.clone()],
         denied: default_denied_roots(),
         services: Services::None,

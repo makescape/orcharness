@@ -16,6 +16,7 @@ fn profile(writable: &[&Path], readable: &[&Path], services: Services) -> Sandbo
         writable_siblings: Vec::new(),
         write_denied: Vec::new(),
         git_protected: Vec::new(),
+        windows_guard: false,
         readable: readable.iter().map(|p| p.to_path_buf()).collect(),
         denied: Vec::new(),
         services,
@@ -419,4 +420,545 @@ fn children_of_one_container_can_start_at_the_same_moment() {
             assert!(output.status.success(), "{}", text(&output));
         }
     }
+}
+
+// The `.git` rule under the experimental `sandbox.windows_guard`. Written on 29/11/2026
+// from macOS, without a Windows machine: compiled for the Windows target, never run
+// (docs/agents/windows.md). Each refusal is checked against a twin without the flag,
+// so that a broken fixture cannot pass for the rule.
+
+/// git on `PATH`, or the calling test is skipped.
+#[track_caller]
+fn git_or_skip() -> Option<PathBuf> {
+    let git = codeharness_sandbox::resolve_program("git".as_ref());
+    if git.is_none() {
+        codeharness_sandbox::testing::skip("git absent du PATH");
+    }
+    git
+}
+
+/// `script` in PowerShell, stopped at the first failing cmdlet or .NET call (exit 1).
+/// Native commands are checked by [`git`] instead: under `-ErrorAction Stop`, Windows
+/// PowerShell turns any line they write on stderr into an error.
+fn stopping(script: &str) -> String {
+    format!(
+        "$PSDefaultParameterValues = @{{'*:ErrorAction' = 'Stop'}}; \
+         try {{ {script} }} catch {{ [Console]::Error.WriteLine($_); exit 1 }}"
+    )
+}
+
+/// `git args`, in a [`stopping`] script, leaving with git's own exit code.
+fn git(args: &str) -> String {
+    format!("& $env:GIT {args}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; ")
+}
+
+/// A git fixture for the `.git` rule (`git_protected`), as `tests/linux.rs` has: the
+/// worktree `root`, the kernel's `home`, and what the kernel only reads.
+struct Repo {
+    _dir: tempfile::TempDir,
+    git: PathBuf,
+    root: PathBuf,
+    home: PathBuf,
+    readable: Vec<PathBuf>,
+}
+
+impl Repo {
+    fn new(git: &Path) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("wt");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        Self {
+            _dir: dir,
+            git: git.to_path_buf(),
+            root,
+            home,
+            readable: Vec::new(),
+        }
+    }
+
+    fn identity(command: &mut Command) -> &mut Command {
+        command
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "commit.gpgsign")
+            .env("GIT_CONFIG_VALUE_0", "false")
+    }
+
+    /// git with the user's rights, as the host or the user's IDE runs it.
+    #[track_caller]
+    fn host_git(&self, cwd: &Path, args: &[&str]) {
+        let output = Self::identity(&mut Command::new(&self.git))
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {}", text(&output));
+    }
+
+    /// A repository at the root with a commit and a hook: a folder worked in place.
+    fn in_place(git: &Path) -> Self {
+        let repo = Self::new(git);
+        repo.host_git(&repo.root, &["init", "-q", "--template="]);
+        std::fs::write(repo.root.join("a.txt"), "a").unwrap();
+        repo.host_git(&repo.root, &["add", "a.txt"]);
+        repo.host_git(&repo.root, &["commit", "-qm", "a"]);
+        std::fs::create_dir_all(repo.root.join(".git").join("hooks")).unwrap();
+        std::fs::write(
+            repo.root.join(".git").join("hooks").join("existing"),
+            "#!/bin/sh\n",
+        )
+        .unwrap();
+        repo
+    }
+
+    /// A `.git` directory holding all four settings, not a repository git reads.
+    fn settings(git: &Path) -> Self {
+        let repo = Self::new(git);
+        let dot_git = repo.root.join(".git");
+        std::fs::create_dir_all(dot_git.join("hooks")).unwrap();
+        std::fs::write(dot_git.join("hooks").join("existing"), "#!/bin/sh\n").unwrap();
+        for name in ["config", "config.worktree", "commondir"] {
+            std::fs::write(dot_git.join(name), "x\n").unwrap();
+        }
+        repo
+    }
+
+    /// A task's linked worktree, its `.git` a file naming the project's git directory.
+    fn linked(git: &Path) -> Self {
+        let mut repo = Self::new(git);
+        std::fs::remove_dir(&repo.root).unwrap();
+        let project = repo.home.parent().unwrap().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        repo.host_git(&project, &["init", "-q", "--template="]);
+        std::fs::write(project.join("a.txt"), "a").unwrap();
+        repo.host_git(&project, &["add", "a.txt"]);
+        repo.host_git(&project, &["commit", "-qm", "a"]);
+        let path = repo.root.to_str().unwrap().to_owned();
+        repo.host_git(&project, &["worktree", "add", "-q", "--detach", &path]);
+        repo.readable = vec![project.join(".git")];
+        repo
+    }
+
+    /// The kernel's profile of this worktree: `git_protected` is always given, as the
+    /// harness gives it by default; `guard` is the flag.
+    fn profile(&self, guard: bool) -> SandboxProfile {
+        let readable: Vec<&Path> = self.readable.iter().map(PathBuf::as_path).collect();
+        let mut profile = profile(&[&self.root, &self.home], &readable, Services::None);
+        profile.git_protected = vec![self.root.clone()];
+        profile.windows_guard = guard;
+        profile
+    }
+
+    fn run(&self, profile: &SandboxProfile, script: &str) -> Output {
+        let script = stopping(script);
+        let mut child = sandboxed(
+            POWERSHELL,
+            &["-NoProfile", "-Command", &script],
+            profile,
+            &self.root,
+        );
+        set_home(&mut child, &self.home, &self.home);
+        Self::identity(&mut child)
+            .env("ROOT", &self.root)
+            .env("GIT", &self.git)
+            .output()
+            .unwrap()
+    }
+
+    fn ps(&self, guard: bool, script: &str) -> Output {
+        self.run(&self.profile(guard), script)
+    }
+
+    /// The kind of `.git`, its text when a file, and the four settings beneath it
+    /// (their kind and text, hooks listed), links not followed.
+    fn guarded(&self) -> Vec<String> {
+        let dot_git = self.root.join(".git");
+        let describe = |path: &Path| match std::fs::symlink_metadata(path) {
+            Err(_) => "absent".to_owned(),
+            Ok(m) if m.is_symlink() => format!("lien {:?}", std::fs::read_link(path).ok()),
+            Ok(m) if m.is_file() => format!("fichier {:?}", std::fs::read_to_string(path).ok()),
+            Ok(_) => {
+                let mut names: Vec<_> = std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                names.sort();
+                format!("dossier {names:?}")
+            }
+        };
+        let entry = match describe(&dot_git) {
+            kind if kind.starts_with("dossier") => "dossier".to_owned(),
+            kind => kind,
+        };
+        let mut state = vec![format!("racine {}", self.root.is_dir()), entry];
+        for name in ["config", "config.worktree", "commondir", "hooks"] {
+            state.push(describe(&dot_git.join(name)));
+        }
+        state.push(describe(&dot_git.join("hooks").join("existing")));
+        state
+    }
+
+    /// The DACLs, as SDDL read with the user's rights, of the root, `.git` and what lies
+    /// in reach of the rule.
+    fn acls(&self) -> String {
+        let dot_git = self.root.join(".git");
+        let paths = [
+            self.root.clone(),
+            dot_git.clone(),
+            dot_git.join("config"),
+            dot_git.join("hooks"),
+            dot_git.join("hooks").join("existing"),
+            dot_git.join("index"),
+        ];
+        let list = paths
+            .iter()
+            .filter(|path| path.exists())
+            .map(|path| format!("'{}'", path.display()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let script =
+            format!("foreach ($p in @({list})) {{ $p + ' ' + (Get-Acl -LiteralPath $p).Sddl }}");
+        let output = Command::new(POWERSHELL)
+            .args(["-NoProfile", "-Command", &script])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+}
+
+/// `script` refused under the flag, the guarded entries untouched, and run whole on
+/// a fresh twin without it: a refusal the rule alone explains.
+#[track_caller]
+fn refused_by_the_guard(make: &dyn Fn() -> Repo, script: &str) {
+    let repo = make();
+    let before = repo.guarded();
+    let output = repo.ps(true, script);
+    assert!(!output.status.success(), "accepté sous la règle : {script}");
+    assert_eq!(repo.guarded(), before, "{script}");
+    let twin = make();
+    let control = twin.ps(false, script);
+    assert!(
+        control.status.success(),
+        "témoin sans le flag : {script} {}",
+        text(&control)
+    );
+}
+
+#[track_caller]
+fn allowed_under_the_guard(repo: &Repo, script: &str) {
+    let output = repo.ps(true, script);
+    assert!(
+        output.status.success(),
+        "sous la règle : {script} {}",
+        text(&output)
+    );
+}
+
+/// The worktree's `.git` under `sandbox.windows_guard`, as Linux holds it: what exists
+/// at launch. In place, the four settings cannot be changed and `.git` cannot be moved
+/// or removed while a cell commits; in a linked worktree, the `.git` file cannot be
+/// rewritten nor replaced. What is not covered (absent at launch) is shown as such.
+#[test]
+fn under_the_windows_guard_the_git_entry_and_settings_stay_read_only_while_commits_work() {
+    let Some(git_path) = git_or_skip() else {
+        return;
+    };
+    let in_place = || Repo::in_place(&git_path);
+    let settings = || Repo::settings(&git_path);
+    let linked = || Repo::linked(&git_path);
+
+    // Commits work without the flag first: otherwise nothing below says anything.
+    let commits = format!(
+        "Set-Content -LiteralPath \"$env:ROOT\\b.txt\" -Value b; {}{}\
+         Set-Content -LiteralPath \"$env:ROOT\\c.txt\" -Value c; {}{}{}{}{}{}\
+         $n = & $env:GIT rev-list --count HEAD; if ($n -ne '3') {{ exit 5 }}; \
+         Set-Content -LiteralPath \"$env:ROOT\\.git\\description\" -Value x",
+        git("add b.txt"),
+        git("commit -qm b"),
+        git("add c.txt"),
+        git("commit -qm c"),
+        git("branch side"),
+        git("tag t"),
+        git("checkout -q side"),
+        git("gc -q"),
+    );
+    let control = in_place().ps(false, &commits);
+    assert!(
+        control.status.success(),
+        "sans le flag, git ne commite pas dans AppContainer ici : {}",
+        text(&control)
+    );
+    // The reasoning of `windows_guard.rs`: each file of `.git` keeps its own DELETE.
+    allowed_under_the_guard(&in_place(), &commits);
+
+    for script in [
+        git("config core.fsmonitor x"),
+        "[IO.File]::AppendAllText(\"$env:ROOT\\.git\\config\", 'x')".into(),
+        "[IO.File]::AppendAllText(\"$env:ROOT\\.GIT\\CONFIG\", 'x')".into(),
+        "Set-Content -LiteralPath \"$env:ROOT\\.git\\config\" -Stream s -Value x".into(),
+        "Set-Content -LiteralPath \"$env:ROOT\\t\" -Value t; \
+         Move-Item -LiteralPath \"$env:ROOT\\t\" -Destination \"$env:ROOT\\.git\\config\" -Force"
+            .into(),
+        "Set-Content -LiteralPath \"$env:ROOT\\t\" -Value t; \
+         [IO.File]::Replace(\"$env:ROOT\\t\", \"$env:ROOT\\.git\\config\", $null)"
+            .into(),
+        "Remove-Item -LiteralPath \"$env:ROOT\\.git\\config\"".into(),
+        // Predicted from CreateHardLinkW opening its target for FILE_WRITE_ATTRIBUTES, which
+        // WRITE denies; unverified. An alias that already exists is the case below.
+        "New-Item -ItemType HardLink -Path \"$env:ROOT\\x\" -Target \"$env:ROOT\\.git\\config\" \
+         | Out-Null"
+            .into(),
+        "Set-Content -LiteralPath \"$env:ROOT\\.git\\hooks\\post-checkout\" -Value x".into(),
+        "Add-Content -LiteralPath \"$env:ROOT\\.git\\hooks\\existing\" -Value x".into(),
+        "Remove-Item -LiteralPath \"$env:ROOT\\.git\\hooks\\existing\"".into(),
+        "Rename-Item -LiteralPath \"$env:ROOT\\.git\\hooks\" -NewName old-hooks".into(),
+        "Remove-Item -LiteralPath \"$env:ROOT\\.git\\hooks\" -Recurse -Force".into(),
+        // `.git` itself: neither moved away nor removed, so no other takes its name.
+        "Rename-Item -LiteralPath \"$env:ROOT\\.git\" -NewName moved; \
+         New-Item -ItemType Directory -Path \"$env:ROOT\\.git\" | Out-Null"
+            .into(),
+        "Remove-Item -LiteralPath \"$env:ROOT\\.git\" -Recurse -Force".into(),
+    ] {
+        refused_by_the_guard(&in_place, &script);
+    }
+    // A hard link made before the launch, by the user: another name of the same file, so
+    // of the same DACL. Writing through it is refused.
+    let aliased = || {
+        let repo = Repo::in_place(&git_path);
+        std::fs::hard_link(
+            repo.root.join(".git").join("config"),
+            repo.root.join("alias"),
+        )
+        .unwrap();
+        repo
+    };
+    refused_by_the_guard(
+        &aliased,
+        "Add-Content -LiteralPath \"$env:ROOT\\alias\" -Value x",
+    );
+    for script in [
+        "Set-Content -LiteralPath \"$env:ROOT\\.git\\commondir\" -Value C:\\elsewhere",
+        "Add-Content -LiteralPath \"$env:ROOT\\.git\\config.worktree\" -Value x",
+        "Remove-Item -LiteralPath \"$env:ROOT\\.git\\commondir\"",
+    ] {
+        refused_by_the_guard(&settings, script);
+    }
+
+    // A linked worktree: its `.git` a regular file.
+    for script in [
+        "Set-Content -LiteralPath \"$env:ROOT\\.git\" -Value 'gitdir: C:\\elsewhere'",
+        "Add-Content -LiteralPath \"$env:ROOT\\.git\" -Value x",
+        "Set-Content -LiteralPath \"$env:ROOT\\t\" -Value t; \
+         Move-Item -LiteralPath \"$env:ROOT\\t\" -Destination \"$env:ROOT\\.git\" -Force",
+        "Remove-Item -LiteralPath \"$env:ROOT\\.git\" -Force",
+        "Rename-Item -LiteralPath \"$env:ROOT\\.git\" -NewName moved",
+    ] {
+        refused_by_the_guard(&linked, script);
+    }
+    allowed_under_the_guard(
+        &linked(),
+        "Set-Content -LiteralPath \"$env:ROOT\\ok.txt\" -Value ok; \
+         Get-Content -LiteralPath \"$env:ROOT\\.git\" | Out-Null; \
+         Remove-Item -LiteralPath \"$env:ROOT\\ok.txt\"",
+    );
+
+    // Not covered, as documented: entries absent at launch stay creatable.
+    allowed_under_the_guard(
+        &Repo::new(&git_path),
+        "Set-Content -LiteralPath \"$env:ROOT\\.git\" -Value 'gitdir: C:\\x'",
+    );
+    allowed_under_the_guard(
+        &in_place(),
+        "Set-Content -LiteralPath \"$env:ROOT\\.git\\commondir\" -Value C:\\elsewhere",
+    );
+}
+
+/// An 8.3 name is another name of the same file, so of the same DACL. A volume that
+/// gives none (often anything but the system drive) has nothing to cover.
+#[test]
+fn under_the_windows_guard_a_short_name_reaches_the_same_denial() {
+    let Some(git_path) = git_or_skip() else {
+        return;
+    };
+    let probe = Repo::in_place(&git_path);
+    if !probe.root.join("GIT~1").exists() {
+        return;
+    }
+    let script = "[IO.File]::AppendAllText(\"$env:ROOT\\GIT~1\\config\", 'x')";
+    refused_by_the_guard(&|| Repo::in_place(&git_path), script);
+}
+
+/// Without the flag, the default, `git_protected` changes nothing on Windows: the same
+/// DACLs as a launch without it, and every change the guard refuses still passes. With
+/// it, the DACLs do change: the comparison can see a difference.
+#[test]
+fn without_the_windows_guard_the_git_rule_changes_nothing() {
+    let Some(git_path) = git_or_skip() else {
+        return;
+    };
+    let repo = Repo::in_place(&git_path);
+    let mut plain = repo.profile(false);
+    plain.git_protected = Vec::new();
+    assert!(repo.run(&plain, "exit 0").status.success());
+    let before = repo.acls();
+    let output = repo.ps(false, "exit 0");
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(repo.acls(), before);
+
+    let off = |script: &str| {
+        let repo = Repo::in_place(&git_path);
+        let output = repo.ps(false, script);
+        assert!(output.status.success(), "{script} {}", text(&output));
+    };
+    off(&git("config core.fsmonitor x"));
+    off("Add-Content -LiteralPath \"$env:ROOT\\.git\\hooks\\existing\" -Value x");
+    off("Rename-Item -LiteralPath \"$env:ROOT\\.git\" -NewName moved");
+
+    let output = repo.ps(true, "exit 0");
+    assert!(output.status.success(), "{}", text(&output));
+    let after = repo.acls();
+    assert_ne!(after, before);
+    assert!(after.contains("(D;"), "{after}");
+}
+
+/// The capability SIDs a launch under `profile` is given (`--capability`).
+fn capabilities(profile: &SandboxProfile, cwd: &Path) -> Vec<String> {
+    let command = sandboxed(POWERSHELL, &["-NoProfile"], profile, cwd);
+    let arguments: Vec<String> = command
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    arguments
+        .windows(2)
+        .filter(|pair| pair[0] == "--capability" && pair[1].starts_with("S-1-15-3-1024-"))
+        .map(|pair| pair[1].clone())
+        .collect()
+}
+
+#[track_caller]
+fn icacls(path: &Path, args: &[&str]) {
+    let output = Command::new(r"C:\Windows\System32\icacls.exe")
+        .arg(path)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?} {}", text(&output));
+}
+
+/// Outside the condition of `windows_guard.rs`: the index's own DACL grants the
+/// capability writes but no `DELETE`, so replacing it relies on the folder's
+/// `FILE_DELETE_CHILD`, which the guard denies. Expected unknown until run on Windows:
+/// predicted, a commit fails under the guard. Prints what it saw.
+#[test]
+#[ignore = "à observer sous Windows : résultat attendu inconnu, jamais exécuté (windows.md)"]
+fn observe_a_commit_when_the_index_grants_no_delete_of_its_own() {
+    let Some(git_path) = git_or_skip() else {
+        return;
+    };
+    let commit = format!(
+        "Set-Content -LiteralPath \"$env:ROOT\\b.txt\" -Value b; {}{}",
+        git("add b.txt"),
+        git("commit -qm b")
+    );
+    let outcome = |guard: bool| {
+        let repo = Repo::in_place(&git_path);
+        let index = repo.root.join(".git").join("index");
+        icacls(&index, &["/inheritance:d"]);
+        for sid in capabilities(&repo.profile(false), &repo.root) {
+            icacls(&index, &["/grant:r", &format!("*{sid}:(RX,W)")]);
+        }
+        repo.ps(guard, &commit)
+    };
+    let control = outcome(false);
+    assert!(
+        control.status.success(),
+        "sans le flag, le dossier suffisait : {}",
+        text(&control)
+    );
+    let guarded = outcome(true);
+    println!(
+        "OBSERVÉ index sans DELETE propre, sous la règle : {} {}",
+        guarded.status,
+        text(&guarded)
+    );
+}
+
+/// Outside the condition of `windows_guard.rs`: an existing hook whose DACL is protected
+/// and grants the capability writes explicitly, so the denial inherited from `hooks`
+/// does not reach it. Expected unknown until run on Windows: predicted, it stays
+/// writable under the guard. Prints what it saw.
+#[test]
+#[ignore = "à observer sous Windows : résultat attendu inconnu, jamais exécuté (windows.md)"]
+fn observe_a_hook_with_a_protected_dacl_and_its_own_write_grant() {
+    let Some(git_path) = git_or_skip() else {
+        return;
+    };
+    let make = || {
+        let repo = Repo::in_place(&git_path);
+        let hook = repo.root.join(".git").join("hooks").join("existing");
+        icacls(&hook, &["/inheritance:d"]);
+        for sid in capabilities(&repo.profile(false), &repo.root) {
+            icacls(&hook, &["/grant:r", &format!("*{sid}:(M)")]);
+        }
+        repo
+    };
+    let append = "Add-Content -LiteralPath \"$env:ROOT\\.git\\hooks\\existing\" -Value x";
+    // The control the docs promise: the same append, flag off, on a fresh fixture.
+    let control = make().ps(false, append);
+    assert!(
+        control.status.success(),
+        "témoin sans le flag : {}",
+        text(&control)
+    );
+    let output = make().ps(true, append);
+    println!(
+        "OBSERVÉ hook à DACL protégée, sous la règle : {} {}",
+        output.status,
+        text(&output)
+    );
+}
+
+/// Outside the condition of `windows_guard.rs`, with inheritance left on: an existing hook
+/// with an explicit allow for the kernel's write capability. Explicit entries come before
+/// inherited ones in the canonical order, so that allow is read before the deny inherited
+/// from `hooks`. Expected unknown until run on Windows: predicted, the hook stays writable
+/// under the guard. Prints what it saw.
+#[test]
+#[ignore = "à observer sous Windows : résultat attendu inconnu, jamais exécuté (windows.md)"]
+fn observe_a_hook_with_its_own_allow_entry_and_inheritance_on() {
+    let Some(git_path) = git_or_skip() else {
+        return;
+    };
+    let make = || {
+        let repo = Repo::in_place(&git_path);
+        let hook = repo.root.join(".git").join("hooks").join("existing");
+        for sid in capabilities(&repo.profile(false), &repo.root) {
+            icacls(&hook, &["/grant", &format!("*{sid}:(M)")]);
+        }
+        repo
+    };
+    let append = "Add-Content -LiteralPath \"$env:ROOT\\.git\\hooks\\existing\" -Value x";
+    // The control the docs promise: the same append, flag off, on a fresh fixture.
+    let control = make().ps(false, append);
+    assert!(
+        control.status.success(),
+        "témoin sans le flag : {}",
+        text(&control)
+    );
+    let output = make().ps(true, append);
+    println!(
+        "OBSERVÉ hook à entrée d'autorisation propre, héritage actif, sous la règle : {} {}",
+        output.status,
+        text(&output)
+    );
 }

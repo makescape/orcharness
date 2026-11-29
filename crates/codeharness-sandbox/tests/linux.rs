@@ -34,6 +34,7 @@ fn profile(writable: &[&Path], services: Services) -> SandboxProfile {
         writable_siblings: Vec::new(),
         write_denied: Vec::new(),
         git_protected: Vec::new(),
+        windows_guard: false,
         readable: Vec::new(),
         denied: default_denied_roots(),
         services,

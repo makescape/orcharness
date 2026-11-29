@@ -42,6 +42,9 @@ pub enum Flag {
     KernelExplicitMessages,
     /// Engine processes (codex app-server, Claude Code) under their own sandbox profile.
     EngineSandbox,
+    /// Windows only: the AppContainer guards the worktree's `.git` as macOS and Linux do,
+    /// and the host logs the backend's known preconditions it finds unmet. Never executed.
+    SandboxWindowsGuard,
     /// `codeharness.grep` in the kernel: the harness searches the worktree (phase 1).
     SearchGrep,
     /// `codeharness.grep` answered from a trigram index of the base commit (phase 2).
@@ -236,6 +239,30 @@ pub const FLAGS: &[FlagSpec] = &[
                   trousseau sur macOS, leur dossier de compte et les worktrees en lecture ; le reste du \
                   disque utilisateur est illisible. Actif par défaut ; sans effet sur une machine SSH \
                   (codeharness-server) ni dans un conteneur de banc, qui n'ont pas de sandbox.",
+    },
+    // Written on 29/11/2026 from macOS, without a Windows machine: compiled for the Windows
+    // target, never executed. Off until the procedure of docs/agents/windows.md has run on a
+    // Windows 11 machine; turned on only to run it.
+    FlagSpec {
+        flag: Flag::SandboxWindowsGuard,
+        name: "sandbox.windows_guard",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Autres processus enfants · codeharness-sandbox",
+        summary: "Windows seulement. Le kernel d'une tâche ne peut plus modifier le .git du \
+                  worktree : le fichier .git d'un worktree lié, ou config, config.worktree, \
+                  commondir et hooks d'un dossier .git, par des refus d'ACL posés au lancement sur \
+                  ce qui existe alors. Le type de chaque entrée est vérifié par son nom, sans suivre \
+                  de lien, juste avant que l'ACL soit écrite par nom, comme pour les autres chemins \
+                  protégés. L'hôte écrit aussi dans son journal, à l'ouverture, les préconditions \
+                  connues d'AppContainer que la machine ne remplit pas (lanceur absent, données \
+                  sous C:\\Users), en lecture seule et sans rien refuser. Écrit sans machine \
+                  Windows et jamais exécuté : à n'activer que pour le vérifier (procédure dans \
+                  docs/agents/windows.md). Les refus posés restent sur les fichiers quand le flag \
+                  est coupé. Défauts connus, à laisser éteint : listés dans docs/agents/windows.md \
+                  (DACL sauvegardée et restaurée par nom, entrée de refus déjà présente sans \
+                  héritage acceptée, verrou des ACL tenu pendant tout le parcours du .git).",
+
     },
     FlagSpec {
         flag: Flag::SearchGrep,
@@ -559,6 +586,7 @@ impl Flags {
                         | Flag::QuotaWait
                         | Flag::KernelKeepOutputs
                         | Flag::ClaudeNativeMemory
+                        | Flag::SandboxWindowsGuard
                 ) || *on
                     || *source != Source::Default
             })
@@ -721,6 +749,28 @@ mod tests {
         let flags = Flags::load(dir.path(), Some("claude.auto_classifier=off"), &[]).unwrap();
         assert!(!flags.on(flag));
         assert_eq!(flags.source(flag), Source::Env);
+    }
+
+    /// Written without a Windows machine: off, experimental, and absent from what a task
+    /// journals unless set, so that a task created with it off journals what it always did.
+    #[test]
+    fn the_windows_guard_is_off_and_journaled_only_when_set() {
+        let flag = Flag::parse("sandbox.windows_guard").unwrap();
+        assert_eq!(flag, Flag::SandboxWindowsGuard);
+        assert_eq!(flag.spec().stage, Stage::Experimental);
+        assert!(!flag.spec().default);
+        assert!(!Flags::default().on(flag));
+        assert!(Flags::default()
+            .snapshot()
+            .get("sandbox.windows_guard")
+            .is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let flags = Flags::load(dir.path(), Some("sandbox.windows_guard=on"), &[]).unwrap();
+        assert!(flags.on(flag));
+        assert_eq!(
+            flags.snapshot()["sandbox.windows_guard"],
+            json!({ "on": true, "source": "env" })
+        );
     }
 
     #[test]

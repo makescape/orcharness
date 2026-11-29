@@ -85,7 +85,9 @@ adapter and its suite (including dependencies and engine environment), architect
 write lock on Unix; a second validation for the same version/platform pair replaces the previous one.
 Reading is limited to 32 KiB. A different fingerprint or platform, non-stable version, unreadable or absent file validates
 nothing. Deleting this file revokes local validations; a damaged file is reported on stderr and must be removed or repaired
-before another result can be recorded.
+before another result can be recorded. The digest also hashes the workspace's `Cargo.lock`,
+`codeharness-core/src/engine_env.rs`, `codeharness-sandbox/src/lib.rs` and codeharness's version: a change of any of
+them, a new field of `SandboxProfile` included, revokes the local validations recorded before, by design.
 
 Authorization remains local and is never serialized into the online manifest: remote data cannot manufacture it.
 `broken`, `unsupported` and `graceful` from the manifest remain higher priority. The latest locally validated version

@@ -43,6 +43,7 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
         readable_roots: vec![],
         write_denied: vec![],
         git_protected: false,
+        windows_guard: false,
         tool_dirs: vec![],
         sandboxed: true,
         read_only: false,

@@ -178,6 +178,7 @@ mod tests {
             writable_siblings: vec![],
             write_denied: vec![],
             git_protected: vec![],
+            windows_guard: false,
             readable: vec![],
             denied: vec![],
             services: Services::EngineLoopback,
@@ -208,6 +209,7 @@ mod tests {
                 .collect(),
             // Named through the link: resolved.
             git_protected: vec![link.clone()],
+            windows_guard: false,
             readable: vec![],
             denied: vec![dir.path().join("absent")],
             services: Services::None,

@@ -1,14 +1,16 @@
 //! The launcher: the wrapped command a caller spawns, and the launcher process itself.
 
 use crate::appcontainer::acl::{
-    capability, deny, fingerprint, grant, grant_error, parents, path_key, ATTRIBUTES, DELETE_CHILD,
-    MODIFY, READ, WRITE,
+    capability, deny, deny_held, fingerprint, grant, grant_error, hold_acls, parents, path_key,
+    SavedDacl, ATTRIBUTES, DELETE, DELETE_CHILD, MODIFY, READ, WRITE,
 };
 use crate::appcontainer::job::spawn_and_wait;
 use crate::appcontainer::profile::{container_name, INTERNET_CLIENT};
 use crate::appcontainer::usage::{JOB_MEMORY_ENV, JOB_NAME_ENV};
+use crate::windows_guard::{git_denials, Denial, Kind, Taken};
 use crate::{SandboxError, SandboxProfile, Services};
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,6 +53,12 @@ fn launcher() -> Option<(PathBuf, Option<&'static str>)> {
 
 pub(crate) fn available() -> bool {
     launcher().is_some()
+}
+
+/// The launcher [`available`] finds, for the precondition check of the experimental
+/// `sandbox.windows_guard` (`windows_guard.rs`): read only.
+pub(crate) fn launcher_path() -> Option<PathBuf> {
+    launcher().map(|(path, _)| path)
 }
 
 /// Builds `program args…` wrapped in the launcher, after granting the profile.
@@ -103,9 +111,8 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     // Denied to the capability of the writable root they are in, not to the
     // user: codeharness writes them after a card, git checks them out. A path that
     // does not exist yet has no DACL, and stays creatable (see AGENTS.md).
-    // Not `git_protected`: the `FILE_DELETE_CHILD` denied on the folder of each path
-    // would be denied on `.git`, where git renames its lock files over `index`, `HEAD`
-    // and refs and removes them; nobody ran a commit under it (SECURITY.md).
+    // `git_protected` is applied only under the experimental `sandbox.windows_guard`,
+    // after this loop; by default it is not, as before (SECURITY.md).
     for path in &profile.write_denied {
         let Ok(path) = codeharness_platform::canonicalize(path) else {
             continue;
@@ -122,6 +129,10 @@ pub(crate) fn command<A: AsRef<OsStr>>(
         if let Some(folder) = path.parent() {
             deny(folder, &sid, DELETE_CHILD, false).map_err(|e| grant_error(folder, e))?;
         }
+    }
+    // The one place `sandbox.windows_guard` changes a launch: off, nothing here runs.
+    if profile.windows_guard {
+        guard_git(&profile.git_protected, &writable, &write_sid)?;
     }
     for path in &readable {
         let sid = capability(&format!(
@@ -157,6 +168,119 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     command.arg("--").arg(program).args(args);
     command.creation_flags(CREATE_NO_WINDOW);
     Ok(command)
+}
+
+/// Experimental `sandbox.windows_guard`, never executed: the denials of
+/// [`git_denials`] for each root of `roots` that lies in a writable root, refused to
+/// that writable root's capability, as `write_denied` is. The user, and git run by the
+/// host or the user's tools, keep their rights.
+///
+/// Everything is decided before anything is written. Each entry's kind is checked by
+/// name, without following it, before the DACLs are written by name
+/// (`SetNamedSecurityInfoW`, which follows links), as for the other protected paths: a
+/// process already holding the capability (a job of the same task, another kernel of
+/// the same worktree) that swaps an entry for a reparse point in between sends the
+/// denial to its target and leaves the entry unguarded.
+///
+/// One transaction under the ACL lock of this process (`hold_acls`), from the decision
+/// to the rollback: no other launch of this host writes an ACL in between. Two hosts on
+/// one machine are not serialized. A path is kept for rollback only when this call
+/// really wrote its DACL; a write that fails puts back the DACL of every such path, the
+/// failing one included, and fails the launch. A denial that succeeded stays on its
+/// file after the kernel, and after the flag is turned off (windows.md).
+fn guard_git(
+    roots: &[PathBuf],
+    writable: &[PathBuf],
+    write_sid: &dyn Fn(&Path) -> Result<String, SandboxError>,
+) -> Result<(), SandboxError> {
+    let held = hold_acls();
+    let mut planned = Vec::new();
+    for root in roots {
+        // As on Linux: a root that does not resolve, or that no writable root holds,
+        // is read-only to the child already.
+        let Ok(root) = codeharness_platform::canonicalize(root) else {
+            continue;
+        };
+        let Some(owner) = writable
+            .iter()
+            .filter(|owner| root.starts_with(owner))
+            .max_by_key(|owner| owner.as_os_str().len())
+        else {
+            continue;
+        };
+        let sid = write_sid(owner)?;
+        let denials = git_denials(true, &root, kind_of).map_err(|e| guard_error(&root, e))?;
+        planned.extend(denials.into_iter().map(|denial| (denial, sid.clone())));
+    }
+    let mut changed: Vec<SavedDacl> = Vec::new();
+    for (Denial { path, taken }, sid) in planned {
+        let (mask, inherit) = match taken {
+            Taken::Changes { inherit } => (WRITE, inherit),
+            Taken::Removal => (DELETE | DELETE_CHILD, false),
+            Taken::ChildRemoval => (DELETE_CHILD, false),
+        };
+        let written = SavedDacl::read(&held, &path).and_then(|saved| {
+            match deny_held(&held, &path, &sid, mask, inherit) {
+                Ok(true) => changed.push(saved),
+                Ok(false) => {}
+                // A write that failed half-way may have changed something: put it back too.
+                Err(error) => {
+                    changed.push(saved);
+                    return Err(error);
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = written {
+            let undone: Vec<String> = changed
+                .iter()
+                .rev()
+                .filter_map(|saved| saved.restore(&held).err())
+                .map(|e| e.to_string())
+                .collect();
+            let rollback = match undone.is_empty() {
+                true => "les refus déjà posés par ce lancement ont été retirés".to_owned(),
+                false => format!(
+                    "retrait incomplet des refus déjà posés ({}) : voir docs/agents/windows.md",
+                    undone.join(" ; ")
+                ),
+            };
+            return Err(SandboxError::Grant(
+                path,
+                format!("protection du .git (sandbox.windows_guard) : {error} ; {rollback}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn guard_error(path: &Path, error: io::Error) -> SandboxError {
+    SandboxError::Grant(
+        path.to_path_buf(),
+        format!("protection du .git (sandbox.windows_guard) : {error} ; rien n'a été posé"),
+    )
+}
+
+/// What `path` is, a link or any other reparse point (junction, cloud file) not
+/// followed: `None` when absent.
+fn kind_of(path: &Path) -> io::Result<Option<Kind>> {
+    use std::os::windows::fs::MetadataExt;
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`, of a feature of windows-sys this crate does not take.
+    const REPARSE_POINT: u32 = 0x0000_0400;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(if metadata.file_attributes() & REPARSE_POINT != 0 {
+        Kind::Link
+    } else if metadata.is_dir() {
+        Kind::Directory
+    } else if metadata.is_file() {
+        Kind::File
+    } else {
+        Kind::Other
+    }))
 }
 
 /// `program args…` with the user's rights: same launcher, so the same job and

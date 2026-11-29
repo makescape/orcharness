@@ -306,6 +306,7 @@ mod tests {
             writable_siblings: Vec::new(),
             write_denied: Vec::new(),
             git_protected: Vec::new(),
+            windows_guard: false,
             readable: Vec::new(),
             denied: Vec::new(),
             services: Services::Engine,
@@ -319,6 +320,7 @@ mod tests {
             services: Services::None,
             write_denied: vec![protected],
             git_protected: Vec::new(),
+            windows_guard: false,
             ..profile
         };
         if status().is_ok() {

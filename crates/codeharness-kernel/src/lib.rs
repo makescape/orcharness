@@ -77,6 +77,10 @@ pub struct KernelConfig {
     /// (`SandboxProfile::git_protected`): the policy's `.git` rule. Means nothing
     /// outside the sandbox.
     pub git_protected: bool,
+    /// Experimental flag `sandbox.windows_guard` (`SandboxProfile::windows_guard`): on
+    /// Windows, the AppContainer holds `git_protected` too. Never executed there; means
+    /// nothing on any other platform.
+    pub windows_guard: bool,
     /// Toolchain `bin` directories (php, node…) installed under a denied root:
     /// readable, and put on the kernel PATH after the interpreter's own.
     pub tool_dirs: Vec<PathBuf>,

@@ -78,6 +78,7 @@ impl Task {
             writable_siblings: Vec::new(),
             write_denied: Vec::new(),
             git_protected: Vec::new(),
+            windows_guard: false,
             readable: python_prefixes(python)
                 .into_iter()
                 .chain(readable.iter().cloned())
@@ -624,6 +625,7 @@ impl Repo {
             } else {
                 Vec::new()
             },
+            windows_guard: false,
             readable: python_prefixes(python)
                 .into_iter()
                 .chain(self.readable.iter().cloned())

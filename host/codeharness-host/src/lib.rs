@@ -42,7 +42,7 @@ pub fn configure_web(config: &mut HarnessConfig) {
 
 use crate::approver::UiApprover;
 use crate::hub::Hub;
-use codeharness_core::flags::{Flags, FLAGS_ENV};
+use codeharness_core::flags::{Flag, Flags, FLAGS_ENV};
 use codeharness_core::{Harness, HarnessConfig};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -207,6 +207,28 @@ impl HarnessHost {
             compat::refresh(&path);
         })?;
         model_catalog::start_managed(&data_dir, &reset)?;
+        // Experimental `sandbox.windows_guard`, never executed: the known preconditions of
+        // the AppContainer backend that this machine does not meet, read once and written to
+        // this log. It launches, grants and creates nothing, and decides nothing; with the
+        // flag off (the default) nothing of it runs.
+        if cfg!(windows) && flags.on(Flag::SandboxWindowsGuard) {
+            // A broken stderr must not stop the host's start for an advisory line.
+            let say = |sentence: &str| {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[codeharness] sandbox.windows_guard : {sentence}"
+                );
+            };
+            match codeharness_sandbox::windows_preconditions(&data_dir).as_deref() {
+                Some([]) => say(
+                    "préconditions connues d'AppContainer réunies (lanceur trouvé, données hors \
+                     de C:\\Users)",
+                ),
+                Some(unmet) => unmet.iter().for_each(|sentence| say(sentence)),
+                None => {}
+            }
+        }
         let harness = Arc::new(harness);
         reset.register(&harness, &approver);
         let held = Arc::new(Mutex::default());

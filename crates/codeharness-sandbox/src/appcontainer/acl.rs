@@ -7,7 +7,7 @@ use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW,
@@ -32,6 +32,9 @@ pub(crate) const ATTRIBUTES: u32 = 0x0012_00A0;
 /// FILE_WRITE_ATTRIBUTES, DELETE (also needed to rename), WRITE_DAC, WRITE_OWNER.
 /// Reading stays.
 pub(crate) const WRITE: u32 = 0x000D_0156;
+/// DELETE alone: removing or renaming the entry itself (`sandbox.windows_guard`, on
+/// a `.git` directory whose children must stay writable).
+pub(crate) const DELETE: u32 = 0x0001_0000;
 /// FILE_DELETE_CHILD on a folder deletes or renames any of its entries, even
 /// one whose own DACL denies DELETE: denied on the folder of a protected path.
 pub(crate) const DELETE_CHILD: u32 = 0x0000_0040;
@@ -168,16 +171,115 @@ pub(crate) fn deny(path: &Path, sid: &str, mask: u32, inherit: bool) -> io::Resu
     add_entry(path, sid, mask, inherit, (DENY_ACCESS, DENIED))
 }
 
+/// A DACL is read, changed and written back: two threads would lose an entry.
+static GRANTS: Mutex<()> = Mutex::new(());
+
+/// Holds [`GRANTS`] for a transaction of several ACL changes (`sandbox.windows_guard`):
+/// no other launch of this process writes an ACL meanwhile. Another process (a second
+/// host on the machine) is not held back.
+pub(crate) fn hold_acls() -> MutexGuard<'static, ()> {
+    GRANTS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// [`deny`] under a lock the caller holds ([`hold_acls`]): true when the DACL was
+/// written, false when the entry was there already.
+pub(crate) fn deny_held(
+    held: &MutexGuard<'static, ()>,
+    path: &Path,
+    sid: &str,
+    mask: u32,
+    inherit: bool,
+) -> io::Result<bool> {
+    add_entry_locked(held, path, sid, mask, inherit, (DENY_ACCESS, DENIED))
+}
+
+fn status(code: u32) -> io::Result<()> {
+    match code {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+/// The DACL of a path as it was before a change, to be written back if what follows
+/// fails (`sandbox.windows_guard`, never executed). Written back as `add_entry` writes
+/// its own: through `SetNamedSecurityInfoW`, which keeps the explicit entries given and
+/// derives the inherited ones from the parent again, so the explicit entries of the path
+/// return to what they were. Read and written back under a lock the caller holds.
+pub(crate) struct SavedDacl {
+    path: Vec<u16>,
+    dacl: *mut ACL,
+    descriptor: PSECURITY_DESCRIPTOR,
+}
+
+impl SavedDacl {
+    pub(crate) fn read(_held: &MutexGuard<'static, ()>, path: &Path) -> io::Result<Self> {
+        let target = wide(path.as_os_str());
+        let mut dacl: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `target` is NUL-terminated; `descriptor` owns `dacl`, freed on drop.
+        status(unsafe {
+            GetNamedSecurityInfoW(
+                target.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        })?;
+        Ok(Self {
+            path: target,
+            dacl,
+            descriptor,
+        })
+    }
+
+    pub(crate) fn restore(&self, _held: &MutexGuard<'static, ()>) -> io::Result<()> {
+        // SAFETY: `self.dacl` lives in `self.descriptor`, alive until drop.
+        status(unsafe {
+            SetNamedSecurityInfoW(
+                self.path.as_ptr() as *mut u16,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                self.dacl,
+                null(),
+            )
+        })
+    }
+}
+
+impl Drop for SavedDacl {
+    fn drop(&mut self) {
+        // SAFETY: allocated by GetNamedSecurityInfoW with LocalAlloc.
+        unsafe { LocalFree(self.descriptor as HLOCAL) };
+    }
+}
+
 fn add_entry(
     path: &Path,
     sid: &str,
     mask: u32,
     inherit: bool,
-    (mode, kind): (ACCESS_MODE, u8),
+    entry: (ACCESS_MODE, u8),
 ) -> io::Result<()> {
-    // A DACL is read, changed and written back: two threads would lose an entry.
-    static GRANTS: Mutex<()> = Mutex::new(());
-    let _grants = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
+    let grants = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
+    add_entry_locked(&grants, path, sid, mask, inherit, entry).map(drop)
+}
+
+/// [`add_entry`] with [`GRANTS`] already held by the caller (`held`); true when it
+/// wrote the DACL, false when the entry was there already.
+fn add_entry_locked(
+    _held: &MutexGuard<'static, ()>,
+    path: &Path,
+    sid: &str,
+    mask: u32,
+    inherit: bool,
+    (mode, kind): (ACCESS_MODE, u8),
+) -> io::Result<bool> {
     let sid = LocalSid::parse(sid)?;
     let target = wide(path.as_os_str());
     let check = |code: u32| match code {
@@ -200,7 +302,7 @@ fn add_entry(
             &mut descriptor,
         ))?;
         let result = if holds(dacl, sid.0, mask, kind) {
-            Ok(())
+            Ok(false)
         } else {
             let mut access: EXPLICIT_ACCESS_W = zeroed();
             access.grfAccessPermissions = mask;
@@ -214,19 +316,21 @@ fn add_entry(
             access.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
             access.Trustee.ptstrName = sid.0 as *mut u16;
             let mut merged: *mut ACL = null_mut();
-            check(SetEntriesInAclW(1, &access, dacl, &mut merged)).and_then(|()| {
-                let set = check(SetNamedSecurityInfoW(
-                    target.as_ptr() as *mut u16,
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    merged,
-                    null(),
-                ));
-                LocalFree(merged as HLOCAL);
-                set
-            })
+            check(SetEntriesInAclW(1, &access, dacl, &mut merged))
+                .and_then(|()| {
+                    let set = check(SetNamedSecurityInfoW(
+                        target.as_ptr() as *mut u16,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        merged,
+                        null(),
+                    ));
+                    LocalFree(merged as HLOCAL);
+                    set
+                })
+                .map(|()| true)
         };
         LocalFree(descriptor as HLOCAL);
         result

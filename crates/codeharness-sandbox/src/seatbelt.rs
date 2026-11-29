@@ -375,6 +375,7 @@ mod tests {
             writable_siblings: vec![],
             write_denied: vec![],
             git_protected: vec![],
+            windows_guard: false,
             readable: vec![],
             denied: vec![home.clone()],
             services: Services::None,
@@ -436,6 +437,7 @@ mod tests {
         // The worktree's `.git`: the entry by its name, the settings beneath it.
         let git = SandboxProfile {
             git_protected: vec![account.clone()],
+            windows_guard: false,
             ..kernel.clone()
         };
         let policy = seatbelt_policy(&git).unwrap();
@@ -529,6 +531,7 @@ mod tests {
             writable_siblings: vec![],
             write_denied: vec![],
             git_protected: vec![],
+            windows_guard: false,
             readable: vec![],
             denied: vec![],
             services: Services::None,
@@ -557,6 +560,7 @@ mod tests {
             writable_siblings: vec![home.join(name)],
             write_denied: vec![],
             git_protected: vec![],
+            windows_guard: false,
             readable: vec![],
             denied: vec![home.clone()],
             services: Services::Engine,
@@ -609,6 +613,7 @@ mod tests {
                 .map(|p| worktree.join(p))
                 .into(),
             git_protected: vec![],
+            windows_guard: false,
             readable: vec![],
             denied: vec![],
             services: Services::None,

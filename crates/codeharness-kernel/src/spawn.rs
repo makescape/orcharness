@@ -276,6 +276,7 @@ impl Kernel {
             } else {
                 Vec::new()
             },
+            windows_guard: config.windows_guard,
             readable: [config.runtime_dir.clone()]
                 .into_iter()
                 .chain(worktree)
@@ -552,6 +553,7 @@ mod tests {
             readable_roots: Vec::new(),
             write_denied: Vec::new(),
             git_protected: false,
+            windows_guard: false,
             tool_dirs: Vec::new(),
             sandboxed: true,
             read_only: false,
