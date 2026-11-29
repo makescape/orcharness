@@ -3,6 +3,7 @@ name = "codeharness-kernel"
 description = "Python kernel, one process per task: fd 3/4, timeout, interruption, restart."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

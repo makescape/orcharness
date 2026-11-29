@@ -3,6 +3,7 @@ name = "codeharness-api"
 description = "Local read-only API for journals (Unix socket 0600): tasks, events, transcripts, analysis, and streaming."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

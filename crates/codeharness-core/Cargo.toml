@@ -3,6 +3,7 @@ name = "codeharness-core"
 description = "Harness: turn orchestration, Engine trait, permissions, and cards."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]

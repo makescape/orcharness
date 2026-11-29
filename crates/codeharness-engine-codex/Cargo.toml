@@ -3,6 +3,7 @@ name = "codeharness-engine-codex"
 description = "ChatGPT engine through the official codex app-server binary."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

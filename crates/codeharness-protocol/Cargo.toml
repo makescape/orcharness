@@ -3,6 +3,7 @@ name = "codeharness-protocol"
 description = "fd 3/4 frames between the harness and kernel (u32 + JSON)."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

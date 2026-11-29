@@ -96,4 +96,4 @@ Topic guides are in [docs/agents/](docs/agents/), starting with [the architectur
 
 ## Licence
 
-No licence has been chosen yet.
+Codeharness is under the [Apache License, Version 2.0](LICENSE); [NOTICE](NOTICE) names what it bundles under another licence.

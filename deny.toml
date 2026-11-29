@@ -20,8 +20,8 @@ ignore = [
 ]
 
 [licenses]
-# Not enforced yet: the workspace declares no license of its own and the maintainers
-# have not chosen an allow-list. CI does not run this section.
+# Not enforced yet: the workspace is Apache-2.0 (LICENSE), but the maintainers have not
+# chosen an allow-list for its dependencies. CI does not run this section.
 version = 2
 allow = []
 private = { ignore = true }

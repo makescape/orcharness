@@ -3,6 +3,7 @@ name = "codeharness-sandbox"
 description = "Child sandbox profile: Seatbelt (macOS), AppContainer (Windows), Landlock and seccomp (Linux), fail-closed elsewhere."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]

@@ -77,6 +77,13 @@ for (const [source, path] of [[codeharnessd, 'bin/codeharnessd'], [sdk, 'bin/cod
   chmodSync(destination, 0o755)
   files[path] = { sha256: sha256(destination), executable: true }
 }
+// Apache-2.0, section 4: whoever receives the package receives the licence and the notice.
+for (const path of ['LICENSE', 'NOTICE']) {
+  const destination = join(staging, path)
+  copyFileSync(join(root, path), destination)
+  chmodSync(destination, 0o644)
+  files[path] = { sha256: sha256(destination), executable: false }
+}
 
 const manifest = {
   format: 1,

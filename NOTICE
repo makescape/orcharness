@@ -1,0 +1,7 @@
+Codeharness
+Copyright 2026 Makescape
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It bundles the models.dev model catalog (host/codeharness-host/src/model_catalog/models-dev.json),
+under the MIT License: host/codeharness-host/src/model_catalog/LICENSE.models-dev.
