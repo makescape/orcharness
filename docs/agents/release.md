@@ -6,7 +6,7 @@ and the Codescape app bundle belong to the desktop app: they are described in Co
 
 ## Version and tags
 
-There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.1 today). Every crate takes it
+There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.2 today). Every crate takes it
 (`version.workspace = true`); it is read as `codeharness_core::VERSION`, journaled in each `task.created`
 (`codeharnessVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
 (`claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `claude-sdk/dist/manifest.json`.
@@ -16,7 +16,7 @@ have uncommitted changes (`scripts-package.ts`). It is baked into `codeharnessd`
 `daemon/local.rs`) and written as `version` in the package's `harness.json`, so the manifest and the running daemon
 report the same id.
 
-Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0` and `v0.2.1` exist). Bump the workspace
+Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0` and `v0.2.1` exist; 0.2.2 is the version of the branch since 29/11/2026, not tagged yet). Bump the workspace
 version for every distinct stable build.
 
 This repository defines no data compatibility floor. The floor that refuses a downgrade onto newer data
