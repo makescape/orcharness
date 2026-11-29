@@ -242,7 +242,7 @@ impl Harness {
         let mut shared = json!({ "from": task, "turn": turn, "source": source, "delta": delta });
         for (id, payload) in [(task, &mut local), (owner, &mut shared)] {
             if let Some(values) = self.secret_values(id) {
-                values.mask_value(payload);
+                values.sanitize_value(payload);
             }
         }
         let records = self.journal.append_batch([

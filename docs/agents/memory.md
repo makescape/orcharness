@@ -90,17 +90,19 @@ snapshots `capabilities_off.json` and `instructions_off.txt` are untouched: no i
 ### Known defects: leave the flag off
 
 Two Codex reviews (gpt-6.2-sol, 28 and 29/11/2026) left blocking findings; the relay was merged off at the
-maintainer's request, as it stood. None of these is fixed:
+maintainer's request, as it stood. None of these is fixed, but the one marked so:
 
 - **Something the sandbox can write still chooses what the host reads.** In a task that works in place, opened below
   a repository's root, the kernel can create a plain `.git` folder in the opened folder: the next turn then computes
   another key and reads another index. And a `$CLAUDE_CONFIG_DIR` below a parent a sandboxed process can write is
   reached through that parent, links followed. The key should come from an identity the host pinned when the task was
   created, the configuration from an anchor no sandboxed process can write.
-- **A known value can survive the masking in part.** The redaction of known formats runs before the masking of known
-  values (`secret_values`): a known value after `Bearer ` loses its start to the first and keeps, unmasked, what
-  follows its first `+` or `/`. The same order is in `harness/web.rs`, `harness/agents.rs` and `harness/host.rs`.
-  (A private key with CRLF line ends also passed; that one is fixed in `codeharness-store/src/redact.rs`.)
+- **Fixed (29/11/2026): a known value could survive the masking in part.** The redaction of known formats ran before the
+  masking of known values (`secret_values`): a known value after `Bearer ` lost its start to the first and kept, unmasked,
+  what followed its first `+` or `/` (also in `harness/web.rs`, `harness/agents.rs` and `harness/host.rs`). The block is
+  now made by `SecretValues::sanitize`, one pass over the union of both sets of ranges ("One pass with the redaction" in
+  [taint.md](taint.md)). (A private key with CRLF line ends also passed; that one is fixed in
+  `codeharness-store/src/redact.rs`.)
 - **Removed notes come back.** With `runtime.context`, a native resume restores the user message that carried the
   notes after the index was deleted or the flag turned off; the new engine has no delivery state and is told nothing.
 - **Quoted notes leave their channel.** A note the model quotes in its answer is copied by the recap

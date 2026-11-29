@@ -229,21 +229,18 @@ impl NativeMemory {
             return None;
         }
         let mut sources = Vec::new();
-        let mut text = codeharness_store::redact::redact(&self.text);
-        if text != self.text {
+        let sanitized = values.sanitize(&self.text);
+        if sanitized.redacted {
             sources.push(TaintSource::redacted("native_memory", None));
         }
-        if let Some((masked, hits)) = values.mask(&text) {
-            text = masked;
-            for hit in &hits {
-                let source = TaintSource::masked("native_memory", None, hit);
-                if !sources.contains(&source) {
-                    sources.push(source);
-                }
+        for hit in &sanitized.hits {
+            let source = TaintSource::masked("native_memory", None, hit);
+            if !sources.contains(&source) {
+                sources.push(source);
             }
         }
         // The notes cannot close their own element.
-        let text = text.replace("</memory", "<\\/memory");
+        let text = sanitized.text.replace("</memory", "<\\/memory");
         let (text, cut) = head(text.trim_end());
         let truncated = cut || self.cut;
         let note = match truncated {

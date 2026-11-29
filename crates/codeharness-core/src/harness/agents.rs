@@ -304,11 +304,11 @@ impl Harness {
             "stdout": text.trim_end(),
             "durationMs": started.elapsed().as_millis() as u64,
         });
-        if crate::taint::value_holds_secret(&output) {
+        let cleaned = values.sanitize_value(&mut output);
+        if cleaned.redacted {
             run.tainted(TaintSource::redacted("agent", None));
-            codeharness_store::redact::redact_value(&mut output);
         }
-        for hit in values.mask_value(&mut output) {
+        for hit in cleaned.hits {
             run.tainted(TaintSource::masked("agent", None, &hit));
         }
         self.record(
@@ -1234,8 +1234,7 @@ impl QueryCell<'_> {
                 .err()
                 .unwrap_or_else(|| "RLM engine place is unavailable".into()),
         });
-        let text = codeharness_store::redact::redact(&report.text);
-        let text = values.mask(&text).map_or(text.clone(), |(text, _)| text);
+        let text = values.sanitize(&report.text).text;
         let max = 16 * 1024;
         let end = (0..=max.min(text.len()))
             .rev()

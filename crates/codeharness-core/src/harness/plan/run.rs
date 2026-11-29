@@ -556,7 +556,7 @@ cannot start from the changes it comes after",
                 let digest = format!("{:x}", Sha256::digest(format!("{plan}\0{node}").as_bytes()));
                 let mut claim = json!({"plan":plan, "node":node, "attempt":1});
                 if let Some(values) = self.secret_values(&task.id) {
-                    values.mask_value(&mut claim);
+                    values.sanitize_value(&mut claim);
                 }
                 let (intent, claimed) = self
                     .journal

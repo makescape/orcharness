@@ -8,6 +8,8 @@
 //! - [`parse`]: the values of a file, by its kind, and what is too banal to mask
 //! - [`forms`]: as is, reversed, hex, base64 at its three alignments, URL, JSON
 //! - [`stream`]: the same over a cell's output, chunk by chunk
+//! - [`SecretValues::sanitize`]: the redaction of known formats and this masking in one
+//!   pass, over the union of their ranges in the original text
 //!
 //! The values live in the harness's memory only: never journaled, never in an
 //! error. What is journaled of a match is its file and its form ([`Hit`]).
@@ -15,12 +17,16 @@ pub mod forms;
 pub mod parse;
 pub mod stream;
 
+#[cfg(test)]
+mod differential;
+
 pub use forms::Form;
 pub use stream::StreamMasker;
 
 use aho_corasick::{AhoCorasick, MatchKind};
-use codeharness_store::redact::REDACTED;
+use codeharness_store::redact;
 use serde_json::Value;
+use std::ops::Range;
 
 /// A match: the file the value comes from and the form it was found in.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -29,10 +35,32 @@ pub struct Hit {
     pub form: Form,
 }
 
+/// What [`SecretValues::sanitize`] made of a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sanitized {
+    /// The text with its tokens of a known format and its known values masked.
+    pub text: String,
+    /// Whether the redaction found a known format in the text as it was: what
+    /// [`crate::taint::holds_secret`] says of it.
+    pub redacted: bool,
+    /// The known values found, each once.
+    pub hits: Vec<Hit>,
+}
+
+/// What [`SecretValues::sanitize_value`] found in the strings of a JSON value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cleaned {
+    pub redacted: bool,
+    pub hits: Vec<Hit>,
+}
+
 /// The values of a task's secret files, ready to mask.
 #[derive(Default)]
 pub struct SecretValues {
     automaton: Option<AhoCorasick>,
+    /// The same patterns, every match reported, overlapping ones too: what the
+    /// masking covers ([`Self::known`]).
+    overlapping: Option<AhoCorasick>,
     /// Per pattern of the automaton: the index of its file in `files`, its form.
     patterns: Vec<(usize, Form)>,
     files: Vec<String>,
@@ -77,6 +105,14 @@ impl SecretValues {
                     .ok()
             })
             .flatten();
+        let overlapping = (!texts.is_empty())
+            .then(|| {
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::Standard)
+                    .build(&texts)
+                    .ok()
+            })
+            .flatten();
         let longest = texts.iter().map(String::len).max().unwrap_or(0);
         let mut first_bytes = vec![false; 256];
         for text in &texts {
@@ -86,6 +122,7 @@ impl SecretValues {
         texts.dedup();
         Self {
             automaton,
+            overlapping,
             patterns,
             files: found.iter().map(|(file, _)| file.clone()).collect(),
             sorted: texts,
@@ -105,6 +142,9 @@ impl SecretValues {
     }
 
     /// `text` with every value masked, and what was found; `None` when nothing was.
+    /// The values alone, leftmost and longest first, as before the union: the
+    /// output stream and the places that hand their text to no redaction keep it.
+    /// Where a redaction follows, [`Self::sanitize`] masks both at once.
     pub fn mask(&self, text: &str) -> Option<(String, Vec<Hit>)> {
         let automaton = self.automaton.as_ref()?;
         let mut out = String::new();
@@ -112,7 +152,7 @@ impl SecretValues {
         let mut last = 0;
         for found in automaton.find_iter(text) {
             out.push_str(&text[last..found.start()]);
-            out.push_str(REDACTED);
+            out.push_str(redact::REDACTED);
             last = found.end();
             self.add_hit(&mut hits, found.pattern().as_usize());
         }
@@ -121,6 +161,58 @@ impl SecretValues {
         }
         out.push_str(&text[last..]);
         Some((out, hits))
+    }
+
+    /// The redaction of known formats and the masking of known values in one
+    /// pass: both sets of ranges are found in `text` as it is and their union is
+    /// masked. One after the other, the first cuts what the second looks for: the
+    /// redaction stops a `Bearer ` token at a `+` of a base64 value and leaves the
+    /// value's end legible; the masking leaves the two ends of a longer token.
+    pub fn sanitize(&self, text: &str) -> Sanitized {
+        sanitize_all(&[self], text)
+    }
+
+    /// [`Self::sanitize`] over every string of `value`, keys aside.
+    pub fn sanitize_value(&self, value: &mut Value) -> Cleaned {
+        let mut cleaned = Cleaned::default();
+        walk(value, &mut |text| {
+            let sanitized = self.sanitize(text);
+            if sanitized.redacted || !sanitized.hits.is_empty() {
+                *text = sanitized.text;
+            }
+            cleaned.redacted |= sanitized.redacted;
+            merge(&mut cleaned.hits, sanitized.hits);
+        });
+        cleaned
+    }
+
+    /// Adds the ranges of the values found in `text`, and what they are. Leftmost
+    /// and longest first, then, when some are found, those that overlap them
+    /// without being inside one: two values that share bytes are both masked
+    /// whole, and both named.
+    fn known(&self, text: &str, ranges: &mut Vec<Range<usize>>, hits: &mut Vec<Hit>) {
+        let (Some(automaton), Some(overlapping)) = (&self.automaton, &self.overlapping) else {
+            return;
+        };
+        let mut found = Vec::new();
+        for at in automaton.find_iter(text) {
+            found.push(at.range());
+            self.add_hit(hits, at.pattern().as_usize());
+        }
+        if found.is_empty() {
+            return;
+        }
+        let leftmost = redact::merge(found.clone());
+        for at in overlapping.find_overlapping_iter(text) {
+            let range = at.range();
+            let around = leftmost.partition_point(|l| l.end < range.end);
+            if leftmost.get(around).is_some_and(|l| l.start <= range.start) {
+                continue;
+            }
+            found.push(range);
+            self.add_hit(hits, at.pattern().as_usize());
+        }
+        ranges.extend(found);
     }
 
     /// What [`Self::mask`] would find in `text`, without masking.
@@ -219,6 +311,45 @@ impl SecretValues {
     }
 }
 
+/// [`SecretValues::sanitize`] with the values of several registries (a worker's and
+/// its coordinator's, a sender's and its recipient's), in one pass: all are found
+/// in `text` as it is before any is masked, so that one's mask never cuts another's value.
+pub fn sanitize_all(registries: &[&SecretValues], text: &str) -> Sanitized {
+    let (ranges, redacted, hits) = sanitize_ranges(registries, text);
+    let text = match ranges.is_empty() {
+        true => text.to_owned(),
+        false => redact::replace(text, &ranges),
+    };
+    Sanitized {
+        text,
+        redacted,
+        hits,
+    }
+}
+
+/// What [`sanitize_all`] replaces in `text` (sorted, apart), whether the
+/// redaction found something, and the values found.
+fn sanitize_ranges(
+    registries: &[&SecretValues],
+    text: &str,
+) -> (Vec<Range<usize>>, bool, Vec<Hit>) {
+    let formats = redact::ranges(text);
+    let (known, hits) = known_all(registries, text);
+    let redacted = !formats.is_empty();
+    (redact::merge([known, formats].concat()), redacted, hits)
+}
+
+fn known_all(registries: &[&SecretValues], text: &str) -> (Vec<Range<usize>>, Vec<Hit>) {
+    let mut ranges = Vec::new();
+    let mut hits = Vec::new();
+    for values in registries {
+        let mut found = Vec::new();
+        values.known(text, &mut ranges, &mut found);
+        merge(&mut hits, found);
+    }
+    (ranges, hits)
+}
+
 fn walk(value: &mut Value, visit: &mut dyn FnMut(&mut String)) {
     match value {
         Value::String(text) => visit(text),
@@ -249,6 +380,7 @@ pub fn merge(hits: &mut Vec<Hit>, found: Vec<Hit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codeharness_store::redact::REDACTED;
     use serde_json::json;
 
     const VALUE: &str = "Zx9-s3cr3t-Value-0123";
@@ -283,6 +415,115 @@ mod tests {
             value,
             json!({ "a": [format!("x{REDACTED}"), 1], "b": { "c": "kept" } })
         );
+    }
+
+    /// Base64: `+` and `/` end a token of a known format, not the value.
+    const BASE64_VALUE: &str = "Fk3dQ9xLm2Vb7RtYp4Zw+Hn8/Jc5sKe1Ua6";
+
+    #[test]
+    fn a_known_value_after_a_known_format_is_masked_whole() {
+        let values = SecretValues::new(&[(".env".into(), vec![BASE64_VALUE.into()])]);
+        let text = format!("Authorization: Bearer {BASE64_VALUE}\nnext");
+        let sanitized = values.sanitize(&text);
+        assert_eq!(sanitized.text, format!("Authorization: {REDACTED}\nnext"));
+        assert!(sanitized.redacted);
+        assert_eq!(sanitized.hits.len(), 1);
+        // `mask` alone is the old masking: the value, not its token.
+        let (masked, _) = values.mask(&text).unwrap();
+        assert_eq!(masked, format!("Authorization: Bearer {REDACTED}\nnext"));
+    }
+
+    /// Two values that share bytes: both masked whole, both named.
+    #[test]
+    fn overlapping_values_are_both_masked_and_named() {
+        let values = SecretValues::new(&[
+            (".env".into(), vec!["Fk3dQ9xLm2Vb7RtYp4Zw+Hn8".into()]),
+            ("api/.env".into(), vec!["Hn8/Jc5sKe1Ua6".into()]),
+        ]);
+        let sanitized =
+            values.sanitize("Authorization: Bearer Fk3dQ9xLm2Vb7RtYp4Zw+Hn8/Jc5sKe1Ua6 end");
+        assert_eq!(sanitized.text, format!("Authorization: {REDACTED} end"));
+        let files: Vec<&str> = sanitized.hits.iter().map(|h| h.file.as_str()).collect();
+        assert_eq!(files, [".env", "api/.env"]);
+        // Outside any token too.
+        let sanitized = values.sanitize("x Fk3dQ9xLm2Vb7RtYp4Zw+Hn8/Jc5sKe1Ua6 y");
+        assert_eq!(sanitized.text, format!("x {REDACTED} y"));
+        assert_eq!(sanitized.hits.len(), 2);
+    }
+
+    /// The values of two registries, found in the text as it is before any is masked.
+    #[test]
+    fn two_registries_are_one_pass() {
+        let worker = SecretValues::new(&[(".env".into(), vec!["Fk3dQ9xLm2Vb7RtYp4Zw+Hn8".into()])]);
+        let coordinator = SecretValues::new(&[(".env".into(), vec!["Hn8/Jc5sKe1Ua6".into()])]);
+        let text = "Bearer Fk3dQ9xLm2Vb7RtYp4Zw+Hn8/Jc5sKe1Ua6 end";
+        let sanitized = sanitize_all(&[&worker, &coordinator], text);
+        assert_eq!(sanitized.text, format!("{REDACTED} end"));
+        assert_eq!(sanitized.hits.len(), 1, "one file, one form: named once");
+        let sanitized = sanitize_all(&[&worker], text);
+        assert_eq!(sanitized.text, format!("{REDACTED}/Jc5sKe1Ua6 end"));
+    }
+
+    #[test]
+    fn a_known_value_inside_a_longer_token_takes_the_whole_token() {
+        let values = values();
+        let text = format!("Bearer XyPre{VALUE}PostQz end");
+        let sanitized = values.sanitize(&text);
+        assert_eq!(sanitized.text, format!("{REDACTED} end"));
+        assert!(sanitized.redacted && sanitized.hits.len() == 1);
+        assert_eq!(
+            values.mask(&text).unwrap().0,
+            format!("Bearer XyPre{REDACTED}PostQz end")
+        );
+    }
+
+    #[test]
+    fn sanitize_without_a_value_is_the_redaction() {
+        let values = values();
+        for (text, expected, redacted) in [
+            ("nothing here", "nothing here".to_owned(), false),
+            (
+                "a ghp_abcdefghijklmnopqrstuvwxyz0123456789 b",
+                format!("a {REDACTED} b"),
+                true,
+            ),
+            (
+                "x -----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\ny",
+                format!("x {REDACTED}\ny"),
+                true,
+            ),
+            // The second `Bearer` is the body of the first candidate, and a prefix.
+            (
+                "sk-ant-abcdefghijklmnopBearer Bearer AbCdEfGhIjKlMnOpQrSt",
+                format!("{REDACTED} {REDACTED}"),
+                true,
+            ),
+            (
+                "Bearer short, sk-learn",
+                "Bearer short, sk-learn".to_owned(),
+                false,
+            ),
+        ] {
+            let sanitized = values.sanitize(text);
+            assert_eq!(sanitized.text, expected, "{text:?}");
+            assert_eq!(sanitized.redacted, redacted, "{text:?}");
+            assert!(sanitized.hits.is_empty());
+        }
+        let sanitized = SecretValues::default().sanitize(&format!("Bearer {VALUE}xx"));
+        assert_eq!(sanitized.text, REDACTED);
+        // A value and a token apart: each its own label.
+        let text = format!("{VALUE} and sk-ant-api03-AbCdEfGhIjKlMnOpQrSt");
+        let sanitized = values.sanitize(&text);
+        assert_eq!(sanitized.text, format!("{REDACTED} and {REDACTED}"));
+    }
+
+    #[test]
+    fn json_values_are_sanitized_string_by_string() {
+        let values = SecretValues::new(&[(".env".into(), vec![BASE64_VALUE.into()])]);
+        let mut value = json!({ "h": [format!("Bearer {BASE64_VALUE}")], "k": "kept", "n": 1 });
+        let found = values.sanitize_value(&mut value);
+        assert!(found.redacted && found.hits.len() == 1);
+        assert_eq!(value, json!({ "h": [REDACTED], "k": "kept", "n": 1 }));
     }
 
     #[test]
@@ -332,5 +573,15 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(out, masked);
         assert!(scanned.as_millis() < 500 && streamed.as_millis() < 1000);
+
+        // A known value that looks like a PEM delimiter, repeated over a megabyte
+        // (a job's log): the redaction reads the text once, not once per occurrence.
+        let pem = SecretValues::new(&[(".env".into(), vec!["-----BEGIN Ab9Cd8".into()])]);
+        let log = "-----BEGIN Ab9Cd8 retry\n".repeat(1024 * 1024 / 24);
+        let started = std::time::Instant::now();
+        let sanitized = pem.sanitize(&log);
+        let spent = started.elapsed();
+        println!("1 MB of a PEM-looking value sanitized in {spent:?}");
+        assert!(!sanitized.text.contains("Ab9Cd8") && spent.as_millis() < 1000);
     }
 }

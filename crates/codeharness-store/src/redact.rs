@@ -1,6 +1,7 @@
 //! Secret redaction applied to every journaled payload, before writing.
 //! Heuristic: known token prefixes and PEM private keys.
 use serde_json::Value;
+use std::ops::Range;
 
 pub const REDACTED: &str = "[secret expurgé]";
 
@@ -22,64 +23,133 @@ fn is_token_char(c: char) -> bool {
 }
 
 pub fn redact(text: &str) -> String {
-    let mut out = redact_pem(text);
+    replace(text, &ranges(text))
+}
+
+/// Where [`redact`] replaces in `text`: the byte ranges of its private keys and
+/// tokens of a known format, found in `text` as it is, sorted, and merged when
+/// they overlap or touch. Another masking (the known values of `codeharness-core`)
+/// adds its own ranges to these before [`replace`], so that neither cuts what the
+/// other would have found.
+pub fn ranges(text: &str) -> Vec<Range<usize>> {
+    let mut found = pem_ranges(text);
     for (prefix, min) in PREFIXES {
-        let mut result = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(at) = rest.find(prefix) {
+        // The run of token characters last measured: a body that starts in it ends
+        // where it ends, so each run is read once however many prefixes it holds.
+        let mut run: Range<usize> = 0..0;
+        let mut from = 0;
+        while let Some(at) = text[from..].find(prefix).map(|at| from + at) {
             let body_start = at + prefix.len();
-            let body_len = rest[body_start..]
-                .char_indices()
-                .find(|(_, c)| !is_token_char(*c))
-                .map_or(rest.len() - body_start, |(i, _)| i);
-            // A token glued to a preceding word ("task-sk-…") is still a token.
-            if body_len >= *min {
-                result.push_str(&rest[..at]);
-                result.push_str(REDACTED);
-            } else {
-                result.push_str(&rest[..body_start + body_len]);
+            if body_start < run.start || body_start > run.end {
+                let len = text[body_start..]
+                    .char_indices()
+                    .find(|(_, c)| !is_token_char(*c))
+                    .map_or(text.len() - body_start, |(i, _)| i);
+                run = body_start..body_start + len;
             }
-            rest = &rest[body_start + body_len..];
+            // A token glued to a preceding word ("task-sk-…") is still a token.
+            if run.end - body_start >= *min {
+                found.push(at..run.end);
+            }
+            // Every occurrence, even inside a body: `Bearer Bearer <token>` holds two
+            // candidates, and the second is the token. Every prefix starts in ASCII.
+            from = at + 1;
         }
-        result.push_str(rest);
-        out = result;
     }
+    merge(found)
+}
+
+/// `ranges` sorted, those that overlap or touch made one.
+pub fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// `text` with each of `ranges` (sorted, apart, on char boundaries) replaced by [`REDACTED`].
+pub fn replace(text: &str, ranges: &[Range<usize>]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for range in ranges {
+        out.push_str(&text[last..range.start]);
+        out.push_str(REDACTED);
+        last = range.end;
+    }
+    out.push_str(&text[last..]);
     out
 }
 
-fn redact_pem(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("-----BEGIN ") {
+/// The first occurrence of `needle` at or after a position, for positions that
+/// only grow: the text after the last answer is not read again.
+struct Finder<'a> {
+    text: &'a str,
+    needle: &'static str,
+    /// The last position asked from, and the answer.
+    last: Option<(usize, Option<usize>)>,
+}
+
+impl<'a> Finder<'a> {
+    fn new(text: &'a str, needle: &'static str) -> Self {
+        Self {
+            text,
+            needle,
+            last: None,
+        }
+    }
+
+    fn from(&mut self, from: usize) -> Option<usize> {
+        if let Some((asked, found)) = self.last {
+            if asked <= from && found.is_none_or(|at| at >= from) {
+                return found;
+            }
+        }
+        let found = self.text[from..].find(self.needle).map(|at| from + at);
+        self.last = Some((from, found));
+        found
+    }
+}
+
+/// Linear in `text`: each delimiter is searched forward only, so a text that
+/// repeats `-----BEGIN ` without an end is read once, not once per occurrence.
+fn pem_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut begins = Finder::new(text, "-----BEGIN ");
+    let mut lf = Finder::new(text, "-----\n");
+    let mut crlf = Finder::new(text, "-----\r\n");
+    let mut private = Finder::new(text, "PRIVATE KEY");
+    let mut ends = Finder::new(text, "-----END ");
+    let mut closes = Finder::new(text, "-----");
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(start) = begins.from(from) {
         // The header line ends with LF or CRLF: a key copied from Windows is a key all the same.
-        let header = &rest[start..];
-        let header_end = [header.find("-----\n"), header.find("-----\r\n")]
+        let header_end = [lf.from(start), crlf.from(start)]
             .into_iter()
             .flatten()
-            .min()
-            .map(|i| start + i);
-        let is_private = header_end.is_some_and(|end| rest[start..end].contains("PRIVATE KEY"));
+            .min();
+        let is_private = header_end.is_some_and(|end| {
+            private
+                .from(start)
+                .is_some_and(|at| at + "PRIVATE KEY".len() <= end)
+        });
         if !is_private {
-            out.push_str(&rest[..start + 11]);
-            rest = &rest[start + 11..];
+            from = start + 11;
             continue;
         }
-        out.push_str(&rest[..start]);
-        out.push_str(REDACTED);
         // Up to the END line, or the end of the text when it is cut off.
-        rest = match rest[start..].find("-----END ") {
-            Some(end) => {
-                let after = start + end + 9;
-                match rest[after..].find("-----") {
-                    Some(close) => &rest[after + close + 5..],
-                    None => "",
-                }
-            }
-            None => "",
-        };
+        let end = ends
+            .from(start)
+            .and_then(|end| closes.from(end + 9).map(|close| close + 5))
+            .unwrap_or(text.len());
+        found.push(start..end);
+        from = end;
     }
-    out.push_str(rest);
-    out
+    found
 }
 
 /// The base64 of an image never reaches the journal: a `data:image/…;base64,`
@@ -200,6 +270,54 @@ mod tests {
         );
         let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n";
         assert_eq!(redact(cert), cert);
+    }
+
+    #[test]
+    fn every_occurrence_of_a_prefix_is_a_candidate() {
+        // The first `Bearer` is the short body of the first candidate; the second is a token.
+        let text = "sk-ant-abcdefghijklmnopBearer Bearer AbCdEfGhIjKlMnOpQrSt";
+        assert_eq!(redact(text), format!("{REDACTED} {REDACTED}"));
+        let text = "x Bearer Bearer AbCdEfGhIjKlMnOpQrSt y";
+        assert_eq!(redact(text), format!("x Bearer {REDACTED} y"));
+        // A body that holds the start of another token: both go, as one.
+        let text = "Bearer aaaaaaaaaaaaaaaaaaaaaBearer bbbbbbbbbbbbbbbbbbbbbbbbb end";
+        assert_eq!(redact(text), format!("{REDACTED} end"));
+    }
+
+    /// These texts were read once per occurrence of a delimiter.
+    #[test]
+    fn delimiters_repeated_over_a_megabyte_stay_linear() {
+        for unit in [
+            "-----BEGIN Ab9Cd8 ",
+            "-----BEGIN PRIVATE KEY ",
+            "-----BEGIN RSA PRIVATE KEY-----\n-----END ",
+            "sk-",
+            "Bearer ",
+        ] {
+            let text = unit.repeat(1024 * 1024 / unit.len());
+            let started = std::time::Instant::now();
+            let _ = ranges(&text);
+            let spent = started.elapsed();
+            println!("{unit:?} over 1 MB: {spent:?}");
+            assert!(spent.as_millis() < 500, "{unit:?}: {spent:?}");
+        }
+    }
+
+    #[test]
+    fn ranges_are_found_in_the_text_as_it_is_and_merged() {
+        // Glued to a `Bearer ` token, a `ghp_` one takes the whole token with it.
+        let glued = "x Bearer abcghp_abcdefghijklmnopqrstuvwxyz0123456789 y";
+        assert_eq!(ranges(glued), vec![(2..glued.len() - 2)]);
+        assert_eq!(redact(glued), format!("x {REDACTED} y"));
+        // Two tokens apart: two ranges, two labels.
+        let apart = "sk-ant-api03-AbCdEfGhIjKlMnOpQrSt, xoxb-abcdefghijklmnopqrstuv";
+        assert_eq!(ranges(apart).len(), 2);
+        assert!(ranges("nothing, sk-learn, Bearer short").is_empty());
+        assert_eq!(merge(vec![5..9, 0..2, 2..4, 8..12]), [0..4, 5..12]);
+        assert_eq!(
+            replace("abcdef", &[1..2, 4..6]),
+            format!("a{REDACTED}cd{REDACTED}")
+        );
     }
 
     #[test]

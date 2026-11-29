@@ -38,6 +38,5 @@ pub(in crate::harness) struct ExplicitMessages {
 }
 
 pub(super) fn masked_message(text: &str, values: &SecretValues) -> String {
-    let masked = values.mask(text);
-    codeharness_store::redact::redact(masked.as_ref().map_or(text, |(text, _)| text.as_str()))
+    values.sanitize(text).text
 }

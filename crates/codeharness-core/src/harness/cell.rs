@@ -375,10 +375,12 @@ pub(super) fn engine_output(
     if restored > 0 {
         value["variablesRestored"] = json!(super::rlm::restored_note(restored));
     }
-    let redacted = crate::taint::value_holds_secret(&value);
-    let masked = values.mask_value(&mut value);
-    if redacted {
-        codeharness_store::redact::redact_value(&mut value);
-    }
-    (value, Held { redacted, masked })
+    let cleaned = values.sanitize_value(&mut value);
+    (
+        value,
+        Held {
+            redacted: cleaned.redacted,
+            masked: cleaned.hits,
+        },
+    )
 }

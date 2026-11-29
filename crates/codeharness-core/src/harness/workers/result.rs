@@ -111,7 +111,7 @@ impl Harness {
         };
         // Masked here, with the worker's own values found from the task the name
         // resolved to (DEV-ESC-115): a plan node's id names no task of its own.
-        let mut text = text.join("\n\n");
+        let text = text.join("\n\n");
         let values = self
             .worker_values(&record.task, &events)
             .map_err(|e| {
@@ -121,13 +121,19 @@ of it is shown: {e}",
                     record.task
                 ))
             })?;
-        for values in values {
-            if let Some((masked, hits)) = values.mask(&text) {
-                text = masked;
-                for hit in hits {
-                    sources.push(TaintSource::masked("worker", None, &hit));
-                }
-            }
+        // With the coordinator's and the redaction, in one pass over the text as it
+        // is: the mask of one registry must not cut a value of the other, nor a token
+        // the redaction would find (`run_worker_tool` then finds nothing left).
+        let coordinator = task.secrets.values();
+        let mut registries: Vec<&SecretValues> = values.iter().map(|v| v.as_ref()).collect();
+        registries.push(&coordinator);
+        let sanitized = crate::secret_values::sanitize_all(&registries, &text);
+        let text = sanitized.text;
+        for hit in sanitized.hits {
+            sources.push(TaintSource::masked("worker", None, &hit));
+        }
+        if sanitized.redacted {
+            sources.push(TaintSource::redacted("worker", None));
         }
         let (mail_sources, read) = self.read_finished_mail(&task.id, &record.task, status.turn)?;
         sources.extend(mail_sources);

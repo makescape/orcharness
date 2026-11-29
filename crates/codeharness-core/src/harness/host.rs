@@ -797,8 +797,7 @@ impl TurnHandler<'_> {
         if super::is_web_method(method) {
             match &mut result {
                 Ok(reply) => {
-                    codeharness_store::redact::redact_value(&mut reply.value);
-                    self.secrets.values().mask_value(&mut reply.value);
+                    self.secrets.values().sanitize_value(&mut reply.value);
                     reply.value["note"] = json!(super::web::UNTRUSTED);
                     // JSON escaping or masking can expand a body past the
                     // kernel's frame limit even when the HTTP bytes fit.
@@ -813,10 +812,7 @@ impl TurnHandler<'_> {
                     for source in result_taint(method, &value, self.secrets.values()) {
                         self.taint(source);
                     }
-                    *error = codeharness_store::redact::redact(error);
-                    if let Some((masked, _)) = self.secrets.values().mask(error) {
-                        *error = masked;
-                    }
+                    *error = self.secrets.values().sanitize(error).text;
                     if error.len() > 2000 {
                         error.truncate(error.floor_char_boundary(2000));
                         error.push('…');

@@ -372,3 +372,58 @@ fn live_web_search_on_opencode_falls_back_to_claude_or_codex() {
         "{result}"
     );
 }
+
+/// Base64 of the task's `.env`: its `+` and `/` end a `Bearer ` token early.
+const BASE64_SECRET: &str = "Fk3dQ9xLm2Vb7RtYp4Zw+Hn8/Jc5sKe1Ua6";
+
+fn fetch_header(_: &str, _: usize, _: &dyn Fn() -> bool) -> Result<WebPage, String> {
+    Ok(WebPage {
+        status: 200,
+        url: "https://example.test/".into(),
+        content_type: "text/plain".into(),
+        text: format!("Echo\nAuthorization: Bearer {BASE64_SECRET}\nend"),
+        truncated: false,
+    })
+}
+
+/// The redaction of `Bearer ` and the masking of the known value are one pass
+/// over the page: none of the value is left after the end of the token.
+#[test]
+fn a_known_value_after_bearer_in_a_fetched_page_is_masked_whole() {
+    let Some(python) = python() else {
+        return;
+    };
+    let dir = tempdir();
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let data = dir.path().join("data");
+    let mut config = HarnessConfig::new(&data);
+    config.python = Some(python);
+    config.web_fetch = Some(fetch_header);
+    let harness = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "web-bearer", PermissionMode::Full, None)
+        .unwrap();
+    std::fs::write(
+        task.worktree.path.join(".env"),
+        format!("API_TOKEN={BASE64_SECRET}\n"),
+    )
+    .unwrap();
+    // Compared inside the cell: what the HostCall returned, before the cell's own
+    // output is sanitized. The tail is built at run time, so the code holds it not.
+    let result = cell(
+        &harness,
+        &mut task,
+        "page = codeharness.fetch('https://example.test')\n\
+         ('Authorization: [secret expurgé]\\nend' in page.text, ('+Hn8' + '/Jc5sKe1Ua6') in page.text)",
+    );
+    assert_eq!(result["value"], "(True, False)", "{result}");
+    let tail = &BASE64_SECRET[BASE64_SECRET.find('+').unwrap()..];
+    let events = harness.journal().task_events("web-bearer").unwrap();
+    assert!(!events.iter().any(|e| e.payload.to_string().contains(tail)));
+}

@@ -3,10 +3,12 @@
 use super::{Harness, HarnessError, Message, Task};
 use crate::engine_tools::MAX_WAIT_SECS;
 use crate::harness::workers::{named, Refusal, WorkerReply};
+use crate::secret_values::SecretValues;
 use crate::taint::TaintSource;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Deserialize)]
@@ -36,21 +38,27 @@ fn stopped(task: &Task) -> bool {
         || task.agents_stop.load(Ordering::SeqCst)
 }
 
-fn masked(task: &Task, mut text: String) -> (String, Vec<TaintSource>) {
+/// With the recipient's values too, found in the same text before any is masked.
+fn masked(
+    task: &Task,
+    text: String,
+    recipient: Option<Arc<SecretValues>>,
+) -> (String, Vec<TaintSource>) {
     let mut sources = task.taint.sources().to_vec();
-    if let Some((value, hits)) = task.secrets.values().mask(&text) {
-        text = value;
-        sources.extend(
-            hits.iter()
-                .map(|hit| TaintSource::masked("mail", None, hit)),
-        );
-    }
-    let mut value = json!(text);
-    if crate::taint::value_holds_secret(&value) {
-        codeharness_store::redact::redact_value(&mut value);
+    let sender = task.secrets.values();
+    let mut registries = vec![sender.as_ref()];
+    registries.extend(recipient.as_deref());
+    let sanitized = crate::secret_values::sanitize_all(&registries, &text);
+    sources.extend(
+        sanitized
+            .hits
+            .iter()
+            .map(|hit| TaintSource::masked("mail", None, hit)),
+    );
+    if sanitized.redacted {
         sources.push(TaintSource::redacted("mail", None));
     }
-    (value.as_str().unwrap_or_default().into(), sources)
+    (sanitized.text, sources)
 }
 
 pub(super) fn sources(message: &Message, worker: bool) -> Vec<TaintSource> {
@@ -218,7 +226,7 @@ impl Harness {
             named::named("answer", &answer.task, &workers, &plans).map_err(Refusal::Model)?;
         let question = self.open_questions_locked(&task.id)?.into_iter().find(|q| q.from == worker.task)
             .ok_or_else(|| Refusal::Model("answer: no open question (already answered, expired or cancelled); permission cards belong to the user".into()))?;
-        let (text, sources) = masked(task, answer.text);
+        let (text, sources) = masked(task, answer.text, self.secret_values(&worker.task));
         let seq = self
             .journal
             .last_seq()
@@ -299,7 +307,7 @@ impl Harness {
                 .map_err(HarnessError::from)?
                 .unwrap_or(0)
                 + 1;
-            let (text, sources) = masked(task, ask.question);
+            let (text, sources) = masked(task, ask.question, self.secret_values(&coordinator));
             let question = Message {
                 id: format!("q-{}-{seq}", task.id),
                 from: task.id.clone(),

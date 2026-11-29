@@ -193,12 +193,7 @@ impl TurnHandler<'_> {
         let answer = answer.ok_or("no engine place available for web search")??;
         let Some(hits) = search_hits(&answer, max) else {
             // Sanitize before cutting so a secret that crosses the limit is still masked.
-            let redacted = codeharness_store::redact::redact(&answer);
-            let sanitized = self
-                .secrets
-                .values()
-                .mask(&redacted)
-                .map_or(redacted, |(masked, _)| masked);
+            let sanitized = self.secrets.values().sanitize(&answer).text;
             *answer_excerpt = Some(sanitized.chars().take(SEARCH_EXCERPT_CHARS).collect());
             return Err(
                 "web search returned an invalid JSON list of title, url and snippet".into(),

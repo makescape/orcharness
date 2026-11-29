@@ -127,12 +127,42 @@ in `harness/secrets.rs`.
   characters that depend only on it), URL-encoded (`%XX` uppercase and lowercase, with or without `/` kept), JSON-escaped;
   a form shorter than 8 characters is excluded. An Aho-Corasick automaton (crate `aho-corasick`, already in the tree via
   `ignore` and `regex`), longest match first from the left, replaces each occurrence with `[secret expurgé]`.
+- **One pass with the redaction** (29/11/2026): where the redaction of known formats and the masking of known values
+  both apply, they are computed on the same original text and their union is replaced, ranges that overlap or touch
+  becoming one `[secret expurgé]` (`SecretValues::sanitize`, `sanitize_value` for JSON, `sanitize_all` for several
+  registries; the redaction's ranges are `codeharness_store::redact::ranges`, which `redact` replaces alone). One after
+  the other, the first cut what the second looked for: the redaction stopped a `Bearer ` token at the first `+` or `/` of
+  a base64 value and left the end of the value legible (`Authorization: [secret expurgé]+Hn8/…`); masking first left the
+  two ends of a longer token (`Bearer XyPre[secret expurgé]PostQz`). The values are matched leftmost and longest first,
+  then every match that overlaps them without lying inside one: two values that share bytes are both masked whole and
+  both named. `sanitize` reports `redacted` when the original text holds a known format (what `holds_secret` says) and
+  the values found (`hits`). It is used by the cell's output for the engine (`engine_output`), `Harness::record` (every
+  journaled event; the journal then redacts again and finds nothing left), the budget pool, the idempotent mail and a
+  plan's claim, the web reply, its error and its answer excerpt, the card of a permission, a sub-agent's cells and report,
+  a worker's output, the native memory block, explicit messages, mail and `rlm.job_tail`. Where two registries meet, all
+  are found in one pass before any is masked: a worker's result with the worker's values and the coordinator's, a mail or
+  a question with the sender's and the recipient's, a worker's finished mail with both. `mask` and the output stream are
+  the masking as it was before (values alone, leftmost and longest), and a place that hands its text to no redaction
+  keeps it (the secret broker's response to the cell). In a journaled event and an idempotent mail, images leave
+  first (`strip_images`), as in the journal: the base64 of one may look like a known format, and redacting it would
+  keep it from being recognised as an image. The redaction itself examines every occurrence
+  of every prefix in the original text: `sk-ant-…Bearer Bearer <token>` redacts both tokens, a `ghp_` token glued to a
+  `Bearer ` one goes whole. A test (`secret_values/differential.rs`) keeps the old redaction, the old masking and the
+  orders the callers applied them in, and checks over 34,000 texts (the review's, every sequence of up to three
+  fragments among prefixes, known values and delimiters, 20,000 longer ones) that no byte the old chains hid shows; it
+  also checks the stream against the old one, chunk by chunk, with the number of its hits. The test assembles whole
+  fragments only: it does not reach pieces of values or of delimiters, encoded forms, or JSON values. One exception to
+  "no byte shows again" is known and not fixed: when a known value is itself a PEM delimiter (`-----BEGIN Ab9Cd8`, a
+  form the reading of secret files never yields), the old order mask-then-redact hid the body of a private key that
+  followed it, and the union shows it. Still on redact-then-mask: an engine's exit lines (`engine_exit.rs`, then
+  `record` from `engine_restart.rs`), where a known value after `Bearer ` keeps its end.
 - **Where**: `Harness::record` masks every journaled event under the task (`kernel.exec`, `kernel.output`, `kernel.result`,
   `host.call`, `host.result`, `agent.*`, `tool.result`, cards…), and `authorize` masks the card shown to the user. What goes
   to the model and taints the task (`TaintSource::Masked`: `at`, `method`, `file`, `form`): cell output chunk by chunk
   (`StreamMasker`: a chunk is published only up to the first point where a form might begin but not be complete; the rest
   waits for the next chunk in its stream or the end of the cell, so a value split between two chunks is never partly
-  journaled), then the full output and last-line value (`engine_output`), HostCall parameters and result (`codeharness.grep`
+  journaled. It masks the values alone: a token of a known format around a value keeps what is outside the value in
+  each chunk, `Bearer XyPre[secret expurgé]PostQz`, in the journal and in what the engine reads), then the full output and last-line value (`engine_output`), HostCall parameters and result (`codeharness.grep`
   included: its lines go to the kernel, then to the model through output), sub-agent cells and report, worker result
   (coordinator values, and the worker's if it is open in this harness). The card names the file and form ("a `.env` value
   (base64) masked in mcp.call parameters").
@@ -153,7 +183,14 @@ in `harness/secrets.rs`.
   nothing and only `kernel.files` rereads the file after the cell (masked in what goes to the engine, not in chunks); a
   value printed before being written to a secret file, or written by the model itself (`kernel.exec`, before it is known),
   is written in cleartext to the journal. An image is still neither redacted nor read: only its provenance taints ("Images"
-  below).
+  below). The union covers what each masking finds: a value cut by a line break (base64 wrapped at 76 columns) or
+  encoded in a form `forms.rs` does not make is not found, and a token of a known format around it is redacted only when
+  it is long enough on its own. The output chunks are masked by the stream, then redacted one by one by `record`: a token
+  cut between two chunks is redacted in neither, and the ends of a token around a value (`XyPre`, `PostQz`) stay, in the
+  journal; the whole output the engine reads is sanitized again, but from those masked chunks, so it hides a token cut
+  between chunks, not the ends of a token around a value. The card of a permission is sanitized after
+  `journal_preview` has cut each string at 2,000 bytes: a value across the cut leaves its first bytes in the card and
+  its journal; its summary (`summarize`) is built from the input itself, and a web search's query appears in it as is.
 
 ## Images (DEV-ESC-88, 08/11/2026)
 

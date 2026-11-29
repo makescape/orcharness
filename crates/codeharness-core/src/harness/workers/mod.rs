@@ -304,13 +304,13 @@ worker starts now. Say where things stand and end your turn"
             "stdout": text,
             "durationMs": started.elapsed().as_millis() as u64,
         });
-        if crate::taint::value_holds_secret(&output) {
+        // The coordinator's values; `result` sanitized with the worker's own and the
+        // coordinator's already, in one pass, with the task its name resolved to.
+        let cleaned = task.secrets.values().sanitize_value(&mut output);
+        if cleaned.redacted {
             sources.push(TaintSource::redacted("worker", None));
-            codeharness_store::redact::redact_value(&mut output);
         }
-        // The coordinator's values; `result` masked the worker's own already, with the
-        // task its name resolved to.
-        for hit in task.secrets.values().mask_value(&mut output) {
+        for hit in cleaned.hits {
             sources.push(TaintSource::masked("worker", None, &hit));
         }
         // Keep the legacy event order with both flags off. Messaging readers must

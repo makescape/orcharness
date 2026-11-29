@@ -263,8 +263,13 @@ impl Harness {
         if report && crate::taint::value_holds_secret(&payload) {
             provenance.push(crate::taint::TaintSource::redacted("worker", None));
         }
+        // Images leave first, as the journal does it: the base64 of one may look like a
+        // known token format, and redacting it would keep it from being seen as an image.
+        codeharness_store::redact::strip_images(&mut payload);
+        // The redaction with the masking, in one pass over the payload as it is: the
+        // journal redacts again what it writes, and finds nothing left.
         if let Some(values) = self.secret_values(task_id) {
-            let hits = values.mask_value(&mut payload);
+            let hits = values.sanitize_value(&mut payload).hits;
             if report {
                 provenance.extend(
                     hits.iter()

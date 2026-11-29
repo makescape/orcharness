@@ -693,8 +693,7 @@ fn latest_plan<'a>(plans: &'a [ReplayedPlan], id: &str) -> Result<&'a ReplayedPl
 fn verify_reviewable(task: &Task, payload: &Value) -> Result<(), Refusal> {
     let mut clean = payload.clone();
     codeharness_store::redact::strip_images(&mut clean);
-    codeharness_store::redact::redact_value(&mut clean);
-    task.secrets.values().mask_value(&mut clean);
+    task.secrets.values().sanitize_value(&mut clean);
     if clean != *payload {
         return Err(Refusal::Model(
             "The proposal contains data that would be hidden from the human reviewer.".into(),

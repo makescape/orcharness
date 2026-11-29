@@ -1,5 +1,5 @@
 use super::{Harness, HarnessError, Task};
-use crate::secret_values::{SecretValues, StreamMasker};
+use crate::secret_values::{stream, Hit, SecretValues};
 use crate::taint::TaintSource;
 use codeharness_kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
 use codeharness_protocol::Stream;
@@ -351,28 +351,17 @@ impl Jobs {
                     .filter(|n| (1..=200).contains(n))
                     .ok_or("lines must be between 1 and 200")? as usize;
                 let output = job.output.lock().unwrap_or_else(|p| p.into_inner());
-                let mut masker = StreamMasker::default();
-                let (mut text, mut hits) = masker.push(values, 0, &output.text);
                 let complete = job
                     .completion
                     .as_ref()
                     .is_some_and(|end| end.exit_code.is_some())
                     && !output.truncated;
-                if complete {
-                    for (_, last, found) in masker.finish(values) {
-                        text.push_str(&last);
-                        hits.extend(found);
-                    }
-                } else {
-                    // The final partial line may contain the start of a credential.
-                    text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
-                }
+                let (redacted, hits, redacted_found) = tail_text(values, &output.text, complete);
                 let mut sources: Vec<_> = hits
                     .iter()
                     .map(|hit| TaintSource::masked("job", None, hit))
                     .collect();
-                let redacted = codeharness_store::redact::redact(&text);
-                if text != redacted {
+                if redacted_found {
                     sources.push(TaintSource::redacted("job", None));
                 }
                 let tail: Vec<_> = redacted.lines().rev().take(lines).collect();
@@ -621,4 +610,22 @@ impl Harness {
         }
         Ok(())
     }
+}
+
+/// What `rlm.job_tail` may show of a command's log, masked and redacted in one
+/// pass over the log as it is ([`SecretValues::sanitize`]), and what was found.
+/// A log still growing stops before a value that may not be complete yet
+/// ([`stream::ready_end`]), then at its last full line: the final partial line
+/// may hold the start of a credential.
+fn tail_text(values: &SecretValues, log: &str, complete: bool) -> (String, Vec<Hit>, bool) {
+    let ready = match complete {
+        true => log,
+        false => &log[..stream::ready_end(values, log)],
+    };
+    let sanitized = values.sanitize(ready);
+    let mut text = sanitized.text;
+    if !complete {
+        text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
+    }
+    (text, sanitized.hits, sanitized.redacted)
 }
