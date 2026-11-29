@@ -107,7 +107,8 @@ if (args.includes('--archive')) {
   const archive = `${folder}.tar.gz`
   const temporary = `${archive}.${process.pid}.part`
   try {
-    run(['tar', '-czf', temporary, '-C', folder, 'harness.json', 'bin'], { COPYFILE_DISABLE: '1' })
+    // Every file the manifest lists, by name: nothing else of the folder enters the archive.
+    run(['tar', '-czf', temporary, '-C', folder, 'harness.json', ...Object.keys(files)], { COPYFILE_DISABLE: '1' })
     renameSync(temporary, archive)
   } finally {
     rmSync(temporary, { force: true })
