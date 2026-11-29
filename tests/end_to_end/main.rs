@@ -32,6 +32,9 @@ mod search_mcp;
 mod secret_values;
 mod secret_written;
 mod skills;
+mod stop;
+#[cfg(feature = "orchestration")]
+mod stop_mail;
 mod sub_agent_limit;
 mod support;
 #[cfg(feature = "orchestration")]

@@ -38,6 +38,9 @@ FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
 FAKE_TURN=stall_success / stall_auth a natural result arrives before the interrupt receipt
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
 FAKE_TURN=compaction  Claude Code compacts its context once, fails a second time, then the turn goes on as `tool`
+FAKE_TURN=started_hang  the model starts answering (a text frame), then nothing more
+FAKE_TURN=late_start_hang  silent for 1.5 s, then the text frame, then nothing more
+FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
 """
@@ -312,6 +315,11 @@ def run_turn(prompt):
               "session_id": "S1", "uuid": str(uuid.uuid4())})
     if mode == "hang":
         return
+    if mode in ("started_hang", "late_start_hang"):
+        if mode == "late_start_hang":
+            time.sleep(1.5)
+        assistant([{"type": "text", "text": "Je commence."}], api=request(0, 0))
+        return
     if mode == "crash":
         sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")
         sys.stderr.flush()
@@ -466,6 +474,8 @@ def main():
         return
     # `-p` from codeharness; the Agent SDK (bridge) starts the CLI in stream-json without it.
     if "-p" in args or "--input-format" in args:
+        if os.environ.get("FAKE_LIFETIME"):
+            threading.Timer(float(os.environ["FAKE_LIFETIME"]), lambda: os._exit(7)).start()
         stream()
 
 

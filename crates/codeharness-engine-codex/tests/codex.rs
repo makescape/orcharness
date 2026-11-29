@@ -69,6 +69,7 @@ const FAKE_VARS: &[&str] = &[
     "FAKE_MODELS",
     "FAKE_CODE",
     "FAKE_CALLS",
+    "FAKE_LIFETIME",
 ];
 
 // The fake is configured through process env vars: run these tests one at a time.
@@ -965,4 +966,61 @@ fn a_failed_codex_turn_is_not_continued_and_the_next_message_keeps_the_thread() 
     assert_eq!((summary.turn, summary.executed), (2, 1));
     assert_eq!(sent(&fake, "thread/start").len(), 1);
     assert_eq!(sent(&fake, "turn/start").len(), 2);
+}
+
+/// Stops the turn of `control` after `after`, from another thread, as a revocation does.
+fn stop_after(control: codeharness_core::harness::TurnControl, after: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        control.stop("le système d’orchestration a été révoqué");
+    });
+}
+
+/// A stop while Codex sends nothing is seen within a second, not at the turn timeout: its
+/// receive loop already asked the harness's guard every second, which now asks the stop.
+/// Codex confirms the interruption here, and the thread takes the next message.
+#[test]
+fn a_stop_reaches_a_silent_codex_turn_and_a_confirmed_thread_takes_the_next_message() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    // Its own lifetime: a stop not seen fails the test at 30 s, never hangs it.
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "hang_once"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(&fake, 64);
+    let mut task = harness.create_task(&repo, "codex-stop", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    stop_after(task.turn_control(), Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    assert!(
+        // The stop at 300 ms, seen within `STOP_POLL`, then a cleanup the fake answers.
+        started.elapsed() < Duration::from_millis(300 + 1000 + 1500),
+        "stop seen after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(error, codeharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    assert_eq!(sent(&fake, "turn/interrupt")[0]["params"]["turnId"], "U1");
+    assert_eq!(codeharness_core::engine::Engine::exited(&mut engine), None);
+    harness.close_task(task).unwrap();
+
+    let mut task = harness.reopen_task("codex-stop").unwrap().task;
+    let summary = harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap();
+    assert_eq!(summary.executed, 1);
+    assert_eq!(sent(&fake, "thread/start").len(), 1);
 }

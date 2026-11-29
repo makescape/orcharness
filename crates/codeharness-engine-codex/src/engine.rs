@@ -189,6 +189,9 @@ pub struct CodexEngine {
     thread_id: Option<String>,
     turn_id: Option<String>,
     turn_completed: bool,
+    /// The running turn's stop ([`Engine::watch_stop`]), watched once `turn/start` was
+    /// answered (the turn Codex accepted).
+    stop_probe: codeharness_core::engine::StopProbe,
     /// The last `account/rateLimits/updated` snapshot: names a used-up window.
     rate_limits: Option<Value>,
     /// Why the provider refused the failed turn ([`crate::refusal::classify`]).
@@ -324,6 +327,7 @@ impl CodexEngine {
             thread_id: None,
             turn_id: None,
             turn_completed: false,
+            stop_probe: Default::default(),
             rate_limits: None,
             refusal: None,
             deadline: None,
@@ -1026,12 +1030,20 @@ impl Engine for CodexEngine {
         })
     }
 
+    fn watch_stop(&mut self, stop: codeharness_core::engine::StopProbe) {
+        self.stop_probe = stop;
+    }
+
+    /// Once its turn was started (`turn/start` answered), a stop of the turn is looked at
+    /// every second the loop waits, and returned as an error with its reason: the turn then
+    /// ends by its usual stop path (`stop_with_usage`). Before that, nothing changes.
     fn next_guarded(
         &mut self,
         last: Option<ToolResult>,
         guard: &mut dyn FnMut() -> Result<(), EngineError>,
     ) -> Result<EngineStep, EngineError> {
         guard()?;
+        self.stopped_turn()?;
         if let Some(result) = last {
             let id = self
                 .pending_call
@@ -1045,6 +1057,7 @@ impl Engine for CodexEngine {
         }
         loop {
             guard()?;
+            self.stopped_turn()?;
             if let Some(step) = self.queued.take() {
                 return Ok(step);
             }
@@ -1072,6 +1085,15 @@ impl Engine for CodexEngine {
 }
 
 impl CodexEngine {
+    /// The stop of a started turn, as an error with its reason; `Ok` before the turn
+    /// started or once it ended.
+    fn stopped_turn(&self) -> Result<(), EngineError> {
+        match self.deadline {
+            Some(_) => self.stop_probe.check(),
+            None => Ok(()),
+        }
+    }
+
     /// The model of the running turn, as the budget prices it: a fast tier apart.
     fn turn_model_name(&self) -> Option<String> {
         let model = self

@@ -350,6 +350,13 @@ impl Harness {
                     WorkerReply::from((INTERRUPTED.to_owned(), Vec::new())),
                 );
             }
+            // The coordinator's turn was stopped (closed, deleted): nothing more is awaited.
+            if let Some(reason) = task.turn_control.stopped() {
+                break (
+                    statuses,
+                    WorkerReply::from((format!("The turn was stopped ({reason})."), Vec::new())),
+                );
+            }
             let questions = self.question_lines(&task.id)?;
             if !questions.text.is_empty() {
                 break (statuses, questions);

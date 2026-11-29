@@ -267,6 +267,50 @@ fn wait_and_result_take_the_id_of_a_plan_node() {
 /// DEV-ESC-116: interrupting the coordinator while it waits stops its workers, which
 /// frees their places; no other node of the plan starts in their stead during that
 /// turn. The node left stays pending and starts at the next turn.
+/// A stop of the coordinator's turn alone (a close, a delete: no interruption, no
+/// `agents_stop`) ends its `wait` at once instead of its 60 s.
+#[test]
+fn a_stop_of_the_turn_ends_wait_at_once() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "plan-s");
+    let plan = json!({ "tasks": [{ "id": "a", "title": "a", "prompt": "hang" }] });
+    let mut engine = ScriptedEngine::new(vec![
+        tool("plan", "plan_tasks", plan),
+        tool("wait", "wait", json!({ "timeout": 60 })),
+    ]);
+    let control = task.turn_control();
+    let harness = Arc::clone(&at.harness);
+    let stop = std::thread::spawn(move || {
+        eventually("the worker at work", || {
+            worker_tasks(&harness, "plan-s").len() == 1
+        });
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        control.stop("la session a été fermée");
+        std::time::Instant::now()
+    });
+    let ran = at.harness.run_turn(&mut task, "Planifie", &mut engine);
+    let ended = std::time::Instant::now();
+    let stopped_at = stop.join().unwrap();
+    at.workers.release.store(true, Ordering::SeqCst);
+    // From the stop itself: `wait` looks every 250 ms, then the checkpoint. A regression
+    // waits out the 60 s.
+    let after = ended.saturating_duration_since(stopped_at);
+    assert!(
+        after < std::time::Duration::from_secs(2),
+        "wait ended {after:?} after the stop"
+    );
+    assert!(
+        matches!(ran, Err(codeharness::HarnessError::Stopped(_))),
+        "{ran:?}"
+    );
+    let waited = answer(&at.harness, "plan-s", "wait");
+    assert!(
+        waited.contains("The turn was stopped (la session a été fermée)."),
+        "{waited}"
+    );
+    at.harness.close_task(task).unwrap();
+}
+
 #[test]
 fn an_interruption_during_wait_starts_no_other_node() {
     let Some(at) = setup() else { return };

@@ -53,6 +53,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         refusal: None,
         permission_mode: ClaudePermissionMode::Default,
         applied_permission_mode: Some(ClaudePermissionMode::Default),
+        stop_probe: Default::default(),
         account,
     })
 }

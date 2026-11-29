@@ -12,8 +12,7 @@ by `codeharness_store::redact` before the journal, which redacts them again), `r
 reason for a stop by codeharness) and `cap` (codeharness stopped it for a cap). Codex (`AppServer::exit`), Claude Code
 (`ClaudeProcess::exit`) and ACP agents (`AgentProcess::exit`) read it through `try_wait` on their child; a process whose
 output has closed has 2 s to finish, then is killed (nothing can talk to it anymore). Claude Code and an ACP agent stopped
-by codeharness retain the cause: an exhausted budget (`abandon_turn`) and turn timeout are caps; a refused session (unknown
-tool, violated rule) is not a cap. Claude Code that dies during its `initialize` (at first turn, it starts on demand) also
+by codeharness retain the cause: an exhausted budget (`abandon_turn`), the turn timeout and a stopped turn are caps; a refused session (unknown tool, violated rule) is not a cap. Claude Code that dies during its `initialize` (at first turn, it starts on demand) also
 reports it.
 
 **When.** The host (`engine_restart.rs` in `codeharness-host`, `LiveEngine`) checks `exited` before each turn, after trust and
@@ -72,6 +71,21 @@ redacted), Claude timeout cap. `codeharness-core`: budget, window and cap, stder
 
 **Not verified**: in the real app (no turn with a model), a real Codex or Claude Code killed, Windows (signal does not exist
 there: only exit code), a real SSH machine.
+
+## Timeouts of a turn
+
+What each timeout of a turn measures in the current code (29/11/2026). None was changed by the stop work of that day; once the
+provider took the prompt, a requested stop does not wait for them ([task-runtime.md](task-runtime.md#stopping-a-turn)).
+
+| Timeout | Value, where | Measures, from | At expiry | Origin |
+| --- | --- | --- | --- | --- |
+| Turn timeout | 900 s, `TURN_TIMEOUT` (`codeharness-host/src/engines.rs`); `--turn-timeout` in the CLI, same default | the engine's own time, from the prompt or a continuation, and again from each tool result sent back, whatever the engine sends meanwhile | Claude Code interrupted then stopped as a cap; an ACP agent cancelled then stopped as a cap; Codex `turn/interrupt`, its thread kept. The turn fails; the host starts a stopped engine again at the next message | no reason written here; already in the snapshot imported at the extraction (commit 9e2372e, 11/11/2026) |
+| Claude stall watchdog | 6 min, `ClaudeConfig::stall_timeout` (codeharness mode only) | silence of foreground frames (text, thinking, tool use; never a ping) while codeharness waits for the model | the request is interrupted; once confirmed the turn continues (`requête Claude figée`, one of four continuations); unconfirmed, the turn fails | commit 94728aa (22/11/2026) brought it from 45 to 6 min after Terminal-Bench stalls of 7 to 20 min that produced almost nothing ([below](#continuing-after-a-turn-error-the-session-survives)); not a bound on genuine reasoning |
+| Engine restarts | 3 in 5 min, `MAX_RESTARTS`, `RESTART_WINDOW` (`engine_exit.rs`) | restarts of one session's engine after an exit that is not a cap | `task.engine_restart_refused`; the window opens again when the oldest restart leaves it | DEV-ESC-100, "like 3 kernel crashes in 5 minutes"; no measurement written |
+| Cell | 60 s, `HarnessConfig::exec_timeout`; `--cell-timeout` in the CLI | a cell's wall time from its dispatch, paused while a host call blocks | SIGINT: a cell that stops returns `interrupted`; one that goes on 2 s more (`interrupt_grace`) has its kernel killed, and the model reads `timed_out` | no reason written here; already in the imported snapshot (commit 9e2372e) |
+
+Each one is changed where the table names it; the machine host (desktop, `codeharnessd`, `codeharness-server`) has no
+setting for any of them.
 
 ## Continuing after a turn error the session survives
 

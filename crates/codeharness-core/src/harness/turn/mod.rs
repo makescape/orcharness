@@ -307,6 +307,10 @@ impl Harness {
             return Err(HarnessError::Stopped(reason));
         }
         self.check_task_system(task)?;
+        // Watched by the engine itself, only once it reads that the provider took the
+        // prompt (`Engine::watch_stop`); before that, nothing changes.
+        let stop_probe = task.turn_control.stop_probe();
+        engine.watch_stop(stop_probe.clone());
         self.start_runtime_turn(task, consigne, engine)?;
         if engine.prompt_accepted() {
             if self.mail_enabled()
@@ -357,7 +361,14 @@ impl Harness {
             self.check_task_system(task)?;
             let step =
                 self.next_budgeted(task.coordinator().unwrap_or(&task.id), engine, last.take());
-            self.check_task_system(task)?;
+            // The engine returned on the turn's stop (`StopProbe::check`), with the reason it
+            // saw: whatever the step says and whatever stop is requested now, the turn ends
+            // as when the stop is seen between two steps, below. A revocation found after it
+            // waits, as it does behind a stop seen at the top of this loop.
+            let seen_stop = stop_probe.take_seen();
+            if seen_stop.is_none() {
+                self.check_task_system(task)?;
+            }
             // A deferred engine may accept the prompt, then fail in this same call.
             // Preserve that boundary before propagating the error.
             if !*accepted && engine.prompt_accepted() {
@@ -371,6 +382,10 @@ impl Harness {
                     self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
                 }
                 *accepted = true;
+            }
+            if let Some(reason) = seen_stop {
+                stopped = Some(HarnessError::Stopped(reason));
+                break;
             }
             let step = match step {
                 // Only the engine's own error: a pool or journal error is never the session's to

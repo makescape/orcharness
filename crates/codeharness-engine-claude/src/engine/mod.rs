@@ -186,6 +186,9 @@ pub struct ClaudeEngine {
     refusal: Option<codeharness_core::refusal::Refusal>,
     permission_mode: ClaudePermissionMode,
     applied_permission_mode: Option<ClaudePermissionMode>,
+    /// The running turn's stop ([`Engine::watch_stop`]), watched once the provider took
+    /// the prompt.
+    stop_probe: codeharness_core::engine::StopProbe,
     pub account: auth::Status,
 }
 
@@ -244,6 +247,7 @@ impl ClaudeEngine {
             refusal: None,
             permission_mode: ClaudePermissionMode::Default,
             applied_permission_mode: Some(ClaudePermissionMode::Default),
+            stop_probe: Default::default(),
             account,
         })
     }
@@ -744,7 +748,21 @@ impl Engine for ClaudeEngine {
         self.refusal.clone()
     }
 
+    fn watch_stop(&mut self, stop: codeharness_core::engine::StopProbe) {
+        self.stop_probe = stop;
+    }
+
+    /// Once this prompt's acceptance was read, a stop of the turn is looked at every
+    /// `STOP_POLL` while Claude Code is silent (`StopProbe::check`), and returned as an
+    /// error with its reason: the turn then ends by its usual stop path. Not while a request
+    /// cut by the output limit or the stall watchdog recovers (`recover_request`: its
+    /// interrupt receipt and result, up to the request timeout). Nothing else changes, and
+    /// before the acceptance nothing at all.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        // As a stop seen between two steps: the last tool's result is not sent.
+        if self.prompt_accepted && self.deadline.is_some() {
+            self.stop_probe.check()?;
+        }
         if let Some(result) = last {
             let pending = self
                 .pending_call
@@ -809,6 +827,9 @@ impl Engine for ClaudeEngine {
             let Some(deadline) = self.deadline else {
                 return Ok(EngineStep::Done);
             };
+            if self.prompt_accepted {
+                self.stop_probe.check()?;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let reason = format!(
@@ -827,6 +848,11 @@ impl Engine for ClaudeEngine {
                 )
             } else {
                 remaining
+            };
+            // Sliced only once a stop is watched, so it is seen within `STOP_POLL`.
+            let wait = match self.prompt_accepted && self.stop_probe.armed() {
+                true => wait.min(codeharness_core::engine::STOP_POLL),
+                false => wait,
             };
             let message = self
                 .process

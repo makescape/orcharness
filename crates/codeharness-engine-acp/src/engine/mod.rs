@@ -84,6 +84,9 @@ pub struct AcpEngine {
     failed: Option<String>,
     /// Why the agent's provider refused the failed turn, read from its error's words.
     refusal: Option<codeharness_core::refusal::Refusal>,
+    /// The running turn's stop ([`Engine::watch_stop`]), watched once the agent showed
+    /// its provider took the prompt.
+    stop_probe: codeharness_core::engine::StopProbe,
 }
 
 impl AcpEngine {
@@ -130,6 +133,7 @@ impl AcpEngine {
             exit: None,
             failed: None,
             refusal: None,
+            stop_probe: Default::default(),
         })
     }
 
@@ -386,7 +390,18 @@ impl Engine for AcpEngine {
         self.prompt_accepted
     }
 
+    fn watch_stop(&mut self, stop: codeharness_core::engine::StopProbe) {
+        self.stop_probe = stop;
+    }
+
+    /// Once the agent showed its provider took the prompt, a stop of the turn is looked at
+    /// every second of silence, and returned as an error with its reason: the turn then
+    /// ends by its usual stop path. Nothing else changes, and before that nothing at all.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        // As a stop seen between two steps: the last tool's result is not sent.
+        if self.prompt_accepted && self.deadline.is_some() {
+            self.stop_probe.check()?;
+        }
         if let Some(result) = last {
             let waiting = self
                 .waiting
@@ -423,6 +438,9 @@ impl Engine for AcpEngine {
             let Some(deadline) = self.deadline else {
                 return Ok(EngineStep::Done);
             };
+            if self.prompt_accepted {
+                self.stop_probe.check()?;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let reason = format!(

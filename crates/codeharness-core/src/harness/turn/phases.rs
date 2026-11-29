@@ -116,6 +116,14 @@ impl Harness {
         if let Some(error) = &stopped {
             self.settle_stopped_usage(task, engine, &error.to_string(), "main")?;
         }
+        // A native engine's own tools may still run: its stop is finalized once, by the
+        // failure path of `run_admitted_turn`, which checkpoints only after the engine
+        // confirms they stopped (`execution_confirmed_stopped`), as at the tool-call limit.
+        if engine.uses_native_tools() {
+            if let Some(error) = stopped {
+                return Err(error.with_limit_checkpoint(super::super::LimitCheckpoint::Pending));
+            }
+        }
         let turn = task.turn;
         let checkpoint = task.worktree.checkpoint(
             &format!("codeharness {} · tour {turn}", task.id),

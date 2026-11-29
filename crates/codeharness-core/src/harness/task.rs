@@ -190,6 +190,12 @@ impl TurnControl {
         self.stop.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// The stop as an engine watches it ([`crate::engine::Engine::watch_stop`]).
+    pub fn stop_probe(&self) -> crate::engine::StopProbe {
+        let control = self.clone();
+        crate::engine::StopProbe::new(move || control.stopped())
+    }
+
     /// A new turn starts: an interruption of the last one does not count. A stop does.
     pub(super) fn reset(&self) {
         self.interrupted

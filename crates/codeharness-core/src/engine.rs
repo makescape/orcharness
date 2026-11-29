@@ -541,6 +541,63 @@ pub struct ModelInfo {
     pub modes: Vec<PermissionMode>,
 }
 
+/// How often an engine's wait looks at a requested stop, frames or not, once the
+/// provider is known to have taken the turn's prompt.
+///
+/// What it bounds: the *detection* of a stop (`TurnControl::stop`: a revoked system or
+/// trust, a stopped coordinator or plan, a reset) while the turn waits on its engine, after
+/// that acceptance was observed, instead of the 900 s turn timeout or the 6 minutes of
+/// Claude's stall watchdog. Before it the stop waits for the engine's next step, as it
+/// always did, so the frame that says the prompt (and its mail) was taken is never missed.
+/// The cleanup that follows has its own bounds, listed with the waits a stop does not cut
+/// in `docs/agents/task-runtime.md`, "Stopping a turn". One second keeps the polling cost
+/// negligible next to a model request.
+pub const STOP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The stop of the running turn, watched by an engine while it waits for its process
+/// ([`Engine::watch_stop`]). An interruption of the cell is not a stop: the turn goes on
+/// after it.
+///
+/// The engine asks [`StopProbe::check`], which hands it the error to return and keeps the
+/// reason it saw; the harness then reads that kept reason ([`StopProbe::take_seen`]) to end
+/// the turn by its stop path. The decision never compares the error's text with the stop
+/// requested now, which a second stop (a close after a coordinator's stop) can replace.
+#[derive(Clone, Default)]
+pub struct StopProbe {
+    probe: Option<std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    seen: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl StopProbe {
+    pub fn new(probe: impl Fn() -> Option<String> + Send + Sync + 'static) -> Self {
+        Self {
+            probe: Some(std::sync::Arc::new(probe)),
+            seen: Default::default(),
+        }
+    }
+
+    /// For the engine: `Err` once the turn must end, holding the stop's reason, which this
+    /// probe keeps for the harness. The engine returns that error at once, its pending tool
+    /// unanswered.
+    pub fn check(&self) -> Result<(), EngineError> {
+        let Some(reason) = self.probe.as_ref().and_then(|probe| probe()) else {
+            return Ok(());
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        Err(EngineError(seen.get_or_insert(reason).clone()))
+    }
+
+    /// For the harness: the stop the engine saw through [`StopProbe::check`], taken once.
+    pub fn take_seen(&self) -> Option<String> {
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    /// Whether anything is watched at all: without it a wait needs no slicing.
+    pub fn armed(&self) -> bool {
+        self.probe.is_some()
+    }
+}
+
 /// Usage collected while stopping an inference. A completed provider turn can
 /// settle accounting even when the enclosing harness turn failed.
 #[derive(Default)]
@@ -670,6 +727,13 @@ pub trait Engine: Send {
     }
     /// `last` answers the previous tool call or permission request, if any.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError>;
+    /// The stop of the turn about to run, given before its first request. The engine
+    /// looks at it in its receive loop, every [`STOP_POLL`], only once it read that the
+    /// provider took this prompt ([`Engine::prompt_accepted`]), through
+    /// [`StopProbe::check`], and then returns that error at once, its pending tool
+    /// unanswered and its turn left for `stop_with_usage`. Nothing by default: such an
+    /// engine sees a stop only between two steps.
+    fn watch_stop(&mut self, _stop: StopProbe) {}
     /// Drivers with a bounded receive loop also check the guard while waiting.
     /// A rejected guard must leave the pending tool unanswered and the turn
     /// available for `stop_with_usage`.

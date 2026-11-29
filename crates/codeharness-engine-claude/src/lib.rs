@@ -221,7 +221,8 @@ pub struct ClaudeConfig {
     /// counted while a tool call waits on codeharness. At expiry the request is interrupted
     /// and, once Claude Code confirms, the turn continues (`requête Claude figée`, one of the
     /// continuations of `MAX_CONTINUED`); unconfirmed, the turn fails. The hard turn
-    /// timeout takes precedence. Set on this field; the host and the CLI keep 6 minutes.
+    /// timeout takes precedence. Set on this field; the host and the CLI keep 6 minutes. Once
+    /// the prompt was accepted, a requested stop does not wait for it (`STOP_POLL`).
     pub stall_timeout: Duration,
     /// Flag `engine.sandbox`: Claude Code itself runs under Seatbelt (codeharness
     /// mode only; native mode starts its own Bash sandbox, which cannot be nested).

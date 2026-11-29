@@ -479,3 +479,60 @@ fn the_agent_runs_under_the_engine_sandbox_and_reaches_codeharness_through_its_f
     assert_eq!(summary.executed, 1);
     assert!(task.worktree.path.join("hello.txt").exists());
 }
+
+/// Stops the turn of `control` after `after`, from another thread, as the host's close does.
+fn stop_after(control: codeharness_core::harness::TurnControl, after: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        control.stop("la session a été fermée");
+    });
+}
+
+/// A stop while the agent sends nothing is seen within a second, not at the turn timeout.
+/// The agent is stopped as a cap; the task reopened runs the next message on a new agent,
+/// as the host's restart does.
+#[test]
+fn a_stop_reaches_a_silent_agent_and_the_next_message_runs_on_a_new_one() {
+    // Never released, and its own lifetime: a stop not seen fails the test at 30 s.
+    let release = std::env::temp_dir().join("codeharness-acp-never-released");
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_TURN", "wait"),
+        ("FAKE_LIFETIME", "30"),
+        ("FAKE_RELEASE", release.to_str().unwrap()),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _cards) = fake.harness(Decision::Allow);
+    let mut task = harness.create_task(&repo, "acp-stop", "HEAD").unwrap();
+    let mut engine = fake.engine(&task.worktree.path);
+    stop_after(task.turn_control(), Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let error = harness
+        .run_turn(&mut task, "Attends", &mut engine)
+        .unwrap_err();
+    assert!(
+        // The stop at 300 ms, seen within `STOP_POLL`, then a cleanup the fake answers.
+        started.elapsed() < Duration::from_millis(300 + 1000 + 1500),
+        "stop seen after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(error, codeharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    // `session/cancel`, then the kill: the agent is not waited for.
+    let exit = engine.exited().unwrap();
+    assert!(exit.cap, "{exit:?}");
+    harness.close_task(task).unwrap();
+
+    for (key, value) in &mut fake.config.env {
+        if key == "FAKE_TURN" {
+            *value = "text".into();
+        }
+    }
+    let mut task = harness.reopen_task("acp-stop").unwrap().task;
+    let mut engine = fake.engine(&task.worktree.path);
+    let summary = harness.run_turn(&mut task, "Réponds", &mut engine).unwrap();
+    assert!(!summary.messages.is_empty());
+}

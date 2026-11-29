@@ -61,7 +61,8 @@ pub use codeharness_engine_claude::accounts::AccountId;
 ///   The turn fails; the host starts a stopped engine again at the next message, without
 ///   counting a crash ([`codeharness_core::engine_exit::RestartBudget`]).
 /// - Changed: here, for the desktop, `codeharnessd` and `codeharness-server` alike; the
-///   machine host has no setting.
+///   machine host has no setting. Once the provider took the prompt, a requested stop does
+///   not wait for it (`STOP_POLL`).
 const TURN_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Who an engine runs as: an account of its own book, or, for a provider instance with

@@ -16,6 +16,8 @@ FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (code FAKE_CODE, else a pr
                    assumption: its schema (0.172.0) only has a `serverRequest/resolved`
                    notification, never observed on an interrupt here.
 FAKE_TURN=fail_once the first turn fails (`turn/completed` with `status: failed`), later ones as `tool`
+FAKE_TURN=hang_once the first turn never completes until interrupted, later ones as `tool`
+FAKE_LIFETIME=s    the fake exits by itself after s seconds, whatever the client waits for
 FAKE_TOOLS=ok      tool list (raw `additional_tools` item) reaching run_code only (default)
 FAKE_TOOLS=collab  same list plus the `collaboration` sub-agent namespace
 FAKE_TOOLS=none    no tool list before the tool call
@@ -148,6 +150,8 @@ def run_turn(thread_id, turn_id, prompt):
         return
     if mode in ("hang", "settle-completed", "settle-interrupted"):
         return
+    if mode == "hang_once" and turn_id == "U1":
+        return
     if mode == "usage-limit":
         send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
             "limitId": "codex",
@@ -251,6 +255,8 @@ def main():
         debug_models()
         return
     log({"argv": sys.argv[1:], "codex_home": os.environ.get("CODEX_HOME")})
+    if os.environ.get("FAKE_LIFETIME"):
+        threading.Timer(float(os.environ["FAKE_LIFETIME"]), lambda: os._exit(7)).start()
     for line in sys.stdin:
         message = json.loads(line)
         log({"received": message})
@@ -290,7 +296,8 @@ def main():
             send({"id": request_id, "result": {"thread": {"id": "T1"}}})
         elif method == "turn/start":
             turns_started += 1
-            turn_id = f"U{turns_started}" if os.environ.get("FAKE_TURN") == "tools" else "U1"
+            numbered = os.environ.get("FAKE_TURN") in ("tools", "hang_once")
+            turn_id = f"U{turns_started}" if numbered else "U1"
             interrupts[turn_id] = threading.Event()
             stopped_workers[turn_id] = threading.Event()
             send({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}})
@@ -304,6 +311,10 @@ def main():
             log({"worker_stopped": turn_id, "seen": stopped_workers[turn_id].wait(5)})
             send({"method": "turn/completed", "params": {"threadId": "T1",
                   "turn": {"id": turn_id, "status": "interrupted", "items": []}}})
+        elif method == "turn/interrupt" and os.environ.get("FAKE_TURN") == "hang_once":
+            send({"id": request_id, "result": {}})
+            send({"method": "turn/completed", "params": {"threadId": "T1", "turn": {
+                "id": params["turnId"], "status": "interrupted", "items": []}}})
         elif method == "turn/interrupt":
             send({"id": request_id, "result": {}})
             mode = os.environ.get("FAKE_TURN")
