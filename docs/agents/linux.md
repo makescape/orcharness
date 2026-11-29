@@ -10,7 +10,7 @@ Every child goes through a launcher, as on Windows: the executable itself (`--co
 Confinement does not use cgroup v2: only the `user@<uid>.service` subtree of a systemd session is delegated to the user; an SSH session is not, and Docker mounts `/sys/fs/cgroup` read-only (measured). The PID namespace serves this role without root or delegation. A kernel's memory and CPU caps (DEV-ESC-87) use cgroup v2 when delegated, otherwise monitoring from the host: `docs/agents/kernel-limits.md`.
 
 - **Files**: Landlock only grants access, so access is granted root by root around denied roots (`default_denied_roots`: `/home`, `/root`, `/tmp`, `/var/tmp`, `/dev/shm`, `/run/user`, `/run/media`, `/media`, `/mnt` and `$HOME`), then the task paths. Landlock allows `stat`: in the mount namespace, each denied root is covered with an empty, read-only tmpfs where task paths are remounted in their place (`ns::hide`). A denied path therefore responds as "absent" (`FileNotFoundError`), not "refused": tests normalize this to the macOS case (`hidden_is_refused`). A folder containing a denied path (`/`, `/run`) cannot be listed.
-- **Protected paths** (`write_denied`): remounted read-only onto themselves (`ns::protect`): writing returns `EROFS`, deleting or renaming returns `EBUSY` (mount point), a hard link returns `EXDEV`. Accepted differences, as on Windows: a path absent at launch (a `.env` to be created) remains creatable (why, below), and moving a parent folder of a nested protected path carries the mount with it, thus freeing the name. The worktree's `.git` (`git_protected`) is held at each launch by the launcher itself (`ns::protect_git`), by descriptors: `<worktree>/.git` is opened once with `O_PATH | O_NOFOLLOW` and the kind seen on that descriptor decides, so a `.git` that changed kind after the parent planned the launch is held as it is then, never as it was (a read-only bind of a whole `.git` directory would stop commits in place). A regular file (a linked worktree's) is bound read-only over itself; in a directory, each of `config`, `config.worktree`, `commondir` and `hooks` that exists and is not a link is bound read-only, then the directory is bound over itself writable with those mounts inside it, so that it cannot be renamed or removed (a mount point is busy) while objects, refs and the index stay writable. Each bind is made from the descriptor onto the same descriptor with the mount API (`open_tree`, `mount_setattr`, `move_mount`): nothing is looked up by name again. The probe (`--probe`) makes the same read-only bind once, on a folder of a tmpfs it mounts in its own namespace, and checks that a write there fails: an environment that refuses these three calls (a seccomp profile that allows `mount` but returns `ENOSYS` for `open_tree`) is refused at backend selection, worded as below (`mount_api_refusal`), instead of failing every launch in a worktree with a `.git`. The guarantee is narrower than on macOS: entries that exist at launch, while they stay in place. A bind holds the inode found then; when the host replaces the entry (`git config` renames `config.lock` over `.git/config`), Linux detaches the bind and the new file inherits the worktree's write grant until the next launch binds it (measured: `a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch`). An entry absent at launch (`commondir`, a `.git` in a folder that had none) stays creatable; a link is not held. The worktree root cannot be moved: its folder is not writable (Landlock) and it is a mount point under a hidden root. Measured in the container above (Linux 7.2, git 2.47): commits, branches and tags in place pass; the settings cannot be rewritten, replaced by rename, removed or hard-linked; `.git` cannot be moved or removed; a linked worktree's `.git` file cannot be rewritten, replaced or moved; each refusal passes on a twin without the rule, and removing the bind of `.git` itself let `mv .git moved && mkdir .git` through (`the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work`, `the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`).
+- **Protected paths** (`write_denied`): remounted read-only onto themselves (`ns::protect`): writing returns `EROFS`, deleting or renaming returns `EBUSY` (mount point), a hard link returns `EXDEV`. Accepted differences, as on Windows: a path absent at launch (a `.env` to be created) remains creatable (why, and the experimental flag that holds it, below), and moving a parent folder of a nested protected path carries the mount with it, thus freeing the name. The worktree's `.git` (`git_protected`) is held at each launch by the launcher itself (`ns::protect_git`), by descriptors: `<worktree>/.git` is opened once with `O_PATH | O_NOFOLLOW` and the kind seen on that descriptor decides, so a `.git` that changed kind after the parent planned the launch is held as it is then, never as it was (a read-only bind of a whole `.git` directory would stop commits in place). A regular file (a linked worktree's) is bound read-only over itself; in a directory, each of `config`, `config.worktree`, `commondir` and `hooks` that exists and is not a link is bound read-only, then the directory is bound over itself writable with those mounts inside it, so that it cannot be renamed or removed (a mount point is busy) while objects, refs and the index stay writable. Each bind is made from the descriptor onto the same descriptor with the mount API (`open_tree`, `mount_setattr`, `move_mount`): nothing is looked up by name again. The probe (`--probe`) makes the same read-only bind once, on a folder of a tmpfs it mounts in its own namespace, and checks that a write there fails: an environment that refuses these three calls (a seccomp profile that allows `mount` but returns `ENOSYS` for `open_tree`) is refused at backend selection, worded as below (`mount_api_refusal`), instead of failing every launch in a worktree with a `.git`. The guarantee is narrower than on macOS: entries that exist at launch, while they stay in place. A bind holds the inode found then; when the host replaces the entry (`git config` renames `config.lock` over `.git/config`), Linux detaches the bind and the new file inherits the worktree's write grant until the next launch binds it (measured: `a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch`). An entry absent at launch (`commondir`, a `.git` in a folder that had none) stays creatable; a link is not held. The worktree root cannot be moved: its folder is not writable (Landlock) and it is a mount point under a hidden root. Measured in the container above (Linux 7.2, git 2.47): commits, branches and tags in place pass; the settings cannot be rewritten, replaced by rename, removed or hard-linked; `.git` cannot be moved or removed; a linked worktree's `.git` file cannot be rewritten, replaced or moved; each refusal passes on a twin without the rule, and removing the bind of `.git` itself let `mv .git moved && mkdir .git` through (`the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work`, `the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`).
 - **Network**: the kernel opens no socket (seccomp on `socket(2)`: no TCP, UDP, Unix or netlink), and Landlock refuses all TCP. An engine (`Services::Engine`) can access TCP 443 and 53 (Landlock), listens on no port, and opens only IP and netlink (seccomp), never a Unix socket: no SSH agent, D-Bus, or the secret stores behind them. A `stdio+net:` server (`Services::Network`) can access any TCP port, without listening. Accepted difference: UDP to any host and port remains open to engines and `stdio+net:`, because Landlock does not filter UDP and DNS needs it (like outbound ports on Windows). `socketpair(2)` remains allowed.
 - **The rest**: seccomp also refuses the kernel keyring (`keyctl`, `add_key`, `request_key`), io_uring (which opens sockets without `socket(2)`) and injecting keystrokes into a terminal (`TIOCSTI`, `TIOCLINUX`). The program cannot signal or trace anything outside its namespace (PID namespace, `ptrace` rule and Landlock ABI 6 scopes). `SECBIT_NOROOT`: root in the namespace regains no capabilities at `exec`.
 - `writable_siblings` is refused, as under AppContainer: Landlock grants a folder, not a family of future names. The Claude CLI Account therefore does not run under `engine.sandbox` (`CLI_UNSANDBOXABLE`), enabled by default since 08/11/2026 (DEV-ESC-85, details in `permission-modes.md`): refused with this message, never launched outside the sandbox. OpenCode (`EngineLoopback`) is refused there as well.
@@ -81,30 +81,117 @@ real on 29/11/2026 on Linux 7.2 (OrbStack): under Docker's default seccomp profi
 `user.max_user_namespaces = 0` in a nested user namespace. The AppArmor, Debian sysctl, WSL and old-kernel messages
 were not seen on a real machine.
 
-### Why a protected path absent at launch stays creatable
+### Behind `sandbox.linux_absent_guard` (off)
 
-Studied on 29/11/2026 and deliberately not done. Codex CLI covers the case by mounting an empty file or a read-only tmpfs
-on the missing name; we could do the same in our mount namespace, but no design leaves nothing on the real file system:
+Turned on, it can delete or create an empty file outside the worktree (defects found by review, below).
 
-- A mount needs an existing target. The mount namespace isolates the mount table, not the files: a placeholder created
-  for the mount is a real, empty `.env`, `Cargo.lock` or `bun.lock` in the user's worktree. Landlock grants hierarchies,
-  never a name, and seccomp cannot read a path: neither can refuse one name while its folder stays writable. Covering
-  the parent folder (read-only tmpfs, overlay) would take its writes away from the real folder.
-- Removing the placeholder from outside lifts the protection without a word. Since Linux 3.18, `unlink` or `rename` of a
-  path mounted in another namespace succeeds and detaches that mount there. Measured on Linux 7.2 (OrbStack, `unshare
-  -Urm`, a placeholder bound read-only onto itself): inside, writing, `rename` onto it, `link` onto it and `mkdir` in it
-  are refused (`EROFS`, `EBUSY`, `EEXIST`), the folder stays writable; then `rm .env` on the host succeeds, and the next
-  `echo x > .env` inside succeeds and lands in the real file. `git clean`, `git stash -u`, the user, or the end of another
-  launch on the same worktree (kernel, engine, MCP server: each launch would make and remove its own) all do that.
-- What the user sees during a run: `git status` lists `?? .env`, `?? Cargo.lock`, `?? bun.lock` in a project that has
-  none (an empty `.github` does not show). A host tool fills a placeholder as if it were absent: `cargo metadata` wrote a
-  145-byte `Cargo.lock` into the empty one. After `kill -9` of the launcher the placeholders stay, and the next start
-  cannot tell its own empty file from one the user made or a tool filled; telling them apart takes a registry with locks
-  and owner pids, as Codex keeps, for a protection that any `rm` removes.
+By default a protected path absent at launch stays creatable, as on Windows; the broker still asks a card for each
+`fs.write` to it, and a path created during a task is protected from the next launch on. Holding it anyway was studied
+on 29/11/2026, withdrawn for the costs below, then merged behind the experimental flag `sandbox.linux_absent_guard`,
+off by default, with those costs as its known defects. Off, nothing of it runs: the parent computes nothing
+(`SandboxProfile::linux_absent_guard` is `None`), the launcher gets no new argument and makes nothing.
 
-The promise would hold only as long as nobody touches the worktree from outside, and would cost visible files in every
-project. Absent protected paths therefore stay creatable, as on Windows; the broker still asks a card for each `fs.write`
-to them, and a path created during a task is protected from the next launch on.
+**What it does.** A mount needs an existing target, and neither Landlock (it grants hierarchies, never a name) nor
+seccomp (it cannot read a path) can refuse one name while its folder stays writable. So, as Codex CLI does
+(`synthetic_mount_targets` of its bubblewrap launcher, with a registry to clean up), the launcher creates the target:
+
+- The parent (`launcher.rs`, `resolve`) lists each `write_denied` path that does not exist, whose folder exists beneath
+  a writable root (a protected `config/x` whose `config` is absent stays creatable), and passes them with the
+  registry's folder (`--protect-absent`, `--absent-record`). The registry is `<data>/scratch/.sandbox-placeholders`,
+  beside the tasks' scratch folders under a name no task id can take (`validate_task_id`: `a-z`, `0-9`, `-`): no
+  kernel reads or writes it. A task worked in place on `<data>/scratch` itself would reach it.
+- The launcher (`absent.rs`), before entering its namespaces, takes the registry's lock (`flock`), sweeps, then creates
+  each placeholder (`openat` with `O_CREAT | O_EXCL | O_NOFOLLOW` in its folder, opened once), notes its device and
+  inode, and appends it to its own record (`<pid>-<start time>`, one line per placeholder, `fsync`ed) before the next
+  one. Then it binds each one read-only over itself with `ns::protect`, after the existing protected paths. A path that
+  appeared meanwhile is bound as it is (a link is not bound, as with the flag off); one the sandbox could not create
+  either (`EACCES`, `EROFS`, `ENOTDIR`) is skipped; any other failure fails the launch, and what was made is removed.
+- Always a file, never a folder. The policy's protected paths are prefixes (`permissions.rs`, `protected_paths`:
+  "Worktree prefixes that always require a card"), which say nothing of the kind: `.env` and `.github` look alike. A
+  file holds the name for both kinds inside the sandbox (writing gives `EROFS`, `mkdir` `EEXIST`, anything beneath it
+  `ENOTDIR`); the consequence is that an absent `.github` shows as a file, and a host tool that creates the folder
+  `.github` while the kernel runs fails with `EEXIST`.
+- Who creates, and why the launcher: the file must exist on the real file system either way, but only the launcher
+  knows when the launch ends without a channel back to the host, and it is the one process whose death the next launch
+  can detect by its pid and start time. The host's side has no hook that runs at the kernel's end on Linux other than
+  `release()`, in `lib.rs`, hashed by the compatibility digest; creation and cleanup in one process keep the registry
+  the only state to recover.
+- Cleanup. When the program and its init have ended, the launcher, under the lock, unmounts each placeholder in its own
+  namespace (a mount point cannot be unlinked there), and removes it, through the folder's descriptor, only if it is
+  still a regular empty file with the same device and inode, and no other live launcher lists it. Then it removes its
+  record. Each launch first sweeps the records of launchers that are gone (pid absent, or its start time changed) the
+  same way, and removes those records. A second launch on the same worktree (a background job's kernel) finds the
+  first's placeholders existing, holds them as protected paths, and lists them in its own record too: the end of one
+  never removes what the other holds. A file someone filled, replaced or turned into a folder is never removed, nor
+  anything not listed.
+- What can remain after a crash: a launcher killed by `SIGKILL` cannot clean up. The kernel's own stop is graceful
+  first (`Kernel::shutdown`: the kernel exits, the launcher cleans up), but a kill (`killpg(SIGKILL)` at a timeout, an
+  interrupt past its grace, the host's exit or crash) skips it. The user then sees empty `.env`, `Cargo.lock`,
+  `bun.lock` and a `.github` file in the worktree (`git status`: `?? .env`), and its record in the registry, until the
+  next launch with the flag on anywhere on the machine removes them. Also left: a placeholder made in the moment
+  between its creation and its record line (never removed, as nothing tells it from the user's), and every leftover
+  once the flag is turned off (the default path never reads the registry, and then holds the empty files as existing
+  protected paths).
+
+**Known defects**, each the reason it is off (measured on Linux 7.2, OrbStack, `unshare -Urm` on 29/11/2026, then by the
+tests below):
+
+- The placeholders are real files of the user's worktree while the kernel runs, which in a session is most of the time.
+  `git status` lists `?? .env`, `?? Cargo.lock`, `?? bun.lock`, `?? .github` in a project that has none. Worse, a
+  turn's checkpoint runs `git add -A` (`codeharness-git`, `checkpoint::add_all`), so each placeholder is recorded as a
+  new empty file in the task's change: applying or publishing it writes an empty `.env` or `Cargo.lock` into the project
+  (read from the code; `git add -A` staging them is measured).
+- A host tool fills a placeholder as if the file were absent: `cargo metadata` wrote a 145-byte `Cargo.lock` into the
+  empty one. It is then the user's (never removed) and is held as an existing protected path from then on.
+- Removing a placeholder from outside lifts the protection without a word. Since Linux 3.18 an `unlink` or `rename` of a
+  path mounted in another namespace succeeds and detaches that mount there: after `rm .env` on the host, `echo x >
+  .env` in the running sandbox succeeds and lands in the real file. `git clean`, `git stash -u`, the user, or a launch
+  without the flag do that.
+- Inside the sandbox the path exists, empty: a cell's `os.path.exists('.env')` is true, and a tool that would have
+  created the file (`cargo build` without `Cargo.lock`) fails on the read-only one instead.
+- A kill leaves the files until the next launch with the flag, and forever once it is off (above).
+
+Found by review (`lot-flagged-takes`), read in the source, not reproduced; each with the direction of a fix the review
+gives:
+
+- The registry can direct a deletion outside the worktree. It lives under `<data>/scratch`, and a task worked in place
+  on that folder can write registry records there. The next guarded launcher trusts their paths and can delete an
+  empty file of the user's that matches a record's device and inode, outside the task's writable roots. Fix: a
+  registry beyond every task-writable root, and every sweep target checked against a trusted descriptor of the
+  worktree.
+- Cleanup can delete a replacement. A host editor that renames a filled file onto the placeholder between the
+  `fstatat` that checks it and the `unlinkat` that removes it loses that file. After a crash, inode reuse can also let a
+  new empty file pass the identity check (same device and inode). Fix: keep an entry whenever its deletion cannot be
+  tied to the object checked, and a durable identity of the creation for crash recovery.
+- Creation can follow a replaced ancestor outside the worktree. For a protected `config/sub/.env`, replacing `config`
+  by a symbolic link after the parent planned the launch redirects the launcher's open of the folder: `O_NOFOLLOW`
+  covers only the last component. Fix: resolve and bind through descriptors anchored at the worktree, refusing a link
+  in every component.
+- Two hosts with different data folders, working in place on the same folder, use separate registries. The second
+  binds the first's placeholder as an existing file; the first ends and removes it, which detaches the second's mount
+  and lifts its protection. Fix: coordinate by the worktree's identity across data folders, or refuse the overlap.
+- (minor) An ordinary I/O failure loses track of a placeholder. If the record cannot be opened (`ENOSPC`) once the
+  placeholder exists, the launch fails and nothing lists it, so nothing removes it; a failed unlink also discards its
+  record. Fix: track a creation before the fallible record write, and keep a record when its removal fails.
+
+**Tests** (`crates/codeharness-sandbox/tests/linux.rs`, run in the container above):
+`under_the_absent_guard_an_absent_protected_path_cannot_be_created` (`open` for writing `EROFS`, `O_CREAT | O_EXCL`
+`EEXIST`, `rename` onto it `EBUSY`, `link` onto it `EEXIST`, `mkdir` `EEXIST`, beneath it `ENOTDIR`, the folder
+writable for other names, nothing left after a normal end; each attempt passes on a twin without the flag),
+`a_killed_launchers_placeholders_are_removed_by_the_next_launch`, `a_placeholder_filled_meanwhile_is_left_with_its_content`,
+`the_end_of_one_launch_keeps_the_placeholders_another_holds`, and two that document defects:
+`known_defect_a_placeholder_removed_on_the_host_lifts_the_protection` and
+`known_defect_git_sees_the_placeholders_while_the_kernel_runs` (`git status` and `git add -A`). With the flag off,
+`paths_denied_to_writes_stay_read_only_beneath_a_writable_root` and the end-to-end
+`the_kernel_cannot_write_a_protected_path_itself_but_codeharness_can_after_its_card` are unchanged.
+
+**What would have to be true to turn it on by default**: the placeholders kept out of every git operation of the
+harness (checkpoints, the task's change, apply, publish) and out of what the user's tools see, which the real file
+system does not allow; or a kernel mechanism that refuses one name in a writable folder without a target (Landlock
+has none in ABI 10). Short of that, a host-side removal must be noticed and the path held again while the kernel runs,
+and the cleanup must also run when the kernel is killed. And in any case the defects found by review fixed first: no
+deletion or creation outside the worktree (a registry no task can write, every path anchored at a trusted descriptor
+of the worktree), no deletion of a replaced or reused file, and one registry per worktree whatever the data folder.
 
 ### Bench only: the reviewer's kernel without namespaces
 

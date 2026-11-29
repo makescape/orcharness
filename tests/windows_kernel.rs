@@ -70,6 +70,7 @@ fn fixture(python: PathBuf) -> Fixture {
         write_denied: vec![],
         git_protected: false,
         windows_guard: false,
+        linux_absent_guard: None,
         tool_dirs: vec![],
         sandboxed: true,
         read_only: false,

@@ -55,7 +55,9 @@ Per platform, for the kernel:
   denied by ACL ([Windows](docs/agents/windows.md)).
 
 Known platform differences: on Linux and Windows a protected path absent when the kernel starts (a `.env` to be
-created) can still be created, and on Linux moving a parent folder of a nested protected path frees its name.
+created) can still be created, and on Linux moving a parent folder of a nested protected path frees its name. On Linux the
+experimental flag `sandbox.linux_absent_guard`, off by default, holds such a path with an empty placeholder file in
+the worktree, at known costs that keep it off ([Linux](docs/agents/linux.md)).
 
 The worktree's `.git` (`git_protected` of `SandboxProfile`, when `.git` is in the policy's `denied_paths`, the
 default) is guarded against a confined cell so that git, run later by the user's IDE or shell prompt, is not handed code

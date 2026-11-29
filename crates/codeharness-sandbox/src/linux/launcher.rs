@@ -137,9 +137,10 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
             .iter()
             .any(|root| path.starts_with(root) && path != root)
     };
-    // A protected path absent now cannot be bound: it stays creatable (AGENTS.md).
+    // A protected path absent now cannot be bound: it stays creatable (AGENTS.md), unless
+    // `sandbox.linux_absent_guard` (below) gives it a placeholder.
     // Outside a writable root it is read-only already.
-    let protected = profile
+    let protected: Vec<PathBuf> = profile
         .write_denied
         .iter()
         .filter_map(|path| codeharness_platform::canonicalize(path).ok())
@@ -153,11 +154,36 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
         .filter_map(|root| codeharness_platform::canonicalize(root).ok())
         .filter(|root| writable.iter().any(|w| root.starts_with(w)))
         .collect();
+    // Experimental `sandbox.linux_absent_guard`, off (`None`): nothing of it is computed.
+    // On, each protected path absent now whose folder exists beneath a writable root, the
+    // folder resolved, gets a placeholder from the launcher (`absent.rs`). Its registry is
+    // passed whenever the launch binds anything there, so that the launcher can also
+    // remove what a killed launch left, which the lines above saw as existing.
+    let (absent, record) = match &profile.linux_absent_guard {
+        None => (Vec::new(), None),
+        Some(record) => {
+            let absent: Vec<PathBuf> = profile
+                .write_denied
+                .iter()
+                .filter(|path| std::fs::symlink_metadata(path).is_err())
+                .filter_map(|path| {
+                    let name = path.file_name()?;
+                    let folder = codeharness_platform::canonicalize(path.parent()?).ok()?;
+                    Some(folder.join(name))
+                })
+                .filter(beneath_writable)
+                .collect();
+            let record = (!absent.is_empty() || !protected.is_empty()).then(|| record.clone());
+            (absent, record)
+        }
+    };
     Ok(Plan {
         writable,
         readable,
         protected,
         git,
+        absent,
+        record,
         denied,
         services: profile.services,
         program: program.to_path_buf(),
@@ -179,6 +205,7 @@ mod tests {
             write_denied: vec![],
             git_protected: vec![],
             windows_guard: false,
+            linux_absent_guard: None,
             readable: vec![],
             denied: vec![],
             services: Services::EngineLoopback,
@@ -210,6 +237,7 @@ mod tests {
             // Named through the link: resolved.
             git_protected: vec![link.clone()],
             windows_guard: false,
+            linux_absent_guard: None,
             readable: vec![],
             denied: vec![dir.path().join("absent")],
             services: Services::None,
@@ -223,6 +251,30 @@ mod tests {
         );
         assert_eq!(plan.git, vec![real.clone()]);
         assert!(plan.denied.is_empty());
+        // `sandbox.linux_absent_guard` off: nothing of it in the plan.
+        assert!(plan.absent.is_empty() && plan.record.is_none());
+        let registry = dir.path().join("registry");
+        let guarded = SandboxProfile {
+            linux_absent_guard: Some(registry.clone()),
+            write_denied: [".env", "absent/x", "Cargo.lock"]
+                .map(|p| link.join(p))
+                .into_iter()
+                .chain([dir.path().join("elsewhere")])
+                .collect(),
+            ..profile.clone()
+        };
+        let plan = resolve(Path::new("/bin/true"), &["x"], &guarded).unwrap();
+        // Absent, its folder resolved; one whose folder is absent too stays creatable.
+        assert_eq!(plan.absent, vec![real.join(".env")]);
+        assert_eq!(plan.protected, vec![real.join("Cargo.lock")]);
+        assert_eq!(plan.record, Some(registry.clone()));
+        // Nothing beneath a writable root: no registry, nothing for the launcher to do.
+        let outside = SandboxProfile {
+            write_denied: vec![dir.path().join("elsewhere")],
+            ..guarded
+        };
+        let plan = resolve(Path::new("/bin/true"), &["x"], &outside).unwrap();
+        assert!(plan.absent.is_empty() && plan.record.is_none());
         let missing = SandboxProfile {
             readable: vec![dir.path().join("absent")],
             ..profile

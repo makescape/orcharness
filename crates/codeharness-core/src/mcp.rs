@@ -38,6 +38,7 @@ pub fn stdio_server_sandbox(
         write_denied: Vec::new(),
         git_protected: Vec::new(),
         windows_guard: false,
+        linux_absent_guard: None,
         readable: install_dirs(program, data_dir),
         denied: sandbox::default_denied_roots(),
         services: if spec.network {

@@ -20,6 +20,7 @@
 //! for the read-only kernel of an auxiliary session in its container
 //! (`landlock_only`): the default build neither compiles nor parses it.
 
+mod absent;
 mod diagnose;
 mod filter;
 #[cfg(feature = "container")]

@@ -26,6 +26,8 @@ AppContainer API alone catches nothing on Windows 11, where it always exists. To
 with a per-user and a per-machine install, then in the CI job below.
 Behind `sandbox.windows_guard` (below, B) the host only reads and reports the known preconditions this page records;
 no probe launches anything.
+A trial launch that only reports and refuses nothing, written, reviewed twice and withdrawn, exists behind its own
+experimental flag `sandbox.windows_trial_launch`, off by default and never run (below).
 
 ### Behind `sandbox.windows_guard` (never run)
 
@@ -218,6 +220,88 @@ What would allow turning it on by default: every test above passing on Windows 1
 stash, rebase, fetch and gc in a real task in place, and the first launch timed on a large repository; the precondition
 lines agreeing with what kernels do in both installs. A could then lose its flag; B would stay a report until it is
 shown never to name an unmet precondition where kernels start.
+
+### Behind `sandbox.windows_trial_launch` (never run)
+
+Status: written on 29/11/2026 on macOS, without a Windows machine, as part of the `.git` guard's first version; reviewed
+twice, withdrawn in favour of the read-only precondition check above, then merged behind its own experimental flag,
+off by default, with the findings it still has as known defects. Compiled for `x86_64-pc-windows-msvc` (clippy of
+`codeharness-sandbox`, tests included), never executed. The host calls it through `codeharness_sandbox::windows_trial_launch` (`windows_guard.rs`), which
+exists on every platform and returns nothing outside Windows, behind `if cfg!(windows) && flags.on(…)`: the host's
+thread and types are compiled on every platform, the Windows branch by the cross clippy of `codeharness-sandbox`. It is independent of `sandbox.windows_guard`: verifying the
+`.git` guard does not start it. Off, nothing of it runs: the host's only branch is the flag, and `profile.rs` only
+gains functions beside the existing ones (`release` and `ProfileLock::take` are unchanged).
+
+**What it does.** When the host opens with the flag on, on Windows only, a thread of its own (`sandbox-probe`,
+started by the reset gate like the other background threads) runs `codeharness_sandbox::windows_trial_launch`, then
+`appcontainer::windows_diagnosis` (`appcontainer/probe.rs`): it starts `%SystemRoot%\System32\hostname.exe` through the launcher as a kernel is started
+(same `command`, grants and `set_home`, no network). It tells whether the launcher can create an AppContainer child
+here, nothing about Python or a kernel. Environment: emptied, then only the Windows essentials a kernel gets
+(`SystemRoot`, `windir`, `ComSpec`, `PATHEXT`, from `codeharness-kernel/src/spawn.rs`) and `set_home`; never the
+host's, which may hold provider keys. Folder: `<data>\scratch\.sandbox-probe\trial-<pid>-<time>`. No task id can name
+`.sandbox-probe` (`validate_task_id` allows `a-z`, `0-9` and `-`), the parent is made private like a task's scratch
+(`restrict_dir`), the trial folder is created exclusively (an existing one fails the trial), and only it is removed.
+
+Its outcome is one line of the host's log (`[codeharness] …` on stderr: the window's log, `codeharnessd.log` for the
+daemon): nothing in the RPC contract or the window changes, and `available()` and every decision are unchanged. The
+child's output is never copied there: the line gives the launcher's exit code and, when the launch itself failed, the
+Win32 error code. Sentences: "AppContainer : test du lanceur réussi en N ms", "le test du lanceur AppContainer a
+échoué : le lanceur est sorti avec le code N[, erreur Win32 M] ; …", "… n'a pas pu être tenté : <raison> ; …", "… n'a
+pas fini en 15 s et a été arrêté ; …", each failure followed by what to try, and "; nettoyage incomplet : …" when the
+cleanup left something.
+
+Lifetime: one deadline of 30 s for the whole trial. The launch must end within 15 s (a kernel's `startup_timeout`) and
+10 s before the deadline; past it the launcher is killed, and its job with the program. What really stops it is that
+deadline, or the end of the host's process (the thread goes with it, and the launcher, which watches its parent, exits
+and closes its job). The trial also checks the gate's stop (`reset.stop()`) while it waits, but nothing calls it on
+Windows: factory reset returns an error there before it stops anything (`reset/mod.rs`, `supported`), so the sentence
+"… a été interrompu par l'arrêt ou la réinitialisation de l'hôte" is never written on Windows. The folder, the ACL
+grants and the `CreateProcessW` call are single Win32 calls the deadline cannot interrupt. Cleanup: the AppContainer
+profile (`DeleteAppContainerProfile` through `delete_within`, waiting for the profile lock no longer than what is left
+of the deadline, `ProfileLock::take_within`), then the trial folder with the entries granted on it; each failure is said
+in the same sentence. A host that dies meanwhile leaves the folder and the profile `codeharness.kernel.<fingerprint>`
+(a key under `HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings`
+and `%LOCALAPPDATA%\Packages\codeharness.kernel.<fingerprint>`): neither runs nor grants anything, and no later trial
+reuses them.
+
+**Known defects**, from the second review (`lot-sandbox-windows-r2`), not fixed blind:
+
+- It trusts an existing parent folder by name. `<data>\scratch\.sandbox-probe` is created if absent and used as found
+  otherwise. A task can be worked in place on `<data>\scratch` (folder admission does not refuse it), so a cell there
+  can make `.sandbox-probe` a junction; the host, unsandboxed, then follows it and the grants of the trial's launch
+  rewrite ACLs outside scratch. The fix the review asks for: a parent only the host can create, reparse points refused,
+  and the directory's identity held through cleanup.
+- A timeout can strand a suspended child. At the deadline the trial kills the launcher, which can be between creating
+  `hostname.exe` suspended and assigning it to its kill-on-close job (`job.rs`): that child is then in no job and
+  nobody kills it. The fix: assign the child to the job at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST` of
+  `UpdateProcThreadAttribute`).
+- Its stderr wait is not bounded. On a failed launch the trial joins the thread reading the launcher's stderr, which
+  ends only at end of file: a launcher configured elsewhere (`CODEHARNESS_SANDBOX_LAUNCHER`) that exits with a helper
+  still holding the pipe holds the trial, and its thread, past the deadline.
+
+Found by the review of this lot (`lot-flagged-takes`), read in the source, not reproduced:
+
+- It leaves ancestor grants behind. On an install outside `C:\Users`, the normal launch helper it goes through
+  (`launch.rs`, the grants on the parents) can add traverse and attribute entries to scratch and its ancestors. The
+  trial's cleanup removes its folder and its profile, and leaves those entries. Fix: a disposable root whose existing
+  access already suits a launch.
+
+**To verify on a Windows 11 machine**, with the procedure of `sandbox.windows_guard` above (same checkout, `TEMP` and
+launcher):
+
+```
+cargo clippy -p codeharness-host --all-targets -- -D warnings
+cargo test -p codeharness-sandbox --test appcontainer -- trial_launch
+```
+
+`the_trial_launch_reports_and_leaves_nothing_behind` (the sentence, the trial folder removed, a task's scratch beside
+it untouched, the AppContainer profile's folder gone, a cancelled trial said as such). Then in the app:
+`{"sandbox.windows_trial_launch": true}` in `<data>\flags.json` (or `CODEHARNESS_FLAGS=sandbox.windows_trial_launch=on`),
+restart, and read the trial's line in the log, with a per-machine install outside `C:\Users` and a per-user one.
+
+What would allow turning it on by default: the four defects fixed and reviewed; the test above passing; the trial's
+sentence agreeing with what kernels do in both installs (success where they start, failure where they do not). It
+would stay a report until it is shown never to fail where kernels start, and only then could it feed `available()`.
 
 ### CI
 

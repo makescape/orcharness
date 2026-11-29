@@ -376,6 +376,7 @@ mod tests {
             write_denied: vec![],
             git_protected: vec![],
             windows_guard: false,
+            linux_absent_guard: None,
             readable: vec![],
             denied: vec![home.clone()],
             services: Services::None,
@@ -438,6 +439,7 @@ mod tests {
         let git = SandboxProfile {
             git_protected: vec![account.clone()],
             windows_guard: false,
+            linux_absent_guard: None,
             ..kernel.clone()
         };
         let policy = seatbelt_policy(&git).unwrap();
@@ -532,6 +534,7 @@ mod tests {
             write_denied: vec![],
             git_protected: vec![],
             windows_guard: false,
+            linux_absent_guard: None,
             readable: vec![],
             denied: vec![],
             services: Services::None,
@@ -561,6 +564,7 @@ mod tests {
             write_denied: vec![],
             git_protected: vec![],
             windows_guard: false,
+            linux_absent_guard: None,
             readable: vec![],
             denied: vec![home.clone()],
             services: Services::Engine,
@@ -614,6 +618,7 @@ mod tests {
                 .into(),
             git_protected: vec![],
             windows_guard: false,
+            linux_absent_guard: None,
             readable: vec![],
             denied: vec![],
             services: Services::None,

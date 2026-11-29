@@ -45,6 +45,12 @@ pub enum Flag {
     /// Windows only: the AppContainer guards the worktree's `.git` as macOS and Linux do,
     /// and the host logs the backend's known preconditions it finds unmet. Never executed.
     SandboxWindowsGuard,
+    /// Windows only: the host tries one launch through the AppContainer launcher at its
+    /// start and writes the outcome to its log (`appcontainer/probe.rs`). Never run.
+    SandboxWindowsTrialLaunch,
+    /// Linux only: a protected path absent when a kernel starts gets an empty placeholder,
+    /// bound read-only like the others and removed at the end (`linux/absent.rs`).
+    SandboxLinuxAbsentGuard,
     /// `codeharness.grep` in the kernel: the harness searches the worktree (phase 1).
     SearchGrep,
     /// `codeharness.grep` answered from a trigram index of the base commit (phase 2).
@@ -263,6 +269,45 @@ pub const FLAGS: &[FlagSpec] = &[
                   (DACL sauvegardée et restaurée par nom, entrée de refus déjà présente sans \
                   héritage acceptée, verrou des ACL tenu pendant tout le parcours du .git).",
 
+    },
+    // Written on 29/11/2026 from macOS, without a Windows machine, reviewed twice and
+    // withdrawn, then merged off with the findings it still has (docs/agents/windows.md,
+    // "Behind `sandbox.windows_trial_launch` (never run)"). Compiled for the Windows target,
+    // never executed; independent of sandbox.windows_guard.
+    FlagSpec {
+        flag: Flag::SandboxWindowsTrialLaunch,
+        name: "sandbox.windows_trial_launch",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Autres processus enfants · codeharness-sandbox",
+        summary: "Windows seulement. À son ouverture, l'hôte fait un lancement d'essai par le \
+                  lanceur AppContainer (hostname.exe, environnement vidé sauf l'essentiel de \
+                  Windows, dossier jetable sous les données, 30 s au plus) et n'en écrit le \
+                  résultat que dans son journal : rien n'est refusé ni décidé d'après lui. Écrit \
+                  sans machine Windows et jamais exécuté. Défauts connus, à laisser éteint \
+                  (docs/agents/windows.md) : le dossier parent existant est cru sur son nom, et \
+                  une jonction à sa place ferait réécrire des ACL ailleurs par l'hôte ; un délai \
+                  dépassé qui tue le lanceur peut laisser un enfant créé suspendu, pas encore dans \
+                  le job qui le tuerait ; la lecture de la sortie d'erreur d'un lanceur en échec \
+                  n'a pas de délai.",
+    },
+    // Tried and withdrawn on 29/11/2026, then merged off with its defects written down
+    // (docs/agents/linux.md, "Behind `sandbox.linux_absent_guard` (off)"): measured in a
+    // container, it leaves visible files in the user's worktree that any `rm` defeats.
+    FlagSpec {
+        flag: Flag::SandboxLinuxAbsentGuard,
+        name: "sandbox.linux_absent_guard",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Autres processus enfants · codeharness-sandbox",
+        summary: "Linux seulement. Un chemin protégé absent au lancement du kernel (.env, \
+                  Cargo.lock, .github…) n'est plus créable par la cellule : le lanceur crée à sa \
+                  place un fichier vide, toujours un fichier, monté en lecture seule comme les \
+                  autres chemins protégés, et le supprime à la fin s'il est encore vide et le même. \
+                  Un registre dans le dossier de données permet au lancement suivant de supprimer ce \
+                  qu'un kernel tué a laissé. Activé, il peut supprimer ou créer un fichier vide hors \
+                  du worktree ; ses fichiers vides sont visibles dans git status et entrent dans le \
+                  changement de la tâche. Défauts connus, à laisser éteint : docs/agents/linux.md.",
     },
     FlagSpec {
         flag: Flag::SearchGrep,
@@ -587,6 +632,8 @@ impl Flags {
                         | Flag::KernelKeepOutputs
                         | Flag::ClaudeNativeMemory
                         | Flag::SandboxWindowsGuard
+                        | Flag::SandboxWindowsTrialLaunch
+                        | Flag::SandboxLinuxAbsentGuard
                 ) || *on
                     || *source != Source::Default
             })
@@ -769,6 +816,52 @@ mod tests {
         assert!(flags.on(flag));
         assert_eq!(
             flags.snapshot()["sandbox.windows_guard"],
+            json!({ "on": true, "source": "env" })
+        );
+    }
+
+    /// Never run, and separate from `sandbox.windows_guard`: turning one on leaves the other
+    /// off; absent from what a task journals unless set.
+    #[test]
+    fn the_windows_trial_launch_is_off_its_own_and_journaled_only_when_set() {
+        let flag = Flag::parse("sandbox.windows_trial_launch").unwrap();
+        assert_eq!(flag, Flag::SandboxWindowsTrialLaunch);
+        assert_eq!(flag.spec().stage, Stage::Experimental);
+        assert!(!flag.spec().default);
+        assert!(!Flags::default().on(flag));
+        assert!(Flags::default()
+            .snapshot()
+            .get("sandbox.windows_trial_launch")
+            .is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Flags::load(dir.path(), Some("sandbox.windows_guard=on"), &[]).unwrap();
+        assert!(guard.on(Flag::SandboxWindowsGuard) && !guard.on(flag));
+        let trial = Flags::load(dir.path(), Some("sandbox.windows_trial_launch=on"), &[]).unwrap();
+        assert!(trial.on(flag) && !trial.on(Flag::SandboxWindowsGuard));
+        assert_eq!(
+            trial.snapshot()["sandbox.windows_trial_launch"],
+            json!({ "on": true, "source": "env" })
+        );
+    }
+
+    /// Withdrawn for its defects and merged off: absent from what a task journals unless
+    /// set, so that a task created with it off journals what it always did.
+    #[test]
+    fn the_linux_absent_guard_is_off_and_journaled_only_when_set() {
+        let flag = Flag::parse("sandbox.linux_absent_guard").unwrap();
+        assert_eq!(flag, Flag::SandboxLinuxAbsentGuard);
+        assert_eq!(flag.spec().stage, Stage::Experimental);
+        assert!(!flag.spec().default);
+        assert!(!Flags::default().on(flag));
+        assert!(Flags::default()
+            .snapshot()
+            .get("sandbox.linux_absent_guard")
+            .is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let flags = Flags::load(dir.path(), Some("sandbox.linux_absent_guard=on"), &[]).unwrap();
+        assert!(flags.on(flag));
+        assert_eq!(
+            flags.snapshot()["sandbox.linux_absent_guard"],
             json!({ "on": true, "source": "env" })
         );
     }

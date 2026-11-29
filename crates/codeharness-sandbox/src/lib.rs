@@ -31,7 +31,7 @@ pub use backend::{
     LANDLOCK, NONE, SANDBOX_ENV,
 };
 pub use seatbelt::{engine_home_paths, seatbelt_policy};
-pub use windows_guard::windows_preconditions;
+pub use windows_guard::{windows_preconditions, windows_trial_launch};
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -88,6 +88,10 @@ pub struct SandboxProfile {
     pub git_protected: Vec<PathBuf>,
     /// Experimental `sandbox.windows_guard`, off: see `windows_guard.rs`.
     pub windows_guard: bool,
+    /// Experimental `sandbox.linux_absent_guard`, off (`None`): on Linux, the folder where
+    /// the launcher records the placeholders it makes for absent `write_denied` paths
+    /// (`linux/absent.rs`). Means nothing on any other platform.
+    pub linux_absent_guard: Option<PathBuf>,
     /// Readable only, even if located under a denied root (the kernel script).
     pub readable: Vec<PathBuf>,
     /// Never readable (the user's home: keys, tokens, shell history).
@@ -148,6 +152,7 @@ impl EngineSandbox {
             write_denied: Vec::new(),
             git_protected: Vec::new(),
             windows_guard: false,
+            linux_absent_guard: None,
             readable,
             denied: default_denied_roots(),
             services: Services::Engine,

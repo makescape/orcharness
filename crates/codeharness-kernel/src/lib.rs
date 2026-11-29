@@ -81,6 +81,11 @@ pub struct KernelConfig {
     /// Windows, the AppContainer holds `git_protected` too. Never executed there; means
     /// nothing on any other platform.
     pub windows_guard: bool,
+    /// Experimental flag `sandbox.linux_absent_guard`, off (`None`): the folder of the
+    /// data directory where, on Linux, the launcher records the placeholders it makes for
+    /// the protected paths absent at launch (`SandboxProfile::linux_absent_guard`). Means
+    /// nothing on any other platform, nor outside the sandbox.
+    pub linux_absent_guard: Option<PathBuf>,
     /// Toolchain `bin` directories (php, node…) installed under a denied root:
     /// readable, and put on the kernel PATH after the interpreter's own.
     pub tool_dirs: Vec<PathBuf>,

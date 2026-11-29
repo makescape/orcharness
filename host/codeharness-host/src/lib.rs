@@ -229,6 +229,31 @@ impl HarnessHost {
                 None => {}
             }
         }
+        // Experimental `sandbox.windows_trial_launch`, never run: one trial launch through
+        // the AppContainer launcher, on a thread of its own, written to this log only. It
+        // decides nothing. It ends at its own 30 s deadline, or with this process (the
+        // launcher watches its parent); with the flag off (the default) nothing of it runs.
+        if cfg!(windows) && flags.on(Flag::SandboxWindowsTrialLaunch) {
+            // A broken stderr must not stop the host, nor its thread, for an advisory line.
+            let say = |sentence: &str| {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "[codeharness] {sentence}");
+            };
+            let scratch = data_dir.join("scratch");
+            let spawned = reset.spawn("sandbox-probe", move |machine| {
+                let stopped = || machine.wait(std::time::Duration::ZERO);
+                if let Some(sentence) =
+                    codeharness_sandbox::windows_trial_launch(&scratch, &stopped)
+                {
+                    say(&sentence);
+                }
+            });
+            if let Err(error) = spawned {
+                say(&format!(
+                    "lancement de test AppContainer non démarré : {error}"
+                ));
+            }
+        }
         let harness = Arc::new(harness);
         reset.register(&harness, &approver);
         let held = Arc::new(Mutex::default());

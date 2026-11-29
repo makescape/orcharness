@@ -192,6 +192,20 @@ pub fn windows_preconditions(data: &Path) -> Option<Vec<String>> {
     }
 }
 
+/// Experimental `sandbox.windows_trial_launch`, off, never run: the sentence of one trial
+/// launch through the AppContainer launcher (`appcontainer/probe.rs`), for the host's log.
+/// It decides nothing. Exists on every platform so that its callers compile everywhere;
+/// `None` outside Windows, where nothing is launched.
+pub fn windows_trial_launch(scratch: &Path, cancelled: &dyn Fn() -> bool) -> Option<String> {
+    #[cfg(windows)]
+    return Some(crate::appcontainer::windows_diagnosis(scratch, cancelled).sentence);
+    #[cfg(not(windows))]
+    {
+        let _ = (scratch, cancelled);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

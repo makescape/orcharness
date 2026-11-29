@@ -17,6 +17,7 @@ fn profile(writable: &[&Path], readable: &[&Path], services: Services) -> Sandbo
         write_denied: Vec::new(),
         git_protected: Vec::new(),
         windows_guard: false,
+        linux_absent_guard: None,
         readable: readable.iter().map(|p| p.to_path_buf()).collect(),
         denied: Vec::new(),
         services,
@@ -828,6 +829,40 @@ fn without_the_windows_guard_the_git_rule_changes_nothing() {
     let after = repo.acls();
     assert_ne!(after, before);
     assert!(after.contains("(D;"), "{after}");
+}
+
+/// The trial launch of `sandbox.windows_trial_launch`, written and never run: a sentence,
+/// its folder removed, the AppContainer profile it used deleted (its folder under
+/// `%LOCALAPPDATA%\Packages` gone), and nothing else of the scratch touched.
+#[test]
+fn the_trial_launch_reports_and_leaves_nothing_behind() {
+    use codeharness_sandbox::appcontainer::windows_diagnosis;
+    let scratch = tempfile::tempdir().unwrap();
+    // A task's scratch beside it: the trial never uses nor removes it.
+    let task = scratch.path().join("sandbox-probe-1");
+    std::fs::create_dir(&task).unwrap();
+    std::fs::write(task.join("kept"), "x").unwrap();
+    let trial = windows_diagnosis(scratch.path(), &|| false);
+    assert!(
+        trial
+            .sentence
+            .starts_with("AppContainer : test du lanceur réussi en "),
+        "{}",
+        trial.sentence
+    );
+    let parent = scratch.path().join(".sandbox-probe");
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    assert!(task.join("kept").is_file());
+    let container = trial.container.expect("profil nommé");
+    let packages = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap();
+    assert!(
+        !packages.join("Packages").join(&container).exists(),
+        "{container}"
+    );
+    // Cancelled before it starts: said so, and still nothing left.
+    let trial = windows_diagnosis(scratch.path(), &|| true);
+    assert!(trial.sentence.contains("interrompu"), "{}", trial.sentence);
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
 }
 
 /// The capability SIDs a launch under `profile` is given (`--capability`).

@@ -1039,6 +1039,19 @@ impl Harness {
         if self.goal_enabled() {
             helpers.push("goal".into());
         }
+        // Off by default: its placeholders are real files of the worktree (linux.md). Its
+        // registry is beside the tasks' scratch folders, under a name no task id can take
+        // (`a-z`, `0-9`, `-`): no kernel reads or writes it.
+        let placeholders = self
+            .config
+            .flags
+            .on(Flag::SandboxLinuxAbsentGuard)
+            .then(|| {
+                self.config
+                    .data_dir
+                    .join("scratch")
+                    .join(".sandbox-placeholders")
+            });
         let kernel = KernelSupervisor::new(KernelConfig {
             python: python.path,
             python_env,
@@ -1052,6 +1065,7 @@ impl Harness {
             git_protected: self.config.policy.protects_git(),
             // Off by default: written without a Windows machine, never run there (windows.md).
             windows_guard: self.config.flags.on(Flag::SandboxWindowsGuard),
+            linux_absent_guard: placeholders,
             tool_dirs: self.config.toolchains.clone(),
             sandboxed: mode.sandboxed(),
             read_only: mode.read_only(),

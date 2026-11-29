@@ -25,6 +25,12 @@ pub(crate) struct Plan {
     pub protected: Vec<PathBuf>,
     /// Worktrees whose `.git` the launcher holds as it finds it (`ns::protect_git`).
     pub git: Vec<PathBuf>,
+    /// Experimental `sandbox.linux_absent_guard`: protected paths absent when the parent
+    /// planned the launch, their folder resolved, for which the launcher makes a
+    /// placeholder (`absent`). Empty when the flag is off.
+    pub absent: Vec<PathBuf>,
+    /// The folder of the placeholders' registry; `None` when the flag is off.
+    pub record: Option<PathBuf>,
     pub denied: Vec<PathBuf>,
     pub services: Services,
     pub program: PathBuf,
@@ -35,6 +41,8 @@ pub(crate) struct Plan {
     pub landlock_only: bool,
 }
 
+// Parsed once per launcher: the size of a plan does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Request {
     Probe,
@@ -66,12 +74,17 @@ impl Plan {
             ("--read", &self.readable),
             ("--protect", &self.protected),
             ("--protect-git", &self.git),
+            ("--protect-absent", &self.absent),
             ("--deny", &self.denied),
         ] {
             for path in paths {
                 args.push(flag.into());
                 args.push(path.clone().into_os_string());
             }
+        }
+        if let Some(record) = &self.record {
+            args.push("--absent-record".into());
+            args.push(record.clone().into_os_string());
         }
         args.push("--services".into());
         args.push(services_name(self.services).into());
@@ -90,6 +103,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
         readable: Vec::new(),
         protected: Vec::new(),
         git: Vec::new(),
+        absent: Vec::new(),
+        record: None,
         denied: Vec::new(),
         services: Services::None,
         program: PathBuf::new(),
@@ -126,6 +141,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
             Some("--read") => plan.readable.push(value.into()),
             Some("--protect") => plan.protected.push(value.into()),
             Some("--protect-git") => plan.git.push(value.into()),
+            Some("--protect-absent") => plan.absent.push(value.into()),
+            Some("--absent-record") => plan.record = Some(value.into()),
             Some("--deny") => plan.denied.push(value.into()),
             Some("--services") => {
                 plan.services = match value.to_str() {
@@ -155,6 +172,8 @@ mod tests {
             readable: vec!["/r".into()],
             protected: vec!["/w/a b/.env".into()],
             git: vec!["/w/a b".into()],
+            absent: Vec::new(),
+            record: None,
             denied: vec!["/home".into()],
             services: Services::Engine,
             program: "/usr/bin/python3".into(),
@@ -162,8 +181,19 @@ mod tests {
             args: vec!["--write".into(), "--".into(), "-I".into()],
             landlock_only: false,
         };
-        assert_eq!(parse(plan.to_args()).unwrap(), Request::Run(plan));
+        // Flag off: no argument of `sandbox.linux_absent_guard` at all.
+        let args = plan.to_args();
+        assert!(!args
+            .iter()
+            .any(|arg| arg == "--protect-absent" || arg == "--absent-record"));
+        assert_eq!(parse(args).unwrap(), Request::Run(plan.clone()));
         assert_eq!(parse([OsString::from(PROBE)]).unwrap(), Request::Probe);
+        let guarded = Plan {
+            absent: vec!["/w/a b/.env".into(), "/w/c/Cargo.lock".into()],
+            record: Some("/data/scratch/.sandbox-placeholders".into()),
+            ..plan
+        };
+        assert_eq!(parse(guarded.to_args()).unwrap(), Request::Run(guarded));
     }
 
     /// The mode without namespaces exists in the bench build only: the default
@@ -175,6 +205,8 @@ mod tests {
             readable: vec!["/task".into()],
             protected: Vec::new(),
             git: Vec::new(),
+            absent: Vec::new(),
+            record: None,
             denied: vec!["/root".into()],
             services: Services::None,
             program: "/usr/bin/python3".into(),

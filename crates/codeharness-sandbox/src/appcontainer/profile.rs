@@ -5,7 +5,9 @@ use crate::{SandboxProfile, Services};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
@@ -43,6 +45,19 @@ pub(crate) fn release(profile: &SandboxProfile) {
     unsafe { DeleteAppContainerProfile(wide_str(&name).as_ptr()) };
 }
 
+/// Deletes the AppContainer profile `name`, waiting `milliseconds` at most for the
+/// profile lock, and says why when it could not (`sandbox.windows_trial_launch`'s trial,
+/// never run). A profile that does not exist is already gone. [`release`] is unchanged.
+pub(crate) fn delete_within(name: &str, milliseconds: u32) -> io::Result<()> {
+    const NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+    let _profiles = ProfileLock::take_within(milliseconds)?;
+    // SAFETY: the string is NUL-terminated.
+    match unsafe { DeleteAppContainerProfile(wide_str(name).as_ptr()) } {
+        0 | NOT_FOUND => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    }
+}
+
 /// Holds the AppContainer profiles of the session. Windows does not take two
 /// changes at once, even of different profiles: they fail with E_UNEXPECTED, a
 /// file not found or a registry key marked for deletion. Launchers are separate
@@ -62,6 +77,25 @@ impl ProfileLock {
             // An owner that died leaves the mutex abandoned, and ours.
             match WaitForSingleObject(mutex, 30_000) {
                 WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(lock),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+
+    /// As [`Self::take`], waiting `milliseconds` at most, and saying so when the wait
+    /// ran out (`sandbox.windows_trial_launch`'s trial only, never run).
+    pub(crate) fn take_within(milliseconds: u32) -> io::Result<Self> {
+        let name = wide_str(r"Local\codeharness.appcontainer.profiles");
+        // SAFETY: the name is NUL-terminated; the handle is closed on drop.
+        unsafe {
+            let mutex = CreateMutexW(null(), 0, name.as_ptr());
+            if mutex.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let lock = Self(mutex);
+            match WaitForSingleObject(mutex, milliseconds) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(lock),
+                WAIT_TIMEOUT => Err(io::Error::other("verrou des profils AppContainer occupé")),
                 _ => Err(io::Error::last_os_error()),
             }
         }

@@ -116,7 +116,8 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     status().map_err(SandboxError::Unsupported)?;
     let mut plan = resolve(program, args, profile)?;
     // A read-only bind over itself needs a mount namespace.
-    if !plan.protected.is_empty() || !plan.git.is_empty() {
+    // A placeholder (`sandbox.linux_absent_guard`) too: empty when the flag is off.
+    if !plan.protected.is_empty() || !plan.git.is_empty() || !plan.absent.is_empty() {
         return Err(SandboxError::Unsupported(
             "chemin protégé sous un dossier inscriptible : impossible sans espace de noms de montage",
         ));
@@ -137,6 +138,8 @@ pub(crate) fn probe() -> Result<(), String> {
         readable: Vec::new(),
         protected: Vec::new(),
         git: Vec::new(),
+        absent: Vec::new(),
+        record: None,
         denied: Vec::new(),
         services: Services::None,
         program: PathBuf::new(),
@@ -307,6 +310,7 @@ mod tests {
             write_denied: Vec::new(),
             git_protected: Vec::new(),
             windows_guard: false,
+            linux_absent_guard: None,
             readable: Vec::new(),
             denied: Vec::new(),
             services: Services::Engine,
@@ -321,6 +325,7 @@ mod tests {
             write_denied: vec![protected],
             git_protected: Vec::new(),
             windows_guard: false,
+            linux_absent_guard: None,
             ..profile
         };
         if status().is_ok() {
