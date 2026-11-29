@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Exit code of a launch that failed before the program ran.
 const SETUP_FAILED: i32 = 125;
+/// Exit code of the probe's init when the bind by descriptor is refused.
+const MOUNT_REFUSED: i32 = 124;
 /// Signals passed on to the program, as if the caller had sent them to it.
 const FORWARDED: [libc::c_int; 7] = [
     libc::SIGHUP,
@@ -65,17 +67,41 @@ pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
 fn probe() -> Result<(), String> {
     let filter = filter::program(Services::None)?;
     ns::enter()?;
+    let (mut refusal_r, mut refusal_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
         -1 => return Err(format!("fork : {}", std::io::Error::last_os_error())),
-        // The PID 1 of the namespace, which alone may mount its /proc.
-        0 => std::process::exit(ns::mount_proc().map_or(SETUP_FAILED, |()| 0)),
+        // The PID 1 of the namespace, which alone may mount its /proc; then what a
+        // `.git` beneath a writable root needs at each launch (`ns::protect_git`).
+        // Here and not in the launcher: after `unshare(CLONE_NEWPID)` the launcher
+        // can start no thread, which the diagnosis of a refusal reads on.
+        0 => {
+            drop(refusal_r);
+            let code = match ns::mount_proc() {
+                Err(_) => SETUP_FAILED,
+                Ok(()) => match ns::probe_bind() {
+                    Ok(()) => 0,
+                    Err(refusal) => {
+                        let _ = refusal_w.write_all(refusal.as_bytes());
+                        MOUNT_REFUSED
+                    }
+                },
+            };
+            std::process::exit(code)
+        }
         pid => {
+            drop(refusal_w);
             let mut raw = 0;
             // SAFETY: plain syscall on our own child.
             unsafe { libc::waitpid(pid, &mut raw, 0) };
-            if code(raw) != 0 {
-                return Err(ns::PROC_HELP.into());
+            match code(raw) {
+                0 => {}
+                MOUNT_REFUSED => {
+                    let mut refusal = String::new();
+                    let _ = refusal_r.read_to_string(&mut refusal);
+                    return Err(refusal);
+                }
+                _ => return Err(ns::PROC_HELP.into()),
             }
         }
     }
@@ -83,6 +109,7 @@ fn probe() -> Result<(), String> {
         writable: Vec::new(),
         readable: Vec::new(),
         protected: Vec::new(),
+        git: Vec::new(),
         denied: Vec::new(),
         services: Services::None,
         program: PathBuf::new(),
@@ -107,6 +134,9 @@ fn run(plan: &Plan) -> Result<i32, String> {
     ns::hide(&plan.denied, &shown)?;
     for path in &plan.protected {
         ns::protect(path)?;
+    }
+    for path in &plan.git {
+        ns::protect_git(path)?;
     }
     let (alive_r, alive_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
     let (status_r, status_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;

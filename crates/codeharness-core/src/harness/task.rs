@@ -1049,6 +1049,7 @@ impl Harness {
             denied_roots,
             readable_roots,
             write_denied: self.config.policy.write_protected(&worktree.path),
+            git_protected: self.config.policy.protects_git(),
             tool_dirs: self.config.toolchains.clone(),
             sandboxed: mode.sandboxed(),
             read_only: mode.read_only(),

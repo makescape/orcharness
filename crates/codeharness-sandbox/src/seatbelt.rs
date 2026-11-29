@@ -1,6 +1,6 @@
 //! The Seatbelt policy of macOS, and the files of the home an engine reads for its login.
 
-use crate::{SandboxError, SandboxProfile, Services};
+use crate::{SandboxError, SandboxProfile, Services, GIT_ENTRY, GIT_SETTINGS};
 use std::path::{Path, PathBuf};
 
 /// Mach services of `Services::Engine`, found by running codex app-server and
@@ -272,6 +272,48 @@ pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError>
             policy += &format!("(deny file-write-unlink {})\n", filter("literal", &between));
         }
     }
+    let git_roots = resolve_all(&profile.git_protected)?;
+    if !git_roots.is_empty() {
+        // The entry itself (`literal`): not created, replaced, renamed nor removed,
+        // whether a file, a link or a directory, while what lies beneath a `.git`
+        // directory stays writable; and the settings beneath it, whole. Measured on
+        // macOS 26: a literal deny on a directory leaves its children writable and
+        // refuses its rename and `rmdir`. Fixed names under the resolved root: a
+        // `.git` that is a link is not followed, the files are never read.
+        let entries: Vec<String> = git_roots
+            .iter()
+            .map(|root| format!("{root}/{GIT_ENTRY}"))
+            .collect();
+        let settings: Vec<String> = entries
+            .iter()
+            .flat_map(|git| GIT_SETTINGS.iter().map(move |name| format!("{git}/{name}")))
+            .collect();
+        policy += &format!(
+            "(deny file-write* {} {})\n",
+            filter("literal", &entries),
+            filter("subpath", &settings)
+        );
+        // Those names hold only while the root stays where it is: the root and each
+        // writable folder above it cannot be removed, renamed, nor replaced by a
+        // rename over it (measured: `file-write-unlink` covers both ends of a
+        // rename), else `.git` would leave its rule with them. What lies inside
+        // the root is still created, renamed and removed.
+        let mut pinned: Vec<String> = git_roots
+            .iter()
+            .flat_map(|root| {
+                Path::new(root)
+                    .ancestors()
+                    .filter(|a| writable.iter().any(|w| a.starts_with(w)))
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        pinned.sort();
+        pinned.dedup();
+        if !pinned.is_empty() {
+            policy += &format!("(deny file-write-unlink {})\n", filter("literal", &pinned));
+        }
+    }
     policy += "(allow file-write* (literal \"/dev/null\"))\n";
     if matches!(
         profile.services,
@@ -332,6 +374,7 @@ mod tests {
             writable: vec![worktree.clone()],
             writable_siblings: vec![],
             write_denied: vec![],
+            git_protected: vec![],
             readable: vec![],
             denied: vec![home.clone()],
             services: Services::None,
@@ -390,6 +433,29 @@ mod tests {
         // Processes of its own sandbox only: the kernel's rule, never run under an engine.
         assert!(policy.contains(PROCESSES_OF_ITS_OWN));
         assert!(!seatbelt_policy(&engine).unwrap().contains("process-info"));
+        // The worktree's `.git`: the entry by its name, the settings beneath it.
+        let git = SandboxProfile {
+            git_protected: vec![account.clone()],
+            ..kernel.clone()
+        };
+        let policy = seatbelt_policy(&git).unwrap();
+        let entry = format!("{}/.git", account.display());
+        assert!(policy.contains(&format!(
+            "(deny file-write* (literal \"{entry}\") (subpath \"{entry}/config\")"
+        )));
+        assert!(policy.contains(&format!("(subpath \"{entry}/hooks\"))")));
+        // The root pinned in its place, as a writable root; nothing above it is.
+        let pinned = policy
+            .lines()
+            .find(|line| line.starts_with("(deny file-write-unlink"))
+            .unwrap();
+        assert_eq!(
+            pinned,
+            format!(
+                "(deny file-write-unlink (literal \"{}\"))",
+                account.display()
+            )
+        );
 
         // A program given the network: any port, but no keychain and no preferences.
         let network = SandboxProfile {
@@ -462,6 +528,7 @@ mod tests {
             writable: vec![p],
             writable_siblings: vec![],
             write_denied: vec![],
+            git_protected: vec![],
             readable: vec![],
             denied: vec![],
             services: Services::None,
@@ -489,6 +556,7 @@ mod tests {
             // Not created: the folder is resolved, the name is kept.
             writable_siblings: vec![home.join(name)],
             write_denied: vec![],
+            git_protected: vec![],
             readable: vec![],
             denied: vec![home.clone()],
             services: Services::Engine,
@@ -540,6 +608,7 @@ mod tests {
             write_denied: [".env", ".github", "Cargo.lock", "a/b"]
                 .map(|p| worktree.join(p))
                 .into(),
+            git_protected: vec![],
             readable: vec![],
             denied: vec![],
             services: Services::None,

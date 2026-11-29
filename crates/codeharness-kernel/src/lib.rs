@@ -73,6 +73,10 @@ pub struct KernelConfig {
     /// not: the protected paths of the policy, which only a card lets codeharness
     /// write. Mean nothing outside the sandbox.
     pub write_denied: Vec<PathBuf>,
+    /// The worktree's `.git` entry and the settings beneath it are never written
+    /// (`SandboxProfile::git_protected`): the policy's `.git` rule. Means nothing
+    /// outside the sandbox.
+    pub git_protected: bool,
     /// Toolchain `bin` directories (php, node…) installed under a denied root:
     /// readable, and put on the kernel PATH after the interpreter's own.
     pub tool_dirs: Vec<PathBuf>,

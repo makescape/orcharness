@@ -253,6 +253,9 @@ const NAMESPACE_CALLS: &str = "unshare (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID
 /// The three Landlock system calls.
 const LANDLOCK_CALLS: &str = "landlock_create_ruleset, landlock_add_rule et landlock_restrict_self";
 
+/// The mount API by descriptor the launcher binds the worktree's `.git` with.
+const MOUNT_API_CALLS: &str = "open_tree, mount_setattr et move_mount";
+
 /// A seccomp filter is active: allowing the named calls, scoped to this
 /// program; in a container, the whole-profile switch last.
 fn seccomp_remedies(machine: &Machine, calls: &str, remedies: &mut Vec<Remedy>) {
@@ -449,6 +452,22 @@ pub(crate) fn userns_refusal(
     render(format!("{} : {error}", step.what()), machine, remedies)
 }
 
+/// The refusal of the bind by descriptor (`ns::bind`), tried once by the probe on a
+/// folder of its own: without it no `.git` could be held, so no kernel would start
+/// in a worktree that has one.
+pub(crate) fn mount_api_refusal(error: &io::Error, machine: &Machine) -> String {
+    let mut remedies = Vec::new();
+    seccomp_remedies(machine, MOUNT_API_CALLS, &mut remedies);
+    kernel_remedy(machine, None, &mut remedies);
+    render(
+        format!(
+            "montage par descripteur ({MOUNT_API_CALLS}), qui protège le .git du worktree : {error}"
+        ),
+        machine,
+        remedies,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,6 +579,39 @@ mod tests {
             Some(READ_LIMIT as usize)
         );
         assert!(read_small("/proc/sys/kernel/osrelease").is_some());
+    }
+
+    /// A container whose seccomp profile returns ENOSYS for the mount API: what
+    /// failed names the three calls, then a profile allowing them, the whole-profile
+    /// switch last. Without a filter or an old kernel, no reading explains it.
+    #[test]
+    fn a_mount_api_refused_by_seccomp_names_its_three_calls_first() {
+        let mut docker = machine("6.12.0", 2);
+        docker.container = Some("/.dockerenv");
+        let text = mount_api_refusal(&errno(libc::ENOSYS), &docker);
+        assert!(
+            text.starts_with(
+                "montage par descripteur (open_tree, mount_setattr et move_mount), qui protège le \
+                 .git du worktree : "
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Seccomp (/proc/self/status) : 2"), "{text}");
+        assert_remedies(
+            &text,
+            &[
+                "un filtre seccomp est actif (Seccomp: 2) : s'il refuse open_tree, mount_setattr et \
+                 move_mount, les autoriser (un profil dérivé",
+                "un filtre seccomp est actif dans ce conteneur : en dernier recours",
+            ],
+        );
+        let plain = mount_api_refusal(&errno(libc::ENOSYS), &machine("6.12.0", 0));
+        assert!(
+            plain.ends_with("Aucune de ces lectures n'explique cet échec"),
+            "{plain}"
+        );
+        let old = mount_api_refusal(&errno(libc::ENOSYS), &machine("5.4.0", 0));
+        assert_remedies(&old, &["noyau 5.4, antérieur à 6.7"]);
     }
 
     #[test]

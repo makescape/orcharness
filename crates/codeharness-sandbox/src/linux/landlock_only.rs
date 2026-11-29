@@ -116,7 +116,7 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     status().map_err(SandboxError::Unsupported)?;
     let mut plan = resolve(program, args, profile)?;
     // A read-only bind over itself needs a mount namespace.
-    if !plan.protected.is_empty() {
+    if !plan.protected.is_empty() || !plan.git.is_empty() {
         return Err(SandboxError::Unsupported(
             "chemin protégé sous un dossier inscriptible : impossible sans espace de noms de montage",
         ));
@@ -136,6 +136,7 @@ pub(crate) fn probe() -> Result<(), String> {
         writable: Vec::new(),
         readable: Vec::new(),
         protected: Vec::new(),
+        git: Vec::new(),
         denied: Vec::new(),
         services: Services::None,
         program: PathBuf::new(),
@@ -155,7 +156,7 @@ pub(crate) fn probe() -> Result<(), String> {
 
 /// Confines this very process, then executes the program. Returns only on failure.
 pub(crate) fn run(plan: &Plan) -> Result<i32, String> {
-    if plan.services != Services::None || !plan.protected.is_empty() {
+    if plan.services != Services::None || !plan.protected.is_empty() || !plan.git.is_empty() {
         return Err("sans espaces de noms, seul un kernel sans réseau ni chemin protégé".into());
     }
     let filter = filter::program_without_namespaces(plan.services)?;
@@ -304,6 +305,7 @@ mod tests {
             writable: vec![dir.path().to_path_buf()],
             writable_siblings: Vec::new(),
             write_denied: Vec::new(),
+            git_protected: Vec::new(),
             readable: Vec::new(),
             denied: Vec::new(),
             services: Services::Engine,
@@ -316,6 +318,7 @@ mod tests {
         let profile = SandboxProfile {
             services: Services::None,
             write_denied: vec![protected],
+            git_protected: Vec::new(),
             ..profile
         };
         if status().is_ok() {

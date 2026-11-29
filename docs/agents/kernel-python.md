@@ -272,6 +272,24 @@ MCP servers (`Services::None` and `Services::Network`), not for engines; the rul
   commands are named; another way to change a file through a read-only descriptor would not be covered. Test:
   `files_given_to_reads_cannot_change_through_fcntl`.
 
+- **`.git`** (29/11/2026, revised after review): a confined cell cannot replace the worktree's `.git` entry, nor write
+  `config`, `config.worktree`, `commondir` or `hooks` of a `.git` directory at the worktree root; it commits in place as
+  before. Commands that write `.git/config` are refused by design: `git config <key> <value>`, `git remote add`, `git branch -u`, `git push -u`, and `git switch` to a branch that exists only on a remote (it creates the branch, prints "could not write config file .git/config" and exits 0 without the upstream); commits, branches, tags, stash, rebase, gc and fetch work. The Seatbelt rule is a `literal` deny on `<worktree>/.git`, `subpath` denies on the four settings, and a
+  `file-write-unlink` deny on the literal worktree root and on each writable folder above it (the pin). Measured on
+  macOS 26: a literal deny on a directory leaves its children writable (objects, refs, index) and refuses creating the
+  entry (file, directory, link, `.GIT`), rewriting it, renaming it (`mv`, `mv d .git` when absent), `rmdir` and hard
+  links to it; `rm -rf .git` empties what is writable and stops at the entry and the settings; other cases of the names
+  (`.git/CONFIG`, `.GIT/config`) are refused on a case-insensitive volume; a hard link to a setting cannot be made.
+  Without the pin, `mv <worktree> <scratch>/moved`, a rename of a writable parent, a rename of an emptied folder over
+  the root and a `renamex_np(RENAME_SWAP)` with the root all succeeded and carried `.git` out of its rule;
+  `file-write-unlink` on the literal root refuses all four (both ends of a rename are checked), while creating,
+  renaming and removing files and folders inside the root still work. Consequence: `git init` at the worktree root is
+  refused in a confined cell on macOS (the entry cannot be created), `git init sub` works. `NO_GIT_NOTE` already tells
+  the model not to create a repository unless the user asks; it was not changed. Not covered: listed in `SECURITY.md`.
+  Test: `a_cell_cannot_plant_code_for_git_in_the_worktree` (`tests/seatbelt.rs`, real `sandbox-exec`): each refusal is
+  run again on a fresh twin without the rule, where it succeeds; removing the pin or the deny once made the matching
+  refusals pass.
+
 ### Gaps and not yet done
 
 - An older codeharness still open (another `codeharnessd` build) can see the environment removed by another lock it uses; conversely,

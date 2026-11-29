@@ -55,9 +55,38 @@ Per platform, for the kernel:
   denied by ACL ([Windows](docs/agents/windows.md)).
 
 Known platform differences: on Linux and Windows a protected path absent when the kernel starts (a `.env` to be
-created) can still be created, and on Linux moving a parent folder of a nested protected path frees its name. The
-`.git` rule is enforced by host policy, not by the sandbox: the kernel can rewrite a worktree's `.git` file, so the
-host passes the git directory explicitly ([session placement](docs/agents/session-placement.md)).
+created) can still be created, and on Linux moving a parent folder of a nested protected path frees its name.
+
+The worktree's `.git` (`git_protected` of `SandboxProfile`, when `.git` is in the policy's `denied_paths`, the
+default) is guarded against a confined cell so that git, run later by the user's IDE or shell prompt, is not handed code
+by it. The rule is made of fixed names under the worktree root: nothing is read from the checkout, and no link is
+followed. The rest of a `.git` directory stays writable, so a cell commits in place as before. Commands that write `.git/config` are refused by design: `git config <key> <value>`, `git remote add`, `git branch -u`, `git push -u`, and `git switch` to a branch that exists only on a remote (it creates the branch, prints "could not write config file .git/config" and exits 0 without the upstream); commits, branches, tags, stash, rebase, gc and fetch work. What holds, per platform:
+
+- **macOS**: whatever exists, at any time while the kernel runs. The entry `<worktree>/.git` cannot be created,
+  rewritten, renamed, removed or replaced, as a file, a directory or a link (in any case of its name); `config`,
+  `config.worktree`, `commondir` and `hooks` beneath it cannot be written, created, renamed, removed or hard-linked
+  elsewhere. The worktree root and each writable folder above it are pinned: they cannot be renamed, removed, replaced
+  by a rename over them or swapped, so `.git` cannot leave its rule with them; inside the root, files and folders are
+  created, renamed and removed as before. Creating a repository at the worktree root (`git init`) is therefore
+  refused in a confined cell; one in a sub-folder still works.
+- **Linux**: what exists when the kernel starts, while it stays in place. At each launch the launcher opens
+  `<worktree>/.git` once without following links and decides on that descriptor: a regular file (a linked worktree's)
+  is bound read-only over itself; a directory gets those of the four settings that exist and are not links bound
+  read-only, and is itself bound over itself writable, so that it cannot be renamed or removed. The worktree root
+  cannot be moved: its folder is not writable (Landlock), and under a hidden root (`/tmp`, `/home`…) it is also a
+  mount point. A bind holds the entry found at launch: when
+  the host replaces it meanwhile (`git config` renames a lock file over `.git/config`), the new file is writable to
+  the running kernel until the next launch, which binds it in turn. An entry absent at launch (a `commondir`, or a
+  `.git` in a folder that had none) can be created.
+- **Windows**: nothing. An AppContainer's rule on a protected path also denies deleting the children of its folder,
+  here `.git`, where git renames and removes its lock files, so no commit could run under it.
+
+Not covered anywhere: a `.git`, or a setting, that is a link (git reads what it leads to, which keeps its own rules);
+a `commondir` or `core.hooksPath` that already pointed into a writable place before the cell ran; nested repositories
+and submodules (a `.git` in a sub-folder, `.git/modules/…`); hard links to a protected file that already exist (a cell
+cannot make new ones); on Linux, entries absent at launch or replaced by the host while the kernel runs. The host still
+passes the git directory explicitly on every command ([session placement](docs/agents/session-placement.md), [kernel
+Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files), [Linux](docs/agents/linux.md)).
 
 ### What the confined engine can do
 

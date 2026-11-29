@@ -271,6 +271,11 @@ impl Kernel {
             writable,
             writable_siblings: Vec::new(),
             write_denied: config.write_denied.clone(),
+            git_protected: if config.git_protected {
+                vec![config.worktree.clone()]
+            } else {
+                Vec::new()
+            },
             readable: [config.runtime_dir.clone()]
                 .into_iter()
                 .chain(worktree)
@@ -546,6 +551,7 @@ mod tests {
             denied_roots: Vec::new(),
             readable_roots: Vec::new(),
             write_denied: Vec::new(),
+            git_protected: false,
             tool_dirs: Vec::new(),
             sandboxed: true,
             read_only: false,

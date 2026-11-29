@@ -23,6 +23,8 @@ pub(crate) struct Plan {
     pub readable: Vec<PathBuf>,
     /// Bound read-only over themselves in the child's mount namespace.
     pub protected: Vec<PathBuf>,
+    /// Worktrees whose `.git` the launcher holds as it finds it (`ns::protect_git`).
+    pub git: Vec<PathBuf>,
     pub denied: Vec<PathBuf>,
     pub services: Services,
     pub program: PathBuf,
@@ -63,6 +65,7 @@ impl Plan {
             ("--write", &self.writable),
             ("--read", &self.readable),
             ("--protect", &self.protected),
+            ("--protect-git", &self.git),
             ("--deny", &self.denied),
         ] {
             for path in paths {
@@ -86,6 +89,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
         writable: Vec::new(),
         readable: Vec::new(),
         protected: Vec::new(),
+        git: Vec::new(),
         denied: Vec::new(),
         services: Services::None,
         program: PathBuf::new(),
@@ -121,6 +125,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
             Some("--write") => plan.writable.push(value.into()),
             Some("--read") => plan.readable.push(value.into()),
             Some("--protect") => plan.protected.push(value.into()),
+            Some("--protect-git") => plan.git.push(value.into()),
             Some("--deny") => plan.denied.push(value.into()),
             Some("--services") => {
                 plan.services = match value.to_str() {
@@ -149,6 +154,7 @@ mod tests {
             writable: vec!["/w/a b".into(), "/w/c".into()],
             readable: vec!["/r".into()],
             protected: vec!["/w/a b/.env".into()],
+            git: vec!["/w/a b".into()],
             denied: vec!["/home".into()],
             services: Services::Engine,
             program: "/usr/bin/python3".into(),
@@ -168,6 +174,7 @@ mod tests {
             writable: vec!["/scratch".into()],
             readable: vec!["/task".into()],
             protected: Vec::new(),
+            git: Vec::new(),
             denied: vec!["/root".into()],
             services: Services::None,
             program: "/usr/bin/python3".into(),

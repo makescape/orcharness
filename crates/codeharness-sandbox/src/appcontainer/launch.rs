@@ -103,6 +103,9 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     // Denied to the capability of the writable root they are in, not to the
     // user: codeharness writes them after a card, git checks them out. A path that
     // does not exist yet has no DACL, and stays creatable (see AGENTS.md).
+    // Not `git_protected`: the `FILE_DELETE_CHILD` denied on the folder of each path
+    // would be denied on `.git`, where git renames its lock files over `index`, `HEAD`
+    // and refs and removes them; nobody ran a commit under it (SECURITY.md).
     for path in &profile.write_denied {
         let Ok(path) = codeharness_platform::canonicalize(path) else {
             continue;

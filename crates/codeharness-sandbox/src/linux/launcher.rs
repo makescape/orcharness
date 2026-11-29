@@ -132,22 +132,32 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
         .iter()
         .filter_map(|path| codeharness_platform::canonicalize(path).ok())
         .collect();
+    let beneath_writable = |path: &PathBuf| {
+        writable
+            .iter()
+            .any(|root| path.starts_with(root) && path != root)
+    };
     // A protected path absent now cannot be bound: it stays creatable (AGENTS.md).
     // Outside a writable root it is read-only already.
     let protected = profile
         .write_denied
         .iter()
         .filter_map(|path| codeharness_platform::canonicalize(path).ok())
-        .filter(|path| {
-            writable
-                .iter()
-                .any(|root| path.starts_with(root) && path != root)
-        })
+        .filter(beneath_writable)
+        .collect();
+    // The worktrees whose `.git` the launcher holds, as it finds it then (`ns::protect_git`).
+    // Outside a writable root it is read-only already.
+    let git = profile
+        .git_protected
+        .iter()
+        .filter_map(|root| codeharness_platform::canonicalize(root).ok())
+        .filter(|root| writable.iter().any(|w| root.starts_with(w)))
         .collect();
     Ok(Plan {
         writable,
         readable,
         protected,
+        git,
         denied,
         services: profile.services,
         program: program.to_path_buf(),
@@ -167,6 +177,7 @@ mod tests {
             writable: vec![],
             writable_siblings: vec![],
             write_denied: vec![],
+            git_protected: vec![],
             readable: vec![],
             denied: vec![],
             services: Services::EngineLoopback,
@@ -195,6 +206,8 @@ mod tests {
                 // Outside the writable root: read-only already, nothing to bind.
                 .chain([dir.path().join("elsewhere")])
                 .collect(),
+            // Named through the link: resolved.
+            git_protected: vec![link.clone()],
             readable: vec![],
             denied: vec![dir.path().join("absent")],
             services: Services::None,
@@ -206,6 +219,7 @@ mod tests {
             plan.protected,
             vec![real.join(".github"), real.join("Cargo.lock")]
         );
+        assert_eq!(plan.git, vec![real.clone()]);
         assert!(plan.denied.is_empty());
         let missing = SandboxProfile {
             readable: vec![dir.path().join("absent")],

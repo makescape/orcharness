@@ -36,6 +36,7 @@ pub fn stdio_server_sandbox(
         writable: vec![own.clone()],
         writable_siblings: Vec::new(),
         write_denied: Vec::new(),
+        git_protected: Vec::new(),
         readable: install_dirs(program, data_dir),
         denied: sandbox::default_denied_roots(),
         services: if spec.network {

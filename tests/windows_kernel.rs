@@ -68,6 +68,7 @@ fn fixture(python: PathBuf) -> Fixture {
         denied_roots: vec![],
         readable_roots: vec![],
         write_denied: vec![],
+        git_protected: false,
         tool_dirs: vec![],
         sandboxed: true,
         read_only: false,

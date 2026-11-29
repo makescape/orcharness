@@ -4,7 +4,7 @@
 //! protected paths bound read-only over themselves, and a /proc of the
 //! namespace's own processes. Nothing of it reaches the user's mount namespace.
 
-use super::diagnose::{userns_refusal, Machine, Step};
+use super::diagnose::{mount_api_refusal, userns_refusal, Machine, Step};
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -143,6 +143,174 @@ pub(crate) fn protect(path: &Path) -> Result<(), String> {
         libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | kept,
     )
     .map_err(error)
+}
+
+/// Holds the `.git` of the worktree `root` (`git_protected`) as it is now, by
+/// descriptors opened once without following links, so that what is bound is what
+/// was checked: a `.git` regular file (a linked worktree's) is bound read-only over
+/// itself; a `.git` directory gets each of [`crate::GIT_SETTINGS`] that exists, not
+/// as a link, bound read-only, then is bound over itself writable, so that it
+/// cannot be renamed or removed (a mount point is busy) while a commit still writes
+/// in it. A `.git` link or none: nothing (a link would be bound, not what git reads).
+pub(crate) fn protect_git(root: &Path) -> Result<(), String> {
+    let error = |e: std::io::Error| format!("dossier git de {} : {e}", root.display());
+    let absent = |e: &std::io::Error| e.raw_os_error() == Some(libc::ENOENT);
+    let root_fd = open_at(None, root, libc::O_DIRECTORY).map_err(error)?;
+    let git = match open_at(Some(&root_fd), Path::new(crate::GIT_ENTRY), 0) {
+        Ok(git) => git,
+        Err(e) if absent(&e) => return Ok(()),
+        Err(e) => return Err(error(e)),
+    };
+    match kind(&git).map_err(error)? {
+        libc::S_IFREG => bind(&git, true).map_err(error),
+        libc::S_IFDIR => {
+            for name in crate::GIT_SETTINGS {
+                let setting = match open_at(Some(&git), Path::new(name), 0) {
+                    Ok(setting) => setting,
+                    Err(e) if absent(&e) => continue,
+                    Err(e) => return Err(error(e)),
+                };
+                if kind(&setting).map_err(error)? != libc::S_IFLNK {
+                    bind(&setting, true).map_err(error)?;
+                }
+            }
+            // Last, and with what is bound beneath it: the settings come along.
+            bind(&git, false).map_err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The probe's try of what [`protect_git`] needs, in its own namespace and on
+/// nothing of the user's: a tmpfs over a folder of the system, a folder made in it,
+/// bound read-only over itself by descriptor, then written to, which must fail. An
+/// environment that refuses the mount API by descriptor (a seccomp profile that
+/// allows `mount` but not `open_tree`) is refused here, at backend selection,
+/// rather than at each launch in a worktree with a `.git`.
+pub(crate) fn probe_bind() -> Result<(), String> {
+    let mounts = |e: std::io::Error| {
+        let machine = Machine::read();
+        userns_refusal(Step::PrivateMounts, &e, &machine, machine.launcher())
+    };
+    let refused = |e: std::io::Error| mount_api_refusal(&e, &Machine::read());
+    // Any folder of the system: the tmpfs hides it in this namespace only.
+    let base = ["/tmp", "/mnt", "/media", "/srv", "/opt", "/var", "/usr"]
+        .iter()
+        .map(Path::new)
+        .find(|path| path.is_dir())
+        .ok_or("sonde du montage : aucun dossier système où monter un tmpfs")?;
+    let target = c_path(base).map_err(mounts)?;
+    let flags = libc::MS_NOSUID | libc::MS_NODEV;
+    mount(Some(c"tmpfs"), &target, Some(c"tmpfs"), flags).map_err(mounts)?;
+    let held = base.join("codeharness-probe");
+    std::fs::create_dir(&held).map_err(mounts)?;
+    let fd = open_at(None, &held, libc::O_DIRECTORY).map_err(mounts)?;
+    bind(&fd, true).map_err(refused)?;
+    match std::fs::create_dir(held.join("written")) {
+        Err(e) if e.raw_os_error() == Some(libc::EROFS) => Ok(()),
+        Err(e) => Err(format!("sonde du montage par descripteur : {e}")),
+        Ok(()) => Err(
+            "sonde du montage par descripteur : le dossier lié en lecture seule reste \
+             inscriptible"
+                .into(),
+        ),
+    }
+}
+
+/// `name` opened as a path only, never through a link at its last component,
+/// relative to `dir` when given.
+fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let name = c_path(name)?;
+    let dir = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | flags;
+    // SAFETY: a valid C string and directory descriptor; the result is owned below.
+    let fd = unsafe { libc::openat(dir, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor just opened and owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The `S_IFMT` bits of what `fd` names.
+fn kind(fd: &OwnedFd) -> std::io::Result<libc::mode_t> {
+    // SAFETY: fstat fills the zeroed struct it is given.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stat.st_mode & libc::S_IFMT)
+}
+
+/// Binds what `fd` names over itself, read-only or not, by descriptor at both
+/// ends (the mount API of Linux 5.12, below the 6.7 the backend needs): a copy of
+/// its tree, with what is mounted beneath it, made read-only while detached, then
+/// moved onto the same node. Nothing is looked up by name again.
+fn bind(fd: &OwnedFd, read_only: bool) -> std::io::Result<()> {
+    use std::os::fd::FromRawFd;
+    // linux/mount.h, not all of it exported by libc.
+    const OPEN_TREE_CLONE: libc::c_uint = 1;
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x04;
+    const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
+    const MOUNT_ATTR_RDONLY: u64 = 1;
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+    let check = |result: libc::c_long| match result {
+        -1 => Err(std::io::Error::last_os_error()),
+        n => Ok(n),
+    };
+    let empty = c"";
+    let recursive = libc::AT_EMPTY_PATH | libc::AT_RECURSIVE;
+    // SAFETY: plain syscalls on valid descriptors and C strings; the tree's
+    // descriptor is owned below.
+    let tree = check(unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            fd.as_raw_fd(),
+            empty.as_ptr(),
+            (OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint) as libc::c_uint
+                | recursive as libc::c_uint,
+        )
+    })?;
+    // SAFETY: a descriptor just returned and owned by nobody else.
+    let tree = unsafe { OwnedFd::from_raw_fd(tree as libc::c_int) };
+    if read_only {
+        let attr = MountAttr {
+            attr_set: MOUNT_ATTR_RDONLY,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        };
+        // SAFETY: as above; `attr` lives across the call and its size is given.
+        check(unsafe {
+            libc::syscall(
+                libc::SYS_mount_setattr,
+                tree.as_raw_fd(),
+                empty.as_ptr(),
+                recursive as libc::c_uint,
+                &attr as *const MountAttr,
+                std::mem::size_of::<MountAttr>(),
+            )
+        })?;
+    }
+    // SAFETY: as above.
+    check(unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            empty.as_ptr(),
+            fd.as_raw_fd(),
+            empty.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    })?;
+    Ok(())
 }
 
 /// A /proc of the PID namespace, mounted by its init: `/proc/<pid>` then

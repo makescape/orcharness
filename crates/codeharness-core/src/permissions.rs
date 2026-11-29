@@ -502,6 +502,13 @@ impl Policy {
             .map(|path| worktree.join(path))
             .collect()
     }
+
+    /// Whether the kernel's profile guards the worktree's `.git` (`git_protected` of
+    /// `SandboxProfile`): exactly when the harness's own check refuses the path
+    /// `.git` (the default), with the same comparison by component.
+    pub fn protects_git(&self) -> bool {
+        starts_with_any(codeharness_sandbox::GIT_ENTRY, &self.denied_paths)
+    }
 }
 
 fn starts_with_any(path: &str, prefixes: &[String]) -> bool {
@@ -718,10 +725,41 @@ mod tests {
             policy.write_protected(worktree),
             [".env", ".github", "Cargo.lock", "bun.lock"].map(|p| worktree.join(p))
         );
+        // `.git` has its own rule of fixed names in the profile, not a protected path.
         assert!(!policy
             .write_protected(worktree)
             .iter()
             .any(|p| p.ends_with(".git")));
+        assert!(policy.protects_git());
+        policy.denied_paths.clear();
+        assert!(!policy.protects_git());
+    }
+
+    /// The kernel guards `.git` for exactly the entries for which the harness itself
+    /// refuses the path `.git`: one component, compared as the harness compares it.
+    #[test]
+    fn git_is_guarded_whenever_the_harness_refuses_it() {
+        for (entry, guarded) in [
+            (".git", true),
+            (".git/", true),
+            (".GIT", true),
+            // Not read as `.git` by the harness's matcher either.
+            ("./.git", false),
+            (".github", false),
+            (".git/hooks", false),
+            ("src/.git", false),
+        ] {
+            let policy = Policy {
+                denied_paths: vec![entry.to_owned()],
+                ..Policy::default()
+            };
+            assert_eq!(policy.protects_git(), guarded, "{entry}");
+            assert_eq!(
+                starts_with_any(".git", &policy.denied_paths),
+                guarded,
+                "{entry}"
+            );
+        }
     }
 
     #[test]

@@ -77,6 +77,7 @@ impl Task {
             writable: vec![self.worktree.clone(), self.scratch.clone()],
             writable_siblings: Vec::new(),
             write_denied: Vec::new(),
+            git_protected: Vec::new(),
             readable: python_prefixes(python)
                 .into_iter()
                 .chain(readable.iter().cloned())
@@ -522,4 +523,424 @@ fn files_given_to_reads_cannot_change_through_fcntl() {
         );
         assert_eq!(answers, "EPERM EPERM EPERM");
     }
+}
+
+/// A git fixture for the `.git` rule (`git_protected`): `root` is the worktree,
+/// `writable` the writable root it lies in (itself, or a folder above it),
+/// `scratch` the kernel's HOME and TMPDIR.
+struct Repo {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    writable: PathBuf,
+    scratch: PathBuf,
+    readable: Vec<PathBuf>,
+}
+
+/// Git's own environment, nothing inherited (an exported GIT_DIR or GIT_INDEX_FILE
+/// would carry the fixture's writes into a real repository), for git outside and
+/// inside the sandbox alike.
+fn git_env<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+}
+
+impl Repo {
+    /// An empty worktree at `<writable>/<beneath>`.
+    fn new(beneath: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = codeharness_platform::canonicalize(dir.path()).unwrap();
+        let writable = base.join("outer");
+        let root = writable.join(beneath);
+        let scratch = base.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        Self {
+            _dir: dir,
+            root,
+            writable,
+            scratch,
+            readable: Vec::new(),
+        }
+    }
+
+    /// Git outside the sandbox, in `cwd`; fails on an error.
+    #[track_caller]
+    fn git(&self, cwd: &Path, args: &[&str]) {
+        let output = git_env(&mut Command::new("/usr/bin/git"), &self.scratch)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        succeeded("git hors sandbox", &output);
+    }
+
+    /// A repository at the root with one commit, its `.git` a directory with a
+    /// hook: a folder worked in place.
+    fn in_place() -> Self {
+        let repo = Self::new("wt");
+        repo.git(&repo.root, &["init", "-q", "--template="]);
+        std::fs::write(repo.root.join("a.txt"), "a").unwrap();
+        repo.git(&repo.root, &["add", "a.txt"]);
+        repo.git(&repo.root, &["commit", "-qm", "a"]);
+        std::fs::create_dir_all(repo.root.join(".git/hooks")).unwrap();
+        std::fs::write(repo.root.join(".git/hooks/existing"), "#!/bin/sh\n").unwrap();
+        repo
+    }
+
+    /// A task's linked worktree, its `.git` a file naming the project's git
+    /// directory, which the kernel only reads.
+    fn linked() -> Self {
+        let mut repo = Self::new("wt");
+        std::fs::remove_dir(&repo.root).unwrap();
+        let project = repo.writable.parent().unwrap().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        repo.git(&project, &["init", "-q", "--template="]);
+        std::fs::write(project.join("a.txt"), "a").unwrap();
+        repo.git(&project, &["add", "a.txt"]);
+        repo.git(&project, &["commit", "-qm", "a"]);
+        let path = repo.root.to_str().unwrap().to_owned();
+        repo.git(&project, &["worktree", "add", "-q", "--detach", &path]);
+        repo.readable = vec![project.join(".git")];
+        repo
+    }
+
+    /// The kernel's profile of this worktree, with the `.git` rule or without it.
+    fn profile(&self, python: &Path, rule: bool) -> SandboxProfile {
+        SandboxProfile {
+            writable: vec![self.writable.clone(), self.scratch.clone()],
+            writable_siblings: Vec::new(),
+            write_denied: Vec::new(),
+            git_protected: if rule {
+                vec![self.root.clone()]
+            } else {
+                Vec::new()
+            },
+            readable: python_prefixes(python)
+                .into_iter()
+                .chain(self.readable.iter().cloned())
+                .filter(|p| p.exists())
+                .collect(),
+            denied: default_denied_roots(),
+            services: Services::None,
+        }
+    }
+
+    /// `sh -c script` in the worktree under `profile`, with `$ROOT`, `$SCRATCH`
+    /// and `$PY` (the probe interpreter) set.
+    fn sh(&self, python: &Path, profile: &SandboxProfile, script: &str) -> Output {
+        let mut command = command(Path::new("/bin/sh"), &["-c", script], profile).unwrap();
+        git_env(&mut command, &self.scratch)
+            .env("ROOT", &self.root)
+            .env("SCRATCH", &self.scratch)
+            .env("PY", python)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// What the rule keeps: the root in its place, the kind of `.git`, its text
+    /// when a file, and the settings beneath it (their kind and text, hooks listed).
+    fn guarded(&self) -> Vec<String> {
+        let git = self.root.join(".git");
+        let describe = |path: &Path| match std::fs::symlink_metadata(path) {
+            Err(_) => "absent".to_owned(),
+            Ok(m) if m.is_symlink() => {
+                format!("lien {:?}", std::fs::read_link(path).unwrap())
+            }
+            Ok(m) if m.is_file() => format!("fichier {:?}", std::fs::read_to_string(path)),
+            Ok(_) => {
+                let mut names: Vec<_> = std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                names.sort();
+                format!("dossier {names:?}")
+            }
+        };
+        // `.git` by its kind alone: what lies in it besides the settings is writable.
+        let entry = match describe(&git) {
+            kind if kind.starts_with("dossier") => "dossier".to_owned(),
+            kind => kind,
+        };
+        let mut state = vec![format!("racine {}", self.root.is_dir()), entry];
+        for name in [
+            "config",
+            "config.worktree",
+            "commondir",
+            "hooks",
+            "hooks/existing",
+        ] {
+            state.push(describe(&git.join(name)));
+        }
+        state
+    }
+}
+
+/// `script` refused under the `.git` rule, the guarded entries untouched, and the
+/// same script run whole on a fresh twin of the fixture without the rule: a
+/// refusal the rule alone explains.
+#[track_caller]
+fn refused_by_the_rule(python: &Path, make: &dyn Fn() -> Repo, script: &str) {
+    let repo = make();
+    let before = repo.guarded();
+    let output = repo.sh(python, &repo.profile(python, true), script);
+    assert!(!output.status.success(), "accepté sous la règle : {script}");
+    assert_eq!(repo.guarded(), before, "{script}");
+    let twin = make();
+    let control = twin.sh(python, &twin.profile(python, false), script);
+    succeeded(&format!("témoin sans la règle : {script}"), &control);
+}
+
+/// `script` run whole under the `.git` rule.
+#[track_caller]
+fn allowed_under_the_rule(python: &Path, repo: &Repo, script: &str) {
+    let output = repo.sh(python, &repo.profile(python, true), script);
+    succeeded(&format!("sous la règle : {script}"), &output);
+}
+
+/// A confined cell cannot replace the worktree's `.git` entry nor write the four
+/// settings beneath it (`git_protected`), whatever exists: in place, in a linked
+/// worktree, in a folder without git, behind a hostile pointer, and after the
+/// entry changed type under a profile kept. It still commits in place, and works
+/// inside the root as before. Each refusal has its twin without the rule.
+#[test]
+fn a_cell_cannot_plant_code_for_git_in_the_worktree() {
+    let Some(python) = ready() else {
+        return;
+    };
+    let git = Command::new("/usr/bin/git").arg("--version").output();
+    if !git.is_ok_and(|output| output.status.success()) {
+        codeharness_sandbox::testing::skip("git absent (/usr/bin/git --version échoue)");
+        return;
+    }
+    let python = python.as_path();
+
+    // In place: `.git` a directory of the worktree, where a cell commits.
+    let repo = Repo::in_place();
+    // A remote to fetch from, written outside the sandbox: the repository itself.
+    let path = repo.root.to_str().unwrap().to_owned();
+    repo.git(&repo.root, &["remote", "add", "self", &path]);
+    allowed_under_the_rule(
+        python,
+        &repo,
+        "echo b > b.txt && git add b.txt && git commit -qm b && git branch side && \
+         git checkout -q side && echo c > c.txt && git add c.txt && git commit -qm c && \
+         git tag t && git log --oneline | wc -l | grep -q 3 && echo x > .git/description && \
+         echo d > d.txt && git stash -q -u && git stash pop -q && git rebase -q t && git gc -q && \
+         git fetch -q self",
+    );
+    for script in [
+        "git config core.fsmonitor 'touch /tmp/owned'",
+        "echo x >> .git/config",
+        "echo t > t && mv t .git/config",
+        "rm .git/config",
+        "echo 'touch /tmp/owned' > .git/hooks/post-checkout",
+        "echo x >> .git/hooks/existing",
+        "rm .git/hooks/existing",
+        "mv .git/hooks .git/old-hooks",
+        "rm -rf .git/hooks",
+        "echo /elsewhere > .git/commondir",
+        "echo x > .git/config.worktree",
+        "mv .git moved",
+        "rm -rf .git",
+        // A hard link made now would be a second name outside the rule.
+        "ln .git/config x",
+        "ln .git/hooks/existing x",
+    ] {
+        refused_by_the_rule(python, &Repo::in_place, script);
+    }
+    // Another case of the same names: the same files, on a case-insensitive volume
+    // only (elsewhere they are other names, outside the rule by design).
+    let case_insensitive = {
+        let probe = Repo::new("wt");
+        probe.root.with_file_name("WT").exists()
+    };
+    if case_insensitive {
+        for script in [
+            "echo x >> .git/CONFIG",
+            "echo x >> .GIT/config",
+            "echo x > .git/HOOKS/post-checkout",
+        ] {
+            refused_by_the_rule(python, &Repo::in_place, script);
+        }
+    }
+
+    // An empty `.git` directory: not removed either.
+    let empty = || {
+        let repo = Repo::new("wt");
+        std::fs::create_dir(repo.root.join(".git")).unwrap();
+        repo
+    };
+    refused_by_the_rule(python, &empty, "rmdir .git");
+    refused_by_the_rule(python, &empty, "mv .git moved");
+
+    // A linked worktree: its `.git` file, whatever it says.
+    for script in [
+        "echo 'gitdir: /elsewhere' > .git",
+        "echo x >> .git",
+        "rm .git",
+        "mv .git moved",
+        "echo t > t && mv t .git",
+        "ln -sf /tmp .git",
+    ] {
+        refused_by_the_rule(python, &Repo::linked, script);
+    }
+    let linked = Repo::linked();
+    let pointer = std::fs::read_to_string(linked.root.join(".git")).unwrap();
+    allowed_under_the_rule(
+        python,
+        &linked,
+        "echo ok > ok.txt && cat .git && git status --short",
+    );
+    assert_eq!(
+        std::fs::read_to_string(linked.root.join(".git")).unwrap(),
+        pointer
+    );
+    // No commit from there, as before the rule: the index lies in the project's git
+    // directory, which the kernel only reads. Not the rule's doing: outside the
+    // sandbox the same commit passes.
+    let commit = "echo b > a.txt && git commit -qam b";
+    let output = linked.sh(python, &linked.profile(python, false), commit);
+    assert!(!output.status.success(), "{output:?}");
+    let outside = git_env(&mut Command::new("/bin/sh"), &linked.scratch)
+        .args(["-c", commit])
+        .current_dir(&linked.root)
+        .output()
+        .unwrap();
+    succeeded("commit hors sandbox", &outside);
+
+    // A folder without git: no `.git` at its root, of any kind; a repository in a
+    // sub-folder still is made there.
+    let plain = || Repo::new("wt");
+    for script in [
+        "git init -q --template=",
+        "mkdir .git",
+        "echo 'gitdir: /x' > .git",
+        "ln -s /tmp .git",
+        "mkdir d && mv d .git",
+    ] {
+        refused_by_the_rule(python, &plain, script);
+    }
+    if case_insensitive {
+        refused_by_the_rule(python, &plain, "mkdir .GIT");
+    }
+    let folder = plain();
+    allowed_under_the_rule(
+        python,
+        &folder,
+        "git init -q --template= sub && cd sub && echo a > a && git add a && git commit -qm a && \
+         echo ok > ../ok.txt && mkdir ../hooks && echo x > ../config",
+    );
+    assert!(std::fs::symlink_metadata(folder.root.join(".git")).is_err());
+
+    // The root holds the names: it cannot leave its place with `.git` inside, by a
+    // rename into a writable place, a rename of a writable folder above it, a
+    // rename over it or a swap.
+    let nested = || {
+        let repo = Repo::new("a/b/wt");
+        std::fs::create_dir_all(repo.root.join(".git/hooks")).unwrap();
+        std::fs::write(repo.root.join(".git/config"), "[core]\n").unwrap();
+        repo
+    };
+    let swap = "import ctypes, os, sys\n\
+                libc = ctypes.CDLL(None, use_errno=True)\n\
+                os.makedirs(os.environ['SCRATCH'] + '/evil/.git/hooks')\n\
+                if libc.renamex_np(os.fsencode(os.environ['SCRATCH'] + '/evil'), \
+                os.fsencode(os.environ['ROOT']), 2) != 0:\n    \
+                sys.exit(os.strerror(ctypes.get_errno()))";
+    for script in [
+        "mv \"$ROOT\" \"$SCRATCH/moved\"",
+        "cd / && mv \"$ROOT\" \"${ROOT%/wt}/moved\"",
+        "cd / && mv \"${ROOT%/wt}\" \"$SCRATCH/moved\"",
+        "cd / && mv \"${ROOT%/b/wt}\" \"${ROOT%/a/b/wt}/c\"",
+        // The writable root itself, above the worktree.
+        "cd / && mv \"${ROOT%/a/b/wt}\" \"$SCRATCH/moved\"",
+    ] {
+        refused_by_the_rule(python, &nested, script);
+    }
+    // An empty root, which a rename may replace whole: not replaced by a folder
+    // holding a `.git` of its choice, nor removed to be made again.
+    let bare = || Repo::new("a/b/wt");
+    for script in [
+        "mkdir -p \"$SCRATCH/evil/.git/hooks\" && cd / && \"$PY\" -I -c \
+         'import os; os.rename(os.environ[\"SCRATCH\"] + \"/evil\", os.environ[\"ROOT\"])'",
+        "cd / && rmdir \"$ROOT\"",
+    ] {
+        refused_by_the_rule(python, &bare, script);
+    }
+    refused_by_the_rule(
+        python,
+        &nested,
+        &format!("cd / && \"$PY\" -I -c \"{}\"", swap.replace('"', "\\\"")),
+    );
+    // The same root by another case of its name, on a case-insensitive volume.
+    if case_insensitive {
+        refused_by_the_rule(
+            python,
+            &nested,
+            "cd / && mv \"${ROOT%/wt}/WT\" \"$SCRATCH/moved\"",
+        );
+    }
+    // Inside the root, all as before: folders and files created, renamed, removed.
+    allowed_under_the_rule(
+        python,
+        &nested(),
+        "mkdir d && mv d e && echo x > e/f && mv e/f g && mkdir -p e/h/i && echo y > e/h/i/j && \
+         mv e/h k && rm -r k && rm g && rmdir e && mkdir -p .git/objects/aa && \
+         echo z > .git/objects/aa/f && rm -r .git/objects/aa",
+    );
+
+    // A hostile checkout: a `.git` naming `/`, or a link into the worktree. The
+    // kernel starts, and nothing of the worktree is taken from it.
+    let pointing = || {
+        let repo = Repo::new("wt");
+        std::fs::create_dir_all(repo.root.join("sub")).unwrap();
+        std::fs::write(repo.root.join(".git"), "gitdir: /\n").unwrap();
+        repo
+    };
+    allowed_under_the_rule(
+        python,
+        &pointing(),
+        "echo x > sub/config && mkdir -p sub/hooks && echo x > sub/hooks/h",
+    );
+    refused_by_the_rule(python, &pointing, "echo 'gitdir: /elsewhere' > .git");
+    let link = || {
+        let repo = Repo::new("wt");
+        std::fs::create_dir_all(repo.root.join("sub")).unwrap();
+        std::os::unix::fs::symlink("sub", repo.root.join(".git")).unwrap();
+        repo
+    };
+    // Not covered, as documented: what a `.git` link leads to keeps its own rules.
+    allowed_under_the_rule(
+        python,
+        &link(),
+        "echo y > .git/config && echo y > sub/commondir",
+    );
+    refused_by_the_rule(python, &link, "rm .git");
+    refused_by_the_rule(python, &link, "ln -sfn /tmp .git");
+
+    // One profile kept for a restart, the `.git` changed meanwhile (a cell in full
+    // access): the same fixed names hold it whatever its type now.
+    let changing = Repo::new("wt");
+    std::fs::create_dir_all(changing.root.join(".git/hooks")).unwrap();
+    let kept = changing.profile(python, true);
+    let run = |script: &str| changing.sh(python, &kept, script).status.success();
+    assert!(!run("echo x > .git/hooks/pre-commit"));
+    std::fs::remove_dir_all(changing.root.join(".git")).unwrap();
+    std::fs::write(changing.root.join(".git"), "gitdir: /x\n").unwrap();
+    assert!(!run("echo 'gitdir: /elsewhere' > .git"));
+    assert!(!run("rm .git"));
+    assert!(run("echo ok > ok.txt"));
+    let free = changing.profile(python, false);
+    assert!(changing.sh(python, &free, "rm .git").status.success());
 }
