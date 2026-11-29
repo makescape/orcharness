@@ -57,13 +57,34 @@ impl Drop for Daemon {
 }
 
 fn spawn(data: &Path, agent: &Path) -> Daemon {
-    let child = Command::new(CODEHARNESSD)
+    spawn_from(data, agent, false)
+}
+
+/// `blocked`: the daemon starts as from a thread that blocks its signals, which a process
+/// keeps across exec (measured from the desktop app: SIGINT, SIGTERM, SIGHUP and others).
+fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
+    let mut command = Command::new(CODEHARNESSD);
+    command
         .arg("--data")
         .arg(data)
         .env("CODEHARNESS_CODEX", agent)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stdin(Stdio::null());
+    if blocked {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec, only async-signal-safe calls on a local set.
+        unsafe {
+            command.pre_exec(|| {
+                let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                libc::sigemptyset(set.as_mut_ptr());
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+                    libc::sigaddset(set.as_mut_ptr(), signal);
+                }
+                libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut());
+                Ok(())
+            });
+        }
+    }
+    let child = command.spawn().unwrap();
     let deadline = Instant::now() + WAIT;
     while !local::socket(data).exists() {
         assert!(
@@ -574,16 +595,20 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
 #[test]
 fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_turn_go_on() {
     let Some(python) = ready() else { return };
-    for (method, task) in [
-        ("harness_stop", "desk-stop-cell"),
-        ("harness_interrupt", "desk-interrupt-cell"),
+    // The third case: a daemon whose launcher blocked its signals. The cell's interrupt is a
+    // SIGINT inside the kernel, which inherited that mask: found on 29/11/2026 with a real
+    // turn through the candidate package, where the cell ran to its limit after Stop.
+    for (method, task, blocked) in [
+        ("harness_stop", "desk-stop-cell", false),
+        ("harness_interrupt", "desk-interrupt-cell", false),
+        ("harness_stop", "desk-stop-cell-blocked", true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let data = offline_data(dir.path());
         let log = dir.path().join("codex.log");
         let agent = agent(dir.path(), &python, "hold_once", &[("FAKE_LOG", &log)]);
         let folder = folder(dir.path());
-        let _daemon = spawn(&data, &agent);
+        let _daemon = spawn_from(&data, &agent, blocked);
         let (window, _updates) = window(&data);
         window.call("subscribe", Value::Null).unwrap();
         start(&window, task, &folder);

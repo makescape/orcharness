@@ -218,6 +218,7 @@ Options
                         AAAA-MM-JJ_HH-MM-SS.md par bench, lu par l'inspecteur, page Benchmarks)";
 
 fn main() -> ExitCode {
+    codeharness_platform::start_with_no_signal_blocked();
     if std::env::args().skip(1).eq(["--version".to_owned()]) {
         println!("codeharness {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;

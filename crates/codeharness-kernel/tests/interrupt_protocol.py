@@ -27,6 +27,9 @@ if sys.argv[4] == 'ignore':
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 else:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+if sys.argv[4] == 'blocked':
+    # The mask of a launcher's thread, kept across exec like a disposition.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
 os.execv(sys.executable, [sys.executable, '-I', '-B', sys.argv[1]])
 """
 
@@ -145,6 +148,22 @@ class InterruptProtocol(unittest.TestCase):
             kernel.interrupt_active('import time\ntime.sleep(15)')
             self.assertEqual(kernel.result(0.5)['status'], 'interrupted')
             self.assertEqual(kernel.exec('kept + 1')['value'], '42')
+
+    def test_blocked_at_launch_still_wakes_sleep_and_blocks_nothing(self):
+        # Measured under the desktop app's daemon: SIGINT blocked in the kernel's main thread,
+        # the interrupt stayed pending and `time.sleep` ran to the cell's limit.
+        kernel = self.fixture('blocked')
+        mask = kernel.exec('import signal\nsorted(signal.pthread_sigmask(signal.SIG_BLOCK, []))')
+        self.assertEqual(mask['value'], '[]', mask)
+        for _ in range(2):
+            kernel.interrupt_active('import time\ntime.sleep(15)')
+            self.assertEqual(kernel.result(0.5)['status'], 'interrupted')
+        # A process a cell starts takes its signals too.
+        child = kernel.exec(
+            'import subprocess, sys\n'
+            'subprocess.run([sys.executable, "-I", "-c", "import os, signal, time; '
+            'os.kill(os.getpid(), signal.SIGTERM); time.sleep(5)"]).returncode')
+        self.assertEqual(child['value'], str(-signal.SIGTERM), child)
 
     def test_default_at_launch_still_wakes_sleep(self):
         kernel = self.fixture('default')

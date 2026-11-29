@@ -1741,6 +1741,11 @@ def main():
     # exec. The kernel owns its interrupt protocol, independently of that
     # terminal disposition. Set this once: a cell may still change its handler
     # and the harness will kill it if it ignores the interrupt grace period.
+    # The signal mask is inherited the same way: started by a thread that blocks SIGINT,
+    # the kernel kept every interrupt pending and the cell ran to its limit (measured under
+    # the desktop app's daemon). No signal starts blocked here, nor in what a cell starts.
+    if hasattr(signal, "pthread_sigmask"):
+        signal.pthread_sigmask(signal.SIG_SETMASK, set())
     signal.signal(signal.SIGINT, _on_sigint)
     _seed_font_cache()
     os.chdir(init["worktree"])

@@ -17,6 +17,25 @@ mod windows;
 #[cfg(windows)]
 pub use windows::user_sid;
 
+/// Unblocks every signal of the calling thread: call it first in `main`, before any thread
+/// or child starts. A process inherits the signal mask of the thread that started it, and
+/// Rust's `Command` passes it on in turn: a daemon started from a thread that blocks its
+/// signals (measured on macOS 26 from the desktop app: SIGHUP, SIGINT, SIGQUIT, SIGTERM,
+/// SIGCHLD and others, as on a system work-queue thread) gave them, blocked, to the kernel
+/// and the engines it started. The kernel's interrupt is a SIGINT sent to its own main
+/// thread: blocked, it stayed pending and a cell ran to its 60 s limit. Nothing on Windows.
+pub fn start_with_no_signal_blocked() {
+    #[cfg(unix)]
+    // SAFETY: `set` is initialised by `sigemptyset` before `pthread_sigmask` reads it, and
+    // both only touch that local and the calling thread's mask.
+    unsafe {
+        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(set.as_mut_ptr()) == 0 {
+            libc::pthread_sigmask(libc::SIG_SETMASK, set.as_ptr(), std::ptr::null_mut());
+        }
+    }
+}
+
 /// `path.canonicalize()`, without the `\\?\` prefix on Windows: git, Python and
 /// `CreateProcess` do not all accept it.
 pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
@@ -212,6 +231,44 @@ pub fn local_time() -> LocalTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child keeps the mask of the thread that started it; after the reset, it takes its
+    /// signals again. Each half runs in a thread of its own: the mask is per thread.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_takes_its_signals_once_the_inherited_mask_is_cleared() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+        // The child sends itself SIGTERM: blocked, it goes on and exits 7; delivered, it dies.
+        let child = || {
+            Command::new("/bin/sh")
+                .args(["-c", "kill -TERM $$; exit 7"])
+                .status()
+                .unwrap()
+        };
+        let block = || unsafe {
+            let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            libc::sigemptyset(set.as_mut_ptr());
+            libc::sigaddset(set.as_mut_ptr(), libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut());
+        };
+        let inherited = std::thread::spawn(move || {
+            block();
+            child()
+        })
+        .join()
+        .unwrap();
+        // The reason for the reset: without it this would not need fixing.
+        assert_eq!(inherited.code(), Some(7), "{inherited:?}");
+        let cleared = std::thread::spawn(move || {
+            block();
+            start_with_no_signal_blocked();
+            child()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(cleared.signal(), Some(libc::SIGTERM), "{cleared:?}");
+    }
 
     #[test]
     fn the_machine_says_how_much_memory_it_has() {

@@ -32,6 +32,11 @@ fn inherited_ignored_sigint_wakes_sleep_twice_and_keeps_state() {
 }
 
 #[test]
+fn a_signal_mask_inherited_at_launch_blocks_nothing_in_the_kernel() {
+    protocol_case("test_blocked_at_launch_still_wakes_sleep_and_blocks_nothing");
+}
+
+#[test]
 fn default_sigint_still_wakes_sleep() {
     protocol_case("test_default_at_launch_still_wakes_sleep");
 }
