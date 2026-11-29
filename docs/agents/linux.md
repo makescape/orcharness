@@ -15,6 +15,11 @@ Confinement does not use cgroup v2: only the `user@<uid>.service` subtree of a s
 - **The rest**: seccomp also refuses the kernel keyring (`keyctl`, `add_key`, `request_key`), io_uring (which opens sockets without `socket(2)`) and injecting keystrokes into a terminal (`TIOCSTI`, `TIOCLINUX`). The program cannot signal or trace anything outside its namespace (PID namespace, `ptrace` rule and Landlock ABI 6 scopes). `SECBIT_NOROOT`: root in the namespace regains no capabilities at `exec`.
 - `writable_siblings` is refused, as under AppContainer: Landlock grants a folder, not a family of future names. The Claude CLI Account therefore does not run under `engine.sandbox` (`CLI_UNSANDBOXABLE`), enabled by default since 08/11/2026 (DEV-ESC-85, details in `permission-modes.md`): refused with this message, never launched outside the sandbox. OpenCode (`EngineLoopback`) is refused there as well.
 
+### Known limits
+
+- The default data folder is still `~/Library/Application Support/codeharness` on Linux, a macOS-style path; `CODEHARNESS_DATA` (host, `codeharnessd`) or `--data` (CLI) chooses another.
+- Moving it to the XDG location was tried and withdrawn on 29/11/2026: the new location first has to be reconciled with the sandbox's denied roots (a data home reached through a symlink, a store under a folder opened as a task) and with existing installations before it can be the default.
+
 ### When the sandbox cannot start
 
 A refusal (`linux/diagnose.rs`, worded only once a check has failed; what is refused does not depend on it) says three

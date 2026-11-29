@@ -5,23 +5,29 @@
 [![CI](https://github.com/makescape/codeharness/actions/workflows/harness.yml/badge.svg?branch=main)](https://github.com/makescape/codeharness/actions/workflows/harness.yml)
 [![macOS package](https://github.com/makescape/codeharness/actions/workflows/package.yml/badge.svg?branch=main)](https://github.com/makescape/codeharness/actions/workflows/package.yml)
 
-Codeharness is a standalone Rust runtime for coding agents. It runs tasks in isolated workspaces and records their activity. [Codescape](https://github.com/makescape/codescape) installs it as its execution backend on macOS.
+Codeharness is a Rust harness that drives coding engines (Claude Code, the Codex CLI, Agent Client Protocol agents such as OpenCode, and OpenRouter models) through one task loop. A task in a Git repository with a commit gets its own worktree; a plain folder is worked in place, and a folder once worked in place stays so even after it becomes a repository with a commit ([session placement](docs/agents/session-placement.md)). In a kernel session (the default, `<engine>@codeharness`) the model runs code through one tool, `run_code` (beside it, delegation and worker tools where those are on), and what it writes runs in a Python kernel. Where a confining backend exists (Seatbelt, Landlock, AppContainer), that kernel is confined in the Plan, Ask and Auto permission modes and not in Full access; on an SSH host that falls back to the `host` backend there is no confinement in any mode. A native session (an engine's own tools, native OpenCode for instance) does not go through that kernel: its tools act outside the kernel, under what the engine itself enforces ([SECURITY.md](SECURITY.md) says what is and is not covered there). The task's events are recorded in a SQLite journal (live text deltas are shown while the model writes and are not journaled: [streaming](docs/agents/streaming.md)). It is the execution backend of the desktop app [Codescape](https://github.com/makescape/codescape), and part of it can be run on its own through the `codeharness` CLI.
 
-## Features
+## Platforms
 
-- **Agent tasks** with engine integration, permission checks, and isolated Python kernels.
-- **Git workspaces** with dedicated worktrees and checkpoints.
-- **Session history** stored in a SQLite event journal.
-- **Client integration** through the machine host, the RPC contract, and a generated TypeScript package.
+- **macOS on Apple Silicon**: the only packaged target ([package workflow](.github/workflows/package.yml)), sandboxed with Seatbelt.
+- **Linux**: the backend builds and its sandbox (Landlock and user namespaces) is tested in CI, but there is no package. The kernel must have Landlock ABI 4 (Linux 6.7) and allow unprivileged user namespaces; see [Linux](docs/agents/linux.md) for the requirements and for what to do when the sandbox cannot start.
+- **Windows**: there is a backend (AppContainer), but it has not been verified on a Windows machine ([Windows](docs/agents/windows.md)).
+
+## Requirements
+
+- The program of each engine you want to drive: Claude Code (`claude`), the Codex CLI (`codex`) or OpenCode (`opencode`). Which program is picked and which versions are known to work: [engine programs](docs/agents/engine-programs.md); how accounts are signed in: [engine accounts](docs/agents/engine-accounts.md).
+- For Claude with codeharness's kernel (`claude@codeharness`), the Claude SDK bridge as well: the `claude.sdk` flag is on by default and routes those turns through `codeharness-claude-sdk`. A package carries it beside `codeharnessd`; a source checkout builds it with `(cd claude-sdk && bun run build)` into `claude-sdk/dist/`, and the standalone CLI finds it through `CODEHARNESS_CLAUDE_SDK`, `runtime/claude-sdk/` in the data directory, or beside its own executable. Without it such a turn fails with an error naming where it looked; `claude.sdk=off` goes back to driving `claude -p` directly (`crates/codeharness-engine-claude/src/sdk.rs`).
+- OpenRouter models need an OpenRouter key and go through the host (Codescape); the standalone CLI has no OpenRouter engine and rejects any engine name outside its list (`codeharness --help`).
+- Platform limits under the engine sandbox (on by default): on Linux, OpenCode and the Claude CLI account are refused ([Linux](docs/agents/linux.md)). Which engines start on Windows has not been verified on a Windows machine.
+- Python 3.11 or later for the kernel.
+- To build from source: stable Rust, Git, and [Bun](https://bun.sh) for the Claude bridge, the package script and the TypeScript tooling.
 
 ## Getting started
-
-On macOS, building from source requires stable Rust, Git, and Python 3.11 or later. Use Bun for packaging, the Claude bridge, and TypeScript tooling.
 
 ### Install in Codescape
 
 1. Open a successful [package build](https://github.com/makescape/codeharness/actions/workflows/package.yml) and download the artifact for Apple Silicon. Downloading requires read access to this repository.
-2. In Codescape, open **Réglages → Extensions → Choisir un paquet…** and select the `codeharness-*.tar.gz` from the artifact. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-codeharness)
+2. In Codescape (its interface is in French), open **Réglages → Extensions → Choisir un paquet…** and select the `codeharness-*.tar.gz` from the artifact. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-codeharness)
 
 GitHub Actions builds an archive on pushes to `develop` and `main`. To build one locally, clone the repository and run:
 
@@ -43,6 +49,8 @@ cargo install --path . --bin codeharness --locked --root "$HOME/.local"
 
 To remove the CLI, run `cargo uninstall --root "$HOME/.local" codeharness`. The install prefix and the harness data directory are independent.
 
+The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Application Support/codeharness`, on Linux too, where this macOS-style path is a known limit ([Linux](docs/agents/linux.md#known-limits)). The CLI takes another with `--data <directory>`, the host and `codeharnessd` with `CODEHARNESS_DATA`.
+
 ## Development
 
 | Command | Purpose |
@@ -60,12 +68,9 @@ Use an explicit data directory when inspecting a development profile. `cargo run
 
 ### Feature flags
 
-Use `codeharness flags` to list the flags and their sources. Set a machine default in `flags.json` with
-`codeharness flags set <flag> on`, or override it for a run with `CODEHARNESS_FLAGS` or `--flag`.
+[`crates/codeharness-core/src/flags.rs`](crates/codeharness-core/src/flags.rs) defines 36 flags, each with a short description. All are Experimental (30) or Beta (6); five are on by default: `claude.sdk`, `engine.sandbox`, `kernel.jobs`, `kernel.python_env` and `web.access`. A flag never switches off the sandbox's floor, the permission policy or the tool checks.
 
-| Flag | Stage | Default | Purpose |
-| --- | --- | --- | --- |
-| `web.access` | Beta | On | [Public web fetch and search for codeharness-mode kernels](docs/agents/web-access.md). |
+Each value comes from the last of these that sets it: the default, then `flags.json` in the data directory, then `CODEHARNESS_FLAGS` (comma-separated, `name=on`, `name=off`, or a bare `name` for on), then `--flag name=on` on the CLI. An unknown name or value is an error. `codeharness flags` lists every flag with its value and source; `codeharness flags set <flag> on|off|default` writes or removes it in `flags.json`.
 
 ## Client integration
 
@@ -75,7 +80,7 @@ Codescape pins the repository, version, and revision in [`harness.lock`](https:/
 
 ## Security
 
-Model-written code runs in a sandboxed kernel whose limits depend on the permission mode and the platform. [Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
+[Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. In short, under a confining backend: the kernel is confined in Plan, Ask and Auto, and runs outside the sandbox in Full access; engines run under their own sandbox profile unless `engine.sandbox` is turned off. On an SSH machine without a sandbox backend, `codeharness-server` falls back to `host`, where the kernel in every mode, the other children, the engine and stdio MCP servers run with the account's rights. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
 
 ## Repository layout
 
@@ -84,4 +89,11 @@ Model-written code runs in a sandboxed kernel whose limits depend on the permiss
 - Claude Agent SDK bridge and generated TypeScript client. [claude-sdk/](claude-sdk/) · [packages/harness-client/](packages/harness-client/)
 - Standalone CLI and integration tests. [src/](src/) · [tests/](tests/)
 - Bundled use cases, benchmark tools, and Terminal-Bench runners. [Case fixtures](crates/codeharness-bench/fixtures/) · [Benchmark tools](tools/bench/) · [Terminal-Bench](tbench/)
-- Architecture and maintenance guides. [Architecture](docs/agents/architecture.md) · [Working agreements](AGENTS.md) · [Topic guides](docs/agents/)
+
+## Documentation
+
+Topic guides are in [docs/agents/](docs/agents/), starting with [the architecture](docs/agents/architecture.md); the working agreements for contributors are in [AGENTS.md](AGENTS.md). Benchmark tools and their protocols are in [tools/bench/](tools/bench/). How a release is prepared: [release](docs/agents/release.md).
+
+## Licence
+
+No licence has been chosen yet.
