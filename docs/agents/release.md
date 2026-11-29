@@ -25,7 +25,8 @@ This repository defines no data compatibility floor. The floor that refuses a do
 ## Building the package
 
 The package is what Codescape installs: `bin/codeharnessd`, `bin/codeharness-claude-sdk` beside it, the `LICENSE`
-(Apache-2.0) and `NOTICE` that go with any copy, and a `harness.json` manifest that pins each file by SHA-256 and
+(Apache-2.0) and `NOTICE` that go with any copy, `LICENSE.models-dev` (the MIT text of the catalog the daemon
+embeds), and a `harness.json` manifest that pins each file by SHA-256 and
 executable bit, with the build id, the target triple, the launch program, the RPC protocol and the bridge's SDK
 version.
 

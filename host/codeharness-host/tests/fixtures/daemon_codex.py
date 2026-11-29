@@ -23,6 +23,9 @@ source = Path(__file__).resolve().parents[4] / "crates/codeharness-engine-codex/
 spec = importlib.util.spec_from_file_location("scripted_codex", source)
 agent = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(agent)
+# The signals this engine was started with blocked: the daemon hands its own mask down.
+import signal
+agent.log({"sigmask": sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, []))})
 original_turn = agent.run_turn
 scenario = os.environ.get("FAKE_TURN")
 if scenario == "hold_once":

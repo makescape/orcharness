@@ -615,6 +615,17 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
         until("la cellule n’a pas démarré", || {
             std::fs::read_to_string(folder.join("kernel.pid")).is_ok_and(|p| !p.is_empty())
         });
+        let kernel = std::fs::read_to_string(folder.join("kernel.pid"))
+            .ok()
+            .and_then(|inner| host_kernel_pid(&data, task, &inner))
+            .unwrap();
+        // The engine was started with no signal blocked, whatever the daemon's launcher did:
+        // the daemon's own reset, which the kernel's (it empties its mask itself) would hide.
+        let masks = logged(&log, "sigmask");
+        assert!(
+            !masks.is_empty() && masks.iter().all(|mask| mask == &json!([])),
+            "{method} blocked={blocked}: {masks:?}"
+        );
         let raised = Instant::now();
         let answer = window.call(method, json!({ "taskId": task })).unwrap();
         assert_eq!(answer, json!(true), "{method}");
@@ -654,6 +665,8 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
         until("la session n’est pas revenue au repos", || {
             state(&window, task).as_deref() == Some("idle")
         });
+        // The cell ended by its SIGINT, not with its kernel: the same process is there.
+        assert!(alive(&kernel), "{method}: kernel {kernel} is gone");
         send(&window, task, "Continue.");
         until("le tour suivant ne s’est pas terminé", || {
             turn_ends(&data, task).len() == 2

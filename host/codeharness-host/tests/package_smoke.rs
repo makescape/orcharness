@@ -85,6 +85,11 @@ fn install(package: &Path, dir: &Path) -> (PathBuf, Value) {
         files.contains_key("bin/codeharnessd") && files.contains_key(BRIDGE),
         "{manifest}"
     );
+    // The licence, the notice and the text of the one bundled file under another licence
+    // travel with every copy; each is read and hashed with the others below.
+    for notice in ["LICENSE", "NOTICE", "LICENSE.models-dev"] {
+        assert!(files.contains_key(notice), "{notice} : {manifest}");
+    }
     for (path, entry) in files {
         let file = root.join(path);
         let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{path} : {e}"));

@@ -237,14 +237,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_child_takes_its_signals_once_the_inherited_mask_is_cleared() {
-        use std::os::unix::process::ExitStatusExt;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
         use std::process::Command;
         // The child sends itself SIGTERM: blocked, it goes on and exits 7; delivered, it dies.
+        // Its disposition is set to the default first: a test runner that ignores SIGTERM
+        // would otherwise give the same exit 7 with nothing blocked.
         let child = || {
-            Command::new("/bin/sh")
-                .args(["-c", "kill -TERM $$; exit 7"])
-                .status()
-                .unwrap()
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "kill -TERM $$; exit 7"]);
+            // SAFETY: `signal` is async-signal-safe and touches the child only.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            command.status().unwrap()
         };
         let block = || unsafe {
             let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();

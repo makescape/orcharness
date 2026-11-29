@@ -77,10 +77,16 @@ for (const [source, path] of [[codeharnessd, 'bin/codeharnessd'], [sdk, 'bin/cod
   chmodSync(destination, 0o755)
   files[path] = { sha256: sha256(destination), executable: true }
 }
-// Apache-2.0, section 4: whoever receives the package receives the licence and the notice.
-for (const path of ['LICENSE', 'NOTICE']) {
+// Apache-2.0, section 4: whoever receives the package receives the licence and the notice;
+// and the MIT text of the models.dev catalog, which `codeharnessd` embeds.
+const notices = [
+  ['LICENSE', 'LICENSE'],
+  ['NOTICE', 'NOTICE'],
+  ['host/codeharness-host/src/model_catalog/LICENSE.models-dev', 'LICENSE.models-dev'],
+] as const
+for (const [source, path] of notices) {
   const destination = join(staging, path)
-  copyFileSync(join(root, path), destination)
+  copyFileSync(join(root, source), destination)
   chmodSync(destination, 0o644)
   files[path] = { sha256: sha256(destination), executable: false }
 }
