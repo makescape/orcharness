@@ -317,6 +317,23 @@ run against these paths. The Claude test gives the summary to the new session th
 the host's `connect_claude` sets, and checks it reaches `--append-system-prompt`; the host's restart chain itself
 (`EngineSession::ready`) is tested with the scripted ACP agent (`engine_restart/tests.rs`), not with Claude Code.
 
+### Stopping a turn: known defects (29/11/2026)
+
+A requested stop is not seen at once. `Session::stop_turn` and a revoked system raise a flag that the turn reads
+between two steps of its engine: while the engine is silent, the stop waits for its next frame or for a timeout (the
+turn's 900 s, or Claude Code's 6 minutes of silence). `Session::close` raises that flag only with plans or RLM on;
+otherwise it queues `Close` behind the running turn, so a turn that streams or stays silent keeps a close, and a delete,
+waiting. `delegate`, its workers and `wait` watch a flag of their own, not the parent's stop. An ordinary interrupt
+stops the cell and lets the turn go on; that part works.
+
+A change that made every engine wait poll the stop each second was tried and withdrawn after five reviews: it was not
+merged, in whole or in a reduced form. What stopped it, for whoever tries again: seeing a stop between the dispatch of
+a prompt and the first frame that proves the provider took it leaves mail either marked delivered though never sent,
+or sent again though received; the shared budget's guard has the same window; and reading an engine's queued frames
+during cleanup can book a refusal on a turn the user stopped. A next attempt needs, before any polling, one typed
+outcome for a dispatched prompt (not sent, accepted, unknown), kept in the journal and shown to the user, that every
+exit of the turn goes through: stop, revocation, budget, timeout.
+
 ## Validation and bench
 
 Scripted tests: corrupted private states, actions without results, deletion out of scope, review without criteria, lack

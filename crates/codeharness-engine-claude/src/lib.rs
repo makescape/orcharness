@@ -213,8 +213,15 @@ pub struct ClaudeConfig {
     /// interrupted, and the turn continues. On Terminal-Bench (22/11/2026) 27 silences of 7
     /// to 20 minutes produced almost nothing (the next request's input grew by 62 to 1163
     /// tokens): the API stream had stalled, which Claude Code resumes only after its own
-    /// watchdog. No long silence of the whole run produced more than 9,400 tokens, so no
-    /// genuine thinking lasted near 6 minutes.
+    /// watchdog. No long silence of that run produced more than 9,400 tokens. Commit 94728aa
+    /// brought the value down from 45 minutes on those observations; they show stalls, not
+    /// an upper bound on a genuine long reasoning, which this cut could still interrupt.
+    /// It restarts from the prompt, a tool result sent back, and each foreground frame
+    /// (`events::foreground_progress`: text, thinking, tool use; never a ping), and is not
+    /// counted while a tool call waits on codeharness. At expiry the request is interrupted
+    /// and, once Claude Code confirms, the turn continues (`requête Claude figée`, one of the
+    /// continuations of `MAX_CONTINUED`); unconfirmed, the turn fails. The hard turn
+    /// timeout takes precedence. Set on this field; the host and the CLI keep 6 minutes.
     pub stall_timeout: Duration,
     /// Flag `engine.sandbox`: Claude Code itself runs under Seatbelt (codeharness
     /// mode only; native mode starts its own Bash sandbox, which cannot be nested).

@@ -696,6 +696,11 @@ impl Options {
         self.cases.clone().unwrap_or_else(bundled_cases_dir)
     }
 
+    /// `--turn-timeout <s>`: the engine's own time from the prompt and from each tool
+    /// result, as the host's `TURN_TIMEOUT` (`codeharness-host/src/engines.rs`), whose 900 s
+    /// it shares; no reason for that value is written here, it was already in the snapshot
+    /// imported at the extraction (commit 9e2372e). At expiry the turn
+    /// fails as there; the CLI does not start the engine again.
     pub fn turn_timeout(&self) -> Duration {
         Duration::from_secs(self.turn_timeout.unwrap_or(900))
     }

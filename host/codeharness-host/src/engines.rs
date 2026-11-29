@@ -47,7 +47,21 @@ pub use codeharness_engine_claude::accounts::Account as EngineAccount;
 /// `cli`, lowercase slugs): only the engine tells two homonymous accounts apart.
 pub use codeharness_engine_claude::accounts::AccountId;
 
-/// Longest turn before the engine gives up, as in the CLI.
+/// How long Codex, Claude Code or an ACP agent may take before codeharness gives up on
+/// its turn, as in the CLI (`--turn-timeout`, 900 by default).
+///
+/// - Measures: the engine's own time, from the prompt (`start_turn`, a continuation) and
+///   again from each tool result codeharness sends back, whatever the engine sends
+///   meanwhile; a cell, a card or a `delegate` waited on is not counted.
+/// - Origin: no reason is written in this repository; the value was already in the snapshot
+///   imported when it was extracted (commit 9e2372e, 11/11/2026). The CLI has the same default.
+/// - At expiry: Claude Code is interrupted then stopped as a cap ("tour Claude de plus de
+///   900 s : interrompu"), an ACP agent is cancelled and stopped as a cap, Codex gets
+///   `turn/interrupt` and keeps its thread.
+///   The turn fails; the host starts a stopped engine again at the next message, without
+///   counting a crash ([`codeharness_core::engine_exit::RestartBudget`]).
+/// - Changed: here, for the desktop, `codeharnessd` and `codeharness-server` alike; the
+///   machine host has no setting.
 const TURN_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Who an engine runs as: an account of its own book, or, for a provider instance with

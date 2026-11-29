@@ -279,6 +279,12 @@ impl HarnessConfig {
             data_dir: data_dir.into(),
             python: None,
             policy: Policy::default(),
+            // The cell's wall time, from its dispatch, paused while a host call blocks (a
+            // card, a `wait`). At expiry the kernel gets SIGINT: a cell that stops returns
+            // `interrupted`; one that goes on 2 s more (`interrupt_grace`) has its kernel
+            // killed, and the model reads `timed_out`. No reason for 60 s is written here: it
+            // was already in the snapshot imported at the extraction (commit 9e2372e). The CLI
+            // sets it with `--cell-timeout`; the host keeps 60 s.
             exec_timeout: Duration::from_secs(60),
             kernel_memory: Cap::Default,
             cell_cpu: Cap::Default,
