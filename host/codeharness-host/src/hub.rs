@@ -50,6 +50,23 @@ pub enum Update {
         task_id: String,
         card_id: String,
     },
+    /// A journal event a client counts as the task goes, as it was committed: what a model
+    /// call used and cost (`budget.usage`, `engine.*.usage`) and each tool requested. A
+    /// client shows the task's context and tools live instead of reading the journal
+    /// after each turn. One it does not know is ignored.
+    Activity {
+        task_id: String,
+        seq: i64,
+        kind: String,
+        payload: serde_json::Value,
+    },
+}
+
+/// The journal events sent as [`Update::Activity`].
+fn is_activity(kind: &str) -> bool {
+    kind == "budget.usage"
+        || kind == "tool.requested"
+        || (kind.starts_with("engine.") && kind.ends_with(".usage"))
 }
 
 /// Where updates go: the window's channel, or the socket of `codeharness-server`. False once it is gone.
@@ -112,6 +129,14 @@ impl EventSink for Hub {
                     card_id: card_id.into(),
                 });
             }
+        }
+        if is_activity(&event.kind) {
+            self.send(Update::Activity {
+                task_id: event.task_id.clone(),
+                seq: event.seq,
+                kind: event.kind.clone(),
+                payload: event.payload.clone(),
+            });
         }
         if matches!(
             event.kind.as_str(),
@@ -200,6 +225,52 @@ mod tests {
             json!({"type": "poolChanged", "taskId": "desk-coordinator", "seq": 7})
         );
         assert!(receiver.try_recv().is_err());
+    }
+
+    /// What a turn uses and the tools it requests reach the client as they are committed.
+    #[test]
+    fn usage_and_tool_requests_are_sent_live_and_nothing_else_is() {
+        let hub = Hub::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        hub.subscribe(move |update| sender.send(update).is_ok());
+        let event = |seq, kind: &str, payload| Event {
+            seq,
+            ts_ms: 0,
+            task_id: "desk-1".into(),
+            turn: Some(1),
+            kind: kind.into(),
+            payload,
+        };
+        hub.publish(&event(
+            3,
+            "budget.usage",
+            json!({ "tokens": 120, "usd": 0.01 }),
+        ));
+        hub.publish(&event(
+            4,
+            "engine.codex.usage",
+            json!({ "modelContextWindow": 475000 }),
+        ));
+        hub.publish(&event(
+            5,
+            "engine.codex.isolation",
+            json!({ "isolation": "kernel" }),
+        ));
+        let sent: Vec<serde_json::Value> = receiver
+            .try_iter()
+            .map(|update| serde_json::to_value(update).unwrap())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({ "type": "activity", "taskId": "desk-1", "seq": 3, "kind": "budget.usage",
+                        "payload": { "tokens": 120, "usd": 0.01 } }),
+                json!({ "type": "activity", "taskId": "desk-1", "seq": 4, "kind": "engine.codex.usage",
+                        "payload": { "modelContextWindow": 475000 } }),
+            ]
+        );
+        assert!(is_activity("tool.requested") && is_activity("engine.claude.usage"));
+        assert!(!is_activity("engine.codex.tools") && !is_activity("budget.pool_usage"));
     }
 
     #[test]

@@ -4,9 +4,10 @@ use crate::engines::EngineChoice;
 use crate::hub::TaskState;
 use crate::session::Session;
 use crate::{activity, api, changes, engines, explorer, files, hub, HarnessHost};
-use codeharness_core::engine::ModelInfo;
+use codeharness_core::engine::{Engine, ModelInfo};
 use codeharness_core::flags::Flag;
 use codeharness_core::harness::placement as workspace;
+use codeharness_core::harness::{AgentSource, FolderCatalog};
 use codeharness_store::transcript;
 use codeharness_store::transcript::Entry;
 use std::path::Path;
@@ -115,6 +116,28 @@ impl HarnessHost {
             branch,
             reason,
         })
+    }
+
+    /// The skills and declared agents a task started in `folder` on `engine` would get
+    /// (`harness_catalog`), resolved by the core as for that task: the project's only once
+    /// trusted. Without `engine`, an agent is not checked against the engines the task's
+    /// own would offer, and one on the task's engine names none. Nothing is started: no
+    /// engine is asked for its models.
+    pub fn catalog(
+        &self,
+        folder: &Path,
+        engine: Option<EngineChoice>,
+    ) -> Result<FolderCatalog, String> {
+        let ready = self.ready_ref()?;
+        let source = Listing(engine);
+        // As a session: a sub-agent's kernel is read-only, which a host left without
+        // sandbox cannot enforce, so no `delegate` there, and no agent.
+        let delegates = codeharness_sandbox::host_reason().is_none();
+        let agents = delegates.then_some(&source as &dyn AgentSource);
+        ready
+            .harness
+            .folder_catalog(folder, agents)
+            .map_err(|e| e.to_string())
     }
 
     /// Tasks with a Python process running now, not merely open.
@@ -263,5 +286,40 @@ impl HarnessHost {
             .task_events(task_id)
             .map_err(|e| e.to_string())?;
         Ok(transcript::project(&events))
+    }
+}
+
+/// The sub-agents a session on an engine would offer, for a listing: which engines, and
+/// none started. A catalog of models is never read, so a declared model stays unchecked.
+struct Listing(Option<EngineChoice>);
+
+impl AgentSource for Listing {
+    fn connect(
+        &self,
+        _: &str,
+        _: &Path,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Box<dyn Engine>, String> {
+        Err("un catalogue ne lance aucun sous-agent".into())
+    }
+
+    /// Empty without an engine: the catalog then says none for an agent on it.
+    fn home_engine(&self) -> &str {
+        self.0.map_or("", EngineChoice::id)
+    }
+
+    fn engines(&self) -> Vec<String> {
+        self.0.map_or_else(Vec::new, |engine| {
+            engine
+                .agent_engines()
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect()
+        })
+    }
+
+    fn withheld(&self) -> Vec<String> {
+        self.0.map_or_else(Vec::new, EngineChoice::withheld_engines)
     }
 }

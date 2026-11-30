@@ -20,8 +20,9 @@ pub(in crate::harness) mod frontmatter;
 pub use catalog::{Skill, SkillOrigin, SkillWarning, Skills, SKILLS_LIMIT};
 
 use super::rules::{folders, user_config_dir};
+use super::systems::BoundSystem;
 use super::trust::declare::SKILL_DIRS;
-use super::{Harness, HarnessError, Task};
+use super::{Declaration, Harness, HarnessError, Task};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
@@ -91,9 +92,21 @@ impl Harness {
 
     fn resolve_skills(&self, task: &Task) -> Result<Skills, HarnessError> {
         let trusted = self.trusted_declarations(task)?;
+        let system = task.system.as_ref().filter(|_| task.system_ready);
+        self.skills_in(&task.worktree.path, &trusted, system)
+    }
+
+    /// The skills of a task in `root`: `trusted`, what the project's trust allows of it,
+    /// the user's, and those of its orchestration `system`, if bound and trusted.
+    pub(super) fn skills_in(
+        &self,
+        root: &Path,
+        trusted: &[Declaration],
+        system: Option<&BoundSystem>,
+    ) -> Result<Skills, HarnessError> {
         let user = self.config.user_skills.as_deref();
-        let skills = Skills::resolve(&task.worktree.path, &trusted, user);
-        match task.system.as_ref().filter(|_| task.system_ready) {
+        let skills = Skills::resolve(root, trusted, user);
+        match system {
             Some(system) => skills.with_system(system).map_err(HarnessError::System),
             None => Ok(skills),
         }

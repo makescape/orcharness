@@ -502,6 +502,20 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             let call: Call = args(params)?;
             json(host.folder_kind(&folder(&call.folder)?)?)
         }
+        "harness_catalog" => {
+            #[derive(Deserialize)]
+            struct Call {
+                folder: String,
+                #[serde(default)]
+                engine: Option<String>,
+            }
+            let call: Call = args(params)?;
+            let engine = call
+                .engine
+                .map(|engine| host.engine_named(&engine))
+                .transpose()?;
+            json(host.catalog(&folder(&call.folder)?, engine)?)
+        }
         "harness_transcript" => {
             let call: TaskCall = args(params)?;
             json(host.transcript(&task_id(&call.task_id)?)?)
@@ -1031,6 +1045,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_session_folder"
         | "harness_browse"
         | "harness_folder_kind"
+        | "harness_catalog"
         | "harness_transcript"
         | "harness_changes"
         | "harness_read_file"
@@ -1308,6 +1323,47 @@ mod tests {
         dispatch(&host, "harness_mcp_remove", json!({ "name": "api" })).unwrap();
         let listed = dispatch(&host, "harness_mcp_servers", json!({}));
         assert_eq!(listed.unwrap()["servers"], json!([]));
+    }
+
+    /// `harness_catalog`: two lists by name, never a body; a folder that is not there
+    /// refused as `harness_folder_kind` refuses it, and an unknown engine too.
+    #[test]
+    fn a_folder_s_catalog_is_read_without_a_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let project = dir.path().join("projet");
+        std::fs::create_dir_all(project.join(".claude/skills/review")).unwrap();
+        std::fs::write(
+            project.join(".claude/skills/review/SKILL.md"),
+            "---
+name: review
+description: Reviews.
+---
+Body.
+",
+        )
+        .unwrap();
+        let folder = project.display().to_string();
+        let call = json!({ "folder": folder, "engine": "codex" });
+        let read = dispatch(&host, "harness_catalog", call).unwrap();
+        let skills = read["skills"].as_array().unwrap();
+        assert!(skills.iter().all(|s| s["name"] != "review"), "untrusted");
+        assert!(!read.to_string().contains("Body."));
+        let agents = read["agents"].as_array().unwrap();
+        if codeharness_sandbox::host_reason().is_none() {
+            let review = agents.iter().find(|a| a["name"] == "codex-review").unwrap();
+            assert_eq!(review["engine"], "codex");
+            assert_eq!(review["access"], "read");
+        }
+        let names: Vec<&str> = agents.iter().map(|a| a["name"].as_str().unwrap()).collect();
+        assert!(names.windows(2).all(|pair| pair[0] <= pair[1]));
+
+        let absent = dir.path().join("absent").display().to_string();
+        let kind = dispatch(&host, "harness_folder_kind", json!({ "folder": absent }));
+        let catalog = dispatch(&host, "harness_catalog", json!({ "folder": absent }));
+        assert_eq!(catalog.unwrap_err(), kind.unwrap_err());
+        let call = json!({ "folder": folder, "engine": "nope" });
+        assert!(dispatch(&host, "harness_catalog", call).is_err());
     }
 
     #[test]

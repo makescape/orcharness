@@ -175,11 +175,20 @@ impl Harness {
         if self.declined(task)? {
             return Ok(Vec::new());
         }
-        let found = task_declarations(task);
+        self.trusted_of(task_declarations(task), || project_of(&task.worktree))
+    }
+
+    /// Of `found`, what the project's decision allows: all of them when the user trusted
+    /// every one as it is, none otherwise. `project` is asked only when there is any.
+    pub(super) fn trusted_of(
+        &self,
+        found: Declarations,
+        project: impl FnOnce() -> Result<PathBuf, HarnessError>,
+    ) -> Result<Vec<Declaration>, HarnessError> {
         if found.is_empty() {
             return Ok(Vec::new());
         }
-        let record = store::read(&self.config.data_dir, &project_of(&task.worktree)?)?;
+        let record = store::read(&self.config.data_dir, &project()?)?;
         match record {
             Some(record) if found.covered_by(&record.declarations) => Ok(found.items),
             _ => Ok(Vec::new()),

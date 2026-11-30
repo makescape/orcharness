@@ -41,6 +41,7 @@ mod assembly_recovery;
 pub use assembly_recovery::assembly_recovery_needed;
 mod authorize;
 mod budget;
+mod catalog;
 mod cell;
 mod checkpoints;
 mod config;
@@ -91,6 +92,7 @@ pub use budget::{
     cost, price, Budget, Cost, Crossing, Limit, PoolView, Price, Rates, Spend, Tier, PRICES_AS_OF,
     WARNING_RATIO,
 };
+pub use catalog::{CatalogAgent, CatalogSkill, FolderCatalog};
 pub use checkpoints::{CheckpointRestored, Forked};
 pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus, LimitCheckpoint};
 pub use declared_agents::{

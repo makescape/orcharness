@@ -109,6 +109,8 @@ pub const METHODS: &[Method] = &[
     reads("harness_session_folder"),
     reads("harness_browse"),
     reads("harness_folder_kind"),
+    // The skills and declared agents a task started in a folder would get (30/11/2026).
+    reads("harness_catalog"),
     reads("harness_transcript"),
     reads("harness_changes"),
     reads("harness_read_file"),
