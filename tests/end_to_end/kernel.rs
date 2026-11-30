@@ -727,6 +727,9 @@ fn running_the_tests_leaves_no_bytecode_in_the_worktree() {
 
 /// A cell's output past what the model reads is kept whole by the kernel, in its
 /// scratch directory: the result names the file and a later cell reads it back.
+// The kernel keeps a cut output only where it can open its folder safely (`dir_fd`):
+// Windows says `unsupported` instead (`KeptStatus`, codeharness-protocol).
+#[cfg(not(windows))]
 #[test]
 fn a_cut_output_is_kept_whole_for_a_later_cell() {
     if python().is_none() {

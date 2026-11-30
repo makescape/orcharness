@@ -291,7 +291,11 @@ impl Kernel {
         let script_arg = script.to_str().ok_or_else(|| {
             KernelError::Sandbox(SandboxError::InvalidPath(script.display().to_string()))
         })?;
-        let arguments = ["-I", "-B", script_arg];
+        // UTF-8 mode: Python's default encoding is otherwise the ANSI code page on
+        // Windows (cp1252), and `open(f).read()` mangled a UTF-8 file's accents. Unix
+        // gets it from `LANG` below; `-I` ignores every `PYTHON*` variable, so it is an
+        // option here, the same on every system.
+        let arguments = ["-I", "-B", "-X", "utf8", script_arg];
         // The bench container confines no child but this one (an auxiliary
         // session's read-only kernel): confined, or refused, never unwrapped.
         let confined_in_container = config.sandboxed
@@ -337,6 +341,10 @@ impl Kernel {
             .env("LANG", "en_US.UTF-8")
             .current_dir(&config.worktree)
             .stderr(Stdio::piped());
+        // What the kernel starts keeps UTF-8 mode too (`-X utf8` is the kernel's alone):
+        // a `python` it runs reads the same files the same way.
+        #[cfg(windows)]
+        command.env("PYTHONUTF8", "1");
         // Windows has no fd 3 and 4 to hand down: frames travel on stdin and
         // stdout, which the kernel moves aside before running any cell.
         #[cfg(windows)]

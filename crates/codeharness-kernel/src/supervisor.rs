@@ -197,6 +197,17 @@ impl Interrupter {
             .is_some_and(|handle| handle.interrupt())
     }
 
+    /// True while a cell runs in the kernel: what [`Interrupter::interrupt`] can reach.
+    pub fn cell_running(&self) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .is_some_and(|handle| {
+                handle.open.load(Ordering::SeqCst) && handle.current.load(Ordering::SeqCst) != 0
+            })
+    }
+
     /// True while a kernel process runs: none before the first cell, none after
     /// a crash, even between two cells.
     pub fn kernel_alive(&self) -> bool {

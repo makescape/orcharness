@@ -183,6 +183,8 @@ fn the_last_calls_are_warned_and_the_call_past_the_limit_stops_the_turn_after_it
 
 /// The limit's checkpoint is an ordinary end-of-turn checkpoint: a background command
 /// outlives it, and the message says so instead of promising the work is all kept.
+// `/bin/sh`, and background commands have no Windows backend yet (docs/agents/kernel-rlm.md).
+#[cfg(not(windows))]
 #[test]
 fn a_background_command_still_running_at_the_limit_is_said() {
     if python().is_none() {

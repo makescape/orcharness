@@ -725,9 +725,11 @@ fn a_user_stop_during_a_cell_ends_the_turn_without_its_result() {
         let _admitted = control.admit();
         let (control, interrupter) = (control.clone(), interrupter.clone());
         let raised = std::thread::spawn(move || {
-            // The kernel starts with the first cell: wait until it runs.
+            // The kernel starts with the first cell: wait until the cell itself runs, which
+            // a loaded machine (the whole suite, a slow sandbox start) can delay well past
+            // the kernel's start.
             let deadline = Instant::now() + Duration::from_secs(15);
-            while !interrupter.kernel_alive() {
+            while !interrupter.cell_running() {
                 assert!(Instant::now() < deadline, "the cell never ran");
                 std::thread::sleep(Duration::from_millis(50));
             }

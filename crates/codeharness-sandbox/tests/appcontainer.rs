@@ -682,6 +682,7 @@ fn allowed_under_the_guard(repo: &Repo, script: &str) {
 /// or removed while a cell commits; in a linked worktree, the `.git` file cannot be
 /// rewritten nor replaced. What is not covered (absent at launch) is shown as such.
 #[test]
+#[ignore = "sandbox.windows_guard (experimental, off): its deny entries are ignored in an AppContainer, and PowerShell cmdlets and `&` fail there; see docs/agents/windows.md"]
 fn under_the_windows_guard_the_git_entry_and_settings_stay_read_only_while_commits_work() {
     let Some(git_path) = git_or_skip() else {
         return;
@@ -799,6 +800,7 @@ fn under_the_windows_guard_the_git_entry_and_settings_stay_read_only_while_commi
 /// An 8.3 name is another name of the same file, so of the same DACL. A volume that
 /// gives none (often anything but the system drive) has nothing to cover.
 #[test]
+#[ignore = "sandbox.windows_guard (experimental, off): its deny entries are ignored in an AppContainer, and PowerShell cmdlets and `&` fail there; see docs/agents/windows.md"]
 fn under_the_windows_guard_a_short_name_reaches_the_same_denial() {
     let Some(git_path) = git_or_skip() else {
         return;
@@ -815,6 +817,7 @@ fn under_the_windows_guard_a_short_name_reaches_the_same_denial() {
 /// DACLs as a launch without it, and every change the guard refuses still passes. With
 /// it, the DACLs do change: the comparison can see a difference.
 #[test]
+#[ignore = "sandbox.windows_guard (experimental, off): its deny entries are ignored in an AppContainer, and PowerShell cmdlets and `&` fail there; see docs/agents/windows.md"]
 fn without_the_windows_guard_the_git_rule_changes_nothing() {
     let Some(git_path) = git_or_skip() else {
         return;

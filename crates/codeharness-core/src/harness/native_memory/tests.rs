@@ -4,7 +4,8 @@ use std::process::Command;
 
 fn resolved(path: &Path) -> PathBuf {
     std::fs::create_dir_all(path).unwrap();
-    std::fs::canonicalize(path).unwrap()
+    // As the host resolves the opened folder: without the verbatim prefix of Windows.
+    codeharness_platform::canonicalize(path).unwrap()
 }
 
 /// Claude Code's naming, written again here so that the fixtures do not depend on
@@ -49,12 +50,30 @@ fn mkfifo(path: &Path) {
 #[test]
 fn the_key_is_claude_code_s_own_collisions_included() {
     // Claude Code's rule: two folders whose names differ only by punctuation share a key.
-    for path in ["/work/example_a", "/work/example-a", "/work/example.a"] {
-        assert_eq!(
-            project_key(Path::new(path)).as_deref(),
-            Some("-work-example-a")
-        );
+    let (paths, key) = if cfg!(windows) {
+        (
+            [
+                r"C:\work\example_a",
+                r"C:\work\example-a",
+                r"C:\work\example.a",
+            ],
+            "C--work-example-a",
+        )
+    } else {
+        (
+            ["/work/example_a", "/work/example-a", "/work/example.a"],
+            "-work-example-a",
+        )
+    };
+    for path in paths {
+        assert_eq!(project_key(Path::new(path)).as_deref(), Some(key));
     }
+    // A path the system canonicalized names the same folder.
+    #[cfg(windows)]
+    assert_eq!(
+        project_key(Path::new(r"\\?\C:\work\example_a")).as_deref(),
+        Some(key)
+    );
     let dir = tempfile::tempdir().unwrap();
     let folder = resolved(&dir.path().join(".cache/my_proj.v2"));
     assert_eq!(project_key(&folder), Some(claude_code_key(&folder)));

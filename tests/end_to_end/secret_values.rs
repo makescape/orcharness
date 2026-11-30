@@ -353,6 +353,9 @@ fn a_dotenv_rewritten_by_a_cell_has_its_new_value_masked_at_the_next_turn() {
 /// A long output whose known value the masking hid is not kept: the file would
 /// hold it in clear, and read back once the value changed it would no longer be
 /// masked.
+// The kernel keeps a cut output only where it can open its folder safely (`dir_fd`):
+// Windows says `unsupported` instead (`KeptStatus`, codeharness-protocol).
+#[cfg(not(windows))]
 #[test]
 fn a_long_output_holding_a_masked_value_is_not_kept() {
     if python().is_none() {

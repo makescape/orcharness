@@ -40,7 +40,7 @@ experimental flag `sandbox.windows_trial_launch`, off by default and never run (
 
 ### Behind `sandbox.windows_guard` (never run)
 
-Status: written on 29/11/2026 on macOS, without a Windows machine. Measured on Windows 11 on 30/11/2026: an AppContainer ignores an entry that denies a capability (above), so the denials this guard sets protect nothing as written; they need the same DACL rewrite as `write_denied` (`read_only`, `without_delete_child`) before the flag can be tried. Compiled for `x86_64-pc-windows-msvc` (clippy of
+Status: written on 29/11/2026 on macOS, without a Windows machine. Measured on Windows 11 on 30/11/2026: an AppContainer ignores an entry that denies a capability (above), so the denials this guard sets protect nothing as written; they need the same DACL rewrite as `write_denied` (`read_only`, `without_delete_child`) before the flag can be tried. Its three tests in `tests/appcontainer.rs` are ignored for that reason; they also drive PowerShell with `Set-Content` and `& $env:GIT`, which fail in a container with « Lecteur introuvable … Microsoft.PowerShell.Core\FileSystem » whatever the flag: their probes need .NET calls and a git started directly, as `git_works_in_a_folder_whose_parents_are_out_of_reach` does. Compiled for `x86_64-pc-windows-msvc` (clippy of
 `codeharness-sandbox`, `codeharness-kernel` and `codeharness-platform`, tests included), never executed. The flag is
 experimental and off by default; turn it on only to run the procedure below. Off, nothing of it runs: every new branch
 is behind `SandboxProfile::windows_guard` (`appcontainer/launch.rs`, one `if`) or behind the flag in the host (one
@@ -323,3 +323,6 @@ Actions is refused for this account (billing). Only its YAML was checked, and `c
 x86_64-pc-windows-msvc` for the three crates from macOS; not verified on a Windows machine.
 The tests of `sandbox.windows_guard` are in `tests/appcontainer.rs`, which the sandbox step already runs, and need
 only git, which the runner has: the job was not changed for them, and has run them no more than the rest.
+- **The kernel runs Python in UTF-8 mode** (`-X utf8`, and `PYTHONUTF8=1` for what it starts): `LANG` gives Unix that default, while Windows read the ANSI code page (cp1252) and `open(f).read()` mangled a UTF-8 file's accents. `-I` ignores `PYTHON*` variables, hence the option.
+- **Claude Code's memory key** on Windows is `C--Users-me-x` for `C:\Users\me\x`: `project_key` drops the verbatim prefix (`\?\`) a canonical path carries, which made the native memory skip every Windows project.
+- Excluded on Windows with their reason, besides those above: a cut output kept for a later cell, and its masking (the kernel says `unsupported` there, `KeptStatus`), and the tool-call limit's background command (`/bin/sh`, no background backend).

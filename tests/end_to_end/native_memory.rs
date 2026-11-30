@@ -34,7 +34,8 @@ impl Engine for Heard {
 
 /// Claude Code's naming, written here independently of codeharness's.
 fn claude_code_key(path: &Path) -> String {
-    let path = std::fs::canonicalize(path).unwrap();
+    // Without the verbatim prefix of Windows: Claude Code names `C:\x` `C--x`.
+    let path = codeharness_platform::canonicalize(path).unwrap();
     let to_dash = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
     path.to_str().unwrap().chars().map(to_dash).collect()
 }

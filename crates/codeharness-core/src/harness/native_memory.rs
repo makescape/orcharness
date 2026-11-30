@@ -303,6 +303,13 @@ pub fn project_key(opened: &Path) -> Option<String> {
         }
     }
     let text = base.to_str()?;
+    // Claude Code names `C:\Users\me\x` `C--Users-me-x` on Windows: never with the
+    // verbatim prefix that a path the system canonicalized carries.
+    #[cfg(windows)]
+    let text = text
+        .strip_prefix(r"\\?\")
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(text);
     if !base.is_absolute() || !text.is_ascii() || text.len() > KEY_LIMIT {
         return None;
     }
