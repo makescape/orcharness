@@ -177,3 +177,9 @@ key (`--previous-public-key 387bcd0b…` from then on) and stop publishing `-nex
 the MacBook must also be added to `-next` from this PC.
 Published on 30/11/2026: [v0.2.3](https://github.com/makescape/codeharness-releases/releases/tag/v0.2.3), draft
 assets compared with the local files before it became latest, and both catalogs read back anonymously.
+[v0.2.4](https://github.com/makescape/codeharness-releases/releases/tag/v0.2.4) followed the same day, with no
+`--previous` flags: the latest published catalog is `-next`, signed with this PC's key, which the script checks by default.
+`--carry` again copied the v0.2.2 `codeharness-catalog.json` unchanged. Before publication, a Codex turn and a Claude turn
+each answered through the candidate package (inser started with `INSER_HARNESS_PACKAGE`). After it, an inser running 0.2.3
+installed 0.2.4 in the background and started it at its next harness restart. GitHub's `latest/download` redirect kept
+serving v0.2.3 for a few minutes after the release was marked latest.
