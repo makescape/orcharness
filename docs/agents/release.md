@@ -5,7 +5,7 @@ bundle belongs to the desktop app (`docs/codeharness-release.md` in the Codescap
 
 ## Version and tags
 
-There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.4 today). Every crate takes it
+There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.5 today). Every crate takes it
 (`version.workspace = true`); it is read as `codeharness_core::VERSION`, journaled in each `task.created`
 (`codeharnessVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
 (`claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `claude-sdk/dist/manifest.json`.
@@ -15,8 +15,10 @@ have uncommitted changes (`scripts-package.ts`). It is baked into `codeharnessd`
 `daemon/local.rs`) and written as `version` in the package's `harness.json`, so the manifest and the running daemon
 report the same id.
 
-Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0`, `v0.2.1` and `v0.2.2` exist; 0.2.3, the first with a Windows package, and 0.2.4, since 30/11/2026). Bump the workspace
-version for every distinct stable build.
+Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0`, `v0.2.1` and `v0.2.2` exist; 0.2.3, the first with a Windows package, and 0.2.4, since 30/11/2026). 0.2.5 is cut from
+`fe5039b` on the branch `release/0.2.5`, apart from the `feat/prepare-session` work then on `main`, to ship the fix that
+lets the account of a CLI login the sandbox cannot run sign in as codeharness's own. Bump the workspace version for every
+distinct stable build.
 
 This repository defines no data compatibility floor. The floor that refuses a downgrade onto newer data
 (`release-floor`) is enforced by Codescape (see its runbook).
