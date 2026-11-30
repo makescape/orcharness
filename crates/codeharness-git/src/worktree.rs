@@ -163,7 +163,7 @@ impl Worktree {
             &[],
         )?;
         let path = codeharness_platform::canonicalize(path).map_err(GitError::Spawn)?;
-        register_separate(&path, linked_git_dir(&repo, &path)?)?;
+        register_separate(&path, linked_git_dir(&repo, &path)?, false)?;
         Ok(Self {
             path,
             repo,
@@ -181,7 +181,7 @@ impl Worktree {
         let repo = resolved(git_direct(repo, ["rev-parse", "--show-toplevel"], &[])?);
         // The task wrote in `path` before the app stopped: the repository says
         // which git dir is its own, never the folder.
-        register_separate(&path, linked_git_dir(&repo, &path)?)?;
+        register_separate(&path, linked_git_dir(&repo, &path)?, false)?;
         let base = git_direct(
             &repo,
             [
@@ -218,7 +218,7 @@ impl Worktree {
         std::fs::create_dir_all(git_dir).map_err(GitError::Spawn)?;
         let git_dir = codeharness_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
         let _baseline = IN_PLACE.lock().unwrap_or_else(|p| p.into_inner());
-        register_separate(&path, git_dir)?;
+        register_separate(&path, git_dir, true)?;
         git(&path, ["init", "-q"], &[])?;
         add_all(&path, &[])?;
         git(
@@ -264,7 +264,7 @@ impl Worktree {
         validate_task_id(task_id)?;
         let path = codeharness_platform::canonicalize(dir).map_err(GitError::Spawn)?;
         let git_dir = codeharness_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
-        register_separate(&path, git_dir)?;
+        register_separate(&path, git_dir, true)?;
         let base = git(
             &path,
             [

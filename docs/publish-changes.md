@@ -78,7 +78,8 @@ without override first.
 - Written: one new ref `refs/heads/codeharness/<slug>` (and its reflog) in the project, objects of one commit, the
   same ref on `origin`. Read: the task's journal, its checkpoint ref, `origin`'s configuration.
 - Never touched: the working copy, the index, HEAD, the current branch, existing branches and tags. Checkpoint
-  commits (`refs/codeharness/checkpoints/<task>`) are never pushed. Hooks never run (`core.hooksPath=/dev/null`).
+  commits (`refs/codeharness/checkpoints/<task>`) are never pushed. Hooks never run (`core.hooksPath` names no
+  folder: `/dev/null`, `//./NUL` on Windows).
 - Git runs in the project (never from a worktree), with the filter overrides of `codeharness-git` and
   `--end-of-options` before user-influenced refs; object ids are checked hexadecimal before use.
 

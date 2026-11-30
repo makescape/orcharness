@@ -8,7 +8,7 @@
 //! helpers and SSH agent, never interactively, within a deadline, and what they
 //! print reaches codeharness with any credential of a URL replaced.
 
-use crate::command::command_direct;
+use crate::command::command_whole;
 use crate::GitError;
 use std::ffi::OsString;
 use std::io::Read;
@@ -103,11 +103,9 @@ fn object_id(id: &str) -> Result<&str, GitError> {
 /// Git for the user's repository, with their whole configuration: the system
 /// file names their identity or credential helper (Apple's git sets
 /// `credential.helper=osxkeychain` there). None of the commands here runs a
-/// filter, which is all `GIT_CONFIG_NOSYSTEM` keeps out elsewhere.
+/// filter, which `GIT_CONFIG_NOSYSTEM` keeps out elsewhere.
 fn plumbing(repo: &Path) -> Result<Command, GitError> {
-    let mut command = command_direct(repo)?;
-    command.env_remove("GIT_CONFIG_NOSYSTEM");
-    Ok(command)
+    command_whole(repo)
 }
 
 fn local(repo: &Path, args: &[&str]) -> Result<Output, GitError> {

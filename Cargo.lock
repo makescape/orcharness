@@ -355,6 +355,7 @@ name = "codeharness-git"
 version = "0.2.4"
 dependencies = [
  "codeharness-platform",
+ "codeharness-sandbox",
  "libc",
  "serde",
  "tempfile",

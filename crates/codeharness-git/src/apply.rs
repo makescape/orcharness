@@ -1218,6 +1218,139 @@ mod tests {
         );
     }
 
+    /// Git for Windows declares git-lfs in its system configuration only: the
+    /// user's checkout holds the contents, the repository the pointers.
+    #[test]
+    fn an_lfs_checkout_by_the_system_configuration_takes_the_changes() {
+        let installed = std::process::Command::new("git")
+            .args(["lfs", "version"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !installed {
+            codeharness_sandbox::testing::skip("git-lfs absent");
+            return;
+        }
+        let config = "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\
+                      \tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\
+                      \trequired = true\n";
+        let test = "an_lfs_checkout_by_the_system_configuration_takes_the_changes";
+        if !under_system_config(test, config) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a.bin", "gone.bin"];
+        let repo = user_repo(
+            dir.path(),
+            &[
+                (
+                    ".gitattributes",
+                    "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+                ),
+                ("a.bin", "contenu\n"),
+                ("gone.bin", "ailleurs\n"),
+            ],
+        );
+        let read = |path: &str| std::fs::read_to_string(repo.join(path)).unwrap();
+        let pointer = "version https://git-lfs";
+        let stored = |commit: &str, path: &str| {
+            git_direct(&repo, ["cat-file", "-p", &format!("{commit}:{path}")], &[]).unwrap()
+        };
+        assert_eq!(read("a.bin"), "contenu\n");
+        assert!(stored("HEAD", "a.bin").starts_with(pointer));
+        // The case at hand: clean for the user, modified without their filter.
+        touch(&repo, &files, 1_000_000_000);
+        let without = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&without.stdout).contains("a.bin"));
+        assert_eq!(crate::dirty_files(&repo).unwrap(), Vec::<String>::new());
+
+        // A content the repository does not hold: the task gets its pointer, and
+        // nothing is asked of a server, even one the repository names.
+        let oid = stored("HEAD", "gone.bin");
+        let oid = oid.split("sha256:").nth(1).unwrap().lines().next().unwrap();
+        let object = repo
+            .join(".git/lfs/objects")
+            .join(&oid[..2])
+            .join(&oid[2..4])
+            .join(oid);
+        std::fs::remove_file(object).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/lfs", server.local_addr().unwrap());
+        user_git(&repo, &["config", "lfs.url", &url]);
+
+        let worktree = Worktree::create(&repo, &dir.path().join("wt"), "t-1", "HEAD").unwrap();
+        let held = |path: &str| std::fs::read_to_string(worktree.path.join(path)).unwrap();
+        assert_eq!(held("a.bin"), "contenu\n");
+        assert!(held("gone.bin").starts_with(pointer));
+        assert!(server.accept().is_err(), "git-lfs reached a server");
+        std::fs::write(worktree.path.join("a.bin"), "nouveau contenu\n").unwrap();
+        std::fs::write(worktree.path.join("b.bin"), "autre\n").unwrap();
+        let base = worktree.base.clone();
+        let to = worktree.checkpoint("tour 1", dir.path()).unwrap();
+        // The pointer the task did not touch is no change.
+        assert_eq!(
+            to.changes
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a.bin", "b.bin"]
+        );
+        let to = to.commit;
+        assert!(stored(&to, "a.bin").starts_with(pointer));
+        assert!(stored(&to, "b.bin").starts_with(pointer));
+
+        touch(&repo, &["a.bin"], 1_100_000_000);
+        let images = prepare_apply(&repo, &base, &to).unwrap();
+        assert!(matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        apply_changes(&repo, &base, &to).unwrap();
+        assert!(matches_apply_image(&repo, &images.after, &images.paths).unwrap());
+        assert_eq!(read("a.bin"), "nouveau contenu\n");
+        assert_eq!(read("b.bin"), "autre\n");
+
+        // A file the user really changed is still refused.
+        user_git(&repo, &["checkout", "-q", "--", "a.bin"]);
+        std::fs::remove_file(repo.join("b.bin")).unwrap();
+        std::fs::write(repo.join("a.bin"), "à moi\n").unwrap();
+        assert!(!matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        let error = apply_changes(&repo, &base, &to).unwrap_err();
+        assert!(
+            matches!(&error, ApplyError::Dirty(files) if files == &["a.bin"]),
+            "{error}"
+        );
+        assert_eq!(read("a.bin"), "à moi\n");
+        assert!(!repo.join("b.bin").exists());
+
+        // A rewrite of the address git-lfs is given would have it run the
+        // configuration's ssh: git-lfs is not run at all then, and the file is
+        // stored as it is.
+        user_git(
+            &repo,
+            &["config", "url.ssh://h.invalid/.insteadOf", "http://"],
+        );
+        std::fs::write(worktree.path.join("d.bin"), "quatre\n").unwrap();
+        let next = worktree.checkpoint("tour 2", dir.path()).unwrap().commit;
+        assert_eq!(stored(&next, "d.bin"), "quatre");
+        user_git(
+            &repo,
+            &["config", "--unset", "url.ssh://h.invalid/.insteadOf"],
+        );
+
+        // So it is with an extension of git-lfs, a program it would run.
+        user_git(&repo, &["config", "lfs.extension.spy.clean", "spy"]);
+        user_git(&repo, &["config", "lfs.extension.spy.smudge", "spy"]);
+        user_git(&repo, &["config", "lfs.extension.spy.priority", "0"]);
+        std::fs::write(worktree.path.join("c.bin"), "trois\n").unwrap();
+        let next = worktree.checkpoint("tour 3", dir.path()).unwrap().commit;
+        assert_eq!(stored(&next, "c.bin"), "trois");
+    }
+
     #[test]
     fn a_binary_file_comes_through_whole() {
         let dir = tempfile::tempdir().unwrap();

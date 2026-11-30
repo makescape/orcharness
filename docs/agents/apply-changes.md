@@ -23,6 +23,19 @@ checkpoints, the assembly of a plan and folders worked in place are unchanged, w
 configuration: a file a task wrote in CRLF is stored so in its checkpoint, and published so, unless an attribute or the
 user's global configuration normalizes it.
 
+Git LFS declared in the system configuration only, as Git for Windows does, applies to the user's repository and to a
+task's worktree (defect found on 30/11/2026: a clean LFS file read as modified, the patch did not match it, and a file
+a task created was stored whole). The filters the system declares or completes are repeated when their commands are
+known (`system_filters`: `git-lfs`, `git-crypt`); a filter the user's own configuration already declares in full is
+read as before. git-lfs added this way never downloads (`lfs.url` names nothing, `lfs.skipdownloaderrors`): a content
+the repository does not hold stays its pointer, in the worktree as in the project. None is repeated when any
+configuration file declares an `lfs.extension.*` or `lfs.customtransfer.*`, programs git-lfs would start, or a
+`url.*.insteadOf` that rewrites the dead address (git-lfs would then reach a server, through `core.sshCommand` or a
+credential helper). Known gap, older than this change: where the user's own configuration declares git-lfs
+(`git lfs install`), those settings in a repository's configuration are not guarded. Folders worked in place are
+unchanged. Not done: publication sends no LFS content (`--no-verify` skips the hook that uploads it), so
+a published change to an LFS file needs `git lfs push` for its branch.
+
 Before applying, the harness journals `task.apply_intent` with the source and target checkpoints and the Git trees
 expected before and after the patch, restricted to its touched paths. A private index computes the postimage without
 changing the user's index. New receipts and cancellations name the exact intention's journal sequence. A repeated

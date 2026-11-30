@@ -17,4 +17,6 @@ tempfile.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# `testing`: a test that needs git-lfs says it was skipped where it is missing.
+codeharness-sandbox.workspace = true
 tempfile.workspace = true

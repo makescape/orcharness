@@ -2,6 +2,7 @@
 //! is codeharness's own, the filters it empties, the command helpers.
 
 use crate::GitError;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,16 +23,24 @@ pub(crate) static SEPARATE: std::sync::Mutex<Vec<Separate>> = std::sync::Mutex::
 pub(crate) struct Separate {
     pub(crate) work_tree: PathBuf,
     git_dir: PathBuf,
+    /// A repository codeharness keeps for a folder worked in place, rather than
+    /// a linked worktree of the user's: its checkpoints keep the folder's bytes.
+    own: bool,
 }
 
 /// Refused when the configuration of `git_dir` cannot be read: no command could run there.
-pub(crate) fn register_separate(work_tree: &Path, git_dir: PathBuf) -> Result<(), GitError> {
-    filter_overrides(bare(work_tree, Some((work_tree, &git_dir))))?;
+pub(crate) fn register_separate(
+    work_tree: &Path,
+    git_dir: PathBuf,
+    own: bool,
+) -> Result<(), GitError> {
+    filter_overrides(bare(work_tree, Some((work_tree, &git_dir))), false)?;
     let mut registry = SEPARATE.lock().unwrap_or_else(|p| p.into_inner());
     registry.retain(|known| known.work_tree != work_tree);
     registry.push(Separate {
         work_tree: work_tree.to_path_buf(),
         git_dir,
+        own,
     });
     Ok(())
 }
@@ -64,6 +73,8 @@ pub(crate) fn resolved(printed: String) -> PathBuf {
 /// `git -C dir` with no repository-provided code: hooks, fsmonitor and
 /// pagers are disabled, unknown filters emptied, and git never takes optional
 /// locks. A registered work tree gets its git dir: git does not search it from `dir`.
+/// The user's repository and its worktrees get the known filters of the system's
+/// configuration ([`system_filters`]).
 pub(crate) fn command(dir: &Path) -> Result<Command, GitError> {
     command_for(dir, separate_git_dir(dir))
 }
@@ -73,12 +84,22 @@ pub(crate) fn command_direct(dir: &Path) -> Result<Command, GitError> {
     command_for(dir, None)
 }
 
+/// For a real repository, with the whole configuration, the system's included,
+/// for commands that run no filter.
+pub(crate) fn command_whole(dir: &Path) -> Result<Command, GitError> {
+    let overrides = filter_overrides(bare(dir, None), false)?;
+    let mut command = bare(dir, None);
+    command.args(overrides).env_remove("GIT_CONFIG_NOSYSTEM");
+    Ok(command)
+}
+
 /// The filters are read each time, whoever may have written the configuration since.
 fn command_for(dir: &Path, separate: Option<Separate>) -> Result<Command, GitError> {
+    let own = separate.as_ref().is_some_and(|known| known.own);
     let pair = separate
         .as_ref()
         .map(|known| (known.work_tree.as_path(), known.git_dir.as_path()));
-    let overrides = filter_overrides(bare(dir, pair))?;
+    let overrides = filter_overrides(bare(dir, pair), !own)?;
     let mut command = bare(dir, pair);
     command.args(overrides);
     Ok(command)
@@ -99,6 +120,14 @@ pub(crate) fn command_checkout(repo: &Path) -> Result<Command, GitError> {
     Ok(command)
 }
 
+/// Where git looks for hooks: a place no file can be. On Windows `/dev/null` is a
+/// folder of the drive for git, and one of the work tree for git-lfs, which
+/// writes its hooks there: the device itself instead.
+const NO_HOOKS: &str = match cfg!(windows) {
+    true => "core.hooksPath=//./NUL",
+    false => "core.hooksPath=/dev/null",
+};
+
 /// The command without the filter settings, which it serves to read.
 pub(crate) fn bare(dir: &Path, separate: Option<(&Path, &Path)>) -> Command {
     let mut command = Command::new("git");
@@ -111,7 +140,7 @@ pub(crate) fn bare(dir: &Path, separate: Option<(&Path, &Path)>) -> Command {
     command
         .args([
             "-c",
-            "core.hooksPath=/dev/null",
+            NO_HOOKS,
             "-c",
             "core.fsmonitor=false",
             "-c",
@@ -167,7 +196,11 @@ fn known_filter(command: &str) -> bool {
 /// `None` when a name is not UTF-8: it could not be named back to git.
 fn unknown_filters(listed: &[u8]) -> Option<Vec<String>> {
     let mut names: Vec<String> = Vec::new();
-    for record in listed.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+    // Only a filter's key must be readable: the listing may hold other keys.
+    let filters = listed
+        .split(|b| *b == 0)
+        .filter(|record| record.starts_with(b"filter."));
+    for record in filters {
         let line = record
             .iter()
             .position(|b| *b == b'\n')
@@ -192,15 +225,19 @@ fn unknown_filters(listed: &[u8]) -> Option<Vec<String>> {
 /// repository `bare` runs in. A filter's command comes from a configuration
 /// the user wrote, or from one a task left in a folder, and it may run a file
 /// of the work tree: either way, code a task chose would run outside the
-/// sandbox. Such files are then stored as they are on disk.
-fn filter_overrides(bare: Command) -> Result<Vec<String>, GitError> {
-    let listed = configured(bare, r"^filter\.")?;
+/// sandbox. Such files are then stored as they are on disk. With
+/// `from_system`, the settings also repeat [`system_filters`].
+fn filter_overrides(mut bare: Command, from_system: bool) -> Result<Vec<String>, GitError> {
+    // The system's file is read here to tell what it adds: `bare`'s command does not.
+    bare.env_remove("GIT_CONFIG_NOSYSTEM");
+    let pattern = r"^(filter\.|lfs\.(extension|customtransfer)\.|url\..*\.insteadof$)";
+    let (seen, whole) = by_scope(&configured(bare, &["--show-scope"], pattern)?);
     let mut overrides = Vec::new();
     let unexpected = |name: &str| GitError::Failed {
         command: "config".into(),
         stderr: format!("filtre git au nom inattendu : {name}"),
     };
-    let names = unknown_filters(&listed).ok_or_else(|| unexpected("(non UTF-8)"))?;
+    let names = unknown_filters(&seen).ok_or_else(|| unexpected("(non UTF-8)"))?;
     for name in names {
         // `-c` splits at the first `=`: such a name could not be emptied.
         if name.contains('=') {
@@ -211,7 +248,105 @@ fn filter_overrides(bare: Command) -> Result<Vec<String>, GitError> {
         }
         overrides.extend(["-c".to_owned(), format!("filter.{name}.required=false")]);
     }
+    if from_system {
+        overrides.extend(system_filters(&seen, &whole));
+    }
     Ok(overrides)
+}
+
+/// The server git-lfs is given: an address nothing answers.
+const LFS_NOWHERE: &str = "http://127.0.0.1:0";
+
+/// git-lfs kept from any download: a content the repository does not hold stays
+/// the pointer, without a failure.
+fn lfs_offline() -> [String; 4] {
+    [
+        "-c".to_owned(),
+        format!("lfs.url={LFS_NOWHERE}"),
+        "-c".to_owned(),
+        "lfs.skipdownloaderrors=true".to_owned(),
+    ]
+}
+
+/// `-c` settings giving a command the known filters that the system's
+/// configuration declares or completes, from the records it reads itself (`seen`)
+/// and those with the system's (`whole`). Git for Windows declares git-lfs
+/// there: without it an LFS file reads as modified, and one a task writes is
+/// stored whole. A filter with a command codeharness does not know anywhere
+/// stays out, and so do all of them when git-lfs has an extension or a transfer
+/// program configured, which it would run, or when a URL rewrite would send it to
+/// a server, reached through programs the configuration names (`core.sshCommand`,
+/// a credential helper). Nothing when the system adds nothing: the command then
+/// reads the user's filters itself.
+fn system_filters(seen: &[u8], whole: &[u8]) -> Vec<String> {
+    // The record of each key as git would take it: the last one.
+    fn effective(listed: &[u8]) -> Option<BTreeMap<&str, &str>> {
+        listed
+            .split(|b| *b == 0)
+            .filter(|record| !record.is_empty())
+            .map(|record| {
+                let record = std::str::from_utf8(record).ok()?;
+                Some((record.split('\n').next()?, record))
+            })
+            .collect()
+    }
+    fn filter_of(key: &str) -> Option<(&str, &str)> {
+        let (name, variable) = key.strip_prefix("filter.")?.rsplit_once('.')?;
+        matches!(variable, "clean" | "smudge" | "process" | "required").then_some((name, variable))
+    }
+    let (Some(before), Some(after), Some(unknown)) =
+        (effective(seen), effective(whole), unknown_filters(whole))
+    else {
+        return Vec::new();
+    };
+    // Every record: a base may rewrite several prefixes.
+    let rewritten = whole.split(|b| *b == 0).any(|record| {
+        std::str::from_utf8(record)
+            .ok()
+            .and_then(|record| record.split_once('\n'))
+            .is_some_and(|(key, prefix)| key.starts_with("url.") && LFS_NOWHERE.starts_with(prefix))
+    });
+    if rewritten || after.keys().any(|key| key.starts_with("lfs.")) {
+        return Vec::new();
+    }
+    let added: BTreeSet<&str> = after
+        .iter()
+        .filter(|(key, record)| before.get(*key) != Some(record))
+        .filter_map(|(key, _)| filter_of(key).map(|(name, _)| name))
+        // `required` alone would make git fail on every file of the filter.
+        .filter(|name| {
+            ["clean", "smudge", "process"]
+                .iter()
+                .any(|variable| after.contains_key(format!("filter.{name}.{variable}").as_str()))
+        })
+        // `-c` splits at the first `=`.
+        .filter(|name| !name.contains('=') && !unknown.iter().any(|u| u == name))
+        .collect();
+    let mut settings: Vec<String> = after
+        .iter()
+        .filter(|(key, _)| filter_of(key).is_some_and(|(name, _)| added.contains(name)))
+        .flat_map(|(_, record)| repeated(record.as_bytes()))
+        .collect();
+    if !settings.is_empty() {
+        settings.extend(lfs_offline());
+    }
+    settings
+}
+
+/// Splits `git config -z --show-scope` records, `scope NUL record NUL`: those
+/// outside the system's configuration, and all of them.
+fn by_scope(listed: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (mut seen, mut whole) = (Vec::new(), Vec::new());
+    let mut fields = listed.split(|b| *b == 0);
+    while let (Some(scope), Some(record)) = (fields.next(), fields.next()) {
+        whole.extend_from_slice(record);
+        whole.push(0);
+        if scope != b"system" {
+            seen.extend_from_slice(record);
+            seen.push(0);
+        }
+    }
+    (seen, whole)
 }
 
 /// `-c` settings repeating the `core.autocrlf` and `core.eol` of the whole
@@ -220,7 +355,7 @@ fn filter_overrides(bare: Command) -> Result<Vec<String>, GitError> {
 /// configuration stay out of the command they are given to.
 fn line_ending_overrides(mut bare: Command) -> Result<Vec<String>, GitError> {
     bare.env_remove("GIT_CONFIG_NOSYSTEM");
-    Ok(repeated(&configured(bare, r"^core\.(autocrlf|eol)$")?))
+    Ok(repeated(&configured(bare, &[], r"^core\.(autocrlf|eol)$")?))
 }
 
 /// `-c` settings from the records of [`configured`], in the order git reads them:
@@ -238,10 +373,13 @@ fn repeated(listed: &[u8]) -> Vec<String> {
 }
 
 /// The entries of the configuration of `bare`'s repository whose key matches
-/// `pattern`: `key LF value NUL` records, `key NUL` for a key written without `=`.
-fn configured(mut bare: Command, pattern: &str) -> Result<Vec<u8>, GitError> {
-    let args = ["config", "-z", "--get-regexp", pattern];
-    let output = bare.args(args).output().map_err(GitError::Spawn)?;
+/// `pattern`: `key LF value NUL` records, `key NUL` for a key written without `=`,
+/// each after what `options` ask git to say first.
+fn configured(mut bare: Command, options: &[&str], pattern: &str) -> Result<Vec<u8>, GitError> {
+    let mut args = vec!["config", "-z"];
+    args.extend(options);
+    args.extend(["--get-regexp", pattern]);
+    let output = bare.args(&args).output().map_err(GitError::Spawn)?;
     // 1: no such key. Anything else: the configuration could not be read.
     if !output.status.success() && output.status.code() != Some(1) {
         let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
@@ -328,6 +466,7 @@ where
     let separate = Separate {
         work_tree: work_tree.to_path_buf(),
         git_dir: git_dir.to_path_buf(),
+        own: true,
     };
     run(command_for(work_tree, Some(separate))?, args, envs)
 }
@@ -530,6 +669,98 @@ mod tests {
             "one unknown command is enough"
         );
         assert_eq!(unknown_filters(b"filter.\xff.clean\nx\0"), None);
+    }
+
+    #[test]
+    fn only_the_known_filters_the_system_adds_are_repeated() {
+        // `scope NUL record NUL`, as git lists them: the system's file first.
+        let listed = |records: &[(&str, &str)]| -> Vec<u8> {
+            records
+                .iter()
+                .flat_map(|(scope, record)| format!("{scope}\0{record}\0").into_bytes())
+                .collect()
+        };
+        let repeated_for = |records: &[(&str, &str)]| {
+            let (seen, whole) = by_scope(&listed(records));
+            system_filters(&seen, &whole)
+        };
+        let lfs = [
+            ("system", "filter.lfs.clean\ngit-lfs clean -- %f"),
+            ("system", "filter.lfs.smudge\ngit-lfs smudge -- %f"),
+            ("system", "filter.lfs.process\ngit-lfs filter-process"),
+            ("system", "filter.lfs.required\ntrue"),
+        ];
+        let with = |more: &[(&'static str, &'static str)]| [&lfs[..], more].concat();
+        let offline = lfs_offline();
+        let settings = |keys: &[&str]| -> Vec<String> {
+            keys.iter()
+                .flat_map(|key| ["-c".to_owned(), (*key).to_owned()])
+                .chain(offline.clone())
+                .collect()
+        };
+        let all = [
+            "filter.lfs.clean=git-lfs clean -- %f",
+            "filter.lfs.process=git-lfs filter-process",
+            "filter.lfs.required=true",
+            "filter.lfs.smudge=git-lfs smudge -- %f",
+        ];
+        assert_eq!(repeated_for(&lfs), settings(&all));
+
+        // `git lfs install` wrote the same for the user: their own are read as before.
+        let installed = lfs.map(|(_, record)| ("global", record));
+        assert!(repeated_for(&with(&installed)).is_empty());
+
+        // A setting of the user's own wins over the system's, which completes it.
+        let skip = with(&[("global", "filter.lfs.smudge\ngit-lfs smudge --skip -- %f")]);
+        assert_eq!(
+            repeated_for(&skip),
+            settings(&[
+                all[0],
+                all[1],
+                all[2],
+                "filter.lfs.smudge=git-lfs smudge --skip -- %f"
+            ])
+        );
+
+        // An unknown command of the system stays out, alone or beside git-lfs.
+        let own = ("system", "filter.own.clean\ncorp-tool --run");
+        assert!(repeated_for(&[own]).is_empty());
+        assert_eq!(repeated_for(&with(&[own])), settings(&all));
+        for unknown in [
+            ("system", "filter.lfs.clean\nsh -c x"),
+            ("local", "filter.lfs.process\n./git-lfs filter-process"),
+            // Written without `=`, or with nothing after it: no command known.
+            ("local", "filter.lfs.smudge"),
+            ("global", "filter.lfs.clean\n"),
+        ] {
+            assert!(repeated_for(&with(&[unknown])).is_empty(), "{unknown:?}");
+        }
+
+        // git-lfs would run these, whatever file declares them, or reach a server
+        // through a program of the configuration.
+        for program in [
+            ("local", "lfs.extension.x.clean\ntouch x"),
+            ("global", "lfs.customtransfer.x.path\n/bin/x"),
+            ("local", "url.ssh://h/.insteadof\nhttp://127.0.0.1:0"),
+            ("global", "url.ssh://h/.insteadof\nhttp://"),
+        ] {
+            assert!(repeated_for(&with(&[program])).is_empty(), "{program:?}");
+        }
+        // The last of a base's prefixes does not hide the one that matters.
+        let two = [
+            ("local", "url.ssh://h/.insteadof\nhttp://"),
+            ("local", "url.ssh://h/.insteadof\ngh:"),
+        ];
+        assert!(repeated_for(&with(&two)).is_empty());
+        let elsewhere = (
+            "global",
+            "url.git@github.com:.insteadof\nhttps://github.com/",
+        );
+        assert_eq!(repeated_for(&with(&[elsewhere])), settings(&all));
+
+        // A requirement without a command would fail every file.
+        assert!(repeated_for(&[("system", "filter.x.required\ntrue")]).is_empty());
+        assert!(repeated_for(&[]).is_empty());
     }
 
     #[test]
