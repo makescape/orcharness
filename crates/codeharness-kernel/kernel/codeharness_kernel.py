@@ -62,6 +62,65 @@ if os.name == "nt":
         _sink = tempfile.TemporaryFile()
         os.dup2(_sink.fileno(), 1)
         _sink.close()
+
+
+def _in_app_container():
+    """True when this process runs in an AppContainer (Windows sandbox)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+        ]
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        token = wintypes.HANDLE()
+        token_query, token_is_app_container = 0x0008, 29
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)
+        ):
+            return False
+        try:
+            value, size = wintypes.DWORD(), wintypes.DWORD()
+            if not advapi32.GetTokenInformation(
+                token, token_is_app_container, ctypes.byref(value), 4, ctypes.byref(size)
+            ):
+                return False
+            return bool(value.value)
+        finally:
+            kernel32.CloseHandle(token)
+    # Whatever ctypes says, the kernel starts: only the folder fix is lost.
+    except Exception:
+        return False
+
+
+def _shared_private_folders():
+    """Since Python 3.13, `os.mkdir(path, 0o700)` on Windows gives the folder a
+    protected DACL for its owner, SYSTEM and the administrators only. An AppContainer
+    is granted nothing there: the kernel made the folder but can neither write in it
+    nor remove it (`tempfile.mkdtemp`, `TemporaryDirectory` ask for that mode). In
+    the container, such a folder inherits from its parent instead, as any other:
+    the task's folders are already its user's and its container's alone."""
+    original = os.mkdir
+
+    def mkdir(path, mode=0o777, *, dir_fd=None):
+        return original(path, 0o777 if mode == 0o700 else mode, dir_fd=dir_fd)
+
+    mkdir.__doc__ = original.__doc__
+    os.mkdir = mkdir
+
+
+if _in_app_container():
+    _shared_private_folders()
 CELL = "<cellule>"
 OUTPUT_CHUNK = 64 * 1024
 OUTPUT_LIMIT = 1024 * 1024

@@ -156,6 +156,34 @@ attempt("net", lambda: socket.create_connection(("1.1.1.1", 80), timeout=5))
     );
 }
 
+/// Python 3.13+ gives a folder made with mode 0o700 a protected DACL for its owner,
+/// SYSTEM and the administrators only: none for the container, which made the folder
+/// but could then neither write in it nor remove it. `tempfile` asks for that mode.
+#[test]
+fn a_private_folder_of_a_cell_stays_writable_and_removable() {
+    let Some(python) = python() else { return };
+    let env = fixture(python);
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap().unwrap();
+    let code = r#"
+import os, pathlib, tempfile
+temporary = tempfile.TemporaryDirectory(prefix="t-", dir=".")
+pathlib.Path(temporary.name, "marker.txt").write_text("ok")
+print("temporary", pathlib.Path(temporary.name, "marker.txt").read_text())
+temporary.cleanup()
+print("removed", not os.path.exists(temporary.name))
+os.makedirs("private/inner", mode=0o700)
+pathlib.Path("private/inner/file.txt").write_text("ok")
+pathlib.Path("made", "deep").mkdir(mode=0o700, parents=True)
+pathlib.Path("made/deep/file.txt").write_text("ok")
+print("made", len(os.listdir("private/inner")) + len(os.listdir("made/deep")))
+"#;
+    let (status, text) = run(&mut kernel, code);
+    assert_eq!(status, Outcome::Ok, "{text}");
+    assert_eq!(text, "temporary ok\nremoved True\nmade 2\n");
+    assert!(env.worktree.join("made/deep/file.txt").is_file());
+}
+
 #[test]
 fn a_killed_kernel_is_restarted_and_its_children_die() {
     let Some(python) = python() else { return };

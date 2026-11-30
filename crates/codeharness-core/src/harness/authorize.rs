@@ -239,16 +239,24 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             "Envoyer les extraits sélectionnés à un sous-agent RLM en lecture seule".into()
         }
         (RequestKind::Tool, "delegate") => {
-            let agents = input.get("agents").and_then(Value::as_array);
+            // Each entry names a declared agent, an engine, or neither (the task's own engine).
+            let agents: &[Value] = input
+                .get("agents")
+                .and_then(Value::as_array)
+                .map_or(&[], Vec::as_slice);
             let names: Vec<&str> = agents
-                .into_iter()
-                .flatten()
-                .filter_map(|agent| agent.get("engine").and_then(Value::as_str))
+                .iter()
+                .map(|agent| {
+                    ["agent", "engine"]
+                        .into_iter()
+                        .find_map(|key| agent.get(key).and_then(Value::as_str))
+                        .unwrap_or("moteur de la tâche")
+                })
                 .collect();
             format!(
                 "Lancer {} sous-agent{} en lecture seule ({})",
-                names.len(),
-                if names.len() > 1 { "s" } else { "" },
+                agents.len(),
+                if agents.len() > 1 { "s" } else { "" },
                 names.join(", ")
             )
         }
@@ -312,4 +320,28 @@ pub(super) fn journal_preview(input: &Value) -> Value {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An entry names a declared agent, an engine, or neither: each one is counted.
+    #[test]
+    fn a_delegate_card_counts_every_sub_agent() {
+        let summary = |input: Value| summarize(RequestKind::Tool, "delegate", &input);
+        assert_eq!(
+            summary(
+                json!({ "agents": [{ "agent": "codex-review", "title": "T", "prompt": "P" }] })
+            ),
+            "Lancer 1 sous-agent en lecture seule (codex-review)"
+        );
+        assert_eq!(
+            summary(json!({ "agents": [
+                { "engine": "claude", "title": "T", "prompt": "P" },
+                { "title": "T", "prompt": "P" },
+            ] })),
+            "Lancer 2 sous-agents en lecture seule (claude, moteur de la tâche)"
+        );
+    }
 }
