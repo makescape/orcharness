@@ -115,6 +115,10 @@ impl Machine {
     /// Another process cannot be joined here: record host lifetimes so reset
     /// refuses rather than moving data beneath a live external writer.
     pub(crate) fn attach(&self, data: &Path) -> Result<(), String> {
+        // Windows never resets (`reset::supported`): no host lock beside the data directory.
+        if cfg!(windows) {
+            return Ok(());
+        }
         let mut held = self.process_lock.lock().unwrap_or_else(|p| p.into_inner());
         if held.is_none() {
             let path =

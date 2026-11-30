@@ -78,8 +78,15 @@ fn lock(data: &Path, wait: Duration) -> Result<std::fs::File, String> {
 /// Held while the host is open. A data directory whose parent cannot be written still
 /// opens, as before resets existed: it gets no lock (`None`), and a reset of it is then
 /// refused ([`gate::MachineGate::attached`]). Only a reset in progress refuses an opening.
+///
+/// Not on Windows, where a reset is never available ([`supported`]): no lock to serialize
+/// against, and none written beside the data directory. Its default, `C:\codeharness`, has
+/// the drive root as parent, where a standard user may not create a file.
 pub(crate) fn opening(data: &Path) -> Result<Option<std::fs::File>, String> {
     fs::protect(data)?;
+    if cfg!(windows) {
+        return Ok(None);
+    }
     let opened = codeharness_platform::private_file(
         std::fs::OpenOptions::new()
             .create(true)

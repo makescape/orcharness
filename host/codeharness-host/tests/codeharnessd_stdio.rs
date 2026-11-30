@@ -145,6 +145,17 @@ fn a_window_calls_the_daemon_it_started_on_its_standard_streams() {
     // No socket and no second harness on these data while it runs.
     assert!(!local::socket(&data).exists());
     assert!(local::hold_in_process(&data).unwrap().is_none());
+
+    // Windows never resets: no reset or host lock beside the data, where the default
+    // `C:\codeharness` would have put them at the drive root.
+    if cfg!(windows) {
+        let beside: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".reset"))
+            .collect();
+        assert!(beside.is_empty(), "{beside:?}");
+    }
 }
 
 #[test]

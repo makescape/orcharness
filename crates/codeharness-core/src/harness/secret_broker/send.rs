@@ -28,10 +28,15 @@ pub enum Failure {
     Other(String),
 }
 
-/// A stream whose every read and write fits in what is left before `deadline`.
+/// A TLS stream whose every read and write fits in what is left before `deadline`.
+///
+/// The timeouts go on the socket the TLS stream reads and writes, never on a clone of it:
+/// on Windows a duplicated socket keeps its own receive timeout, and the TLS reads then had
+/// none (a service that never answered held the call until it closed).
 struct Timed<S> {
     inner: S,
-    socket: TcpStream,
+    /// The socket `inner` reads and writes.
+    socket: fn(&S) -> &TcpStream,
     deadline: Instant,
 }
 
@@ -48,19 +53,22 @@ impl<S> Timed<S> {
 
 impl<S: Read> Read for Timed<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.left()?))?;
+        let left = self.left()?;
+        (self.socket)(&self.inner).set_read_timeout(Some(left))?;
         self.inner.read(buf)
     }
 }
 
 impl<S: Write> Write for Timed<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.left()?))?;
+        let left = self.left()?;
+        (self.socket)(&self.inner).set_write_timeout(Some(left))?;
         self.inner.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.socket.set_write_timeout(Some(self.left()?))?;
+        let left = self.left()?;
+        (self.socket)(&self.inner).set_write_timeout(Some(left))?;
         self.inner.flush()
     }
 }
@@ -84,12 +92,9 @@ pub fn send(
 ) -> Result<Reply, Failure> {
     let deadline = Instant::now() + limits.timeout;
     let socket = connect(host, port, deadline)?;
-    let tls_stream = tls
-        .wrap(socket.try_clone().map_err(failure)?, host)
-        .map_err(failure)?;
     let mut stream = Timed {
-        inner: tls_stream,
-        socket,
+        inner: tls.wrap(socket, host).map_err(failure)?,
+        socket: |tls| &tls.sock,
         deadline,
     };
     stream.write_all(head).map_err(failure)?;

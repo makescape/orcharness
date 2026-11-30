@@ -498,9 +498,30 @@ fn serve(
 ) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    // `localhost` is `::1` first on Windows, where a refused connection takes over a second
+    // to fail: the same port on `::1` too, when the machine has it.
+    let listeners: Vec<TcpListener> = std::iter::once(listener)
+        .chain(TcpListener::bind(("::1", port)).ok())
+        .collect();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (config, log) = (ca.server.clone(), seen.clone());
     let answer = Arc::new(answer);
+    for listener in listeners {
+        let (config, log, answer) = (ca.server.clone(), seen.clone(), answer.clone());
+        accept(listener, config, log, answer);
+    }
+    (port, seen)
+}
+
+/// What a test server answers to a request (`None`: holds the connection without answering).
+type Answer = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Answers each connection of `listener` on a thread of its own.
+fn accept(
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
+    log: Arc<Mutex<Vec<String>>>,
+    answer: Answer,
+) {
     std::thread::spawn(move || {
         for socket in listener.incoming() {
             let Ok(socket) = socket else { return };
@@ -544,7 +565,6 @@ fn serve(
             });
         }
     });
-    (port, seen)
 }
 
 struct Setup {
