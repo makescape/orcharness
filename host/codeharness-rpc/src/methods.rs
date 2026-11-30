@@ -120,6 +120,9 @@ pub const METHODS: &[Method] = &[
     reads("harness_journal"),
     // The life of a task.
     works("harness_start"),
+    // Sets a new task up before its first message, which `harness_start` then brings
+    // (30/11/2026); an older harness lacks it.
+    works("harness_prepare"),
     works("harness_resume"),
     works("harness_send"),
     works("harness_wake_set"),
@@ -319,6 +322,8 @@ mod tests {
             "harness_opencode_question_reply",
             "harness_opencode_settings_save",
             "harness_start",
+            // Since 30/11/2026: it creates a worktree and starts an engine's process.
+            "harness_prepare",
             "harness_resume",
             "harness_send",
             "harness_wake_set",

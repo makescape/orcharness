@@ -729,6 +729,53 @@ fn a_claude_process_that_dies_during_a_turn_reports_its_exit() {
     );
 }
 
+/// `Engine::warm`, for a session prepared ahead of its first message: Claude Code's process
+/// starts and answers `initialize`, no message is sent, and the turn that follows runs on
+/// that same process.
+#[test]
+fn warming_starts_claude_code_without_a_prompt_and_the_first_turn_uses_it() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-warm", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let launches = |fake: &Fake| fake.log().iter().filter(|e| e["argv"][0] == "-p").count();
+    assert_eq!(
+        launches(&fake),
+        0,
+        "connecting alone starts no agent process"
+    );
+
+    engine.warm().unwrap();
+    assert_eq!(launches(&fake), 1);
+    assert!(fake.received("initialize"));
+    assert!(prompts(&fake).is_empty(), "no message before the user's");
+    assert!(kinds(&harness, "claude-warm")
+        .iter()
+        .all(|k| !k.starts_with("turn.")));
+    // Asked twice, started once.
+    engine.warm().unwrap();
+    assert_eq!(launches(&fake), 1);
+
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    assert_eq!(
+        launches(&fake),
+        1,
+        "the turn runs on the process started ahead"
+    );
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
 /// The user messages Claude Code received, in order.
 fn prompts(fake: &Fake) -> Vec<String> {
     fake.log()

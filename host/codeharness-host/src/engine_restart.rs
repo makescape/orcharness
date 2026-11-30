@@ -217,6 +217,20 @@ impl LiveEngine {
         })
     }
 
+    /// For a session prepared ahead of its first message (`harness_prepare`): the engine
+    /// starts what it can without a prompt ([`Engine::warm`]). A failure is only logged:
+    /// the first turn starts the engine as it always did, and says why if it cannot.
+    pub fn warm(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            if let Err(error) = engine.warm() {
+                eprintln!(
+                    "[codeharness] {} non démarré d’avance : {error}",
+                    self.launch.engine.name()
+                );
+            }
+        }
+    }
+
     /// The engine for the next turn: a new one, from a recap, when the process of the
     /// last one ended, within the budget. Refused: a message that says what to do.
     pub fn ready(&mut self, harness: &Harness, task: &mut Task) -> Result<&mut dyn Engine, String> {

@@ -123,6 +123,57 @@ pub struct Idempotency {
     pub idempotency_key: Option<String>,
 }
 
+/// `harness_prepare`: a session about to start, set up before its first message. The
+/// fields of `harness_start` that make the task, without a message; `harness_start` on the
+/// same `taskId` then finds the task and its engine ready. A host announces it by
+/// `prepareProtocol` in `harness_status`; an older one answers « méthode inconnue ».
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct Prepare {
+    pub task_id: String,
+    pub repo: String,
+    pub engine: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub account: Option<String>,
+    /// The provider instance, which wins over `account`.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub instance: Option<String>,
+    /// `worktree` or `folder`, as `harness_start` takes it.
+    #[cfg_attr(test, ts(type = "\"worktree\" | \"folder\""))]
+    pub placement: String,
+    /// The mode the composer shows. `harness_start` may name another: it then comes
+    /// with the first message, the prepared task is kept.
+    #[cfg_attr(test, ts(type = "\"plan\" | \"ask\" | \"auto\" | \"full\""))]
+    pub permission_mode: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub workers: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub system: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub system_digest: Option<String>,
+    /// The `runtime` options the first message will bring, when it brings any.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional, type = "unknown"))]
+    pub runtime: Option<serde_json::Value>,
+    /// The model, effort and speed the composer shows: the engine starts on them. A
+    /// first message that names others sets them for its turn, as any message does.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub model: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub effort: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub fast: Option<String>,
+}
+
 /// Per-session coordinator wake permission, off until explicitly enabled.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

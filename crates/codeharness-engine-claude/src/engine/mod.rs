@@ -714,6 +714,15 @@ impl Engine for ClaudeEngine {
         Ok(())
     }
 
+    /// Claude Code's process and its `initialize` exchange, which the first turn otherwise
+    /// pays: several seconds on a cold machine. No message is sent, so no model is asked.
+    fn warm(&mut self) -> Result<(), EngineError> {
+        if self.stopped.is_some() || self.web_search.is_some() || self.config.persist_session {
+            return Ok(());
+        }
+        self.ensure_process().map(drop)
+    }
+
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
         self.permission_mode = match mode {
             PermissionMode::Plan => ClaudePermissionMode::Plan,

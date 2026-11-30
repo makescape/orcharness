@@ -107,6 +107,7 @@ fn contract() -> String {
     declare::<session::TaskState>(&cfg, &mut out);
     declare::<session::Isolation>(&cfg, &mut out);
     declare::<session::TaskView>(&cfg, &mut out);
+    declare::<session::Prepare>(&cfg, &mut out);
     declare::<session::WakeSet>(&cfg, &mut out);
     declare::<session::GoalSet>(&cfg, &mut out);
     declare::<session::GoalLimits>(&cfg, &mut out);

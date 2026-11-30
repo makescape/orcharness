@@ -373,6 +373,16 @@ impl Engine for AcpEngine {
         Ok(())
     }
 
+    /// The agent's session (`session/new`), which the first turn otherwise opens: the
+    /// agent's process already runs since the connection. No `session/prompt` is sent;
+    /// the model and the mode go to the session with the first turn, as before.
+    fn warm(&mut self) -> Result<(), EngineError> {
+        if self.stopped.is_some() {
+            return Ok(());
+        }
+        self.open_session()
+    }
+
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
         self.plan = mode == PermissionMode::Plan;
         Ok(())

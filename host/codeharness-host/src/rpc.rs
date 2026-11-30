@@ -203,6 +203,35 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 call.system_digest.as_deref(),
             )?)
         }
+        // A session about to start: set up now, so that `harness_start` on the same task
+        // only runs its first turn. The fields of `harness_start` without a message.
+        "harness_prepare" => {
+            let call: codeharness_rpc::session::Prepare = args(params)?;
+            let mode: PermissionMode = serde_json::from_value(Value::String(call.permission_mode))
+                .map_err(|e| format!("paramètres invalides : {e}"))?;
+            let placement: Placement = serde_json::from_value(Value::String(call.placement))
+                .map_err(|e| format!("paramètres invalides : {e}"))?;
+            let runtime = call
+                .runtime
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("paramètres invalides : {e}"))?;
+            refuse_plan(Some(mode))?;
+            json(host.prepare(
+                task_id(&call.task_id)?,
+                &folder(&call.repo)?,
+                host.engine_named(&call.engine)?,
+                account_id(call.account.as_deref())?,
+                instance_id(call.instance.as_deref())?,
+                placement,
+                mode,
+                call.workers.unwrap_or(false),
+                call.system.as_deref(),
+                call.system_digest.as_deref(),
+                runtime,
+                crate::api::model_choice(call.model, call.effort, call.fast)?,
+            )?)
+        }
         "harness_apply_changes" => {
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
@@ -1057,6 +1086,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_list_dir"
         | "harness_journal" => reads(host, method, params),
         "harness_start"
+        | "harness_prepare"
         | "harness_resume"
         | "harness_send"
         | "harness_wake_set"
