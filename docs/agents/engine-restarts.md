@@ -12,8 +12,7 @@ by `codeharness_store::redact` before the journal, which redacts them again), `r
 reason for a stop by codeharness) and `cap` (codeharness stopped it for a cap). Codex (`AppServer::exit`), Claude Code
 (`ClaudeProcess::exit`) and ACP agents (`AgentProcess::exit`) read it through `try_wait` on their child; a process whose
 output has closed has 2 s to finish, then is killed (nothing can talk to it anymore). Claude Code and an ACP agent stopped
-by codeharness retain the cause: an exhausted budget (`abandon_turn`) and turn timeout are caps; a refused session (unknown
-tool, violated rule) is not a cap. Claude Code that dies during its `initialize` (at first turn, it starts on demand) also
+by codeharness retain the cause: an exhausted budget (`abandon_turn`), the turn timeout and a stopped turn are caps; a refused session (unknown tool, violated rule) is not a cap. Claude Code that dies during its `initialize` (at first turn, it starts on demand) also
 reports it.
 
 **When.** The host (`engine_restart.rs` in `codeharness-host`, `LiveEngine`) checks `exited` before each turn, after trust and
@@ -73,6 +72,107 @@ redacted), Claude timeout cap. `codeharness-core`: budget, window and cap, stder
 **Not verified**: in the real app (no turn with a model), a real Codex or Claude Code killed, Windows (signal does not exist
 there: only exit code), a real SSH machine.
 
+## Timeouts of a turn
+
+What each timeout of a turn measures in the current code (29/11/2026). None was changed by the stop work of that day; once the
+provider took the prompt, a requested stop does not wait for them ([task-runtime.md](task-runtime.md#stopping-a-turn)). Later
+that day the turn timeout of Claude Code, Codex and ACP agents became one that the model's activity extends, and the Claude
+stall watchdog went from 6 minutes to 300 s ([below](#a-turn-timeout-that-activity-extends)).
+
+| Timeout | Value, where | Measures, from | At expiry | Origin |
+| --- | --- | --- | --- | --- |
+| Turn timeout | 900 s, `TURN_TIMEOUT` (`codeharness-host/src/engines.rs`); `--turn-timeout` in the CLI, same default | the engine's own time, from the prompt or a continuation, and again from each tool result sent back; once spent and the prompt accepted, Claude Code, Codex and ACP agents are cut only when the model of the current request also wrote nothing new for `ACTIVITY_WINDOW` (300 s, `codeharness-core/src/engine.rs`), and at the latest at `ACTIVITY_CEILING` (4) turn timeouts | Claude Code interrupted then stopped as a cap; an ACP agent cancelled then stopped as a cap; Codex `turn/interrupt`, its thread kept. The turn fails; the host starts a stopped engine again at the next message | 900 s: no reason written here; already in the snapshot imported at the extraction (commit 9e2372e, 11/11/2026). 300 s: pi 1.7.0's idle timeout ([below](#a-turn-timeout-that-activity-extends)) |
+| Claude stall watchdog | 300 s, `ClaudeConfig::stall_timeout` (codeharness mode only) | silence of foreground frames (text, thinking, tool use; never a ping) while codeharness waits for the model | the request is interrupted; once confirmed the turn continues (`requête Claude figée`, one of four continuations); unconfirmed, the turn fails | commit 94728aa (22/11/2026) brought it from 45 to 6 min after Terminal-Bench stalls of 7 to 20 min that produced almost nothing ([below](#continuing-after-a-turn-error-the-session-survives)); 300 s since 29/11/2026, pi 1.7.0's idle timeout; not a bound on genuine reasoning |
+| Engine restarts | 3 in 5 min, `MAX_RESTARTS`, `RESTART_WINDOW` (`engine_exit.rs`) | restarts of one session's engine after an exit that is not a cap | `task.engine_restart_refused`; the window opens again when the oldest restart leaves it | DEV-ESC-100, "like 3 kernel crashes in 5 minutes"; no measurement written |
+| Cell | 60 s, `HarnessConfig::exec_timeout`; `--cell-timeout` in the CLI | a cell's wall time from its dispatch, paused while a host call blocks | SIGINT: a cell that stops returns `interrupted`; one that goes on 2 s more (`interrupt_grace`) has its kernel killed, and the model reads `timed_out` | no reason written here; already in the imported snapshot (commit 9e2372e) |
+
+Each one is changed where the table names it; the machine host (desktop, `codeharnessd`, `codeharness-server`) has no
+setting for any of them.
+
+### A turn timeout that activity extends
+
+Since 29/11/2026 the turn timeout of Claude Code, Codex and ACP agents no longer cuts a turn whose model is still writing,
+within a ceiling. It cuts when the turn timeout (900 s, `--turn-timeout`) has passed since the prompt or the last tool
+result sent back, as before, and either the model of the current request wrote nothing new for `ACTIVITY_WINDOW` (300 s)
+or `ACTIVITY_CEILING` (4) turn timeouts have passed since that prompt or result (3,600 s with 900 s). The deadline is
+`min(max(turn timeout, last activity + 300 s), prompt + 4 × turn timeout)` (`codeharness_core::engine::turn_deadline`).
+Before the engine shows that the provider accepted the prompt (`Engine::prompt_accepted`, when the turn's stop also starts
+being watched), there is no extension at all. The deadline is never earlier than before: a silent turn is cut at the
+same instant, with the same error, the same stop of the engine as a cap and the same events. Only the receive loop waits
+for the extended deadline. During Claude's recovery of a cut or stalled request, the turn timeout still bounds the
+receipt of new frames, as before: a recovery that has not ended by then fails as a cap. A terminal result already
+buffered can still be settled after it when the interrupt's receipt never came, then the engine is torn down. The stall watchdog fires only before the turn timeout, as before, and past
+it no longer shortens the receive wait. A frame read after the deadline it was waited for has passed never extends it.
+
+**What pi does.** pi 1.7.0 (`github.com/earendil-works/pi`) bounds a model request by two undici timers, both 300 s by
+default (`httpIdleTimeoutMs`, `packages/coding-agent/docs/settings.md`, "Network and retries"; `configureHttpDispatcher`
+in `packages/coding-agent/src/core/http-dispatcher.ts`). `headersTimeout` bounds the wait for the complete response
+headers, and `bodyTimeout` the wait between two chunks of the body, never the request's total length. A request that
+fails is retried only when its error is classed as retryable (`isRetryableAssistantError`), and while retries remain (`retry.maxRetries`, 3,
+`packages/coding-agent/src/core/settings-defaults.ts`; the loop in `packages/ai/src/utils/retry.ts`). Any body chunk resets
+pi's body timer. codeharness counts only what each engine's list below says is new output of the model.
+
+**Activity, a closed list per engine.** Only new text or reasoning of the model of the current request, after acceptance:
+- Claude Code (`events::fresh_output`): a main-thread `stream_event` `content_block_delta` whose `text_delta` or
+  `thinking_delta` is not empty, of the session `system/init` announced: a frame naming another session is never this
+  turn's (`matches_active_turn`), whatever its prompt echo. Without an echo and without a session, a frame is taken for
+  the running prompt, since codeharness sends one at a time; that case stays ambiguous. Not a block or message start or stop, a complete `assistant` frame, a tool call's
+  arguments, an API ping, a `keep_alive`, a status, an MCP ping, a sub-agent's frame or a background task. The stall
+  watchdog keeps its own, wider list (`events::foreground_progress`), unchanged.
+- Codex (`MODEL_ACTIVITY`, `codeharness-engine-codex/src/engine.rs`): `item/agentMessage/delta`, `item/plan/delta`,
+  `item/reasoning/summaryTextDelta` and `item/reasoning/textDelta` with a `delta` that is not empty, only with this
+  thread's `threadId` and this turn's `turnId` (both required by the 0.172.0 schema). Not items starting or completing (a
+  native command that ends is not the model writing), a reasoning part announced, rate limits, token usage, warnings, an
+  `error` announcing a retry, a command's output, raw response items, server requests, or an unknown method.
+- ACP (`turn::model_activity`, `codeharness-engine-acp/src/engine/turn.rs`): a `session/update` of this session's running
+  prompt that is an `agent_message_chunk` or `agent_thought_chunk` with text that is not empty. Not a `tool_call` (its
+  ids can repeat) or `tool_call_update`, usage, mode, command or plan updates, requests, another session's update, or an
+  unknown notification. An update names the session, not the prompt: a late one of the previous prompt counts, and only
+  the ceiling bounds that.
+
+**Decision: why activity extends the turn timeout instead of 300 s of silence cutting the turn.** Nothing in this repository
+shows what Codex or an ACP agent sends while its model reasons at length; cutting at 300 s of silence could cut a healthy
+turn that the code before let live 900 s. The rule kept is never stricter than before. Cutting after 300 s of silence will
+need an observation of a real engine. Claude Code's stall watchdog already does that within the turn (below), and only
+continues the turn.
+
+**Why a ceiling.** The factor 4 is chosen, without a measurement, to bound an engine that is broken or hostile and keeps
+sending listed frames, or whose frames cannot be told fresh from late ones (ACP). A turn whose model writes without end and
+without calling a tool is cut at four turn timeouts, with the turn timeout's error. Within the ceiling it is also bounded
+by the budget in tokens and dollars as far as the engine reports usage during the turn (an ACP agent reports its tokens
+only in its final answer to `session/prompt`: its turn can cross the budget before that answer), the tool-call limit (`max_tool_calls`, [task-runtime.md](task-runtime.md#turn-limits)),
+the model's output limit and a stop of the turn (`Session::stop_turn`, or the user's `harness_stop`, seen within
+`STOP_POLL`, 1 s, once the provider took the prompt). An interruption does not end the turn, and a close raises the stop only with plans or RLM on
+([task-runtime.md](task-runtime.md#stopping-a-turn)): such a close can now wait up to the ceiling instead of the turn
+timeout.
+
+**Unchanged.** The stall watchdog's mechanism (what restarts it, the recovery, `MAX_CONTINUED`), the restarts, the stop, the
+budget and the transports. Engines bounded by a sub-call's own deadline are not extended: a web search (Claude Code and
+Codex) and Codex's RLM sub-calls (`connect_until` with a deadline). Native OpenCode (`opencode_native/engine.rs`, its own
+900 s `TURN_TIMEOUT`) and the direct API engine keep their timeouts as they were.
+
+**Limits.** The 300 s comes from pi, and the factor 4 is chosen; neither was measured here. Codeharness sees the engine's
+notifications, not the provider's stream: while a model reasons and its engine reports no non-empty delta (Codex or an ACP
+agent without reasoning deltas, Claude Code's thinking with its text omitted, seen only at the block's start and stop in
+the fake), or while it writes a tool call's arguments, it is not seen as active, and past the turn timeout it is cut as
+before. No real engine was run against these paths. Tests (short injected clocks, fakes with a lifetime of their own), in
+each engine: a turn writing past the turn timeout is not cut; a silent turn is cut at the turn timeout with the same
+error; noise does not extend it (Claude Code: API pings, `keep_alive`, a status, a sub-agent's text, a main-thread block
+stop and an empty text delta; Codex: another turn's and another thread's deltas, rate limits, an `error` announcing a
+retry, a command's output, a native command's item started and completed, an empty delta, a reasoning part announced, an
+unknown method; ACP: usage, mode, command and plan updates, a `tool_call_update`, a repeated `tool_call`, another
+session's text, an empty chunk, an unknown notification); a turn that falls silent is cut the window after its last
+activity; a turn that never stops writing is cut at four turn timeouts; a stop that comes a second after the fake's
+stream ended, while the engine waits in a turn its activity extended, is seen within a second (`claude.rs`, `codex.rs`,
+`acp.rs`). For Claude Code, another session's output neither accepts nor extends a turn, and an extended turn past the
+stall watchdog waits without spinning (CPU time measured). For Codex,
+`a_ready_queue_does_not_keep_a_wait_past_its_deadline` (`client.rs`) checks that unrelated answers already queued do not
+hold `next_message` or a request past its deadline: a defect that existed before this work. A frame read just after its
+deadline passed is not tested: the race cannot be produced without an injected clock. For Claude Code,
+`a_recovery_never_waits_past_the_turn_timeout` checks that a reasoning cut just before the turn timeout, whose aborted
+result comes after it, fails as a cap with no continuation. `the_turn_deadline_is_never_earlier_than_the_turn_timeout_nor_past_its_ceiling`
+(`codeharness-core`) checks the rule itself.
+
 ## Continuing after a turn error the session survives
 
 Finding (Terminal-Bench, 18/11/2026): Claude Code ended a turn with "API Error: Claude's response exceeded the 128000
@@ -80,7 +180,9 @@ output token maximum"; the turn failed and the task with it, although the sessio
 its 14 tests. Since then `Engine::continuable_failure` (`codeharness-core`, default `false`) says that the error `next` just
 returned left a session a new turn goes on from. For terminal API errors, Claude sets it only for a response cut by
 the output limit or an overloaded API (`events::continuable` in `codeharness-engine-claude`). A refusal, a login error,
-and a usage limit stay fatal.
+and a usage limit stay fatal: the turn fails. With `quota.wait` on, a usage limit whose reset time came in a structured
+field may then wait in the open session and send the same request again (`docs/quota-fallback.md`, "Waiting for the
+quota in the session").
 
 In codeharness mode, a main-thread `message_delta` with `stop_reason: max_tokens` before any `text` or `tool_use`
 block normally triggers an interrupt before Claude Code retries from scratch. The direct CLI and the SDK bridge
@@ -128,7 +230,7 @@ thinking text appears in any prompt, and that the cell runs. The test
 `the_reasoning_cut_prompt_contains_no_thinking_across_both_transports` checks the prompts independently of the kernel.
 
 A request that stalls can also continue. In codeharness mode the watchdog measures the absence of foreground progress
-for `ClaudeConfig::stall_timeout` (6 minutes) while codeharness waits for the model. Pings do not reset it, and the hard
+for `ClaudeConfig::stall_timeout` (300 s since 29/11/2026, 6 minutes before) while codeharness waits for the model. Pings do not reset it, and the hard
 turn deadline takes precedence. The engine interrupts the request and waits for the active prompt's terminal result.
 It preserves a natural success or failure, refuses tool and permission requests during cancellation, and reports a
 confirmed abort as continuable (`requête Claude figée`). Stream usage and terminal usage are reconciled before any
@@ -137,7 +239,13 @@ Native mode leaves codeharness's stall watchdog disabled because Claude Code's o
 keeps its own API stream watchdog configuration. Measured on Terminal-Bench (22/11/2026): 27 silences of 7 to 20 minutes across the run
 produced almost nothing (the next request's input grew by 62 to 1,163 tokens), the API stream having stalled
 (anthropics/claude-code#54434); no long silence produced more than 9,400 tokens, so no genuine thinking lasted near
-6 minutes. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`,
+6 minutes. 300 s is pi 1.7.0's idle timeout (`httpIdleTimeoutMs`, `packages/coding-agent/docs/settings.md`): nothing was
+measured between 5 and 6 minutes, and the observations show stalls, not a bound on genuine reasoning. Claude Code runs with
+`--include-partial-messages` in this mode (`ClaudeConfig::agent_command`, `claude-sdk/src/protocol.ts` for the bridge), so
+visible thinking streams `thinking_delta` frames (fake `reasoning_cut_with_marker`); with its text omitted, the fake
+(`reasoning_cut_once`) sends only the block's start and stop, and what a real Claude Code sends in between is not
+recorded. The continuations stay four (`MAX_CONTINUED`), not pi's three retries: one Terminal-Bench turn met five stalled
+streams. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`, `the_stall_watchdog_waits_300_seconds`,
 `a_stalled_request_is_interrupted_through_the_sdk_bridge` (fake Claude Code `FAKE_TURN=stall_once`).
 
 A refusal ends the turn because codeharness turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,
@@ -177,3 +285,34 @@ Tests include `two_reasoning_cuts_fail_after_one_continuation`,
 `the_fourth_resumable_reasoning_cut_interrupts_and_the_limit_survives_the_continuation`,
 `a_reasoning_cut_in_review_resumes_with_a_short_read_only_prompt` and
 `two_reasoning_cuts_end_the_review_after_one_continuation`.
+
+## Closing the SDK bridge (26/11/2026)
+
+`ClaudeProcess` (`stream.rs`) never kills a process group it no longer owns. On Unix the bridge leads its own group,
+and its group id stays its own until its status is collected: both `exit` (which learns how the bridge ended, then
+collects it) and `Drop` watch it without collecting it (`waitid` with `WNOWAIT`) and kill its whole group first, so a
+Claude Code that outlives its bridge (one that ignores SIGTERM) dies with it; once collected (`reaped`), nothing is
+killed any more. `exit` leaves a running bridge whose stream is open untouched (it returns `None` without collecting
+anything). `Drop` sends `shutdown` without blocking (a non-blocking write of one short frame): a bridge that stopped
+reading gets no grace period, it is killed at once; otherwise it gets up to 2 s (`SHUTDOWN_GRACE`). Windows keeps its
+`taskkill /T` of a bridge still running, with two limits: the `shutdown` write there can block on a bridge that
+stopped reading, and a bridge that exits first, outside a kill-on-close Job Object, leaves its tree to itself. Once the bridge has ended, the stderr tail waits up to 200 ms for
+its last lines (`STDERR_SETTLE`), read by another thread. Before, once a session had started, the SDK kept the bridge's
+event loop alive after `session.close()`: the bridge never exited and every task closed 2 s late.
+
+The bridge (`claude-sdk/src/main.ts`) counts every write to stdout and stderr until the stream has taken it, and has
+one way out, `finish`: once, after the replies of the controls it just rejected are written and every write drained
+(at most `FLUSH_MS`, 700 ms, so that `EXIT_GRACE_MS` and it stay within the host's 2 s), with the status set so far:
+1 after a fatal frame, and 1 when output may not have reached the host (a failed write, or writes still pending at
+the deadline), never a clean exit over lost output. It runs as soon as its session's
+stream ends after closing, `EXIT_GRACE_MS` after closing at the latest, and at once without a session or on SIGTERM. A
+shutdown read while `initialize` waits for the tools list starts no Claude Code and still answers that `initialize`.
+A Claude Code that ends on its own, even cleanly, is a fatal error the host sees at once instead of at its turn limit.
+Claude Code's own graceful stop is kept: it protects the transcript a resumed session reads.
+
+Tests: `claude-sdk/tests/lifecycle.test.ts` (through the fake Claude Code: shutdown with a live session and Claude Code
+gone after it, Claude Code ending cleanly during a turn, a shutdown read with the tools list, an `initialize` cut by a
+shutdown, a 4 MiB reply through a plain pipe read a little late (whole, status 0) or too late (status 1), the end of
+input, a refused frame) and `shutdown_tests` in
+`stream.rs` (a child ignoring SIGTERM is gone after `Drop` and after `exit`, a bridge that stopped reading with a full
+stdin is killed at once).

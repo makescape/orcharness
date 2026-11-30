@@ -479,3 +479,317 @@ fn the_agent_runs_under_the_engine_sandbox_and_reaches_codeharness_through_its_f
     assert_eq!(summary.executed, 1);
     assert!(task.worktree.path.join("hello.txt").exists());
 }
+
+/// Stops the turn of `control` after `after`, from another thread, as the host's close does.
+fn stop_after(control: codeharness_core::harness::TurnControl, after: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        control.stop("la session a été fermée");
+    });
+}
+
+/// A stop while the agent sends nothing is seen within a second, not at the turn timeout.
+/// The agent is stopped as a cap; the task reopened runs the next message on a new agent,
+/// as the host's restart does.
+#[test]
+fn a_stop_reaches_a_silent_agent_and_the_next_message_runs_on_a_new_one() {
+    // Never released, and its own lifetime: a stop not seen fails the test at 30 s.
+    let release = std::env::temp_dir().join("codeharness-acp-never-released");
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_TURN", "wait"),
+        ("FAKE_LIFETIME", "30"),
+        ("FAKE_RELEASE", release.to_str().unwrap()),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _cards) = fake.harness(Decision::Allow);
+    let mut task = harness.create_task(&repo, "acp-stop", "HEAD").unwrap();
+    let mut engine = fake.engine(&task.worktree.path);
+    stop_after(task.turn_control(), Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let error = harness
+        .run_turn(&mut task, "Attends", &mut engine)
+        .unwrap_err();
+    assert!(
+        // The stop at 300 ms, seen within `STOP_POLL`, then a cleanup the fake answers.
+        started.elapsed() < Duration::from_millis(300 + 1000 + 1500),
+        "stop seen after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(error, codeharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    // `session/cancel`, then the kill: the agent is not waited for.
+    let exit = engine.exited().unwrap();
+    assert!(exit.cap, "{exit:?}");
+    harness.close_task(task).unwrap();
+
+    for (key, value) in &mut fake.config.env {
+        if key == "FAKE_TURN" {
+            *value = "text".into();
+        }
+    }
+    let mut task = harness.reopen_task("acp-stop").unwrap().task;
+    let mut engine = fake.engine(&task.worktree.path);
+    let summary = harness.run_turn(&mut task, "Réponds", &mut engine).unwrap();
+    assert!(!summary.messages.is_empty());
+}
+
+/// Runs the turn already started until it ends: the step that ended it, the messages said,
+/// and how long after `started` it ended.
+fn until_the_end(
+    engine: &mut AcpEngine,
+    started: std::time::Instant,
+) -> (Result<(), String>, Vec<String>, Duration) {
+    use codeharness_core::engine::EngineStep;
+    let mut said = Vec::new();
+    let end = loop {
+        match engine.next(None) {
+            Ok(EngineStep::Done) => break Ok(()),
+            Ok(EngineStep::Say { text }) => said.push(text),
+            Ok(_) => {}
+            Err(error) => break Err(error.0),
+        }
+    };
+    (end, said, started.elapsed())
+}
+
+/// An agent playing `mode` for `active` seconds, with a 1 s turn timeout and, when `window`,
+/// a 1 s activity window; the agent ends by itself at 30 s, so a turn the engine never cuts
+/// fails the test instead of hanging it.
+fn short_clocks(mode: &str, active: &str, window: bool) -> Option<(Fake, AcpEngine)> {
+    short_clocks_at(mode, active, 1, if window { 1 } else { 0 })
+}
+
+/// As `short_clocks`, with a turn timeout of `timeout` seconds and, unless 0, an activity
+/// window of `window` seconds.
+fn short_clocks_at(
+    mode: &str,
+    active: &str,
+    timeout: u64,
+    window: u64,
+) -> Option<(Fake, AcpEngine)> {
+    let fake = Fake::new(&[
+        ("FAKE_TURN", mode),
+        ("FAKE_FOR", active),
+        ("FAKE_LIFETIME", "30"),
+    ])?;
+    let mut engine = AcpEngine::connect(fake.config.clone(), Duration::from_secs(timeout)).unwrap();
+    if window > 0 {
+        engine.set_activity_window(Duration::from_secs(window));
+    }
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    Some((fake, engine))
+}
+
+const TIMED_OUT: &str = "tour de Agent scripté de plus de 1 s : interrompu";
+
+/// An agent whose model keeps writing past the turn timeout is not cut: its answer arrives.
+#[test]
+fn an_agent_turn_that_keeps_producing_past_the_turn_timeout_is_not_cut() {
+    let Some((fake, mut engine)) = short_clocks("stream", "2.5", false) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris longtemps").unwrap();
+    let (end, said, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(
+        end,
+        Ok(()),
+        "after {elapsed:?}; agent log: {:?}",
+        fake.log()
+    );
+    assert_eq!(
+        said.last().map(String::as_str),
+        Some("Answer after a long stream.")
+    );
+    assert!(elapsed >= Duration::from_millis(2400), "{elapsed:?}");
+    assert!(fake.received("session/cancel").is_empty());
+}
+
+/// An agent that sends nothing is cut at the turn timeout, as before the activity window
+/// existed: the same error, and the agent stopped as a cap.
+#[test]
+fn a_silent_agent_turn_is_cut_at_the_turn_timeout_as_before() {
+    let release = std::env::temp_dir().join("codeharness-acp-never-released");
+    let Some(fake) = Fake::new(&[
+        ("FAKE_TURN", "wait"),
+        ("FAKE_LIFETIME", "30"),
+        ("FAKE_RELEASE", release.to_str().unwrap()),
+    ]) else {
+        return;
+    };
+    let mut engine = AcpEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_activity_window(Duration::from_secs(1));
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    // `wait` sends one thought, then nothing: start the clock after it.
+    let started = std::time::Instant::now();
+    engine.start_turn("Attends").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(end, Err(TIMED_OUT.to_owned()));
+    // The thought at once, then its 1 s window ends with the 1 s turn timeout.
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert!(engine.exited().unwrap().cap);
+}
+
+/// Updates that are not this session's model producing (usage, mode, commands, plan, a tool
+/// call's progress, another session's text, an unknown notification) do not keep a turn
+/// alive: it is cut at the turn timeout while they still come.
+#[test]
+fn agent_updates_that_are_not_the_model_producing_do_not_extend_the_turn() {
+    let Some((_fake, mut engine)) = short_clocks("noise", "4", true) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    engine.start_turn("Attends").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(end, Err(TIMED_OUT.to_owned()));
+    // Counted, the noise would have kept it until 4 s + 1 s.
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert!(engine.exited().unwrap().cap);
+}
+
+/// An agent that wrote past the turn timeout, then fell silent, is cut the activity window
+/// after its last chunk, with the turn timeout's error.
+#[test]
+fn an_agent_turn_that_falls_silent_is_cut_the_activity_window_after_its_last_chunk() {
+    let Some((_fake, mut engine)) = short_clocks("stream_then_silent", "2", true) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris puis tais-toi").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(end, Err(TIMED_OUT.to_owned()));
+    // The last chunk near 2 s, then the 1 s window.
+    assert!(elapsed >= Duration::from_millis(2800), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
+    assert!(engine.exited().unwrap().cap);
+}
+
+/// Stops `control` one second after the fake logged `marker` (the end of its stream), and
+/// returns when it did; a fake that never logs it fails the test at 20 s.
+fn stop_after_marker(
+    log: std::path::PathBuf,
+    marker: &'static str,
+    control: codeharness_core::harness::TurnControl,
+) -> std::thread::JoinHandle<std::time::Instant> {
+    std::thread::spawn(move || {
+        let waited = std::time::Instant::now();
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains(marker)
+        {
+            assert!(waited.elapsed() < Duration::from_secs(20), "no {marker}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        control.stop("la session a été fermée");
+        std::time::Instant::now()
+    })
+}
+
+/// A stop is still seen within `STOP_POLL` in a turn its activity extended: the model writes
+/// past the 2 s turn timeout, falls silent with seconds left on the extended deadline, and the
+/// stop comes a second later, while the engine waits with no frame to wake the harness.
+#[test]
+fn a_stop_is_seen_within_a_second_in_an_agent_turn_its_activity_extends() {
+    let Some((fake, mut engine)) = short_clocks_at("stream_then_silent", "2.5", 2, 5) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _cards) = fake.harness(Decision::Allow);
+    let mut task = harness
+        .create_task(&repo, "acp-active-stop", "HEAD")
+        .unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let stopper = stop_after_marker(
+        fake.config.work_dir.join("fake.log"),
+        "activity_ended",
+        task.turn_control(),
+    );
+    let error = harness
+        .run_turn(&mut task, "Écris puis tais-toi", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(
+        matches!(error, codeharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    // `STOP_POLL`, then the cleanup; the extended deadline was 4 s after the stop.
+    assert!(after < Duration::from_millis(2500), "{after:?}");
+    harness.close_task(task).unwrap();
+}
+
+/// However long the model writes, the turn is cut four turn timeouts after the prompt.
+#[test]
+fn an_agent_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
+    let Some((_fake, mut engine)) = short_clocks("stream", "10", true) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    engine.start_turn("Écris sans fin").unwrap();
+    let (end, _, elapsed) = until_the_end(&mut engine, started);
+    assert_eq!(end, Err(TIMED_OUT.to_owned()));
+    assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
+}
+
+/// The user's Stop (`harness_stop`, a stop of the admitted turn alone) on a silent agent that
+/// took the prompt: cancelled then stopped as a cap, as for any stop, and the same task, never
+/// closed, runs the next message on a new agent, as the host's restart of an engine stopped
+/// as a cap does (`LiveEngine::ready`).
+#[test]
+fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_agent() {
+    let release = std::env::temp_dir().join("codeharness-acp-never-released");
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_TURN", "wait"),
+        ("FAKE_LIFETIME", "30"),
+        ("FAKE_RELEASE", release.to_str().unwrap()),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _cards) = fake.harness(Decision::Allow);
+    let mut task = harness.create_task(&repo, "acp-user-stop", "HEAD").unwrap();
+    let mut engine = fake.engine(&task.worktree.path);
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+        })
+    };
+    let started = std::time::Instant::now();
+    let error = harness
+        .run_turn(&mut task, "Attends", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(300 + 1000 + 1500),
+        "stop seen after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(&error, codeharness_core::HarnessError::Stopped(r) if r == "arrêté par l’utilisateur"),
+        "{error}"
+    );
+    drop(admitted);
+    let exit = engine.exited().unwrap();
+    assert!(exit.cap, "{exit:?}");
+
+    for (key, value) in &mut fake.config.env {
+        if key == "FAKE_TURN" {
+            *value = "text".into();
+        }
+    }
+    let mut engine = fake.engine(&task.worktree.path);
+    let _admitted = control.admit();
+    let summary = harness.run_turn(&mut task, "Réponds", &mut engine).unwrap();
+    assert!(!summary.messages.is_empty());
+    harness.close_task(task).unwrap();
+}

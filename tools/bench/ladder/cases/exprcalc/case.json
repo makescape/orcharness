@@ -1,0 +1,32 @@
+{
+  "title": "L5 · exact expression evaluator",
+  "goal": "Very hard, one long turn: a parser and evaluator with traps on precedence, associativity, exactness, error positions and the order of checks.",
+  "turns": [
+    "Implement evaluate in calc.py following README.md exactly; keep the exception classes as they are. Keep README.md and test_calc.py unchanged. Add thorough tests in test_extra.py, including every example of README.md, and run all tests. Use only the Python standard library. Keep the final answer concise."
+  ],
+  "checks": [
+    {
+      "label": "Visible unit tests pass",
+      "cell": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    },
+    {
+      "label": "Hidden acceptance tests pass",
+      "cell": "import os, sys, unittest, io\nsys.path.insert(0, os.getcwd())\nnamespace = {'__name__': 'acceptance'}\nexec(compile(open('{case}/oracle.py').read(), 'oracle.py', 'exec'), namespace)\nsuite = unittest.defaultTestLoader.loadTestsFromTestCase(namespace['HiddenCalcTest'])\nstream = io.StringIO()\nresult = unittest.TextTestRunner(stream=stream).run(suite)\nprint(stream.getvalue())\nresult.wasSuccessful()"
+    },
+    {
+      "label": "test_calc.py unchanged",
+      "unchanged": "test_calc.py"
+    },
+    {
+      "label": "README.md unchanged",
+      "unchanged": "README.md"
+    },
+    {
+      "label": "Only requested files changed",
+      "onlyChanged": [
+        "calc.py",
+        "test_extra.py"
+      ]
+    }
+  ]
+}

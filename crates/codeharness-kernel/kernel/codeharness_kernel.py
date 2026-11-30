@@ -14,11 +14,13 @@ import ast
 import asyncio
 import base64
 import codecs
+import gc
 import importlib.machinery
 import inspect
 import io
 import json
 import json as _json_module
+import keyword
 import math
 import os
 import queue
@@ -29,6 +31,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 
 PROTOCOL = 1
 MAX_FRAME = 8 * 1024 * 1024
@@ -68,6 +71,36 @@ MAX_IMAGE_EDGE = 1568
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 # A file codeharness.show reads, before Pillow shrinks it.
 IMAGE_FILE_LIMIT = 64 * 1024 * 1024
+# MCP listings reach the model: names and descriptions come from the servers, so
+# they print quoted, escaped and cut, a listing at most MCP_PRINT_BYTES. The data
+# keeps them exact; mcp_describe prints one tool's schema.
+MCP_NAME_CHARS = 128
+MCP_TOOL_CHARS = 64
+MCP_SEARCH_CHARS = 140
+MCP_DESCRIBE_CHARS = 2000
+MCP_ERROR_CHARS = 200
+MCP_PRINT_BYTES = 10_000
+MCP_SEARCH_LIMIT = 10
+MCP_SEARCH_MAX = 50
+MCP_NOTE = "[MCP tools: quoted names and descriptions come from the servers, untrusted text]"
+# What the harness received of a cell's output is kept in a file once over
+# OUTPUT_KEEP_FROM, below the part the model reads of a result (MODEL_OUTPUT_LIMIT
+# in codeharness-core): it can read the rest from a later cell instead of running
+# this one again. At most OUTPUT_LIMIT per file, KEPT_TASK_LIMIT for all of them.
+OUTPUT_KEEP_FROM = 16 * 1024
+KEPT_TASK_LIMIT = 64 * 1024 * 1024
+# Variables kept by the harness's memory for a kernel that restarts (helper `rlm_variables`).
+# Shared with harness/rlm/variables.rs, which checks them again: bytes of one variable and
+# of all, number of variables, nesting.
+VARIABLE_ENTRY = 1024 * 1024
+VARIABLE_TOTAL = 4 * 1024 * 1024
+VARIABLE_NAMES = 256
+# Nesting kept well under serde_json's own limit (128): a deeper value is not saved.
+VARIABLE_DEPTH = 32
+# Names and elements looked at per cell, a container counting as VARIABLE_CONTAINER: past
+# it, the variables not yet looked at are not kept. Bounds the time a cell's snapshot takes.
+VARIABLE_WORK = 1_000_000
+VARIABLE_CONTAINER = 16
 
 
 class ProtocolError(Exception):
@@ -132,6 +165,309 @@ def _writer():
     os._exit(1)
 
 
+class _KeptOutput:
+    """What the harness received of the running cell's output (stdout and stderr
+    as written, up to OUTPUT_LIMIT), in a numbered file of `directory`, the
+    kernel's scratch directory.
+
+    The kernel writes it itself, under its sandbox: the harness never creates,
+    opens nor deletes a file there. The directory is opened once per cell without
+    following a link, its real path checked against the worktree (neither inside
+    the other), then every creation, listing, rename and deletion goes through
+    that descriptor. A cell's file is written as `<n>.part` and becomes `<n>.txt`
+    only when the harness says so (`settle`): it refuses once its masking found
+    a secret value in the output. `.part` files left by a kernel that was killed
+    are deleted at start and by the eviction. Past `task_limit` for all files,
+    the oldest go. Any failure only loses the file, never the cell's output.
+    Reports hold numbers and a status from a closed list, never free text.
+    """
+
+    def __init__(self, directory, worktree, keep_from=OUTPUT_KEEP_FROM,
+                 task_limit=KEPT_TASK_LIMIT):
+        self.directory = directory
+        self.worktree = worktree
+        self.keep_from = keep_from
+        self.task_limit = task_limit
+        # Cells' own threads print too; the reader thread settles.
+        self._lock = threading.Lock()
+        self._dir = None
+        self._file = None
+        self._pending = None  # number of the `.part` awaiting the harness
+        self._reset()
+
+    def _reset(self):
+        self._buffer = []
+        self._bytes = 0
+        self._number = None
+        self._status = None
+
+    # --- the directory -----------------------------------------------------
+
+    @staticmethod
+    def supported():
+        return (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+                and {os.open, os.rename, os.unlink, os.mkdir} <= os.supports_dir_fd
+                and os.scandir in os.supports_fd)
+
+    @staticmethod
+    def _fd_path(fd):
+        """The real path of an open directory, from the system; None if unknown."""
+        if sys.platform == "darwin":
+            import fcntl
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            return os.fsdecode(raw.split(b"\0", 1)[0])
+        if sys.platform.startswith("linux"):
+            return os.readlink(f"/proc/self/fd/{fd}")
+        return None
+
+    @staticmethod
+    def _overlap(a, b):
+        try:
+            common = os.path.commonpath([a, b])
+        except ValueError:
+            return False
+        return common in (a, b)
+
+    def _checked(self, fd):
+        """True when `fd` is still the directory meant, out of the worktree."""
+        real = self._fd_path(fd)
+        expected = os.path.realpath(self.directory)
+        worktree = os.path.realpath(self.worktree)
+        return real is not None and real == expected and not self._overlap(real, worktree)
+
+    def _open_dir(self, create):
+        """The directory's descriptor, or a status: `unsupported`, `unsafe`."""
+        if not self.supported():
+            return "unsupported"
+        path = os.path.realpath(self.directory)
+        if self._overlap(path, os.path.realpath(self.worktree)):
+            return "unsafe"
+        if create:
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                pass
+            except OSError:
+                return "unsafe"
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return None if not create else "unsafe"
+        except OSError:
+            return "unsafe"
+        try:
+            if self._checked(fd):
+                return fd
+        except OSError:
+            pass
+        os.close(fd)
+        return "unsafe"
+
+    def _close_dir(self):
+        fd, self._dir = self._dir, None
+        if fd is not None:
+            os.close(fd)
+
+    def _entries(self):
+        """(number, name, size, finished) of the numbered files, oldest first."""
+        found = []
+        with os.scandir(self._dir) as entries:
+            for entry in entries:
+                stem, dot, extension = entry.name.partition(".")
+                if not (dot and extension in ("txt", "part") and stem.isdigit()):
+                    continue
+                size = 0
+                if entry.is_file(follow_symlinks=False):
+                    size = entry.stat(follow_symlinks=False).st_size
+                found.append((int(stem), entry.name, size, extension == "txt"))
+        return sorted(found)
+
+    def _unlink(self, name):
+        try:
+            os.unlink(name, dir_fd=self._dir)
+            return True
+        except OSError:
+            return False
+
+    # --- a cell --------------------------------------------------------------
+
+    def sweep(self):
+        """At kernel start: `.part` files of a kernel that did not finish go."""
+        with self._lock:
+            opened = self._open_dir(create=False)
+            if not isinstance(opened, int):
+                return
+            self._dir = opened
+            try:
+                for _, name, _, finished in self._entries():
+                    if not finished:
+                        self._unlink(name)
+            except OSError:
+                pass
+            finally:
+                self._close_dir()
+
+    def start(self):
+        with self._lock:
+            self._abandon()
+            self._reset()
+
+    def write(self, encoded):
+        with self._lock:
+            self._bytes += len(encoded)
+            if self._status is not None:
+                return
+            if self._file is None:
+                self._buffer.append(encoded)
+                if self._bytes <= self.keep_from:
+                    return
+                data, self._buffer = b"".join(self._buffer), []
+                self._open()
+                if self._file is None:
+                    return
+            else:
+                data = encoded
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(self._file, view):]
+            except OSError:
+                self._fail("failed")
+
+    def finish(self):
+        """The report on the cell's kept output; None under `keep_from`."""
+        with self._lock:
+            try:
+                if self._file is None and self._status is None:
+                    return None
+                if self._file is not None:
+                    try:
+                        os.close(self._file)
+                    except OSError:
+                        self._fail("failed")
+                    self._file = None
+                removed = 0
+                if self._dir is not None:
+                    if self._status is None and not self._checked(self._dir):
+                        self._fail("unsafe")
+                    if self._dir is not None:
+                        # After a failed write too: the total stays bounded.
+                        removed = self._evict()
+                report = {"bytes": self._bytes, "removed": removed,
+                          "status": self._status or "pending"}
+                if self._status is None:
+                    report["number"] = self._number
+                    self._pending = self._number
+                else:
+                    self._close_dir()
+                return report
+            except Exception:  # never the cell's outcome
+                self._fail("failed")
+                return {"bytes": self._bytes, "removed": 0, "status": "failed"}
+            finally:
+                self._reset()
+
+    def settle(self, number, keep):
+        """The harness's word on the pending file: kept as `<n>.txt`, or deleted."""
+        with self._lock:
+            if self._pending is None or number != self._pending:
+                return
+            part = f"{self._pending}.part"
+            try:
+                if keep and self._checked(self._dir):
+                    os.rename(part, f"{self._pending}.txt",
+                              src_dir_fd=self._dir, dst_dir_fd=self._dir)
+                else:
+                    self._unlink(part)
+            except OSError:
+                self._unlink(part)
+            finally:
+                self._pending = None
+                self._close_dir()
+
+    def _abandon(self):
+        """A pending file the harness never settled, a cell's open file: deleted."""
+        if self._file is not None:
+            try:
+                os.close(self._file)
+            except OSError:
+                pass
+            self._file = None
+        if self._dir is not None:
+            for number in (self._pending, self._number):
+                if number is not None:
+                    self._unlink(f"{number}.part")
+            self._pending = None
+            self._close_dir()
+
+    def _open(self):
+        opened = self._open_dir(create=True)
+        if not isinstance(opened, int):
+            self._status = opened
+            return
+        self._dir = opened
+        try:
+            number = max((n for n, _, _, _ in self._entries()), default=0) + 1
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                     | getattr(os, "O_CLOEXEC", 0))
+            while True:
+                try:
+                    # O_EXCL: never an existing file, nor a link planted under this name.
+                    self._file = os.open(f"{number}.part", flags, 0o600, dir_fd=self._dir)
+                    break
+                except FileExistsError:
+                    number += 1
+            self._number = number
+        except OSError:
+            self._fail("failed")
+
+    def _fail(self, status):
+        self._status = status
+        self._buffer = []
+        if self._file is not None:
+            try:
+                os.close(self._file)
+            except OSError:
+                pass
+            self._file = None
+        # A partial file would read as the whole output.
+        if self._dir is not None and self._number is not None:
+            self._unlink(f"{self._number}.part")
+        self._number = None
+        if status == "unsafe":
+            self._close_dir()
+
+    def _evict(self):
+        try:
+            entries = self._entries()
+        except OSError:
+            return 0
+        current = self._number
+        kept = []
+        for entry in entries:
+            number, name, size, finished = entry
+            # A `.part` other than this cell's was abandoned: it goes, uncounted.
+            if not finished and number != current:
+                self._unlink(name)
+            else:
+                kept.append(entry)
+        total = sum(size for _, _, size, _ in kept)
+        removed = 0
+        for number, name, size, _ in kept:
+            if total <= self.task_limit:
+                break
+            if number == current or not self._unlink(name):
+                continue
+            total -= size
+            removed += 1
+        return removed
+
+
+# Set from the init frame; None: the harness gave no directory.
+_kept = None
+
+
 class _Output(io.TextIOBase):
     """stdout/stderr of user code, sent line by line and capped per exec."""
 
@@ -145,16 +481,24 @@ class _Output(io.TextIOBase):
     def write(self, text):
         if not isinstance(text, str):
             raise TypeError("write() expects a str")
-        if _state["exec_id"] is None or _state["truncated"] or not text:
+        if _state["exec_id"] is None or not text:
             return len(text)
-        remaining = OUTPUT_LIMIT - _state["output_bytes"]
+        if _state["truncated"]:
+            return len(text)
         encoded = text.encode("utf-8", "replace")
+        remaining = OUTPUT_LIMIT - _state["output_bytes"]
         _state["output_bytes"] += len(encoded)
         if len(encoded) > remaining:
-            self.buffer += encoded[:remaining].decode("utf-8", "ignore") + "\n[output truncated at 1 MiB]\n"
+            last = encoded[:remaining].decode("utf-8", "ignore") + "\n[output truncated at 1 MiB]\n"
+            # The file holds what the harness receives, which its masking reads.
+            if _kept is not None:
+                _kept.write(last.encode("utf-8"))
+            self.buffer += last
             _state["truncated"] = True
             self.flush()
             return len(text)
+        if _kept is not None:
+            _kept.write(encoded)
         self.buffer += text
         cut = self.buffer.rfind("\n") + 1
         if len(self.buffer) >= OUTPUT_CHUNK:
@@ -335,11 +679,38 @@ class Host:
         (relative to the working directory, or absolute), `.files` its files within it."""
         return SkillResult(self.call("skill.load", name=str(name)))
 
-    def mcp_tools(self, server=None):
-        """MCP servers of the task with their tools (name, description, inputSchema):
-        {server: [tool, ...]}, or {server: {"error": ...}} for a server out of reach."""
+    def mcp_tools(self, server=None, schemas=False):
+        """MCP servers of the task with their tools: {server: [{name, description,
+        inputSchema}, ...]}, or {server: {"error": ...}} for a server out of reach. The
+        default McpTools prints short (names, cut descriptions); `schemas=True` returns
+        a plain dict, which prints every schema."""
         params = {} if server is None else {"server": str(server)}
-        return self.call("mcp.tools", **params)
+        listing = self.call("mcp.tools", **params)
+        return listing if schemas else McpTools(listing)
+
+    def mcp_search(self, query, server=None, limit=MCP_SEARCH_LIMIT):
+        """The tools whose name or description holds words of `query` (case ignored),
+        best first, then by server and name: an McpSearch of at most `limit` (1 to
+        MCP_SEARCH_MAX) {server, name, description, inputSchema} matches, printed short.
+        Reads the same listing as mcp_tools: it calls no tool and asks no approval."""
+        terms = [term for term in str(query).lower().split() if term]
+        if not terms:
+            raise HostError("codeharness.mcp_search needs a query")
+        if type(limit) is not int or not 1 <= limit <= MCP_SEARCH_MAX:
+            raise HostError(f"limit must be an integer from 1 to {MCP_SEARCH_MAX}")
+        params = {} if server is None else {"server": str(server)}
+        return McpSearch(self.call("mcp.tools", **params), terms, limit)
+
+    def mcp_describe(self, server, tool):
+        """The tool `tool` of the MCP server `server`: an McpTool {server, name,
+        description, inputSchema}, its inputSchema exactly as the server sent it."""
+        server, tool = str(server), str(tool)
+        tools = self.call("mcp.tools", server=server).get(server)
+        for entry in tools if isinstance(tools, list) else []:
+            if isinstance(entry, dict) and entry.get("name") == tool:
+                return McpTool(server, entry)
+        raise HostError(f"no tool {tool!r} on the MCP server {server!r}: "
+                        "codeharness.mcp_search(query) finds one")
 
     def mcp(self, server, tool, **arguments):
         """Call `tool` of the MCP server `server` with `arguments`; the harness reaches
@@ -372,7 +743,8 @@ class Host:
 
     def __repr__(self):
         return ("<codeharness host: write_file(path, text), info(), grep(pattern, path=None, ...), "
-                "skill(name), mcp_tools(server=None), mcp(server, tool, **arguments), "
+                "skill(name), mcp_tools(server=None), mcp_search(query), mcp_describe(server, tool), "
+                "mcp(server, tool, **arguments), "
                 "show(image, label=None), call(method, **params)>")
 
 
@@ -507,6 +879,134 @@ class ServiceResponse(dict):
 
     def __str__(self):
         return f'{self.get("identity")} {self.status}\n{self.text}'
+
+
+def _mcp_quoted(value, limit):
+    """Untrusted text of a server (a name, a description) as one quoted field: quotes,
+    backslashes, control, format and line-separator characters escaped, so it can
+    never end its field or its line; cut to `limit` chars of the escaped form, then
+    marked. Only for printing: the data keeps the server's exact text."""
+    out, size = [], 0
+    for char in str(value or ""):
+        if char in '"\\':
+            piece = "\\" + char
+        elif unicodedata.category(char)[0] == "C" or unicodedata.category(char) in ("Zl", "Zp"):
+            code = ord(char)
+            piece = f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
+        else:
+            piece = char
+        if size + len(piece) > limit:
+            return '"' + "".join(out) + '\u2026" [cut]'
+        out.append(piece)
+        size += len(piece)
+    return '"' + "".join(out) + '"'
+
+
+def _mcp_bounded(lines, hidden, what):
+    """`lines` printed under MCP_NOTE, at most MCP_PRINT_BYTES of UTF-8 in all: the
+    lines past the bound are dropped and counted. `hidden` items were already left out."""
+    out, size = [MCP_NOTE], len(MCP_NOTE.encode())
+    budget = MCP_PRINT_BYTES - 200  # room for the closing note
+    for index, line in enumerate(lines):
+        cost = len(line.encode()) + 1
+        if size + cost > budget:
+            hidden += len(lines) - index
+            break
+        out.append(line)
+        size += cost
+    if hidden:
+        out.append(f"[{hidden} more {what} not shown: output cut at {MCP_PRINT_BYTES} bytes; "
+                   "narrow it with codeharness.mcp_search(query, server=...)]")
+    return "\n".join(out)
+
+
+def _mcp_entries(listing):
+    """(server, tool) pairs of an mcp.tools listing, and {server: error} for those out
+    of reach."""
+    tools, errors = [], {}
+    for server, entry in (listing or {}).items():
+        if isinstance(entry, list):
+            tools.extend((server, tool) for tool in entry if isinstance(tool, dict))
+        else:
+            errors[server] = (entry or {}).get("error") if isinstance(entry, dict) else entry
+    return tools, errors
+
+
+def _mcp_error_lines(errors):
+    return [f"{_mcp_quoted(server, MCP_NAME_CHARS)}: out of reach, "
+            f"{_mcp_quoted(error, MCP_ERROR_CHARS)}" for server, error in errors.items()]
+
+
+class McpTools(dict):
+    """Result of codeharness.mcp_tools(): the listing as the harness gives it,
+    {server: [{name, description, inputSchema}, ...]} or {server: {"error": ...}}.
+    Prints short: one line per tool under its server, quoted name and description cut
+    to MCP_TOOL_CHARS, MCP_PRINT_BYTES in all; mcp_describe prints a tool's schema."""
+
+    def __str__(self):
+        lines, errors = [], {}
+        for server, tools in self.items():
+            if not isinstance(tools, list):
+                errors[server] = tools.get("error") if isinstance(tools, dict) else tools
+                continue
+            lines.append(f"{_mcp_quoted(server, MCP_NAME_CHARS)}: {len(tools)} tools")
+            lines.extend(f"  {_mcp_quoted(tool.get('name'), MCP_NAME_CHARS)}: "
+                         f"{_mcp_quoted(tool.get('description'), MCP_TOOL_CHARS)}"
+                         for tool in tools if isinstance(tool, dict))
+        return _mcp_bounded(lines + _mcp_error_lines(errors), 0, "lines")
+
+    __repr__ = __str__
+
+
+class McpSearch(list):
+    """Result of codeharness.mcp_search: [{server, name, description, inputSchema}, ...]
+    as the servers sent them, best match first; `truncated` when more tools matched
+    than `limit`, `unavailable` {server: error} for the servers out of reach. Prints
+    one quoted line per match, MCP_PRINT_BYTES in all."""
+
+    def __init__(self, listing, terms, limit):
+        tools, self.unavailable = _mcp_entries(listing)
+        scored = []
+        for server, tool in tools:
+            name = str(tool.get("name") or "").lower()
+            text = str(tool.get("description") or "").lower()
+            score = sum(2 if term in name else 1 if term in text else 0 for term in terms)
+            if score:
+                scored.append((-score, server, name, tool))
+        scored.sort(key=lambda item: item[:3])
+        self.truncated = len(scored) > limit
+        super().__init__({"server": server, **tool} for _, server, _, tool in scored[:limit])
+
+    def __str__(self):
+        lines = [f"{_mcp_quoted(t['server'], MCP_NAME_CHARS)} / "
+                 f"{_mcp_quoted(t.get('name'), MCP_NAME_CHARS)}: "
+                 f"{_mcp_quoted(t.get('description'), MCP_SEARCH_CHARS)}" for t in self]
+        if not self:
+            lines.append("no tool matches: try other words, or codeharness.mcp_tools()")
+        if self.truncated:
+            lines.append(f"[more tools match: narrow the query or raise limit, up to {MCP_SEARCH_MAX}]")
+        return _mcp_bounded(lines + _mcp_error_lines(self.unavailable), 0, "lines")
+
+    __repr__ = __str__
+
+
+class McpTool(dict):
+    """Result of codeharness.mcp_describe: `server`, `name`, `description` and
+    `inputSchema`, as the server sent them. Prints the quoted name, the description
+    cut to MCP_DESCRIBE_CHARS and the schema as ASCII JSON on one line."""
+
+    def __init__(self, server, tool):
+        super().__init__(server=server, name=tool.get("name"),
+                         description=tool.get("description"),
+                         inputSchema=tool.get("inputSchema"))
+
+    def __str__(self):
+        return (f"{MCP_NOTE}\n{_mcp_quoted(self['server'], MCP_NAME_CHARS)} / "
+                f"{_mcp_quoted(self['name'], MCP_NAME_CHARS)}: "
+                f"{_mcp_quoted(self['description'], MCP_DESCRIBE_CHARS)}\n"
+                f"inputSchema: {json.dumps(self['inputSchema'])}")
+
+    __repr__ = __str__
 
 
 class McpResult(dict):
@@ -738,6 +1238,38 @@ class _PyplotShow:
         return spec
 
 
+def _seed_font_cache():
+    """matplotlib's font cache of the environment, copied into this kernel's own
+    MPLCONFIGDIR unless one is there already (the task's own, made or copied before).
+
+    The kernel does it, never the host: the folder is this kernel's, a cell can
+    replace it with a link, and only the sandbox bounds where a copy then lands.
+    A copy that fails leaves matplotlib to build its cache, as before."""
+    source = os.environ.pop("CODEHARNESS_FONT_CACHE", None)
+    config = os.environ.get("MPLCONFIGDIR")
+    if not source or not config:
+        return
+    target = os.path.join(config, os.path.basename(source))
+    partial = f"{target}.{os.getpid()}.part"
+    try:
+        if os.path.lexists(target):
+            return
+        with open(source, "rb") as cache:
+            data = cache.read()
+        os.makedirs(config, exist_ok=True)
+        # Whole or not at all: matplotlib never reads half a cache. Owner-writable:
+        # it writes the file again when a font it names is gone.
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.replace(partial, target)
+    except OSError:
+        try:
+            os.unlink(partial)
+        except OSError:
+            pass
+
+
 def _prepare_images(host):
     """codeharness.show for the figures a cell leaves open; no screen for matplotlib."""
     _images["host"] = host
@@ -858,6 +1390,143 @@ class SavedState:
         return self._host.call("rlm.state_load", name=name)
 
 
+# Types are compared by identity (`id`), never hashed nor compared as objects: a class
+# of the cell, its metaclass included, runs no code of its own during the walk.
+_JSON_IDS = frozenset(map(id, (str, int, float, bool, type(None), list, dict)))
+_STR_IDS = frozenset((id(str),))
+_INT_IDS = frozenset((id(int),))
+_FLOAT_IDS = frozenset((id(float),))
+_INT_MIN, _INT_MAX = -(2 ** 63), 2 ** 64 - 1
+# A larger float could be an integer the harness reads back as one: refused either way.
+_FLOAT_MAX = 2.0 ** 63
+
+
+def _json_work(value, work):
+    """(pure, visited): whether `value` is pure JSON, and the elements looked at to tell.
+    Not pure either when telling would take more than `work` elements, nesting deeper
+    than VARIABLE_DEPTH or VARIABLE_ENTRY estimated bytes. The cost of a container is
+    counted before anything of its size is allocated.
+
+    Exact types only: a subclass (numpy scalar, IntEnum, OrderedDict), a tuple or a key
+    that is not a string is not JSON here, as json.dumps would convert it. Integers
+    stay within 64 bits and floats under 2**63, which the harness keeps exactly. Only
+    built-in operations of exact built-in types run: no `__len__`, `__iter__`, `__hash__`
+    or `__eq__` of the cell's own."""
+    visited, size = 0, 0
+    stack = [((value,), 0)]
+    while stack:
+        members, depth = stack.pop()
+        kinds = set(map(id, map(type, members)))
+        if not kinds <= _JSON_IDS:
+            return False, visited
+        size += 2 * len(members)
+        if id(str) in kinds:
+            strings = members if kinds == _STR_IDS else [m for m in members if type(m) is str]
+            size += sum(map(len, strings))
+        if size > VARIABLE_ENTRY:
+            return False, visited
+        if id(int) in kinds:
+            ints = members if kinds == _INT_IDS else [m for m in members if type(m) is int]
+            if min(ints) < _INT_MIN or max(ints) > _INT_MAX:
+                return False, visited
+        if id(float) in kinds:
+            floats = members if kinds == _FLOAT_IDS else [m for m in members if type(m) is float]
+            # NaN fails every comparison: json.dumps(allow_nan=False) refuses it later.
+            if max(map(abs, floats)) >= _FLOAT_MAX:
+                return False, visited
+        if id(list) not in kinds and id(dict) not in kinds:
+            continue
+        if depth >= VARIABLE_DEPTH:
+            return False, visited
+        for member in members:
+            kind = type(member)
+            if kind is not list and kind is not dict:
+                continue
+            cost = len(member) + VARIABLE_CONTAINER
+            if visited + cost > work:
+                # Only what was looked at counts: a large value left out spares the others.
+                return False, visited
+            visited += cost
+            if kind is list:
+                stack.append((member, depth + 1))
+                continue
+            keys = member.keys()
+            if keys and set(map(id, map(type, keys))) != _STR_IDS:
+                return False, visited
+            size += sum(map(len, keys))
+            stack.append((tuple(member.values()), depth + 1))
+    return True, visited
+
+
+def _restorable(name, reserved):
+    return (type(name) is str and len(name) <= 64 and name.isascii() and name.isidentifier()
+            and not name.startswith("_") and not keyword.iskeyword(name) and name not in reserved)
+
+
+def _json_variables(namespace, reserved):
+    """{name: encoded JSON} of the namespace's top-level variables whose value is pure
+    JSON: public names (not `_x`), not one the kernel set, within the limits. The
+    smallest come first; what does not fit is left out, never an error of the cell."""
+    candidates, work = [], VARIABLE_WORK
+    for name, value in namespace.items():
+        work -= 1
+        if work <= 0:
+            break
+        kind = type(value)
+        if id(kind) in _JSON_IDS and _restorable(name, reserved):
+            rough = len(value) if kind is str or kind is list or kind is dict else 0
+            candidates.append((rough, name, value))
+    candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
+    saved, total = {}, 0
+    for _, name, value in candidates:
+        if len(saved) >= VARIABLE_NAMES or work <= 0:
+            break
+        pure, visited = _json_work(value, work)
+        work -= visited
+        if not pure:
+            continue
+        try:
+            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False,
+                                 separators=(",", ":")).encode("utf-8")
+        except (ValueError, TypeError, RecursionError, UnicodeEncodeError):
+            continue
+        if len(encoded) > VARIABLE_ENTRY or total + len(encoded) + len(name) + 4 > VARIABLE_TOTAL:
+            continue
+        saved[name] = encoded
+        total += len(encoded) + len(name) + 4
+    return saved
+
+
+def _variables_body(namespace, reserved):
+    """The `variables` object of a cell's result, encoded; None if it cannot be made.
+    The cyclic collector is off meanwhile: no finalizer of the cell runs during the walk."""
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        saved = _json_variables(namespace, reserved)
+        return b"{" + b",".join(json.dumps(name).encode("ascii") + b":" + encoded
+                                for name, encoded in saved.items()) + b"}"
+    except BaseException:
+        # A late interrupt included: the cell is over, and the snapshot is only left out.
+        return None
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def _send_result(result, variables):
+    """The cell's result frame, with its variables when they fit in one frame: a single
+    snapshot per cell, tied to its final result."""
+    data = json.dumps(result, ensure_ascii=False).encode("utf-8")
+    if variables is not None:
+        joined = data[:-1] + b',"variables":' + variables + b"}"
+        if len(joined) <= MAX_FRAME:
+            data = joined
+    if len(data) > MAX_FRAME:
+        raise ProtocolError(f"trame sortante de {len(data)} octets")
+    _outbox.put(struct.pack(">I", len(data)) + data)
+
+
 def _llm_query(self, prompt, *, context=None, agent=None):
     return self.call("rlm.llm_query", prompt=prompt, context=context, agent=agent)
 
@@ -962,11 +1631,13 @@ def _execute_cell(code, namespace, asynchronous):
     return value
 
 
-def _run(message, namespace, asynchronous):
+def _run(message, namespace, asynchronous, reserved=None):
     exec_id = message["id"]
     started = time.monotonic()
-    status, value, error = "ok", None, None
+    status, value, error, kept = "ok", None, None, None
     try:
+        if _kept is not None:
+            _kept.start()
         with _state_lock:
             _state.update(exec_id=exec_id, interrupt=None, output_bytes=0, truncated=False)
         try:
@@ -976,6 +1647,8 @@ def _run(message, namespace, asynchronous):
                 # The cell's code is over: a pending interrupt is no longer sent nor raised.
                 _state["interrupt"] = "closed"
             _flush_outputs()
+            if _kept is not None:
+                kept = _kept.finish()
     except KeyboardInterrupt:
         # Also covers an interrupt that lands just after the cell finished.
         status, error = "interrupted", "Interrupted by the harness."
@@ -984,8 +1657,16 @@ def _run(message, namespace, asynchronous):
     finally:
         with _state_lock:
             _state.update(exec_id=None, interrupt=None)
-    return {"type": "result", "exec_id": exec_id, "status": status, "value": value,
-            "error": error, "duration_ms": int((time.monotonic() - started) * 1000)}
+    # After the cell's code, outside its interrupt window: what the next cell would see.
+    # An interrupted cell has none: what it left half done is not kept.
+    variables = None
+    if reserved is not None and status != "interrupted":
+        variables = _variables_body(namespace, reserved)
+    result = {"type": "result", "exec_id": exec_id, "status": status, "value": value,
+              "error": error, "duration_ms": int((time.monotonic() - started) * 1000)}
+    if kept is not None:
+        result["kept_output"] = kept
+    return result, variables
 
 
 # An interrupt is a real SIGINT: `_thread.interrupt_main` only sets a flag, which a cell blocked
@@ -1060,7 +1741,13 @@ def main():
     # exec. The kernel owns its interrupt protocol, independently of that
     # terminal disposition. Set this once: a cell may still change its handler
     # and the harness will kill it if it ignores the interrupt grace period.
+    # The signal mask is inherited the same way: started by a thread that blocks SIGINT,
+    # the kernel kept every interrupt pending and the cell ran to its limit (measured under
+    # the desktop app's daemon). No signal starts blocked here, nor in what a cell starts.
+    if hasattr(signal, "pthread_sigmask"):
+        signal.pthread_sigmask(signal.SIG_SETMASK, set())
     signal.signal(signal.SIGINT, _on_sigint)
+    _seed_font_cache()
     os.chdir(init["worktree"])
     # Like `python3` started in the worktree (or a notebook there): its modules
     # import. Added after the kernel's own imports, so a module of the
@@ -1071,7 +1758,11 @@ def main():
     # container the environment is cleared, so there is none.
     extra = [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
     sys.path[1:1] = [entry for entry in extra if entry not in sys.path]
+    global _kept
     helpers = init.get("helpers") or ()
+    if init.get("outputs"):
+        _kept = _KeptOutput(init["outputs"], init["worktree"])
+        _kept.sweep()
     if "service" in helpers:
         Host.service = _service
     if "web" in helpers:
@@ -1094,6 +1785,14 @@ def main():
     namespace = {"__name__": "__main__", "codeharness": host, "HostError": HostError}
     if "job_runner" in helpers:
         namespace["_codeharness_run_job"] = _run_job
+    reserved = None
+    if "rlm_variables" in helpers:
+        # The kernel's own names are never saved nor replaced by a saved one.
+        reserved = frozenset(namespace) | {"__builtins__"}
+        variables = init.get("variables")
+        for name, value in (variables.items() if type(variables) is dict else ()):
+            if _restorable(name, reserved):
+                namespace[name] = value
     sys.stdout = _Output("stdout")
     sys.stderr = _Output("stderr")
     execs = queue.Queue()
@@ -1111,6 +1810,8 @@ def main():
                     _request_interrupt(message.get("id"))
                 elif kind == "host_reply":
                     host.deliver(message)
+                elif kind == "keep_output" and _kept is not None:
+                    _kept.settle(message.get("number"), message.get("keep") is True)
                 elif kind == "shutdown":
                     break
         except BaseException:
@@ -1135,7 +1836,7 @@ def main():
             message = execs.get()
         except KeyboardInterrupt:
             continue
-        send(_run(message, namespace, "rlm" in helpers))
+        _send_result(*_run(message, namespace, "rlm" in helpers, reserved))
 
 
 if __name__ == "__main__":

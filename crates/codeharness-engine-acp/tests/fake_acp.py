@@ -11,10 +11,23 @@ FAKE_TURN=client         an edit and a command of its own, through fs/* and term
 FAKE_TURN=own            a tool of its own that edits without codeharness
 FAKE_TURN=fetch          asks permission to fetch a page
 FAKE_TURN=text           a reply only
-FAKE_TURN=wait           a reply once the file FAKE_RELEASE exists
+FAKE_TURN=wait           a reply once the file FAKE_RELEASE (default `<FAKE_LOG>.release`) exists,
+                         or « Pas libéré. » after FAKE_WAIT_MAX seconds (default 30)
 FAKE_TURN=hold           one run_code that writes its kernel's pid to kernel.pid, then sleeps
 FAKE_TURN=code           one run_code of the cell in the file FAKE_CODE, its output as the reply
 FAKE_TURN=crash          the first time, dies mid-turn (code 3, a secret on stderr); then a reply
+FAKE_TURN=quota          when the file FAKE_QUOTA exists (default `exhausted` in the agent's folder),
+                         one run_code that writes partial.txt, then the file is removed and
+                         `session/prompt` fails with a weekly limit: the account used up once;
+                         otherwise one run_code that copies partial.txt to done.txt, a reply
+FAKE_TURN=stream         a text chunk every 0.1 s for FAKE_FOR seconds (default 2.5), then a reply
+FAKE_TURN=stream_then_silent  as stream, then nothing more (until cancelled)
+FAKE_TURN=noise          for FAKE_FOR seconds, every 0.05 s, updates that are not this session's model
+                         producing (usage, mode, commands, plan, a tool call's progress, another
+                         session's text, an empty text chunk, a repeated tool call, an unknown
+                         notification), then nothing more
+FAKE_NEW=silent         `session/new` is never answered
+FAKE_LIFETIME           seconds after which the agent exits by itself, whatever the client waits for
 FAKE_PID                a file the agent writes its pid to when it starts
 FAKE_BROKEN             a file which, when it exists, makes the agent die at `initialize` (code 4)
 """
@@ -150,9 +163,39 @@ def turn(rid, params):
     elif kind == "wait":
         update(session, {"sessionUpdate": "agent_thought_chunk",
                          "content": {"type": "text", "text": "J’attends."}})
-        while not os.path.exists(os.environ["FAKE_RELEASE"]):
+        release = os.environ.get("FAKE_RELEASE", LOG + ".release")
+        # A finite wait of its own: a client that never sees its stop fails, it does not hang.
+        until = time.monotonic() + float(os.environ.get("FAKE_WAIT_MAX", "30"))
+        while not os.path.exists(release) and time.monotonic() < until:
             time.sleep(0.05)
-        text(session, "Libéré.")
+        text(session, "Libéré." if os.path.exists(release) else "Pas libéré.")
+    elif kind in ("stream", "stream_then_silent", "noise"):
+        # A finite time of its own, whatever the client does.
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
+        if kind == "noise":
+            while time.monotonic() < until and not state.get("cancelled"):
+                update(session, {"sessionUpdate": "usage_update", "used": 10, "size": 200000})
+                update(session, {"sessionUpdate": "current_mode_update", "currentModeId": "build"})
+                update(session, {"sessionUpdate": "available_commands_update", "availableCommands": []})
+                update(session, {"sessionUpdate": "plan", "entries": []})
+                update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "n1",
+                                 "status": "in_progress"})
+                text("S0", "another session")
+                text(session, "")
+                update(session, {"sessionUpdate": "tool_call", "toolCallId": "n1", "title": "noise",
+                                 "kind": "other", "status": "pending"})
+                send({"jsonrpc": "2.0", "method": "made/up", "params": {"sessionId": session}})
+                time.sleep(0.05)
+            log({"noise_ended": True})
+            return
+        while time.monotonic() < until and not state.get("cancelled"):
+            text(session, ".")
+            time.sleep(0.1)
+        log({"activity_ended": True})
+        if kind == "stream_then_silent" or state.get("cancelled"):
+            return
+        update(session, {"sessionUpdate": "agent_message_chunk", "messageId": "m2",
+                         "content": {"type": "text", "text": "Answer after a long stream."}})
     elif kind == "hold":
         call = {"toolCallId": "h1", "title": "run_code", "kind": "other", "status": "pending"}
         update(session, dict(call, sessionUpdate="tool_call"))
@@ -168,6 +211,23 @@ def turn(rid, params):
         result = state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"})
         text(session, " ".join(part.get("text", "") for part in result["result"]["content"]))
+    elif kind == "quota":
+        marker = os.environ.get("FAKE_QUOTA") or os.path.join(os.getcwd(), "exhausted")
+        call = {"toolCallId": "q1", "title": "run_code", "kind": "other", "status": "pending"}
+        update(session, dict(call, sessionUpdate="tool_call"))
+        if os.path.exists(marker):
+            code = "codeharness.write_file('partial.txt', 'moitié\\n')\nprint('écrit')"
+            state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
+            update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "q1", "status": "completed"})
+            os.remove(marker)
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603,
+                  "message": "You've hit your weekly limit · resets Nov 30, 4am"}})
+            return
+        code = ("text = open('partial.txt').read()\n"
+                "codeharness.write_file('done.txt', text + 'fin\\n')\nprint(text.strip())")
+        result = state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "q1", "status": "completed"})
+        text(session, "Repris : " + result["result"]["content"][0]["text"].split("\n")[0])
     elif kind == "crash" and not os.path.exists(LOG + ".crashed"):
         open(LOG + ".crashed", "w").close()
         text(session, "Je commence…")
@@ -222,6 +282,10 @@ def handle(message):
             "protocolVersion": 1, "agentCapabilities": capabilities, "authMethods": [],
             "agentInfo": {"name": os.environ.get("FAKE_NAME", "fake-acp"),
                           "version": os.environ.get("FAKE_VERSION", "1.0.0")}}})
+    elif method == "session/cancel":
+        state["cancelled"] = True
+    elif method == "session/new" and os.environ.get("FAKE_NEW") == "silent":
+        log({"session_new_unanswered": rid})
     elif method == "session/new":
         state["cwd"] = params["cwd"]
         servers = params.get("mcpServers", [])
@@ -248,6 +312,8 @@ def handle(message):
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": method}})
 
 
+if os.environ.get("FAKE_LIFETIME"):
+    threading.Timer(float(os.environ["FAKE_LIFETIME"]), lambda: os._exit(7)).start()
 for line in sys.stdin:
     if line.strip():
         handle(json.loads(line))

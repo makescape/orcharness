@@ -1,6 +1,7 @@
 //! Durable coordinator/worker mail. Only the recipient's journal owns delivery state.
 use super::{Harness, HarnessError, Task};
 use crate::flags::Flag;
+use crate::secret_values::SecretValues;
 use crate::taint::TaintSource;
 use codeharness_store::journal::Event;
 use serde::{Deserialize, Serialize};
@@ -156,8 +157,10 @@ impl Harness {
         if !valid(key_digest) || !valid(request_digest) {
             return Err(HarnessError::Mail("empreinte de demande invalide".into()));
         }
+        // Images first, as in `record`: see there.
+        codeharness_store::redact::strip_images(&mut request);
         if let Some(values) = self.secret_values(task) {
-            values.mask_value(&mut request);
+            values.sanitize_value(&mut request);
         }
         let (event, created) =
             self.journal
@@ -379,15 +382,23 @@ impl Harness {
                 text.push('\n');
                 text.push_str(report);
             }
-            if let Some(values) = self.secret_values(worker) {
-                if let Some((masked, hits)) = values.mask(&text) {
-                    text = masked;
-                    sources.extend(
-                        hits.iter()
-                            .map(|hit| TaintSource::masked("mail", None, hit)),
-                    );
-                }
-            }
+            // The coordinator's values too, found in the same text: `record` masks
+            // them again in its journal, after the worker's mask could have cut them.
+            let registries: Vec<_> = [self.secret_values(worker), self.secret_values(&coordinator)]
+                .into_iter()
+                .flatten()
+                .collect();
+            let registries: Vec<&SecretValues> = registries.iter().map(|v| v.as_ref()).collect();
+            // With the redaction too: what the journal would have redacted of the
+            // stored copy, which delivery reads.
+            let sanitized = crate::secret_values::sanitize_all(&registries, &text);
+            text = sanitized.text;
+            sources.extend(
+                sanitized
+                    .hits
+                    .iter()
+                    .map(|hit| TaintSource::masked("mail", None, hit)),
+            );
             self.accept_mail(Message {
                 id: format!("f-{worker}-{turn}"),
                 from: worker.into(),

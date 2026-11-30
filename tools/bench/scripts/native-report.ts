@@ -67,7 +67,9 @@ export function report(c: Campaign) {
     const meets = !c.pilot && runs.every(r => r.passed) && !regression && nativeCost > 0 && sum(runs, 'costUsd') <= nativeCost * 0.8
     out.push(`- ${arm.id} : objectif « tous les cas réussis, aucune régression par cas, au moins 20 % moins cher » **${meets ? 'atteint sur ce corpus' : 'non démontré'}**.`)
   }
-  out.push('', 'Une réussite égale à moindre coût ne démontre pas une meilleure qualité de code. Trois répétitions et des tâches internes courtes ne prouvent pas une supériorité générale. Les deux configurations SDK restent publiées ; aucun échec ni coût de revue n’est écarté.', '')
+  const sdkArms = c.protocol.arms.filter(a => a.id !== 'native').length
+  const kept = sdkArms === 1 ? 'La configuration SDK reste publiée' : `Les ${sdkArms} configurations SDK restent publiées`
+  out.push('', `Une réussite égale à moindre coût ne démontre pas une meilleure qualité de code. Trois répétitions et des tâches internes courtes ne prouvent pas une supériorité générale. ${kept} ; aucun échec ni coût de revue n’est écarté.`, '')
   return out.join('\n')
 }
 

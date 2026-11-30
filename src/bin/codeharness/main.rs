@@ -168,11 +168,14 @@ Options
                         le modèle testé reste le même et le refus apparaît dans le bench)
   --data <dossier>      Données codeharness (défaut : ~/Library/Application Support/codeharness)
   --codex-home <dir>    Réutilise un CODEX_HOME existant (ex. ~/.codex) au lieu du compte isolé
+  --user-rules          Lit les règles de l'utilisateur comme Codescape : ~/.config/codeharness/AGENTS.md,
+                        puis celles de l'agent natif (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md)
   --credentials <mode>  keyring (défaut) | file | auto : stockage des jetons par Codex
   --claude-home <dir>   CLAUDE_CONFIG_DIR à utiliser au lieu du compte isolé
   --account <id>        Compte Claude (login, logout, status, run) : default, cli ou un compte ajouté
   --console             login Claude : facturation Anthropic Console au lieu de l'abonnement
-  --turn-timeout <s>    Durée maximale d'un tour (défaut 900)
+  --turn-timeout <s>    Délai d'un tour entre deux résultats d'outil, prolongé tant que le modèle
+                        écrit encore, jusqu'à 4 fois (défaut 900)
   --cell-timeout <s>    Durée maximale d'une cellule du kernel (défaut 60)
   --kernel-memory <Mio|off>
                         Mémoire d'un kernel et de ses processus (défaut : moitié de la RAM, entre 2 et
@@ -215,6 +218,7 @@ Options
                         AAAA-MM-JJ_HH-MM-SS.md par bench, lu par l'inspecteur, page Benchmarks)";
 
 fn main() -> ExitCode {
+    codeharness_platform::start_with_no_signal_blocked();
     if std::env::args().skip(1).eq(["--version".to_owned()]) {
         println!("codeharness {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;

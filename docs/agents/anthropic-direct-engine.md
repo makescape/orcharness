@@ -18,7 +18,7 @@ Every Claude task goes through Claude Code (`codeharness-engine-claude`, the SDK
 conversation, so the harness cannot keep what Claude Code drops. The case that costs Terminal-Bench tasks: a response cut at
 the 128,000 output-token limit while the model was still reasoning. Claude Code discards that reasoning and asks again; the
 model starts from nothing, reasons as long, and never acts. The harness's answer today (commit 795bb1a) is to interrupt and
-continue with `CONTINUE_TASK_AFTER_CUT`, at most four times, without the reasoning: replaying the signed thinking block is
+continue with `CONTINUE_TASK_AFTER_CUT`, once since commit d66e0cb (it was four), without the reasoning: replaying the signed thinking block is
 the only documented way to keep it, and neither Claude Code nor the Agent SDK allows it. A harness that calls the Messages API
 itself (Unharnessed does) keeps the block in its history and goes on: observed on `photonic-waveguide-routing`, passed in 21
 turns on our server with our account.

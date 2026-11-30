@@ -12,7 +12,7 @@
 mod fifo;
 
 use crate::rpc::Incoming;
-use codeharness_core::engine::{render_result, Capabilities, ToolResult};
+use codeharness_core::engine::{render_result, turn_limit_note, Capabilities, ToolResult};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Write;
@@ -39,6 +39,10 @@ pub fn tool_result(result: &ToolResult) -> Value {
     for image in result.images() {
         content
             .push(json!({ "type": "image", "data": image.base64(), "mimeType": image.mime_type }));
+    }
+    // The harness's turn-limit note, a text block apart from what the cell printed.
+    if let Some(note) = turn_limit_note(result) {
+        content.push(json!({ "type": "text", "text": note }));
     }
     json!({ "content": content, "isError": !success })
 }

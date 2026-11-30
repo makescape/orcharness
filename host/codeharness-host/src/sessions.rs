@@ -77,6 +77,9 @@ fn plan_control_lock(data: &Path, task_id: &str) -> Result<std::fs::File, String
 /// when it answers: past this, the task closes by itself and a retry deletes it.
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Why a turn the user stopped (`harness_stop`) ended, in its `turn.failed` error.
+pub const USER_STOP: &str = "arrêté par l’utilisateur";
+
 /// Why a task is held: until it is over, nothing starts, resumes or sends on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hold {
@@ -413,6 +416,32 @@ impl HarnessHost {
         self.hold(task_id, Hold::Deletion, |_| Ok(()))
     }
 
+    /// The instance the workers of a coordinator on `bound` take by default: the one the
+    /// coordinator fell back from when it runs on a quota relay (its workers keep the
+    /// identity their plan approved, and are relayed themselves when refused), else its own.
+    fn workers_bound(
+        &self,
+        task_id: &str,
+        engine: EngineChoice,
+        bound: &providers::Bound,
+    ) -> providers::Bound {
+        let Ok(ready) = self.ready_ref() else {
+            return bound.clone();
+        };
+        let home = ready
+            .harness
+            .journal()
+            .task_events(task_id)
+            .ok()
+            .and_then(|events| crate::fallback::journaled_home(&events, &bound.id));
+        match home {
+            Some(home) => self
+                .bind_instance(engine, Some(&home), &crate::engines::AccountId::default())
+                .unwrap_or_else(|_| bound.clone()),
+            None => bound.clone(),
+        }
+    }
+
     /// Where the workers of a coordinator on `home` run; `None` when only stopping them.
     fn host_workers(
         &self,
@@ -628,7 +657,9 @@ impl HarnessHost {
             )
             .map_err(|e| e.to_string())?;
         let workers = workers
-            .then(|| self.host_workers(Some((engine, bound.clone()))))
+            .then(|| {
+                self.host_workers(Some((engine, self.workers_bound(&task_id, engine, &bound))))
+            })
             .transpose()?;
         let session = Session::spawn_keyed(
             Arc::clone(&ready.harness),
@@ -748,7 +779,8 @@ impl HarnessHost {
         session.send_keyed(turn, identity)
     }
 
-    /// Refuses the waiting cards and stops the running cell, and the workers it started.
+    /// Refuses the waiting cards and stops the running cell, and the workers it started;
+    /// a request waiting for its quota stops waiting.
     pub fn interrupt(&self, task_id: &str) -> Result<bool, String> {
         let ready = self.ready_ref()?;
         ready
@@ -757,8 +789,11 @@ impl HarnessHost {
         // An OpenCode server that does not answer must not keep the task from stopping
         // here: its turn is abandoned locally, and marked unconfirmed by the engine.
         let native = crate::opencode_native::forms::interrupt(&ready.data_dir, task_id);
-        let interrupted =
-            self.with_session(task_id, Session::interrupt)? || matches!(native, Ok(true));
+        // A request waiting for its quota (`quota.wait`) stops waiting.
+        let interrupted = self.with_session(task_id, |s| {
+            let cancelled = s.cancel_quota_wait();
+            s.interrupt() || cancelled
+        })? || matches!(native, Ok(true));
         self.stop_workers(task_id, "interrompu")?;
         if let Err(error) = native {
             return Err(format!(
@@ -766,6 +801,24 @@ impl HarnessHost {
             ));
         }
         Ok(interrupted)
+    }
+
+    /// The user's Stop: everything [`Self::interrupt`] does, and the end of the turn the
+    /// session admitted, by the path of a stopped turn (checkpoint, `turn.failed` with
+    /// `reason: interrupted`, the engine ended as for a cap). Unlike [`Session::stop_turn`],
+    /// for that turn alone: the session stays open and the next message runs. The turn's
+    /// stop is raised first, so that the cell the interruption ends gives the model no result.
+    /// Only that stop is bound to the admitted turn: the interruption is `harness_interrupt`'s,
+    /// unchanged, raised after it and outside the admission, with the races it has at a turn
+    /// boundary (`task-runtime.md`, "Stopping a turn"). `true` when a turn was admitted or
+    /// something was interrupted.
+    pub fn stop(&self, task_id: &str) -> Result<bool, String> {
+        // Without a session here, `interrupt` still refuses the task's cards, then returns
+        // the same error: this one is left to it.
+        let stopped = self
+            .with_session(task_id, |s| s.stop_admitted_turn(USER_STOP))
+            .unwrap_or(false);
+        Ok(self.interrupt(task_id)? || stopped)
     }
 
     /// Its workers go on: a close is also how the window switches the engine of a task,

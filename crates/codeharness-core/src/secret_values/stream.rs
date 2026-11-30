@@ -51,7 +51,7 @@ fn masked(values: &SecretValues, text: String) -> (String, Vec<Hit>) {
 
 /// Where what may be published ends: before the first form that may still be
 /// growing at the end of `buffer`, and never inside a complete one.
-fn ready_end(values: &SecretValues, buffer: &str) -> usize {
+pub(crate) fn ready_end(values: &SecretValues, buffer: &str) -> usize {
     if values.longest == 0 {
         return buffer.len();
     }
@@ -114,6 +114,23 @@ mod tests {
         let bytes: Vec<String> = text.chars().map(String::from).collect();
         let chunks: Vec<&str> = bytes.iter().map(String::as_str).collect();
         assert_eq!(run(&values, &chunks).0, format!("a {REDACTED} b"));
+    }
+
+    /// A value after `Bearer `, cut between two chunks: the value waits whole and
+    /// leaves masked; `Bearer ` is published before it, as with any value.
+    #[test]
+    fn a_value_after_a_known_prefix_cut_between_two_chunks_is_masked_whole() {
+        let base64 = "Fk3dQ9xLm2Vb7RtYp4Zw+Hn8/Jc5sKe1Ua6";
+        let values = SecretValues::new(&[(".env".into(), vec![base64.into()])]);
+        let text = format!("Authorization: Bearer {base64}\nnext\n");
+        for cut in 23..text.len() - 6 {
+            let mut stream = StreamMasker::default();
+            let (first, _) = stream.push(&values, 0, &text[..cut]);
+            assert_eq!(first, "Authorization: Bearer ", "cut at {cut}");
+            let (second, hits) = stream.push(&values, 0, &text[cut..]);
+            assert_eq!(second, format!("{REDACTED}\nnext\n"), "cut at {cut}");
+            assert_eq!(hits.len(), 1);
+        }
     }
 
     #[test]

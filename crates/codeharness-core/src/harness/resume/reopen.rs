@@ -93,7 +93,7 @@ impl Harness {
         )?;
         // Read again: the engine starts over with the rules as they are now.
         let dir = p["rules"]["dir"].as_str().unwrap_or_default();
-        let rules = Rules::read(&worktree.path, dir, user.as_ref());
+        let rules = Rules::read(&worktree.path, dir, &user);
         if !rules.same_as(journaled_rules(&events)) {
             self.record(task_id, None, "task.rules_changed", rules.journal())?;
         }

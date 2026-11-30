@@ -86,7 +86,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
         .unwrap();
     assert_eq!(task.mode(), PermissionMode::Ask);
     assert!(!task
-        .project_context()
+        .project_context(codeharness::harness::RulesFor::Codex)
         .unwrap_or_default()
         .contains(INSTRUCTIONS));
     assert!(task.set_workers(at.workers.clone()));
@@ -164,7 +164,10 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     assert!(
         answer(&at.harness, "coord-system", "mission").contains("Worker coord-system-w1 started")
     );
-    assert!(task.project_context().unwrap().contains(INSTRUCTIONS));
+    assert!(task
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap()
+        .contains(INSTRUCTIONS));
     let created = kinds(&at.harness, "coord-system", "task.created");
     assert_eq!(created[0]["system"]["digest"], package.binding.digest);
     let worker = kinds(&at.harness, "coord-system-w1", "task.created");
@@ -234,7 +237,10 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     at.harness.close_task(task).unwrap();
     let mut reopened = at.harness.reopen_task("coord-system").unwrap().task;
     at.harness.settle_trust(&mut reopened).unwrap();
-    assert!(reopened.project_context().unwrap().contains(INSTRUCTIONS));
+    assert!(reopened
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap()
+        .contains(INSTRUCTIONS));
     at.harness.revoke_system("example").unwrap();
     assert!(at
         .harness
@@ -334,7 +340,9 @@ fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() 
             assert_eq!(running.join().unwrap().is_ok(), accept);
         });
         assert_eq!(
-            task.project_context().unwrap().contains(INSTRUCTIONS),
+            task.project_context(codeharness::harness::RulesFor::Codex)
+                .unwrap()
+                .contains(INSTRUCTIONS),
             accept
         );
         assert!(kinds(&at.harness, id, "turn.started").is_empty());

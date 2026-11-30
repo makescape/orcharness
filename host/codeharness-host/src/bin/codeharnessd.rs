@@ -6,6 +6,8 @@
 //! Never built with the `host` backend: under `--features server` it only refuses.
 
 fn main() {
+    // Whatever started this process, its children take their signals (the kernel's interrupt).
+    codeharness_platform::start_with_no_signal_blocked();
     // Children of the daemon are started through it, as from the app.
     codeharness_sandbox::run_launcher_if_asked();
     let args: Vec<_> = std::env::args_os().skip(1).collect();

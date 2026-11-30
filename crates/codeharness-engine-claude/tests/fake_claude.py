@@ -15,6 +15,7 @@ FAKE_TURN=hang     turn never completes (timeout test)
 interrupt          like Claude Code: answered with `still_queued`, and a running turn
                    ends at once with an `error_during_execution` result
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
+FAKE_TURN=exit     the process ends cleanly during the turn (code 0, nothing said)
 FAKE_TURN=cut_once the first turn ends on the output-token limit, later ones as `tool`
 FAKE_TURN=cut_always every turn ends on the output-token limit
 FAKE_TURN=refusal  every turn ends on a safeguards refusal
@@ -27,10 +28,30 @@ FAKE_TURN=reasoning_cut_always every prompt is cut while reasoning
 FAKE_TURN=reasoning_resumable one resumable cut, followed by a resumed tool call in the same prompt
 FAKE_TURN=reasoning_resumable_limit four resumable cuts in one prompt, then one on each follow-up prompt
 FAKE_CUT_FOLLOWUP=text answer the continuation with text instead of a cell
+FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (default 1; code FAKE_CODE, else a print), the text
+                   of each answer's content blocks logged, then a reply
+FAKE_TURN=cut_tool  the first FAKE_CUTS prompts (default 1) stream a response cut by the output limit
+                   while it writes a run_code call's arguments, and fail as Claude Code reports it;
+                   later prompts as `tool`; counted in `<FAKE_LOG>.cuts`, across processes
 FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests during interruption
 FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
 FAKE_TURN=stall_success / stall_auth a natural result arrives before the interrupt receipt
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
+FAKE_TURN=compaction  Claude Code compacts its context once, fails a second time, then the turn goes on as `tool`
+FAKE_TURN=started_hang  the model starts answering (a text frame), then nothing more
+FAKE_TURN=late_start_hang  silent for 1.5 s, then the text frame, then nothing more
+FAKE_TURN=stream   the model writes a text delta every 0.1 s for FAKE_FOR seconds (default 2.5),
+                   then its answer and the result
+FAKE_TURN=stream_then_silent  as stream, then nothing more (until interrupted)
+FAKE_TURN=noise    for FAKE_FOR seconds, every 0.05 s, frames that are not the model producing
+                   (API pings, keep_alive, a status, a sub-agent's text, a main-thread block stop
+                   and empty text delta), then nothing more
+FAKE_TURN=other_session  for FAKE_FOR seconds, every 0.1 s, a main-thread text delta of another
+                   session (`S2`, no prompt echo), then nothing more
+FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, then a cut by the
+                   output limit before any answer; the retry hangs until interrupted
+FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
+FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
 """
@@ -239,6 +260,42 @@ def run_turn(prompt):
         assistant([{"type": "text", "text": "Answer after the pings."}])
         result()
         return
+    if mode == "tools":
+        calls = int(os.environ.get("FAKE_CALLS", "1"))
+        for n in range(1, calls + 1):
+            tool_id = f"tu-{requests[0] + 1}-{n}"
+            code = {"code": os.environ.get("FAKE_CODE", f"print('call {n}')")}
+            assistant([{"type": "tool_use", "id": tool_id, "name": "mcp__kernel__run_code", "input": code}],
+                      api=request(0, 0))
+            answer = mcp({"jsonrpc": "2.0", "id": 100 + n, "method": "tools/call", "params": {
+                "name": "run_code", "arguments": code, "_meta": {"claudecode/toolUseId": tool_id}}})
+            log({"tool_answers": [block.get("text") for block in answer["response"]["mcp_response"]["result"]["content"]]})
+        assistant([{"type": "text", "text": f"{calls} appels faits."}], api=request(0, 0))
+        result()
+        return
+    cuts_file = LOG + ".cuts"
+    cuts_made = int(open(cuts_file).read()) if os.path.exists(cuts_file) else 0
+    if mode == "cut_tool" and cuts_made < int(os.environ.get("FAKE_CUTS", "1")):
+        with open(cuts_file, "w") as f:
+            f.write(str(cuts_made + 1))
+        api = {**request(0, 0), "model": "claude-opus-5-5"}
+
+        def event(e):
+            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+                  "uuid": str(uuid.uuid4())})
+
+        event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+        event({"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "tu-cut", "name": "mcp__kernel__run_code", "input": {}}})
+        event({"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": "{\"code\": \"open('big.txt', 'w').write('"}})
+        event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
+        event({"type": "message_stop"})
+        text = ("API Error: Claude's response exceeded the 128000 output token maximum. To configure this "
+                "behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.")
+        assistant([{"type": "text", "text": text}], error="unknown")
+        result(is_error=True, text=text)
+        return
     if mode == "cut_always" or (mode == "cut_once" and not cut_done):
         cut_done = True
         text = ("API Error: Claude's response exceeded the 128000 output token maximum. To configure this "
@@ -255,12 +312,97 @@ def run_turn(prompt):
         send({"type": "system", "subtype": "model_refusal_fallback", "original_model": "claude-opus-5-5",
               "fallback_model": "claude-opus-5", "api_refusal_category": "bio", "api_refusal_explanation": None,
               "scope": "session", "session_id": "S1", "uuid": "u-fallback"})
+    if mode == "compaction":
+        # Frames as the Agent SDK types them (`SDKStatusMessage`, `SDKCompactBoundaryMessage`).
+        send({"type": "system", "subtype": "status", "status": "compacting", "permissionMode": permission_mode,
+              "session_id": "S1", "uuid": str(uuid.uuid4())})
+        send({"type": "system", "subtype": "compact_boundary", "session_id": "S1", "uuid": str(uuid.uuid4()),
+              "compact_metadata": {"trigger": "auto", "pre_tokens": 181000, "post_tokens": 42000,
+                                   "duration_ms": 9100}})
+        send({"type": "system", "subtype": "status", "status": None, "compact_result": "success",
+              "permissionMode": permission_mode, "session_id": "S1", "uuid": str(uuid.uuid4())})
+        send({"type": "system", "subtype": "status", "status": None, "compact_result": "failed",
+              "compact_error": "Conversation too long to summarize", "permissionMode": permission_mode,
+              "session_id": "S1", "uuid": str(uuid.uuid4())})
     if mode == "hang":
+        return
+    if mode == "other_session":
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
+        while time.monotonic() < until and not interrupted.is_set():
+            send({"type": "stream_event", "parent_tool_use_id": None, "session_id": "S2",
+                  "uuid": str(uuid.uuid4()), "event": {"type": "content_block_delta", "index": 0,
+                                                     "delta": {"type": "text_delta", "text": "other"}}})
+            time.sleep(0.1)
+        return
+    if mode in ("stream", "stream_then_silent", "noise"):
+        # A finite time of its own, whatever the client does.
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
+
+        def frame(event, parent=None):
+            if interrupted.is_set():
+                raise Interrupted
+            send({"type": "stream_event", "event": event, "parent_tool_use_id": parent,
+                  "session_id": "S1", "uuid": str(uuid.uuid4())})
+
+        if mode == "noise":
+            while time.monotonic() < until:
+                frame({"type": "ping"})
+                send({"type": "keep_alive"})
+                send({"type": "system", "subtype": "status", "status": None, "session_id": "S1",
+                      "uuid": str(uuid.uuid4())})
+                frame({"type": "content_block_delta", "index": 0,
+                       "delta": {"type": "text_delta", "text": "sub-agent"}}, parent="tu-sub")
+                frame({"type": "content_block_stop", "index": 0})
+                frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ""}})
+                time.sleep(0.05)
+            log({"noise_ended_at": time.monotonic()})
+            return
+        api = {**request(0, 0), "model": "claude-fake"}
+        frame({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+        frame({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+        while time.monotonic() < until:
+            frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "."}})
+            time.sleep(0.1)
+        log({"activity_ended_at": time.monotonic()})
+        if mode == "stream_then_silent":
+            return
+        frame({"type": "content_block_stop", "index": 0})
+        frame({"type": "message_stop"})
+        assistant([{"type": "text", "text": "Answer after a long stream."}], api=api)
+        result()
+        return
+    if mode == "reasoning_cut_late":
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "1"))
+        api = {**request(0, 0), "model": "claude-opus-5-5"}
+
+        def event(e):
+            if interrupted.is_set():
+                raise Interrupted
+            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+                  "uuid": str(uuid.uuid4())})
+
+        event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+        event({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
+        while time.monotonic() < until:
+            event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "."}})
+            time.sleep(0.1)
+        event({"type": "content_block_stop", "index": 0})
+        event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
+        event({"type": "message_stop"})
+        log({"cut_at": time.monotonic()})
+        return  # Claude Code's own retry: it hangs until interrupted
+    if mode in ("started_hang", "late_start_hang"):
+        if mode == "late_start_hang":
+            time.sleep(1.5)
+        assistant([{"type": "text", "text": "Je commence."}], api=request(0, 0))
         return
     if mode == "crash":
         sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")
         sys.stderr.flush()
         os._exit(3)
+    if mode == "exit":
+        sys.stdout.flush()
+        os._exit(0)
     if mode == "auth":
         assistant([{"type": "text", "text": "Not logged in · Please run /login"}], error="authentication_failed")
         result(is_error=True, text="Not logged in · Please run /login")
@@ -379,6 +521,8 @@ def stream():
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
                                                                "response": reply}})
                 if stopped:
+                    if os.environ.get("FAKE_ABORT_DELAY"):
+                        time.sleep(float(os.environ["FAKE_ABORT_DELAY"]))
                     if os.environ.get("FAKE_TURN") == "reasoning_retry_tool":
                         log({"obsolete_permission": ask({"subtype": "can_use_tool",
                              "tool_name": "mcp__kernel__run_code", "input": {}, "tool_use_id": "obsolete"},
@@ -408,6 +552,8 @@ def main():
         return
     # `-p` from codeharness; the Agent SDK (bridge) starts the CLI in stream-json without it.
     if "-p" in args or "--input-format" in args:
+        if os.environ.get("FAKE_LIFETIME"):
+            threading.Timer(float(os.environ["FAKE_LIFETIME"]), lambda: os._exit(7)).start()
         stream()
 
 

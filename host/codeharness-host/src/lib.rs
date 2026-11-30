@@ -42,7 +42,7 @@ pub fn configure_web(config: &mut HarnessConfig) {
 
 use crate::approver::UiApprover;
 use crate::hub::Hub;
-use codeharness_core::flags::{Flags, FLAGS_ENV};
+use codeharness_core::flags::{Flag, Flags, FLAGS_ENV};
 use codeharness_core::{Harness, HarnessConfig};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -79,6 +79,7 @@ pub mod modules;
 pub mod places;
 pub mod programs;
 pub mod providers;
+pub mod quota_wait;
 pub mod rebase;
 pub mod reset;
 pub mod rpc;
@@ -169,8 +170,12 @@ impl HarnessHost {
         let mut config = HarnessConfig::new(&data_dir);
         config.flags = flags.clone();
         configure_web(&mut config);
-        // The user's rules of this machine, besides each project's.
+        // The user's rules of this machine, besides each project's: codeharness's for
+        // every engine, and the file each agent reads natively for that engine.
         config.user_rules = codeharness_core::harness::user_rules_path();
+        config.native_user_rules = codeharness_core::harness::native_user_rules();
+        // Claude Code's own memory index, read for Claude only once `claude.native_memory` is on.
+        config.native_memory = codeharness_core::harness::native_memory_source();
         // MCP servers of `mcp.json` in the data directory and of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
         config.user_skills = codeharness_core::harness::user_skills_path();
@@ -202,6 +207,53 @@ impl HarnessHost {
             compat::refresh(&path);
         })?;
         model_catalog::start_managed(&data_dir, &reset)?;
+        // Experimental `sandbox.windows_guard`, never executed: the known preconditions of
+        // the AppContainer backend that this machine does not meet, read once and written to
+        // this log. It launches, grants and creates nothing, and decides nothing; with the
+        // flag off (the default) nothing of it runs.
+        if cfg!(windows) && flags.on(Flag::SandboxWindowsGuard) {
+            // A broken stderr must not stop the host's start for an advisory line.
+            let say = |sentence: &str| {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[codeharness] sandbox.windows_guard : {sentence}"
+                );
+            };
+            match codeharness_sandbox::windows_preconditions(&data_dir).as_deref() {
+                Some([]) => say(
+                    "préconditions connues d'AppContainer réunies (lanceur trouvé, données hors \
+                     de C:\\Users)",
+                ),
+                Some(unmet) => unmet.iter().for_each(|sentence| say(sentence)),
+                None => {}
+            }
+        }
+        // Experimental `sandbox.windows_trial_launch`, never run: one trial launch through
+        // the AppContainer launcher, on a thread of its own, written to this log only. It
+        // decides nothing. It ends at its own 30 s deadline, or with this process (the
+        // launcher watches its parent); with the flag off (the default) nothing of it runs.
+        if cfg!(windows) && flags.on(Flag::SandboxWindowsTrialLaunch) {
+            // A broken stderr must not stop the host, nor its thread, for an advisory line.
+            let say = |sentence: &str| {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "[codeharness] {sentence}");
+            };
+            let scratch = data_dir.join("scratch");
+            let spawned = reset.spawn("sandbox-probe", move |machine| {
+                let stopped = || machine.wait(std::time::Duration::ZERO);
+                if let Some(sentence) =
+                    codeharness_sandbox::windows_trial_launch(&scratch, &stopped)
+                {
+                    say(&sentence);
+                }
+            });
+            if let Err(error) = spawned {
+                say(&format!(
+                    "lancement de test AppContainer non démarré : {error}"
+                ));
+            }
+        }
         let harness = Arc::new(harness);
         reset.register(&harness, &approver);
         let held = Arc::new(Mutex::default());

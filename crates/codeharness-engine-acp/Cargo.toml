@@ -3,6 +3,7 @@ name = "codeharness-engine-acp"
 description = "Engine for Agent Client Protocol agents (JSON-RPC over stdio), with codeharness as the client."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

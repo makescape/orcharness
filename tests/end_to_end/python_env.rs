@@ -74,7 +74,9 @@ fn a_task_takes_the_prepared_environment_and_its_engine_is_told_so() {
     let python = created_python(&off, "machine");
     assert_eq!(python["source"], "machine");
     assert_eq!(python["executable"], serde_json::json!(base));
-    let context = task.project_context().unwrap();
+    let context = task
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap();
     assert!(context.contains("the machine's Python"), "{context}");
     assert!(!context.contains("codeharnesstest"));
     off.close_task(task).unwrap();
@@ -86,7 +88,9 @@ fn a_task_takes_the_prepared_environment_and_its_engine_is_told_so() {
     let python = created_python(&on, "managed");
     assert_eq!(python["source"], "managed");
     assert_eq!(python["env"], fingerprint.as_str());
-    let context = task.project_context().unwrap();
+    let context = task
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap();
     assert!(
         context.contains("with codeharnesstest 1.0 installed"),
         "{context}"
@@ -175,7 +179,9 @@ fn a_package_installed_in_full_access_stays_in_its_task() {
     let mut full = harness
         .create_task_with(&repo, "full", "HEAD", PermissionMode::Full, None)
         .unwrap();
-    let context = full.project_context().unwrap();
+    let context = full
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap();
     assert!(
         context.contains("with codeharnesstest 1.0 installed"),
         "{context}"

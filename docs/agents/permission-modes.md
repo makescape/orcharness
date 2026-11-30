@@ -34,8 +34,21 @@ refusal: `.git` remains forbidden everywhere. Policy protected paths (`protected
 `open()` or a subprocess fails there (`PermissionError`); only `codeharness.write_file` writes them, through the host, after
 its card. Seatbelt also refuses to rename a folder that leads to a nested protected path. The refusal is not journaled
 (no `tool.denied`): the sandbox only reports it to the cell, and `kernel.files` sees no change. Plan was already
-read-only; Full access, outside the sandbox, changes nothing here, and `.git` remains refused by policy alone: the kernel
-can still rewrite a worktree's `.git` file. **The engine remains confined in every mode**: it only acts through the
+read-only; Full access, outside the sandbox, changes nothing here. With `.git` in `denied_paths` (the default,
+`Policy::protects_git`), the kernel's profile also guards the worktree's `.git` by fixed names (`git_protected`,
+29/11/2026, revised after two reviews); nothing is read from the checkout to make the rule, and objects, refs and the
+index stay writable (a cell commits in place as before; it never could in a task's linked worktree, whose index is in
+the project's read-only git directory). Commands that write `.git/config` are refused by design: `git config <key> <value>`, `git remote add`, `git branch -u`, `git push -u`, and `git switch` to a branch that exists only on a remote (it creates the branch, prints "could not write config file .git/config" and exits 0 without the upstream); commits, branches, tags, stash, rebase, gc and fetch work. macOS (Seatbelt) holds it whatever exists while the kernel runs: the entry
+cannot be created, replaced, renamed or removed, `config`, `config.worktree`, `commondir` and `hooks` beneath it are
+never written, and the worktree root and its writable parents are pinned in place; `git init` at the worktree root is
+therefore refused in a confined cell (a sub-folder works). Linux holds what exists at launch, while it stays in place:
+the launcher binds a `.git` file read-only, or the existing settings of a `.git` directory read-only and the directory
+over itself so it cannot move; an entry absent at launch, or replaced by the host while the kernel runs, is writable
+until the next launch. Windows applies none of it (`windows.md`). Not covered on any platform, and the details: see
+`SECURITY.md`. Tests: `a_cell_cannot_plant_code_for_git_in_the_worktree` (`tests/seatbelt.rs`, real Seatbelt), and in
+`tests/linux.rs` (container, Linux 7.2) `the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work`,
+`a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch` and
+`the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`. **The engine remains confined in every mode**: it only acts through the
 kernel, so a sandbox is still required to start it. T3 Code and Synara do not isolate anything and pass the mode to the
 engine. Console side: `apps/desktop/src/permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
 (DEV-ESC-89, decision of 08/11/2026, replacing Full access, chosen on 05/11/2026: the kernel stays sandboxed, and a

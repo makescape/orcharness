@@ -206,7 +206,7 @@ pub(super) fn connect(
                     fast: None,
                 },
                 format!("{}\n\n{instructions}", agent.instructions),
-                task.agent_context(&skills),
+                task.agent_context(&skills, &agent.runs_on.engine),
                 json!({"kind":"agent","name":name,"sha256":agent.sha256,"engine":agent.runs_on.engine}),
             )
         }
@@ -222,7 +222,7 @@ pub(super) fn connect(
                 fast: None,
             },
             instructions.to_owned(),
-            task.agent_context(&task.skills),
+            task.agent_context(&task.skills, engine),
             json!({"kind":"engine","engine":engine}),
         ),
         Reviewer::Inherit => unreachable!(),

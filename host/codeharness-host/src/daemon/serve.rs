@@ -109,18 +109,26 @@ impl Daemon {
             .host
             .ready_ref()
             .and_then(|ready| ready.reset.client())?;
-        // Flag `schedules` off: nothing starts, nothing is read.
-        crate::schedules::spawn(Arc::clone(self));
+        self.spawn_background();
         let out = Outbox::spawn(output, STDIO_QUEUE, || std::process::exit(1));
         self.read(input, &out, &Arc::new(client));
         Ok(())
     }
 
+    /// What a daemon runs beside its clients, on the socket and on the standard streams.
+    fn spawn_background(self: &Arc<Self>) {
+        // Flag `schedules` off: nothing starts, nothing is read.
+        crate::schedules::spawn(Arc::clone(self));
+        // Flag `quota.fallback` off: nothing starts, nothing is read.
+        crate::fallback::relay::spawn(Arc::clone(self));
+        // Flag `quota.wait` off: nothing starts, nothing is read.
+        crate::quota_wait::spawn(Arc::clone(self));
+    }
+
     /// Serves every client until the process ends.
     #[cfg(unix)]
     pub fn listen(self: &Arc<Self>, listener: UnixListener) {
-        // Flag `schedules` off: nothing starts, nothing is read.
-        crate::schedules::spawn(Arc::clone(self));
+        self.spawn_background();
         for stream in listener.incoming().flatten() {
             let daemon = Arc::clone(self);
             // Register synchronously: a reset cannot miss an accepted connection.

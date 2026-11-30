@@ -1,6 +1,7 @@
 //! The parent's side: finding the launcher, saying whether this machine can
 //! sandbox at all, and the command that runs a program through the launcher.
 
+use super::diagnose::{landlock_refusal, Machine};
 use super::plan::{Plan, PROBE};
 use super::rules::{kernel_abi, MIN_ABI};
 use crate::{SandboxError, SandboxProfile, Services};
@@ -57,28 +58,8 @@ pub(crate) fn status() -> Result<(), &'static str> {
     *STATUS.get_or_init(|| check().map_err(|reason| &*Box::leak(reason.into_boxed_str())))
 }
 
-/// The refusal for the kernel's answer to the Landlock version query.
-fn landlock_refusal(abi: &std::io::Result<i32>) -> Option<String> {
-    match abi {
-        Ok(abi) if *abi >= MIN_ABI => None,
-        Ok(abi) => Some(format!(
-            "Linux : Landlock ABI {abi}, il faut l'ABI {MIN_ABI} (noyau 6.7 ou plus récent) pour \
-             couper le TCP du kernel et limiter celui des moteurs"
-        )),
-        Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => Some(
-            "Linux : Landlock est compilé dans le noyau mais désactivé au démarrage : ajouter \
-             `landlock` à la liste `lsm=` de la ligne de commande du noyau"
-                .to_owned(),
-        ),
-        Err(error) => Some(format!(
-            "Linux : noyau sans Landlock ({error}) : il faut un noyau 6.7 ou plus récent, compilé \
-             avec CONFIG_SECURITY_LANDLOCK=y et `landlock` dans `lsm=`"
-        )),
-    }
-}
-
 fn check() -> Result<(), String> {
-    if let Some(refusal) = landlock_refusal(&kernel_abi()) {
+    if let Some(refusal) = landlock_refusal(&kernel_abi(), MIN_ABI, Machine::read) {
         return Err(refusal);
     }
     let mut probe = launcher_command().ok_or_else(|| {
@@ -151,22 +132,58 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
         .iter()
         .filter_map(|path| codeharness_platform::canonicalize(path).ok())
         .collect();
-    // A protected path absent now cannot be bound: it stays creatable (AGENTS.md).
+    let beneath_writable = |path: &PathBuf| {
+        writable
+            .iter()
+            .any(|root| path.starts_with(root) && path != root)
+    };
+    // A protected path absent now cannot be bound: it stays creatable (AGENTS.md), unless
+    // `sandbox.linux_absent_guard` (below) gives it a placeholder.
     // Outside a writable root it is read-only already.
-    let protected = profile
+    let protected: Vec<PathBuf> = profile
         .write_denied
         .iter()
         .filter_map(|path| codeharness_platform::canonicalize(path).ok())
-        .filter(|path| {
-            writable
-                .iter()
-                .any(|root| path.starts_with(root) && path != root)
-        })
+        .filter(beneath_writable)
         .collect();
+    // The worktrees whose `.git` the launcher holds, as it finds it then (`ns::protect_git`).
+    // Outside a writable root it is read-only already.
+    let git = profile
+        .git_protected
+        .iter()
+        .filter_map(|root| codeharness_platform::canonicalize(root).ok())
+        .filter(|root| writable.iter().any(|w| root.starts_with(w)))
+        .collect();
+    // Experimental `sandbox.linux_absent_guard`, off (`None`): nothing of it is computed.
+    // On, each protected path absent now whose folder exists beneath a writable root, the
+    // folder resolved, gets a placeholder from the launcher (`absent.rs`). Its registry is
+    // passed whenever the launch binds anything there, so that the launcher can also
+    // remove what a killed launch left, which the lines above saw as existing.
+    let (absent, record) = match &profile.linux_absent_guard {
+        None => (Vec::new(), None),
+        Some(record) => {
+            let absent: Vec<PathBuf> = profile
+                .write_denied
+                .iter()
+                .filter(|path| std::fs::symlink_metadata(path).is_err())
+                .filter_map(|path| {
+                    let name = path.file_name()?;
+                    let folder = codeharness_platform::canonicalize(path.parent()?).ok()?;
+                    Some(folder.join(name))
+                })
+                .filter(beneath_writable)
+                .collect();
+            let record = (!absent.is_empty() || !protected.is_empty()).then(|| record.clone());
+            (absent, record)
+        }
+    };
     Ok(Plan {
         writable,
         readable,
         protected,
+        git,
+        absent,
+        record,
         denied,
         services: profile.services,
         program: program.to_path_buf(),
@@ -181,24 +198,14 @@ mod tests {
     use crate::Services;
 
     #[test]
-    fn a_kernel_without_landlock_is_told_what_to_enable() {
-        let refusal = |abi| landlock_refusal(&abi).unwrap_or_default();
-        let missing = refusal(Err(std::io::Error::from_raw_os_error(libc::ENOSYS)));
-        assert!(missing.contains("CONFIG_SECURITY_LANDLOCK=y"), "{missing}");
-        let disabled = refusal(Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
-        assert!(disabled.contains("lsm="), "{disabled}");
-        let old = refusal(Ok(3));
-        assert!(old.contains("ABI 3") && old.contains("6.7"), "{old}");
-        assert!(landlock_refusal(&Ok(MIN_ABI)).is_none());
-        assert!(landlock_refusal(&Ok(10)).is_none());
-    }
-
-    #[test]
     fn the_loopback_of_an_engine_is_refused_before_any_launch() {
         let profile = SandboxProfile {
             writable: vec![],
             writable_siblings: vec![],
             write_denied: vec![],
+            git_protected: vec![],
+            windows_guard: false,
+            linux_absent_guard: None,
             readable: vec![],
             denied: vec![],
             services: Services::EngineLoopback,
@@ -227,6 +234,10 @@ mod tests {
                 // Outside the writable root: read-only already, nothing to bind.
                 .chain([dir.path().join("elsewhere")])
                 .collect(),
+            // Named through the link: resolved.
+            git_protected: vec![link.clone()],
+            windows_guard: false,
+            linux_absent_guard: None,
             readable: vec![],
             denied: vec![dir.path().join("absent")],
             services: Services::None,
@@ -238,7 +249,32 @@ mod tests {
             plan.protected,
             vec![real.join(".github"), real.join("Cargo.lock")]
         );
+        assert_eq!(plan.git, vec![real.clone()]);
         assert!(plan.denied.is_empty());
+        // `sandbox.linux_absent_guard` off: nothing of it in the plan.
+        assert!(plan.absent.is_empty() && plan.record.is_none());
+        let registry = dir.path().join("registry");
+        let guarded = SandboxProfile {
+            linux_absent_guard: Some(registry.clone()),
+            write_denied: [".env", "absent/x", "Cargo.lock"]
+                .map(|p| link.join(p))
+                .into_iter()
+                .chain([dir.path().join("elsewhere")])
+                .collect(),
+            ..profile.clone()
+        };
+        let plan = resolve(Path::new("/bin/true"), &["x"], &guarded).unwrap();
+        // Absent, its folder resolved; one whose folder is absent too stays creatable.
+        assert_eq!(plan.absent, vec![real.join(".env")]);
+        assert_eq!(plan.protected, vec![real.join("Cargo.lock")]);
+        assert_eq!(plan.record, Some(registry.clone()));
+        // Nothing beneath a writable root: no registry, nothing for the launcher to do.
+        let outside = SandboxProfile {
+            write_denied: vec![dir.path().join("elsewhere")],
+            ..guarded
+        };
+        let plan = resolve(Path::new("/bin/true"), &["x"], &outside).unwrap();
+        assert!(plan.absent.is_empty() && plan.record.is_none());
         let missing = SandboxProfile {
             readable: vec![dir.path().join("absent")],
             ..profile

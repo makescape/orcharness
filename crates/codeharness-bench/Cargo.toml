@@ -3,6 +3,7 @@ name = "codeharness-bench"
 description = "codeharness use cases and bench: case repositories, probes, checks, and reports."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

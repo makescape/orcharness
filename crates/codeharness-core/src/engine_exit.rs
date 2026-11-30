@@ -165,6 +165,15 @@ pub struct Restart {
 /// The restarts of one session's engine: at most [`MAX_RESTARTS`] crashes restarted in
 /// [`RESTART_WINDOW`]. A refused restart is not counted: the oldest one leaving the
 /// window lets the next message try again.
+///
+/// - Measures: the engine restarts of one session after an exit that is not a cap, over
+///   the window; a stop for a cap (a budget, the turn timeout) is not counted.
+/// - Origin: DEV-ESC-100 (08/11/2026), chosen "like 3 kernel crashes in 5 minutes"
+///   (`codeharness-kernel/src/supervisor.rs`), so that an engine dying at every start
+///   cannot loop (`docs/agents/engine-restarts.md`); no measurement is written for them.
+/// - At the limit: `task.engine_restart_refused`, the turn is not run, and the message says
+///   to retry in a few minutes or to change engine.
+/// - Changed: here, for every host.
 #[derive(Debug, Default)]
 pub struct RestartBudget {
     counted: VecDeque<Instant>,

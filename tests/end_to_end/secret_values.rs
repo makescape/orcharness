@@ -250,6 +250,44 @@ fn a_value_cut_between_two_chunks_is_masked_and_never_journaled_in_part() {
     assert_absent_from(&dir.path().join("data"), VALUE);
 }
 
+/// A base64 value after `Bearer `: the `+` ends the token of the redaction, and the
+/// value is masked whole all the same, in the journal as in what the model reads.
+#[test]
+fn a_base64_value_after_bearer_is_masked_whole() {
+    if python().is_none() {
+        return;
+    }
+    let value = "Fk3dQ9xLm2Vb7RtYp4Zw+Hn8/Jc5sKe1Ua6";
+    let dir = tempdir();
+    let repo = repo_with_env(dir.path(), &format!("DB_TOKEN={value}\n"));
+    let harness = harness(dir.path());
+    let mut task = harness.create_task(&repo, "masked-bearer", "HEAD").unwrap();
+    let cell = format!("{READ_VALUE}print('Authorization: Bearer ' + v + ' end')\nv");
+    let (mut engine, read) = Recording::new(&[&cell]);
+    harness.run_turn(&mut task, "Lis", &mut engine).unwrap();
+
+    let read = read.lock().unwrap().join("\n");
+    assert!(
+        read.contains(&format!("Authorization: Bearer {REDACTED} end")),
+        "{read}"
+    );
+    let events = harness.journal().task_events("masked-bearer").unwrap();
+    let chunks: String = events
+        .iter()
+        .filter(|e| e.kind == "kernel.output")
+        .filter_map(|e| e.payload["text"].as_str())
+        .collect();
+    assert_eq!(chunks, format!("Authorization: Bearer {REDACTED} end\n"));
+    let tail = &value[value.find('+').unwrap()..];
+    assert!(
+        !read.contains(tail),
+        "the end of the value reaches the model"
+    );
+    assert!(!events.iter().any(|e| e.payload.to_string().contains(tail)));
+    harness.close_task(task).unwrap();
+    assert_absent_from(&dir.path().join("data"), value);
+}
+
 /// Configuration is not a secret: printing it masks nothing and taints nothing.
 #[test]
 fn banal_values_of_a_dotenv_mask_nothing() {
@@ -310,4 +348,99 @@ fn a_dotenv_rewritten_by_a_cell_has_its_new_value_masked_at_the_next_turn() {
     assert_eq!(reads, 2, "read at the start, then once rewritten");
     harness.close_task(task).unwrap();
     assert_absent_from(&dir.path().join("data"), &new_value);
+}
+
+/// A long output whose known value the masking hid is not kept: the file would
+/// hold it in clear, and read back once the value changed it would no longer be
+/// masked.
+#[test]
+fn a_long_output_holding_a_masked_value_is_not_kept() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let env = format!("DB_PASSWORD={VALUE}\n");
+    let repo = repo_with_env(dir.path(), &env);
+    let harness = crate::support::harness_with_flags(
+        dir.path(),
+        &["kernel.keep_outputs"],
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness.create_task(&repo, "masked-kept", "HEAD").unwrap();
+    let cell = format!(
+        "{READ_VALUE}for i in range(100):\n    print(i, 'y' * 500)\nprint(v)\nprint('z' * 500)"
+    );
+    let (mut engine, read) = Recording::new(&[&cell]);
+    harness.run_turn(&mut task, "Affiche", &mut engine).unwrap();
+    let shown = read.lock().unwrap().join("\n");
+    assert!(!shown.contains(VALUE));
+    assert!(
+        shown.contains("was not saved: it held a secret value, masked above."),
+        "{shown}"
+    );
+    // Settled by the kernel before it reads the next frame: shut down first.
+    harness.close_task(task).unwrap();
+    let outputs = dir.path().join("data/scratch/masked-kept/home/outputs");
+    let left: Vec<_> = std::fs::read_dir(&outputs)
+        .expect("the kernel wrote the output, then deleted it")
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Emits one event that carries an image as a `data:` URL, then ends the turn.
+struct ImageEvent {
+    url: String,
+    sent: bool,
+}
+
+impl Engine for ImageEvent {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn start_turn(&mut self, _consigne: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn next(&mut self, _last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if std::mem::replace(&mut self.sent, true) {
+            return Ok(EngineStep::Done);
+        }
+        Ok(EngineStep::Event {
+            kind: "item".into(),
+            payload: serde_json::json!({ "imageUrl": self.url }),
+        })
+    }
+}
+
+/// The base64 of an image may hold, by chance, what a known token format looks like
+/// (`AKIA` and sixteen letters). The image must be left out of the journal all the
+/// same: redacting it first would make it no longer look like an image, and keep it whole.
+#[test]
+fn an_image_whose_base64_looks_like_a_token_is_still_left_out_of_the_journal() {
+    let dir = tempdir();
+    let repo = repo_with_env(dir.path(), &format!("DB_TOKEN={VALUE}\n"));
+    let harness = harness(dir.path());
+    let mut task = harness.create_task(&repo, "image-event", "HEAD").unwrap();
+    let body = format!("iVBORw0KGgo{}AKIAABCDEFGHIJKLMNOPzz9", "A".repeat(200));
+    let mut engine = ImageEvent {
+        url: format!("data:image/png;base64,{body}"),
+        sent: false,
+    };
+    harness.run_turn(&mut task, "Regarde", &mut engine).unwrap();
+
+    let events = harness.journal().task_events("image-event").unwrap();
+    let item = events
+        .iter()
+        .find(|e| e.kind == "engine.item")
+        .expect("the engine's event is journaled");
+    let journaled = item.payload["imageUrl"].as_str().unwrap();
+    assert!(
+        journaled.starts_with("[image image/png omise"),
+        "the image stays in the journal: {journaled}"
+    );
+    assert!(!item.payload.to_string().contains(&"A".repeat(200)));
+    harness.close_task(task).unwrap();
 }

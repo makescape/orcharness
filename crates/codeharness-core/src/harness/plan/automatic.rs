@@ -294,6 +294,11 @@ pub(super) fn completed_attempt(
                 open = None;
                 checkpoint = None;
             }
+            // A relay or an engine switch: no turn of the engine left behind completes.
+            "task.engine_changed" => {
+                open = None;
+                checkpoint = None;
+            }
             _ => {}
         }
     }

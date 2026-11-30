@@ -13,7 +13,10 @@
 //!
 //! [`decide`] is pure; this file is the edge: flag, policy file, instance reads, journal.
 mod decide;
-mod policy;
+pub(crate) mod policy;
+pub(crate) mod relay;
+#[cfg(test)]
+mod relay_tests;
 #[cfg(test)]
 mod tests;
 
@@ -96,9 +99,22 @@ pub fn observed_from(view: &InstanceView, account: &AccountView) -> Observed {
             live: account.live,
         }
     };
+    let subscription = account
+        .email
+        .as_deref()
+        .filter(|email| !email.is_empty())
+        .map(|email| {
+            format!(
+                "{}:{}:{}",
+                account.provider,
+                email.to_ascii_lowercase(),
+                account.organization.as_deref().unwrap_or("")
+            )
+        });
     Observed::Ready {
         driver: view.driver.clone(),
         usage,
+        subscription,
     }
 }
 
@@ -339,6 +355,7 @@ impl HarnessHost {
             home: None,
             window: None,
             skipped: Vec::new(),
+            cause: None,
         };
         let mut payload = failed.payload();
         payload["decision"] = "failed".into();
@@ -433,7 +450,22 @@ impl HarnessHost {
         };
         let current = InstanceId::parse(&view.instance)?;
         let busy = view.state != TaskState::Idle;
-        let mut decision = self.quota_decision(task_id, &current, busy, observe)?;
+        let decision = self.quota_decision(task_id, &current, busy, observe)?;
+        self.apply_to_open_session(task_id, &view, &current, decision, turn, identity)
+    }
+
+    /// Applies `decision`, taken for the open session `view` on `current`: a switch closes
+    /// it while idle and reopens it on the decided instance with `turn` as its first;
+    /// anything else is journaled and gives `turn` back, to send as usual.
+    pub(crate) fn apply_to_open_session(
+        &self,
+        task_id: &str,
+        view: &TaskView,
+        current: &InstanceId,
+        mut decision: Decision,
+        turn: Turn,
+        identity: Option<&crate::attachments::RequestIdentity>,
+    ) -> Result<Option<Turn>, String> {
         let Outcome::Switch { to, driver, .. } = decision.outcome.clone() else {
             if let Err(error) = self.journal_decision(task_id, view.engine, &decision) {
                 eprintln!("[codeharness] {error}");
@@ -460,8 +492,35 @@ impl HarnessHost {
                 return Ok(Some(turn));
             }
         };
-        // Closed under the lock only while idle on the instance decided for: a turn sent
-        // meanwhile by another window keeps its session, and this one is sent as usual.
+        if !self
+            .close_idle_session(task_id, current)
+            .map_err(|e| format!("bascule de quota vers {to} : {e}"))?
+        {
+            return Ok(Some(turn));
+        }
+        // Right before the reopening, so its `task.engine_changed` follows it.
+        self.journal_decision(task_id, view.engine, &decision)
+            .map_err(|e| format!("{e} ; la session est fermée, reprends-la"))?;
+        let turn = turn_for(turn, view.engine, target);
+        self.resume_keyed(task_id.to_owned(), target, None, Some(to.clone()), turn, false, identity)
+            .map(drop)
+            .inspect_err(|error| self.switch_failed(task_id, view.engine, error))
+            .map_err(|error| {
+                format!(
+                    "bascule de quota vers {to} : la session est fermée et sa reprise a échoué ({error}) ; reprends-la"
+                )
+            })?;
+        Ok(None)
+    }
+
+    /// Closes the session of `task_id` while it is idle on `current`, under the sessions
+    /// lock (a turn sent meanwhile by another window keeps it), then waits for it to stop.
+    /// `false`: it was not idle there, nothing was closed.
+    pub(crate) fn close_idle_session(
+        &self,
+        task_id: &str,
+        current: &InstanceId,
+    ) -> Result<bool, String> {
         let closed = {
             let sessions = self.sessions()?;
             self.refuse_held(task_id)?;
@@ -477,7 +536,7 @@ impl HarnessHost {
             }
         };
         if !closed {
-            return Ok(Some(turn));
+            return Ok(false);
         }
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         while !self
@@ -486,25 +545,13 @@ impl HarnessHost {
             .is_none_or(crate::session::Session::stopped)
         {
             if Instant::now() >= deadline {
-                return Err(format!(
-                    "bascule de quota vers {to} : la session se ferme encore, renvoie le message dans un instant"
-                ));
+                return Err(
+                    "la session se ferme encore, renvoie le message dans un instant".into(),
+                );
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        // Right before the reopening, so its `task.engine_changed` follows it.
-        self.journal_decision(task_id, view.engine, &decision)
-            .map_err(|e| format!("{e} ; la session est fermée, reprends-la"))?;
-        let turn = turn_for(turn, view.engine, target);
-        self.resume_keyed(task_id.to_owned(), target, None, Some(to.clone()), turn, false, identity)
-            .map(drop)
-            .inspect_err(|error| self.switch_failed(task_id, view.engine, error))
-            .map_err(|error| {
-                format!(
-                    "bascule de quota vers {to} : la session est fermée et sa reprise a échoué ({error}) ; reprends-la"
-                )
-            })?;
-        Ok(None)
+        Ok(true)
     }
 
     pub(crate) fn send_with_quota_fallback_keyed(

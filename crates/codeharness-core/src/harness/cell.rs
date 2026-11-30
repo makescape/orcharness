@@ -63,9 +63,22 @@ impl Harness {
         let turn = task.turn;
         let mut state_lost = false;
         let mut restarted = None;
-        if let Some(start) = task.kernel.ensure_started()? {
+        let variables = self.rlm_variables_enabled();
+        let mut restored = 0;
+        // A tainted session keeps nothing, from the moment it is marked.
+        if !task.taint.sources().is_empty() {
+            task.rlm.variables.discard();
+        }
+        // Only for a kernel that starts now: the variables kept in memory, checked against
+        // the secrets known now, before its first cell.
+        let restore = || match variables {
+            true => task.rlm.variables.restore(&task.secrets.values()),
+            false => Default::default(),
+        };
+        if let Some(start) = task.kernel.ensure_started_with(restore)? {
             state_lost = start.state_lost;
             restarted = start.notice.clone();
+            restored = start.restored;
             self.record(
                 &task.id,
                 Some(turn),
@@ -140,12 +153,17 @@ impl Harness {
             turn_control: &task.turn_control,
             messages: messages.as_deref_mut(),
             cell_final: None,
+            withheld: false,
+            tails: Default::default(),
+            variables: None,
         };
         let outcome = task.kernel.exec(code, &mut handler)?;
         handler.flush();
+        let withheld = handler.withheld;
         let (failure, output, images) = (handler.failure, handler.output, handler.images);
         let mut cell_images = handler.cell_images;
         let cell_final = handler.cell_final;
+        let reported = handler.variables.take();
         let provided = handler.secrets.take_provided();
         let (touched, seen) = handler.secrets.into_parts();
         // A credential the broker sent stays masked for the rest of the task.
@@ -177,7 +195,11 @@ impl Harness {
         // The whole output, and the value of the last line, which no chunk carried,
         // with the values read during the cell too: the file may be gone since.
         let values = task.secrets.values_with(&seen);
-        let (mut output, held) = engine_output(&outcome, &output, state_lost, &values);
+        let (mut output, held) = engine_output(&outcome, &output, state_lost, restored, &values);
+        if let Some(kept) = outcome.kept_output {
+            let withheld = withheld || held.redacted || !held.masked.is_empty();
+            output["keptOutput"] = settle_kept_output(&mut task.kernel, kept, withheld);
+        }
         // Stopped for a cap between two cells: the model learns why its state is gone.
         if let Some(notice) = restarted {
             output["kernelRestarted"] = json!(notice);
@@ -207,6 +229,19 @@ impl Harness {
                 "\n"
             };
             output["stdout"] = json!(format!("{stdout}{separator}{note}"));
+        }
+        if variables {
+            use codeharness_kernel::Outcome;
+            match outcome.status {
+                // After the taint of this very cell: a session it tainted keeps nothing.
+                _ if !task.taint.sources().is_empty() => task.rlm.variables.discard(),
+                // A cell Python ended, failed or not: its namespace is what the next sees.
+                Outcome::Ok | Outcome::Error => task.rlm.variables.received(reported, &values),
+                // What an interrupted cell left half done is not kept.
+                Outcome::Interrupted | Outcome::TimedOut => task.rlm.variables.discard(),
+                // A crash or a cap: the kernel restarts with what the last cell left.
+                Outcome::Crashed | Outcome::MemoryLimit | Outcome::CpuLimit => {}
+            }
         }
         if outcome.status == codeharness_kernel::Outcome::Ok {
             if let (Some(messages), Some(text)) = (messages, cell_final) {
@@ -263,6 +298,40 @@ impl Harness {
     }
 }
 
+/// What the model is told of the output the kernel kept, composed here: the kernel's
+/// report holds only numbers and a closed status. A file whose output the masking
+/// or the redaction changed is deleted, never kept: its value would read in clear
+/// from the file once the value changed and the masking no longer knew it.
+fn settle_kept_output(
+    kernel: &mut codeharness_kernel::KernelSupervisor,
+    kept: codeharness_kernel::KeptOutput,
+    withheld: bool,
+) -> Value {
+    use codeharness_kernel::KeptStatus;
+    let status = match (kept.status, kept.number) {
+        (KeptStatus::Pending, Some(number)) => {
+            let sent = kernel.settle_kept_output(number, !withheld);
+            match (withheld, sent) {
+                (true, _) => "withheld",
+                (false, true) => {
+                    let path = kernel.kept_output_path(number);
+                    return json!({
+                        "status": "kept",
+                        "path": path.to_string_lossy(),
+                        "bytes": kept.bytes,
+                        "removed": kept.removed,
+                    });
+                }
+                (false, false) => "failed",
+            }
+        }
+        (KeptStatus::Pending, None) | (KeptStatus::Failed, _) => "failed",
+        (KeptStatus::Unsafe, _) => "unsafe",
+        (KeptStatus::Unsupported, _) => "unsupported",
+    };
+    json!({ "status": status, "bytes": kept.bytes, "removed": kept.removed })
+}
+
 /// Private index of the cell snapshots: in the scratch directory, outside the
 /// kernel's HOME, so code in the kernel cannot rewrite what it is compared to.
 pub(super) fn snapshot_worktree(task: &Task) -> Result<String, codeharness_git::GitError> {
@@ -296,15 +365,22 @@ pub(super) fn engine_output(
     outcome: &ExecOutcome,
     output: &str,
     state_lost: bool,
+    restored: usize,
     values: &SecretValues,
 ) -> (Value, Held) {
     let mut value = serde_json::to_value(outcome).unwrap_or(Value::Null);
     value["stdout"] = json!(output);
     value["stateLost"] = json!(state_lost);
-    let redacted = crate::taint::value_holds_secret(&value);
-    let masked = values.mask_value(&mut value);
-    if redacted {
-        codeharness_store::redact::redact_value(&mut value);
+    // Before the masking below, like the rest of what the model reads.
+    if restored > 0 {
+        value["variablesRestored"] = json!(super::rlm::restored_note(restored));
     }
-    (value, Held { redacted, masked })
+    let cleaned = values.sanitize_value(&mut value);
+    (
+        value,
+        Held {
+            redacted: cleaned.redacted,
+            masked: cleaned.hits,
+        },
+    )
 }

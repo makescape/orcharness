@@ -229,10 +229,22 @@ pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String
                             .filter(matches)
                             .find(|r| r.kind == "kernel.result" || r.kind == "tool.denied")
                     });
-                Some(
-                    json!({"seq":event.seq,"tool":p,"result":result.map(|r|&r.payload),
-                    "outcome":if result.is_some(){"recorded; do not replay"}else{"unknown: inspect effects; do not replay"}}),
-                )
+                // The harness's note on the turn's limits (`turnLimit`: calls left, share of
+                // the budget) spoke of that turn as it was then. It is left out, so a rebuilt
+                // context never asks the model to wrap up on figures that no longer hold (a
+                // new turn, a budget raised since).
+                let result = result.map(|r| {
+                    let mut payload = r.payload.clone();
+                    if let Some(output) = payload
+                        .get_mut("output")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        output.remove("turnLimit");
+                    }
+                    payload
+                });
+                Some(json!({"seq":event.seq,"tool":p,"result":result,
+                    "outcome":if result.is_some(){"recorded; do not replay"}else{"unknown: inspect effects; do not replay"}}))
             }
             "checkpoint.restored"
             | "task.engine_changed"
@@ -303,6 +315,25 @@ mod tests {
         let text = project(&events, 0);
         assert!(text.contains("recorded"));
         assert!(text.contains("do not replay"));
+    }
+    #[test]
+    fn a_turn_limit_note_of_a_journaled_result_stays_out_of_the_rebuilt_context() {
+        let events = vec![
+            e(1, "tool.requested", json!({"toolId":"a","name":"run_code"})),
+            e(
+                2,
+                "tool.result",
+                json!({"toolId":"a","output":{
+                    "stdout":"kept output",
+                    "turnLimit":"[codeharness] By the usage the engine reported so far, wrap up.",
+                }}),
+            ),
+        ];
+        let text = project(&events, 0);
+        assert!(text.contains("kept output"), "{text}");
+        assert!(!text.contains("turnLimit"), "{text}");
+        assert!(!text.contains("wrap up"), "{text}");
+        assert!(text.contains("recorded; do not replay"), "{text}");
     }
     #[test]
     fn corrupt_or_unknown_state_is_an_error() {

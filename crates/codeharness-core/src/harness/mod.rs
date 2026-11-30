@@ -55,6 +55,7 @@ mod images;
 pub mod mail;
 mod mcp_servers;
 mod messages;
+mod native_memory;
 pub mod placement;
 mod places;
 #[cfg(feature = "orchestration")]
@@ -87,10 +88,11 @@ mod workers;
 pub use agents::{AgentDeadline, AgentSource};
 pub use apply::{last_applied, pending_apply, Applied};
 pub use budget::{
-    cost, price, Budget, Crossing, Limit, PoolView, Price, Spend, PRICES_AS_OF, WARNING_RATIO,
+    cost, price, Budget, Cost, Crossing, Limit, PoolView, Price, Rates, Spend, Tier, PRICES_AS_OF,
+    WARNING_RATIO,
 };
 pub use checkpoints::{CheckpointRestored, Forked};
-pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus};
+pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus, LimitCheckpoint};
 pub use declared_agents::{
     user_agents_path, AgentOrigin, AgentWarning, DeclaredAgent, DeclaredAgents, Resolved, Role,
     AGENTS_LIMIT,
@@ -104,6 +106,10 @@ pub use mcp_servers::{
     McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
     ProjectMcpServers,
 };
+pub use native_memory::{
+    native_memory_source, project_key, NativeMemory, NativeMemorySource,
+    State as NativeMemoryState, MEMORY_LIMIT, MEMORY_LINES,
+};
 pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]
 pub use plan::{
@@ -115,8 +121,8 @@ pub use python::{KernelPython, PythonEnvOutcome, PythonSource};
 pub use rebase::{moves_base, task_base, unresolved_rebase, Bases, Conflicted, Rebased};
 pub use resume::{recap, restart_recap, unfinished_turn, Reopened};
 pub use rules::{
-    read_user, user_rules_path, Origin, RuleFile, Rules, RulesError, Skipped, UserRules,
-    RULES_LIMIT,
+    native_user_rules, read_user, user_rules_path, Audience, NativeUserRules, Origin, RuleFile,
+    Rules, RulesError, RulesFor, Skipped, UserRules, RULES_LIMIT,
 };
 pub use runtime::{
     runtime_session_key, CompletionStatus, ReviewConfig, ReviewTrigger, Reviewer, RuntimeOptions,
@@ -130,7 +136,9 @@ pub use sink::{EventSink, NullSink};
 pub use skills::{
     is_skill_path, user_skills_path, Skill, SkillOrigin, SkillWarning, Skills, SKILLS_LIMIT,
 };
-pub use task::{folder_history, written_by_a_task, Identity, Task, TurnControl, Written};
+pub use task::{
+    folder_history, written_by_a_task, AdmittedTurn, Identity, Task, TurnControl, Written,
+};
 pub use trust::{
     project_of, Declaration, DeclarationKind, Declarations, ProjectTrust, Settled,
     SkippedDeclaration, TrustRecord, TrustState,
@@ -257,8 +265,13 @@ impl Harness {
         if report && crate::taint::value_holds_secret(&payload) {
             provenance.push(crate::taint::TaintSource::redacted("worker", None));
         }
+        // Images leave first, as the journal does it: the base64 of one may look like a
+        // known token format, and redacting it would keep it from being seen as an image.
+        codeharness_store::redact::strip_images(&mut payload);
+        // The redaction with the masking, in one pass over the payload as it is: the
+        // journal redacts again what it writes, and finds nothing left.
         if let Some(values) = self.secret_values(task_id) {
-            let hits = values.mask_value(&mut payload);
+            let hits = values.sanitize_value(&mut payload).hits;
             if report {
                 provenance.extend(
                     hits.iter()

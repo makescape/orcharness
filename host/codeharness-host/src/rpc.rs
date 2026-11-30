@@ -327,6 +327,12 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.interrupt(&task_id(&call.task_id)?)?)
         }
+        // The user's Stop: the interruption and the end of the running turn, the session
+        // kept. An older harness answers « méthode inconnue » and the window interrupts.
+        "harness_stop" => {
+            let call: TaskCall = args(params)?;
+            json(host.stop(&task_id(&call.task_id)?)?)
+        }
         "harness_wake_set" => {
             let call: codeharness_rpc::session::WakeSet = args(params)?;
             host.wake_set(&task_id(&call.task_id)?, call.on)?;
@@ -1040,6 +1046,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_plan_control"
         | "harness_plan_state"
         | "harness_interrupt"
+        | "harness_stop"
         | "harness_close"
         | "harness_delete"
         | "harness_answer"

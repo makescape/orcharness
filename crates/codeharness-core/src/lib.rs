@@ -32,6 +32,7 @@ pub mod harness;
 pub mod image;
 pub mod mcp;
 pub mod permissions;
+pub mod refusal;
 pub mod secret_values;
 pub mod semver;
 pub mod taint;

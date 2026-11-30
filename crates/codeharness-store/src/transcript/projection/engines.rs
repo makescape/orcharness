@@ -108,6 +108,24 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
             flat_text(&p["model"]),
             flat_text(&p["previous"])
         ))],
+        // The engine's own compaction, not the harness's (`runtime.compacted`).
+        kind @ ("engine.claude.compacted"
+        | "engine.claude.compaction_failed"
+        | "engine.codex.compacted") => compaction(&kind["engine.".len()..], p)
+            .map(|text| vec![emit.notice(text)])
+            .unwrap_or_default(),
+        // An auxiliary session's events stay out of the thread, except its compactions: they
+        // say which session's context the engine compacted.
+        "runtime.auxiliary_event" => compaction(str_of(p, "kind"), &p["payload"])
+            .map(|text| {
+                let role = match str_of(p, "role") {
+                    "review" => "Relecteur".to_owned(),
+                    "summary" => "Résumé du contexte".to_owned(),
+                    other => format!("Session auxiliaire {other}"),
+                };
+                vec![emit.notice(format!("{role} · {text}"))]
+            })
+            .unwrap_or_default(),
         "engine.codex.error" => vec![emit.notice(flat_text(&p["error"]))],
         "engine.codex.warning" => vec![emit.notice(capped(&flat_text(&p["message"])))],
         // Only the limits that stopped or slowed the engine.
@@ -119,8 +137,71 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
                 str_of(info, "status")
             ))]
         }
+        // A relay after a refused turn (`quota_fallback` with a cause): what was decided,
+        // as `relay key=value … · reason` for a window to say in its words.
+        kind if kind.ends_with(".quota_fallback") && !p["cause"].is_null() => {
+            vec![emit.notice(relay_notice(p))]
+        }
         kind => acp(emit, kind),
     }
+}
+
+/// `relay decision=wait from=claude to=- limit=seven_day resets=<ms> due=<ms> · <reason>`:
+/// `-` for what is unknown. The values never hold a space: ids, window names, numbers.
+pub(super) fn relay_notice(p: &Value) -> String {
+    let word = |value: &Value| match value {
+        Value::String(text) if !text.is_empty() => text.replace(char::is_whitespace, "_"),
+        Value::Number(number) => number.to_string(),
+        _ => "-".into(),
+    };
+    let resets = if p["resetsAtMs"].is_null() {
+        &p["window"]["resetsAtMs"]
+    } else {
+        &p["resetsAtMs"]
+    };
+    format!(
+        "relay decision={} from={} to={} limit={} resets={} due={} · {}",
+        word(&p["decision"]),
+        word(&p["from"]),
+        word(&p["to"]),
+        word(&p["cause"]["refusal"]["limit"]),
+        word(resets),
+        word(&p["dueMs"]),
+        str_of(p, "reason")
+    )
+}
+
+/// The notice of an engine compaction, by the engine event's kind without `engine.`
+/// (as an auxiliary session journals it); `None` for any other event.
+fn compaction(kind: &str, p: &Value) -> Option<String> {
+    Some(match kind {
+        "claude.compacted" => claude_compaction(p),
+        "claude.compaction_failed" => match p["error"].as_str().filter(|e| !e.trim().is_empty()) {
+            Some(error) => format!(
+                "Échec de la compaction du contexte par Claude Code : {}",
+                capped(error)
+            ),
+            None => "Échec de la compaction du contexte par Claude Code.".into(),
+        },
+        "codex.compacted" => "Contexte compacté par Codex.".into(),
+        _ => return None,
+    })
+}
+
+/// `Contexte compacté par Claude Code (automatique) : 181000 → 42000 jetons.`, with only
+/// what the boundary said: no trigger, no size after, or neither.
+fn claude_compaction(p: &Value) -> String {
+    let trigger = match p["trigger"].as_str() {
+        Some("auto") => " (automatique)",
+        Some("manual") => " (manuelle)",
+        _ => "",
+    };
+    let sizes = match (p["preTokens"].as_u64(), p["postTokens"].as_u64()) {
+        (Some(pre), Some(post)) => format!(" : {pre} → {post} jetons"),
+        (Some(pre), None) => format!(" : {pre} jetons avant"),
+        _ => String::new(),
+    };
+    format!("Contexte compacté par Claude Code{trigger}{sizes}.")
 }
 
 /// `engine.<agent>.<what>` of an ACP agent (DEV-ESC-69): its reasoning, a refusal and
@@ -294,6 +375,146 @@ mod tests {
             &entries[3].content[0],
             Block::ToolResult { status, tool_use_id, .. } if status == "error" && tool_use_id == "i1"
         ));
+    }
+
+    #[test]
+    fn an_engine_compaction_is_a_notice_with_what_the_engine_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let add = |kind: &str, payload| {
+            journal.append("t", Some(1), kind, payload).unwrap();
+        };
+        add(
+            "engine.claude.compacted",
+            json!({ "trigger": "auto", "preTokens": 181000, "postTokens": 42000, "durationMs": 9100 }),
+        );
+        add(
+            "engine.claude.compacted",
+            json!({ "trigger": "manual", "preTokens": 90000, "postTokens": null, "durationMs": null }),
+        );
+        add(
+            "engine.claude.compacted",
+            json!({ "trigger": null, "preTokens": null, "postTokens": null, "durationMs": null }),
+        );
+        add(
+            "engine.claude.compaction_failed",
+            json!({ "error": "trop long" }),
+        );
+        add("engine.claude.compaction_failed", json!({ "error": null }));
+        add(
+            "engine.codex.compacted",
+            json!({ "id": "cc-1", "turnId": "U1" }),
+        );
+        let notices: Vec<_> = project(&journal.task_events("t").unwrap())
+            .into_iter()
+            .map(|entry| match &entry.content[0] {
+                Block::Notice { text, .. } => text.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                "Contexte compacté par Claude Code (automatique) : 181000 → 42000 jetons.",
+                "Contexte compacté par Claude Code (manuelle) : 90000 jetons avant.",
+                "Contexte compacté par Claude Code.",
+                "Échec de la compaction du contexte par Claude Code : trop long",
+                "Échec de la compaction du contexte par Claude Code.",
+                "Contexte compacté par Codex.",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_auxiliary_session_compaction_is_a_notice_that_names_its_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let add = |payload| {
+            journal
+                .append("t", Some(1), "runtime.auxiliary_event", payload)
+                .unwrap();
+        };
+        add(json!({ "role": "review", "kind": "claude.compacted",
+            "payload": { "trigger": "auto", "preTokens": 150000, "postTokens": 30000, "durationMs": 5000 } }));
+        add(
+            json!({ "role": "summary", "kind": "codex.compacted", "payload": { "id": "cc-2", "turnId": "U2" } }),
+        );
+        add(
+            json!({ "role": "review", "kind": "claude.compaction_failed", "payload": { "error": "trop long" } }),
+        );
+        add(json!({ "role": "other", "kind": "codex.compacted", "payload": { "id": "cc-3" } }));
+        // Every other event of an auxiliary session stays out of the thread.
+        add(
+            json!({ "role": "review", "kind": "claude.reasoning", "payload": { "text": "secret" } }),
+        );
+        let notices: Vec<_> = project(&journal.task_events("t").unwrap())
+            .into_iter()
+            .map(|entry| match &entry.content[0] {
+                Block::Notice { text, .. } => text.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                "Relecteur · Contexte compacté par Claude Code (automatique) : 150000 → 30000 jetons.",
+                "Résumé du contexte · Contexte compacté par Codex.",
+                "Relecteur · Échec de la compaction du contexte par Claude Code : trop long",
+                "Session auxiliaire other · Contexte compacté par Codex.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_relay_decision_is_a_notice_and_a_dispatch_decision_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let add = |kind: &str, payload| {
+            journal.append("t", Some(2), kind, payload).unwrap();
+        };
+        // Before a dispatch: said by `task.engine_changed`, not here.
+        add(
+            "engine.claude.quota_fallback",
+            json!({ "decision": "switch", "from": "claude", "to": "codex", "reason": "r" }),
+        );
+        add(
+            "engine.claude.quota_fallback",
+            json!({
+                "decision": "wait", "from": "claude", "to": null, "dueMs": 1_800_000_030_000_i64,
+                "resetsAtMs": 1_800_000_000_000_i64,
+                "reason": "quota de claude épuisé, aucune instance de secours disponible : attente",
+                "cause": { "failedSeq": 7, "refusal": { "kind": "quota", "limit": "seven_day" } },
+            }),
+        );
+        add(
+            "engine.scripted.quota_fallback",
+            json!({
+                "decision": "switch", "from": "scripted", "to": "scripted-b",
+                "window": { "limit": "seven_day", "resetsAtMs": null },
+                "reason": "quota de scripted épuisé : bascule sur scripted-b",
+                "cause": { "failedSeq": 9, "refusal": { "kind": "quota", "limit": "seven_day" } },
+            }),
+        );
+        let entries = project(&journal.task_events("t").unwrap());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].content[0],
+            Block::Notice {
+                kind: "engine.claude.quota_fallback".into(),
+                text: "relay decision=wait from=claude to=- limit=seven_day resets=1800000000000 \
+                    due=1800000030000 · quota de claude épuisé, aucune instance de secours disponible : attente"
+                    .into()
+            }
+        );
+        assert_eq!(
+            entries[1].content[0],
+            Block::Notice {
+                kind: "engine.scripted.quota_fallback".into(),
+                text: "relay decision=switch from=scripted to=scripted-b limit=seven_day resets=- \
+                    due=- · quota de scripted épuisé : bascule sur scripted-b"
+                    .into()
+            }
+        );
     }
 
     #[test]

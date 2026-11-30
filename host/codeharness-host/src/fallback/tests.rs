@@ -28,6 +28,7 @@ fn window(limit: &str, used: Option<f64>, resets_at_ms: Option<i64>) -> UsageWin
 fn ready(driver: &str, used: f64) -> Observed {
     Observed::Ready {
         driver: driver.into(),
+        subscription: None,
         usage: Usage::Windows {
             windows: vec![window("five_hour", Some(used), Some(NOW + 3_600_000))],
             live: true,
@@ -38,6 +39,7 @@ fn ready(driver: &str, used: f64) -> Observed {
 fn unknown_usage(driver: &str) -> Observed {
     Observed::Ready {
         driver: driver.into(),
+        subscription: None,
         usage: Usage::Unknown("Claude Code ne donne pas les quotas de ce compte".into()),
     }
 }
@@ -217,6 +219,7 @@ fn unknown_usage_is_never_zero_and_decides_nothing() {
         "claude",
         Observed::Ready {
             driver: "claude".into(),
+            subscription: None,
             usage: Usage::Windows {
                 windows: vec![window("five_hour", None, None)],
                 live: false,
@@ -351,6 +354,7 @@ fn an_open_window_or_an_api_key_instance_is_used_and_a_past_reset_is_open() {
         "claude",
         Observed::Ready {
             driver: "claude".into(),
+            subscription: None,
             usage: Usage::Windows {
                 windows: vec![window("five_hour", Some(100.0), Some(NOW - 1))],
                 live: true,
@@ -371,6 +375,7 @@ fn an_open_window_or_an_api_key_instance_is_used_and_a_past_reset_is_open() {
             "claude-cle",
             Observed::Ready {
                 driver: "claude".into(),
+                subscription: None,
                 usage: Usage::NoQuota,
             },
         ),
@@ -382,6 +387,36 @@ fn an_open_window_or_an_api_key_instance_is_used_and_a_past_reset_is_open() {
         &mut world,
     );
     assert_eq!(switched_to(&decision), Some("claude-cle"));
+}
+
+#[test]
+fn another_sign_in_to_the_same_subscription_is_no_fallback() {
+    let signed = |driver: &str, used: f64, subscription: &str| Observed::Ready {
+        driver: driver.into(),
+        usage: Usage::Windows {
+            windows: vec![window("seven_day", Some(used), Some(NOW + 3_600_000))],
+            live: true,
+        },
+        subscription: Some(subscription.into()),
+    };
+    let mut world = World::new(&[
+        ("claude", signed("claude", 100.0, "claude:a@x.fr:org")),
+        ("claude-cli", signed("claude", 10.0, "claude:a@x.fr:org")),
+        ("codex", signed("codex", 30.0, "codex:a@x.fr:")),
+    ]);
+    let decision = run(
+        &policy(&[("claude", &["claude-cli", "codex"])]),
+        "claude",
+        None,
+        &mut world,
+    );
+    assert_eq!(switched_to(&decision), Some("codex"));
+    assert_eq!(decision.skipped[0].instance.as_str(), "claude-cli");
+    assert!(
+        decision.skipped[0].reason.contains("même abonnement"),
+        "{}",
+        decision.skipped[0].reason
+    );
 }
 
 #[test]

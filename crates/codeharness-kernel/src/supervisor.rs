@@ -4,6 +4,7 @@ use crate::{
     Breach, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
     LimitsReport,
 };
+use codeharness_protocol::ToKernel;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -39,6 +40,10 @@ pub struct KernelStart {
     /// does not count against the budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_for: Option<Breach>,
+    /// How many JSON variables kept from the earlier kernel were set in this one before
+    /// its first cell. A count: their names may be data.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub restored: usize,
     /// For the model, when the earlier kernel was stopped between cells: no
     /// cell's result said so. Not journaled: `stoppedFor` is.
     #[serde(skip)]
@@ -63,6 +68,15 @@ impl KernelSupervisor {
 
     /// Returns `Some` when a kernel had to be (re)started for this call.
     pub fn ensure_started(&mut self) -> Result<Option<KernelStart>, KernelError> {
+        self.ensure_started_with(Default::default)
+    }
+
+    /// [`Self::ensure_started`]; a kernel started now gets the JSON variables `restore`
+    /// returns, called only then.
+    pub fn ensure_started_with(
+        &mut self,
+        restore: impl FnOnce() -> serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Option<KernelStart>, KernelError> {
         if self.kernel.as_ref().is_some_and(Kernel::is_alive) {
             return Ok(None);
         }
@@ -84,7 +98,9 @@ impl KernelSupervisor {
         if self.crashes.len() >= MAX_RESTARTS {
             return Err(KernelError::CrashLoop);
         }
-        let kernel = Kernel::spawn(&self.config)?;
+        let variables = restore();
+        let restored = variables.len();
+        let kernel = Kernel::spawn_with(&self.config, variables)?;
         let state_lost = self.lost.is_some();
         let (stopped_for, notice) = self.lost.take().unwrap_or_default();
         let start = KernelStart {
@@ -94,6 +110,7 @@ impl KernelSupervisor {
             state_lost,
             limits: kernel.limits().clone(),
             stopped_for,
+            restored,
             notice,
         };
         if let Ok(mut slot) = self.interrupt.lock() {
@@ -120,6 +137,24 @@ impl KernelSupervisor {
         kernel.exec(code, &self.config, handler)
     }
 
+    /// Settles a `pending` kept output of the last cell: renamed into place, or
+    /// deleted, by the kernel itself. Gone kernel: nothing to settle (the next one
+    /// deletes the `.part` when it starts). False when the word could not be sent.
+    pub fn settle_kept_output(&mut self, number: u64, keep: bool) -> bool {
+        self.kernel
+            .as_mut()
+            .filter(|k| k.is_alive())
+            .is_some_and(|kernel| kernel.send(&ToKernel::KeepOutput { number, keep }).is_ok())
+    }
+
+    /// Where the kernel keeps a pending output once settled with `keep`.
+    pub fn kept_output_path(&self, number: u64) -> std::path::PathBuf {
+        self.config
+            .scratch_dir
+            .join(crate::OUTPUTS_DIR)
+            .join(format!("{number}.txt"))
+    }
+
     pub fn shutdown(&mut self) {
         if let Ok(mut slot) = self.interrupt.lock() {
             *slot = None;
@@ -144,6 +179,10 @@ impl Drop for KernelSupervisor {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Clone)]

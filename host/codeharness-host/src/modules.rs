@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 /// The flags a window may set. `engine.sandbox` stays a choice made on the machine itself.
 const SETTABLE: &[Flag] = &[
     Flag::QuotaFallback,
+    Flag::QuotaWait,
     Flag::SecretsBroker,
     Flag::ProvidersDeclarative,
     Flag::Schedules,

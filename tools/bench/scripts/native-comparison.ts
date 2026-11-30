@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { cp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import protocol from '../native-comparison/protocol.json'
 import { armArgs, armProblems, programChanges, programs, reviewFile, reviewPolicy, runProblem, type Arm } from './runtime-rules'
@@ -22,6 +22,9 @@ const pilot = process.argv.includes('--pilot')
 const repeats = pilot ? 1 : protocol.repeat
 if (!protocol.model.startsWith('claude-opus-') || protocol.effort !== 'medium') throw new Error('Claude reference benchmarks require Opus medium')
 const problems = armProblems(protocol.arms as Arm[])
+// Native Claude Code reads the user's ~/.claude/CLAUDE.md only from a folder under the home (it walks up
+// the parents; `--setting-sources=project,local` keeps it from reading it as the user's): equal rules need both.
+if ((protocol.arms as Arm[]).some((arm) => arm.userRules) && !data.startsWith(`${homedir()}/`)) problems.push(`userRules needs --data under ${homedir()}, where native Claude Code reads ~/.claude/CLAUDE.md`)
 if (problems.length) throw new Error(`Protocol: ${problems.join('; ')}`)
 const digest = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex')
 type Job = { name: string; arm: Arm; repeat: number; dir: string }

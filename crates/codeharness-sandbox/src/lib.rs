@@ -20,6 +20,8 @@ mod backend;
 mod seatbelt;
 /// Test support of the whole workspace: one place says why a test is skipped.
 pub mod testing;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows_guard;
 
 #[cfg(feature = "host")]
 pub use backend::settle_server_backend;
@@ -29,6 +31,7 @@ pub use backend::{
     LANDLOCK, NONE, SANDBOX_ENV,
 };
 pub use seatbelt::{engine_home_paths, seatbelt_policy};
+pub use windows_guard::{windows_preconditions, windows_trial_launch};
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -71,6 +74,24 @@ pub struct SandboxProfile {
     /// that exist when the child starts: an ACL is on a file, a read-only mount
     /// over a path, not on a name to come.
     pub write_denied: Vec<PathBuf>,
+    /// Writable roots (the task's worktree) whose [`GIT_ENTRY`] the child may never
+    /// create, replace, rename or remove, and beneath which [`GIT_SETTINGS`] are never
+    /// written: fixed names, never resolved through a link nor read from what the
+    /// checkout says, so that git run by the user's IDE or shell prompt cannot be
+    /// handed code by a cell. The rest of a `.git` directory stays writable (a cell
+    /// commits in place). Seatbelt holds all of it whatever exists, and pins the root
+    /// and each writable folder above it in place. Linux holds what exists when the
+    /// child starts, by mounts over the entries found then, and only while those
+    /// entries stay in place (SECURITY.md). An AppContainer holds none of it: its rule
+    /// on a protected path also denies deleting children of the folder, here `.git`,
+    /// where git renames and removes its lock files.
+    pub git_protected: Vec<PathBuf>,
+    /// Experimental `sandbox.windows_guard`, off: see `windows_guard.rs`.
+    pub windows_guard: bool,
+    /// Experimental `sandbox.linux_absent_guard`, off (`None`): on Linux, the folder where
+    /// the launcher records the placeholders it makes for absent `write_denied` paths
+    /// (`linux/absent.rs`). Means nothing on any other platform.
+    pub linux_absent_guard: Option<PathBuf>,
     /// Readable only, even if located under a denied root (the kernel script).
     pub readable: Vec<PathBuf>,
     /// Never readable (the user's home: keys, tokens, shell history).
@@ -102,6 +123,12 @@ pub enum Services {
     Network,
 }
 
+/// The entry git looks for at a worktree's root (see [`SandboxProfile::git_protected`]).
+pub const GIT_ENTRY: &str = ".git";
+/// Beneath a `.git` directory, where git reads by default the settings that run code
+/// (`core.fsmonitor`, hooks) or that move where it reads them (`commondir`).
+pub const GIT_SETTINGS: [&str; 4] = ["config", "config.worktree", "commondir", "hooks"];
+
 /// Paths an engine process may use under `engine.sandbox`, on top of its own
 /// binary, account directory and keychain (added by the engine crate).
 #[derive(Debug, Clone, Default)]
@@ -123,6 +150,9 @@ impl EngineSandbox {
             writable: writable.iter().chain(&self.writable).cloned().collect(),
             writable_siblings: Vec::new(),
             write_denied: Vec::new(),
+            git_protected: Vec::new(),
+            windows_guard: false,
+            linux_absent_guard: None,
             readable,
             denied: default_denied_roots(),
             services: Services::Engine,

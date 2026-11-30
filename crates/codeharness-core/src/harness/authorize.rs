@@ -108,9 +108,11 @@ impl Harness {
                     return Ok(Decision::Allow);
                 }
                 let mut card_input = journal_preview(input);
-                codeharness_store::redact::redact_value(&mut card_input);
-                if let Some(values) = self.secret_values(task_id) {
-                    values.mask_value(&mut card_input);
+                match self.secret_values(task_id) {
+                    Some(values) => {
+                        values.sanitize_value(&mut card_input);
+                    }
+                    None => codeharness_store::redact::redact_value(&mut card_input),
                 }
                 let card = Card {
                     id: format!("card-{}", self.next_card.fetch_add(1, Ordering::SeqCst) + 1),

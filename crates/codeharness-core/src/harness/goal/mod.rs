@@ -303,10 +303,14 @@ fn facts(events: &[Event], turn: u32) -> TurnFacts {
     TurnFacts {
         turn,
         goal_turn: started.is_some_and(|e| e.payload["goal"].is_object()),
+        // An interruption by its code; any other failure by what the thread says of it
+        // (`tool_call_limit` alone would not tell the user what to do).
         failed: of_turn().find(|e| e.kind == "turn.failed").map(|e| {
-            e.payload["reason"]
-                .as_str()
+            let reason = e.payload["reason"].as_str();
+            reason
+                .filter(|reason| *reason == "interrupted")
                 .or(e.payload["error"].as_str())
+                .or(reason)
                 .unwrap_or("échec")
                 .to_owned()
         }),

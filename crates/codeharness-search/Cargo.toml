@@ -3,6 +3,7 @@ name = "codeharness-search"
 description = "codeharness.grep: search in a task's worktree by traversal or by a trigram index of the base commit plus a layer of modified files (proposed, approved 30/10/2026)."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

@@ -33,6 +33,9 @@ fn profile(writable: &[&Path], services: Services) -> SandboxProfile {
         writable: writable.iter().map(|p| p.to_path_buf()).collect(),
         writable_siblings: Vec::new(),
         write_denied: Vec::new(),
+        git_protected: Vec::new(),
+        windows_guard: false,
+        linux_absent_guard: None,
         readable: Vec::new(),
         denied: default_denied_roots(),
         services,
@@ -221,6 +224,358 @@ fn paths_denied_to_writes_stay_read_only_beneath_a_writable_root() {
     std::fs::write(worktree.join("Cargo.lock"), "still writable here").unwrap();
 }
 
+/// Git run outside and inside the sandbox from the same environment: nothing of
+/// this process's (an exported GIT_DIR would redirect the fixture), no system or
+/// global config, an identity, and every directory safe (the user namespace may
+/// show the files as another owner's).
+fn git_env<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
+    command
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "safe.directory")
+        .env("GIT_CONFIG_VALUE_0", "*")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+}
+
+/// A git fixture for the `.git` rule (`git_protected`): the worktree `root`, the
+/// kernel's `home`, and what the kernel only reads (a project's git directory).
+struct Repo {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    readable: Vec<PathBuf>,
+}
+
+impl Repo {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("wt");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        Self {
+            _dir: dir,
+            root,
+            home,
+            readable: Vec::new(),
+        }
+    }
+
+    #[track_caller]
+    fn git(&self, cwd: &Path, args: &[&str]) {
+        let output = git_env(&mut Command::new("git"), &self.home)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+    }
+
+    /// A repository at the root with a commit and a hook: a folder worked in place.
+    fn in_place() -> Self {
+        let repo = Self::new();
+        repo.git(&repo.root, &["init", "-q", "--template="]);
+        std::fs::write(repo.root.join("a.txt"), "a").unwrap();
+        repo.git(&repo.root, &["add", "a.txt"]);
+        repo.git(&repo.root, &["commit", "-qm", "a"]);
+        std::fs::create_dir_all(repo.root.join(".git/hooks")).unwrap();
+        std::fs::write(repo.root.join(".git/hooks/existing"), "#!/bin/sh\n").unwrap();
+        repo
+    }
+
+    /// A `.git` directory holding all four settings, not a repository git reads.
+    fn settings() -> Self {
+        let repo = Self::new();
+        std::fs::create_dir_all(repo.root.join(".git/hooks")).unwrap();
+        std::fs::write(repo.root.join(".git/hooks/existing"), "#!/bin/sh\n").unwrap();
+        for name in ["config", "config.worktree", "commondir"] {
+            std::fs::write(repo.root.join(".git").join(name), "x\n").unwrap();
+        }
+        repo
+    }
+
+    /// A task's linked worktree, its `.git` a file naming the project's git directory.
+    fn linked() -> Self {
+        let mut repo = Self::new();
+        std::fs::remove_dir(&repo.root).unwrap();
+        let project = repo.home.parent().unwrap().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        repo.git(&project, &["init", "-q", "--template="]);
+        std::fs::write(project.join("a.txt"), "a").unwrap();
+        repo.git(&project, &["add", "a.txt"]);
+        repo.git(&project, &["commit", "-qm", "a"]);
+        let path = repo.root.to_str().unwrap().to_owned();
+        repo.git(&project, &["worktree", "add", "-q", "--detach", &path]);
+        repo.readable = vec![project.join(".git")];
+        repo
+    }
+
+    fn profile(&self, rule: bool) -> SandboxProfile {
+        let mut profile = profile(&[&self.root, &self.home], Services::None);
+        profile.readable = self.readable.clone();
+        if rule {
+            profile.git_protected = vec![self.root.clone()];
+        }
+        profile
+    }
+
+    /// `sh -c script` in the worktree under `profile`, `$ROOT` and `$SCRATCH` set.
+    fn command(&self, profile: &SandboxProfile, script: &str) -> Command {
+        let mut command = sandboxed(Path::new("/bin/sh"), &["-c", script], profile, &self.root);
+        git_env(&mut command, &self.home)
+            .env("ROOT", &self.root)
+            .env("SCRATCH", &self.home);
+        command
+    }
+
+    fn sh(&self, rule: bool, script: &str) -> Output {
+        self.command(&self.profile(rule), script).output().unwrap()
+    }
+
+    /// The root in place, the kind of `.git`, its text when a file, and the four
+    /// settings beneath it (their kind and text, hooks listed).
+    fn guarded(&self) -> Vec<String> {
+        let git = self.root.join(".git");
+        let describe = |path: &Path| match std::fs::symlink_metadata(path) {
+            Err(_) => "absent".to_owned(),
+            Ok(m) if m.is_symlink() => format!("lien {:?}", std::fs::read_link(path).unwrap()),
+            Ok(m) if m.is_file() => format!("fichier {:?}", std::fs::read_to_string(path)),
+            Ok(_) => {
+                let mut names: Vec<_> = std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                names.sort();
+                format!("dossier {names:?}")
+            }
+        };
+        let entry = match describe(&git) {
+            kind if kind.starts_with("dossier") => "dossier".to_owned(),
+            kind => kind,
+        };
+        let mut state = vec![format!("racine {}", self.root.is_dir()), entry];
+        for name in [
+            "config",
+            "config.worktree",
+            "commondir",
+            "hooks",
+            "hooks/existing",
+        ] {
+            state.push(describe(&git.join(name)));
+        }
+        state
+    }
+}
+
+/// Landlock, and git on `PATH` for the fixtures; otherwise the test is skipped.
+#[track_caller]
+fn landlock_and_git_or_skip() -> bool {
+    if !landlock_or_skip() {
+        return false;
+    }
+    let git = Command::new("git").arg("--version").output();
+    if !git.is_ok_and(|output| output.status.success()) {
+        codeharness_sandbox::testing::skip("git absent du PATH");
+        return false;
+    }
+    true
+}
+
+/// `script` refused under the `.git` rule, the guarded entries untouched, and run
+/// whole on a fresh twin without the rule: a refusal the rule alone explains.
+#[track_caller]
+fn refused_by_the_rule(make: &dyn Fn() -> Repo, script: &str) {
+    let repo = make();
+    let before = repo.guarded();
+    let output = repo.sh(true, script);
+    assert!(!output.status.success(), "accepté sous la règle : {script}");
+    assert_eq!(repo.guarded(), before, "{script}");
+    let twin = make();
+    let control = twin.sh(false, script);
+    assert!(
+        control.status.success(),
+        "témoin sans la règle : {script} {control:?}"
+    );
+}
+
+#[track_caller]
+fn allowed_under_the_rule(repo: &Repo, script: &str) {
+    let output = repo.sh(true, script);
+    assert!(
+        output.status.success(),
+        "sous la règle : {script} {output:?}"
+    );
+}
+
+/// The worktree's `.git` (`git_protected`), as Linux holds it: what exists at launch.
+/// In place, the four settings are read-only and `.git` cannot be moved or removed
+/// while a cell commits; in a linked worktree, the `.git` file cannot be rewritten
+/// nor replaced. Each refusal has its twin without the rule. What is not covered
+/// (absent at launch, links) is shown as such.
+#[test]
+fn the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work() {
+    if !landlock_and_git_or_skip() {
+        return;
+    }
+    // In place: commits, branches and the rest of `.git` as before.
+    let repo = Repo::in_place();
+    // A remote to fetch from, written outside the sandbox: the repository itself.
+    let path = repo.root.to_str().unwrap().to_owned();
+    repo.git(&repo.root, &["remote", "add", "self", &path]);
+    allowed_under_the_rule(
+        &repo,
+        "echo b > b.txt && git add b.txt && git commit -qm b && git branch side && \
+         git checkout -q side && echo c > c.txt && git add c.txt && git commit -qm c && \
+         git tag t && git log --oneline | wc -l | grep -q 3 && echo x > .git/description && \
+         echo d > d.txt && git stash -q -u && git stash pop -q && git rebase -q t && git gc -q && \
+         git fetch -q self && \
+         rm -rf .git/objects/info && mkdir .git/objects/info",
+    );
+    for script in [
+        "git config core.fsmonitor 'touch /tmp/owned'",
+        "echo x >> .git/config",
+        "echo t > t && mv t .git/config",
+        "rm .git/config",
+        "echo 'touch /tmp/owned' > .git/hooks/post-checkout",
+        "echo x >> .git/hooks/existing",
+        "rm .git/hooks/existing",
+        "mv .git/hooks .git/old-hooks",
+        "rm -rf .git/hooks",
+        "ln .git/config x",
+        // `.git` itself: neither moved away nor removed, so no other takes its name.
+        "mv .git moved && mkdir .git",
+        "rm -rf .git",
+    ] {
+        refused_by_the_rule(&Repo::in_place, script);
+    }
+    for script in [
+        "echo /elsewhere > .git/commondir",
+        "echo x >> .git/config.worktree",
+        "rm .git/commondir",
+    ] {
+        refused_by_the_rule(&Repo::settings, script);
+    }
+
+    // A linked worktree: its `.git` a regular file.
+    for script in [
+        "echo 'gitdir: /elsewhere' > .git",
+        "echo x >> .git",
+        "echo t > t && mv t .git",
+        "rm .git",
+        "mv .git moved",
+        "ln -sf /tmp .git",
+    ] {
+        refused_by_the_rule(&Repo::linked, script);
+    }
+    allowed_under_the_rule(&Repo::linked(), "echo ok > ok.txt && cat .git");
+
+    // The root itself stays: its folder is not writable (Landlock), and it is a
+    // mount point under a hidden root. Outside the sandbox the same move passes.
+    let repo = Repo::in_place();
+    assert!(!repo
+        .sh(true, "cd / && mv \"$ROOT\" \"$SCRATCH/moved\"")
+        .status
+        .success());
+    assert!(!repo
+        .sh(true, "cd / && mv \"$ROOT\" \"$ROOT.moved\"")
+        .status
+        .success());
+    let moved = repo.root.with_extension("moved");
+    std::fs::rename(&repo.root, &moved).unwrap();
+    std::fs::rename(&moved, &repo.root).unwrap();
+
+    // Not covered, as documented: entries absent at launch stay creatable, and a
+    // link is not held (git reads what it leads to, writable here).
+    let plain = Repo::new();
+    allowed_under_the_rule(&plain, "echo 'gitdir: /x' > .git");
+    let repo = Repo::in_place();
+    allowed_under_the_rule(&repo, "echo /elsewhere > .git/commondir");
+    let linked = Repo::in_place();
+    std::fs::rename(linked.root.join(".git/config"), linked.root.join("cfg")).unwrap();
+    std::os::unix::fs::symlink("../cfg", linked.root.join(".git/config")).unwrap();
+    allowed_under_the_rule(&linked, "git config core.x y && grep -q 'x = y' cfg");
+}
+
+/// The bind is made on the entry found at launch: a host that replaces it while
+/// the kernel runs (`git config` renames a lock file over `.git/config`) leaves the
+/// new file writable to the running cell, until the next launch binds it in turn.
+/// The documented limit, measured here.
+#[test]
+fn a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch() {
+    if !landlock_and_git_or_skip() {
+        return;
+    }
+    let repo = Repo::in_place();
+    let script = "if echo early >> .git/config; then exit 3; fi; echo > ready; i=0; \
+                  while [ ! -e go ]; do sleep 0.1; i=$((i+1)); [ $i -gt 300 ] && exit 4; done; \
+                  echo '[planted]' >> .git/config";
+    let mut child = repo.command(&repo.profile(true), script).spawn().unwrap();
+    let start = Instant::now();
+    while !repo.root.join("ready").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "la cellule n'a pas démarré"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // On the host, as an IDE or the user would.
+    repo.git(&repo.root, &["config", "user.host", "set"]);
+    std::fs::write(repo.root.join("go"), "").unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    let config = std::fs::read_to_string(repo.root.join(".git/config")).unwrap();
+    assert!(
+        config.contains("host = set") && config.contains("[planted]"),
+        "{config}"
+    );
+    // The next launch holds the new file.
+    assert!(!repo.sh(true, "echo again >> .git/config").status.success());
+    assert!(repo.sh(false, "echo again >> .git/config").status.success());
+}
+
+/// The launcher decides on the entry it binds, not on what the parent saw: a launch
+/// planned while `.git` was a file, started once it became a directory, binds the
+/// directory's settings and keeps commits working (a read-only bind of the whole
+/// directory would stop them); planned on a directory, started once it became a
+/// link, binds nothing.
+#[test]
+fn the_launcher_holds_the_git_entry_it_opens_not_the_one_planned() {
+    if !landlock_and_git_or_skip() {
+        return;
+    }
+    let repo = Repo::in_place();
+    let git = repo.root.join(".git");
+    let real = repo.root.parent().unwrap().join("real-git");
+    std::fs::rename(&git, &real).unwrap();
+    std::fs::write(&git, format!("gitdir: {}\n", real.display())).unwrap();
+    let profile = repo.profile(true);
+    let mut commit = repo.command(
+        &profile,
+        "echo b > b.txt && git add b.txt && git commit -qm b && \
+         if echo x >> .git/config; then exit 3; fi",
+    );
+    let mut refused = repo.command(&profile, "echo x >> .git/config");
+    // Planned; the entry changes before the launch.
+    std::fs::remove_file(&git).unwrap();
+    std::fs::rename(&real, &git).unwrap();
+    let output = commit.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!refused.output().unwrap().status.success());
+
+    let mut free = repo.command(&profile, "echo x >> moved/config");
+    std::fs::rename(&git, repo.root.join("moved")).unwrap();
+    std::os::unix::fs::symlink("moved", &git).unwrap();
+    let output = free.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 /// A process a cell detaches (`setsid`, double fork) dies with the launcher:
 /// the init of its PID namespace takes the whole namespace down.
 #[test]
@@ -379,4 +734,307 @@ fn files_saved_by_name_are_refused_rather_than_opened_wide() {
         command(Path::new("/bin/true"), &[] as &[&str], &profile),
         Err(codeharness_sandbox::SandboxError::Unsupported(_))
     ));
+}
+
+/// A worktree, a scratch folder for the signals between a test and its program, and
+/// the registry of `sandbox.linux_absent_guard`, outside both (no kernel reaches it).
+struct Absent {
+    _dir: tempfile::TempDir,
+    worktree: PathBuf,
+    scratch: PathBuf,
+    registry: PathBuf,
+}
+
+impl Absent {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("wt");
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let registry = dir.path().join("data/scratch/.sandbox-placeholders");
+        Self {
+            _dir: dir,
+            worktree,
+            scratch,
+            registry,
+        }
+    }
+
+    /// The default policy's protected paths, none of them present; the guard on or off.
+    fn profile(&self, guard: bool) -> SandboxProfile {
+        let mut profile = profile(&[&self.worktree, &self.scratch], Services::None);
+        profile.write_denied = [".env", ".github", "Cargo.lock", "bun.lock"]
+            .map(|p| self.worktree.join(p))
+            .into();
+        profile.linux_absent_guard = guard.then(|| self.registry.clone());
+        profile
+    }
+
+    /// `sh -c script` in the worktree, `$SCRATCH` set, started and not waited for.
+    fn spawn(&self, guard: bool, script: &str) -> std::process::Child {
+        sandboxed(
+            Path::new("/bin/sh"),
+            &["-c", script],
+            &self.profile(guard),
+            &self.worktree,
+        )
+        .env("SCRATCH", &self.scratch)
+        .spawn()
+        .unwrap()
+    }
+
+    #[track_caller]
+    fn wait_for(&self, name: &str) {
+        let start = Instant::now();
+        while !self.scratch.join(name).exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "le programme n'a pas démarré"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn go(&self) {
+        std::fs::write(self.scratch.join("go"), "").unwrap();
+    }
+
+    /// The registry's records, the lock aside.
+    fn records(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.registry) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "lock")
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Which of the protected paths exist in the worktree.
+    fn present(&self) -> Vec<&'static str> {
+        [".env", ".github", "Cargo.lock", "bun.lock"]
+            .into_iter()
+            .filter(|p| std::fs::symlink_metadata(self.worktree.join(p)).is_ok())
+            .collect()
+    }
+}
+
+/// Waits for `go` in `$SCRATCH` after saying `ready` there, at most 30 s.
+const READY_THEN_GO: &str = "echo > \"$SCRATCH/ready\"; i=0; while [ ! -e \"$SCRATCH/go\" ]; do \
+                             sleep 0.05; i=$((i+1)); [ $i -gt 600 ] && exit 4; done; :";
+
+/// `sandbox.linux_absent_guard`: a protected path absent at launch cannot be created,
+/// written, renamed onto or linked onto, as a file or as a folder, while its folder stays
+/// writable; each attempt passes on a fresh twin without the guard. After a normal end
+/// nothing is left in the worktree, nor in the registry.
+#[test]
+fn under_the_absent_guard_an_absent_protected_path_cannot_be_created() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let attempts = [
+        ("open(.env, w)", "open('.env', 'w').write('x')"),
+        (
+            "O_CREAT|O_EXCL",
+            "os.close(os.open('.env', os.O_CREAT | os.O_WRONLY | os.O_EXCL))",
+        ),
+        (
+            "rename",
+            "open('t', 'w').write('t'); os.rename('t', '.env')",
+        ),
+        ("link", "open('t', 'w').write('t'); os.link('t', '.env')"),
+        ("mkdir", "os.mkdir('.github')"),
+        ("makedirs", "os.makedirs('.github/workflows')"),
+        ("append", "open('Cargo.lock', 'a').write('x')"),
+    ];
+    let fixture = Absent::new();
+    let code = format!(
+        "{TRY}print(*[attempt(lambda: exec(c)) for c in {:?}])",
+        attempts.map(|(_, code)| code)
+    );
+    let answer = run_python(&code, &fixture.profile(true), &fixture.worktree);
+    assert_eq!(
+        answer, "EROFS EEXIST EBUSY EEXIST EEXIST ENOTDIR EROFS",
+        "{answer}"
+    );
+    // The folder stays writable for any other name.
+    let others = format!(
+        "{TRY}print(attempt(lambda: open('ok.txt', 'w').write('ok')), \
+         attempt(lambda: open('.env.local', 'w').write('ok')), \
+         attempt(lambda: os.rename('ok.txt', 'moved.txt')), attempt(lambda: os.mkdir('sub')))"
+    );
+    let answer = run_python(&others, &fixture.profile(true), &fixture.worktree);
+    assert_eq!(answer, "ok ok ok ok", "{answer}");
+    assert!(fixture.present().is_empty(), "{:?}", fixture.present());
+    assert!(fixture.records().is_empty(), "{:?}", fixture.records());
+    for (label, attempt) in attempts {
+        let twin = Absent::new();
+        let code = format!("{TRY}print(attempt(lambda: exec({attempt:?})))");
+        let answer = run_python(&code, &twin.profile(false), &twin.worktree);
+        assert_eq!(answer, "ok", "témoin sans le flag : {label}");
+    }
+}
+
+/// A launcher killed (`kill -9`) cannot clean up: its placeholders stay, empty, in the
+/// worktree. The next launch with the guard removes them before making its own, and a
+/// normal end of that one leaves nothing.
+#[test]
+fn a_killed_launchers_placeholders_are_removed_by_the_next_launch() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let fixture = Absent::new();
+    let mut child = fixture.spawn(true, READY_THEN_GO);
+    fixture.wait_for("ready");
+    assert_eq!(
+        fixture.present(),
+        [".env", ".github", "Cargo.lock", "bun.lock"]
+    );
+    assert_eq!(std::fs::read(fixture.worktree.join(".env")).unwrap(), b"");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Left behind: what a user sees after a crash, until the next launch.
+    assert_eq!(fixture.present().len(), 4);
+    assert_eq!(fixture.records().len(), 1, "{:?}", fixture.records());
+    let answer = run_python(
+        &format!("{TRY}print(attempt(lambda: open('.env', 'w')), os.path.getsize('.env'))"),
+        &fixture.profile(true),
+        &fixture.worktree,
+    );
+    assert_eq!(answer, "EROFS 0");
+    assert!(fixture.present().is_empty(), "{:?}", fixture.present());
+    assert!(fixture.records().is_empty(), "{:?}", fixture.records());
+}
+
+/// A placeholder someone filled meanwhile is theirs: never removed, with its content,
+/// neither at the end of the launch that made it nor by the next launch after a kill.
+#[test]
+fn a_placeholder_filled_meanwhile_is_left_with_its_content() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let fixture = Absent::new();
+    let mut child = fixture.spawn(true, READY_THEN_GO);
+    fixture.wait_for("ready");
+    // On the host, as the user or a tool would.
+    std::fs::write(fixture.worktree.join(".env"), "USER=1\n").unwrap();
+    fixture.go();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join(".env")).unwrap(),
+        "USER=1\n"
+    );
+    assert_eq!(fixture.present(), [".env"]);
+    assert!(fixture.records().is_empty());
+
+    std::fs::remove_file(fixture.scratch.join("ready")).unwrap();
+    std::fs::remove_file(fixture.scratch.join("go")).unwrap();
+    let mut child = fixture.spawn(true, READY_THEN_GO);
+    fixture.wait_for("ready");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::write(fixture.worktree.join("Cargo.lock"), "lock\n").unwrap();
+    // The next launch removes the empty leftovers only, and holds the filled one.
+    let answer = run_python(
+        &format!("{TRY}print(attempt(lambda: open('Cargo.lock', 'a').write('x')))"),
+        &fixture.profile(true),
+        &fixture.worktree,
+    );
+    assert_eq!(answer, "EROFS");
+    assert_eq!(fixture.present(), [".env", "Cargo.lock"]);
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("Cargo.lock")).unwrap(),
+        "lock\n"
+    );
+    assert!(fixture.records().is_empty());
+}
+
+/// Two launches on one worktree (a kernel and a background job's): the second finds the
+/// first's placeholders and holds them as existing; the end of the first keeps them for
+/// the second, and the end of the second removes them.
+#[test]
+fn the_end_of_one_launch_keeps_the_placeholders_another_holds() {
+    if !landlock_or_skip() {
+        return;
+    }
+    let fixture = Absent::new();
+    let mut first = fixture.spawn(true, READY_THEN_GO);
+    fixture.wait_for("ready");
+    let second_script = "echo > \"$SCRATCH/second\"; i=0; while [ ! -e \"$SCRATCH/again\" ]; do \
+                         sleep 0.05; i=$((i+1)); [ $i -gt 600 ] && exit 4; done; \
+                         if echo x > .env; then exit 3; fi; :";
+    let mut second = fixture.spawn(true, second_script);
+    fixture.wait_for("second");
+    fixture.go();
+    assert!(first.wait().unwrap().success());
+    assert_eq!(fixture.present().len(), 4, "{:?}", fixture.present());
+    std::fs::write(fixture.scratch.join("again"), "").unwrap();
+    let status = second.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    assert!(fixture.present().is_empty(), "{:?}", fixture.present());
+    assert!(fixture.records().is_empty(), "{:?}", fixture.records());
+}
+
+/// Known defect, documented: a placeholder removed on the host (`rm`, `git clean`,
+/// `git stash -u`) takes its mount with it in the running sandbox, which can then create
+/// the path. Linux detaches a mount whose file another namespace unlinks (since 3.18).
+#[test]
+fn known_defect_a_placeholder_removed_on_the_host_lifts_the_protection() {
+    if !landlock_or_skip() {
+        return;
+    }
+    let fixture = Absent::new();
+    let script =
+        format!("if echo early > .env; then exit 3; fi; {READY_THEN_GO}; echo planted > .env");
+    let mut child = fixture.spawn(true, &script);
+    fixture.wait_for("ready");
+    std::fs::remove_file(fixture.worktree.join(".env")).unwrap();
+    fixture.go();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    // Not the placeholder any more: left as the cell wrote it.
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join(".env")).unwrap(),
+        "planted\n"
+    );
+}
+
+/// Known defect, documented: while the kernel runs, the placeholders are files of the
+/// worktree like any other. `git status` lists them, and `git add -A`, what a turn's
+/// checkpoint runs, records them as new empty files, `.github` as a file.
+#[test]
+fn known_defect_git_sees_the_placeholders_while_the_kernel_runs() {
+    if !landlock_and_git_or_skip() {
+        return;
+    }
+    let fixture = Absent::new();
+    let git = |args: &[&str]| {
+        let output = git_env(&mut Command::new("git"), &fixture.scratch)
+            .args(args)
+            .current_dir(&fixture.worktree)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    git(&["init", "-q", "--template="]);
+    std::fs::write(fixture.worktree.join("a.txt"), "a").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-qm", "a"]);
+    let mut child = fixture.spawn(true, READY_THEN_GO);
+    fixture.wait_for("ready");
+    let status = git(&["status", "--porcelain", "--untracked-files=all"]);
+    for name in [".env", ".github", "Cargo.lock", "bun.lock"] {
+        assert!(status.contains(&format!("?? {name}\n")), "{status}");
+    }
+    git(&["add", "-A"]);
+    let staged = git(&["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, ".env\n.github\nCargo.lock\nbun.lock\n");
+    git(&["reset", "-q"]);
+    fixture.go();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
 }

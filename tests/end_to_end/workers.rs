@@ -135,6 +135,43 @@ impl Engine for Hang {
     }
 }
 
+/// A worker whose account's weekly quota runs out after it wrote half its work: one
+/// cell that writes `partial.txt`, then the provider refuses the turn (a `quota` refusal).
+struct QuotaRefused {
+    wrote: bool,
+    refused: bool,
+}
+
+impl Engine for QuotaRefused {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn start_turn(&mut self, _consigne: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn next(&mut self, _last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if !self.wrote {
+            self.wrote = true;
+            return Ok(EngineStep::UseTool {
+                id: "half".into(),
+                name: "run_code".into(),
+                input: json!({ "code": write("partial.txt", "moitié\n") }),
+            });
+        }
+        self.refused = true;
+        Err(EngineError("You've hit your weekly limit".into()))
+    }
+
+    fn refusal(&self) -> Option<codeharness::refusal::Refusal> {
+        self.refused.then(|| codeharness::refusal::Refusal::Quota {
+            limit: Some("seven_day".into()),
+            resets_at_ms: None,
+        })
+    }
+}
+
 /// A successful worker held until the test explicitly releases its completion.
 struct CompleteOnRelease(Arc<AtomicBool>);
 
@@ -216,6 +253,10 @@ impl WorkerSource for Workers {
             let mut engine: Box<dyn Engine> = match prompt.as_str() {
                 "hang" => Box::new(Hang(release)),
                 "complete-on-release" => Box::new(CompleteOnRelease(release)),
+                "quota-refused" => Box::new(QuotaRefused {
+                    wrote: false,
+                    refused: false,
+                }),
                 _ => Box::new(worker_engine(&prompt)),
             };
             let _ = harness.run_turn(&mut task, &prompt, engine.as_mut());

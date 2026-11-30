@@ -3,7 +3,7 @@
 //! their former module names; the bench lives in `codeharness-bench`.
 
 pub use codeharness_core::{
-    analysis, engine, flags, harness, image, permissions, secret_values, taint, usage,
+    analysis, engine, flags, harness, image, permissions, refusal, secret_values, taint, usage,
 };
 pub use codeharness_engine_acp as acp;
 pub use codeharness_engine_claude as claude;

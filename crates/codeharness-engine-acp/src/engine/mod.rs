@@ -58,7 +58,14 @@ pub struct AcpEngine {
     cwd: Option<PathBuf>,
     session: Option<Session>,
     turn_timeout: Duration,
+    /// The turn timeout, counted from the prompt or the last tool result sent back.
     deadline: Option<Instant>,
+    /// [`codeharness_core::engine::ACTIVITY_WINDOW`].
+    activity_window: Duration,
+    /// The last update of this session's running prompt, once accepted, that carries new
+    /// text or reasoning of its model (`turn::model_activity`), since the prompt or the last
+    /// tool result: what extends the turn timeout.
+    last_activity: Option<Instant>,
     prompt_accepted: bool,
     /// Id of the `session/prompt` of the running turn.
     prompt: Option<Value>,
@@ -82,6 +89,11 @@ pub struct AcpEngine {
     exit: Option<EngineExit>,
     /// A failed turn, returned once the steps before it are journaled.
     failed: Option<String>,
+    /// Why the agent's provider refused the failed turn, read from its error's words.
+    refusal: Option<codeharness_core::refusal::Refusal>,
+    /// The running turn's stop ([`Engine::watch_stop`]), watched once the agent showed
+    /// its provider took the prompt.
+    stop_probe: codeharness_core::engine::StopProbe,
 }
 
 impl AcpEngine {
@@ -110,6 +122,8 @@ impl AcpEngine {
             session: None,
             turn_timeout,
             deadline: None,
+            activity_window: codeharness_core::engine::ACTIVITY_WINDOW,
+            last_activity: None,
             prompt_accepted: false,
             prompt: None,
             steps: VecDeque::new(),
@@ -127,7 +141,16 @@ impl AcpEngine {
             stopped: None,
             exit: None,
             failed: None,
+            refusal: None,
+            stop_probe: Default::default(),
         })
+    }
+
+    /// How long the spent turn timeout still waits after the model's last update
+    /// ([`codeharness_core::engine::turn_deadline`]). The host and the CLI keep
+    /// [`codeharness_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
+    pub fn set_activity_window(&mut self, window: Duration) {
+        self.activity_window = window;
     }
 
     /// The task folder, where the session opens. Fixed once it is open.
@@ -277,6 +300,21 @@ impl AcpEngine {
         Ok(())
     }
 
+    /// When the running prompt is cut: the turn timeout, or, once the prompt was accepted, the
+    /// activity window after the model's last new output, whichever is later, up to the
+    /// ceiling. `None` between turns.
+    pub(super) fn turn_deadline(&self) -> Option<Instant> {
+        self.deadline.map(|deadline| {
+            codeharness_core::engine::turn_deadline(
+                deadline,
+                self.turn_timeout,
+                self.prompt_accepted,
+                self.last_activity,
+                self.activity_window,
+            )
+        })
+    }
+
     /// Cancels the running turn, then stops the agent: later turns fail with `reason`.
     /// `cap`: stopped for a cap (budget, time limit), which is not a crash.
     fn stop(&mut self, reason: &str, cap: bool) {
@@ -370,21 +408,39 @@ impl Engine for AcpEngine {
         self.tracker.clear();
         self.context = None;
         self.failed = None;
+        self.refusal = None;
+        self.last_activity = None;
         self.deadline = Some(Instant::now() + self.turn_timeout);
         Ok(())
+    }
+
+    fn refusal(&self) -> Option<codeharness_core::refusal::Refusal> {
+        self.refusal.clone()
     }
 
     fn prompt_accepted(&self) -> bool {
         self.prompt_accepted
     }
 
+    fn watch_stop(&mut self, stop: codeharness_core::engine::StopProbe) {
+        self.stop_probe = stop;
+    }
+
+    /// Once the agent showed its provider took the prompt, a stop of the turn is looked at
+    /// every second of silence, and returned as an error with its reason: the turn then
+    /// ends by its usual stop path. Nothing else changes, and before that nothing at all.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        // As a stop seen between two steps: the last tool's result is not sent.
+        if self.prompt_accepted && self.deadline.is_some() {
+            self.stop_probe.check()?;
+        }
         if let Some(result) = last {
             let waiting = self
                 .waiting
                 .take()
                 .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
             // A card or a sub-agent can take minutes: the limit is on the agent's own time.
+            self.last_activity = None;
             self.deadline = Some(Instant::now() + self.turn_timeout);
             match waiting {
                 Waiting::Call(call) => call.answer(&result),
@@ -412,9 +468,12 @@ impl Engine for AcpEngine {
                     continue;
                 }
             }
-            let Some(deadline) = self.deadline else {
+            let Some(deadline) = self.turn_deadline() else {
                 return Ok(EngineStep::Done);
             };
+            if self.prompt_accepted {
+                self.stop_probe.check()?;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let reason = format!(

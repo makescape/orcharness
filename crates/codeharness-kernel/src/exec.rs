@@ -105,6 +105,7 @@ impl Kernel {
                 error: None,
                 duration_ms: 0,
                 limit: None,
+                kept_output: None,
             });
         }
         if let Err(error) = self.send(&ToKernel::Exec {
@@ -145,6 +146,7 @@ impl Kernel {
             error: Some(breach.message(after)),
             duration_ms: started.elapsed().as_millis() as u64,
             limit: Some(breach),
+            kept_output: None,
         }
     }
 
@@ -170,6 +172,7 @@ impl Kernel {
                     error: None,
                     duration_ms: elapsed(),
                     limit: None,
+                    kept_output: None,
                 });
             }
             let wait = deadline.saturating_duration_since(Instant::now());
@@ -239,14 +242,22 @@ impl Kernel {
                     value,
                     error,
                     duration_ms,
+                    kept_output,
+                    variables,
                 })) if exec_id == id => {
+                    // With the final result only: one snapshot per cell, never one mid-cell.
+                    if let Some(values) = variables {
+                        handler.on_variables(values);
+                    }
                     let status = match status {
                         ExecStatus::Ok => Outcome::Ok,
                         ExecStatus::Error => Outcome::Error,
                         ExecStatus::Interrupted => Outcome::Interrupted,
                     };
                     if let (Outcome::Interrupted, Some(breach)) = (status, over_cpu) {
-                        return Ok(self.over(breach, After::Kept, started));
+                        let mut outcome = self.over(breach, After::Kept, started);
+                        outcome.kept_output = kept_output;
+                        return Ok(outcome);
                     }
                     // Under a job, an allocation beyond the cap fails in Python.
                     let refused = (status == Outcome::Error
@@ -260,6 +271,7 @@ impl Kernel {
                             error.unwrap_or_default().trim_end(),
                             outcome.error.unwrap_or_default()
                         ));
+                        outcome.kept_output = kept_output;
                         return Ok(outcome);
                     }
                     return Ok(ExecOutcome {
@@ -268,6 +280,7 @@ impl Kernel {
                         error,
                         duration_ms,
                         limit: None,
+                        kept_output,
                     });
                 }
                 Ok(Event::Limit { exec_id, breach }) => match breach {
@@ -324,6 +337,7 @@ impl Kernel {
                         ),
                         duration_ms: elapsed(),
                         limit: None,
+                        kept_output: None,
                     });
                 }
                 // Before the cell's deadline: the handler asked to be woken.
@@ -355,6 +369,7 @@ impl Kernel {
                         }),
                         duration_ms: elapsed(),
                         limit: None,
+                        kept_output: None,
                     });
                 }
                 Err(RecvTimeoutError::Disconnected) => {

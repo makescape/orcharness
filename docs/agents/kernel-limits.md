@@ -10,8 +10,8 @@ each task, worker and sub-agent (`delegate` uses its task kernel's configuration
 
 - **memory**: what the kernel and its processes hold together;
 - **cell CPU time**: user and system time, from all its processes and all cores, counted from the start of the cell.
-  This differs from wall time (`exec_timeout`, 60 s): it stops a cell using multiple cores (a `Pool`, two subprocesses)
-  earlier, whereas wall time would let it burn the machine until the end.
+  This differs from wall time (`exec_timeout`, 60 s): it stops a cell using multiple cores (threads, two subprocesses; a
+  `multiprocessing.Pool` does not start in a confined cell on macOS, `kernel-python.md`) earlier, whereas wall time would let it burn the machine until the end.
 
 Sole owner: `limits/` in `codeharness-kernel` (`KernelLimits`, `Watch`, one `Meter` per platform). `codeharness-core` only resolves
 the values (`Harness::kernel_limits`) and journals them; the Windows job remains in `codeharness-sandbox` (`appcontainer/usage.rs`),

@@ -11,6 +11,23 @@ use serde_json::{json, Value};
 
 const METHOD_NOT_FOUND: i64 = -32601;
 
+/// The closed list of `session/update`s that show the model writing new content, and so extend
+/// the turn timeout ([`codeharness_core::engine::turn_deadline`]): a text chunk of its answer
+/// or of its reasoning that is not empty. Only for this session's running prompt (the caller's
+/// `provider`); an update names the session, not the prompt, so a late one of the previous
+/// prompt cannot be told apart: the ceiling bounds that. Everything else extends nothing: tool
+/// calls (their ids can repeat) and their progress, usage, mode, command and plan updates,
+/// requests, another session's updates, and any notification not listed here.
+fn model_activity(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str(),
+        Some("agent_message_chunk" | "agent_thought_chunk")
+    ) && update["content"]["type"] == "text"
+        && update["content"]["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+}
+
 impl AcpEngine {
     /// A fatal error stops the agent: a session that broke a rule does not go on.
     pub(super) fn handle_or_stop(&mut self, incoming: Incoming) -> Result<(), EngineError> {
@@ -122,6 +139,11 @@ impl AcpEngine {
     }
 
     fn update(&mut self, update: &Value, provider: bool) -> Result<(), EngineError> {
+        // Before the match, which may mark the acceptance: the deadline the update was waited
+        // for, which an expired one must not revive.
+        let waited_for = self
+            .turn_deadline()
+            .filter(|_| provider && model_activity(update));
         let text = || update["content"]["text"].as_str().unwrap_or_default();
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" if update["content"]["type"] == "text" => {
@@ -175,6 +197,14 @@ impl AcpEngine {
             // Plans, commands, options and notices change nothing codeharness runs.
             _ => {}
         }
+        // Read after the match, which marks the acceptance this update may bring.
+        if let Some(deadline) = waited_for.filter(|_| self.prompt_accepted) {
+            if let Some(at) =
+                codeharness_core::engine::live_activity(deadline, std::time::Instant::now())
+            {
+                self.last_activity = Some(at);
+            }
+        }
         Ok(())
     }
 
@@ -186,7 +216,9 @@ impl AcpEngine {
         let result = match rpc::answer("session/prompt", message) {
             Ok(result) => result,
             Err(error) => {
-                self.failed = Some(error.to_string());
+                let text = error.to_string();
+                self.refusal = codeharness_core::refusal::classify_text(&text);
+                self.failed = Some(text);
                 return;
             }
         };

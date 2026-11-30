@@ -17,6 +17,15 @@ this Mac on 12/11/2026; its local contract validation lives in the app's data di
 The preflight prints the estimate from the medium campaign of 09/11: 2.11 M tokens, 14 min of runs, 4.28 $ API
 equivalent for 27 runs (`native` 1.540 $, `sdk` 0.779 $, `verified` 1.957 $), with Claude Code 2.1.319.
 
+**Superseded by the [ladder](../ladder/README.md) (26/11/2026)**, which plays these cases among others for every model and effort. **Protocol 5 (26/11/2026):** two arms only, `native` and `sdk-only` (`claude.sdk` on, `runtime.context` and
+`runtime.verify` off), the configuration the app ships with codeharness 0.2.0, so the campaign says whether the
+shipped harness is still cheaper than native Claude Code. 3 cases × 2 arms × 3 repetitions, 18 runs. The `sdk` and
+`verified` arms described below belong to protocols 3 and 4. The cases `ledger`, `slots` and `quota` of the 12/11
+campaigns are not in this repository and are not run.
+**Protocol 6 (28/11/2026):** the `sdk-only` arm takes `--user-rules`, so both arms read the user's rule files: native
+Claude Code reads `~/.claude/CLAUDE.md` from a campaign folder under the home, codeharness gives it to its engine. The
+campaign refuses a `--data` folder outside the home. Without equal rules, a quality comparison measures the rules.
+
 Protocol fixed before the campaign in `protocol.json`: 3 cases × 3 configurations ×
 3 repetitions, 27 runs total. Native/SDK/review order rotates per repetition.
 Same CLI account, one Claude Code binary for all arms (recorded per campaign; 2.1.319 on 09/11), Opus 5.5 model,

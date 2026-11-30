@@ -96,8 +96,8 @@ pub enum TaintSource {
     File { path: String },
     /// The redaction removed a value: from a cell's output (`cell`), from the
     /// parameters (`host.call`) or the result (`host.result`) of a host
-    /// `method`, from a sub-agent's cell (`agent`), or from an event of the
-    /// native tool `method` (`native`).
+    /// `method`, from a sub-agent's cell (`agent`), from an event of the
+    /// native tool `method` (`native`), or from Claude Code's notes (`native_memory`).
     Redacted {
         at: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +249,8 @@ fn place_fr(at: &str, method: &Option<String>, inside: bool) -> String {
         "worker" => format!("{of_the} résultat d'un travailleur"),
         "native" if inside => format!("dans l'outil natif {method}"),
         "native" => format!("de l'outil natif {method}"),
+        "native_memory" if inside => "dans les notes de Claude Code".into(),
+        "native_memory" => "des notes de Claude Code".into(),
         _ => format!("{} sortie d'une cellule", the[2]),
     }
 }
@@ -262,6 +264,7 @@ fn place_en(at: &str, method: &Option<String>) -> String {
         "agent" => "in a sub-agent's cell".into(),
         "worker" => "in a worker's result".into(),
         "native" => format!("in the native tool {method}"),
+        "native_memory" => "in Claude Code's notes from earlier sessions".into(),
         _ => "in a cell's output".into(),
     }
 }

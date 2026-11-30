@@ -2,7 +2,7 @@
 
 ## Harness on Linux
 
-On Linux, the `landlock` backend (DEV-ESC-27, `codeharness-sandbox/src/linux/`) is selected without an environment variable as soon as the kernel has Landlock ABI 4 (Linux 6.7: files and TCP ports) and unprivileged user namespaces work, including `/proc` in the PID namespace; otherwise there is no backend, and the refusal says what to enable (`lsm=landlock`, `kernel.unprivileged_userns_clone`, on Ubuntu 23.10 and later `kernel.apparmor_restrict_unprivileged_userns=0` or an AppArmor `userns,` profile). A probe (`--probe` of the launcher) checks this once per process. `CODEHARNESS_SANDBOX=none` always refuses; `host` (`codeharness-server`) and `container` (bench), when explicitly selected, take precedence over Landlock. `codeharness-server` (SSH machine) also uses Landlock when available on the machine, and sets `CODEHARNESS_SANDBOX=host` only as a fallback, with the reason for that refusal (DEV-ESC-86, 08/11/2026, `remote-hosts.md`); the static musl binary compiles and applies Landlock and seccomp as they are (measured on 08/11/2026 in Docker, aarch64).
+On Linux, the `landlock` backend (DEV-ESC-27, `codeharness-sandbox/src/linux/`) is selected without an environment variable as soon as the kernel has Landlock ABI 4 (Linux 6.7: files and TCP ports) and unprivileged user namespaces work, including `/proc` in the PID namespace; otherwise there is no backend, and the refusal names the situation and what to do (table under "When the sandbox cannot start"). A probe (`--probe` of the launcher) checks this once per process. `CODEHARNESS_SANDBOX=none` always refuses; `host` (`codeharness-server`) and `container` (bench), when explicitly selected, take precedence over Landlock. `codeharness-server` (SSH machine) also uses Landlock when available on the machine, and sets `CODEHARNESS_SANDBOX=host` only as a fallback, with the reason for that refusal (DEV-ESC-86, 08/11/2026, `remote-hosts.md`); the static musl binary compiles and applies Landlock and seccomp as they are (measured on 08/11/2026 in Docker, aarch64).
 Measured on Linux 7.2 (OrbStack, aarch64), ABI 10, in a `rust:1` container launched with `--security-opt seccomp=unconfined` (Docker's seccomp profile refuses `unshare`) and `--security-opt systempaths=unconfined` (a masked `/proc` cannot be remounted), never `--privileged`.
 
 Every child goes through a launcher, as on Windows: the executable itself (`--codeharness-sandbox-launch`, `run_launcher_if_asked` at the start of `main`), or the `codeharness-sandbox-launch` binary next to a test binary. No `pre_exec`: the harness has threads, and after a `fork` it could neither allocate nor enter a user namespace (`unshare(CLONE_NEWUSER)` is refused for a process with multiple threads). Three processes: the launcher, held by the caller, enters new user (same uid), mount and PID namespaces, prepares mounts and relays its signals; init, PID 1 in the namespace, mounts its `/proc`, reaps orphans and dies with the launcher (`PDEATHSIG`); the program is confined by Landlock then seccomp just before its `exec`. When init dies, the kernel kills the whole PID namespace: a `setsid` or double `fork` from a cell survives neither its kernel nor the harness. The launcher exits like the program (code or same signal). A cell sees the pids in its namespace, not those of the host.
@@ -10,10 +10,188 @@ Every child goes through a launcher, as on Windows: the executable itself (`--co
 Confinement does not use cgroup v2: only the `user@<uid>.service` subtree of a systemd session is delegated to the user; an SSH session is not, and Docker mounts `/sys/fs/cgroup` read-only (measured). The PID namespace serves this role without root or delegation. A kernel's memory and CPU caps (DEV-ESC-87) use cgroup v2 when delegated, otherwise monitoring from the host: `docs/agents/kernel-limits.md`.
 
 - **Files**: Landlock only grants access, so access is granted root by root around denied roots (`default_denied_roots`: `/home`, `/root`, `/tmp`, `/var/tmp`, `/dev/shm`, `/run/user`, `/run/media`, `/media`, `/mnt` and `$HOME`), then the task paths. Landlock allows `stat`: in the mount namespace, each denied root is covered with an empty, read-only tmpfs where task paths are remounted in their place (`ns::hide`). A denied path therefore responds as "absent" (`FileNotFoundError`), not "refused": tests normalize this to the macOS case (`hidden_is_refused`). A folder containing a denied path (`/`, `/run`) cannot be listed.
-- **Protected paths** (`write_denied`): remounted read-only onto themselves (`ns::protect`): writing returns `EROFS`, deleting or renaming returns `EBUSY` (mount point), a hard link returns `EXDEV`. Accepted differences, as on Windows: a path absent at launch (a `.env` to be created) remains creatable, and moving a parent folder of a nested protected path carries the mount with it, thus freeing the name.
+- **Protected paths** (`write_denied`): remounted read-only onto themselves (`ns::protect`): writing returns `EROFS`, deleting or renaming returns `EBUSY` (mount point), a hard link returns `EXDEV`. Accepted differences, as on Windows: a path absent at launch (a `.env` to be created) remains creatable (why, and the experimental flag that holds it, below), and moving a parent folder of a nested protected path carries the mount with it, thus freeing the name. The worktree's `.git` (`git_protected`) is held at each launch by the launcher itself (`ns::protect_git`), by descriptors: `<worktree>/.git` is opened once with `O_PATH | O_NOFOLLOW` and the kind seen on that descriptor decides, so a `.git` that changed kind after the parent planned the launch is held as it is then, never as it was (a read-only bind of a whole `.git` directory would stop commits in place). A regular file (a linked worktree's) is bound read-only over itself; in a directory, each of `config`, `config.worktree`, `commondir` and `hooks` that exists and is not a link is bound read-only, then the directory is bound over itself writable with those mounts inside it, so that it cannot be renamed or removed (a mount point is busy) while objects, refs and the index stay writable. Each bind is made from the descriptor onto the same descriptor with the mount API (`open_tree`, `mount_setattr`, `move_mount`): nothing is looked up by name again. The probe (`--probe`) makes the same read-only bind once, on a folder of a tmpfs it mounts in its own namespace, and checks that a write there fails: an environment that refuses these three calls (a seccomp profile that allows `mount` but returns `ENOSYS` for `open_tree`) is refused at backend selection, worded as below (`mount_api_refusal`), instead of failing every launch in a worktree with a `.git`. The guarantee is narrower than on macOS: entries that exist at launch, while they stay in place. A bind holds the inode found then; when the host replaces the entry (`git config` renames `config.lock` over `.git/config`), Linux detaches the bind and the new file inherits the worktree's write grant until the next launch binds it (measured: `a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch`). An entry absent at launch (`commondir`, a `.git` in a folder that had none) stays creatable; a link is not held. The worktree root cannot be moved: its folder is not writable (Landlock) and it is a mount point under a hidden root. Measured in the container above (Linux 7.2, git 2.47): commits, branches and tags in place pass; the settings cannot be rewritten, replaced by rename, removed or hard-linked; `.git` cannot be moved or removed; a linked worktree's `.git` file cannot be rewritten, replaced or moved; each refusal passes on a twin without the rule, and removing the bind of `.git` itself let `mv .git moved && mkdir .git` through (`the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work`, `the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`).
 - **Network**: the kernel opens no socket (seccomp on `socket(2)`: no TCP, UDP, Unix or netlink), and Landlock refuses all TCP. An engine (`Services::Engine`) can access TCP 443 and 53 (Landlock), listens on no port, and opens only IP and netlink (seccomp), never a Unix socket: no SSH agent, D-Bus, or the secret stores behind them. A `stdio+net:` server (`Services::Network`) can access any TCP port, without listening. Accepted difference: UDP to any host and port remains open to engines and `stdio+net:`, because Landlock does not filter UDP and DNS needs it (like outbound ports on Windows). `socketpair(2)` remains allowed.
 - **The rest**: seccomp also refuses the kernel keyring (`keyctl`, `add_key`, `request_key`), io_uring (which opens sockets without `socket(2)`) and injecting keystrokes into a terminal (`TIOCSTI`, `TIOCLINUX`). The program cannot signal or trace anything outside its namespace (PID namespace, `ptrace` rule and Landlock ABI 6 scopes). `SECBIT_NOROOT`: root in the namespace regains no capabilities at `exec`.
 - `writable_siblings` is refused, as under AppContainer: Landlock grants a folder, not a family of future names. The Claude CLI Account therefore does not run under `engine.sandbox` (`CLI_UNSANDBOXABLE`), enabled by default since 08/11/2026 (DEV-ESC-85, details in `permission-modes.md`): refused with this message, never launched outside the sandbox. OpenCode (`EngineLoopback`) is refused there as well.
+
+### Known limits
+
+- The default data folder is still `~/Library/Application Support/codeharness` on Linux, a macOS-style path; `CODEHARNESS_DATA` (host, `codeharnessd`) or `--data` (CLI) chooses another.
+- Moving it to the XDG location was tried and withdrawn on 29/11/2026: the new location first has to be reconciled with the sandbox's denied roots (a data home reached through a symlink, a store under a folder opened as a task) and with existing installations before it can be the default.
+
+### When the sandbox cannot start
+
+A refusal (`linux/diagnose.rs`, worded only once a check has failed; what is refused does not depend on it) says three
+things, in this order:
+
+1. what failed, as the launcher saw it: the Landlock version query and its errno or the ABI found, or the namespace step
+   (`unshare`, `/proc/self/setgroups`, `uid_map`, `gid_map`, the private mounts) and its errno;
+2. what was read, each fact with its source and never as a conclusion: `osrelease`, the list of
+   `/sys/kernel/security/lsm` (or `illisible`), each user-namespace sysctl present on this kernel and its value, the
+   `Seccomp:` mode of `/proc/self/status`, the container marker seen (`/.dockerenv`, `/run/.containerenv`), WSL1 or
+   WSL2 as told by `osrelease`;
+3. the remedies those readings make relevant, each opened by its reading, sorted by breadth (a rank in the code, so no
+   branch can misorder them): scoped to this program, then a machine-wide setting that enables a feature, then a newer
+   kernel, last what turns a protection off whole (for this container, then for the whole machine). When no reading
+   explains the failed step, it says so.
+
+The readings never hold the refusal: each file is opened without blocking, read only if it is a regular file and for
+at most 16 KiB (a FIFO or a device bound over a path is `illisible`), and the whole reading runs on a thread of its own
+with 2 s to answer (a file on a stalled FUSE or network mount, `/proc/self/exe` included); past that the refusal says
+what failed and that nothing could be read. Not covered: the thread left behind stays until its read returns (one at
+most in the host, whose status is cached), and a thread held in I/O the kernel cannot interrupt delays the launcher's
+exit; the launcher's normal path reads and writes `/proc/self` without a bound anyway (`ns::enter`), so a machine
+whose `/proc` stalls could not start a sandbox before this change either.
+
+In every case the whole Linux backend is refused: no kernel, engine or MCP server starts (fail closed;
+`codeharness-server` falls back to `host` with this reason).
+
+| Reading (and the failed step it must match) | Remedy it makes relevant | Breadth |
+|---|---|---|
+| `kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and later), any namespace step | An AppArmor profile granting `userns,` to the launcher (path in the message), loaded with `apparmor_parser -r` | program |
+| `Seccomp: 2`, Landlock query failed | Allow `landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`: in a container, a profile derived from its own; outside, the systemd unit's `SystemCallFilter=` | program |
+| `Seccomp: 2`, `unshare` or private-mount step | Allow `unshare` (`CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_NEWPID`) and `mount` (the launcher uses no `clone` with namespace flags, no `pivot_root`): container profile, or the unit's `RestrictNamespaces=` and `SystemCallFilter=` | program |
+| `lsm` list read without `landlock`, Landlock query failed | Enable it (`lsm=` on the kernel command line; under WSL2 `kernelCommandLine` in `.wslconfig`) if built in (`CONFIG_SECURITY_LANDLOCK`, `/boot/config-<version>`), otherwise a kernel that has it | machine setting |
+| `lsm` list unreadable (securityfs not mounted, often in a container), Landlock query failed | Look for `landlock` there (on the host for a container), then as above | machine setting |
+| `kernel.unprivileged_userns_clone = 0` (Debian's patch), `unshare` step only | `sysctl -w kernel.unprivileged_userns_clone=1`, kept in `/etc/sysctl.d` | machine setting |
+| `user.max_user_namespaces = 0`, `unshare` step only | A positive value | machine setting |
+| Landlock query failed, and ABI below 4 or `osrelease` before 6.7 (not listed for a namespace refusal) | A 6.7 or newer kernel (under WSL2: a WSL release shipping one, or `kernel=` in `.wslconfig`) | kernel |
+| WSL1 (`osrelease` ending in `-Microsoft`) | Convert the distribution to WSL2 (`wsl --set-version <distribution> 2`) | kernel |
+| `Seccomp: 2` and a container marker, with the program-scoped remedy above | Last resort only: `--security-opt seccomp=unconfined` (our test recipe), never `--privileged` | protection off, this container |
+| `kernel.apparmor_restrict_unprivileged_userns = 1`, any namespace step, after the profile above | Last resort: that sysctl at 0, which lifts the restriction for the whole machine | protection off, whole machine |
+| `/proc` of the namespace refused (separate message, `ns::PROC_HELP`) | `--security-opt systempaths=unconfined` | protection off |
+
+A profile for the AppArmor remedy (path to adapt), in `/etc/apparmor.d/codeharness`:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+profile codeharness /opt/codeharness/codeharness flags=(unconfined) {
+  userns,
+}
+```
+
+Cannot start today, from the kernel each ships by default (not run on those systems): Debian 12 (6.1), RHEL 9 and its
+rebuilds (5.14), Ubuntu 22.04 GA (5.15), WSL2 on its 6.6 kernel, WSL1, and Ubuntu 24.04 without the AppArmor profile or
+sysctl above (its 6.8 kernel has ABI 4). Unit tests of `diagnose.rs` replay those machines (facts shown and ordered
+remedies), a filtered container with the AppArmor restriction on, an `lsm` list without `landlock` under a filter, a
+systemd filter outside a container, and a launcher failing at `uid_map` with `unprivileged_userns_clone = 0`. Run for
+real on 29/11/2026 on Linux 7.2 (OrbStack): under Docker's default seccomp profile (uid 1000), and with
+`user.max_user_namespaces = 0` in a nested user namespace. The AppArmor, Debian sysctl, WSL and old-kernel messages
+were not seen on a real machine.
+
+### Behind `sandbox.linux_absent_guard` (off)
+
+Turned on, it can delete or create an empty file outside the worktree (defects found by review, below).
+
+By default a protected path absent at launch stays creatable, as on Windows; the broker still asks a card for each
+`fs.write` to it, and a path created during a task is protected from the next launch on. Holding it anyway was studied
+on 29/11/2026, withdrawn for the costs below, then merged behind the experimental flag `sandbox.linux_absent_guard`,
+off by default, with those costs as its known defects. Off, nothing of it runs: the parent computes nothing
+(`SandboxProfile::linux_absent_guard` is `None`), the launcher gets no new argument and makes nothing.
+
+**What it does.** A mount needs an existing target, and neither Landlock (it grants hierarchies, never a name) nor
+seccomp (it cannot read a path) can refuse one name while its folder stays writable. So, as Codex CLI does
+(`synthetic_mount_targets` of its bubblewrap launcher, with a registry to clean up), the launcher creates the target:
+
+- The parent (`launcher.rs`, `resolve`) lists each `write_denied` path that does not exist, whose folder exists beneath
+  a writable root (a protected `config/x` whose `config` is absent stays creatable), and passes them with the
+  registry's folder (`--protect-absent`, `--absent-record`). The registry is `<data>/scratch/.sandbox-placeholders`,
+  beside the tasks' scratch folders under a name no task id can take (`validate_task_id`: `a-z`, `0-9`, `-`): no
+  kernel reads or writes it. A task worked in place on `<data>/scratch` itself would reach it.
+- The launcher (`absent.rs`), before entering its namespaces, takes the registry's lock (`flock`), sweeps, then creates
+  each placeholder (`openat` with `O_CREAT | O_EXCL | O_NOFOLLOW` in its folder, opened once), notes its device and
+  inode, and appends it to its own record (`<pid>-<start time>`, one line per placeholder, `fsync`ed) before the next
+  one. Then it binds each one read-only over itself with `ns::protect`, after the existing protected paths. A path that
+  appeared meanwhile is bound as it is (a link is not bound, as with the flag off); one the sandbox could not create
+  either (`EACCES`, `EROFS`, `ENOTDIR`) is skipped; any other failure fails the launch, and what was made is removed.
+- Always a file, never a folder. The policy's protected paths are prefixes (`permissions.rs`, `protected_paths`:
+  "Worktree prefixes that always require a card"), which say nothing of the kind: `.env` and `.github` look alike. A
+  file holds the name for both kinds inside the sandbox (writing gives `EROFS`, `mkdir` `EEXIST`, anything beneath it
+  `ENOTDIR`); the consequence is that an absent `.github` shows as a file, and a host tool that creates the folder
+  `.github` while the kernel runs fails with `EEXIST`.
+- Who creates, and why the launcher: the file must exist on the real file system either way, but only the launcher
+  knows when the launch ends without a channel back to the host, and it is the one process whose death the next launch
+  can detect by its pid and start time. The host's side has no hook that runs at the kernel's end on Linux other than
+  `release()`, in `lib.rs`, hashed by the compatibility digest; creation and cleanup in one process keep the registry
+  the only state to recover.
+- Cleanup. When the program and its init have ended, the launcher, under the lock, unmounts each placeholder in its own
+  namespace (a mount point cannot be unlinked there), and removes it, through the folder's descriptor, only if it is
+  still a regular empty file with the same device and inode, and no other live launcher lists it. Then it removes its
+  record. Each launch first sweeps the records of launchers that are gone (pid absent, or its start time changed) the
+  same way, and removes those records. A second launch on the same worktree (a background job's kernel) finds the
+  first's placeholders existing, holds them as protected paths, and lists them in its own record too: the end of one
+  never removes what the other holds. A file someone filled, replaced or turned into a folder is never removed, nor
+  anything not listed.
+- What can remain after a crash: a launcher killed by `SIGKILL` cannot clean up. The kernel's own stop is graceful
+  first (`Kernel::shutdown`: the kernel exits, the launcher cleans up), but a kill (`killpg(SIGKILL)` at a timeout, an
+  interrupt past its grace, the host's exit or crash) skips it. The user then sees empty `.env`, `Cargo.lock`,
+  `bun.lock` and a `.github` file in the worktree (`git status`: `?? .env`), and its record in the registry, until the
+  next launch with the flag on anywhere on the machine removes them. Also left: a placeholder made in the moment
+  between its creation and its record line (never removed, as nothing tells it from the user's), and every leftover
+  once the flag is turned off (the default path never reads the registry, and then holds the empty files as existing
+  protected paths).
+
+**Known defects**, each the reason it is off (measured on Linux 7.2, OrbStack, `unshare -Urm` on 29/11/2026, then by the
+tests below):
+
+- The placeholders are real files of the user's worktree while the kernel runs, which in a session is most of the time.
+  `git status` lists `?? .env`, `?? Cargo.lock`, `?? bun.lock`, `?? .github` in a project that has none. Worse, a
+  turn's checkpoint runs `git add -A` (`codeharness-git`, `checkpoint::add_all`), so each placeholder is recorded as a
+  new empty file in the task's change: applying or publishing it writes an empty `.env` or `Cargo.lock` into the project
+  (read from the code; `git add -A` staging them is measured).
+- A host tool fills a placeholder as if the file were absent: `cargo metadata` wrote a 145-byte `Cargo.lock` into the
+  empty one. It is then the user's (never removed) and is held as an existing protected path from then on.
+- Removing a placeholder from outside lifts the protection without a word. Since Linux 3.18 an `unlink` or `rename` of a
+  path mounted in another namespace succeeds and detaches that mount there: after `rm .env` on the host, `echo x >
+  .env` in the running sandbox succeeds and lands in the real file. `git clean`, `git stash -u`, the user, or a launch
+  without the flag do that.
+- Inside the sandbox the path exists, empty: a cell's `os.path.exists('.env')` is true, and a tool that would have
+  created the file (`cargo build` without `Cargo.lock`) fails on the read-only one instead.
+- A kill leaves the files until the next launch with the flag, and forever once it is off (above).
+
+Found by review (`lot-flagged-takes`), read in the source, not reproduced; each with the direction of a fix the review
+gives:
+
+- The registry can direct a deletion outside the worktree. It lives under `<data>/scratch`, and a task worked in place
+  on that folder can write registry records there. The next guarded launcher trusts their paths and can delete an
+  empty file of the user's that matches a record's device and inode, outside the task's writable roots. Fix: a
+  registry beyond every task-writable root, and every sweep target checked against a trusted descriptor of the
+  worktree.
+- Cleanup can delete a replacement. A host editor that renames a filled file onto the placeholder between the
+  `fstatat` that checks it and the `unlinkat` that removes it loses that file. After a crash, inode reuse can also let a
+  new empty file pass the identity check (same device and inode). Fix: keep an entry whenever its deletion cannot be
+  tied to the object checked, and a durable identity of the creation for crash recovery.
+- Creation can follow a replaced ancestor outside the worktree. For a protected `config/sub/.env`, replacing `config`
+  by a symbolic link after the parent planned the launch redirects the launcher's open of the folder: `O_NOFOLLOW`
+  covers only the last component. Fix: resolve and bind through descriptors anchored at the worktree, refusing a link
+  in every component.
+- Two hosts with different data folders, working in place on the same folder, use separate registries. The second
+  binds the first's placeholder as an existing file; the first ends and removes it, which detaches the second's mount
+  and lifts its protection. Fix: coordinate by the worktree's identity across data folders, or refuse the overlap.
+- (minor) An ordinary I/O failure loses track of a placeholder. If the record cannot be opened (`ENOSPC`) once the
+  placeholder exists, the launch fails and nothing lists it, so nothing removes it; a failed unlink also discards its
+  record. Fix: track a creation before the fallible record write, and keep a record when its removal fails.
+
+**Tests** (`crates/codeharness-sandbox/tests/linux.rs`, run in the container above):
+`under_the_absent_guard_an_absent_protected_path_cannot_be_created` (`open` for writing `EROFS`, `O_CREAT | O_EXCL`
+`EEXIST`, `rename` onto it `EBUSY`, `link` onto it `EEXIST`, `mkdir` `EEXIST`, beneath it `ENOTDIR`, the folder
+writable for other names, nothing left after a normal end; each attempt passes on a twin without the flag),
+`a_killed_launchers_placeholders_are_removed_by_the_next_launch`, `a_placeholder_filled_meanwhile_is_left_with_its_content`,
+`the_end_of_one_launch_keeps_the_placeholders_another_holds`, and two that document defects:
+`known_defect_a_placeholder_removed_on_the_host_lifts_the_protection` and
+`known_defect_git_sees_the_placeholders_while_the_kernel_runs` (`git status` and `git add -A`). With the flag off,
+`paths_denied_to_writes_stay_read_only_beneath_a_writable_root` and the end-to-end
+`the_kernel_cannot_write_a_protected_path_itself_but_codeharness_can_after_its_card` are unchanged.
+
+**What would have to be true to turn it on by default**: the placeholders kept out of every git operation of the
+harness (checkpoints, the task's change, apply, publish) and out of what the user's tools see, which the real file
+system does not allow; or a kernel mechanism that refuses one name in a writable folder without a target (Landlock
+has none in ABI 10). Short of that, a host-side removal must be noticed and the path held again while the kernel runs,
+and the cleanup must also run when the kernel is killed. And in any case the defects found by review fixed first: no
+deletion or creation outside the worktree (a registry no task can write, every path anchored at a trusted descriptor
+of the worktree), no deletion of a replaced or reused file, and one registry per worktree whatever the data folder.
 
 ### Bench only: the reviewer's kernel without namespaces
 

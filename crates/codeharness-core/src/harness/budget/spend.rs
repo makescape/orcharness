@@ -1,6 +1,6 @@
 //! What a task spent against its budget: pure accounting, from the engine's reports
 //! and the journal, without any I/O.
-use super::prices::cost;
+use super::prices::{prompt_tokens, Prices};
 use crate::usage::TokenUsage;
 use codeharness_store::journal::Event;
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,10 @@ pub struct Added {
     pub tokens: u64,
     /// `None` when part of it has no price.
     pub usd: Option<f64>,
+    /// The cost of the part that has a price.
+    pub known_usd: f64,
+    /// Whether part of the cost is estimated ([`super::Cost::estimated`]).
+    pub estimated: bool,
     /// Models seen for the first time without a price ("?" for a model not named).
     pub unpriced: Vec<String>,
 }
@@ -92,12 +96,18 @@ pub struct Spend {
     usd: f64,
     /// Models without a price: while any, the budget in dollars does not apply.
     unpriced: Vec<String>,
+    /// Whether part of the cost is estimated: an upper bound, never below the bill.
+    estimated: bool,
     /// Limits already warned of under this budget.
     warned: Vec<Limit>,
     /// The engine's last report in the running turn, per model.
     turn: Vec<TokenUsage>,
     /// Whether the engine reported anything in the running turn.
     measured: bool,
+    /// The largest prompt counted per model in the running turn: a later report of
+    /// the same model is priced as if at least as large, as it may carry the output
+    /// of that request (Claude Code reports a request's prompt, then the turn's output).
+    turn_prompt: Vec<(Option<String>, u64)>,
 }
 
 impl Spend {
@@ -125,6 +135,11 @@ impl Spend {
         &self.unpriced
     }
 
+    /// Whether [`Self::usd`] is an estimate, possibly above the bill but never below.
+    pub fn estimated(&self) -> bool {
+        self.estimated
+    }
+
     /// A new budget, warned of afresh; what was spent stays.
     pub fn set_budget(&mut self, budget: Budget) {
         self.budget = budget;
@@ -134,6 +149,7 @@ impl Spend {
     pub fn start_turn(&mut self) {
         self.turn.clear();
         self.measured = false;
+        self.turn_prompt.clear();
     }
 
     /// Whether the engine reported tokens in the running turn.
@@ -164,18 +180,37 @@ impl Spend {
     }
 
     /// Counts `usages` (of the engine or of sub-agents) in the task.
+    /// Each usage is priced as a whole: a tier applies when its prompt, or the
+    /// largest prompt of its model earlier in the turn, is over the tier's threshold.
     pub fn add(&mut self, usages: &[TokenUsage]) -> Added {
         let mut added = Added {
             tokens: 0,
             usd: Some(0.0),
+            known_usd: 0.0,
+            estimated: false,
             unpriced: Vec::new(),
         };
         for usage in usages {
             added.tokens += usage.total();
-            match cost(usage) {
-                Some(usd) => {
-                    self.usd += usd;
-                    added.usd = added.usd.map(|sum| sum + usd);
+            let prompt = prompt_tokens(usage);
+            let floor = match self.turn_prompt.iter_mut().find(|(m, _)| *m == usage.model) {
+                Some((_, largest)) => std::mem::replace(largest, (*largest).max(prompt)),
+                None => {
+                    self.turn_prompt.push((usage.model.clone(), prompt));
+                    0
+                }
+            };
+            // A total that would not be a number counts as unknown: never journaled.
+            let cost = Prices::table()
+                .cost(usage, floor)
+                .filter(|cost| (self.usd + cost.usd).is_finite());
+            match cost {
+                Some(cost) => {
+                    self.usd += cost.usd;
+                    self.estimated |= cost.estimated;
+                    added.known_usd += cost.usd;
+                    added.estimated |= cost.estimated;
+                    added.usd = added.usd.map(|sum| sum + cost.usd);
                 }
                 None => {
                     added.usd = None;
@@ -206,6 +241,15 @@ impl Spend {
         (warnings, self.exceeded())
     }
 
+    /// Each limit that applies and is used to [`WARNING_RATIO`] or more now, whether or
+    /// not its `budget.warning` was journaled: what the model is told of (`turn/mod.rs`).
+    pub fn near_limits(&self) -> Vec<Crossing> {
+        self.levels()
+            .into_iter()
+            .filter(|c| c.used >= c.budget * WARNING_RATIO)
+            .collect()
+    }
+
     /// The first limit wholly spent: no turn starts, and a running one stops.
     pub fn exceeded(&self) -> Option<Crossing> {
         self.levels().into_iter().find(|c| c.used >= c.budget)
@@ -232,8 +276,8 @@ impl Spend {
     pub fn journal(&self, added: &Added) -> Value {
         json!({
             "tokens": self.tokens, "usd": self.usd, "priced": self.unpriced.is_empty(),
-            "unpriced": self.unpriced,
-            "added": { "tokens": added.tokens, "usd": added.usd },
+            "unpriced": self.unpriced, "estimated": self.estimated,
+            "added": { "tokens": added.tokens, "usd": added.usd, "estimated": added.estimated },
             "budget": self.budget,
         })
     }
@@ -252,6 +296,7 @@ impl Spend {
                 "budget.usage" => {
                     spend.tokens = p["tokens"].as_u64().unwrap_or(spend.tokens);
                     spend.usd = p["usd"].as_f64().unwrap_or(spend.usd);
+                    spend.estimated = p["estimated"].as_bool().unwrap_or(spend.estimated);
                     if let Some(models) = p["unpriced"].as_array() {
                         spend.unpriced = models
                             .iter()
@@ -412,6 +457,61 @@ mod tests {
         // A new budget warns afresh.
         let events = [events, vec![event("budget.set", json!({ "tokens": 5000 }))]].concat();
         assert!(Spend::journaled(&events).warned.is_empty());
+    }
+
+    #[test]
+    fn a_request_over_the_long_context_threshold_crosses_a_dollar_limit() {
+        let budget = Budget {
+            tokens: None,
+            usd: Some(1.0),
+        };
+        // 300 000 uncached input tokens of GPT-6.2 Sol: 0.60 $ at the standard rate,
+        // under the limit; 1.20 $ at the long-context rate, over it.
+        let mut spend = Spend::new(budget.clone());
+        spend.start_turn();
+        let added = spend.add(&[usage(Some("gpt-6.2-sol"), 300_000, 0)]);
+        assert!((added.usd.unwrap() - 1.2).abs() < 1e-9, "{added:?}");
+        assert!(added.estimated && spend.estimated());
+        assert_eq!(spend.exceeded().unwrap().limit, Limit::Usd);
+        // The same tokens in two requests under the threshold: exact, under the limit.
+        let mut spend = Spend::new(budget);
+        spend.start_turn();
+        for _ in 0..2 {
+            spend.add(&[usage(Some("gpt-6.2-sol"), 150_000, 0)]);
+        }
+        assert!((spend.usd().unwrap() - 0.6).abs() < 1e-9);
+        assert!(!spend.estimated());
+        assert_eq!(spend.exceeded(), None);
+    }
+
+    #[test]
+    fn the_output_reported_after_a_long_request_keeps_its_tier() {
+        let mut spend = Spend::new(Budget::default());
+        spend.start_turn();
+        // The request's prompt, then the turn's output in a report of its own.
+        let report = spend.report(&[usage(Some("gpt-6.2-sol"), 300_000, 0)]);
+        spend.add(&report);
+        let report = spend.report(&[usage(Some("gpt-6.2-sol"), 300_000, 100_000)]);
+        let added = spend.add(&report);
+        // 0.1 × 15, not 0.1 × 10.
+        assert!((added.usd.unwrap() - 1.5).abs() < 1e-9, "{added:?}");
+        // A new turn starts without the floor.
+        spend.start_turn();
+        let added = spend.add(&[usage(Some("gpt-6.2-sol"), 0, 100_000)]);
+        assert!((added.usd.unwrap() - 1.0).abs() < 1e-9, "{added:?}");
+        assert!(!added.estimated);
+        // The task's cost stays estimated, also when reopened from its journal.
+        let event = Event {
+            seq: 0,
+            ts_ms: 0,
+            task_id: "t".into(),
+            turn: Some(1),
+            kind: "budget.usage".into(),
+            payload: spend.journal(&added),
+        };
+        assert_eq!(event.payload["estimated"], true);
+        assert_eq!(event.payload["added"]["estimated"], false);
+        assert!(Spend::journaled(&[event]).estimated());
     }
 
     #[test]

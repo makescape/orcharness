@@ -1,6 +1,7 @@
 {
   "name": "@codeharness/harness-client",
   "private": true,
+  "license": "Apache-2.0",
   "version": "0.1.0",
   "description": "TypeScript of the contract between a client and the codeharness, generated from harness/host/codeharness-rpc.",
   "type": "module",

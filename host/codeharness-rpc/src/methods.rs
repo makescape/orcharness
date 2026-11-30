@@ -126,6 +126,8 @@ pub const METHODS: &[Method] = &[
     works("harness_plan_control"),
     reads("harness_plan_state"),
     reads("harness_interrupt"),
+    // Stops the running turn and keeps the session (29/11/2026); an older harness lacks it.
+    reads("harness_stop"),
     reads("harness_close"),
     works("harness_delete"),
     works("harness_answer"),

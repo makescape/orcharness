@@ -272,6 +272,9 @@ the user resumes them.",
             "coordinator": task.id, "title": title, "engine": launch.engine,
             "agent": launch.profile.as_ref().map(|p| &p["name"]),
         });
+        if !identity.relays.is_empty() {
+            worker["relays"] = json!(identity.relays);
+        }
         if let Some(slot) = slot {
             worker["plan"] = json!(slot.plan);
             worker["node"] = json!(slot.node);
@@ -311,7 +314,7 @@ the user resumes them.",
                         })
                         .transpose()
                         .map_err(|error| Refusal::Model(error.to_string()))?,
-                    ..super::super::task::Start::new(worker_mode, identity)
+                    ..super::super::task::Start::new(worker_mode, identity.identity)
                 },
             )
             .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?;
@@ -658,15 +661,31 @@ pub(in crate::harness) fn route_digest(
     ))
 }
 
-fn worker_identity(source: &dyn WorkerSource, engine: &str) -> Result<Identity, String> {
-    Ok(Identity {
-        account: source.account(engine)?,
-        instance: source.instance(engine)?,
+/// Who a worker runs as, and where it may be relayed.
+struct WorkerIdentity {
+    identity: Identity,
+    relays: Vec<String>,
+}
+
+impl std::ops::Deref for WorkerIdentity {
+    type Target = Identity;
+    fn deref(&self) -> &Identity {
+        &self.identity
+    }
+}
+
+fn worker_identity(source: &dyn WorkerSource, engine: &str) -> Result<WorkerIdentity, String> {
+    Ok(WorkerIdentity {
+        identity: Identity {
+            account: source.account(engine)?,
+            instance: source.instance(engine)?,
+        },
+        relays: source.relays(engine)?,
     })
 }
 
-fn launch_digest(launch: &Launch, identity: &Identity) -> String {
-    let payload = json!({
+fn launch_digest(launch: &Launch, identity: &WorkerIdentity) -> String {
+    let mut payload = json!({
         "engine": launch.engine,
         "model": launch.choice.model,
         "effort": launch.choice.effort,
@@ -675,6 +694,10 @@ fn launch_digest(launch: &Launch, identity: &Identity) -> String {
         "account": identity.account,
         "instance": identity.instance,
     });
+    // Only with relays: a route approved before them keeps its digest.
+    if !identity.relays.is_empty() {
+        payload["relays"] = json!(identity.relays);
+    }
     format!("{:x}", Sha256::digest(payload.to_string().as_bytes()))
 }
 

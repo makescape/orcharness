@@ -16,7 +16,9 @@ use super::{Harness, HarnessError, Task};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -121,6 +123,7 @@ impl Places {
     }
 
     /// Waits in line for a place; `false` when `stop` is set first, out of the line.
+    #[cfg(test)]
     pub(super) fn wait_take(&self, engine: &str, task: &str, stop: &AtomicBool) -> bool {
         self.wait_take_until(engine, task, None, || stop.load(Ordering::SeqCst))
     }
@@ -283,7 +286,8 @@ impl Harness {
     }
 
     /// A place for the running turn of `task` on `engine` (registry id), journaled
-    /// when it had to wait. An interruption (`agents_stop`) while in line fails the turn.
+    /// when it had to wait. An interruption (`agents_stop`) or a stop of the turn
+    /// (close, delete) while in line fails the turn.
     pub(super) fn take_place(
         &self,
         task: &Task,
@@ -307,8 +311,12 @@ impl Harness {
             "turn.queued",
             json!({ "engine": engine, "limit": limit, "running": running }),
         )?;
-        if !self.places.wait_take(engine, &task.id, &stop) {
-            return Err(HarnessError::Queued(engine.to_owned()));
+        let stopped = || stop.load(Ordering::SeqCst) || task.turn_control.stopped().is_some();
+        if !self.places.wait_take_until(engine, &task.id, None, stopped) {
+            return Err(match task.turn_control.stopped() {
+                Some(reason) => HarnessError::Stopped(reason),
+                None => HarnessError::Queued(engine.to_owned()),
+            });
         }
         let taken = place();
         self.record(
@@ -327,8 +335,8 @@ impl Harness {
         self.places.give_back(&task.id)
     }
 
-    /// Back in line for the place lent; interrupted, it takes it over the limit
-    /// rather than wait: its turn then ends.
+    /// Back in line for the place lent; interrupted or stopped, it takes it over the
+    /// limit rather than wait: its turn then ends.
     #[cfg(feature = "orchestration")]
     pub(super) fn take_back_place(&self, task: &Task, engine: Option<String>) {
         let Some(engine) = engine else { return };
@@ -339,7 +347,12 @@ impl Harness {
             self.places.force_take(&engine, &task.id);
             return;
         }
-        if !self.places.wait_take(&engine, &task.id, &task.agents_stop) {
+        let stopped =
+            || task.agents_stop.load(Ordering::SeqCst) || task.turn_control.stopped().is_some();
+        if !self
+            .places
+            .wait_take_until(&engine, &task.id, None, stopped)
+        {
             self.places.force_take(&engine, &task.id);
         }
     }

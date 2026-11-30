@@ -120,9 +120,11 @@ impl Harness {
         config.sandboxed = true;
         config.read_only = true;
         config.confined_in_container = true;
+        // Only the task's own cells keep a long output (`kernel-python.md`).
+        config.keep_outputs = false;
         config
             .helpers
-            .retain(|helper| helper != "say" && helper != "web");
+            .retain(|helper| !matches!(helper.as_str(), "say" | "web" | "rlm_variables"));
         let mut kernel = KernelSupervisor::new(config);
         self.record(
             &task.id,
@@ -296,8 +298,13 @@ impl Harness {
                             output: String::new(),
                         };
                         let result = kernel.exec(code, &mut reader)?;
-                        let (output, held) =
-                            engine_output(&result, &reader.output, false, &task.secrets.values());
+                        let (output, held) = engine_output(
+                            &result,
+                            &reader.output,
+                            false,
+                            0,
+                            &task.secrets.values(),
+                        );
                         for source in held.sources("verification") {
                             self.taint(&task.id, task.turn, &mut task.taint, source, &id)?;
                         }

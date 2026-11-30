@@ -238,6 +238,7 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
             "cases": names,
             "repeat": repeat,
             "codexModel": options.model,
+            "codexEffort": options.effort,
             "claudeModel": options.claude_model,
             "claudeEffort": options.claude_effort,
             "opencodeModel": options.opencode_model,
@@ -245,6 +246,7 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
             "claudeAccount": claude_account,
             "claudeRefusalFallback": options.claude_refusal_fallback,
             "claudeCacheTtl": options.claude_cache_ttl().map(|ttl| ttl.as_str()),
+            "userRules": options.user_rules,
             "grant": options.grant.unwrap_or_default(),
             // `--workers`: offered to every codeharness engine's task of this bench.
             "workers": options.workers,

@@ -13,6 +13,7 @@
 //! allocate and enter a user namespace (refused to a threaded process), which a
 //! `pre_exec` hook in the threaded harness could not.
 
+use super::absent::Placeholders;
 use super::filter;
 use super::ns;
 use super::plan::{parse, Plan, Request};
@@ -28,6 +29,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Exit code of a launch that failed before the program ran.
 const SETUP_FAILED: i32 = 125;
+/// Exit code of the probe's init when the bind by descriptor is refused.
+const MOUNT_REFUSED: i32 = 124;
 /// Signals passed on to the program, as if the caller had sent them to it.
 const FORWARDED: [libc::c_int; 7] = [
     libc::SIGHUP,
@@ -65,17 +68,41 @@ pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
 fn probe() -> Result<(), String> {
     let filter = filter::program(Services::None)?;
     ns::enter()?;
+    let (mut refusal_r, mut refusal_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
         -1 => return Err(format!("fork : {}", std::io::Error::last_os_error())),
-        // The PID 1 of the namespace, which alone may mount its /proc.
-        0 => std::process::exit(ns::mount_proc().map_or(SETUP_FAILED, |()| 0)),
+        // The PID 1 of the namespace, which alone may mount its /proc; then what a
+        // `.git` beneath a writable root needs at each launch (`ns::protect_git`).
+        // Here and not in the launcher: after `unshare(CLONE_NEWPID)` the launcher
+        // can start no thread, which the diagnosis of a refusal reads on.
+        0 => {
+            drop(refusal_r);
+            let code = match ns::mount_proc() {
+                Err(_) => SETUP_FAILED,
+                Ok(()) => match ns::probe_bind() {
+                    Ok(()) => 0,
+                    Err(refusal) => {
+                        let _ = refusal_w.write_all(refusal.as_bytes());
+                        MOUNT_REFUSED
+                    }
+                },
+            };
+            std::process::exit(code)
+        }
         pid => {
+            drop(refusal_w);
             let mut raw = 0;
             // SAFETY: plain syscall on our own child.
             unsafe { libc::waitpid(pid, &mut raw, 0) };
-            if code(raw) != 0 {
-                return Err(ns::PROC_HELP.into());
+            match code(raw) {
+                0 => {}
+                MOUNT_REFUSED => {
+                    let mut refusal = String::new();
+                    let _ = refusal_r.read_to_string(&mut refusal);
+                    return Err(refusal);
+                }
+                _ => return Err(ns::PROC_HELP.into()),
             }
         }
     }
@@ -83,6 +110,9 @@ fn probe() -> Result<(), String> {
         writable: Vec::new(),
         readable: Vec::new(),
         protected: Vec::new(),
+        git: Vec::new(),
+        absent: Vec::new(),
+        record: None,
         denied: Vec::new(),
         services: Services::None,
         program: PathBuf::new(),
@@ -94,6 +124,13 @@ fn probe() -> Result<(), String> {
 
 fn run(plan: &Plan) -> Result<i32, String> {
     let filter = filter::program(plan.services)?;
+    // Experimental `sandbox.linux_absent_guard`: no registry, nothing made (the flag off).
+    // Made before the namespaces, on the real file system; removed when dropped, on any
+    // return below, and by `supervise` before the launcher ends like its program.
+    let placeholders = match &plan.record {
+        None => None,
+        Some(registry) => Some(Placeholders::make(registry, &plan.absent, &plan.protected)?),
+    };
     ns::enter()?;
     let mut shown: Vec<PathBuf> = plan
         .writable
@@ -108,6 +145,12 @@ fn run(plan: &Plan) -> Result<i32, String> {
     for path in &plan.protected {
         ns::protect(path)?;
     }
+    for path in placeholders.iter().flat_map(Placeholders::to_bind) {
+        ns::protect(path)?;
+    }
+    for path in &plan.git {
+        ns::protect_git(path)?;
+    }
     let (alive_r, alive_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
     let (status_r, status_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
     // Listed now: once the init mounts its /proc, the launcher's own is gone.
@@ -115,6 +158,7 @@ fn run(plan: &Plan) -> Result<i32, String> {
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
         -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
+        // The init leaves by `exit`, never dropping the placeholders: the launcher's.
         0 => {
             drop((alive_w, status_r));
             init(plan, &filter, alive_r, status_w)
@@ -123,8 +167,10 @@ fn run(plan: &Plan) -> Result<i32, String> {
             let gone = [alive_r.as_raw_fd(), status_w.as_raw_fd()];
             drop((alive_r, status_w));
             let open: Vec<RawFd> = open.into_iter().filter(|fd| !gone.contains(fd)).collect();
-            quiet(&open, &[status_r.as_raw_fd(), alive_w.as_raw_fd()]);
-            Ok(supervise(pid, status_r, alive_w))
+            let mut keep = vec![status_r.as_raw_fd(), alive_w.as_raw_fd()];
+            keep.extend(placeholders.iter().flat_map(Placeholders::fds));
+            quiet(&open, &keep);
+            Ok(supervise(pid, status_r, alive_w, placeholders))
         }
     }
 }
@@ -224,7 +270,12 @@ fn reap(program: libc::pid_t, mut status: PipeWriter) -> i32 {
 
 /// The launcher, once the init is started: passes signals on, waits, then
 /// ends the way the program ended.
-fn supervise(init: libc::pid_t, mut status: PipeReader, _alive: PipeWriter) -> i32 {
+fn supervise(
+    init: libc::pid_t,
+    mut status: PipeReader,
+    _alive: PipeWriter,
+    placeholders: Option<Placeholders>,
+) -> i32 {
     forward_signals(init);
     let mut own = 0;
     loop {
@@ -243,6 +294,8 @@ fn supervise(init: libc::pid_t, mut status: PipeReader, _alive: PipeWriter) -> i
         // The init died first (killed with the launcher's group, or crashed).
         Err(_) => own,
     };
+    // Nothing runs in the namespace any more: before the signal below ends the launcher.
+    drop(placeholders);
     if libc::WIFSIGNALED(raw) {
         let signal = libc::WTERMSIG(raw);
         // SAFETY: plain syscalls; the caller then sees the program's signal.

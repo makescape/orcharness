@@ -1,6 +1,7 @@
 {
   "name": "codeharness-claude-sdk",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "build": "bun scripts/build.ts",

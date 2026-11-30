@@ -25,7 +25,14 @@ impl Harness {
         } else {
             self.compact_runtime(task, engine)?
         };
+        // Claude Code's notes, with the message and never in an instruction: read and
+        // masked now, after the conversation was made again if it was.
+        let memory = self.native_memory_for_turn(task, engine, context.is_some())?;
         let prompt = noted.as_deref().unwrap_or(consigne);
+        let prompt = match memory.as_ref().and_then(|memory| memory.text.as_deref()) {
+            Some(notes) => format!("{notes}\n\n{prompt}"),
+            None => prompt.to_owned(),
+        };
         let prompt = context.map_or_else(
             || prompt.to_owned(),
             |context| format!("{context}\n\nCurrent user request:\n{prompt}"),
@@ -35,6 +42,9 @@ impl Harness {
         self.save_runtime(task, engine, false)?;
         engine.start_turn(&prompt)?;
         task.note = None;
+        if let Some(memory) = memory {
+            memory.sent(task);
+        }
         task.spend.start_turn();
         Ok(())
     }
@@ -89,7 +99,7 @@ impl Harness {
             true,
         )?;
         self.check_task_system(task)?;
-        if let Some(reason) = task.turn_control.stopped() {
+        if let Some(reason) = task.turn_control.turn_stopped() {
             return Err(HarnessError::Stopped(reason));
         }
         Ok(permission_result(id, decision, denied))
@@ -106,6 +116,14 @@ impl Harness {
         if let Some(error) = &stopped {
             self.settle_stopped_usage(task, engine, &error.to_string(), "main")?;
         }
+        // A native engine's own tools may still run: its stop is finalized once, by the
+        // failure path of `run_admitted_turn`, which checkpoints only after the engine
+        // confirms they stopped (`execution_confirmed_stopped`), as at the tool-call limit.
+        if engine.uses_native_tools() {
+            if let Some(error) = stopped {
+                return Err(error.with_limit_checkpoint(super::super::LimitCheckpoint::Pending));
+            }
+        }
         let turn = task.turn;
         let checkpoint = task.worktree.checkpoint(
             &format!("codeharness {} · tour {turn}", task.id),
@@ -118,7 +136,12 @@ impl Harness {
             serde_json::to_value(&checkpoint).unwrap_or(Value::Null),
         )?;
         if let Some(error) = stopped {
-            return Err(error);
+            // The same checkpoint as any end of turn: background commands outlive it.
+            return Err(
+                error.with_limit_checkpoint(super::super::LimitCheckpoint::Created {
+                    jobs_running: task.has_rlm_jobs(),
+                }),
+            );
         }
         self.save_runtime(task, engine, true)?;
         Ok(TurnSummary {

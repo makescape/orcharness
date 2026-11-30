@@ -21,6 +21,9 @@ Coordinator/worker messaging is separately gated:
 `orchestration.mail` gates `send_task` and ordinary delivery; `orchestration.wake` gates completion
 mail and idle coordinator wakes, with a separate per-session opt-in. Both default off; see [workers.md](workers.md#messaging).
 
+The security model (trust boundaries, what each mode and platform sandbox prevents, known bypasses, secrets) is
+summarized in [SECURITY.md](../../SECURITY.md), which links each guarantee to its topic page.
+
 The Beta flag `web.access` enables [public web HostCalls](web-access.md) by default in codeharness-mode kernels.
 The machine host owns the HTTP transport and fallback engine selection.
 

@@ -7,7 +7,12 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Default)]
 pub struct Metrics {
     pub seconds: f64,
+    /// Compactions the harness ran (`runtime.compacted`, `runtime.context` only).
     pub compactions: usize,
+    /// Compactions the engine ran on its own context and reported (`engine.claude.compacted`,
+    /// `engine.codex.compacted`). Kept apart from [`Self::compactions`]: another mechanism.
+    /// An auxiliary session's (`runtime.auxiliary_event`) and the workers' count too.
+    pub engine_compactions: usize,
     pub resumes: usize,
     pub reconstructions: usize,
     /// Candidates verified (`verification.started`); kept under this name for older tables.
@@ -55,6 +60,9 @@ pub struct Metrics {
     pub refusals: Vec<Value>,
     /// Claude: list price reported by Claude Code.
     pub cost_usd: Option<f64>,
+    /// Whether codeharness marked [`Self::cost_usd`] estimated (`budget.usage`): an
+    /// upper bound, as when a long-context tier priced a report of several requests.
+    pub cost_estimated: bool,
     /// Files changed since the base commit, and how many of them a journal
     /// event names as written (see [`traced_writes`]).
     pub changed_files: usize,
@@ -134,7 +142,7 @@ pub(super) fn cache_trace(events: &[Event]) -> Option<CacheTrace> {
 /// read, for `model`: at the write duration the run used, else the 5 minute one; a
 /// provider that bills no cache write (OpenAI) bills it as input.
 fn cold_premium(model: &str, usages: &[codeharness_core::usage::TokenUsage]) -> Option<f64> {
-    let price = codeharness_core::harness::price(model)?;
+    let price = codeharness_core::harness::price(model)?.standard;
     let of_model = || usages.iter().filter(|u| u.model.as_deref() == Some(model));
     let write = if of_model().any(|u| u.cache_write_long > 0) {
         price.cache_write_long
@@ -276,6 +284,7 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .iter()
             .filter(|e| e.kind == "runtime.compacted")
             .count(),
+        engine_compactions: events.iter().filter(|e| engine_compaction(e)).count(),
         resumes: events
             .iter()
             .filter(|e| e.kind == "runtime.resumed")
@@ -318,6 +327,7 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
                 }
             },
         ),
+        cost_estimated: measured.is_some_and(|e| e.payload["estimated"] == true),
         changed_files: 0,
         traced_files: 0,
         workers: events.iter().filter(|e| e.kind == "worker.spawned").count(),
@@ -352,8 +362,12 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .filter(|e| e.kind == "permission.card")
             .count(),
     };
+    // The cold cost is rebuilt at the standard rates: only for a run whose costs used
+    // them exactly (no tier applied, `estimated` never set); else unknown.
+    let compiled_standard = normalized.iter().all(|e| e.payload["estimated"] != true);
     metrics.cold_cost_usd = trace
         .as_ref()
+        .filter(|_| compiled_standard)
         .and_then(|t| cold_cost(metrics.cost_usd, t, &usages, &metrics.models));
     metrics
 }
@@ -381,6 +395,16 @@ pub(super) fn percent(rate: Option<f64>) -> String {
     rate.map_or("—".into(), |r| format!("{:.0} %", r * 100.0))
 }
 
+/// A compaction the engine reported, in the task's own session or nested in an auxiliary
+/// one (reviewer, summary), which journals its engine events without the `engine.` prefix.
+fn engine_compaction(e: &Event) -> bool {
+    let kind = match e.kind.as_str() {
+        "runtime.auxiliary_event" => e.payload["kind"].as_str().unwrap_or_default(),
+        kind => kind.strip_prefix("engine.").unwrap_or_default(),
+    };
+    matches!(kind, "claude.compacted" | "codex.compacted")
+}
+
 /// One decimal, rounded down: 99.96 % must not read as 100 %.
 pub(super) fn percent_tenth(rate: Option<f64>) -> String {
     rate.map_or("—".into(), |r| {
@@ -406,6 +430,7 @@ impl Metrics {
         } else {
             sum(self.cost_usd, worker.cost_usd)
         };
+        self.cost_estimated |= worker.cost_estimated;
         self.tokens = sum(self.tokens, worker.tokens);
         self.input_tokens = sum(self.input_tokens, worker.input_tokens);
         self.cached_tokens = sum(self.cached_tokens, worker.cached_tokens);
@@ -418,6 +443,7 @@ impl Metrics {
             } else {
                 sum(self.cold_cost_usd, worker.cold_cost_usd)
             };
+        self.engine_compactions += worker.engine_compactions;
         self.actions += worker.actions;
         self.failed_actions += worker.failed_actions;
         self.cards += worker.cards;

@@ -1,20 +1,23 @@
 //! `@path` inclusions of a rule file, followed only inside the task's folder.
-use super::block::{read_of, Origin, Read, Skipped, FILE_LIMIT, MAX_DEPTH};
+use super::block::{read_of, Audience, Origin, Read, Skipped, FILE_LIMIT, MAX_DEPTH};
 use crate::harness::fs::read_beneath;
 use std::path::Path;
 
-/// A file of the folder, then the files it includes, each once.
+/// A file of the folder, then the files it includes, each once for the engines
+/// of the file that includes it: the task's folder and that audience are `at`.
 pub(super) fn include(
-    root: &Path,
+    at: (&Path, Audience),
     path: String,
     data: &[u8],
     depth: usize,
-    seen: &mut Vec<String>,
+    seen: &mut Vec<(String, Audience)>,
     reads: &mut Vec<Read>,
     skipped: &mut Vec<Skipped>,
 ) {
-    seen.push(path.clone());
-    let read = read_of(path.clone(), Origin::Project, data);
+    let (root, audience) = at;
+    seen.push((path.clone(), audience));
+    let mut read = read_of(path.clone(), Origin::Project, data);
+    read.file.audience = audience;
     let targets = match depth < MAX_DEPTH {
         true => inclusions(&read.text),
         false => Vec::new(),
@@ -25,15 +28,15 @@ pub(super) fn include(
         let Some(target) = resolve(base, &target) else {
             continue;
         };
-        if seen.contains(&target) {
+        if seen.contains(&(target.clone(), audience)) {
             continue;
         }
         match read_beneath(root, &target, FILE_LIMIT) {
-            Ok((data, _)) => include(root, target, &data, depth + 1, seen, reads, skipped),
+            Ok((data, _)) => include(at, target, &data, depth + 1, seen, reads, skipped),
             // A word that only looks like a path (`@types/node`, a handle).
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                seen.push(target.clone());
+                seen.push((target.clone(), audience));
                 skipped.push(Skipped {
                     path: target,
                     reason: e.to_string(),
@@ -97,7 +100,7 @@ fn resolve(base: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::Rules;
+    use crate::harness::{Rules, RulesFor};
 
     fn write(root: &Path, path: &str, text: &str) {
         let path = root.join(path);
@@ -119,10 +122,10 @@ mod tests {
         write(&root, "docs/nested.md", "Nested rule. @../AGENTS.md");
         write(&root, "docs/code.md", "CODE");
         write(&root, "docs/fence.md", "FENCE");
-        let rules = Rules::read(&root, "", None);
+        let rules = Rules::read(&root, "", &[]);
         let paths: Vec<&str> = rules.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["AGENTS.md", "docs/style.md", "docs/nested.md"]);
-        let block = rules.block().unwrap();
+        let block = rules.block(RulesFor::Codex).unwrap();
         for absent in ["SECRET", "CODE", "FENCE"] {
             assert!(!block.contains(absent), "{absent}");
         }

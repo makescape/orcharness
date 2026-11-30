@@ -9,6 +9,9 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    // As the daemon and the CLI, which are their own launcher: a signal blocked by whoever
+    // started this one would never be passed on to the program.
+    codeharness_platform::start_with_no_signal_blocked();
     std::process::exit(codeharness_sandbox::launch(std::env::args_os().skip(1)));
 }
 

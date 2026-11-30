@@ -51,6 +51,10 @@ as before). On Windows, in `C:\codeharness\runtime\python-env\…`, interpreter 
 - **`bin`** only keeps interpreters (`python`, `python3`, `python3.N`): pip and package scripts refer to the `.part`
   folder, which the rename removes from their path. A package is run with `python -m`. Since the kernel puts this `bin`
   first on its PATH, `python` and `python3` in a subprocess are the kernel interpreter: this fixes "`python` not found".
+- **Bytecode** (28/11/2026): every kernel sets `PYTHONPYCACHEPREFIX` to `<scratch>/pycache`, so neither the kernel nor
+  the tests it runs write `__pycache__` into the worktree, where it would join the task's diff in a repository without
+  a `.gitignore` for it (seen on the `bug` bench case, which Codex natively leaves clean). Outside the sandbox, a prefix
+  the user's terminal already sets is kept.
 - Measured 08/11/2026 on macOS arm64, Homebrew Python 3.14.9: 22 s, 205 MB, pandas 3.1.1, numpy 2.5.4, matplotlib
   3.11.2, pillow 13.0.0, python-dotenv 1.2.4.
 
@@ -144,9 +148,12 @@ may take a moment." to output when this takes over 5 s (slow disk).
   are excluded. The cache and `fonts.json` (folders searched or containing a font, outside the environment, with their
   modification times) go in the environment's `codeharness-fonts/`, read-only. Failure does not fail preparation
   (`fonts: "failed: …"` in `python.env`): kernels then build their own, as before.
-- **At sandboxed kernel startup** (`spawn.rs`, `fonts::seed`): the cache is copied into `<kernel HOME>/.matplotlib`
-  (full copy then rename), and `MPLCONFIGDIR` points there; never over one the task already has. Nothing new is opened
-  for writing: this is the kernel HOME. A read-only folder would not work: matplotlib needs a writable `MPLCONFIGDIR`,
+- **At sandboxed kernel startup**: the host only names the cache (`spawn.rs`, `fonts::fresh_cache`, in
+  `CODEHARNESS_FONT_CACHE`) and points `MPLCONFIGDIR` at `<kernel HOME>/.matplotlib`; the kernel copies it there itself
+  (`_seed_font_cache`, full copy then rename), never over one the task already has. Until 28/11/2026 the host made that
+  copy, outside the sandbox, into a folder a cell can replace with a link, under a temporary name it could predict: a
+  cell could make the host overwrite any file of the user at the next kernel start. The host now writes nothing there.
+  Nothing new is opened for writing: this is the kernel HOME. A read-only folder would not work: matplotlib needs a writable `MPLCONFIGDIR`,
   otherwise it creates a temporary one with a warning. Copy: 0.2 ms. In Full access, nothing is copied: matplotlib uses
   the user's cache (`~/.matplotlib`), built once and for all.
 - **Invalidation**: if the timestamp of a `fonts.json` folder changes (font added or removed, folder appeared or
@@ -155,6 +162,133 @@ may take a moment." to output when this takes over 5 s (slow disk).
 - **Measured** 08/11/2026 (macOS arm64, Python 3.14.9, matplotlib 3.11.2, CLI debug, `demo` in Ask, cell
   `import matplotlib.pyplot` + `plot` + `savefig` PNG): before, 1.66 s cold then 0.83, 0.35 and 0.34 s; after, 0.20,
   0.20 and 0.21 s. No cache-building message in output.
+
+### Long outputs kept whole
+
+**Off by default (`kernel.keep_outputs`, experimental), with known defects (review of 28/11/2026).** Two rounds of
+review left these open, and the flag must stay off until they are fixed:
+
+- The host approves bytes it never inspected: the kernel writes the file before stdout and stderr are framed, so a
+  known value split across the two streams can be contiguous on disk, and a background thread of the cell can change
+  the staged file after the host looked at the frames.
+- A hard stop after the raw `.part` is written, or an error before the host settles it, leaves the unmasked output on
+  disk until the task runs again or is deleted.
+- The folder check can be redirected or outrun: `realpath` follows a final link before `O_NOFOLLOW` rejects it, a link
+  left by a sandboxed cell can steer the start-up cleanup after a switch to Full access, and the folder can be moved
+  into the worktree after the check, where the next git snapshot reads the raw `.part`.
+- Also open: a rename that fails still reports a saved file; a file whose name is digits that `int()` refuses (`².txt`)
+  stops every restart; eviction runs before approval; two end-to-end tests expect retention on Windows, where none
+  is kept.
+
+The design to come back to: a place the host owns, readable by the sandbox and not writable by a cell, where the
+host writes the exact bytes it masked.
+
+28/11/2026. The model reads at most 24 KiB of a cell's result (`MODEL_OUTPUT_LIMIT`, `engine.rs`): its head and tail,
+the middle replaced by `… [N octets omis] …`. Before, the middle was lost and the model ran the cell again to see it.
+Idea taken from pi (truncated bash output saved to a file whose path the model gets), rewritten for the sandbox.
+
+- **What**: what the harness received of the cell's output, stdout and stderr interleaved as written, once over
+  16 KiB (`OUTPUT_KEEP_FROM`, below what the model reads), so at most the 1 MiB the kernel sends (`OUTPUT_LIMIT`,
+  its truncation marker included): every byte of the file went through the harness's masking and redaction. Not the
+  value of the last line nor the traceback. Only the task's own kernel keeps (`KernelConfig::keep_outputs`); a
+  sub-agent, a reviewer, a job (`codeharness.run`, `start_job`) and a bench check do not.
+- **Who writes, where**: the kernel itself (`_KeptOutput`, `kernel/codeharness_kernel.py`), the sandboxed process. The
+  init frame gives it `outputs`, `<KernelConfig::scratch_dir>/outputs` (`OUTPUTS_DIR`), for a task
+  `<données>/scratch/<tâche>/home/outputs`. For each cell that keeps, it resolves that path (`realpath`), refuses if
+  it and the worktree's real path overlap (either inside the other, a task in place included), opens it once with
+  `O_DIRECTORY | O_NOFOLLOW`, checks the descriptor's real path from the system (`F_GETPATH` on macOS,
+  `/proc/self/fd` on Linux) is the one expected, then creates, lists, renames and deletes only through that
+  descriptor (`dir_fd`), files with `O_CREAT | O_EXCL | O_NOFOLLOW`. The check runs again before the file is reported
+  and before it is renamed into place: a directory turned into a link, or moved into the worktree, keeps nothing
+  (`unsafe`) and its file is deleted. Without `dir_fd` or a way to read a descriptor's path (Windows), nothing is kept
+  (`unsupported`). The cell's own code has the kernel's rights and can write the worktree anyway: these checks keep
+  the kernel from doing so on its own, they do not confine the cell.
+- **Two steps**: the kernel writes `<n>.part` and reports `pending` with its number. The harness decides (`cell.rs`,
+  `settle_kept_output`) and sends `keep_output { number, keep }`; the kernel renames it `<n>.txt` or deletes it before
+  it reads the next frame. **Kept only when the masking and the redaction found nothing** in the cell's output (a
+  known value masked in a chunk, a secret format in a chunk or where two chunks meet, or in the whole result): the
+  file would hold the value in clear, and once the value changed, the masking rebuilt on the current values would no
+  longer hide it when a later cell reads the file back. Such a file is deleted and the note says so.
+- **Bounds and recovery**: one file per cell, at most 1 MiB; 64 MiB per directory (`KEPT_TASK_LIMIT`): after each
+  cell, a failed write included, the oldest `.txt` files are deleted, never the cell's own, and the note says how
+  many. A `.part` left behind (kernel killed, cell whose result the harness dropped) is deleted at the next cell, by
+  the eviction, and when a kernel starts (`sweep`). A failed write (disk full) deletes the partial file (`failed`).
+- **What the model reads**: only when the result was cut, inside the 24 KiB, `--- full output ---` and one fixed
+  sentence: the path (`<n>.txt`) and size, or that the output was not saved because it held a masked value, or that
+  it could not be saved. The kernel's report (`kept_output` in the result frame, `keptOutput` in `kernel.result`)
+  holds only a number, a size, a count and a status from a closed list (`KeptStatus`: `pending`, `unsupported`,
+  `unsafe`, `failed`; any other fails the frame): the harness composes the path from its own configuration
+  (`KernelSupervisor::kept_output_path`) and the sentence itself. No change to the instructions or the tool
+  description.
+- **What the harness does and does not do there**: it never creates, opens, writes, renames nor deletes a file of
+  `outputs` while the task lives; it only reads `KernelConfig::scratch_dir` to compose the path. Deleting a task
+  (`harness/delete.rs`, `deletion.md`) removes its whole scratch directory, `outputs` included, with
+  `std::fs::remove_dir_all` on `<données>/scratch/<tâche>`, as before this change; the kernel is stopped first.
+- **Secrets**: no file holds output the masking changed. A secret neither known nor in a known format when the cell
+  ran reaches the file as it reaches the journal. Nothing in codeharness reads, journals, copies or archives the files;
+  a fork does not see them. What a later cell prints of one goes through the usual path (redaction, masking, taint).
+- **Limits left**: the harness's own copy for the engine stops at 256 KiB (`ENGINE_OUTPUT_LIMIT`, `host.rs`), so the
+  "tail" the model reads of a longer output is the end of those 256 KiB; the file has the end of the 1 MiB. Linux is
+  not tested: a sandbox that hides `/proc/self/fd` makes every cell `unsafe`, nothing kept.
+- **Tests**: `kept_outputs_stay_out_of_the_worktree_and_within_their_limits` (`codeharness-kernel`: threshold, two
+  steps, abandoned and failed files, eviction, a link planted between listing and open, a directory linked to, inside,
+  around or moved into the worktree), `a_cut_result_names_the_file_that_keeps_the_whole_output` (`engine.rs`: fixed
+  sentences, within the budget), `a_cut_output_is_kept_whole_for_a_later_cell` (end to end: about 1 MB printed,
+  bounded result naming the file, read back whole by the next cell, `git status` clean) and
+  `a_long_output_holding_a_masked_value_is_not_kept` (`secret_values.rs`).
+
+### What the macOS profile allows besides files
+
+`seatbelt_policy` (`codeharness-sandbox/src/seatbelt.rs`) writes the rule on processes for the kernel and for stdio
+MCP servers (`Services::None` and `Services::Network`), not for engines; the rule on `fcntl` for every profile. Tests run under the real `sandbox-exec`, in
+`codeharness-sandbox/tests/seatbelt.rs`; measured on macOS 26.6.
+
+- **Processes** (29/11/2026): before, a cell read the command line of every process of the user (`KERN_PROCARGS2`)
+  and listed them all (`KERN_PROC_ALL`, `proc_listpids`). Now `process-info*` (libproc) answers only for a process of
+  the same sandbox, and the sysctls `kern.proc.*`, `kern.procargs` and `kern.procargs2` are denied; with both rules,
+  they still answer for the cell's own children. What holds: through libproc and these sysctls, a process outside the
+  kernel's sandbox, another kernel's included, can be neither listed nor inspected (arguments, record, path). What does
+  not: the rule on sysctls is a deny-list, so it covers only the names it lists; `getpgid` and `getsid` still tell that
+  a pid exists and its group and session ids; listing processes fails even for the cell's own children
+  (`proc_listpids`, `KERN_PROC_ALL`, so `psutil.process_iter`), while a child whose pid the cell knows can still be
+  read; `ps` is
+  setuid and never ran under the profile. The engine profiles keep the old rules: no engine was run under the new ones.
+  Tests: `a_cell_neither_lists_nor_inspects_processes_outside_its_sandbox`, and
+  `the_kernel_profile_still_runs_ordinary_programs` for what must keep working (`platform`, `os.cpu_count()`,
+  `multiprocessing.cpu_count()`, `/bin/sh`, `git --version` and `git status`, `uname -a`, `sw_vers`, `node -e` and
+  `cargo --version` when installed, numpy and pandas when `CODEHARNESS_PYTHON` names codeharness's environment).
+
+- **`multiprocessing`**: the primitives built on POSIX named semaphores (`multiprocessing.Lock`, `Pool`,
+  `ProcessPoolExecutor`, joblib) do not work in a confined cell: `Lock()` raises `PermissionError`. They stay closed
+  on purpose (decision of 29/11/2026, after review): a named semaphore outlives the kernel that made it and counts
+  against a machine-wide quota, so a cell could leave enough behind for unrelated applications to get `ENOSPC`, with no
+  way for codeharness to bound or reclaim them; and a shared name, like the shared memory OpenMP registers itself in,
+  is a channel between sandboxes of the same user. POSIX shared memory and pseudo-terminals stay closed too. Threads
+  and `subprocess` work. Test: `multiprocessing_locks_stay_closed_in_a_cell` (an unconfined control succeeds first).
+- **`fcntl`** (29/11/2026): reproduced here, before the fix, under the kernel profile and the engine profile: a file
+  opened read-only, a protected path of the worktree (`Cargo.lock`) or a file of a readable root, was emptied by
+  `fcntl(F_MAKECOMPRESSED)` (APFS compression in place), which `file-write*` does not see. Every profile, engines
+  included, now refuses `F_MAKECOMPRESSED` and `F_TRANSFEREXTENTS` (`EPERM`). What does not hold: only these two
+  commands are named; another way to change a file through a read-only descriptor would not be covered. Test:
+  `files_given_to_reads_cannot_change_through_fcntl`.
+
+- **`.git`** (29/11/2026, revised after review): a confined cell cannot replace the worktree's `.git` entry, nor write
+  `config`, `config.worktree`, `commondir` or `hooks` of a `.git` directory at the worktree root; it commits in place as
+  before. Commands that write `.git/config` are refused by design: `git config <key> <value>`, `git remote add`, `git branch -u`, `git push -u`, and `git switch` to a branch that exists only on a remote (it creates the branch, prints "could not write config file .git/config" and exits 0 without the upstream); commits, branches, tags, stash, rebase, gc and fetch work. The Seatbelt rule is a `literal` deny on `<worktree>/.git`, `subpath` denies on the four settings, and a
+  `file-write-unlink` deny on the literal worktree root and on each writable folder above it (the pin). Measured on
+  macOS 26: a literal deny on a directory leaves its children writable (objects, refs, index) and refuses creating the
+  entry (file, directory, link, `.GIT`), rewriting it, renaming it (`mv`, `mv d .git` when absent), `rmdir` and hard
+  links to it; `rm -rf .git` empties what is writable and stops at the entry and the settings; other cases of the names
+  (`.git/CONFIG`, `.GIT/config`) are refused on a case-insensitive volume; a hard link to a setting cannot be made.
+  Without the pin, `mv <worktree> <scratch>/moved`, a rename of a writable parent, a rename of an emptied folder over
+  the root and a `renamex_np(RENAME_SWAP)` with the root all succeeded and carried `.git` out of its rule;
+  `file-write-unlink` on the literal root refuses all four (both ends of a rename are checked), while creating,
+  renaming and removing files and folders inside the root still work. Consequence: `git init` at the worktree root is
+  refused in a confined cell on macOS (the entry cannot be created), `git init sub` works. `NO_GIT_NOTE` already tells
+  the model not to create a repository unless the user asks; it was not changed. Not covered: listed in `SECURITY.md`.
+  Test: `a_cell_cannot_plant_code_for_git_in_the_worktree` (`tests/seatbelt.rs`, real `sandbox-exec`): each refusal is
+  run again on a fresh twin without the rule, where it succeeds; removing the pin or the deny once made the matching
+  refusals pass.
 
 ### Gaps and not yet done
 

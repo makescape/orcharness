@@ -67,6 +67,13 @@ pub trait WorkerSource: Send + Sync {
         Ok(None)
     }
 
+    /// The instances a worker on `engine` may go on on when its account's quota is used
+    /// up (the host's quota relay), in their order: approved with the worker's route and
+    /// journaled with it, so a relay never leaves what was approved. None by default.
+    fn relays(&self, _engine: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
     /// Runs the session of the worker on `task`, which the harness created: connects
     /// its engine and sends `start.prompt` as its first message, in the background.
     /// A failure after this returns is the session's: [`Self::state`] says it.
@@ -297,13 +304,13 @@ worker starts now. Say where things stand and end your turn"
             "stdout": text,
             "durationMs": started.elapsed().as_millis() as u64,
         });
-        if crate::taint::value_holds_secret(&output) {
+        // The coordinator's values; `result` sanitized with the worker's own and the
+        // coordinator's already, in one pass, with the task its name resolved to.
+        let cleaned = task.secrets.values().sanitize_value(&mut output);
+        if cleaned.redacted {
             sources.push(TaintSource::redacted("worker", None));
-            codeharness_store::redact::redact_value(&mut output);
         }
-        // The coordinator's values; `result` masked the worker's own already, with the
-        // task its name resolved to.
-        for hit in task.secrets.values().mask_value(&mut output) {
+        for hit in cleaned.hits {
             sources.push(TaintSource::masked("worker", None, &hit));
         }
         // Keep the legacy event order with both flags off. Messaging readers must

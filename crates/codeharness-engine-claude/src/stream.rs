@@ -5,12 +5,17 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 8 * 1024;
+/// How long the bridge gets to stop its Claude Code session after `shutdown`.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// How long an end of stream waits for the last stderr lines, read by another thread.
+const STDERR_SETTLE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -54,6 +59,10 @@ pub struct ClaudeProcess {
     incoming: Receiver<Incoming>,
     queued: VecDeque<Value>,
     stderr: Arc<Mutex<String>>,
+    /// Set once stderr reached its end: the tail then holds the process's last words.
+    stderr_done: Arc<AtomicBool>,
+    /// The child's status has been collected: its pid and group id may belong to anyone now.
+    reaped: bool,
     closed: Option<String>,
     next_id: u64,
 }
@@ -84,6 +93,8 @@ impl ClaudeProcess {
 
         let stderr = Arc::new(Mutex::new(String::new()));
         let tail = Arc::clone(&stderr);
+        let stderr_done = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&stderr_done);
         std::thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             while let Ok(n) = stderr_pipe.read(&mut buffer) {
@@ -101,6 +112,7 @@ impl ClaudeProcess {
                     }
                 }
             }
+            done.store(true, Ordering::Release);
         });
 
         let (sender, incoming) = mpsc::channel();
@@ -142,9 +154,22 @@ impl ClaudeProcess {
             incoming,
             queued: VecDeque::new(),
             stderr,
+            stderr_done,
+            reaped: false,
             closed: None,
             next_id: 0,
         })
+    }
+
+    /// The stderr tail once its reader has caught up, waiting at most [`STDERR_SETTLE`]:
+    /// stdout and stderr are read by two threads, and the end of stdout can arrive before
+    /// the last stderr lines (a bridge's fatal diagnostic).
+    fn settled_stderr_tail(&self) -> String {
+        let deadline = Instant::now() + STDERR_SETTLE;
+        while !self.stderr_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.stderr_tail()
     }
 
     pub fn stderr_tail(&self) -> String {
@@ -156,16 +181,39 @@ impl ClaudeProcess {
 
     /// How the process ended, `None` while it runs (DEV-ESC-100).
     pub fn exit(&mut self) -> Option<codeharness_core::engine::EngineExit> {
-        let stderr = self.stderr_tail();
-        codeharness_core::engine::EngineExit::of_child(
+        // Only the Unix branch below may learn more about the process.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut ended = self.reaped || exited_unreaped(&mut self.child);
+        #[cfg(unix)]
+        if self.tree && !self.reaped {
+            if !ended && self.closed.is_none() {
+                // Running, its stream open: nothing to learn yet, and nothing below may collect
+                // it (it could end in between, and be collected before its group is ended).
+                return None;
+            }
+            // About to be collected below (or killed then collected, once its stream closed):
+            // its group goes first, while that id is still its own, so no Claude Code outlives it.
+            if !ended {
+                ended = wait_unreaped(&mut self.child, SHUTDOWN_GRACE);
+            }
+            kill_group(&self.child);
+        }
+        let stderr = if ended || self.closed.is_some() {
+            self.settled_stderr_tail()
+        } else {
+            self.stderr_tail()
+        };
+        let exit = codeharness_core::engine::EngineExit::of_child(
             &mut self.child,
             self.closed.as_deref(),
             &stderr,
-        )
+        );
+        self.reaped |= exit.is_some();
+        exit
     }
 
     fn closed_error(&self, reason: &str) -> StreamError {
-        let tail = self.stderr_tail();
+        let tail = self.settled_stderr_tail();
         let lines: Vec<&str> = tail.lines().collect();
         let tail = lines[lines.len().saturating_sub(5)..].join("\n");
         StreamError::Closed(if tail.is_empty() {
@@ -285,25 +333,20 @@ impl ClaudeProcess {
 
 impl Drop for ClaudeProcess {
     fn drop(&mut self) {
-        if self.tree {
-            let _ = self.send(&json!({"type":"shutdown"}));
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if self.child.try_wait().ok().flatten().is_some() {
-                    return;
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+        // A collected bridge already had its group ended (`exit`): its ids may be anyone's now.
+        if self.tree && !self.reaped {
+            // Never blocks: a bridge that stopped reading gets no grace period at all.
+            if self.closed.is_none()
+                && send_without_blocking(&mut self.stdin, &json!({"type":"shutdown"}))
+            {
+                wait_unreaped(&mut self.child, SHUTDOWN_GRACE);
             }
             #[cfg(unix)]
-            // The child is still live and leads a group created by this spawn.
-            unsafe {
-                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-            }
+            // Always, even once the bridge is gone: its Claude Code, in the same group, can
+            // outlive it (one that ignores SIGTERM, a bridge stopped past its own grace).
+            kill_group(&self.child);
             #[cfg(windows)]
-            {
+            if !exited_unreaped(&mut self.child) {
                 let executable = std::env::var_os("SystemRoot")
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"))
@@ -316,6 +359,83 @@ impl Drop for ClaudeProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Waits up to `limit` for the child to exit, without reaping it; whether it did.
+fn wait_unreaped(child: &mut Child, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if exited_unreaped(child) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// SIGKILL to the child's whole process group. Only while the child is not reaped: its
+/// group id is then still its own (a zombie leader keeps it).
+#[cfg(unix)]
+fn kill_group(child: &Child) {
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+}
+
+/// One frame written at once or not at all: `true` once delivered. On Unix the pipe is made
+/// non-blocking first, so a child that stopped reading cannot hold the caller (a short frame is
+/// written whole or refused, never cut). Elsewhere, a plain write.
+fn send_without_blocking(stdin: &mut ChildStdin, message: &Value) -> bool {
+    let mut line = json_line(message).into_bytes();
+    line.push(b'\n');
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stdin.as_raw_fd();
+        let written = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return false;
+            }
+            libc::write(fd, line.as_ptr().cast(), line.len())
+        };
+        written == line.len() as isize
+    }
+    #[cfg(not(unix))]
+    {
+        stdin.write_all(&line).and_then(|_| stdin.flush()).is_ok()
+    }
+}
+
+/// Whether the child has exited, without reaping it on Unix (`WNOWAIT`): its process
+/// group id stays its own until [`Child::wait`]. An error reads as exited.
+#[cfg(unix)]
+fn exited_unreaped(child: &mut Child) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if status != 0 {
+        return true;
+    }
+    // With WNOHANG, a child still running leaves the structure zeroed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let pid = unsafe { info.si_pid() };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let pid = info.si_pid;
+    pid != 0
+}
+
+#[cfg(windows)]
+fn exited_unreaped(child: &mut Child) -> bool {
+    child.try_wait().ok().flatten().is_some()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -352,6 +472,112 @@ mod tests {
             ClaudeProcess::spawn(missing_cwd),
             Err(StreamError::SpawnBridge(_))
         ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shutdown_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A fake bridge running `script`, with `$PID_FILE` where it writes its child's pid.
+    fn bridge(script: &str) -> (tempfile::TempDir, ClaudeProcess, i32) {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let program = dir.path().join("bridge");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\nPID_FILE='{}'\n{script}", pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = Command::new(&program);
+        command.env("CODEHARNESS_SDK_BRIDGE", "1");
+        let process = ClaudeProcess::spawn(command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake bridge never started its child"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        (dir, process, pid)
+    }
+
+    fn gone_soon(pid: i32) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the child survived its bridge");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A child that ignores SIGTERM, as an SDK whose Claude Code does not stop.
+    const STUBBORN_CHILD: &str = "(trap '' TERM; exec sleep 30) &\necho $! > \"$PID_FILE\"\n";
+
+    /// The bridge exits at once on `shutdown`: closing must still leave nothing running.
+    #[test]
+    fn closing_kills_what_the_bridge_left_behind() {
+        let (_dir, process, pid) = bridge(&format!("{STUBBORN_CHILD}read line\nexit 0\n"));
+        let started = Instant::now();
+        drop(process);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        gone_soon(pid);
+    }
+
+    /// A bridge that ended on its own is found by `exit`, which collects it: its group must be
+    /// ended before, while the id is its own, and dropping it afterwards kills nothing more.
+    #[test]
+    fn a_bridge_found_ended_takes_its_group_with_it() {
+        let (_dir, mut process, pid) = bridge(&format!("{STUBBORN_CHILD}exit 0\n"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exit = loop {
+            if let Some(exit) = process.exit() {
+                break exit;
+            }
+            assert!(Instant::now() < deadline, "the bridge never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(exit.code, Some(0));
+        gone_soon(pid);
+        assert!(process.reaped);
+        drop(process);
+    }
+
+    /// A bridge that stopped reading, its stdin full: closing cannot block on `shutdown`.
+    #[test]
+    fn a_bridge_that_stopped_reading_is_killed_at_once() {
+        use std::os::fd::AsRawFd;
+        let (_dir, process, pid) = bridge(&format!("{STUBBORN_CHILD}exec sleep 30\n"));
+        let fd = process.stdin.as_raw_fd();
+        unsafe {
+            libc::fcntl(
+                fd,
+                libc::F_SETFL,
+                libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
+            );
+            let chunk = [b'x'; 4096];
+            while libc::write(fd, chunk.as_ptr().cast(), chunk.len()) > 0 {}
+        }
+        let started = Instant::now();
+        drop(process);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        gone_soon(pid);
     }
 }
 

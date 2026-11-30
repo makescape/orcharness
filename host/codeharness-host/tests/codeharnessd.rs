@@ -57,13 +57,34 @@ impl Drop for Daemon {
 }
 
 fn spawn(data: &Path, agent: &Path) -> Daemon {
-    let child = Command::new(CODEHARNESSD)
+    spawn_from(data, agent, false)
+}
+
+/// `blocked`: the daemon starts as from a thread that blocks its signals, which a process
+/// keeps across exec (measured from the desktop app: SIGINT, SIGTERM, SIGHUP and others).
+fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
+    let mut command = Command::new(CODEHARNESSD);
+    command
         .arg("--data")
         .arg(data)
         .env("CODEHARNESS_CODEX", agent)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stdin(Stdio::null());
+    if blocked {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec, only async-signal-safe calls on a local set.
+        unsafe {
+            command.pre_exec(|| {
+                let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                libc::sigemptyset(set.as_mut_ptr());
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+                    libc::sigaddset(set.as_mut_ptr(), signal);
+                }
+                libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut());
+                Ok(())
+            });
+        }
+    }
+    let child = command.spawn().unwrap();
     let deadline = Instant::now() + WAIT;
     while !local::socket(data).exists() {
         assert!(
@@ -405,4 +426,328 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
     assert!(folder.join("hello.txt").exists());
     second.call("server_shutdown", Value::Null).unwrap();
     assert!(daemon.0.wait().unwrap().success());
+}
+
+// ---- The user's Stop (`harness_stop`) ---------------------------------------------------
+
+fn events(data: &Path, task: &str) -> Vec<codeharness_store::journal::Event> {
+    codeharness_store::journal::Journal::open_query_only(data.join("journal.sqlite3"))
+        .unwrap()
+        .task_events(task)
+        .unwrap()
+}
+
+/// The turns' ends in the journal, in order: `turn.finished` or `turn.failed` with its reason.
+fn turn_ends(data: &Path, task: &str) -> Vec<(String, Value)> {
+    events(data, task)
+        .into_iter()
+        .filter(|e| matches!(e.kind.as_str(), "turn.finished" | "turn.failed"))
+        .map(|e| (e.kind, e.payload["reason"].clone()))
+        .collect()
+}
+
+/// What the scripted app-server logged under `key`.
+fn logged(log: &Path, key: &str) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry.get(key).cloned())
+        .collect()
+}
+
+/// The requests codeharness sent the app-server with this method.
+fn requests(log: &Path, method: &str) -> usize {
+    logged(log, "received")
+        .iter()
+        .filter(|message| message["method"] == method)
+        .count()
+}
+
+fn state(window: &Connection, task: &str) -> Option<String> {
+    state_of(&window.call("subscribe", Value::Null).unwrap(), task)
+}
+
+fn send(window: &Connection, task: &str, consigne: &str) {
+    window
+        .call(
+            "harness_send",
+            json!({ "taskId": task, "consigne": consigne, "attachments": [] }),
+        )
+        .unwrap();
+}
+
+/// Stop during a silent inference Codex took (its `turn/start` answered): the turn ends within
+/// the bounds of the stop tests, checkpointed, failed as `interrupted`, with the user's reason;
+/// the session stays open and the next message runs a complete turn in the same thread. A
+/// second Stop of the same turn, and a Stop with no turn running, change nothing.
+#[test]
+fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let log = dir.path().join("codex.log");
+    let agent = agent(dir.path(), &python, "hang_once", &[("FAKE_LOG", &log)]);
+    let folder = folder(dir.path());
+    let _daemon = spawn(&data, &agent);
+    let task = "desk-stop-silent";
+    let (window, _updates) = window(&data);
+    window.call("subscribe", Value::Null).unwrap();
+    // A client finds the method in the daemon's table.
+    let methods = window.call("server_methods", Value::Null).unwrap();
+    assert!(
+        methods
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "harness_stop" && m["startsWork"] == false),
+        "{methods}"
+    );
+
+    start(&window, task, &folder);
+    until("Codex n’a pas pris le tour", || {
+        requests(&log, "turn/start") == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let stopped = Instant::now();
+    let first = window
+        .call("harness_stop", json!({ "taskId": task }))
+        .unwrap();
+    assert_eq!(first, json!(true));
+    let second = window
+        .call("harness_stop", json!({ "taskId": task }))
+        .unwrap();
+    assert!(second.is_boolean(), "{second}");
+    until("le tour arrêté ne s’est pas terminé", || {
+        !turn_ends(&data, task).is_empty()
+    });
+    // As the engine's own stop test: `STOP_POLL`, then a cleanup the fake answers; and the
+    // daemon's journal read every 50 ms.
+    assert!(
+        stopped.elapsed() < Duration::from_millis(1000 + 1500 + 500),
+        "{:?}",
+        stopped.elapsed()
+    );
+    until("la session n’est pas revenue au repos", || {
+        state(&window, task).as_deref() == Some("idle")
+    });
+    let journal = events(&data, task);
+    let at = |kind: &str| journal.iter().rposition(|e| e.kind == kind).unwrap();
+    assert!(at("checkpoint.created") < at("turn.failed"));
+    let failed = &journal[at("turn.failed")].payload;
+    assert_eq!(failed["reason"], "interrupted");
+    assert_eq!(
+        failed["error"],
+        "tour arrêté avant sa fin : arrêté par l’utilisateur"
+    );
+    assert_eq!(requests(&log, "turn/interrupt"), 1);
+    // The thread says why the turn ended.
+    let transcript = window
+        .call("harness_transcript", json!({ "taskId": task }))
+        .unwrap();
+    assert!(
+        transcript
+            .to_string()
+            .contains("tour arrêté avant sa fin : arrêté par l’utilisateur"),
+        "{transcript}"
+    );
+
+    // No turn runs: harmless, and the next message runs to its end in the same thread.
+    let idle = window
+        .call("harness_stop", json!({ "taskId": task }))
+        .unwrap();
+    assert_eq!(idle, json!(false));
+    send(&window, task, "Continue.");
+    until("le tour suivant ne s’est pas terminé", || {
+        turn_ends(&data, task).len() == 2
+    });
+    assert_eq!(
+        turn_ends(&data, task),
+        [
+            ("turn.failed".to_owned(), json!("interrupted")),
+            ("turn.finished".to_owned(), Value::Null)
+        ]
+    );
+    // The second turn's cell ran, sent at once after a Stop with no turn admitted, and its
+    // whole result went to Codex.
+    let answers = logged(&log, "tool_answer");
+    assert_eq!(answers.len(), 1);
+    assert!(
+        !answers[0].to_string().to_lowercase().contains("interrupt"),
+        "{answers:?}"
+    );
+    assert_eq!(requests(&log, "thread/start"), 1);
+    assert_eq!(requests(&log, "turn/start"), 2);
+    until("la session n’est pas revenue au repos", || {
+        state(&window, task).as_deref() == Some("idle")
+    });
+    // The stop raised with no turn running reached neither of them.
+    send(&window, task, "Encore.");
+    until("le troisième tour ne s’est pas terminé", || {
+        turn_ends(&data, task).len() == 3
+    });
+    assert_eq!(turn_ends(&data, task)[2].0, "turn.finished");
+}
+
+/// Stop during a running cell: the cell is interrupted at once and its result never reaches
+/// Codex; the turn ends as stopped and the next message runs. Interrupt alone
+/// (`harness_interrupt`) is unchanged: the cell ends, its result goes to Codex, and the turn goes on to its end.
+#[test]
+fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_turn_go_on() {
+    let Some(python) = ready() else { return };
+    // The third case: a daemon whose launcher blocked its signals. The cell's interrupt is a
+    // SIGINT inside the kernel, which inherited that mask: found on 29/11/2026 with a real
+    // turn through the candidate package, where the cell ran to its limit after Stop.
+    for (method, task, blocked) in [
+        ("harness_stop", "desk-stop-cell", false),
+        ("harness_interrupt", "desk-interrupt-cell", false),
+        ("harness_stop", "desk-stop-cell-blocked", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = offline_data(dir.path());
+        let log = dir.path().join("codex.log");
+        let agent = agent(dir.path(), &python, "hold_once", &[("FAKE_LOG", &log)]);
+        let folder = folder(dir.path());
+        let _daemon = spawn_from(&data, &agent, blocked);
+        let (window, _updates) = window(&data);
+        window.call("subscribe", Value::Null).unwrap();
+        start(&window, task, &folder);
+        until("la cellule n’a pas démarré", || {
+            std::fs::read_to_string(folder.join("kernel.pid")).is_ok_and(|p| !p.is_empty())
+        });
+        let kernel = std::fs::read_to_string(folder.join("kernel.pid"))
+            .ok()
+            .and_then(|inner| host_kernel_pid(&data, task, &inner))
+            .unwrap();
+        // The engine was started with no signal blocked, whatever the daemon's launcher did:
+        // the daemon's own reset, which the kernel's (it empties its mask itself) would hide.
+        let masks = logged(&log, "sigmask");
+        assert!(
+            !masks.is_empty() && masks.iter().all(|mask| mask == &json!([])),
+            "{method} blocked={blocked}: {masks:?}"
+        );
+        let raised = Instant::now();
+        let answer = window.call(method, json!({ "taskId": task })).unwrap();
+        assert_eq!(answer, json!(true), "{method}");
+        until("le tour ne s’est pas terminé", || {
+            !turn_ends(&data, task).is_empty()
+        });
+        // The cell slept 300 s: it was interrupted, not waited for.
+        assert!(
+            raised.elapsed() < Duration::from_secs(10),
+            "{method}: {:?}",
+            raised.elapsed()
+        );
+        let answers = logged(&log, "tool_answer");
+        if method == "harness_stop" {
+            assert_eq!(
+                turn_ends(&data, task),
+                [("turn.failed".to_owned(), json!("interrupted"))]
+            );
+            assert!(answers.is_empty(), "{answers:?}");
+            // The withheld call was dropped by `turn/interrupt`, not left waiting, and no
+            // reply at all ever came for it.
+            assert_eq!(logged(&log, "pending_at_interrupt"), [json!("s-2-U1")]);
+            assert!(logged(&log, "late_answer").is_empty());
+            assert!(
+                !logged(&log, "received")
+                    .iter()
+                    .any(|m| m["id"] == "s-2-U1" && m.get("method").is_none()),
+                "a reply reached the withheld call"
+            );
+        } else {
+            assert_eq!(
+                turn_ends(&data, task),
+                [("turn.finished".to_owned(), Value::Null)]
+            );
+            assert_eq!(answers.len(), 1, "{answers:?}");
+        }
+        until("la session n’est pas revenue au repos", || {
+            state(&window, task).as_deref() == Some("idle")
+        });
+        // The cell ended by its SIGINT, not with its kernel: the same process is there.
+        assert!(alive(&kernel), "{method}: kernel {kernel} is gone");
+        send(&window, task, "Continue.");
+        until("le tour suivant ne s’est pas terminé", || {
+            turn_ends(&data, task).len() == 2
+        });
+        assert_eq!(turn_ends(&data, task)[1].0, "turn.finished", "{method}");
+        assert!(folder.join("hello.txt").exists(), "{method}");
+        // The next turn had its own ids, and nothing of the first one was still waiting.
+        assert!(logged(&log, "turn_refused_pending").is_empty(), "{method}");
+        let answers = logged(&log, "tool_answer");
+        assert_eq!(answers.last().unwrap()["id"], "s-2-U2", "{method}");
+        if method == "harness_stop" {
+            // Nor did the withheld reply come later, with the next turn.
+            assert!(logged(&log, "late_answer").is_empty());
+            assert!(
+                !logged(&log, "received")
+                    .iter()
+                    .any(|m| m["id"] == "s-2-U1" && m.get("method").is_none()),
+                "a reply reached the withheld call during the next turn"
+            );
+        }
+    }
+}
+
+/// With `runtime.context` on, every failed turn is a boundary of the saved context: after a
+/// Stop, Codex's thread is not kept. The next message rebuilds the context from the journal
+/// in a new thread and runs to its end.
+#[test]
+fn after_harness_stop_with_runtime_context_the_next_message_rebuilds_its_context() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    codeharness_core::flags::write_file(
+        &data,
+        codeharness_core::flags::Flag::RuntimeContext,
+        Some(true),
+    )
+    .unwrap();
+    let log = dir.path().join("codex.log");
+    let agent = agent(dir.path(), &python, "hang_once", &[("FAKE_LOG", &log)]);
+    let folder = folder(dir.path());
+    let _daemon = spawn(&data, &agent);
+    let task = "desk-stop-context";
+    let (window, _updates) = window(&data);
+    window.call("subscribe", Value::Null).unwrap();
+    start(&window, task, &folder);
+    until("Codex n’a pas pris le tour", || {
+        requests(&log, "turn/start") == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    window
+        .call("harness_stop", json!({ "taskId": task }))
+        .unwrap();
+    until("la session n’est pas revenue au repos", || {
+        !turn_ends(&data, task).is_empty() && state(&window, task).as_deref() == Some("idle")
+    });
+    send(&window, task, "Continue.");
+    until("le tour suivant ne s’est pas terminé", || {
+        turn_ends(&data, task).len() == 2
+    });
+    let failures: Vec<Value> = events(&data, task)
+        .into_iter()
+        .filter(|e| e.kind == "turn.failed")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(turn_ends(&data, task)[1].0, "turn.finished", "{failures:?}");
+    assert_eq!(requests(&log, "thread/start"), 2);
+    let starts: Vec<Value> = logged(&log, "received")
+        .into_iter()
+        .filter(|m| m["method"] == "turn/start")
+        .collect();
+    // The next prompt went to the new thread, not the old one.
+    assert_eq!(starts[0]["params"]["threadId"], "T1");
+    assert_eq!(starts[1]["params"]["threadId"], "T2");
+    let prompts: Vec<String> = starts
+        .iter()
+        .map(|m| m["params"]["input"][0]["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(prompts[1].contains("Travaille."), "{}", prompts[1]);
+    assert!(
+        prompts[1].contains("Current user request:\nContinue."),
+        "{}",
+        prompts[1]
+    );
 }

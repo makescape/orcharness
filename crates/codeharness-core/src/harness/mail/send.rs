@@ -56,18 +56,21 @@ impl Harness {
             ));
         }
         let mut sources = task.taint.sources().to_vec();
-        let mut text = send.message;
-        if let Some((masked, hits)) = task.secrets.values().mask(&text) {
-            text = masked;
-            sources.extend(
-                hits.iter()
-                    .map(|hit| TaintSource::masked("mail", None, hit)),
-            );
-        }
-        if crate::taint::value_holds_secret(&serde_json::json!(text)) {
-            let mut value = serde_json::json!(text);
-            codeharness_store::redact::redact_value(&mut value);
-            text = value.as_str().unwrap_or_default().to_owned();
+        // The recipient's values too, found in the same text: `record` masks them
+        // again in the worker's journal, after this one's mask could have cut them.
+        let sender = task.secrets.values();
+        let recipient = self.secret_values(&worker.task);
+        let mut registries = vec![sender.as_ref()];
+        registries.extend(recipient.as_deref());
+        let sanitized = crate::secret_values::sanitize_all(&registries, &send.message);
+        let text = sanitized.text;
+        sources.extend(
+            sanitized
+                .hits
+                .iter()
+                .map(|hit| TaintSource::masked("mail", None, hit)),
+        );
+        if sanitized.redacted {
             sources.push(TaintSource::redacted("mail", None));
         }
         {

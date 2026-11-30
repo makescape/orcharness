@@ -149,14 +149,73 @@ impl Start {
 
 /// What a host asks of a task's running turn from another thread, beside the cell it
 /// interrupts ([`Task::interrupter`]) and the sub-agents it stops ([`Task::agents_stop`]).
-/// An interruption is forgotten when the next turn starts; a stop is for good.
+/// An interruption is forgotten when the next turn starts; a stop is for good; a stop of
+/// the admitted turn ([`TurnControl::stop_admitted`]) holds for that turn alone.
 #[derive(Clone, Default)]
 pub struct TurnControl {
     interrupted: Arc<AtomicBool>,
     stop: Arc<std::sync::Mutex<Option<String>>>,
+    admitted: Arc<std::sync::Mutex<Admitted>>,
+}
+
+/// The turn a host admitted and runs now ([`TurnControl::admit`]), and a stop raised for it.
+#[derive(Default)]
+struct Admitted {
+    /// Counts the admissions: a guard closes only the admission it opened.
+    id: u64,
+    open: bool,
+    stop: Option<String>,
+}
+
+/// Held by the host for as long as the turn it admitted runs: dropped, the turn's own
+/// stop ([`TurnControl::stop_admitted`]) is forgotten and a later stop finds no turn.
+pub struct AdmittedTurn {
+    control: TurnControl,
+    id: u64,
+}
+
+impl Drop for AdmittedTurn {
+    fn drop(&mut self) {
+        let mut admitted = self.control.admitted();
+        if admitted.id == self.id {
+            admitted.open = false;
+            admitted.stop = None;
+        }
+    }
 }
 
 impl TurnControl {
+    /// The host admitted a turn, from before its preparation (an engine started again, a
+    /// model set) to its end: a stop of this turn alone is accepted until the guard drops.
+    pub fn admit(&self) -> AdmittedTurn {
+        let mut admitted = self.admitted();
+        admitted.id += 1;
+        admitted.open = true;
+        admitted.stop = None;
+        AdmittedTurn {
+            control: self.clone(),
+            id: admitted.id,
+        }
+    }
+
+    /// Ends the admitted turn as [`Self::stop`] does, for that turn alone: the session stays
+    /// usable and the next turn runs. With no turn admitted, nothing is kept and `false` is
+    /// returned. The first reason holds; a second stop of the same turn changes nothing.
+    pub fn stop_admitted(&self, reason: &str) -> bool {
+        let mut admitted = self.admitted();
+        if !admitted.open {
+            return false;
+        }
+        if admitted.stop.is_none() {
+            admitted.stop = Some(reason.to_owned());
+        }
+        true
+    }
+
+    fn admitted(&self) -> std::sync::MutexGuard<'_, Admitted> {
+        self.admitted.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// The user interrupted the task. Its turn goes on (the engine decides what comes
     /// next), but its workers were stopped with it: for the rest of this turn no worker
     /// starts, and a `wait` answers at once that the user interrupted.
@@ -185,9 +244,30 @@ impl TurnControl {
         self.interrupted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Why the turn must end now, if it was asked to.
+    /// The stop for good ([`Self::stop`]), as before the admitted turn's stop existed.
+    /// Everything outside the turn loop reads this one (host calls of a cell, sub-agents,
+    /// `wait`, the line for an engine's place, web, mail, plans, background commands, the
+    /// kernel's cancellation): a user's Stop never raises it, so they behave under it
+    /// exactly as under the interruption that comes with it.
     pub(super) fn stopped(&self) -> Option<String> {
         self.stop.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Why the turn must end now, if it was asked to: the stop for good first, then the
+    /// admitted turn's own ([`Self::stop_admitted`]). Read by the turn loop and by the
+    /// engine's receive loop ([`Self::stop_probe`]) only: the turn then ends by the
+    /// stopped path, with its checkpoint, and nothing else is told of a user's stop.
+    pub(super) fn turn_stopped(&self) -> Option<String> {
+        self.stopped().or_else(|| {
+            let admitted = self.admitted();
+            admitted.stop.clone().filter(|_| admitted.open)
+        })
+    }
+
+    /// The stop as an engine watches it ([`crate::engine::Engine::watch_stop`]).
+    pub fn stop_probe(&self) -> crate::engine::StopProbe {
+        let control = self.clone();
+        crate::engine::StopProbe::new(move || control.turn_stopped())
     }
 
     /// A new turn starts: an interruption of the last one does not count. A stop does.
@@ -234,6 +314,10 @@ pub struct Task {
     pub(super) system_ready: bool,
     /// The project rules as the engine last got them.
     pub(super) rules: Rules,
+    /// Claude Code's memory index (`claude.native_memory`): what was last journaled of
+    /// it, and the engine and block last given it. Kept apart from every instruction:
+    /// it reaches the model only with a message of a Claude turn ([`super::native_memory`]).
+    pub(super) native_memory: super::native_memory::Delivery,
     /// Whether the user said « not now » to the project's declarations in this session.
     pub(super) trust: super::trust::TaskTrust,
     /// The skills as the engine last got them.
@@ -295,10 +379,16 @@ impl Task {
         self.worker_project.is_some()
     }
 
-    /// The project rules, for the instructions of an engine in codeharness mode: every
-    /// engine gets this same block ([`crate::engine::compose_instructions`]).
+    /// The project rules, for the instructions of an engine in codeharness mode: each
+    /// engine gets its block ([`Rules::block`], [`crate::engine::compose_instructions`]).
     pub fn rules(&self) -> &Rules {
         &self.rules
+    }
+
+    /// A new engine process or session for this task: Claude Code's notes, if any, go
+    /// again with its first message (the host calls it before each connection).
+    pub fn engine_session_changed(&mut self) {
+        self.native_memory.forget();
     }
 
     /// The skills of the task: the user's, and the project's the user trusted.
@@ -329,9 +419,10 @@ impl Task {
 
     /// What codeharness adds of the task to the instructions of an engine in codeharness mode: what
     /// holds the kernel in the task's mode (DEV-ESC-101), the kernel's Python, the rules,
-    /// the list of skills, then the declared agents. Every engine gets this same text
-    /// ([`crate::engine::compose_instructions`]); `None` without any.
-    pub fn project_context(&self) -> Option<String> {
+    /// the list of skills, then the declared agents. Every engine gets this text, with
+    /// the rules it reads natively ([`rules::RulesFor`], [`crate::engine::compose_instructions`]);
+    /// `None` without any.
+    pub fn project_context(&self, engine: rules::RulesFor) -> Option<String> {
         let agents = self.declared_agents.block();
         let kernel = Confinement::current().map(|c| self.mode.kernel_note(c));
         let python = self.python_note.as_deref();
@@ -344,6 +435,7 @@ impl Task {
             helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
             helpers.iter().any(|helper| helper == "web").then_some(super::web::INSTRUCTIONS),
             helpers.iter().any(|helper| helper == "rlm_state").then_some("Use `codeharness.state.save(name, value)` for explicit JSON data saved on a successful checkpoint; reload with `codeharness.state.load(name)`."),
+            helpers.iter().any(|helper| helper == "rlm_variables").then_some("If the kernel restarts within this session, top-level variables holding plain JSON (numbers, strings, booleans, None, lists and string-keyed dicts of them) are set again in the new one, within limits; objects, imports, functions and open files are not. Nothing is kept once the session is closed."),
             helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `codeharness.goal.get()` returns it (or `None`); `codeharness.goal.complete(summary)` claims it done, `codeharness.goal.block(reason)` says only the user can lift what stops it."),
             self.system
                 .as_ref()
@@ -353,7 +445,7 @@ impl Task {
                 .as_ref()
                 .filter(|_| self.system_ready)
                 .and_then(BoundSystem::rules),
-            self.rules.block(),
+            self.rules.block(engine),
             self.skills.block(),
             agents,
         ])
@@ -385,10 +477,12 @@ impl Task {
 
     /// The same for a sub-agent, which cannot delegate and runs the same Python in a
     /// read-only kernel whatever the task's mode: the rules and `skills`, those it may load.
-    pub(super) fn agent_context(&self, skills: &Skills) -> Option<String> {
+    /// `engine` is the sub-agent's.
+    pub(super) fn agent_context(&self, skills: &Skills, engine: &str) -> Option<String> {
         let kernel = Confinement::current().map(|c| PermissionMode::Plan.kernel_note(c));
         let python = self.python_note.as_deref();
-        Self::context(&[kernel, python, self.rules.block(), skills.block()])
+        let rules = self.rules.block(rules::RulesFor::of(engine));
+        Self::context(&[kernel, python, rules, skills.block()])
     }
 
     fn context(parts: &[Option<&str>]) -> Option<String> {
@@ -649,7 +743,7 @@ impl Harness {
         dir: &Path,
         task_id: &str,
         python: KernelPython,
-        user: Option<UserRules>,
+        user: Vec<UserRules>,
         start: Start,
     ) -> Result<Task, HarnessError> {
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
@@ -762,7 +856,7 @@ impl Harness {
             system,
         }: Start,
         // The folder of the session under the task's, and the user's rules read before.
-        (dir, user): (&str, Option<UserRules>),
+        (dir, user): (&str, Vec<UserRules>),
     ) -> Result<Task, HarnessError> {
         let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         if system.is_some() && sandbox::host_reason().is_some() {
@@ -774,7 +868,7 @@ impl Harness {
             worker["system"] = json!(system.binding);
             worker["systemMaxMode"] = json!(mode);
         }
-        let rules = Rules::read(&worktree.path, dir, user.as_ref());
+        let rules = Rules::read(&worktree.path, dir, &user);
         // A worktree task: the git dir no session in place may reach (`check_folder`).
         let in_place = worktree.repo == worktree.path;
         let common_dir = (git_dir.is_none() && !in_place)
@@ -853,7 +947,15 @@ impl Harness {
         let mut note = mode.change_note(Confinement::current());
         if restarted {
             note.push_str(
-                " The kernel restarted: variables and imports of earlier cells are gone.",
+                if self.rlm_variables_enabled()
+                    && !task.rlm.variables.is_empty()
+                    && task.taint.sources().is_empty()
+                {
+                    " The kernel restarted: the JSON variables of earlier cells are set again before \
+                     the next cell; imports, functions and other objects of earlier cells are gone."
+                } else {
+                    " The kernel restarted: variables and imports of earlier cells are gone."
+                },
             );
             self.stop_rlm_jobs(task)?;
         }
@@ -931,9 +1033,25 @@ impl Harness {
         if self.rlm_state_enabled() {
             helpers.push("rlm_state".into());
         }
+        if self.rlm_variables_enabled() {
+            helpers.push("rlm_variables".into());
+        }
         if self.goal_enabled() {
             helpers.push("goal".into());
         }
+        // Off by default: its placeholders are real files of the worktree (linux.md). Its
+        // registry is beside the tasks' scratch folders, under a name no task id can take
+        // (`a-z`, `0-9`, `-`): no kernel reads or writes it.
+        let placeholders = self
+            .config
+            .flags
+            .on(Flag::SandboxLinuxAbsentGuard)
+            .then(|| {
+                self.config
+                    .data_dir
+                    .join("scratch")
+                    .join(".sandbox-placeholders")
+            });
         let kernel = KernelSupervisor::new(KernelConfig {
             python: python.path,
             python_env,
@@ -944,6 +1062,10 @@ impl Harness {
             denied_roots,
             readable_roots,
             write_denied: self.config.policy.write_protected(&worktree.path),
+            git_protected: self.config.policy.protects_git(),
+            // Off by default: written without a Windows machine, never run there (windows.md).
+            windows_guard: self.config.flags.on(Flag::SandboxWindowsGuard),
+            linux_absent_guard: placeholders,
             tool_dirs: self.config.toolchains.clone(),
             sandboxed: mode.sandboxed(),
             read_only: mode.read_only(),
@@ -953,6 +1075,8 @@ impl Harness {
             startup_timeout: Duration::from_secs(15),
             limits: self.kernel_limits(),
             helpers,
+            // Off by default: review left the kept file's guarantees open (kernel-python.md).
+            keep_outputs: self.config.flags.on(Flag::KernelKeepOutputs),
         });
         let search = self.search_for(&worktree, common_dir, task_id);
         let mut task = Task {
@@ -981,6 +1105,7 @@ impl Harness {
             system: None,
             system_ready: false,
             rules: Rules::default(),
+            native_memory: Default::default(),
             trust: Default::default(),
             skills: Skills::default(),
             declared_agents: DeclaredAgents::default(),

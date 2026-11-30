@@ -8,6 +8,10 @@ use crate::Mode;
 use codeharness_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
 use serde_json::{json, Value};
 
+/// Cuts of one turn left to Claude Code's own thinking resumption (`resumable: true`),
+/// including across follow-up prompts; past them codeharness interrupts, as for a cut without
+/// the signal. Set with commit d66e0cb (24/11/2026) without a measurement: the server flag
+/// behind the signal was off on both of the owner's accounts, so no real resumption was seen.
 const MAX_THINKING_RESUMPTIONS: u8 = 3;
 
 pub(super) fn foreground_progress(message: &Value) -> bool {
@@ -34,6 +38,24 @@ pub(super) fn foreground_progress(message: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// The closed list of what extends the turn timeout ([`codeharness_core::engine::turn_deadline`]):
+/// new content of the model for the current request, a main-thread `stream_event` delta of text
+/// (`text_delta`) or reasoning (`thinking_delta`) that is not empty. Nothing else: no block or
+/// message start or stop, no complete `assistant` frame, no tool call's arguments, no ping,
+/// `keep_alive`, status, MCP ping, sub-agent's frame or background task. Stricter than
+/// [`foreground_progress`], which the stall watchdog keeps.
+pub(super) fn fresh_output(message: &Value) -> bool {
+    let delta = &message["event"]["delta"];
+    message["type"] == "stream_event"
+        && message["parent_tool_use_id"].is_null()
+        && message["event"]["type"] == "content_block_delta"
+        && match delta["type"].as_str() {
+            Some("text_delta") => delta["text"].as_str().is_some_and(|t| !t.is_empty()),
+            Some("thinking_delta") => delta["thinking"].as_str().is_some_and(|t| !t.is_empty()),
+            _ => false,
+        }
 }
 
 pub(super) fn was_interrupted(message: &Value) -> bool {
@@ -89,10 +111,29 @@ impl ClaudeEngine {
                 });
                 self.check_init(&message)?;
             }
-            Some("system")
-                if message["subtype"] == "status" && message["permissionMode"].is_string() =>
-            {
-                if message["permissionMode"] != self.permission_mode.wire() {
+            // Claude Code's own compaction (`SDKCompactBoundaryMessage`): codeharness neither
+            // starts nor prevents it here, it only records each one with what the SDK says of it.
+            Some("system") if message["subtype"] == "compact_boundary" => {
+                let meta = &message["compact_metadata"];
+                self.steps.push_back(EngineStep::Event {
+                    kind: "claude.compacted".into(),
+                    payload: json!({
+                        "trigger": meta["trigger"], "preTokens": meta["pre_tokens"],
+                        "postTokens": meta["post_tokens"], "durationMs": meta["duration_ms"],
+                    }),
+                });
+            }
+            Some("system") if message["subtype"] == "status" => {
+                // A compaction that failed leaves no boundary: only this status says so.
+                if message["compact_result"] == "failed" {
+                    self.steps.push_back(EngineStep::Event {
+                        kind: "claude.compaction_failed".into(),
+                        payload: json!({ "error": message["compact_error"] }),
+                    });
+                }
+                if message["permissionMode"].is_string()
+                    && message["permissionMode"] != self.permission_mode.wire()
+                {
                     // The requested mode still governs host prompts when Claude falls back.
                     self.steps.push_back(EngineStep::Event {
                         kind: "claude.permission_mode".into(),
@@ -106,6 +147,9 @@ impl ClaudeEngine {
             Some("assistant") => {
                 if message["error"] == "authentication_failed" {
                     self.auth_failed = true;
+                }
+                if let Some(error) = message["error"].as_str() {
+                    self.assistant_error = Some(error.to_owned());
                 }
                 // Init, synthetic errors and a local transport write do not prove
                 // that the provider accepted this prompt.
@@ -417,6 +461,14 @@ impl ClaudeEngine {
                         format!("tour Claude en échec : {detail}")
                     };
                     self.continuable = !self.auth_failed && continuable(&detail);
+                    if !self.auth_failed {
+                        self.refusal = super::refusal::classify(&super::refusal::Failed {
+                            detail: &detail,
+                            status: message["api_error_status"].as_i64(),
+                            assistant_error: self.assistant_error.as_deref(),
+                            rejected: self.rejected_window.as_ref(),
+                        });
+                    }
                     self.failed = Some(text);
                     return Ok(());
                 }
@@ -443,6 +495,9 @@ impl ClaudeEngine {
             }
             // Signed with the account: the quotas of one must not be read as another's.
             Some("rate_limit_event") => {
+                if message["rate_limit_info"]["status"] == "rejected" {
+                    self.rejected_window = Some(message["rate_limit_info"].clone());
+                }
                 let mut payload = message;
                 payload["account"] = json!(self.config.account.as_str());
                 self.steps.push_back(EngineStep::Event {

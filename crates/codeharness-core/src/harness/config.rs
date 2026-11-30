@@ -24,8 +24,10 @@ pub enum HarnessError {
     TaskExists(String),
     #[error("{0}")]
     Toolchain(String),
-    #[error("le moteur a dépassé {0} appels d'outil dans un tour")]
-    StepLimit(usize),
+    /// Said in the thread as the turn's failure: what stopped, what became of the
+    /// checkpoint, what to do.
+    #[error("{}", step_limit_message(*.0, *.1))]
+    StepLimit(usize, LimitCheckpoint),
     #[error("Le modèle a terminé sans envoyer sa réponse finale avec codeharness.say().")]
     MissingFinalMessage,
     #[error("budget épuisé : {0}")]
@@ -103,7 +105,31 @@ pub struct HarnessConfig {
     /// CPU time of each cell, every process and core of its kernel: by default
     /// four times `exec_timeout`.
     pub cell_cpu: Cap<Duration>,
-    /// Tool requests allowed per turn; engine messages and events do not count.
+    /// Tool requests allowed per turn; engine messages and events do not count. A call
+    /// that runs, a call refused by the policy or by the engine and a native permission
+    /// each count; a `run_code` approval counts once, when its call arrives.
+    ///
+    /// What it protects: a model that loops on tool calls inside one turn, and what that
+    /// spends (each call is another request on the provider, re-reading the whole context).
+    /// The engines' own loops (Claude Code, Codex) have no such bound in codeharness mode.
+    ///
+    /// Where 64 comes from: no reason is written. The value predates this repository (it
+    /// came with the extraction, commit 9e2372e, 11/11/2026) and was not measured. What the
+    /// repository measures: the native-comparison campaigns of 09/11 and 26/11/2026
+    /// (`tools/bench/native-comparison/results/*.json`, 126 runs) used at most 12 actions in
+    /// a whole run (one or more turns), so 64 leaves five times that. Terminal-Bench tasks run for hours in one turn and
+    /// the bench lifts it to 2000 (`tbench/codeharness_agent.py`).
+    ///
+    /// When it is reached: the last calls of the turn carry a note that says how many
+    /// remain (`TOOL_CALLS_WARNING` in `turn/mod.rs`); the call past the limit is not run,
+    /// the turn gets the checkpoint any turn end gets (native: only once the engine confirms
+    /// its tools stopped) and fails as `turn.failed` with `reason: tool_call_limit`, its
+    /// message saying what became of that checkpoint ([`LimitCheckpoint`]).
+    /// Claude Code is stopped and restarted on the next message with a summary; Codex is
+    /// interrupted and keeps its thread. See `docs/agents/task-runtime.md`, "Turn limits".
+    ///
+    /// How to change it: the CLI's `--max-tool-calls <n>`. The machine host (desktop, SSH)
+    /// keeps this default: it has no setting for it.
     pub max_tool_calls: usize,
     /// Recorded with every task (`task.created`) so the journal says what ran.
     pub flags: Flags,
@@ -122,6 +148,13 @@ pub struct HarnessConfig {
     /// The user's rules file, read for every task besides the project's
     /// (`user_rules_path`); `None` reads only the project's, as the CLI and the bench do.
     pub user_rules: Option<PathBuf>,
+    /// The user's files Claude Code and Codex read natively, each given to its own engine
+    /// only ([`super::native_user_rules`]); empty, as for the CLI and the bench, reads none.
+    pub native_user_rules: Vec<super::NativeUserRules>,
+    /// Where Claude Code keeps its own memory, read for Claude only with the flag
+    /// `claude.native_memory` ([`super::native_memory_source`]); `None`, as for the CLI
+    /// and the bench, reads none.
+    pub native_memory: Option<super::NativeMemorySource>,
     /// The user's skills folder, for every task besides the project's trusted skills
     /// (`user_skills_path`); `None` loads only the project's, as the CLI and the bench do.
     pub user_skills: Option<PathBuf>,
@@ -148,12 +181,57 @@ pub struct HarnessConfig {
     pub web_search_fallback: Option<super::web::SearchFallback>,
 }
 
+/// What became of the checkpoint of a turn stopped by the tool-call limit, for its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitCheckpoint {
+    /// Not settled yet: the turn has not reached its checkpoint.
+    Pending,
+    /// Made, as at any end of turn; a background command still running may change files
+    /// after it (`kernel.jobs`, which outlive the turn).
+    Created { jobs_running: bool },
+    /// Skipped: the native engine did not confirm its own tools stopped.
+    Unconfirmed,
+    /// Tried and failed.
+    Failed,
+}
+
+fn step_limit_message(max: usize, checkpoint: LimitCheckpoint) -> String {
+    let kept = match checkpoint {
+        LimitCheckpoint::Pending => "",
+        LimitCheckpoint::Created {
+            jobs_running: false,
+        } => " Les fichiers écrits jusque-là sont dans le checkpoint du tour.",
+        LimitCheckpoint::Created { jobs_running: true } => {
+            " Checkpoint du tour fait, mais une commande de fond tournait encore : ce qu'elle écrit ensuite n'y est pas."
+        }
+        LimitCheckpoint::Unconfirmed => {
+            " Aucun checkpoint : l'arrêt des outils du moteur n'est pas confirmé, des fichiers peuvent encore changer."
+        }
+        LimitCheckpoint::Failed => {
+            " Le checkpoint du tour a échoué : les fichiers restent dans le worktree, sans checkpoint."
+        }
+    };
+    format!(
+        "Tour arrêté : le modèle a atteint la limite de {max} appels d'outil dans un tour.{kept} Envoie un message pour qu'il continue."
+    )
+}
+
 impl HarnessError {
+    /// The same error, with what became of the turn's checkpoint when the tool-call limit
+    /// stopped it.
+    pub(super) fn with_limit_checkpoint(mut self, checkpoint: LimitCheckpoint) -> Self {
+        if let Self::StepLimit(_, kept) = &mut self {
+            *kept = checkpoint;
+        }
+        self
+    }
+
     /// Why a turn failed, in `turn.failed`, when it is one codeharness decided.
     pub fn reason(&self) -> Option<&'static str> {
         match self {
             Self::Budget(_) => Some("budget"),
             Self::MissingFinalMessage => Some("missing_final_message"),
+            Self::StepLimit(..) => Some("tool_call_limit"),
             Self::Queued(_) | Self::Stopped(_) => Some("interrupted"),
             _ => None,
         }
@@ -201,6 +279,12 @@ impl HarnessConfig {
             data_dir: data_dir.into(),
             python: None,
             policy: Policy::default(),
+            // The cell's wall time, from its dispatch, paused while a host call blocks (a
+            // card, a `wait`). At expiry the kernel gets SIGINT: a cell that stops returns
+            // `interrupted`; one that goes on 2 s more (`interrupt_grace`) has its kernel
+            // killed, and the model reads `timed_out`. No reason for 60 s is written here: it
+            // was already in the snapshot imported at the extraction (commit 9e2372e). The CLI
+            // sets it with `--cell-timeout`; the host keeps 60 s.
             exec_timeout: Duration::from_secs(60),
             kernel_memory: Cap::Default,
             cell_cpu: Cap::Default,
@@ -212,6 +296,8 @@ impl HarnessConfig {
             declared_mcp: false,
             mcp_variables: super::McpVariables::default(),
             user_rules: None,
+            native_user_rules: Vec::new(),
+            native_memory: None,
             user_skills: None,
             user_agents: None,
             budget: super::Budget::default(),

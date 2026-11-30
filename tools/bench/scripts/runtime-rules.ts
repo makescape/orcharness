@@ -12,6 +12,8 @@ export type Arm = {
   review?: string
   /** `--workers`: spawn_task, plan_tasks, wait and result for the task (codeharness engines only). */
   workers?: boolean
+  /** `--user-rules`: the user's rule files, codeharness's and the agent's own, as Codescape reads them. */
+  userRules?: boolean
 }
 
 export type Run = {
@@ -56,6 +58,7 @@ export function armArgs(arm: Arm, data: string): string[] {
     '--flag', `runtime.verify=${arm.verify ? 'on' : 'off'}`]
   if (arm.review !== undefined) args.push('--review-config', reviewFile(data, arm.review))
   if (arm.workers) args.push('--workers')
+  if (arm.userRules) args.push('--user-rules')
   return args
 }
 

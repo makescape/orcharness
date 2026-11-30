@@ -21,6 +21,8 @@ use std::time::Duration;
 #[derive(Clone, Default)]
 pub struct Options {
     pub yes: bool,
+    /// Reads the user's rule files, codeharness's and each agent's own, as Codescape does.
+    pub user_rules: bool,
     pub grant: Option<Scope>,
     pub device: bool,
     pub model: Option<String>,
@@ -118,6 +120,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         };
         match arg.as_str() {
             "--yes" => options.yes = true,
+            "--user-rules" => options.user_rules = true,
             "--with-conflicts" => options.with_conflicts = true,
             "--allow-tainted" => options.allow_tainted = true,
             "--grant" => {
@@ -693,6 +696,13 @@ impl Options {
         self.cases.clone().unwrap_or_else(bundled_cases_dir)
     }
 
+    /// `--turn-timeout <s>`: the engine's own time from the prompt and from each tool
+    /// result, as the host's `TURN_TIMEOUT` (`codeharness-host/src/engines.rs`), whose 900 s
+    /// it shares; no reason for that value is written here, it was already in the snapshot
+    /// imported at the extraction (commit 9e2372e). Once spent, a turn whose model still
+    /// writes goes on until `ACTIVITY_WINDOW` (300 s, `codeharness-core/src/engine.rs`, no
+    /// option) passes without it, at most four times this timeout, as there. At expiry the turn fails as there; the CLI
+    /// does not start the engine again.
     pub fn turn_timeout(&self) -> Duration {
         Duration::from_secs(self.turn_timeout.unwrap_or(900))
     }

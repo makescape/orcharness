@@ -145,6 +145,7 @@ mod server {
 
 #[cfg(unix)]
 fn main() {
+    codeharness_platform::start_with_no_signal_blocked();
     server::main();
 }
 

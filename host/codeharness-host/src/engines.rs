@@ -47,7 +47,26 @@ pub use codeharness_engine_claude::accounts::Account as EngineAccount;
 /// `cli`, lowercase slugs): only the engine tells two homonymous accounts apart.
 pub use codeharness_engine_claude::accounts::AccountId;
 
-/// Longest turn before the engine gives up, as in the CLI.
+/// How long Codex, Claude Code or an ACP agent may take before codeharness gives up on
+/// its turn, as in the CLI (`--turn-timeout`, 900 by default).
+///
+/// - Measures: the engine's own time, from the prompt (`start_turn`, a continuation) and
+///   again from each tool result codeharness sends back; a cell, a card or a `delegate`
+///   waited on is not counted. Once it is spent and the prompt accepted, a turn whose model
+///   still writes (each engine's closed list of activity) is cut only after
+///   [`codeharness_core::engine::ACTIVITY_WINDOW`] (300 s) without it, and at the latest at
+///   [`codeharness_core::engine::ACTIVITY_CEILING`] (4) turn timeouts: a silent turn is cut
+///   at the same instant as before.
+/// - Origin: no reason is written in this repository; the value was already in the snapshot
+///   imported when it was extracted (commit 9e2372e, 11/11/2026). The CLI has the same default.
+/// - At expiry: Claude Code is interrupted then stopped as a cap ("tour Claude de plus de
+///   900 s : interrompu"), an ACP agent is cancelled and stopped as a cap, Codex gets
+///   `turn/interrupt` and keeps its thread.
+///   The turn fails; the host starts a stopped engine again at the next message, without
+///   counting a crash ([`codeharness_core::engine_exit::RestartBudget`]).
+/// - Changed: here, for the desktop, `codeharnessd` and `codeharness-server` alike; the
+///   machine host has no setting. Once the provider took the prompt, a requested stop does
+///   not wait for it (`STOP_POLL`).
 const TURN_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Who an engine runs as: an account of its own book, or, for a provider instance with
@@ -487,6 +506,16 @@ pub struct EngineChoice(&'static Entry);
 
 impl EngineChoice {
     pub fn parse(name: &str) -> Result<Self, String> {
+        #[cfg(all(test, unix))]
+        if let Some(found) = TEST_ENGINES.with(|engines| {
+            engines
+                .borrow()
+                .iter()
+                .find(|choice| choice.id() == name)
+                .copied()
+        }) {
+            return Ok(found);
+        }
         ENGINES
             .iter()
             .find(|entry| entry.id == name)
@@ -1395,4 +1424,21 @@ mod tests {
             .unwrap();
         assert!(refused.contains("hors du noyau isolé"), "{refused}");
     }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Engines a test of this thread names (the scripted ACP agent), found by
+    /// [`EngineChoice::parse`] before the registry: a relay resolves its engine by name.
+    static TEST_ENGINES: std::cell::RefCell<Vec<EngineChoice>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Makes `choice` the engine of its name for this thread's lookups (tests only).
+#[cfg(all(test, unix))]
+pub(crate) fn name_for_this_thread(choice: EngineChoice) {
+    TEST_ENGINES.with(|engines| {
+        let mut engines = engines.borrow_mut();
+        engines.retain(|known| known.id() != choice.id());
+        engines.push(choice);
+    });
 }

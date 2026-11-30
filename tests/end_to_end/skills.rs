@@ -164,7 +164,10 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     assert_eq!(names(&task), ["notes"]);
     let refused = printed(&harness, &mut task, "codeharness.skill('review')");
     assert!(refused.contains("no skill named `review`"), "{refused}");
-    assert!(!task.project_context().unwrap().contains("review"));
+    assert!(!task
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap()
+        .contains("review"));
 
     // Trusted: the project's skill, the broken one a warning, both journaled.
     harness.settle_trust(&mut task).unwrap();
@@ -182,7 +185,9 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
         .as_str()
         .unwrap()
         .contains("description manque"));
-    let context = task.project_context().unwrap();
+    let context = task
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap();
     assert!(context
         .contains("<skill name=\"review\" path=\".claude/skills/review\">Reviews a diff.</skill>"));
     assert!(context.contains("<skill name=\"notes\" path=\""));
@@ -305,7 +310,10 @@ fn without_trust_no_skill_of_the_project_is_listed_nor_loaded() {
         .map(|s| s.name.as_str())
         .collect();
     assert_eq!(names, ["notes"]);
-    assert!(!task.project_context().unwrap().contains("review"));
+    assert!(!task
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap()
+        .contains("review"));
     let out = printed(&harness, &mut task, "print(codeharness.skill('review'))");
     assert!(out.contains("no skill named `review`"), "{out}");
     let out = printed(

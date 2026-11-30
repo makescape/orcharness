@@ -24,6 +24,8 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         web_search_version: None,
         turn_timeout,
         deadline: None,
+        activity_window: codeharness_core::engine::ACTIVITY_WINDOW,
+        last_activity: None,
         last_progress: Instant::now(),
         awaiting_answer: false,
         reasoning_cut: false,
@@ -48,8 +50,12 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         exit: None,
         failed: None,
         continuable: false,
+        rejected_window: None,
+        assistant_error: None,
+        refusal: None,
         permission_mode: ClaudePermissionMode::Default,
         applied_permission_mode: Some(ClaudePermissionMode::Default),
+        stop_probe: Default::default(),
         account,
     })
 }
@@ -268,4 +274,71 @@ fn web_search_only_advertises_websearch_and_reports_usage() {
     assert_eq!(answer[0]["title"], "Claude result");
     assert!(searched);
     assert_eq!(usage.iter().map(TokenUsage::total).sum::<u64>(), 1116);
+}
+
+#[test]
+fn a_turn_refused_by_a_used_up_window_says_which_and_when_it_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    engine.start_turn("First prompt").unwrap();
+    for message in [
+        json!({"type":"rate_limit_event", "rate_limit_info":
+            {"status":"rejected", "rateLimitType":"seven_day", "resetsAt": 1_800_000_000}}),
+        json!({"type":"assistant", "error":"rate_limit", "isApiErrorMessage": true,
+            "message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit"}]}}),
+        json!({"type":"result", "is_error":true, "api_error_status":429,
+            "result":"You've hit your weekly limit · resets Nov 30, 4am"}),
+    ] {
+        engine.handle(message, false).unwrap();
+    }
+    assert_eq!(
+        engine.refusal(),
+        Some(codeharness_core::refusal::Refusal::Quota {
+            limit: Some("seven_day".into()),
+            resets_at_ms: Some(1_800_000_000_000),
+        })
+    );
+    assert!(!engine.continuable_failure());
+
+    // The next turn starts with nothing of the last one's refusal.
+    engine.start_turn("Second prompt").unwrap();
+    assert_eq!(engine.refusal(), None);
+    engine
+        .handle(
+            json!({"type":"result", "is_error":true, "api_error_status":429, "result":"Request rejected (429)"}),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.refusal(),
+        Some(codeharness_core::refusal::Refusal::RateLimited {
+            retry_after_ms: None
+        })
+    );
+}
+
+#[test]
+fn client_uuids_are_valid_v4_uuids_the_sdk_bridge_accepts() {
+    // The bridge validates every user message's uuid (`z.uuid()`); since 0.2.0 an invalid one made
+    // it stop reading, and every SDK turn waited for its time limit.
+    let (a, b) = (client_uuid(), client_uuid());
+    for id in [&a, &b] {
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12],
+            "{id}"
+        );
+        assert!(
+            id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()),
+            "{id}"
+        );
+        assert!(
+            parts[2].starts_with('4') && parts[3].starts_with('a'),
+            "{id}"
+        );
+    }
+    assert_ne!(a, b);
 }

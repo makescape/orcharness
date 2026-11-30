@@ -210,7 +210,9 @@ fn a_declared_agent_runs_on_its_engine_read_only_with_its_skills_and_is_journale
     let agents = Arc::new(Agents::default());
     start(&harness, &mut task, &agents);
     assert_eq!(names(&task), ["reviewer", "explorer", "codex-review"]);
-    let context = task.project_context().unwrap();
+    let context = task
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap();
     assert!(context.contains("# Agents"));
     assert!(context.contains("<agent name=\"reviewer\">Reviews the changes.</agent>"));
     assert!(!context.contains("REVIEWER-INSTRUCTIONS"));
@@ -426,7 +428,10 @@ fn a_kernel_session_never_delegates_to_an_engine_acting_outside_its_kernel() {
     harness.load_agents(&mut task).unwrap();
     // Not offered: absent from the agents the model reads, the user told why.
     assert_eq!(names(&task), ["reviewer", "codex-review"]);
-    assert!(!task.project_context().unwrap().contains("watcher"));
+    assert!(!task
+        .project_context(codeharness::harness::RulesFor::Codex)
+        .unwrap()
+        .contains("watcher"));
     let warnings = loaded(&harness, "declared-native")[0]["warnings"].to_string();
     assert!(
         warnings.contains("moteur « native » hors du noyau isolé"),

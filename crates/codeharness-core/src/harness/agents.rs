@@ -26,10 +26,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Cells of one sub-agent, as a bound on what a run away model can spend.
+/// Cells of one sub-agent, as a bound on what a run away model can spend. No reason is
+/// written for 60: it came with the extraction of this repository (commit 9e2372e,
+/// 11/11/2026), unmeasured, a little under the main turn's 64
+/// ([`super::HarnessConfig::max_tool_calls`]). Past it each call is refused with a request
+/// for the report, so the sub-agent can still answer, unlike the main turn, which stops.
 const MAX_CELLS: usize = 60;
 /// Calls refused after [`MAX_CELLS`] before the sub-agent is stopped (DEV-ESC-117): a
 /// model that keeps calling would otherwise hold `delegate` and spend without end.
@@ -179,7 +183,13 @@ struct Run<'a> {
     kernel: &'a KernelConfig,
     scratch: &'a Path,
     search: Option<&'a WorktreeSearch>,
+    /// The parent's interruption (`agents_stop`), reset when a `delegate` call starts.
     stop: &'a AtomicBool,
+    /// The same flag, for its engines' waits ([`Run::stop_probe`]); `None` for an RLM
+    /// query, whose deadline already watches the parent's interruption.
+    shared_stop: Option<Arc<AtomicBool>>,
+    /// The parent turn's stop (`TurnControl::stop`): close, delete, a revoked system.
+    control: super::TurnControl,
     /// The values of the task's secret files, masked in what the sub-agents' engines get.
     values: &'a SecretValues,
     /// What the sub-agents' cells held: their reports reach the task's model.
@@ -249,6 +259,8 @@ impl Harness {
             scratch: &task.scratch,
             search: task.search.as_ref(),
             stop: &task.agents_stop,
+            shared_stop: Some(Arc::clone(&task.agents_stop)),
+            control: task.turn_control.clone(),
             values: &values,
             taint: Mutex::default(),
             usage: Mutex::default(),
@@ -300,11 +312,11 @@ impl Harness {
             "stdout": text.trim_end(),
             "durationMs": started.elapsed().as_millis() as u64,
         });
-        if crate::taint::value_holds_secret(&output) {
+        let cleaned = values.sanitize_value(&mut output);
+        if cleaned.redacted {
             run.tainted(TaintSource::redacted("agent", None));
-            codeharness_store::redact::redact_value(&mut output);
         }
-        for hit in values.mask_value(&mut output) {
+        for hit in cleaned.hits {
             run.tainted(TaintSource::masked("agent", None, &hit));
         }
         self.record(
@@ -430,11 +442,11 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
             None => inherit(&engine),
         };
         return Launch {
+            context: task.agent_context(&task.skills, &engine),
             engine,
             choice,
             inherited,
             notes: AGENT_NOTE.to_owned(),
-            context: task.agent_context(&task.skills),
             skills: task.skills.clone(),
             profile: None,
         };
@@ -471,13 +483,35 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
         choice,
         inherited,
         notes,
-        context: task.agent_context(&skills),
+        context: task.agent_context(&skills, &agent.runs_on.engine),
         skills,
         profile: Some(profile),
     }
 }
 
 impl Run<'_> {
+    /// Why its sub-agents must end now: the parent turn stopped (close, delete, a revoked
+    /// system, a stopped plan), or the user interrupted it. One signal for the engine's
+    /// waits, its steps, its cells and its teardown.
+    fn stopped(&self) -> Option<String> {
+        self.control.stopped().or_else(|| {
+            self.stop
+                .load(Ordering::SeqCst)
+                .then(|| "interrompu par l'utilisateur".to_owned())
+        })
+    }
+
+    fn stop_probe(&self) -> crate::engine::StopProbe {
+        let (control, stop) = (self.control.clone(), self.shared_stop.clone());
+        crate::engine::StopProbe::new(move || {
+            control.stopped().or_else(|| {
+                stop.as_ref()
+                    .is_some_and(|stop| stop.load(Ordering::SeqCst))
+                    .then(|| "interrompu par l'utilisateur".to_owned())
+            })
+        })
+    }
+
     fn tainted(&self, source: TaintSource) {
         let mut sources = self.taint.lock().unwrap_or_else(|p| p.into_inner());
         if !sources.contains(&source) {
@@ -518,7 +552,8 @@ impl Run<'_> {
         let mut kernel = KernelSupervisor::new(self.kernel_config(&id));
         let mut usage = None;
         let outcome = self.drive(&id, spec, launch, &mut kernel, &mut usage);
-        if self.deadline.is_some() {
+        // Stopped: its kernel is killed, not asked to finish what it runs.
+        if self.deadline.is_some() || self.stopped().is_some() {
             kernel.terminate();
         } else {
             kernel.shutdown();
@@ -563,6 +598,8 @@ impl Run<'_> {
             .join("home");
         config.sandboxed = true;
         config.read_only = true;
+        // Only the task's own cells keep a long output (`kernel-python.md`).
+        config.keep_outputs = false;
         // A sub-agent sends nothing out: no service call.
         config.helpers.clear();
         config
@@ -581,6 +618,10 @@ impl Run<'_> {
             self.harness.pool_left(meter.owner)?;
         }
         let context = launch.context.as_deref();
+        // Stopped already: no engine is started, no prompt sent.
+        if let Some(reason) = self.stopped() {
+            return Err(stopped_report(Vec::new(), &reason));
+        }
         let mut engine = match self.deadline {
             Some(deadline) => self.source.connect_rlm(
                 &launch.engine,
@@ -606,6 +647,12 @@ impl Run<'_> {
         if engine.uses_native_tools() {
             engine.set_mode(crate::permissions::PermissionMode::Plan)?;
         }
+        let stop_probe = self.stop_probe();
+        engine.watch_stop(stop_probe.clone());
+        // Stopped while its engine connected: its prompt is not sent.
+        if let Some(reason) = self.stopped() {
+            return Err(stopped_report(Vec::new(), &reason));
+        }
         engine
             .start_turn(&spec.prompt)
             .map_err(|error| ended(engine.as_mut(), error))?;
@@ -617,8 +664,8 @@ impl Run<'_> {
                 if let Some(deadline) = self.deadline {
                     deadline.remaining().map_err(Failure::Engine)?;
                 }
-                if self.stop.load(Ordering::SeqCst) {
-                    return Err(Failure::Engine("interrompu par l'utilisateur".into()));
+                if let Some(reason) = self.stopped() {
+                    return Err(stopped_report(std::mem::take(&mut said), &reason));
                 }
                 // Every action counts, whatever its kind: past the bound, the engine is let go
                 // and the coordinator gets what was said.
@@ -640,12 +687,21 @@ impl Run<'_> {
                     {
                         return Err(Failure::Engine("budget des sous-agents épuisé".into()));
                     }
-                    self.harness
-                        .next_budgeted(meter.owner, engine.as_mut(), last.take())?
+                    let step =
+                        self.harness
+                            .next_budgeted(meter.owner, engine.as_mut(), last.take());
+                    // Its engine returned on the parent's stop (`StopProbe::check`), with the
+                    // reason it saw, whatever stop is requested now.
+                    if let Some(reason) = stop_probe.take_seen() {
+                        return Err(stopped_report(std::mem::take(&mut said), &reason));
+                    }
+                    step?
                 } else {
-                    engine
-                        .next(last.take())
-                        .map_err(|error| ended(engine.as_mut(), error))?
+                    let step = engine.next(last.take());
+                    if let Some(reason) = stop_probe.take_seen() {
+                        return Err(stopped_report(std::mem::take(&mut said), &reason));
+                    }
+                    step.map_err(|error| ended(engine.as_mut(), error))?
                 };
                 match step {
                     EngineStep::Done => {
@@ -785,11 +841,12 @@ impl Run<'_> {
             skills,
             output: String::new(),
             deadline: self.deadline,
+            stopped: &|| self.stopped().is_some(),
         };
         let outcome = kernel
             .exec(code, &mut handler)
             .map_err(|e| Failure::Engine(e.to_string()))?;
-        let (output, held) = engine_output(&outcome, &handler.output, state_lost, self.values);
+        let (output, held) = engine_output(&outcome, &handler.output, state_lost, 0, self.values);
         for source in held.sources("agent") {
             self.tainted(source);
         }
@@ -805,6 +862,19 @@ impl Run<'_> {
         )?;
         Ok(output)
     }
+}
+
+/// A sub-agent stopped before its report: its last complete message reaches the parent,
+/// and the report says what is lost, the rest of its work.
+fn stopped_report(mut said: Vec<String>, reason: &str) -> Failure {
+    let note = format!(
+        "[Stopped before its report ({reason}): its engine and its cell were stopped; \
+         only its last complete message is kept, and any text it had not completed is lost.]"
+    );
+    Failure::Engine(match said.pop() {
+        Some(text) => format!("{text}\n\n{note}"),
+        None => note,
+    })
 }
 
 /// A sub-agent whose engine process ended is not started again (DEV-ESC-100): its
@@ -849,16 +919,23 @@ struct AgentHandler<'a> {
     skills: &'a Skills,
     output: String,
     deadline: Option<&'a AgentDeadline>,
+    /// The parent stopped or interrupted ([`Run::stopped`]): the cell is killed.
+    stopped: &'a dyn Fn() -> bool,
 }
 
 impl ExecHandler for AgentHandler<'_> {
     fn wake_in(&self) -> Option<Duration> {
-        self.deadline.map(|_| Duration::from_millis(50))
+        Some(match self.deadline {
+            Some(_) => Duration::from_millis(50),
+            None => crate::engine::STOP_POLL,
+        })
     }
 
     fn cancelled(&self) -> bool {
-        self.deadline
-            .is_some_and(|deadline| deadline.remaining().is_err())
+        (self.stopped)()
+            || self
+                .deadline
+                .is_some_and(|deadline| deadline.remaining().is_err())
     }
 
     fn on_output(&mut self, _stream: Stream, text: &str) {
@@ -1204,6 +1281,8 @@ impl QueryCell<'_> {
             scratch: self.scratch,
             search: self.search,
             stop: self.stop,
+            shared_stop: None,
+            control: self.control.clone(),
             values,
             taint: Mutex::default(),
             usage: Mutex::default(),
@@ -1228,8 +1307,7 @@ impl QueryCell<'_> {
                 .err()
                 .unwrap_or_else(|| "RLM engine place is unavailable".into()),
         });
-        let text = codeharness_store::redact::redact(&report.text);
-        let text = values.mask(&text).map_or(text.clone(), |(text, _)| text);
+        let text = values.sanitize(&report.text).text;
         let max = 16 * 1024;
         let end = (0..=max.min(text.len()))
             .rev()

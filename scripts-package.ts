@@ -83,6 +83,19 @@ for (const [source, path] of [[codeharnessd, program], [sdk, `bin/codeharness-cl
   chmodSync(destination, 0o755)
   files[path] = { sha256: sha256(destination), executable: true }
 }
+// Apache-2.0, section 4: whoever receives the package receives the licence and the notice;
+// and the MIT text of the models.dev catalog, which `codeharnessd` embeds.
+const notices = [
+  ['LICENSE', 'LICENSE'],
+  ['NOTICE', 'NOTICE'],
+  ['host/codeharness-host/src/model_catalog/LICENSE.models-dev', 'LICENSE.models-dev'],
+] as const
+for (const [source, path] of notices) {
+  const destination = join(staging, path)
+  copyFileSync(join(root, source), destination)
+  chmodSync(destination, 0o644)
+  files[path] = { sha256: sha256(destination), executable: false }
+}
 
 const manifest = {
   format: 1,
@@ -106,8 +119,9 @@ if (args.includes('--archive')) {
   const archive = `${folder}.tar.gz`
   const temporary = `${archive}.${process.pid}.part`
   try {
+    // Every file the manifest lists, by name: nothing else of the folder enters the archive.
     // Relative names from `out`: a GNU tar reads a drive letter (`C:\…`) as a remote host.
-    run(['tar', '-czf', basename(temporary), '-C', name, 'harness.json', 'bin'], { COPYFILE_DISABLE: '1' }, out)
+    run(['tar', '-czf', basename(temporary), '-C', name, 'harness.json', ...Object.keys(files)], { COPYFILE_DISABLE: '1' }, out)
     renameSync(temporary, archive)
   } finally {
     rmSync(temporary, { force: true })

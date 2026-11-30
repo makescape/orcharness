@@ -337,6 +337,81 @@ mod tests {
     }
 
     #[test]
+    fn a_quota_wait_decision_is_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        journal
+            .append(
+                "t9",
+                None,
+                "task.quota_wait",
+                json!({ "decision": "wait", "resetsAtMs": 1_800_000_000_000_i64, "wake": 0,
+                    "maxWakes": 3, "reason": "quota épuisé : en attente jusqu'à 14:05" }),
+            )
+            .unwrap();
+        let entries = project(&journal.task_events("t9").unwrap());
+        assert_eq!(
+            entries[0].content[0],
+            Block::Notice {
+                kind: "task.quota_wait".into(),
+                text: "quota wait decision=wait resets=1800000000000 wake=0/3 · quota épuisé : \
+                    en attente jusqu'à 14:05"
+                    .into()
+            }
+        );
+    }
+
+    #[test]
+    fn claude_code_s_notes_are_said_when_read_cut_left_out_or_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let memory = |state: &str, truncated: bool, first: bool| {
+            json!({ "state": state, "key": "-work-example-a", "lines": 240, "truncated": truncated,
+                "limitLines": 200, "limitBytes": 25000, "reason": "lien", "first": first })
+        };
+        let add = |payload: Value| {
+            journal
+                .append("m", Some(1), "task.native_memory", payload)
+                .unwrap()
+        };
+        add(memory("read", true, true));
+        add(memory("absent", false, false));
+        add(memory("read", false, false));
+        add(memory("skipped", false, false));
+        // Absent from the start: nothing to say.
+        add(memory("absent", false, true));
+        add(memory("skipped", false, true));
+        let notices: Vec<String> = project(&journal.task_events("m").unwrap())
+            .into_iter()
+            .flat_map(|e| e.content)
+            .filter_map(|block| match block {
+                Block::Notice { kind, text } if kind == "task.native_memory" => Some(text),
+                _ => None,
+            })
+            .collect();
+        let shared = "notes du dossier de mémoire -work-example-a, que Claude Code partage entre \
+                      les chemins de même clé";
+        assert_eq!(
+            notices,
+            [
+                format!(
+                    "Mémoire native de Claude Code lue pour Claude (MEMORY.md, 240 lignes, coupée \
+                     à 200 lignes ou 25000 octets : Claude n'en lit pas la fin) : {shared} · \
+                     données non vérifiées, en lecture seule."
+                ),
+                "Mémoire native de Claude Code retirée · Claude ne la reçoit plus.".to_owned(),
+                format!(
+                    "Mémoire native de Claude Code modifiée (MEMORY.md, 240 lignes) : {shared} · \
+                     Claude reçoit la nouvelle version."
+                ),
+                "Mémoire native de Claude Code retirée (lien) · Claude ne la reçoit plus."
+                    .to_owned(),
+                "Mémoire native de Claude Code non lue : lien.".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
     fn an_interrupted_turn_closes_its_cells_and_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());

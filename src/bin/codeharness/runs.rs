@@ -25,6 +25,10 @@ pub fn harness(options: &Options) -> Result<Harness, String> {
     config.budget = options.budget.clone();
     config.max_agents = options.max_agents.clone();
     config.run_options = options.run_options();
+    if options.user_rules {
+        config.user_rules = codeharness::harness::user_rules_path();
+        config.native_user_rules = codeharness::harness::native_user_rules();
+    }
     Harness::open(
         config,
         Arc::new(Prompt {
