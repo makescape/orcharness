@@ -15,6 +15,8 @@ const ENTRIES: &[&str] = &[
     "repos",
     "worktrees",
     "sessions",
+    // Markers of the tasks prepared ahead of their first message (`prepare`).
+    "prepared",
     "transcripts",
     "scratch",
     "index",

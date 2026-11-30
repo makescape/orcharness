@@ -34,6 +34,10 @@ pub struct StatusView {
     /// `harness_goal_set`, `harness_goal_control`, `harness_goal_get` (`runtime.goal`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_protocol: Option<u32>,
+    /// `harness_prepare`: a session set up before its first message. Absent from an
+    /// older host, which answers that call « méthode inconnue ».
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare_protocol: Option<u32>,
     /// The version of the wire this machine speaks (`codeharness_rpc::PROTOCOL_VERSION`).
     /// Absent from an older machine; announced only, nothing refuses another version.
     pub rpc_protocol: u32,
@@ -143,7 +147,7 @@ pub fn turn(
 }
 
 /// They go to an engine's command line: a name of the catalog, nothing else.
-fn model_choice(
+pub(crate) fn model_choice(
     model: Option<String>,
     effort: Option<String>,
     fast: Option<String>,

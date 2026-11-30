@@ -22,7 +22,7 @@ export type Event<T> = { event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `codeharnessd` and `codeharness-server`. */
-export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_worker_projects" | "harness_worker_project_allow" | "harness_worker_project_revoke" | "harness_budget_pool" | "harness_budget_set" | "harness_review_remark" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_opencode_questions" | "harness_opencode_question_reply" | "harness_opencode_settings" | "harness_opencode_settings_save" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_start" | "harness_resume" | "harness_send" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_interrupt" | "harness_stop" | "harness_close" | "harness_delete" | "harness_answer" | "harness_apply_changes" | "harness_plan_assembly" | "harness_restore_checkpoint" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_quota_fallbacks" | "harness_quota_fallbacks_save" | "harness_schedules" | "harness_schedules_save" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
+export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_worker_projects" | "harness_worker_project_allow" | "harness_worker_project_revoke" | "harness_budget_pool" | "harness_budget_set" | "harness_review_remark" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_opencode_questions" | "harness_opencode_question_reply" | "harness_opencode_settings" | "harness_opencode_settings_save" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_start" | "harness_prepare" | "harness_resume" | "harness_send" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_interrupt" | "harness_stop" | "harness_close" | "harness_delete" | "harness_answer" | "harness_apply_changes" | "harness_plan_assembly" | "harness_restore_checkpoint" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_quota_fallbacks" | "harness_quota_fallbacks_save" | "harness_schedules" | "harness_schedules_save" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** The former name an older window may still send for a method of `METHODS`. */
 export type LegacyHarnessMethod = "harness_claude_accounts" | "harness_claude_account_add" | "harness_claude_account_rename" | "harness_claude_account_remove";
@@ -92,6 +92,36 @@ instance: string,
  * absence as `kernel`, and claims no kernel, sandbox or taint protection then.
  */
 isolation?: Isolation, state: TaskState, error: string | null, };
+
+/**
+ * `harness_prepare`: a session about to start, set up before its first message. The
+ * fields of `harness_start` that make the task, without a message; `harness_start` on the
+ * same `taskId` then finds the task and its engine ready. A host announces it by
+ * `prepareProtocol` in `harness_status`; an older one answers « méthode inconnue ».
+ */
+export type Prepare = { taskId: string, repo: string, engine: string, account?: string,
+/**
+ * The provider instance, which wins over `account`.
+ */
+instance?: string,
+/**
+ * `worktree` or `folder`, as `harness_start` takes it.
+ */
+placement: "worktree" | "folder",
+/**
+ * The mode the composer shows. `harness_start` may name another: it then comes
+ * with the first message, the prepared task is kept.
+ */
+permissionMode: "plan" | "ask" | "auto" | "full", workers?: boolean, system?: string, systemDigest?: string,
+/**
+ * The `runtime` options the first message will bring, when it brings any.
+ */
+runtime?: unknown,
+/**
+ * The model, effort and speed the composer shows: the engine starts on them. A
+ * first message that names others sets them for its turn, as any message does.
+ */
+model?: string, effort?: string, fast?: string, };
 
 /**
  * Per-session coordinator wake permission, off until explicitly enabled.

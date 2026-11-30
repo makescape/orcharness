@@ -977,6 +977,15 @@ impl Engine for CodexEngine {
         Ok(())
     }
 
+    /// The thread of the task (`thread/start`), which the first turn otherwise opens: the
+    /// app-server already runs since the connection. No turn is started on it.
+    fn warm(&mut self) -> Result<(), EngineError> {
+        if self.web_search.is_some() || self.runtime {
+            return Ok(());
+        }
+        self.ensure_thread().map(drop)
+    }
+
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
         self.plan = mode == PermissionMode::Plan;
         Ok(())

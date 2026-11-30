@@ -752,6 +752,15 @@ pub trait Engine: Send {
     fn withheld_env(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Starts, without a prompt, what the first turn would otherwise wait for: the
+    /// engine's own process, its empty conversation. No model request is made and nothing
+    /// is charged; the turn that follows behaves as if this had not been called. Nothing
+    /// by default: an engine that has nothing to start ahead ignores it. Never called once
+    /// a turn ran, nor for a task whose first turn sets the engine up itself
+    /// (`runtime.context`).
+    fn warm(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// Applies to this turn and the next ones. An engine without a choice ignores it.
     fn set_model(&mut self, _choice: &ModelChoice) -> Result<(), EngineError> {
         Ok(())

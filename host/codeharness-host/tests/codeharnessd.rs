@@ -751,3 +751,131 @@ fn after_harness_stop_with_runtime_context_the_next_message_rebuilds_its_context
         prompts[1]
     );
 }
+
+/// `harness_prepare` (30/11/2026): the task and its engine are set up before the first
+/// message, which `harness_start` then brings under the same id. Until then no turn
+/// exists, Codex got a thread and no `turn/start`, and no client lists the task (neither
+/// the journal read without a task nor a window's snapshot); one that is never used is
+/// deleted whole, and one prepared for something else starts cold.
+#[test]
+fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let log = dir.path().join("codex.log");
+    let agent = agent(dir.path(), &python, "tool", &[("FAKE_LOG", &log)]);
+    let folder = folder(dir.path());
+    let _daemon = spawn(&data, &agent);
+    let (window, updates) = window(&data);
+    window.call("subscribe", Value::Null).unwrap();
+    let prepare = |task: &str, mode: &str| {
+        let call = json!({
+            "taskId": task,
+            "repo": folder,
+            "engine": "codex",
+            "placement": "folder",
+            "permissionMode": mode,
+        });
+        window.call("harness_prepare", call)
+    };
+    let listed = |task: &str| {
+        let call = json!({ "limit": 500, "kind": "task.created" });
+        let created = window.call("harness_journal", call).unwrap();
+        created
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["taskId"] == task)
+    };
+    let waits = |task: &str| {
+        until("la tâche préparée n’est pas prête", || {
+            updates.try_iter().any(|u| {
+                assert!(u["type"] != "error" && u["state"] != "failed", "{u}");
+                u["type"] == "status" && u["taskId"] == task && u["state"] == "idle"
+            })
+        });
+    };
+
+    let used = "desk-prepared-used";
+    assert_eq!(prepare(used, "auto").unwrap()["state"], "starting");
+    waits(used);
+    let kinds =
+        |task: &str| -> Vec<String> { events(&data, task).into_iter().map(|e| e.kind).collect() };
+    assert!(
+        kinds(used).contains(&"session.prepared".to_owned()),
+        "{:?}",
+        kinds(used)
+    );
+    assert!(
+        events(&data, used).iter().all(|e| e.turn.is_none()),
+        "no turn before a message"
+    );
+    assert_eq!(requests(&log, "thread/start"), 1);
+    assert_eq!(
+        requests(&log, "turn/start"),
+        0,
+        "nothing is asked of the model"
+    );
+    assert!(!listed(used));
+    assert_eq!(state(&window, used), None, "not in a window's snapshot");
+    assert!(data.join("prepared").join(used).exists());
+    // Asked again for the same thing: the same task. A message goes through `harness_start`.
+    assert_eq!(prepare(used, "auto").unwrap()["state"], "idle");
+    let sent = window.call(
+        "harness_send",
+        json!({ "taskId": used, "consigne": "suite", "attachments": [] }),
+    );
+    assert!(sent.unwrap_err().contains("harness_start"));
+
+    // Its first message runs on what was prepared: one task, one thread.
+    assert_eq!(start(&window, used, &folder)["state"], "running");
+    until("le premier tour ne s’est pas terminé", || {
+        !turn_ends(&data, used).is_empty()
+    });
+    assert_eq!(turn_ends(&data, used)[0].0, "turn.finished");
+    let created = kinds(used)
+        .iter()
+        .filter(|kind| *kind == "task.created")
+        .count();
+    assert_eq!(created, 1);
+    assert_eq!(requests(&log, "thread/start"), 1);
+    assert_eq!(requests(&log, "turn/start"), 1);
+    assert!(listed(used));
+    // A session like any other from here: in a window's snapshot, and it takes a message.
+    until("la session ne s’est pas remise en attente", || {
+        state(&window, used).as_deref() == Some("idle")
+    });
+    assert!(!data.join("prepared").join(used).exists());
+    send(&window, used, "Encore.");
+    until("le deuxième tour ne s’est pas terminé", || {
+        turn_ends(&data, used).len() == 2
+    });
+
+    // Never used: deleted by its client, nothing of it is left.
+    let unused = "desk-prepared-unused";
+    prepare(unused, "auto").unwrap();
+    waits(unused);
+    window
+        .call("harness_delete", json!({ "taskId": unused }))
+        .unwrap();
+    assert!(events(&data, unused).is_empty());
+    assert!(!data.join("prepared").join(unused).exists());
+    assert!(!data.join("sessions").join(unused).exists());
+    assert!(!listed(unused));
+
+    // Prepared in a worktree-less folder for one mode, started in another: the mode comes
+    // with the message, the prepared task is kept.
+    let moved = "desk-prepared-mode";
+    prepare(moved, "ask").unwrap();
+    waits(moved);
+    start(&window, moved, &folder);
+    until("le tour dans un autre mode ne s’est pas terminé", || {
+        !turn_ends(&data, moved).is_empty()
+    });
+    let kinds = kinds(moved);
+    let created = kinds.iter().filter(|kind| *kind == "task.created").count();
+    assert_eq!(created, 1, "{kinds:?}");
+    let at = |kind: &str| kinds.iter().position(|k| k == kind);
+    assert!(at("task.mode_changed") < at("turn.started"), "{kinds:?}");
+    assert!(at("task.mode_changed").is_some(), "{kinds:?}");
+}

@@ -100,6 +100,7 @@ impl HarnessHost {
                         && ready.flags.on(Flag::CrossProjectWorkers))
                     .then_some(1),
                     goal_protocol: ready.harness.goal_enabled().then_some(1),
+                    prepare_protocol: Some(1),
                     rpc_protocol: codeharness_rpc::PROTOCOL_VERSION,
                     available: true,
                     reason: None,
@@ -122,6 +123,7 @@ impl HarnessHost {
                 worker_review_protocol: None,
                 worker_projects_protocol: None,
                 goal_protocol: None,
+                prepare_protocol: None,
                 rpc_protocol: codeharness_rpc::PROTOCOL_VERSION,
                 available: false,
                 reason: Some(reason),
@@ -204,13 +206,15 @@ impl HarnessHost {
             .collect())
     }
 
-    /// Whether stopping this host now would cut an agent at work.
+    /// Whether stopping this host now would cut an agent at work. A task being prepared
+    /// ahead of its first message is nobody's work yet: the next opening removes it.
     pub fn has_running_tasks(&self) -> Result<bool, String> {
         Ok(self.sessions()?.values().any(|session| {
-            matches!(
-                session.view().state,
-                TaskState::Starting | TaskState::Running
-            )
+            !session.unclaimed()
+                && matches!(
+                    session.view().state,
+                    TaskState::Starting | TaskState::Running
+                )
         }))
     }
 
@@ -220,7 +224,13 @@ impl HarnessHost {
     ) -> Result<api::Snapshot, String> {
         let ready = self.ready_ref()?;
         ready.hub.subscribe(channel);
-        let tasks = self.sessions()?.values().map(Session::view).collect();
+        // A task prepared ahead of its first message is not a session to list yet.
+        let tasks = self
+            .sessions()?
+            .values()
+            .filter(|session| !session.unclaimed())
+            .map(Session::view)
+            .collect();
         let mut cards = ready.approver.waiting();
         cards.extend(
             ready
@@ -330,7 +340,16 @@ impl HarnessHost {
         task_id: Option<&str>,
         kind: Option<&str>,
     ) -> Result<Vec<codeharness_store::journal::Event>, String> {
-        let journal = self.ready_ref()?.harness.journal();
+        let ready = self.ready_ref()?;
+        let journal = ready.harness.journal();
+        // A task prepared ahead of its first message is not a session yet: only a read
+        // that names it sees it (`prepare`). Rare and few: the page is not filled again.
+        let listed = |mut events: Vec<codeharness_store::journal::Event>| {
+            if ready.prepared.any() {
+                events.retain(|e| !ready.prepared.hides(&e.task_id));
+            }
+            events
+        };
         // One task's events of one kind: all of them, however old (`skills.loaded`).
         if let (Some(task), Some(kind)) = (task_id, kind) {
             let mut events = journal.task_events(task).map_err(|e| e.to_string())?;
@@ -348,7 +367,10 @@ impl HarnessHost {
                     && before_seq.is_none_or(|before| e.seq < before)
             });
             events.truncate(limit as usize);
-            return Ok(events);
+            return Ok(match task_id {
+                Some(_) => events,
+                None => listed(events),
+            });
         }
         match task_id {
             Some(task) => {
@@ -358,7 +380,10 @@ impl HarnessHost {
                 events.truncate(limit as usize);
                 Ok(events)
             }
-            None => journal.recent(limit, before_seq).map_err(|e| e.to_string()),
+            None => journal
+                .recent(limit, before_seq)
+                .map(listed)
+                .map_err(|e| e.to_string()),
         }
     }
 

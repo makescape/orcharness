@@ -521,23 +521,86 @@ impl HarnessHost {
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
-        let mut sessions = self.sessions()?;
-        self.refuse_held(&task_id)?;
+        let wanted = New {
+            task_id: &task_id,
+            repo,
+            engine,
+            account: &account,
+            instance: instance.as_ref(),
+            expected,
+            workers,
+            system,
+            system_digest,
+        };
+        let mut turn = turn;
+        // Twice at most: a prepared session that cannot take this message is removed,
+        // then the task starts as if nothing had been prepared.
+        for _ in 0..2 {
+            let mut sessions = self.sessions()?;
+            let prepared = ready.prepared.get(&task_id);
+            if prepared.is_none() && sessions.contains_key(&task_id) {
+                return Err(format!("la tâche {task_id} existe déjà"));
+            }
+            let (spec, print) = self.new_task(&wanted, permission_mode, turn.runtime.as_ref())?;
+            let Some(prepared) = prepared else {
+                let session = Session::spawn(
+                    Arc::clone(&ready.harness),
+                    Arc::clone(&ready.hub),
+                    spec,
+                    turn,
+                )?;
+                let view = session.view();
+                sessions.insert(task_id, session);
+                return Ok(view);
+            };
+            // Set up ahead for exactly this (`harness_prepare`): only the turn is left to
+            // run. Another mode comes with it, as with any later message.
+            let serves = prepared.serves(&print, turn.model.as_ref());
+            if let Some(session) = sessions.get(&task_id).filter(|_| serves) {
+                if prepared.mode != permission_mode {
+                    turn.permission_mode = Some(permission_mode);
+                }
+                match session.first_turn(turn) {
+                    Ok(view) => {
+                        ready.prepared.forget(&task_id);
+                        return Ok(view);
+                    }
+                    Err(mut back) => {
+                        back.permission_mode = None;
+                        turn = back;
+                    }
+                }
+            }
+            drop(sessions);
+            self.reaper()?.release(&task_id)?;
+        }
+        Err(format!("la tâche {task_id} existe déjà"))
+    }
+
+    /// The checks a new task passes before anything of it exists, and what it starts
+    /// with, for `start` and `prepare` alike. Called with the sessions locked.
+    fn new_task(
+        &self,
+        new: &New<'_>,
+        permission_mode: PermissionMode,
+        runtime: Option<&codeharness_core::harness::RuntimeOptions>,
+    ) -> Result<(Spec, crate::prepare::Print), String> {
+        let ready = self.ready_ref()?;
+        let engine = new.engine;
+        self.refuse_held(new.task_id)?;
         self.refuse_during_update(engine.id())?;
         // Sandbox before anything: no worktree, no engine without it.
         codeharness_sandbox::require().map_err(|e| e.to_string())?;
-        if sessions.contains_key(&task_id) {
-            return Err(format!("la tâche {task_id} existe déjà"));
-        }
         // The instance named wins over the account; either must be ready, never replaced.
-        let account = engine_account(engine, Some(account));
-        let bound = self.bind_instance(engine, instance.as_ref(), &account)?;
-        let placement = workspace::confirmed(&ready.data_dir, repo, expected)?;
-        let system = system
+        let account = engine_account(engine, Some(new.account.clone()));
+        let bound = self.bind_instance(engine, new.instance, &account)?;
+        let placement = workspace::confirmed(&ready.data_dir, new.repo, new.expected)?;
+        let system = new
+            .system
             .map(|id| ready.harness.bind_system(id))
             .transpose()
             .map_err(|error| error.to_string())?;
-        if system_digest.is_some_and(|digest| {
+        if new.system_digest.is_some_and(|digest| {
             system
                 .as_ref()
                 .is_none_or(|system| system.binding().digest != digest)
@@ -548,33 +611,162 @@ impl HarnessHost {
         {
             return Err("Ce moteur ou cette machine ne peut pas appliquer les restrictions du système d’orchestration".into());
         }
-        let workers = workers
+        let print = crate::prepare::Print::new(
+            new.repo,
+            engine.id(),
+            bound.id.as_str(),
+            placement,
+            new.workers,
+            new.system,
+            system
+                .as_ref()
+                .map(|system| system.binding().digest.as_str()),
+            runtime,
+        );
+        let workers = new
+            .workers
             .then(|| self.host_workers(Some((engine, bound.clone()))))
             .transpose()?;
-        let session = Session::spawn(
-            Arc::clone(&ready.harness),
-            Arc::clone(&ready.hub),
-            Spec {
-                task_id: task_id.clone(),
-                placement,
-                repo: repo.to_path_buf(),
-                engine,
-                bound,
-                data_dir: ready.data_dir.clone(),
-                flags: ready.flags.clone(),
-                origin: Origin::New,
-                permission_mode,
-                system,
-                worker: None,
-                workers,
-                postman: Some(Arc::clone(&ready.postman)),
-                updates: Arc::clone(&ready.updates),
-            },
-            turn,
-        )?;
-        let view = session.view();
-        sessions.insert(task_id, session);
+        let spec = Spec {
+            task_id: new.task_id.to_owned(),
+            placement,
+            repo: new.repo.to_path_buf(),
+            engine,
+            bound,
+            data_dir: ready.data_dir.clone(),
+            flags: ready.flags.clone(),
+            origin: Origin::New,
+            permission_mode,
+            system,
+            worker: None,
+            workers,
+            postman: Some(Arc::clone(&ready.postman)),
+            updates: Arc::clone(&ready.updates),
+        };
+        Ok((spec, print))
+    }
+
+    pub(crate) fn reaper(&self) -> Result<crate::prepare::Reaper, String> {
+        let ready = self.ready_ref()?;
+        Ok(crate::prepare::Reaper {
+            harness: Arc::clone(&ready.harness),
+            sessions: Arc::clone(&ready.sessions),
+            held: Arc::clone(&ready.held),
+            approver: Arc::clone(&ready.approver),
+            postman: Arc::clone(&ready.postman),
+            data_dir: ready.data_dir.clone(),
+            book: Arc::clone(&ready.prepared),
+        })
+    }
+
+    /// Sets a new task up before its first message (`harness_prepare`): its worktree, its
+    /// engine's process on `model` when the client names one, then an idle session.
+    /// Everything [`Self::start`] checks is checked here, and nothing is asked of a model:
+    /// the task has no turn until `start` brings its first message under the same id and
+    /// for the same folder, engine, instance, placement and options. A `start` that asks
+    /// for something else removes it and starts cold; one left unused is removed whole
+    /// (`prepare`). Preparing the same task for the same thing again changes nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &self,
+        task_id: String,
+        repo: &Path,
+        engine: EngineChoice,
+        account: AccountId,
+        instance: Option<InstanceId>,
+        expected: workspace::Placement,
+        permission_mode: PermissionMode,
+        workers: bool,
+        system: Option<&str>,
+        system_digest: Option<&str>,
+        runtime: Option<codeharness_core::harness::RuntimeOptions>,
+        model: Option<codeharness_core::engine::ModelChoice>,
+    ) -> Result<TaskView, String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let wanted = New {
+            task_id: &task_id,
+            repo,
+            engine,
+            account: &account,
+            instance: instance.as_ref(),
+            expected,
+            workers,
+            system,
+            system_digest,
+        };
+        let view = {
+            let mut sessions = self.sessions()?;
+            let (spec, print) = self.new_task(&wanted, permission_mode, runtime.as_ref())?;
+            match (ready.prepared.get(&task_id), sessions.get(&task_id)) {
+                (Some(entry), Some(session))
+                    if entry.print == print
+                        && entry.mode == permission_mode
+                        && entry.model == model =>
+                {
+                    return Ok(session.view());
+                }
+                (Some(_), _) => {
+                    return Err(format!(
+                        "la tâche {task_id} est déjà préparée autrement : supprime-la, ou prépare un autre identifiant"
+                    ));
+                }
+                (None, Some(_)) => return Err(format!("la tâche {task_id} existe déjà")),
+                (None, None) => {}
+            }
+            // An id the journal knows is a session of the user's: never taken for a
+            // prepared one, which may be removed whole.
+            let known = ready
+                .harness
+                .journal()
+                .task_events(&task_id)
+                .map_err(|e| e.to_string())?;
+            if !known.is_empty() {
+                return Err(format!("la tâche {task_id} existe déjà"));
+            }
+            ready
+                .prepared
+                .add(&task_id, print, permission_mode, model.clone())?;
+            let reaper = self.reaper()?;
+            let (machine, unused_id) = (Arc::clone(&ready.reset), task_id.clone());
+            let prepared = crate::session::Prepared {
+                model,
+                runtime,
+                unused_after: crate::prepare::UNUSED_AFTER,
+                // On a thread of its own: the removal waits for the session's thread.
+                unused: Box::new(move || release_later(&machine, reaper, unused_id)),
+            };
+            let session = Session::prepare(
+                Arc::clone(&ready.harness),
+                Arc::clone(&ready.hub),
+                spec,
+                prepared,
+            );
+            let session = match session {
+                Ok(session) => session,
+                Err(error) => {
+                    ready.prepared.forget(&task_id);
+                    return Err(error);
+                }
+            };
+            let view = session.view();
+            sessions.insert(task_id.clone(), session);
+            view
+        };
+        for other in ready.prepared.surplus(&task_id) {
+            release_later(&ready.reset, self.reaper()?, other);
+        }
         Ok(view)
+    }
+
+    /// A prepared task has no turn to add to: its first message is `start`'s.
+    fn refuse_prepared(&self, task_id: &str) -> Result<(), String> {
+        if self.ready_ref()?.prepared.hides(task_id) {
+            return Err(format!(
+                "la tâche {task_id} est préparée, pas démarrée : son premier message passe par harness_start"
+            ));
+        }
+        Ok(())
     }
 
     /// Reopens a task closed here or by an earlier launch of the app, on its
@@ -748,6 +940,7 @@ impl HarnessHost {
         let _work = self.ready_ref()?.reset.enter()?;
         let sessions = self.sessions()?;
         self.refuse_held(task_id)?;
+        self.refuse_prepared(task_id)?;
         let session = sessions
             .get(task_id)
             .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
@@ -772,6 +965,7 @@ impl HarnessHost {
         let _work = ready.reset.enter()?;
         let sessions = self.sessions()?;
         self.refuse_held(task_id)?;
+        self.refuse_prepared(task_id)?;
         let session = sessions
             .get(task_id)
             .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
@@ -838,6 +1032,11 @@ impl HarnessHost {
     /// task stays held throughout: another window cannot bring it back halfway.
     pub fn delete(&self, task_id: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
+        // Prepared and not used yet: its engine may still be starting, which its own
+        // removal waits for. Claimed meanwhile, it is left to the deletion below.
+        if ready.prepared.hides(task_id) {
+            self.reaper()?.release(task_id)?;
+        }
         let _held = self.reserve_deletion(task_id)?;
         native_interrupt(&ready.data_dir, task_id);
         // A task of an earlier launch has no session here: it is already stopped.
@@ -867,6 +1066,8 @@ impl HarnessHost {
             .delete_task(task_id)
             .map_err(|e| e.to_string())?;
         self.sessions()?.remove(task_id);
+        // A prepared task deleted before its first message: nothing of it is left.
+        ready.prepared.forget(task_id);
         Ok(())
     }
 
@@ -888,6 +1089,36 @@ impl HarnessHost {
             return Ok(());
         }
         ready.approver.answer(card_id, answer)
+    }
+}
+
+/// What a client asks a new task for, in `start` and `prepare`.
+struct New<'a> {
+    task_id: &'a str,
+    repo: &'a Path,
+    engine: EngineChoice,
+    account: &'a AccountId,
+    instance: Option<&'a InstanceId>,
+    expected: workspace::Placement,
+    workers: bool,
+    system: Option<&'a str>,
+    system_digest: Option<&'a str>,
+}
+
+/// Removes an unused prepared task from a thread of the host's own: the removal waits
+/// for the session to stop, which neither a call nor the session's thread should.
+fn release_later(
+    machine: &Arc<crate::reset::gate::Machine>,
+    reaper: crate::prepare::Reaper,
+    task_id: String,
+) {
+    let spawned = machine.spawn("prepared-release", move |_| {
+        if let Err(error) = reaper.release(&task_id) {
+            eprintln!("[codeharness] tâche préparée {task_id} non retirée : {error}");
+        }
+    });
+    if let Err(error) = spawned {
+        eprintln!("[codeharness] tâche préparée non retirée : {error}");
     }
 }
 

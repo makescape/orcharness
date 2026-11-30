@@ -6,6 +6,7 @@
 //! - [`hub`]: the channel and the projection of committed journal events
 //! - [`approver`]: permission cards answered in the window, refused by default
 //! - [`session`]: one thread per task, one turn at a time
+//! - `prepare`: a session set up before its first message, and removed when unused
 //! - [`engine_restart`]: a session's engine started again when its process ended
 //! - [`workers`]: the sessions of the workers a coordinator starts (`spawn_task`)
 //! - [`engines`]: Codex and Claude, connected like the harness CLI
@@ -77,6 +78,7 @@ pub mod mcp;
 pub mod model_catalog;
 pub mod modules;
 pub mod places;
+mod prepare;
 pub mod programs;
 pub mod providers;
 pub mod quota_wait;
@@ -116,6 +118,8 @@ struct Ready {
     /// Tasks being deleted, restored or forked: neither started, resumed nor sent to
     /// until it is over.
     held: Arc<Mutex<HashMap<String, sessions::Hold>>>,
+    /// The tasks prepared ahead of their first message (`harness_prepare`).
+    prepared: Arc<prepare::Book>,
     postman: Arc<mail::Postman>,
     /// What runs on an account, by provider and account (`claude:travail-1`):
     /// one sign-in, sign-out or removal at a time (`logins::AccountOp`).
@@ -258,6 +262,9 @@ impl HarnessHost {
         reset.register(&harness, &approver);
         let held = Arc::new(Mutex::default());
         let postman = mail::Postman::new(&harness, &reset.sessions, &reset, Arc::clone(&held));
+        // What a killed harness left prepared and never used: gone before anything lists it.
+        let prepared = Arc::new(prepare::Book::open(&data_dir));
+        prepare::sweep(&harness, &data_dir, &prepared);
         Ok(Ready {
             harness,
             hub,
@@ -268,6 +275,7 @@ impl HarnessHost {
             reset,
             reset_data_dir,
             held,
+            prepared,
             postman,
             logins: Mutex::default(),
             providers: Mutex::default(),

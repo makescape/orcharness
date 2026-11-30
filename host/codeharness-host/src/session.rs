@@ -112,6 +112,19 @@ pub(crate) fn journaled_alias(engine: &str, account: &str) -> Option<String> {
 
 pub use codeharness_rpc::session::TaskView;
 
+/// A session set up ahead of its first message (`harness_prepare`, [`crate::prepare`]).
+pub(crate) struct Prepared {
+    /// The model the composer shows, when it shows one: the engine starts on it.
+    pub model: Option<codeharness_core::engine::ModelChoice>,
+    /// The options the first message would bring, which decide the task's flags.
+    pub runtime: Option<codeharness_core::harness::RuntimeOptions>,
+    /// Left this long without its first message, the session closes by itself.
+    pub unused_after: std::time::Duration,
+    /// Called once its thread is over while no message ever claimed it: it could not
+    /// start, or nobody used it. The host then removes the task whole.
+    pub unused: Box<dyn FnOnce() + Send>,
+}
+
 struct Shared {
     view: Mutex<TaskView>,
     interrupter: Mutex<Option<Interrupter>>,
@@ -142,6 +155,8 @@ struct Admission {
     woken: Option<crate::quota_wait::Woken>,
     /// The user interrupted since the last admission: a refusal now parks nothing.
     interrupted: bool,
+    /// Prepared ahead of its first message, which has not come ([`Session::first_turn`]).
+    prepared: bool,
 }
 
 impl Admission {
@@ -289,6 +304,34 @@ impl Shared {
         self.view.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Prepared, and still waiting for its first message.
+    fn unclaimed(&self) -> bool {
+        self.admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prepared
+    }
+
+    /// A prepared session is set up: it waits, unless its first message came meanwhile
+    /// (the thread then takes it, and says the turn runs).
+    fn prepared_ready(&self) {
+        let admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if admission.queued == 0 {
+            self.set(TaskState::Idle, None);
+        }
+    }
+
+    /// Nobody used the prepared session in time: closed to any message from here, in the
+    /// critical section of [`Session::first_turn`]. `false`: its first message came first.
+    fn expire_unclaimed(&self) -> bool {
+        let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if !admission.prepared || admission.queued > 0 {
+            return false;
+        }
+        admission.closing = true;
+        true
+    }
+
     fn set(&self, state: TaskState, error: Option<String>) {
         let task_id = {
             let mut view = self.view();
@@ -365,11 +408,39 @@ impl Session {
     pub(crate) fn spawn_keyed(
         harness: Arc<Harness>,
         hub: Arc<Hub>,
-        mut spec: Spec,
+        spec: Spec,
         first: Turn,
         identity: Option<&crate::attachments::RequestIdentity>,
     ) -> Result<Self, String> {
-        if let Some(options) = &first.runtime {
+        Self::launch(harness, hub, spec, Some(first), identity, None)
+    }
+
+    /// A new task set up and its engine started with no message to run: the worktree,
+    /// the engine's process, then an idle session that [`Self::first_turn`] claims.
+    /// Nothing is asked of a model meanwhile.
+    pub(crate) fn prepare(
+        harness: Arc<Harness>,
+        hub: Arc<Hub>,
+        spec: Spec,
+        prepared: Prepared,
+    ) -> Result<Self, String> {
+        Self::launch(harness, hub, spec, None, None, Some(prepared))
+    }
+
+    fn launch(
+        harness: Arc<Harness>,
+        hub: Arc<Hub>,
+        mut spec: Spec,
+        first: Option<Turn>,
+        identity: Option<&crate::attachments::RequestIdentity>,
+        prepared: Option<Prepared>,
+    ) -> Result<Self, String> {
+        let runtime = match (&first, &prepared) {
+            (Some(first), _) => first.runtime.as_ref(),
+            (None, Some(prepared)) => prepared.runtime.as_ref(),
+            (None, None) => None,
+        };
+        if let Some(options) = runtime {
             spec.flags = spec.flags.with_runtime(options);
         }
         let view = TaskView {
@@ -431,11 +502,15 @@ impl Session {
             admission.job_wakes = harness.jobs_enabled();
             admission.plans_enabled = harness.plan_auto_advance_enabled() && spec.workers.is_some();
             admission.queued = 1;
+            admission.prepared = prepared.is_some();
         }
         let queue = Some(queue::Queue {
             harness: Arc::clone(&harness),
             dir: spec.data_dir.clone(),
         });
+        let Some(first) = first else {
+            return Self::launch_prepared(harness, shared, spec, queue, system_id, prepared);
+        };
         let initial = match (&queue, spec.origin) {
             (Some(queue), Origin::Reopen) if identity.is_some() => queue
                 .reopen_keyed(&spec.task_id, first, identity.expect("checked"), &response)?
@@ -498,7 +573,7 @@ impl Session {
         let thread = std::thread::Builder::new()
             .name(format!("codeharness-task-{}", spec.task_id))
             .spawn(move || {
-                guarded(&worker, || run(&harness, &worker, spec, inbox));
+                guarded(&worker, || run(&harness, &worker, spec, inbox, None));
                 if worker.view().state == TaskState::Failed {
                     if let Err(error) = harness.journal().append(
                         &task_id,
@@ -529,8 +604,103 @@ impl Session {
         })
     }
 
+    /// The thread of a prepared session: no turn waits for it. A new task only, so no
+    /// coordinator, no queue to recover and no plan to advance.
+    fn launch_prepared(
+        harness: Arc<Harness>,
+        shared: Arc<Shared>,
+        spec: Spec,
+        queue: Option<queue::Queue>,
+        system_id: Option<String>,
+        prepared: Option<Prepared>,
+    ) -> Result<Self, String> {
+        let prepared = prepared.ok_or("session sans premier message")?;
+        if spec.origin != Origin::New {
+            return Err("seule une nouvelle tâche se prépare d’avance".into());
+        }
+        shared
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .queued = 0;
+        let (commands, inbox) = mpsc::channel();
+        let worker = Arc::clone(&shared);
+        let task_id = spec.task_id.clone();
+        let warm = Warm {
+            model: prepared.model,
+            unused_after: prepared.unused_after,
+        };
+        let unused = prepared.unused;
+        let thread = std::thread::Builder::new()
+            .name(format!("codeharness-task-{}", spec.task_id))
+            .spawn(move || {
+                guarded(&worker, || run(&harness, &worker, spec, inbox, Some(warm)));
+                if worker.view().state == TaskState::Failed {
+                    if let Err(error) = harness.journal().append(
+                        &task_id,
+                        None,
+                        "session.start_failed",
+                        serde_json::json!({}),
+                    ) {
+                        eprintln!("[codeharness] échec de démarrage non journalisé : {error}");
+                    }
+                }
+                // Over without ever being used: nothing of it is kept.
+                if worker.unclaimed() {
+                    unused();
+                }
+            })
+            .map_err(|e| format!("tâche non démarrée : {e}"))?;
+        Ok(Self {
+            commands,
+            shared,
+            thread: Some(thread),
+            queue,
+            system_id,
+            coordinator_id: None,
+            coordinator_repo: None,
+        })
+    }
+
     pub fn view(&self) -> TaskView {
         self.shared.view().clone()
+    }
+
+    /// Prepared ahead ([`Self::prepare`]) and still waiting for its first message.
+    pub(crate) fn unclaimed(&self) -> bool {
+        self.shared.unclaimed()
+    }
+
+    /// The first message of a prepared session, as `harness_start` brings it: queued for
+    /// its thread like the first turn of a new task, never through the durable queue.
+    /// It may come while the session is still being set up. `Err` gives the turn back
+    /// when the session cannot take it (it failed, closed, or was already claimed).
+    // The turn comes back whole for the cold start that follows a refusal.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn first_turn(&self, turn: Turn) -> Result<TaskView, Turn> {
+        let mut admission = self.admission();
+        let mut view = self.shared.view();
+        if !admission.prepared
+            || admission.closing
+            || matches!(view.state, TaskState::Failed | TaskState::Closed)
+        {
+            return Err(turn);
+        }
+        if let Err(mpsc::SendError(command)) = self.commands.send(Command::Turn(turn, false, None))
+        {
+            return match command {
+                Command::Turn(turn, ..) => Err(turn),
+                _ => unreachable!("the command sent is the turn"),
+            };
+        }
+        admission.prepared = false;
+        admission.admitted();
+        admission.queued += 1;
+        if view.state == TaskState::Idle {
+            view.state = TaskState::Running;
+            view.error = None;
+        }
+        Ok(view.clone())
     }
 
     /// Human and automatic turns share this admission lock. With mail disabled,
@@ -933,7 +1103,19 @@ fn state_after_engine_failure(origin: Origin) -> TaskState {
     }
 }
 
-fn run(harness: &Arc<Harness>, shared: &Shared, mut spec: Spec, inbox: Receiver<Command>) {
+/// What the thread of a prepared session does once its engine is connected.
+struct Warm {
+    model: Option<codeharness_core::engine::ModelChoice>,
+    unused_after: std::time::Duration,
+}
+
+fn run(
+    harness: &Arc<Harness>,
+    shared: &Shared,
+    mut spec: Spec,
+    inbox: Receiver<Command>,
+    warm: Option<Warm>,
+) {
     if spec.origin == Origin::New && spec.placement == Placement::Folder {
         if let Err(error) = workspace::check_size(&spec.repo) {
             return shared.set(TaskState::Failed, Some(error));
@@ -1083,6 +1265,31 @@ fn run(harness: &Arc<Harness>, shared: &Shared, mut spec: Spec, inbox: Receiver<
             Some(error.to_string()),
         );
     }
+    // Prepared ahead of its first message: the engine starts what it can without a prompt
+    // (no model request), on the model the composer shows. `runtime.context` sets the
+    // engine up in its first turn: nothing is started before it there.
+    let unused_after = warm.map(|warm| {
+        if let Some(choice) = &warm.model {
+            if let Err(error) = engine.set_model(choice) {
+                eprintln!(
+                    "[codeharness] modèle de {} non appliqué d’avance : {error}",
+                    task.id
+                );
+            }
+        }
+        if !codeharness_core::harness::RuntimeOptions::from_flags(&spec.flags).context {
+            engine.warm();
+        }
+        if let Err(error) =
+            harness
+                .journal()
+                .append(&task.id, None, "session.prepared", serde_json::json!({}))
+        {
+            eprintln!("[codeharness] préparation non journalisée : {error}");
+        }
+        shared.prepared_ready();
+        warm.unused_after
+    });
     // The window closing ends the channel: the task closes like on `Close`.
     let mut admission_error = None;
     // The goal loop (`runtime.goal`): the turn its last decision asked for, and how long to
@@ -1154,6 +1361,18 @@ fn run(harness: &Arc<Harness>, shared: &Shared, mut spec: Spec, inbox: Receiver<
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(command) => Ok(command),
+            }
+        } else if let Some(wait) = unused_after.filter(|_| shared.unclaimed()) {
+            match inbox.recv_timeout(wait) {
+                Ok(command) => Ok(command),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                // Nobody used it: its engine and kernel stop, and the host removes it.
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if shared.expire_unclaimed() {
+                        break;
+                    }
+                    continue;
+                }
             }
         } else {
             inbox.recv()
@@ -1336,6 +1555,14 @@ fn run(harness: &Arc<Harness>, shared: &Shared, mut spec: Spec, inbox: Receiver<
     let error = harness.close_task(task).err().map(|e| e.to_string());
     let error = admission_error.or(error);
     *shared.interrupter.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    if shared.unclaimed() {
+        // Prepared and never used: no session closes for a client, and a task started
+        // cold under the same id meanwhile must not read this as its own end.
+        let mut view = shared.view();
+        view.state = TaskState::Closed;
+        view.error = error;
+        return;
+    }
     shared.set(TaskState::Closed, error);
 }
 
@@ -1830,5 +2057,106 @@ mod quota_wait_tests {
         assert!(f.inbox.try_recv().is_err());
         assert_eq!(f.decisions(), ["gave_up"]);
         let _ = (MAX_WAIT, Value::Null);
+    }
+}
+
+/// A session prepared ahead of its first message, with a session whose commands the test
+/// reads instead of a thread: who may claim it, and until when.
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    fn session(state: TaskState) -> (Session, Receiver<Command>) {
+        let view = TaskView {
+            task_id: "desk-prepared".into(),
+            repo: "/r".into(),
+            engine: "codex",
+            account: None,
+            instance: "codex".into(),
+            isolation: engines::Isolation::Kernel,
+            state,
+            error: None,
+        };
+        let (commands, inbox) = mpsc::channel();
+        let session = Session {
+            commands,
+            shared: Arc::new(Shared::new(view, Arc::new(Hub::default()), None)),
+            thread: None,
+            queue: None,
+            system_id: None,
+            coordinator_id: None,
+            coordinator_repo: None,
+        };
+        session.admission().prepared = true;
+        (session, inbox)
+    }
+
+    fn turn(consigne: &str) -> Turn {
+        Turn {
+            runtime: None,
+            review: None,
+            request_review: false,
+            consigne: consigne.into(),
+            attachments: Vec::new(),
+            model: None,
+            permission_mode: None,
+        }
+    }
+
+    #[test]
+    fn the_first_message_claims_a_prepared_session_once() {
+        let (session, inbox) = session(TaskState::Idle);
+        assert!(session.unclaimed());
+        let view = session.first_turn(turn("premier")).unwrap();
+        assert_eq!(view.state, TaskState::Running);
+        assert!(!session.unclaimed());
+        // Queued like the first turn of a new task: no mail, no durable admission.
+        match inbox.try_recv() {
+            Ok(Command::Turn(queued, false, None)) => assert_eq!(queued.consigne, "premier"),
+            _ => panic!("the first turn is queued for the thread"),
+        }
+        // Claimed: a second first message gets its turn back, and nothing is queued.
+        let back = session.first_turn(turn("second")).unwrap_err();
+        assert_eq!(back.consigne, "second");
+        assert!(inbox.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_first_message_that_comes_during_the_set_up_waits_for_it() {
+        let (session, inbox) = session(TaskState::Starting);
+        let view = session.first_turn(turn("tôt")).unwrap();
+        assert_eq!(view.state, TaskState::Starting, "as a task started cold");
+        assert!(matches!(inbox.try_recv(), Ok(Command::Turn(..))));
+        // The thread, set up, finds the turn queued: it does not say the task waits.
+        session.shared.prepared_ready();
+        assert_eq!(session.view().state, TaskState::Starting);
+        assert!(!session.shared.expire_unclaimed(), "claimed: never expired");
+    }
+
+    #[test]
+    fn a_prepared_session_set_up_and_unused_waits_then_expires() {
+        let (session, inbox) = session(TaskState::Starting);
+        session.shared.prepared_ready();
+        assert_eq!(session.view().state, TaskState::Idle);
+        assert!(session.shared.expire_unclaimed());
+        // Expired in the critical section of the claim: the message starts cold instead.
+        let back = session.first_turn(turn("tard")).unwrap_err();
+        assert_eq!(back.consigne, "tard");
+        assert!(inbox.try_recv().is_err());
+        assert!(session.unclaimed(), "still the host's to remove");
+    }
+
+    #[test]
+    fn a_prepared_session_that_failed_or_closed_takes_no_message() {
+        for state in [TaskState::Failed, TaskState::Closed] {
+            let (session, inbox) = session(state);
+            assert!(session.first_turn(turn("x")).is_err());
+            assert!(inbox.try_recv().is_err());
+        }
+        // Its thread gone, the turn comes back too.
+        let (session, inbox) = session(TaskState::Idle);
+        drop(inbox);
+        assert_eq!(session.first_turn(turn("y")).unwrap_err().consigne, "y");
+        assert!(session.unclaimed());
     }
 }
