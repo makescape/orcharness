@@ -256,7 +256,9 @@ fn an_interrupt_or_turn_stop_releases_a_pending_job_wait() {
 }
 
 /// What the engine received for each `run_code` call.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct Recording(ScriptedEngine, Arc<Mutex<Vec<String>>>);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Engine for Recording {
     fn name(&self) -> &str {
         "scripted"
@@ -668,6 +670,8 @@ job.id
     h.close_task(t).unwrap();
 }
 
+// Background commands (`codeharness.run`) have no Windows backend yet (docs/agents/kernel-rlm.md).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn job_wakes_are_on_by_default_deduplicated_and_can_be_turned_off() {
     let Some(_) = python() else { return };

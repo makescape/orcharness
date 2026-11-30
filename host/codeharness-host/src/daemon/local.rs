@@ -10,17 +10,27 @@
 //! [`LOCK`] keeps one harness per data directory: a window that opens its harness in
 //! its own process shares it ([`hold_in_process`]), the daemon takes it alone, so the
 //! two never run tasks on the same journal.
+#[cfg(unix)]
 use super::client::{Client, CALL_LIMIT};
 use super::instance;
-use serde_json::{json, Value};
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::Value;
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 /// The argument that makes the app's executable the daemon.
 pub const ARG: &str = "--codeharnessd";
+/// The argument that makes the daemon serve whoever started it, on its standard
+/// streams, instead of a socket: a call per line on stdin, answers and events on
+/// stdout, the log on stderr, and its end when stdin closes.
+pub const STDIO_ARG: &str = "--stdio";
 pub const SOCKET: &str = "codeharnessd.sock";
 pub const LOCK: &str = "codeharnessd.lock";
 pub const LOG: &str = "codeharnessd.log";
@@ -30,6 +40,7 @@ pub const PEER: &str = "le daemon codeharnessd";
 /// Long enough for a first start that opens the journal and the back office.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// The wait for a replaced daemon to give its socket back.
+#[cfg(unix)]
 const EXIT_TIMEOUT: Duration = Duration::from_secs(40);
 const HELD: &str = "le harness de Ce PC est déjà ouvert, dans une fenêtre de codeharness sans le mode daemon ou par un codeharnessd qui démarre : ferme-la, puis réessaie";
 pub const IN_PROCESS_REFUSED: &str = "le daemon codeharnessd porte déjà le harness de Ce PC : active « Daemon codeharnessd » dans Réglages → Développement, ou arrête-le d’abord";
@@ -73,15 +84,25 @@ pub fn hold_in_process(data: &Path) -> Result<Option<File>, String> {
     instance::try_share(&lock(data)).map_err(|e| e.to_string())
 }
 
-/// `[--codeharnessd] [--data <dossier>]`: the data directory, else the window's default.
-fn data_dir(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, String> {
+/// What the command line asks of the daemon.
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    /// The data directory, else the window's default.
+    data: PathBuf,
+    /// [`STDIO_ARG`]: the standard streams instead of the socket.
+    stdio: bool,
+}
+
+/// `[--codeharnessd] [--stdio] [--data <dossier>]`.
+fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|a| a == ARG) {
         args.next();
     }
-    let mut data = None;
+    let (mut data, mut stdio) = (None, false);
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some(STDIO_ARG) => stdio = true,
             Some("--data") => {
                 let dir = args.next().ok_or("--data attend un dossier")?;
                 let dir = PathBuf::from(dir);
@@ -93,10 +114,17 @@ fn data_dir(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, String>
                 }
                 data = Some(dir);
             }
-            _ => return Err(format!("argument inconnu : {arg:?} (--data <dossier>)")),
+            _ => {
+                return Err(format!(
+                    "argument inconnu : {arg:?} (--stdio, --data <dossier>)"
+                ))
+            }
         }
     }
-    Ok(data.unwrap_or_else(crate::default_data_dir))
+    Ok(Options {
+        data: data.unwrap_or_else(crate::default_data_dir),
+        stdio,
+    })
 }
 
 /// `codeharnessd --factory-reset <resume|finish> [--completed] --data <dossier>`: the offline
@@ -166,8 +194,31 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             codeharness_sandbox::HOST
         ));
     }
-    let data = data_dir(args)?;
-    serve(&data)
+    let options = options(args)?;
+    if options.stdio {
+        serve_stdio(&options.data)
+    } else {
+        serve(&options.data)
+    }
+}
+
+/// The daemon of whoever started it, on its standard streams, until stdin ends.
+fn serve_stdio(data: &Path) -> Result<(), String> {
+    // First, before any thread or child: none may read a call or write among the answers.
+    let (input, output) = codeharness_platform::stdio::take().map_err(|e| e.to_string())?;
+    codeharness_platform::private_dir(data).map_err(|e| e.to_string())?;
+    // Held until exit, alone: no window's own harness nor other daemon on these data.
+    let Some(_instance) = instance::claim(&lock(data), || false, START_TIMEOUT, HELD)? else {
+        return Err(HELD.into());
+    };
+    eprintln!(
+        "codeharnessd {} : stdio (sandbox : {})",
+        build_id(),
+        codeharness_sandbox::backend().unwrap_or("aucun")
+    );
+    let host = crate::HarnessHost::open(data.to_path_buf());
+    host.prepare_python_env_in_background();
+    super::Daemon::without_socket(host, build_id()).serve_stdio(input, output)
 }
 
 #[cfg(unix)]
@@ -199,7 +250,9 @@ fn serve(data: &Path) -> Result<(), String> {
 
 #[cfg(not(unix))]
 fn serve(_data: &Path) -> Result<(), String> {
-    Err(UNSUPPORTED.into())
+    Err(format!(
+        "{UNSUPPORTED}. Sans fenêtre : codeharnessd {STDIO_ARG}"
+    ))
 }
 
 /// In the app's `main`, after the sandbox launcher: the daemon when asked, never the window.
@@ -421,15 +474,38 @@ mod tests {
         } else {
             "/tmp/esc"
         };
+        let on_socket = |data: PathBuf| Options { data, stdio: false };
         assert_eq!(
-            data_dir(args(&[ARG, "--data", dir])),
-            Ok(PathBuf::from(dir))
+            options(args(&[ARG, "--data", dir])),
+            Ok(on_socket(PathBuf::from(dir)))
         );
-        assert_eq!(data_dir(args(&["--data", dir])), Ok(PathBuf::from(dir)));
-        assert!(data_dir(args(&["--data", "relative"])).is_err());
-        assert!(data_dir(args(&["--data"])).is_err());
-        assert!(data_dir(args(&["--port", "80"])).is_err());
-        assert_eq!(data_dir(args(&[ARG])), Ok(crate::default_data_dir()));
+        assert_eq!(
+            options(args(&["--data", dir])),
+            Ok(on_socket(PathBuf::from(dir)))
+        );
+        assert!(options(args(&["--data", "relative"])).is_err());
+        assert!(options(args(&["--data"])).is_err());
+        assert!(options(args(&["--port", "80"])).is_err());
+        assert_eq!(
+            options(args(&[ARG])),
+            Ok(on_socket(crate::default_data_dir()))
+        );
+    }
+
+    #[test]
+    fn the_standard_streams_are_asked_for_beside_the_data_directory() {
+        let dir = if cfg!(windows) {
+            r"C:\codeharness"
+        } else {
+            "/tmp/esc"
+        };
+        for given in [
+            vec![ARG, STDIO_ARG, "--data", dir],
+            vec!["--data", dir, STDIO_ARG],
+        ] {
+            let asked = options(args(&given)).unwrap();
+            assert_eq!((asked.data, asked.stdio), (PathBuf::from(dir), true));
+        }
     }
 
     #[test]

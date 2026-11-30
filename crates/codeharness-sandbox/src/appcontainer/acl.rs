@@ -1,4 +1,9 @@
 //! DACL grants: the capability SID of a path, and the entries that give it access.
+//!
+//! Only what a DACL allows counts for an AppContainer: Windows ignores an entry that
+//! denies a capability (measured on Windows 11, 30/11/2026). A path is therefore
+//! taken back from a capability by rewriting its DACL without the inherited grant
+//! ([`read_only`], [`without_delete_child`]), never by a denial.
 
 use crate::SandboxError;
 use std::ffi::{c_void, OsStr};
@@ -11,12 +16,14 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW,
-    SetNamedSecurityInfoW, ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP,
+    SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+    TRUSTEE_IS_WELL_KNOWN_GROUP,
 };
 use windows_sys::Win32::Security::{
-    DeriveCapabilitySidsFromName, EqualSid, GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    AddAccessAllowedAceEx, AddAce, DeriveCapabilitySidsFromName, EqualSid, GetAce, GetLengthSid,
+    InitializeAcl, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, INHERITED_ACE, INHERIT_ONLY_ACE, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
 
@@ -27,17 +34,15 @@ pub(crate) const READ: u32 = 0x0012_00A9;
 /// `stat` on a directory, which git and cmd need on every parent of their
 /// working directory: READ_CONTROL, FILE_TRAVERSE, FILE_READ_ATTRIBUTES, SYNCHRONIZE.
 pub(crate) const ATTRIBUTES: u32 = 0x0012_00A0;
-/// Every way to change a file or a folder: FILE_WRITE_DATA (add a file),
-/// FILE_APPEND_DATA (add a folder), FILE_WRITE_EA, FILE_DELETE_CHILD,
-/// FILE_WRITE_ATTRIBUTES, DELETE (also needed to rename), WRITE_DAC, WRITE_OWNER.
-/// Reading stays.
-pub(crate) const WRITE: u32 = 0x000D_0156;
 /// FILE_DELETE_CHILD on a folder deletes or renames any of its entries, even
-/// one whose own DACL denies DELETE: denied on the folder of a protected path.
-pub(crate) const DELETE_CHILD: u32 = 0x0000_0040;
+/// one whose own DACL does not grant DELETE: taken back on the folder of a protected path.
+const DELETE_CHILD: u32 = 0x0000_0040;
 /// ACE types of a DACL entry.
 const ALLOWED: u8 = 0;
 const DENIED: u8 = 1;
+/// The inheritance of an entry, without its `INHERITED_ACE` mark.
+const INHERITANCE: u8 = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE) as u8;
+const CHILDREN: u8 = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8;
 
 pub(crate) fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(Some(0)).collect()
@@ -132,58 +137,213 @@ pub(crate) fn capability(name: &str) -> io::Result<String> {
     }
 }
 
-/// True when the DACL already has an entry of type `kind` for `mask` and `sid`.
+/// An entry of a DACL, as far as this module reads one.
+struct Ace {
+    header: *const ACE_HEADER,
+    /// `None` for the entry types that do not start with a mask and a SID.
+    grant: Option<(u32, PSID)>,
+}
+
+/// The entries of `acl`, in its order.
+///
+/// # Safety
+/// `acl` is null or a valid ACL, which outlives the result.
+unsafe fn entries(acl: *const ACL) -> Vec<Ace> {
+    if acl.is_null() {
+        return Vec::new();
+    }
+    (0..(*acl).AceCount as u32)
+        .filter_map(|index| {
+            let mut entry: *mut c_void = null_mut();
+            if GetAce(acl, index, &mut entry) == 0 {
+                return None;
+            }
+            let header = entry as *const ACE_HEADER;
+            // ACCESS_DENIED_ACE has the same layout.
+            let grant = matches!((*header).AceType, ALLOWED | DENIED).then(|| {
+                let ace = entry as *const ACCESS_ALLOWED_ACE;
+                ((*ace).Mask, std::ptr::addr_of!((*ace).SidStart) as PSID)
+            });
+            Some(Ace { header, grant })
+        })
+        .collect()
+}
+
+/// True when the DACL already allows `mask` to `sid`.
 ///
 /// # Safety
 /// `acl` is null or a valid ACL, `sid` a valid SID.
-unsafe fn holds(acl: *const ACL, sid: PSID, mask: u32, kind: u8) -> bool {
-    if acl.is_null() {
-        return false;
-    }
-    (0..(*acl).AceCount as u32).any(|index| {
-        let mut entry: *mut c_void = null_mut();
-        if GetAce(acl, index, &mut entry) == 0 {
-            return false;
-        }
-        if (*(entry as *const ACE_HEADER)).AceType != kind {
-            return false;
-        }
-        // ACCESS_DENIED_ACE has the same layout.
-        let ace = entry as *const ACCESS_ALLOWED_ACE;
-        let ace_sid = std::ptr::addr_of!((*ace).SidStart) as PSID;
-        (*ace).Mask & mask == mask && EqualSid(ace_sid, sid) != 0
+unsafe fn holds(acl: *const ACL, sid: PSID, mask: u32) -> bool {
+    entries(acl).iter().any(|ace| {
+        (*ace.header).AceType == ALLOWED
+            && ace
+                .grant
+                .is_some_and(|(held, of)| held & mask == mask && EqualSid(of, sid) != 0)
     })
+}
+
+/// A DACL is read, changed and written back: two threads would lose an entry.
+static GRANTS: Mutex<()> = Mutex::new(());
+
+fn check(code: u32) -> io::Result<()> {
+    match code {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+/// Leaves `sid` reading and executing `path`, and nothing else: the protected path of a
+/// policy. Its DACL stops inheriting, which is where the grant of the writable root
+/// came from; every other entry is kept as its own, so the user, codeharness after a
+/// card and git keep their rights. A folder passes the same on to what it holds.
+pub(crate) fn read_only(path: &Path, sid: &str, folder: bool) -> io::Result<()> {
+    let inheritance = if folder { CHILDREN } else { 0 };
+    replace(path, sid, &[(READ, inheritance)])
+}
+
+/// Takes `FILE_DELETE_CHILD` on `folder` back from `sid`, which could otherwise delete
+/// or rename an entry it may not write. What the folder holds still inherits the whole
+/// grant: an ordinary file is deleted by its own DELETE right.
+pub(crate) fn without_delete_child(folder: &Path, sid: &str) -> io::Result<()> {
+    replace(
+        folder,
+        sid,
+        &[
+            (MODIFY & !DELETE_CHILD, 0),
+            (MODIFY, CHILDREN | INHERIT_ONLY_ACE as u8),
+        ],
+    )
+}
+
+/// Makes `wanted` (rights, inheritance) the only entries of `sid` on `path`. An entry
+/// `path` inherits for `sid` cannot be removed alone: the DACL is then protected from
+/// inheritance and the other inherited entries copied as its own. A path that already
+/// is as wanted is left alone, as Windows spreads a folder's change over its tree.
+fn replace(path: &Path, sid: &str, wanted: &[(u32, u8)]) -> io::Result<()> {
+    let _grants = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
+    let sid = LocalSid::parse(sid)?;
+    let target = wide(path.as_os_str());
+    // SAFETY: `descriptor` owns `dacl` and outlives every entry read from it; the new
+    // ACL is a buffer of this function, sized for the entries added to it.
+    unsafe {
+        let mut dacl: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        check(GetNamedSecurityInfoW(
+            target.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        ))?;
+        let result = rewrite(&target, dacl, sid.0, wanted);
+        LocalFree(descriptor as HLOCAL);
+        result
+    }
+}
+
+/// The body of [`replace`], between reading the DACL and releasing it.
+///
+/// # Safety
+/// `dacl` is null or a valid ACL, `sid` a valid SID, `target` NUL-terminated.
+unsafe fn rewrite(
+    target: &[u16],
+    dacl: *const ACL,
+    sid: PSID,
+    wanted: &[(u32, u8)],
+) -> io::Result<()> {
+    if dacl.is_null() {
+        // No DACL is everyone's full access: nothing to take back from.
+        return Err(io::Error::other("DACL absente"));
+    }
+    let all = entries(dacl);
+    let of_sid = |ace: &Ace| ace.grant.is_some_and(|(_, of)| EqualSid(of, sid) != 0);
+    let inherited = |ace: &Ace| (*ace.header).AceFlags & INHERITED_ACE as u8 != 0;
+    let mut held: Vec<(u32, u8)> = Vec::new();
+    let mut settled = true;
+    for ace in all.iter().filter(|ace| of_sid(ace)) {
+        settled &= (*ace.header).AceType == ALLOWED && !inherited(ace);
+        held.push((
+            ace.grant.map_or(0, |(mask, _)| mask),
+            (*ace.header).AceFlags & INHERITANCE,
+        ));
+    }
+    let mut expected = wanted.to_vec();
+    held.sort_unstable();
+    expected.sort_unstable();
+    if settled && held == expected {
+        return Ok(());
+    }
+    let protect = all.iter().any(|ace| of_sid(ace) && inherited(ace));
+    // Without protection Windows adds the inherited entries back itself.
+    let kept: Vec<&Ace> = all
+        .iter()
+        .filter(|ace| !of_sid(ace) && (protect || !inherited(ace)))
+        .collect();
+    let added = size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + GetLengthSid(sid) as usize;
+    let size = size_of::<ACL>()
+        + kept
+            .iter()
+            .map(|ace| (*ace.header).AceSize as usize)
+            .sum::<usize>()
+        + wanted.len() * added;
+    let size = u16::try_from(size.next_multiple_of(4))
+        .map_err(|_| io::Error::other("DACL trop longue"))?;
+    // DWORD-aligned, as an ACL and its entries must be.
+    let mut buffer = vec![0u32; size as usize / 4];
+    let acl = buffer.as_mut_ptr() as *mut ACL;
+    let revision = (*dacl).AclRevision as u32;
+    if InitializeAcl(acl, size as u32, revision) == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Canonical order: what refuses first. The copies are the path's own.
+    let denial = |ace: &Ace| (*ace.header).AceType == DENIED;
+    let ordered = kept
+        .iter()
+        .filter(|ace| denial(ace))
+        .chain(kept.iter().filter(|ace| !denial(ace)));
+    for ace in ordered {
+        let length = (*ace.header).AceSize as usize;
+        let mut copy = vec![0u32; length.div_ceil(4)];
+        std::ptr::copy_nonoverlapping(
+            ace.header as *const u8,
+            copy.as_mut_ptr() as *mut u8,
+            length,
+        );
+        (*(copy.as_mut_ptr() as *mut ACE_HEADER)).AceFlags &= !(INHERITED_ACE as u8);
+        if AddAce(acl, revision, u32::MAX, copy.as_ptr().cast(), length as u32) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    for &(mask, inheritance) in wanted {
+        if AddAccessAllowedAceEx(acl, revision, inheritance as u32, mask, sid) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let information = if protect {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION
+    };
+    check(SetNamedSecurityInfoW(
+        target.as_ptr() as *mut u16,
+        SE_FILE_OBJECT,
+        information,
+        null_mut(),
+        null_mut(),
+        acl,
+        null(),
+    ))
 }
 
 /// Adds `mask` for `sid` on `path`. Windows spreads an inherited entry over the
 /// existing tree, so a path that already holds it is left alone.
 pub(crate) fn grant(path: &Path, sid: &str, mask: u32, inherit: bool) -> io::Result<()> {
-    add_entry(path, sid, mask, inherit, (GRANT_ACCESS, ALLOWED))
-}
-
-/// Refuses `mask` to `sid` on `path`. An explicit denial comes before the
-/// entries `path` inherits, so it wins over the grant of a writable root; a
-/// process without `sid`, the user's own included, is not concerned.
-pub(crate) fn deny(path: &Path, sid: &str, mask: u32, inherit: bool) -> io::Result<()> {
-    add_entry(path, sid, mask, inherit, (DENY_ACCESS, DENIED))
-}
-
-fn add_entry(
-    path: &Path,
-    sid: &str,
-    mask: u32,
-    inherit: bool,
-    (mode, kind): (ACCESS_MODE, u8),
-) -> io::Result<()> {
-    // A DACL is read, changed and written back: two threads would lose an entry.
-    static GRANTS: Mutex<()> = Mutex::new(());
     let _grants = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
     let sid = LocalSid::parse(sid)?;
     let target = wide(path.as_os_str());
-    let check = |code: u32| match code {
-        0 => Ok(()),
-        code => Err(io::Error::from_raw_os_error(code as i32)),
-    };
     // SAFETY: `descriptor` owns `dacl` and outlives its use; `merged` is
     // allocated by SetEntriesInAclW and freed here.
     unsafe {
@@ -199,12 +359,12 @@ fn add_entry(
             null_mut(),
             &mut descriptor,
         ))?;
-        let result = if holds(dacl, sid.0, mask, kind) {
+        let result = if holds(dacl, sid.0, mask) {
             Ok(())
         } else {
             let mut access: EXPLICIT_ACCESS_W = zeroed();
             access.grfAccessPermissions = mask;
-            access.grfAccessMode = mode;
+            access.grfAccessMode = GRANT_ACCESS;
             access.grfInheritance = if inherit {
                 SUB_CONTAINERS_AND_OBJECTS_INHERIT
             } else {

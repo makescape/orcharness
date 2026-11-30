@@ -99,9 +99,12 @@ fn a_child_reaches_its_paths_and_nothing_else() {
     assert!(!dirs.outside.join("w.txt").exists());
 }
 
-/// The protected paths of a policy: refused to the child's capability by an ACL,
-/// not to the user. A path absent when the child starts has no ACL to carry the
-/// refusal, and stays creatable: the gap written in AGENTS.md.
+/// The protected paths of a policy: taken back from the child's capability by their
+/// DACL, not from the user. A path absent when the child starts has no DACL to carry
+/// the refusal, and stays creatable: the gap written in AGENTS.md.
+///
+/// The probes are .NET calls: PowerShell's `Remove-Item` and `Rename-Item` fail in an
+/// AppContainer whatever the DACL says, which would pass for a refusal.
 #[test]
 fn paths_denied_to_writes_stay_read_only_for_the_child_only() {
     let dirs = layout();
@@ -116,19 +119,29 @@ fn paths_denied_to_writes_stay_read_only_for_the_child_only() {
     let script = format!(
         "$t = '{task}'; \
          try {{ [IO.File]::AppendAllText(\"$t\\Cargo.lock\",'x'); 'LEAK-append' }} catch {{ 'denied' }}; \
-         try {{ Remove-Item -LiteralPath \"$t\\Cargo.lock\" -ErrorAction Stop; 'LEAK-delete' }} catch {{ 'denied' }}; \
-         try {{ Rename-Item -LiteralPath \"$t\\Cargo.lock\" 'moved' -ErrorAction Stop; 'LEAK-rename' }} catch {{ 'denied' }}; \
+         try {{ [IO.File]::WriteAllText(\"$t\\Cargo.lock\",'x'); 'LEAK-rewrite' }} catch {{ 'denied' }}; \
+         [IO.File]::Delete(\"$t\\Cargo.lock\"); if (-not [IO.File]::Exists(\"$t\\Cargo.lock\")) {{ 'LEAK-delete' }}; \
+         try {{ [IO.File]::Move(\"$t\\Cargo.lock\",\"$t\\moved\"); 'LEAK-rename' }} catch {{ 'denied' }}; \
+         [IO.File]::WriteAllText(\"$t\\other.txt\",'o'); \
+         try {{ [IO.File]::Replace(\"$t\\other.txt\",\"$t\\Cargo.lock\",$null); 'LEAK-replace' }} catch {{ 'denied' }}; \
          try {{ [IO.File]::WriteAllText(\"$t\\.github\\workflows\\ci.yml\",'x'); 'LEAK-nested' }} catch {{ 'denied' }}; \
          try {{ [IO.File]::WriteAllText(\"$t\\.github\\new.yml\",'x'); 'LEAK-create' }} catch {{ 'denied' }}; \
-         try {{ Rename-Item -LiteralPath \"$t\\.github\" 'gh' -ErrorAction Stop; 'LEAK-folder' }} catch {{ 'denied' }}; \
+         try {{ [IO.File]::Delete(\"$t\\.github\\workflows\\ci.yml\") }} catch {{ }}; \
+         if (-not [IO.File]::Exists(\"$t\\.github\\workflows\\ci.yml\")) {{ 'LEAK-nested-delete' }}; \
+         try {{ [IO.Directory]::Move(\"$t\\.github\",\"$t\\gh\"); 'LEAK-folder' }} catch {{ 'denied' }}; \
          'read=' + [IO.File]::ReadAllText(\"$t\\Cargo.lock\"); \
-         [IO.File]::WriteAllText(\"$t\\ok.txt\",'ok'); Remove-Item -LiteralPath \"$t\\ok.txt\"; 'ordinary'; \
+         'nested=' + [IO.File]::ReadAllText(\"$t\\.github\\workflows\\ci.yml\"); \
+         [IO.File]::WriteAllText(\"$t\\ok.txt\",'ok'); [IO.File]::Move(\"$t\\ok.txt\",\"$t\\ok2.txt\"); \
+         [IO.File]::Delete(\"$t\\ok2.txt\"); [IO.Directory]::CreateDirectory(\"$t\\sub\") | Out-Null; \
+         [IO.File]::WriteAllText(\"$t\\sub\\a.txt\",'a'); [IO.Directory]::Delete(\"$t\\sub\", $true); \
+         if (-not ([IO.File]::Exists(\"$t\\ok.txt\") -or [IO.File]::Exists(\"$t\\ok2.txt\") -or [IO.Directory]::Exists(\"$t\\sub\"))) {{ 'ordinary' }}; \
          [IO.File]::WriteAllText(\"$t\\.env\",'A=1'); 'absent-created'",
         task = task.display(),
     );
     let out = text(&powershell(&script, &profile, task));
     assert!(!out.contains("LEAK"), "{out}");
     assert!(out.contains("read=lock"), "{out}");
+    assert!(out.contains("nested=ci"), "{out}");
     assert!(out.contains("ordinary"), "{out}");
     assert!(out.contains("absent-created"), "{out}");
     assert_eq!(

@@ -125,7 +125,9 @@ pub(super) fn purge(root: &Path) -> Result<(), String> {
     sync_parent(root)
 }
 
+// Never built for Unix, where clearing read-only would open the file to everyone.
 #[cfg(not(unix))]
+#[allow(clippy::permissions_set_readonly_false)]
 fn remove(path: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {

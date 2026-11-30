@@ -63,9 +63,8 @@ impl Turn {
         for (index, attachment) in self.attachments.iter().enumerate() {
             let path = format!("queued-turns/{id}/{index}");
             write_attachment(root, &path, &attachment.bytes).map_err(|e| e.to_string())?;
-            let file = std::fs::File::open(root.join(&path)).map_err(|e| e.to_string())?;
             codeharness_platform::restrict_file(&root.join(&path)).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
+            codeharness_platform::sync_file(&root.join(&path)).map_err(|e| e.to_string())?;
             refs.push(serde_json::json!({
                 "name": attachment.name,
                 "path": path,

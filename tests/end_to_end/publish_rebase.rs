@@ -88,7 +88,7 @@ fn a_moved_project_refuses_apply_until_the_task_is_rebased() {
     let mut task = harness.create_task(&repo, "e2e-rebase", "HEAD").unwrap();
     let old_base = task.worktree.base.clone();
     let cell = format!(
-        "open('data.csv', 'w').write({:?})\nopen('notes.txt', 'w').write('vu\\n')",
+        "open('data.csv', 'w', newline='').write({:?})\nopen('notes.txt', 'w', newline='').write('vu\\n')",
         lines(30, 7)
     );
     turn(&harness, &mut task, &cell);
@@ -120,7 +120,7 @@ fn a_moved_project_refuses_apply_until_the_task_is_rebased() {
     turn(
         &harness,
         &mut task,
-        "open('more.txt', 'w').write(open('data.csv').read())",
+        "open('more.txt', 'w', newline='').write(open('data.csv').read())",
     );
     assert_eq!(
         std::fs::read_to_string(wt.join("more.txt")).unwrap(),
@@ -151,8 +151,16 @@ fn publish_pushes_one_commit_whose_parent_is_the_base() {
     let harness = open(dir.path(), &["changes.publish"]);
     let mut task = harness.create_task(&repo, "e2e-pub", "HEAD").unwrap();
     let base = task.worktree.base.clone();
-    turn(&harness, &mut task, "open('a.txt', 'w').write('a\\n')");
-    turn(&harness, &mut task, "open('b.txt', 'w').write('b\\n')");
+    turn(
+        &harness,
+        &mut task,
+        "open('a.txt', 'w', newline='').write('a\\n')",
+    );
+    turn(
+        &harness,
+        &mut task,
+        "open('b.txt', 'w', newline='').write('b\\n')",
+    );
     harness.close_task(task).unwrap();
     let head_before = git(&repo, &["rev-parse", "HEAD"]);
     let status_before = git(&repo, &["status", "--porcelain", "--untracked-files=all"]);
@@ -192,7 +200,11 @@ fn publish_after_a_rebase_counts_from_the_new_base() {
     let (repo, bare) = project(dir.path());
     let harness = open(dir.path(), &["changes.publish", "changes.rebase"]);
     let mut task = harness.create_task(&repo, "e2e-both", "HEAD").unwrap();
-    turn(&harness, &mut task, "open('a.txt', 'w').write('a\\n')");
+    turn(
+        &harness,
+        &mut task,
+        "open('a.txt', 'w', newline='').write('a\\n')",
+    );
     harness.close_task(task).unwrap();
     let head = project_moves(&repo, "ville,ventes\nLyon,4\n");
 
@@ -248,10 +260,14 @@ fn publish_is_refused_during_a_turn() {
     let harness = open(dir.path(), &["changes.publish"]);
     let mut task = harness.create_task(&repo, "e2e-turn", "HEAD").unwrap();
     // A first turn leaves a checkpoint: only the running turn stands in the way.
-    turn(&harness, &mut task, "open('a.txt', 'w').write('a\\n')");
+    turn(
+        &harness,
+        &mut task,
+        "open('a.txt', 'w', newline='').write('a\\n')",
+    );
     let mut engine = PublishingMidTurn {
         harness: &harness,
-        cells: ScriptedEngine::from_cells(&["open('b.txt', 'w').write('b\\n')"]),
+        cells: ScriptedEngine::from_cells(&["open('b.txt', 'w', newline='').write('b\\n')"]),
         asked: None,
     };
     harness.run_turn(&mut task, "Encore", &mut engine).unwrap();

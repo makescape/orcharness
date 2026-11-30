@@ -151,8 +151,10 @@ mod tests {
             other_ref
         );
         let list = git_direct(&common, ["worktree", "list", "--porcelain"], &[]).unwrap();
-        assert!(!list.contains(path.to_str().unwrap()));
-        assert!(list.contains(other.to_str().unwrap()));
+        // Git prints `C:/x` on Windows.
+        let listed = |path: &Path| list.contains(&path.to_str().unwrap().replace('\\', "/"));
+        assert!(!listed(&path), "{list}");
+        assert!(listed(&other), "{list}");
         assert_eq!(git_direct(&repo, ["rev-parse", "HEAD"], &[]).unwrap(), head);
         assert!(git_direct(&repo, ["status", "--porcelain"], &[])
             .unwrap()

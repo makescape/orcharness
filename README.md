@@ -32,6 +32,15 @@ cd codeharness
 bun scripts-package.ts --archive
 ```
 
+### Build for Windows
+
+On Windows 11, the same two steps build `codeharnessd.exe` and the Claude bridge with the MSVC toolchain. The daemon has no socket there: a client starts `bin\codeharnessd.exe --stdio --data <directory>` and exchanges JSON lines with it on its standard streams. [Daemon guide](docs/agents/codeharnessd-daemon.md)
+
+```powershell
+cd claude-sdk; bun install --frozen-lockfile; bun run build; cd ..
+bun scripts-package.ts --archive
+```
+
 ### Install the standalone CLI
 
 Run these commands from the Codeharness checkout.

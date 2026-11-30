@@ -309,10 +309,10 @@ mod tests {
         assert_eq!(read.origin, Origin::Online);
         assert!(breaks(&read, "0.170.0"));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        let cache = dir.path().join(CACHE_FILE);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let cache = dir.path().join(CACHE_FILE);
             let mode = std::fs::metadata(&cache).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }

@@ -100,7 +100,15 @@ fn a_task_takes_the_prepared_environment_and_its_engine_is_told_so() {
          (sys.prefix, r.stdout.strip(), r.returncode)",
     );
     let value = outcome["value"].as_str().unwrap_or_default();
-    assert_eq!(value.matches(fingerprint.as_str()).count(), 2, "{outcome}");
+    // Windows looks for a bare `python` beside the interpreter that starts it before the
+    // PATH, and a venv's interpreter is the machine's: only the kernel itself is the
+    // environment's there (docs/agents/kernel-python.md).
+    let expected = if cfg!(windows) { 1 } else { 2 };
+    assert_eq!(
+        value.matches(fingerprint.as_str()).count(),
+        expected,
+        "{outcome}"
+    );
     assert!(value.ends_with(", 0)"), "{outcome}");
     let events = on.journal().task_events("managed").unwrap();
     let started = events.iter().find(|e| e.kind == "kernel.started").unwrap();
@@ -226,7 +234,8 @@ fn an_environment_changed_by_hand_is_discarded_and_made_again() {
     let Some((harness, env, _)) = prepared_harness(dir.path(), sink) else {
         return;
     };
-    let site = std::fs::read_dir(env.join("lib"))
+    // Windows has `Lib\site-packages`, and would open `Lib` under the name `lib`.
+    let site = std::fs::read_dir(env.join(if cfg!(windows) { "no-lib" } else { "lib" }))
         .map(|mut entries| {
             entries
                 .next()

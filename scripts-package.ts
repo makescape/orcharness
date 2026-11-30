@@ -7,9 +7,12 @@
 //
 // Prints the archive path with `--archive`, otherwise the package folder. The build id is baked
 // into `codeharnessd` (`CODEHARNESS_BUILD_ID`) and written as the manifest's `version` for the desktop.
+//
+// A Windows package names `.exe` files and launches `codeharnessd --stdio`: the daemon has no socket
+// there, it serves the process that started it on its standard streams (`launch.args`).
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 
 const root = import.meta.dir
 const args = process.argv.slice(2)
@@ -70,8 +73,11 @@ const staging = join(out, `.${name}.part`)
 rmSync(staging, { recursive: true, force: true })
 mkdirSync(join(staging, 'bin'), { recursive: true })
 
+const windows = target.includes('windows')
+const suffix = windows ? '.exe' : ''
+const program = `bin/codeharnessd${suffix}`
 const files: Record<string, { sha256: string; executable: boolean }> = {}
-for (const [source, path] of [[codeharnessd, 'bin/codeharnessd'], [sdk, 'bin/codeharness-claude-sdk']] as const) {
+for (const [source, path] of [[codeharnessd, program], [sdk, `bin/codeharness-claude-sdk${suffix}`]] as const) {
   const destination = join(staging, path)
   copyFileSync(source, destination)
   chmodSync(destination, 0o755)
@@ -84,7 +90,7 @@ const manifest = {
   name: 'Codeharness',
   version: buildId,
   target,
-  launch: { protocol: 1, program: 'bin/codeharnessd' },
+  launch: { protocol: 1, program, ...(windows ? { args: ['--stdio'] } : {}) },
   rpcProtocol: 1,
   // What the window may ask of this package outside its socket: `codeharnessd --factory-reset`.
   capabilities: ['factory-reset'],
@@ -100,7 +106,8 @@ if (args.includes('--archive')) {
   const archive = `${folder}.tar.gz`
   const temporary = `${archive}.${process.pid}.part`
   try {
-    run(['tar', '-czf', temporary, '-C', folder, 'harness.json', 'bin'], { COPYFILE_DISABLE: '1' })
+    // Relative names from `out`: a GNU tar reads a drive letter (`C:\…`) as a remote host.
+    run(['tar', '-czf', basename(temporary), '-C', name, 'harness.json', 'bin'], { COPYFILE_DISABLE: '1' }, out)
     renameSync(temporary, archive)
   } finally {
     rmSync(temporary, { force: true })

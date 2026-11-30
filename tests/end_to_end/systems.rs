@@ -314,7 +314,8 @@ fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() 
                 .unwrap();
             assert_eq!(
                 Path::new(card.input["project"].as_str().unwrap()),
-                project.canonicalize().unwrap()
+                // As the harness names it: without the verbatim prefix of Windows.
+                codeharness_platform::canonicalize(project).unwrap()
             );
             let decision = if accept {
                 Decision::Allow

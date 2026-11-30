@@ -111,7 +111,9 @@ mod tests {
             .install_command
             .unwrap();
         assert!(command.starts_with(if cfg!(windows) { "irm " } else { "curl " }));
-        // The latest, never a version that Claude Code has since left behind.
+        // The latest, never a version that Claude Code has since left behind. The
+        // Windows script's own extension (`.ps1`) is not one.
+        let command = command.replace("install.ps1", "install");
         assert!(!command.contains(|c: char| c.is_ascii_digit()), "{command}");
     }
 }

@@ -141,7 +141,7 @@ fn started(harness: &Harness, repo: &Path, id: &str) -> Task {
     turn(
         harness,
         &mut task,
-        &format!("open('a.txt', 'w').write({a:?})\nopen('c.txt', 'w').write('c\\n')"),
+        &format!("open('a.txt', 'w', newline='').write({a:?})\nopen('c.txt', 'w', newline='').write('c\\n')"),
     );
     task
 }
@@ -352,7 +352,11 @@ fn a_clean_rebase_on_other_files_moves_the_base_for_every_reader() {
     let Reopened { mut task, recap } = harness.reopen_task("clean-1").unwrap();
     assert_eq!(task.worktree.base, head);
     assert!(!recap.is_empty());
-    turn(&harness, &mut task, "open('d.txt', 'w').write('d\\n')");
+    turn(
+        &harness,
+        &mut task,
+        "open('d.txt', 'w', newline='').write('d\\n')",
+    );
     let last = kinds(&harness, "clean-1", "checkpoint.created");
     let mut since: Vec<&str> = last.last().unwrap()["changes"]
         .as_array()
@@ -509,7 +513,11 @@ fn conflicts_laid_out_block_apply_until_a_turn_resolves_them() {
         "{refused}"
     );
     // A turn that leaves the markers: still refused.
-    turn(&harness, &mut task, "open('other.txt', 'w').write('o\\n')");
+    turn(
+        &harness,
+        &mut task,
+        "open('other.txt', 'w', newline='').write('o\\n')",
+    );
     let refused = harness.apply_changes("marked-1").unwrap_err();
     assert!(refused.to_string().contains("a.txt"), "{refused}");
     // A turn that resolves them: the next checkpoint clears the state.
@@ -517,7 +525,7 @@ fn conflicts_laid_out_block_apply_until_a_turn_resolves_them() {
     turn(
         &harness,
         &mut task,
-        &format!("open('a.txt', 'w').write({resolved:?})"),
+        &format!("open('a.txt', 'w', newline='').write({resolved:?})"),
     );
     harness.close_task(task).unwrap();
     harness.apply_changes("marked-1").unwrap();
@@ -783,7 +791,7 @@ fn publish_refuses_an_unresolved_rebase_as_apply_does() {
     turn(
         &harness,
         &mut task,
-        &format!("open('a.txt', 'w').write({resolved:?})"),
+        &format!("open('a.txt', 'w', newline='').write({resolved:?})"),
     );
     harness.close_task(task).unwrap();
     let published = publish(&harness, "pub-marked-1").unwrap();

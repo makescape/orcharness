@@ -6,6 +6,11 @@
 //!             [--task <id>]... [--browse <partial>] [--iters N] [--settle S]
 //!
 //! Both data directories must be separate copies: each mode owns its own.
+//!
+//! Unix only, as the socket it measures.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
+#[cfg(unix)]
 use codeharness_host::daemon::local::{self, Connection};
 use codeharness_host::{rpc, HarnessHost};
 use serde_json::{json, Value};
@@ -68,6 +73,13 @@ fn summary(samples: &mut [f64]) -> String {
     )
 }
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("ipc_latency : Unix seulement, comme le socket de codeharnessd");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 fn main() {
     let args = match parse() {
         Ok(args) => args,

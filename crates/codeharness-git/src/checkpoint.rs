@@ -449,6 +449,10 @@ mod tests {
                     "user.name=Test",
                     "-c",
                     "user.email=test@example.invalid",
+                    // As codeharness's own git reads it, without the system configuration:
+                    // Git for Windows sets it there, and the checkout would differ.
+                    "-c",
+                    "core.autocrlf=false",
                 ])
                 .args(args)
                 .output()

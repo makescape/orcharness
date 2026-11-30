@@ -319,9 +319,15 @@ mod tests {
     }
 
     fn schedule(id: &str, mode: &str) -> Value {
+        // Absolute on the system under test: a project path is refused otherwise.
+        let project = if cfg!(windows) {
+            r"C:\tmp\project"
+        } else {
+            "/tmp/project"
+        };
         json!({
             "id": id, "enabled": true, "rule": { "times": ["02:30"], "days": ["mon"] },
-            "project": "/tmp/project", "prompt": "Review", "engine": "codex", "mode": mode,
+            "project": project, "prompt": "Review", "engine": "codex", "mode": mode,
         })
     }
 

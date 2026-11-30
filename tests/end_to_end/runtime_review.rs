@@ -63,7 +63,7 @@ fn automatic_plan_coordinator_cannot_apply_a_candidate_changed_after_verificatio
         .unwrap();
     let mut actor = Runtime::new(
         r#"{"status":"ready","summary":"checked"}"#,
-        &["open('one.txt', 'w').write('one\\n')"],
+        &["open('one.txt', 'w', newline='').write('one\\n')"],
     );
     assert_eq!(
         at.harness
@@ -112,7 +112,9 @@ fn automatic_plan_coordinator_cannot_apply_a_candidate_changed_after_verificatio
         .run_turn(
             &mut task,
             "Change after review",
-            &mut ScriptedEngine::from_cells(&["open('one.txt', 'w').write('changed\\n')"]),
+            &mut ScriptedEngine::from_cells(&[
+                "open('one.txt', 'w', newline='').write('changed\\n')",
+            ]),
         )
         .unwrap();
     assert!(at
@@ -126,7 +128,7 @@ fn automatic_plan_coordinator_cannot_apply_a_candidate_changed_after_verificatio
     enable(&at.harness, &mut task);
     let mut actor = Runtime::new(
         r#"{"status":"ready","summary":"checked again"}"#,
-        &["open('one.txt', 'w').write('one\\n')"],
+        &["open('one.txt', 'w', newline='').write('one\\n')"],
     );
     assert_eq!(
         at.harness
@@ -265,7 +267,7 @@ fn a_check_that_changes_the_tree_cannot_verify_the_candidate() {
         &task,
         &[VerificationCheck {
             name: "writes".into(),
-            code: "open('new.txt', 'w').write('changed') and True".into(),
+            code: "open('new.txt', 'w', newline='').write('changed') and True".into(),
         }],
     )
     .unwrap();
@@ -460,7 +462,7 @@ impl AgentSource for Source {
             EngineStep::UseTool {
                 id: "write-attempt".into(),
                 name: "run_code".into(),
-                input: serde_json::json!({"code":"open('forbidden.txt','w').write('no')"}),
+                input: serde_json::json!({"code":"open('forbidden.txt', 'w', newline='').write('no')"}),
             },
             EngineStep::Usage(vec![codeharness::usage::TokenUsage {
                 model: Some("claude-opus-5-5".into()),

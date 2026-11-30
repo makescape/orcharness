@@ -209,8 +209,10 @@ pub fn version_from_user_agent(agent: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use codeharness_core::compat::Status;
 
+    #[cfg(unix)]
     fn embedded() -> Manifest {
         Manifest::embedded()
     }

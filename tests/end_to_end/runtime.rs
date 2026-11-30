@@ -856,7 +856,7 @@ fn a_lost_tool_acknowledgement_reconstructs_without_replaying_the_write() {
     .unwrap();
     let mut first = Runtime::new(
         "",
-        &["with open('receipt.txt','a') as f:\n    f.write('INIT\\n')"],
+        &["with open('receipt.txt', 'a', newline='') as f:\n    f.write('INIT\\n')"],
     );
     first.drop_result = true;
     assert!(h.run_turn(&mut t, "Append INIT once", &mut first).is_err());

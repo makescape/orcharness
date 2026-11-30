@@ -1,6 +1,10 @@
-//! A daemon's side of the socket: one thread per client and per call, the calls of
+//! A daemon's side of the lines: one thread per client and per call, the calls of
 //! [`crate::rpc`], plus what belongs to a connection (`subscribe`) or to the daemon
 //! (`server_version`, `server_shutdown`).
+//!
+//! The clients come on a Unix socket, or there is a single one on the daemon's own
+//! standard streams ([`Daemon::serve_stdio`]): the only way in on Windows, where the
+//! process that started the daemon is its window and its end is the daemon's.
 use super::gate::{Gate, BUSY};
 use super::outbox::Outbox;
 use super::STARTS_WORK;
@@ -11,18 +15,28 @@ use codeharness_rpc::methods::{
 };
 use codeharness_rpc::Event;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// A writer stuck on a client that reads nothing ends instead of living on.
+#[cfg(unix)]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Lines a client may fall behind by before it is dropped: some seconds of deltas.
+#[cfg(unix)]
 const QUEUE: usize = 1024;
+/// The same for the single client of the standard streams, which cannot come back:
+/// far more room, since falling behind there ends the daemon.
+const STDIO_QUEUE: usize = 16 * 1024;
 /// How long a shutdown waits for a start already in flight.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
 /// As long as a write may take, so a slow answer is not taken for a lost one.
@@ -34,12 +48,14 @@ pub struct Daemon {
     gate: Gate,
     /// Answered to `server_version`: the build, so a newer window may replace it.
     version: String,
-    /// Removed at shutdown, so the next start does not find a dead socket.
-    socket: PathBuf,
+    /// Removed at shutdown, so the next start does not find a dead socket. `None`
+    /// for the daemon of the standard streams.
+    socket: Option<PathBuf>,
 }
 
 /// Binds `path` for this user only: 0600, in a directory that is already private.
 /// A socket left by a dead daemon is removed first; only the lock holder calls this.
+#[cfg(unix)]
 pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
@@ -48,6 +64,7 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
 }
 
 /// The outbox of a client: closing it shuts the connection, so the window reloads.
+#[cfg(unix)]
 pub fn outbox_of(stream: &UnixStream) -> std::io::Result<Outbox> {
     super::widen_buffers(stream);
     let out = stream.try_clone()?;
@@ -64,11 +81,43 @@ impl Daemon {
             host,
             gate: Gate::default(),
             version,
-            socket,
+            socket: Some(socket),
         })
     }
 
+    /// A daemon without socket, for [`Daemon::serve_stdio`].
+    pub fn without_socket(host: HarnessHost, version: String) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            gate: Gate::default(),
+            version,
+            socket: None,
+        })
+    }
+
+    /// Serves the single client of `input` and `output` until `input` ends: the
+    /// process that started the daemon closed it, or died. The caller then exits,
+    /// which ends the kernels and the engines as a killed daemon does. A client that
+    /// reads nothing, or too slowly for too long, ends the process the same way: it
+    /// has no other connection to come back on, and the journal keeps what it missed.
+    pub fn serve_stdio(
+        self: &Arc<Self>,
+        input: impl Read,
+        output: impl Write + Send + 'static,
+    ) -> Result<(), String> {
+        let client = self
+            .host
+            .ready_ref()
+            .and_then(|ready| ready.reset.client())?;
+        // Flag `schedules` off: nothing starts, nothing is read.
+        crate::schedules::spawn(Arc::clone(self));
+        let out = Outbox::spawn(output, STDIO_QUEUE, || std::process::exit(1));
+        self.read(input, &out, &Arc::new(client));
+        Ok(())
+    }
+
     /// Serves every client until the process ends.
+    #[cfg(unix)]
     pub fn listen(self: &Arc<Self>, listener: UnixListener) {
         // Flag `schedules` off: nothing starts, nothing is read.
         crate::schedules::spawn(Arc::clone(self));
@@ -82,19 +131,36 @@ impl Daemon {
         }
     }
 
+    #[cfg(unix)]
     fn serve(self: Arc<Self>, stream: UnixStream, client: Arc<crate::reset::gate::Client>) {
         let Ok(out) = outbox_of(&stream) else {
             return;
         };
-        for line in BufReader::new(stream).lines() {
+        self.read(stream, &out, &client);
+    }
+
+    /// The calls of one client, a line each, until its end of the connection closes.
+    fn read(
+        self: &Arc<Self>,
+        input: impl Read,
+        out: &Outbox,
+        client: &Arc<crate::reset::gate::Client>,
+    ) {
+        for line in BufReader::new(input).lines() {
             let Ok(line) = line else { return };
             let Ok(request) = serde_json::from_str::<Request>(&line) else {
                 continue;
             };
             // A call may wait on an engine: it never blocks the next one.
-            let (daemon, out) = (Arc::clone(&self), out.clone());
-            let client = Arc::clone(&client);
+            let (daemon, out) = (Arc::clone(self), out.clone());
+            let client = Arc::clone(client);
             std::thread::spawn(move || daemon.handle(&out, request, &client));
+        }
+    }
+
+    fn remove_socket(&self) {
+        if let Some(socket) = &self.socket {
+            let _ = std::fs::remove_file(socket);
         }
     }
 
@@ -130,7 +196,7 @@ impl Daemon {
             if !out.send(&Response::of(request.id, Ok(report))) || !out.flush(FLUSH_TIMEOUT) {
                 return Err("réinitialisation effectuée mais réponse non envoyée : redémarre codeharness pour reprendre".into());
             }
-            let _ = std::fs::remove_file(&self.socket);
+            self.remove_socket();
             std::process::exit(0);
         });
         out.send(&Response::of(request.id, outcome));
@@ -166,7 +232,7 @@ impl Daemon {
         if !out.send(&Response::of(id, Ok(Value::Null))) || !out.flush(FLUSH_TIMEOUT) {
             return Err(UNANSWERED.into());
         }
-        let _ = std::fs::remove_file(&self.socket);
+        self.remove_socket();
         // Kernels see their pipe close and end their process group; engines see the
         // end of their stdin.
         std::process::exit(0);
@@ -190,7 +256,7 @@ impl crate::schedules::Place for Daemon {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Read;

@@ -208,16 +208,20 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     // `codeharness.fetch` and `codeharness.web_search` (`web.access`).
     let jobs = context
         .split("\n\n")
-        .find(|paragraph| paragraph.starts_with("Run builds, test suites"))
-        .expect("the task's own kernel has background commands");
-    let shown = context
-        .replacen(
-            "The kernel is isolated: the network is off and the home directory is unreadable.",
-            "The kernel is isolated and read-only: the network is off, the home directory is \
+        .find(|paragraph| paragraph.starts_with("Run builds, test suites"));
+    // Background commands have no Windows backend yet (docs/agents/kernel-rlm.md): the
+    // task's own kernel is told of them everywhere else.
+    assert_eq!(jobs.is_some(), cfg!(not(windows)), "{context}");
+    let shown = context.replacen(
+        "The kernel is isolated: the network is off and the home directory is unreadable.",
+        "The kernel is isolated and read-only: the network is off, the home directory is \
              unreadable and no file of the working directory can change.",
-            1,
-        )
-        .replacen(&format!("{jobs}\n\n"), "", 1);
+        1,
+    );
+    let shown = match jobs {
+        Some(jobs) => shown.replacen(&format!("{jobs}\n\n"), "", 1),
+        None => shown,
+    };
     let web = shown
         .split("\n\n")
         .find(|paragraph| paragraph.contains("`codeharness.web_search("))

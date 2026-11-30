@@ -1,8 +1,8 @@
 //! The launcher: the wrapped command a caller spawns, and the launcher process itself.
 
 use crate::appcontainer::acl::{
-    capability, deny, fingerprint, grant, grant_error, parents, path_key, ATTRIBUTES, DELETE_CHILD,
-    MODIFY, READ, WRITE,
+    capability, fingerprint, grant, grant_error, parents, path_key, read_only,
+    without_delete_child, ATTRIBUTES, MODIFY, READ,
 };
 use crate::appcontainer::job::spawn_and_wait;
 use crate::appcontainer::profile::{container_name, INTERNET_CLIENT};
@@ -100,24 +100,33 @@ pub(crate) fn command<A: AsRef<OsStr>>(
         grant(path, &sid, MODIFY, true).map_err(|e| grant_error(path, e))?;
         capabilities.push(sid);
     }
-    // Denied to the capability of the writable root they are in, not to the
-    // user: codeharness writes them after a card, git checks them out. A path that
+    // Taken back from the capability of the writable root they are in, not from
+    // the user: codeharness writes them after a card, git checks them out. A path that
     // does not exist yet has no DACL, and stays creatable (see AGENTS.md).
-    for path in &profile.write_denied {
-        let Ok(path) = codeharness_platform::canonicalize(path) else {
-            continue;
-        };
+    let protected: Vec<PathBuf> = profile
+        .write_denied
+        .iter()
+        .filter_map(|path| codeharness_platform::canonicalize(path).ok())
+        .collect();
+    for path in &protected {
         let Some(root) = writable
             .iter()
-            .filter(|root| path.starts_with(root) && path != **root)
+            .filter(|root| path.starts_with(root) && path != *root)
             .max_by_key(|root| root.as_os_str().len())
         else {
             continue;
         };
         let sid = write_sid(root.as_path())?;
-        deny(&path, &sid, WRITE, path.is_dir()).map_err(|e| grant_error(&path, e))?;
-        if let Some(folder) = path.parent() {
-            deny(folder, &sid, DELETE_CHILD, false).map_err(|e| grant_error(folder, e))?;
+        read_only(path, &sid, path.is_dir()).map_err(|e| grant_error(path, e))?;
+        // Its folder could delete or rename it; one inside another protected path is
+        // read-only already, and must not get the grant of its entries back.
+        let folder = path.parent().filter(|folder| {
+            !protected
+                .iter()
+                .any(|other| other != path && folder.starts_with(other))
+        });
+        if let Some(folder) = folder {
+            without_delete_child(folder, &sid).map_err(|e| grant_error(folder, e))?;
         }
     }
     for path in &readable {

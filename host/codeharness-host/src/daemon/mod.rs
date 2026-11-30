@@ -13,19 +13,20 @@
 //! - [`client`]: the window's end of the lines
 //! - [`local`]: `codeharnessd`, its socket in the data directory, its start and its build
 //!
-//! Unix only for now: on Windows `codeharnessd` says why it does not run, and the window
-//! keeps the harness in its own process.
+//! The socket is Unix only: on Windows `codeharnessd` serves the single client of its
+//! standard streams (`--stdio`, [`Daemon::serve_stdio`]), or the window keeps the
+//! harness in its own process.
 
 pub mod client;
 pub mod gate;
 pub mod instance;
 pub mod local;
 pub mod outbox;
-#[cfg(unix)]
 mod serve;
 
+pub use serve::Daemon;
 #[cfg(unix)]
-pub use serve::{bind, outbox_of, Daemon};
+pub use serve::{bind, outbox_of};
 
 /// Socket buffers of a connection, both ends: with the default 8 KiB, a reply of
 /// some MiB crosses in hundreds of write and wake-up rounds. Only speed depends on

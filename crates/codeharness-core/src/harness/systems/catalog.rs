@@ -214,7 +214,7 @@ fn publish_snapshot(
     for (path, bytes) in snapshot.files() {
         write_beneath(staging.path(), path, bytes)?;
         let file = staging.path().join(path);
-        File::open(&file)?.sync_all()?;
+        codeharness_platform::sync_file(&file)?;
         dirs.extend(
             file.ancestors()
                 .skip(1)

@@ -360,6 +360,8 @@ fn terminal_cell(command: &str, args: &[&str], env: &Value, cwd: &str, limit: us
 mod tests {
     use super::*;
 
+    // Unix paths, and ACP agents do not run on Windows yet (`bridge::Bridge::start`).
+    #[cfg(unix)]
     #[test]
     fn paths_stay_in_the_task_folder_and_out_of_git() {
         let root = Path::new("/w/task");
@@ -376,6 +378,8 @@ mod tests {
         assert_eq!(relative_dir(root, "/w/task").unwrap(), "");
     }
 
+    // Unix paths, and ACP agents do not run on Windows yet (`bridge::Bridge::start`).
+    #[cfg(unix)]
     #[test]
     fn each_request_that_acts_becomes_a_cell_that_says_what_it_does() {
         let root = Path::new("/w/task");

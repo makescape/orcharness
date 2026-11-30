@@ -423,6 +423,7 @@ impl AcpConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::{no_env, AcpAgent};
 
     #[test]
@@ -522,6 +523,7 @@ mod tests {
         assert!(!env.contains("secret"), "{env}");
     }
 
+    #[cfg(unix)]
     static AGENT: AcpAgent = AcpAgent {
         id: "essai",
         name: "Essai",
@@ -534,6 +536,7 @@ mod tests {
         loopback: false,
         setup: Some(&SETUP),
     };
+    #[cfg(unix)]
     const SETUP: AgentSetup = AgentSetup {
         command: "essai",
         program_env: "CODEHARNESS_ESSAI",

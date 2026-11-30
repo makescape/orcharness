@@ -201,7 +201,6 @@ impl HarnessHost {
 
     /// Reserve machine admission and request cancellation before draining daemon
     /// calls. Return its reservation so the daemon keeps it through reply flush.
-    #[cfg(unix)]
     pub(crate) fn reset_from_daemon<T>(
         &self,
         request: FactoryReset,
@@ -211,7 +210,7 @@ impl HarnessHost {
         self.reset_with_client(request, &System, STOP_TIMEOUT, Some(caller), drain)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     fn reset_with(
         &self,
         request: FactoryReset,
@@ -220,7 +219,7 @@ impl HarnessHost {
         self.reset_with_timeout(request, effects, STOP_TIMEOUT)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     fn reset_with_timeout(
         &self,
         request: FactoryReset,

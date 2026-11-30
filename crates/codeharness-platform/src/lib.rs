@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 pub mod beneath;
 pub mod shell_path;
+pub mod stdio;
 pub mod terminal;
 #[cfg(windows)]
 mod windows;
@@ -142,6 +143,17 @@ pub fn restrict_file(file: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     windows::protect(file, false)
+}
+
+/// Flushes a file already written to its disk. Windows flushes through a handle
+/// opened for writing only (`FlushFileBuffers` refuses a read-only one); Unix opens
+/// it for reading, so a file the user may no longer write is still flushed.
+pub fn sync_file(file: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .read(cfg!(unix))
+        .write(cfg!(not(unix)))
+        .open(file)?
+        .sync_all()
 }
 
 /// Options that create a private file: mode 0600 on Unix. On Windows the file
