@@ -175,4 +175,42 @@ mod tests {
             assert_eq!(costs["chatgpt"].usd, (usd == json!(0)).then_some(0.0));
         }
     }
+
+    /// `engine` and the cost of each model, added to `budget.usage` for the usage page,
+    /// change nothing here: the activity reads its turn's engine and `added.usd` as before.
+    #[test]
+    fn a_report_with_its_engine_and_the_cost_of_each_model_counts_as_before() {
+        let report = |enriched: bool| {
+            let mut payload = json!({
+                "source": "agent", "added": {"usd": 0.5},
+                "models": [{"model": "claude-opus-5-5", "input": 1, "cacheRead": 0,
+                    "cacheWrite": 0, "cacheWriteLong": 0, "output": 1}],
+            });
+            if enriched {
+                payload["engine"] = json!("claude");
+                payload["models"][0]["usd"] = json!(0.5);
+                payload["models"][0]["estimated"] = json!(false);
+            }
+            [
+                event(
+                    "a",
+                    1,
+                    "turn.started",
+                    json!({"engine": "codeharness-codex"}),
+                ),
+                event("a", 1, "budget.usage", payload),
+            ]
+        };
+        let before = report(false);
+        let after = report(true);
+        let costs = |events: &[Event]| {
+            let costs = summarize(events, &crate::activity::counted(events));
+            costs
+                .into_iter()
+                .map(|(p, c)| (p, c.usd, c.complete))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(costs(&after), costs(&before));
+        assert_eq!(costs(&after), [("chatgpt", Some(0.5), false)]);
+    }
 }

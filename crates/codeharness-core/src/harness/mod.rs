@@ -83,6 +83,7 @@ mod taint;
 mod task;
 mod trust;
 mod turn;
+pub mod usage_summary;
 pub mod worker_projects;
 mod workers;
 

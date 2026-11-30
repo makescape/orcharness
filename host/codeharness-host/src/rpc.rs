@@ -397,6 +397,10 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             let call: Call = args(params)?;
             json(host.activity(call.since_ms, call.utc_offset_minutes)?)
         }
+        "harness_usage_summary" => {
+            let call: codeharness_rpc::usage::UsageSummaryCall = args(params)?;
+            json(host.usage_summary(call.since_ms, call.until_ms)?)
+        }
         // The registry of this machine: the engines its sessions can run on.
         "harness_engines" => host.engine_descriptors(),
         "harness_driver_enable" => {
@@ -1030,6 +1034,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         "harness_status"
         | "harness_kernels"
         | "harness_activity"
+        | "harness_usage_summary"
         | "harness_opencode_questions"
         | "harness_opencode_question_reply"
         | "harness_opencode_settings"
@@ -1523,6 +1528,103 @@ Body.
         // The version of a machine is read with its status, available or not.
         assert_eq!(status["version"], codeharness_core::VERSION);
         assert_eq!(status["rpcProtocol"], codeharness_rpc::PROTOCOL_VERSION);
+    }
+
+    /// A period the usage page cannot read is refused with why, before the journal.
+    #[test]
+    fn the_usage_summary_refuses_a_period_it_cannot_read() {
+        const QUARTER: i64 = 900_000;
+        const DAY: i64 = 86_400_000;
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let call = |host: &HarnessHost, since: i64, until: i64| {
+            let params = json!({ "sinceMs": since, "untilMs": until });
+            dispatch(host, "harness_usage_summary", params)
+        };
+        let refused = |since, until| call(&host, since, until).unwrap_err();
+        assert!(refused(QUARTER, QUARTER).contains("vide"));
+        assert!(refused(2 * QUARTER, QUARTER).contains("vide"));
+        assert!(refused(QUARTER + 1, 2 * QUARTER).contains("quart d'heure"));
+        assert!(refused(0, QUARTER - 60_000).contains("quart d'heure"));
+        assert!(refused(0, 100 * DAY + QUARTER).contains("100 jours"));
+        // Bounds so far apart that their difference overflows: refused, not wrapped.
+        let far = i64::MAX / QUARTER * QUARTER;
+        assert!(refused(-far, far).contains("100 jours"));
+        assert!(refused(i64::MIN / QUARTER * QUARTER, far).contains("100 jours"));
+        let unknown = json!({ "sinceMs": 0, "untilMs": QUARTER, "utcOffsetMinutes": 60 });
+        let unknown = dispatch(&host, "harness_usage_summary", unknown).unwrap_err();
+        assert!(unknown.starts_with("paramètres invalides"), "{unknown}");
+        let read = call(&host, 0, 100 * DAY).unwrap();
+        assert_eq!(read["buckets"], json!([]));
+        assert_eq!(read["pricesAsOf"], codeharness_core::harness::PRICES_AS_OF);
+        let closed = HarnessHost::unavailable("harness indisponible");
+        assert_eq!(call(&closed, 0, DAY).unwrap_err(), "harness indisponible");
+    }
+
+    /// Reports of the period by provider and model, the engine of an older report read
+    /// from a turn started before it.
+    #[test]
+    fn the_usage_summary_counts_by_provider_from_the_journal() {
+        const QUARTER: i64 = 900_000;
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let since = 1_800_000_000_000_i64 / QUARTER * QUARTER;
+        let sqlite = rusqlite::Connection::open(dir.path().join("data/journal.sqlite3")).unwrap();
+        let insert = |ts: i64, task: &str, kind: &str, payload: Value| {
+            sqlite
+                .execute(
+                    "INSERT INTO events (ts_ms, task_id, turn, kind, payload) VALUES (?1, ?2, 1, ?3, ?4)",
+                    rusqlite::params![ts, task, kind, payload.to_string()],
+                )
+                .unwrap();
+        };
+        let model = |name: &str, usd: Option<f64>| {
+            let mut model = json!({ "model": name, "input": 100, "cacheRead": 0,
+                "cacheWrite": 0, "cacheWriteLong": 0, "output": 10 });
+            if let Some(usd) = usd {
+                model["usd"] = json!(usd);
+            }
+            model
+        };
+        insert(
+            since - QUARTER,
+            "old",
+            "turn.started",
+            json!({ "engine": "codeharness-codex" }),
+        );
+        let old = json!({ "source": "engine", "added": { "usd": 0.5 }, "models": [model("gpt-6.2-sol", None)] });
+        insert(since + 1, "old", "budget.usage", old);
+        let new = json!({ "source": "agent", "agentId": "d1-1", "engine": "claude",
+            "models": [model("claude-opus-5-5", Some(0.25))] });
+        insert(since + QUARTER, "new", "budget.usage", new.clone());
+        insert(since + 2 * QUARTER, "new", "budget.pool_usage", new.clone());
+        insert(since + 4 * QUARTER, "new", "budget.usage", new);
+
+        let read = dispatch(
+            &host,
+            "harness_usage_summary",
+            json!({ "sinceMs": since, "untilMs": since + 4 * QUARTER }),
+        )
+        .unwrap();
+        assert_eq!(
+            read["buckets"],
+            json!([
+                { "slotStartMs": since, "provider": "chatgpt", "model": "gpt-6.2-sol",
+                  "input": 100, "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0,
+                  "output": 10, "costUsd": 0.5, "costSplit": "exact", "reports": 1 },
+                { "slotStartMs": since + QUARTER, "provider": "claude", "model": "claude-opus-5-5",
+                  "input": 100, "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0,
+                  "output": 10, "costUsd": 0.25, "costSplit": "exact", "reports": 1 },
+            ])
+        );
+        assert_eq!(
+            read["providers"],
+            json!([{ "provider": "chatgpt", "tasks": 1 }, { "provider": "claude", "tasks": 1 }])
+        );
+        assert_eq!(
+            (read["sinceMs"].as_i64(), read["untilMs"].as_i64()),
+            (Some(since), Some(since + 4 * QUARTER))
+        );
     }
 
     /// The method table (`codeharness_rpc::METHODS`) is what `dispatch` serves, both ways: a

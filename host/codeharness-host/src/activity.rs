@@ -45,6 +45,14 @@ pub(crate) fn owner<'a>(engines: &[&'a Entry], engine: &str) -> Option<&'a Entry
         .find(|entry| engine.contains(entry.id))
 }
 
+/// The provider of an engine named in the journal (`codeharness-codex` of a turn, `codex`
+/// of a sub-agent): the registry's entry, else the declarative driver's.
+pub(crate) fn provider_of(engine: &str) -> Option<&'static str> {
+    let mut engines: Vec<&'static Entry> = ENGINES.iter().collect();
+    engines.push(&DECLARATIVE);
+    owner(&engines, engine).map(|entry| entry.provider)
+}
+
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
 

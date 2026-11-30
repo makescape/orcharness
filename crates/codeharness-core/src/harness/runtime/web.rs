@@ -34,7 +34,7 @@ impl TurnHandler<'_> {
                 self.spend,
                 self.turn,
                 &self.tool_id,
-                &[(name.clone(), Some(delta))],
+                &[(name.clone(), name.clone(), Some(delta))],
             )?;
             if let Some(stop) = stop {
                 return Err(stop);
@@ -102,7 +102,7 @@ impl TurnHandler<'_> {
                     self.spend,
                     self.turn,
                     &self.tool_id,
-                    &[(name.clone(), None)],
+                    &[(name.clone(), name.clone(), None)],
                 )
                 .map(drop)
         } else {

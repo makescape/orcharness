@@ -502,6 +502,105 @@ fn what_sub_agents_use_counts_in_their_task_and_an_unmeasured_one_is_said() {
     harness.close_task(task).unwrap();
 }
 
+/// What the usage page counts of a task is what its budget counted, its long request's
+/// floor included; a sub-agent counts under its own engine; and all of it stays the same
+/// once the task is deleted (`usage.retained`).
+#[test]
+fn the_usage_of_a_task_is_its_budget_and_outlives_its_deletion() {
+    use codeharness::harness::usage_summary::{self, Summary};
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = open(dir.path(), Budget::default(), &[]);
+    let mut task = harness.create_task(&repo, "usage-1", "HEAD").unwrap();
+    task.set_agents(Arc::new(Agents));
+    let sol = |input, output| {
+        EngineStep::Usage(vec![TokenUsage {
+            model: Some("gpt-6.2-sol".into()),
+            input,
+            output,
+            ..TokenUsage::default()
+        }])
+    };
+    let agents = json!({ "agents": [{ "engine": "codex", "title": "Revue", "prompt": "Relis" }] });
+    let mut engine = ScriptedEngine::new(vec![
+        sol(300_000, 0),
+        EngineStep::UseTool {
+            id: "d1".into(),
+            name: "delegate".into(),
+            input: agents,
+        },
+        // The output of the long request, reported apart: priced at its tier.
+        sol(300_000, 100_000),
+        EngineStep::Say {
+            text: "Fini".into(),
+        },
+    ]);
+    harness
+        .run_turn(&mut task, "Travaille", &mut engine)
+        .unwrap();
+    harness.close_task(task).unwrap();
+    let read = || -> Summary {
+        let mut kinds = vec![usage_summary::USAGE, usage_summary::RETAINED];
+        kinds.extend(usage_summary::STARTS);
+        let events = harness
+            .journal()
+            .kinds_between(i64::MIN, i64::MAX, &kinds)
+            .unwrap();
+        usage_summary::summarize(&events, 0, i64::MAX, |engine| {
+            Some(
+                if engine.contains("codex") {
+                    "chatgpt"
+                } else {
+                    engine
+                }
+                .to_owned(),
+            )
+        })
+    };
+
+    let events = harness.journal().task_events("usage-1").unwrap();
+    let reports: Vec<_> = events.iter().filter(|e| e.kind == "budget.usage").collect();
+    let engines: Vec<_> = reports
+        .iter()
+        .map(|e| e.payload["engine"].clone())
+        .collect();
+    assert_eq!(
+        engines,
+        [json!("scripted"), json!("codex"), json!("scripted")]
+    );
+    let before = read();
+    let total: f64 = before
+        .buckets
+        .iter()
+        .filter_map(|b| b.counts.cost_usd)
+        .sum();
+    let budget = reports.last().unwrap().payload["usd"].as_f64().unwrap();
+    assert!((total - budget).abs() < 1e-9, "{total} {budget}");
+    let sol = before
+        .buckets
+        .iter()
+        .find(|b| b.model.as_deref() == Some("gpt-6.2-sol"))
+        .unwrap();
+    // 300 000 input tokens at the long-context rate, then 100 000 output at it too.
+    assert!((sol.counts.cost_usd.unwrap() - 2.7).abs() < 1e-9, "{sol:?}");
+    assert_eq!(sol.provider.as_deref(), Some("scripted"));
+    let agent = before
+        .buckets
+        .iter()
+        .find(|b| b.model.as_deref() == Some("claude-opus-5-5"))
+        .unwrap();
+    assert_eq!(agent.provider.as_deref(), Some("chatgpt"));
+    assert_eq!((agent.counts.input, agent.counts.output), (120, 30));
+
+    harness.delete_task("usage-1").unwrap();
+
+    assert!(harness.journal().task_events("usage-1").unwrap().is_empty());
+    assert_eq!(read(), before);
+}
+
 #[cfg(feature = "orchestration")]
 #[test]
 fn a_tool_result_is_not_sent_when_the_next_request_would_exceed_the_pool() {

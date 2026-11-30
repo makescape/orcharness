@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,7 +47,9 @@ pub struct Event {
     pub payload: Value,
 }
 
-pub struct Journal(Mutex<Option<Connection>>);
+/// The connection, and whether `events_by_kind_ts` is known to exist: an index made
+/// after version 1, which a busy or long journal may not have yet ([`create_kind_index`]).
+pub struct Journal(Mutex<Option<Connection>>, AtomicBool);
 
 struct OpenConnection<'a>(std::sync::MutexGuard<'a, Option<Connection>>);
 
@@ -73,6 +76,27 @@ fn restrict(path: &Path) -> std::io::Result<()> {
     match codeharness_platform::restrict_file(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
+    }
+}
+
+/// Makes `events_by_kind_ts` if it is missing. Added after version 1 without raising it:
+/// an older codeharness still opens the journal, and keeps the index up to date as it
+/// writes. Never fatal: another connection writing, or any other failure, leaves it for
+/// a later open or the next usage read, and every query works without it, only slower.
+fn create_kind_index(connection: &Connection) -> bool {
+    // Briefly: the journal opens even while another connection writes a long transaction.
+    let waited = connection.busy_timeout(Duration::from_millis(250));
+    let made = waited.and_then(|()| {
+        connection
+            .execute_batch("CREATE INDEX IF NOT EXISTS events_by_kind_ts ON events(kind, ts_ms);")
+    });
+    let restored = connection.busy_timeout(Duration::from_secs(5));
+    match made.and(restored) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("journal : index par type non créé pour l'instant ({error})");
+            false
+        }
     }
 }
 
@@ -145,12 +169,16 @@ impl Journal {
             )?;
             tx.commit()?;
         }
+        let kind_index = create_kind_index(&connection);
         for suffix in ["-wal", "-shm"] {
             let mut sidecar = path.as_os_str().to_owned();
             sidecar.push(suffix);
             restrict(Path::new(&sidecar))?;
         }
-        Ok(Self(Mutex::new(Some(connection))))
+        Ok(Self(
+            Mutex::new(Some(connection)),
+            AtomicBool::new(kind_index),
+        ))
     }
 
     /// Opens an existing journal for reading only: `query_only` makes SQLite
@@ -173,7 +201,8 @@ impl Journal {
             return Err(JournalError::FutureSchema(version));
         }
         connection.pragma_update(None, "query_only", true)?;
-        Ok(Self(Mutex::new(Some(connection))))
+        // Never written here: its readers do without the index if it is missing.
+        Ok(Self(Mutex::new(Some(connection)), AtomicBool::new(true)))
     }
 
     /// Redacts then commits. The returned event is what may be published.
@@ -435,6 +464,64 @@ impl Journal {
         Ok(())
     }
 
+    /// Removes every event of a task as [`Self::delete_task`] does, and records in the
+    /// same transaction `usage.retained` (task `""`, no turn) with what `rollup` makes of
+    /// the task's events, read in that transaction: an event appended up to the deletion
+    /// is in it, none after. `None` from `rollup`: nothing is kept. The usage of the task
+    /// outlives it, never counted twice nor lost. `rollup` runs under the journal's lock:
+    /// it must not use the journal.
+    pub fn delete_task_retaining(
+        &self,
+        task_id: &str,
+        rollup: impl FnOnce(&[Event]) -> Option<Value>,
+    ) -> Result<Option<Event>, JournalError> {
+        let kind = "usage.retained";
+        let mut connection = self.connection()?;
+        // Written from the start: no other connection appends between the read and the delete.
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let events: Vec<Event> = {
+            let mut query = tx.prepare(
+                "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+                 WHERE task_id = ?1 ORDER BY seq",
+            )?;
+            let rows = query.query_map(params![task_id], Self::row)?;
+            rows.map(|row| Self::decode(row?))
+                .collect::<Result<_, _>>()?
+        };
+        let retained = match rollup(&events) {
+            Some(mut retained) => {
+                redact::strip_images(&mut retained);
+                redact::redact_value(&mut retained);
+                let ts_ms = now_ms();
+                tx.execute(
+                    "INSERT INTO events (ts_ms, task_id, turn, kind, payload) VALUES (?1, '', NULL, ?2, ?3)",
+                    params![ts_ms, kind, serde_json::to_string(&retained)?],
+                )?;
+                let seq = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO events_fts (rowid, body) VALUES (?1, ?2)",
+                    params![seq, searchable(kind, &retained)],
+                )?;
+                Some(Event {
+                    seq,
+                    ts_ms,
+                    task_id: String::new(),
+                    turn: None,
+                    kind: kind.into(),
+                    payload: retained,
+                })
+            }
+            None => None,
+        };
+        tx.execute(
+            "DELETE FROM events_fts WHERE rowid IN (SELECT seq FROM events WHERE task_id = ?1)",
+            params![task_id],
+        )?;
+        tx.execute("DELETE FROM events WHERE task_id = ?1", params![task_id])?;
+        tx.commit()?;
+        Ok(retained)
+    }
+
     pub fn events(
         &self,
         task_id: &str,
@@ -506,6 +593,175 @@ impl Journal {
         rows.map(|row| Self::decode(row?)).collect()
     }
 
+    /// Events of these kinds recorded in `[since_ms, until_ms)`, by `seq`. One indexed
+    /// range per kind (`events_by_kind_ts`): a long journal is not read whole.
+    pub fn kinds_between(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        kinds: &[&str],
+    ) -> Result<Vec<Event>, JournalError> {
+        // The lock released before decoding.
+        let raw = Self::raw_kinds_between(&*self.connection()?, since_ms, until_ms, kinds)?;
+        Self::decode_all(raw)
+    }
+
+    fn raw_kinds_between(
+        connection: &Connection,
+        since_ms: i64,
+        until_ms: i64,
+        kinds: &[&str],
+    ) -> Result<Vec<RawEvent>, JournalError> {
+        let mut raw = Vec::new();
+        let mut query = connection.prepare(
+            "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+             WHERE kind = ?1 AND ts_ms >= ?2 AND ts_ms < ?3",
+        )?;
+        for kind in kinds {
+            let rows = query.query_map(params![kind, since_ms, until_ms], Self::row)?;
+            for row in rows {
+                raw.push(row?);
+            }
+        }
+        raw.sort_by_key(|row| row.0);
+        Ok(raw)
+    }
+
+    /// What the usage page reads, in one read transaction of its own connection: one
+    /// snapshot of the journal, whatever is appended or deleted meanwhile (a task
+    /// deleted then is counted either live or retained, never both nor lost). Decoding
+    /// happens without the journal's lock, on several threads. `missing` names, from the
+    /// events of the period, the tasks whose [`UsageQuery::starts`] outside the period
+    /// are read too.
+    pub fn usage_read(
+        &self,
+        query: &UsageQuery<'_>,
+        missing: impl FnOnce(&[Event]) -> Vec<String>,
+    ) -> Result<UsageRead, JournalError> {
+        let path = {
+            let connection = self.connection()?;
+            if !self.1.load(Ordering::Relaxed) && create_kind_index(&connection) {
+                self.1.store(true, Ordering::Relaxed);
+            }
+            connection
+                .path()
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+        };
+        let path = path.ok_or_else(|| {
+            JournalError::Io(std::io::Error::other(
+                "journal sans fichier : lecture d'usage impossible",
+            ))
+        })?;
+        let mut reader = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        reader.busy_timeout(Duration::from_secs(5))?;
+        let tx = reader.transaction()?;
+        let (since, until) = (query.since_ms, query.until_ms);
+        let period = Self::decode_all(Self::raw_kinds_between(&tx, since, until, query.kinds)?)?;
+        let tasks = missing(&period);
+        let tasks: Vec<&str> = tasks.iter().map(String::as_str).collect();
+        let earlier = Self::raw_task_kinds(&tx, &tasks, query.starts, Some((since, until)))?;
+        let earlier = Self::decode_all(earlier)?;
+        let retained = Self::raw_kinds_between(&tx, i64::MIN, i64::MAX, &[query.retained])?;
+        let retained = Self::decode_all(retained)?;
+        tx.commit()?;
+        Ok(UsageRead {
+            period,
+            earlier,
+            retained,
+        })
+    }
+
+    /// Decodes rows read without the lock held; a long read (months of usage, tens of
+    /// thousands of payloads) on several threads, in the same order.
+    fn decode_all(raw: Vec<RawEvent>) -> Result<Vec<Event>, JournalError> {
+        const CHUNK: usize = 4_096;
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        if raw.len() <= CHUNK || threads == 1 {
+            return raw.into_iter().map(Self::decode).collect();
+        }
+        let size = raw.len().div_ceil(threads).max(CHUNK);
+        let mut chunks = Vec::new();
+        let mut raw = raw.into_iter();
+        loop {
+            let chunk: Vec<RawEvent> = raw.by_ref().take(size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        let decoded: Vec<Result<Vec<Event>, JournalError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| scope.spawn(move || chunk.into_iter().map(Self::decode).collect()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+                })
+                .collect()
+        });
+        let mut events = Vec::new();
+        for chunk in decoded {
+            events.extend(chunk?);
+        }
+        Ok(events)
+    }
+
+    /// Events of these kinds of these tasks, however old, by `seq`: what started the
+    /// turns and sub-agents of a few tasks before a period read by [`Self::kinds_between`].
+    pub fn task_kinds(
+        &self,
+        task_ids: &[&str],
+        kinds: &[&str],
+    ) -> Result<Vec<Event>, JournalError> {
+        let raw = Self::raw_task_kinds(&*self.connection()?, task_ids, kinds, None)?;
+        raw.into_iter().map(Self::decode).collect()
+    }
+
+    /// With `outside`, only the events recorded out of `[since_ms, until_ms)`.
+    fn raw_task_kinds(
+        connection: &Connection,
+        task_ids: &[&str],
+        kinds: &[&str],
+        outside: Option<(i64, i64)>,
+    ) -> Result<Vec<RawEvent>, JournalError> {
+        if kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (since_ms, until_ms) = outside.unwrap_or((i64::MAX, i64::MAX));
+        let kind_marks = vec!["?"; kinds.len()].join(", ");
+        let mut raw = Vec::new();
+        // Well under SQLite's limit of bound parameters per statement.
+        for tasks in task_ids.chunks(256) {
+            let task_marks = vec!["?"; tasks.len()].join(", ");
+            let mut query = connection.prepare(&format!(
+                "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+                 WHERE task_id IN ({task_marks}) AND kind IN ({kind_marks})
+                 AND (ts_ms < ? OR ts_ms >= ?)"
+            ))?;
+            let mut values: Vec<&dyn rusqlite::ToSql> = tasks
+                .iter()
+                .chain(kinds)
+                .map(|value| value as &dyn rusqlite::ToSql)
+                .collect();
+            values.push(&since_ms);
+            values.push(&until_ms);
+            let rows = query.query_map(values.as_slice(), Self::row)?;
+            for row in rows {
+                raw.push(row?);
+            }
+        }
+        raw.sort_by_key(|row| row.0);
+        Ok(raw)
+    }
+
     /// The `limit` latest events of every task, newest first; with
     /// `before_seq`, only those older than it (paging back).
     pub fn recent(&self, limit: u32, before_seq: Option<i64>) -> Result<Vec<Event>, JournalError> {
@@ -575,6 +831,30 @@ impl Journal {
 }
 
 type RawEvent = (i64, i64, String, Option<u32>, String, String);
+
+/// What [`Journal::usage_read`] reads.
+#[derive(Debug, Clone, Copy)]
+pub struct UsageQuery<'a> {
+    pub since_ms: i64,
+    pub until_ms: i64,
+    /// Read in `[since_ms, until_ms)`.
+    pub kinds: &'a [&'a str],
+    /// Read outside the period, for the tasks `missing` names.
+    pub starts: &'a [&'a str],
+    /// Read whenever it was recorded.
+    pub retained: &'a str,
+}
+
+/// One snapshot of the journal, as [`Journal::usage_read`] read it; each part by `seq`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageRead {
+    /// [`UsageQuery::kinds`] in the period.
+    pub period: Vec<Event>,
+    /// [`UsageQuery::starts`] of the tasks `missing` named, outside the period.
+    pub earlier: Vec<Event>,
+    /// [`UsageQuery::retained`], all time.
+    pub retained: Vec<Event>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -873,6 +1153,451 @@ mod tests {
         journal.delete_task("kept").unwrap();
         let next = journal.append("kept", None, "x", json!({})).unwrap();
         assert_eq!(next.seq, 3, "a deleted seq is never given again");
+    }
+
+    /// An event at `ts_ms`, as `append` writes it at another time.
+    fn insert_at(journal: &Journal, ts_ms: i64, task: &str, turn: Option<u32>, kind: &str) {
+        journal
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO events (ts_ms, task_id, turn, kind, payload) VALUES (?1, ?2, ?3, ?4, '{}')",
+                params![ts_ms, task, turn, kind],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn kinds_between_reads_from_since_up_to_until_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().join("j.sqlite3")).unwrap();
+        for (ts, kind) in [
+            (99, "budget.usage"),
+            (100, "budget.usage"),
+            (150, "turn.started"),
+            (150, "kernel.output"),
+            (199, "budget.usage"),
+            (200, "budget.usage"),
+        ] {
+            insert_at(&journal, ts, "t", Some(1), kind);
+        }
+        let read = journal
+            .kinds_between(100, 200, &["budget.usage", "turn.started"])
+            .unwrap();
+        let seen: Vec<_> = read.iter().map(|e| (e.ts_ms, e.kind.as_str())).collect();
+        assert_eq!(
+            seen,
+            [
+                (100, "budget.usage"),
+                (150, "turn.started"),
+                (199, "budget.usage")
+            ]
+        );
+        assert!(read.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+        assert!(journal.kinds_between(100, 200, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn task_kinds_reads_these_tasks_however_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().join("j.sqlite3")).unwrap();
+        insert_at(&journal, 1, "a", Some(1), "turn.started");
+        insert_at(&journal, 2, "a", Some(1), "kernel.output");
+        insert_at(&journal, 3, "b", Some(1), "agent.started");
+        insert_at(&journal, 4, "c", Some(1), "turn.started");
+        insert_at(&journal, 5, "a", Some(2), "turn.started");
+        let read = journal
+            .task_kinds(&["a", "b"], &["turn.started", "agent.started"])
+            .unwrap();
+        let seen: Vec<_> = read
+            .iter()
+            .map(|e| (e.task_id.as_str(), e.turn, e.kind.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("a", Some(1), "turn.started"),
+                ("b", Some(1), "agent.started"),
+                ("a", Some(2), "turn.started")
+            ]
+        );
+        assert!(journal
+            .task_kinds(&[], &["turn.started"])
+            .unwrap()
+            .is_empty());
+        // More tasks than one statement takes.
+        let many: Vec<String> = (0..600).map(|i| format!("x{i}")).collect();
+        let mut ids: Vec<&str> = many.iter().map(String::as_str).collect();
+        ids.push("c");
+        assert_eq!(
+            journal.task_kinds(&ids, &["turn.started"]).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_kind_and_time_index_is_made_once_and_read_by_kinds_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.sqlite3");
+        let indexes = |journal: &Journal| -> Vec<String> {
+            let connection = journal.connection().unwrap();
+            let mut query = connection
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index'
+                     AND name LIKE 'events_by_%' ORDER BY name",
+                )
+                .unwrap();
+            let rows = query.query_map([], |row| row.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        {
+            let journal = Journal::open(&path).unwrap();
+            assert_eq!(indexes(&journal), ["events_by_kind_ts", "events_by_task"]);
+            journal
+                .append("t", None, "task.created", json!({}))
+                .unwrap();
+        }
+        // A journal of an older codeharness, without it: made on the next open, the
+        // version unchanged so that this older codeharness still opens it.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP INDEX events_by_kind_ts;")
+            .unwrap();
+        let journal = Journal::open(&path).unwrap();
+        assert_eq!(indexes(&journal), ["events_by_kind_ts", "events_by_task"]);
+        drop(journal);
+        let journal = Journal::open(&path).unwrap();
+        assert_eq!(indexes(&journal), ["events_by_kind_ts", "events_by_task"]);
+        let version: i64 = journal
+            .connection()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(journal.task_events("t").unwrap().len(), 1);
+        let plan: Vec<String> = {
+            let connection = journal.connection().unwrap();
+            let mut query = connection
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT seq, ts_ms, task_id, turn, kind, payload
+                     FROM events WHERE kind = ?1 AND ts_ms >= ?2 AND ts_ms < ?3",
+                )
+                .unwrap();
+            let rows = query
+                .query_map(params!["budget.usage", 0, 1], |row| row.get::<_, String>(3))
+                .unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX events_by_kind_ts")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn deleting_a_task_retaining_its_usage_is_one_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.sqlite3");
+        let journal = Journal::open(&path).unwrap();
+        let started = |task: &str, consigne: &str| {
+            journal
+                .append(
+                    task,
+                    Some(1),
+                    "turn.started",
+                    json!({ "consigne": consigne }),
+                )
+                .unwrap();
+        };
+        started("gone", "confidentiel");
+        started("kept", "visible");
+        let retained = journal
+            .delete_task_retaining("gone", |events| {
+                assert_eq!(events.len(), 1);
+                let note = "sk-ant-api03-ABCDEFGHIJKLMNOPQRST";
+                Some(json!({ "deletedTask": "gone", "note": note }))
+            })
+            .unwrap()
+            .unwrap();
+        assert!(journal.task_events("gone").unwrap().is_empty());
+        assert!(journal.search("confidentiel", 10).unwrap().is_empty());
+        assert_eq!(journal.task_events("kept").unwrap().len(), 1);
+        assert_eq!(
+            (
+                retained.task_id.as_str(),
+                retained.turn,
+                retained.kind.as_str()
+            ),
+            ("", None, "usage.retained")
+        );
+        assert_eq!(retained.payload["note"], redact::REDACTED);
+        let all = |journal: &Journal| {
+            journal
+                .kinds_between(i64::MIN, i64::MAX, &["usage.retained"])
+                .unwrap()
+        };
+        assert_eq!(all(&journal), vec![retained]);
+
+        // A deletion that fails leaves neither the rollup nor a deleted event.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER keep BEFORE DELETE ON events WHEN old.task_id = 'kept'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        assert!(journal
+            .delete_task_retaining("kept", |_| Some(json!({ "deletedTask": "kept" })))
+            .is_err());
+        assert_eq!(journal.task_events("kept").unwrap().len(), 1);
+        assert_eq!(journal.search("visible", 10).unwrap().len(), 1);
+        assert_eq!(all(&journal).len(), 1);
+        // Nothing to keep: the task goes all the same.
+        started("idle", "rien");
+        assert_eq!(
+            journal.delete_task_retaining("idle", |_| None).unwrap(),
+            None
+        );
+        assert!(journal.task_events("idle").unwrap().is_empty());
+        assert_eq!(all(&journal).len(), 1);
+    }
+
+    #[test]
+    fn the_rollup_of_a_deleted_task_reads_its_events_in_the_deleting_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().join("j.sqlite3")).unwrap();
+        journal
+            .append("gone", Some(1), "budget.usage", json!({ "usd": 1 }))
+            .unwrap();
+        // What the caller read before stopping the task and cleaning up its files...
+        let first = journal.task_events("gone").unwrap();
+        // ...then a last report, appended meanwhile.
+        journal
+            .append("gone", Some(1), "budget.usage", json!({ "usd": 2 }))
+            .unwrap();
+        let retained = journal
+            .delete_task_retaining("gone", |events| {
+                let usd: i64 = events
+                    .iter()
+                    .filter_map(|e| e.payload["usd"].as_i64())
+                    .sum();
+                Some(json!({ "deletedTask": "gone", "usd": usd, "seen": events.len() }))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(retained.payload["seen"], 2);
+        assert_eq!(retained.payload["usd"], 3);
+        assert!(journal.task_events("gone").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_journal_opens_when_its_kind_index_cannot_be_made_and_makes_it_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.sqlite3");
+        Journal::open(&path)
+            .unwrap()
+            .append("t", Some(1), "budget.usage", json!({}))
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute_batch("DROP INDEX events_by_kind_ts;")
+            .unwrap();
+        let has_index = |connection: &Connection| -> bool {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'events_by_kind_ts'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+        };
+        // Another connection holds the write lock: the index cannot be made now.
+        other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let clock = std::time::Instant::now();
+        let journal = Journal::open(&path).unwrap();
+        assert!(
+            clock.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            clock.elapsed()
+        );
+        assert!(!has_index(&journal.connection().unwrap()));
+        // Every read works without it.
+        assert_eq!(
+            journal
+                .kinds_between(i64::MIN, i64::MAX, &["budget.usage"])
+                .unwrap()
+                .len(),
+            1
+        );
+        let query = UsageQuery {
+            since_ms: i64::MIN,
+            until_ms: i64::MAX,
+            kinds: &["budget.usage"],
+            starts: &["turn.started"],
+            retained: "usage.retained",
+        };
+        assert_eq!(
+            journal
+                .usage_read(&query, |_| Vec::new())
+                .unwrap()
+                .period
+                .len(),
+            1
+        );
+        assert!(!has_index(&journal.connection().unwrap()));
+        // The lock released, the next usage read makes it, once.
+        other.execute_batch("COMMIT;").unwrap();
+        journal.usage_read(&query, |_| Vec::new()).unwrap();
+        assert!(has_index(&journal.connection().unwrap()));
+        assert!(journal.1.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_usage_read_is_one_snapshot_whatever_is_deleted_between_its_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().join("j.sqlite3")).unwrap();
+        insert_at(&journal, 10, "gone", Some(1), "turn.started");
+        insert_at(&journal, 10, "kept", Some(1), "turn.started");
+        insert_at(&journal, 150, "gone", Some(1), "budget.usage");
+        insert_at(&journal, 160, "kept", Some(1), "budget.usage");
+        insert_at(&journal, 170, "kept", Some(1), "turn.started");
+        let query = UsageQuery {
+            since_ms: 100,
+            until_ms: 200,
+            kinds: &["budget.usage", "turn.started"],
+            starts: &["turn.started", "agent.started"],
+            retained: "usage.retained",
+        };
+        let read = journal
+            .usage_read(&query, |period| {
+                // Deletions committed between the reads, by the journal's own connection
+                // and by another one: not seen by the rest of this read.
+                journal
+                    .delete_task_retaining("gone", |_| Some(json!({ "deletedTask": "gone" })))
+                    .unwrap();
+                Connection::open(dir.path().join("j.sqlite3"))
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM events WHERE task_id = 'kept' AND ts_ms = 10",
+                        [],
+                    )
+                    .unwrap();
+                let mut tasks: Vec<String> = period.iter().map(|e| e.task_id.clone()).collect();
+                tasks.dedup();
+                tasks
+            })
+            .unwrap();
+        let seen = |events: &[Event]| -> Vec<(String, i64, String)> {
+            events
+                .iter()
+                .map(|e| (e.task_id.clone(), e.ts_ms, e.kind.clone()))
+                .collect()
+        };
+        assert_eq!(
+            seen(&read.period),
+            [
+                ("gone".into(), 150, "budget.usage".into()),
+                ("kept".into(), 160, "budget.usage".into()),
+                ("kept".into(), 170, "turn.started".into()),
+            ]
+        );
+        // The deleted task's turn, started before the period, is still read: never
+        // counted live without its engine, nor retained as well.
+        assert_eq!(
+            seen(&read.earlier),
+            [
+                ("gone".into(), 10, "turn.started".into()),
+                ("kept".into(), 10, "turn.started".into()),
+            ]
+        );
+        assert!(read.retained.is_empty());
+        // The next read sees the deletion: retained, not live.
+        let next = journal.usage_read(&query, |_| Vec::new()).unwrap();
+        assert_eq!(
+            seen(&next.period),
+            [
+                ("kept".into(), 160, "budget.usage".into()),
+                ("kept".into(), 170, "turn.started".into()),
+            ]
+        );
+        assert_eq!(next.retained.len(), 1);
+    }
+
+    /// 1 000 000 events over 120 days, 50 000 of them `budget.usage`: 90 days of the
+    /// kinds the usage page reads come back in under 200 ms, in a release build:
+    /// `cargo test --release -p codeharness-store -- --ignored usage_read`.
+    #[test]
+    #[ignore]
+    fn usage_read_of_90_days_in_a_million_events_is_fast() {
+        const DAY: i64 = 86_400_000;
+        const START: i64 = 1_800_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().join("j.sqlite3")).unwrap();
+        let usage = json!({
+            "source": "engine", "engine": "codeharness-claude", "tokens": 1000, "usd": 1.5,
+            "added": { "tokens": 120, "usd": 0.01, "estimated": false },
+            "models": [{
+                "model": "claude-opus-5-5", "input": 100, "cacheRead": 0, "cacheWrite": 0,
+                "cacheWriteLong": 0, "output": 20, "usd": 0.01, "estimated": false,
+            }],
+        })
+        .to_string();
+        let started = json!({ "engine": "codeharness-claude", "consigne": "une consigne" });
+        let started = started.to_string();
+        let output = json!({ "text": "une ligne de sortie du noyau, de longueur moyenne" });
+        let output = output.to_string();
+        {
+            let mut connection = journal.connection().unwrap();
+            let tx = connection.transaction().unwrap();
+            {
+                let mut insert = tx
+                    .prepare(
+                        "INSERT INTO events (ts_ms, task_id, turn, kind, payload)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .unwrap();
+                for i in 0..1_000_000_i64 {
+                    let ts = START + 120 * DAY * i / 1_000_000;
+                    let task = format!("task-{}", i / 2_000);
+                    let turn = (i / 100) % 20;
+                    let (kind, payload) = match i % 100 {
+                        1 => ("turn.started", &started),
+                        n if n % 20 == 0 => ("budget.usage", &usage),
+                        _ => ("kernel.output", &output),
+                    };
+                    insert
+                        .execute(params![ts, task, turn, kind, payload])
+                        .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        let until = START + 120 * DAY;
+        let since = until - 90 * DAY;
+        let kinds = [
+            "budget.usage",
+            "turn.started",
+            "agent.started",
+            "engine.claude.usage",
+            "engine.codex.usage",
+        ];
+        let clock = std::time::Instant::now();
+        let events = journal.kinds_between(since, until, &kinds).unwrap();
+        let retained = journal
+            .kinds_between(i64::MIN, i64::MAX, &["usage.retained"])
+            .unwrap();
+        let elapsed = clock.elapsed();
+        let usages = events.iter().filter(|e| e.kind == "budget.usage").count();
+        eprintln!(
+            "90 days: {} events ({usages} budget.usage) in {elapsed:?}",
+            events.len()
+        );
+        assert!((37_000..=38_000).contains(&usages), "{usages}");
+        assert!(retained.is_empty());
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
     }
 
     #[test]

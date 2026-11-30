@@ -727,7 +727,7 @@ impl Harness {
                     self.native_tool(task, turn, &kind, payload, &tool)?;
                 }
                 EngineStep::Usage(report) => {
-                    stopped = self.engine_usage(task, turn, &report)?;
+                    stopped = self.engine_usage(task, turn, engine.name(), &report)?;
                 }
                 EngineStep::Say { .. } if explicit.is_some() => {}
                 EngineStep::Say { text } => {

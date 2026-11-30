@@ -1,5 +1,6 @@
 //! Deleting a closed task, on the user's request: nothing of it stays in the
-//! data directory, in the journal or in its repository. What is removed is
+//! data directory, in the journal or in its repository, but the numbers of its usage
+//! (`usage.retained`: tokens and cost per slot, no content). What is removed is
 //! named from the data directory, never taken whole from the journal: a task
 //! run in the user's folder leaves that folder alone. The tasks of one folder
 //! share a private history: it goes with the last of them.
@@ -94,7 +95,12 @@ impl Harness {
             remove_dir(&dir)?;
         }
         self.transcripts.remove(task_id)?;
-        self.journal.delete_task(task_id)?;
+        // Its usage outlives it, counted from its events as the transaction that deletes
+        // them reads them, a report appended since `events` included: the usage page
+        // counts it neither twice nor never (`usage_summary`).
+        self.journal.delete_task_retaining(task_id, |events| {
+            super::usage_summary::rollup(task_id, events)
+        })?;
         Ok(())
     }
 
@@ -119,6 +125,7 @@ mod tests {
     use super::*;
     use crate::engine::ScriptedEngine;
     use crate::harness::task::{folder_history, written_by_a_task, Written};
+    use crate::harness::usage_summary;
     use crate::harness::{HarnessConfig, NullSink};
     use crate::permissions::{Decision, StaticApprover};
     use codeharness_git::Worktree;
@@ -408,6 +415,73 @@ mod tests {
 
         assert_eq!(traces(dir.path(), "gone-3"), Vec::<PathBuf>::new());
         assert!(harness.journal().task_events("gone-3").unwrap().is_empty());
+    }
+
+    /// What the usage page reads of the journal, all time, with a provider per engine.
+    fn usage(harness: &Harness) -> usage_summary::Summary {
+        let mut kinds = vec![usage_summary::USAGE, usage_summary::RETAINED];
+        kinds.extend(usage_summary::STARTS);
+        let events = harness
+            .journal()
+            .kinds_between(i64::MIN, i64::MAX, &kinds)
+            .unwrap();
+        usage_summary::summarize(&events, 0, i64::MAX, |engine| {
+            engine.contains("claude").then(|| "claude".to_owned())
+        })
+    }
+
+    fn worked(harness: &Harness, dir: &Path, task: &str, usd: f64) {
+        let created = json!({ "repo": dir.join("moved"), "inPlace": false });
+        harness.record(task, None, "task.created", created).unwrap();
+        let started = json!({ "engine": "codeharness-claude", "consigne": "secret" });
+        harness
+            .record(task, Some(1), "turn.started", started)
+            .unwrap();
+        let model = json!({
+            "model": "claude-opus-5-5", "input": 10, "cacheRead": 0, "cacheWrite": 0,
+            "cacheWriteLong": 0, "output": 1, "usd": usd, "estimated": false,
+        });
+        let usage =
+            json!({ "source": "engine", "engine": "codeharness-claude", "models": [model] });
+        harness
+            .record(task, Some(1), "budget.usage", usage)
+            .unwrap();
+    }
+
+    #[test]
+    fn the_usage_of_a_deleted_task_is_counted_as_before_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = harness(dir.path());
+        worked(&harness, dir.path(), "gone-7", 0.25);
+        worked(&harness, dir.path(), "kept-7", 0.5);
+        worked(&harness, dir.path(), "stuck-7", 1.0);
+        let intent = json!({ "from": "a", "to": "b" });
+        harness
+            .record("stuck-7", None, "task.apply_intent", intent)
+            .unwrap();
+        let empty = json!({ "repo": dir.path().join("moved"), "inPlace": false });
+        harness
+            .record("idle-7", None, "task.created", empty)
+            .unwrap();
+        let before = usage(&harness);
+        assert_eq!(before.providers[0].tasks, 3);
+
+        harness.delete_task("gone-7").unwrap();
+        harness.delete_task("gone-7").unwrap();
+        // A deletion refused changes nothing; a task without usage leaves no rollup.
+        assert!(harness.delete_task("stuck-7").is_err());
+        harness.delete_task("idle-7").unwrap();
+
+        assert_eq!(usage(&harness), before);
+        assert!(harness.journal().task_events("gone-7").unwrap().is_empty());
+        assert_eq!(harness.journal().task_events("stuck-7").unwrap().len(), 4);
+        let retained = harness
+            .journal()
+            .kinds_between(i64::MIN, i64::MAX, &[usage_summary::RETAINED])
+            .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].payload["deletedTask"], "gone-7");
+        assert!(!retained[0].payload.to_string().contains("secret"));
     }
 
     #[test]

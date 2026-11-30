@@ -226,7 +226,9 @@ impl Harness {
                     }
                     EngineStep::Usage(usage) => {
                         let output_tokens: u64 = usage.iter().map(|u| u.output).sum();
-                        if let Some(stop) = self.engine_usage(task, task.turn, &usage)? {
+                        if let Some(stop) =
+                            self.engine_usage(task, task.turn, engine.name(), &usage)?
+                        {
                             return Err(stop);
                         }
                         if role == "summary" && output_tokens > 8000 {

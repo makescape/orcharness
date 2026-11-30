@@ -27,8 +27,9 @@ use crate::engine::{Engine, EngineError, EngineStep, ToolResult};
 use crate::usage::TokenUsage;
 use serde_json::{json, Value};
 
-/// What one sub-agent of a `delegate` call used; `None` when its engine reported nothing.
-pub(super) type AgentUsage = (String, Option<Vec<TokenUsage>>);
+/// What one sub-agent of a `delegate` call used: its id, its engine (`launch.engine`, as
+/// in `agent.started`), and its usage, `None` when its engine reported nothing.
+pub(super) type AgentUsage = (String, String, Option<Vec<TokenUsage>>);
 
 impl Harness {
     /// Check admission before sending a result, then watch the same pool while
@@ -89,10 +90,13 @@ impl Harness {
 
     /// The engine's report of the running turn. Returns why the turn stops, when its
     /// budget is now spent.
+    ///
+    /// `engine` is the name of the turn's engine, as in its `turn.started`.
     pub(super) fn engine_usage(
         &self,
         task: &mut Task,
         turn: u32,
+        engine: &str,
         report: &[TokenUsage],
     ) -> Result<Option<HarnessError>, HarnessError> {
         let added = task.spend.report(report);
@@ -100,7 +104,7 @@ impl Harness {
             (&task.id, task.coordinator.as_deref().unwrap_or(&task.id)),
             &mut task.spend,
             turn,
-            json!({ "source": "engine" }),
+            json!({ "source": "engine", "engine": engine }),
             &added,
         )
     }
@@ -127,7 +131,7 @@ impl Harness {
         }
         let receipt = engine.stop_with_usage(reason);
         if !receipt.report.is_empty() {
-            let _ = self.engine_usage(task, turn, &receipt.report)?;
+            let _ = self.engine_usage(task, turn, engine.name(), &receipt.report)?;
         }
         if !receipt.complete {
             self.turn_measured(task, turn, engine.name())?;
@@ -155,8 +159,10 @@ impl Harness {
         usages: &[AgentUsage],
     ) -> Result<Option<HarnessError>, HarnessError> {
         let mut stop = None;
-        for (agent, usage) in usages {
-            let source = json!({ "source": "agent", "toolId": tool_id, "agentId": agent });
+        for (agent, engine, usage) in usages {
+            let source = json!({
+                "source": "agent", "toolId": tool_id, "agentId": agent, "engine": engine,
+            });
             match usage {
                 Some(usage) => stop = self.count(ids, spend, turn, source, usage)?.or(stop),
                 None if !spend.budget().is_empty()
@@ -224,7 +230,16 @@ impl Harness {
         if let (Some(payload), Some(source)) = (payload.as_object_mut(), source.as_object()) {
             payload.extend(source.clone());
         }
-        payload["models"] = json!(usages);
+        // Each model with its cost as counted above: what the usage page reads, the
+        // same figure as the budget's (`docs/agents/budgets-and-places.md`).
+        let mut models = json!(usages);
+        if let Some(models) = models.as_array_mut() {
+            for (model, (usd, estimated)) in models.iter_mut().zip(&added.per_model) {
+                model["usd"] = json!(usd);
+                model["estimated"] = json!(estimated);
+            }
+        }
+        payload["models"] = models;
         let pool_stop = if self.pool_enabled() {
             let delta = json!({
                 "tokens": added.tokens, "usd": added.usd, "knownUsd": added.known_usd,
@@ -247,5 +262,90 @@ impl Harness {
             self.record(ids.0, Some(turn), "budget.exceeded", exceeded.journal())?;
         }
         Ok(Some(HarnessError::Budget(exceeded.describe())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{HarnessConfig, NullSink};
+    use crate::permissions::{Decision, StaticApprover};
+    use std::sync::Arc;
+
+    fn usage(model: &str, input: u64, output: u64) -> TokenUsage {
+        TokenUsage {
+            model: Some(model.into()),
+            input,
+            output,
+            ..TokenUsage::default()
+        }
+    }
+
+    fn usages(harness: &Harness, task: &str) -> Vec<Value> {
+        let events = harness.journal().task_events(task).unwrap();
+        events
+            .into_iter()
+            .filter(|e| e.kind == "budget.usage")
+            .map(|e| e.payload)
+            .collect()
+    }
+
+    /// Each model of `budget.usage` carries its cost, the same as the budget's, and the
+    /// report its engine; a reopened task reads its spending as before.
+    #[test]
+    fn a_usage_report_names_its_engine_and_the_cost_of_each_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = Harness::open(
+            HarnessConfig::new(dir.path().join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut spend = Spend::default();
+        spend.start_turn();
+        let ids = ("u", "u");
+        let source = json!({ "source": "engine", "engine": "codeharness-claude" });
+        let long = [usage("gpt-6.2-sol", 300_000, 0)];
+        harness
+            .count(ids, &mut spend, 1, source.clone(), &long)
+            .unwrap();
+        let mixed = [usage("gpt-6.2-sol", 0, 100_000), usage("local", 10, 0)];
+        harness.count(ids, &mut spend, 1, source, &mixed).unwrap();
+        let agent = vec![usage("claude-opus-5-5", 0, 1_000_000)];
+        let agents = [("d1-1".to_owned(), "codex".to_owned(), Some(agent))];
+        harness
+            .count_agents(ids, &mut spend, 1, "d1", &agents)
+            .unwrap();
+
+        let written = usages(&harness, "u");
+        assert_eq!(written.len(), 3);
+        assert_eq!(written[0]["engine"], "codeharness-claude");
+        // The floor of the long request: 1.5 $, as the budget counted it.
+        let models = &written[1]["models"];
+        assert!((models[0]["usd"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert_eq!(models[0]["estimated"], true);
+        assert_eq!(models[0]["output"], 100_000);
+        assert_eq!(models[1]["usd"], Value::Null);
+        assert_eq!(models[1]["estimated"], false);
+        assert_eq!(
+            (written[2]["source"].as_str(), written[2]["engine"].as_str()),
+            (Some("agent"), Some("codex"))
+        );
+        assert_eq!(written[2]["models"][0]["usd"], 20.0);
+        // The sum of the models is what the task spent.
+        let priced: f64 = written
+            .iter()
+            .flat_map(|payload| payload["models"].as_array().unwrap())
+            .filter_map(|model| model["usd"].as_f64())
+            .sum();
+        assert!((priced - written[2]["usd"].as_f64().unwrap()).abs() < 1e-9);
+
+        // What reads `budget.usage` reads it as before the fields were added.
+        let events = harness.journal().task_events("u").unwrap();
+        let reopened = Spend::journaled(&events);
+        assert_eq!(reopened.tokens(), spend.tokens());
+        assert_eq!(reopened.unpriced(), spend.unpriced());
+        let models: Vec<TokenUsage> = serde_json::from_value(written[1]["models"].clone()).unwrap();
+        assert_eq!(models, mixed);
     }
 }
