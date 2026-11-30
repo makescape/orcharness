@@ -168,12 +168,12 @@ impl TurnHandler<'_> {
         for source in result.sources {
             self.taint(source);
         }
-        for (_, usage) in &mut result.usages {
+        for (_, _, usage) in &mut result.usages {
             if usage.as_ref().is_some_and(Vec::is_empty) {
                 *usage = None;
             }
         }
-        let measured = result.usages.iter().all(|(_, report)| report.is_some());
+        let measured = result.usages.iter().all(|(_, _, report)| report.is_some());
         self.rlm.query_unmeasured |= !measured;
         let ids = (&self.task_id[..], self.coordinator.unwrap_or(&self.task_id));
         match self

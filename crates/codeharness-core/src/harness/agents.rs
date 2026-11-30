@@ -560,10 +560,11 @@ impl Run<'_> {
         }
         // Failed or not, what it used counts.
         if self.meter.is_none() {
-            self.usage
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((id.clone(), usage));
+            self.usage.lock().unwrap_or_else(|p| p.into_inner()).push((
+                id.clone(),
+                launch.engine.clone(),
+                usage,
+            ));
         }
         let mut limited = false;
         let report = match outcome {
@@ -730,7 +731,11 @@ impl Run<'_> {
                     }
                     EngineStep::Usage(report) => {
                         if self.meter.is_some() {
-                            self.record_agent_usage(id, Some(measured.report(&report)))?;
+                            self.record_agent_usage(
+                                id,
+                                &launch.engine,
+                                Some(measured.report(&report)),
+                            )?;
                         } else {
                             *usage = Some(report);
                         }
@@ -781,19 +786,28 @@ impl Run<'_> {
         if self.meter.is_some() {
             if !completed && engine.prompt_accepted() {
                 let receipt = engine.stop_with_usage("delegate stopped");
-                let metering = self.record_agent_usage(id, Some(measured.report(&receipt.report)));
+                let metering = self.record_agent_usage(
+                    id,
+                    &launch.engine,
+                    Some(measured.report(&receipt.report)),
+                );
                 if !receipt.complete {
-                    self.record_agent_usage(id, None)?;
+                    self.record_agent_usage(id, &launch.engine, None)?;
                 }
                 metering?;
             } else if completed && !measured.measured() {
-                self.record_agent_usage(id, None)?;
+                self.record_agent_usage(id, &launch.engine, None)?;
             }
         }
         outcome
     }
 
-    fn record_agent_usage(&self, id: &str, usage: Option<Vec<TokenUsage>>) -> Result<(), Failure> {
+    fn record_agent_usage(
+        &self,
+        id: &str,
+        engine: &str,
+        usage: Option<Vec<TokenUsage>>,
+    ) -> Result<(), Failure> {
         let meter = self.meter.as_ref().expect("delegate has a live meter");
         let mut spend = meter.spend.lock().unwrap_or_else(|p| p.into_inner());
         let stop = self.harness.count_agents(
@@ -801,7 +815,7 @@ impl Run<'_> {
             &mut spend,
             self.turn,
             self.tool_id,
-            &[(id.to_owned(), usage)],
+            &[(id.to_owned(), engine.to_owned(), usage)],
         )?;
         if let Some(stop) = stop {
             meter

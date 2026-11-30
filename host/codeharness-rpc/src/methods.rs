@@ -91,6 +91,8 @@ pub const METHODS: &[Method] = &[
     reads("harness_status"),
     reads("harness_kernels"),
     reads("harness_activity"),
+    // Tokens and cost over time, per provider and model (usage page, 30/11/2026).
+    reads("harness_usage_summary"),
     reads("harness_opencode_questions"),
     // An answer resumes OpenCode's turn; a save writes its settings (10/11/2026).
     works("harness_opencode_question_reply"),

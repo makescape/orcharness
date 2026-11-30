@@ -10,7 +10,7 @@
 //! - [`envelope`]: `Request`, `Response` and the event frame
 //! - [`methods`]: each method, whether it starts work, its legacy alias
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
-//!   [`providers`], [`models`], [`activity`], [`opencode`], [`modules`]
+//!   [`providers`], [`models`], [`activity`], [`usage`], [`opencode`], [`modules`]
 
 pub mod accounts;
 pub mod activity;
@@ -30,6 +30,7 @@ pub mod session;
 pub mod systems;
 #[cfg(test)]
 mod typescript;
+pub mod usage;
 
 pub use envelope::{Event, Request, Response};
 pub use methods::{Legacy, Method, METHODS, STARTS_WORK};

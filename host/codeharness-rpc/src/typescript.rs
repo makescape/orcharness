@@ -14,7 +14,8 @@ use ts_rs::{Config, TS};
 use crate::methods::{SERVER_SHUTDOWN, SERVER_VERSION, SUBSCRIBE};
 use crate::{
     accounts, activity, budget, changes, envelope, files, models, modules, opencode,
-    orchestration_review, programs, providers, reset, session, systems, METHODS, PROTOCOL_VERSION,
+    orchestration_review, programs, providers, reset, session, systems, usage, METHODS,
+    PROTOCOL_VERSION,
 };
 
 /// Set to write the file instead of comparing it.
@@ -145,6 +146,11 @@ fn contract() -> String {
     section(&mut out, "activity");
     declare::<activity::DayActivity>(&cfg, &mut out);
     declare::<activity::ProviderActivity>(&cfg, &mut out);
+
+    section(&mut out, "usage");
+    declare::<usage::UsageSummaryCall>(&cfg, &mut out);
+    declare::<usage::UsageBucket>(&cfg, &mut out);
+    declare::<usage::UsageSummary>(&cfg, &mut out);
 
     section(&mut out, "models");
     declare::<models::CatalogModel>(&cfg, &mut out);

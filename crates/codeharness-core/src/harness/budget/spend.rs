@@ -85,6 +85,9 @@ pub struct Added {
     pub estimated: bool,
     /// Models seen for the first time without a price ("?" for a model not named).
     pub unpriced: Vec<String>,
+    /// The cost of each usage of the report, in its order, as counted above (its
+    /// prompt floor included): `None` without a price, and whether it is estimated.
+    pub per_model: Vec<(Option<f64>, bool)>,
 }
 
 /// The spending of a task, over all its turns.
@@ -189,6 +192,7 @@ impl Spend {
             known_usd: 0.0,
             estimated: false,
             unpriced: Vec::new(),
+            per_model: Vec::new(),
         };
         for usage in usages {
             added.tokens += usage.total();
@@ -204,6 +208,10 @@ impl Spend {
             let cost = Prices::table()
                 .cost(usage, floor)
                 .filter(|cost| (self.usd + cost.usd).is_finite());
+            added.per_model.push(
+                cost.as_ref()
+                    .map_or((None, false), |c| (Some(c.usd), c.estimated)),
+            );
             match cost {
                 Some(cost) => {
                     self.usd += cost.usd;
@@ -512,6 +520,34 @@ mod tests {
         assert_eq!(event.payload["estimated"], true);
         assert_eq!(event.payload["added"]["estimated"], false);
         assert!(Spend::journaled(&[event]).estimated());
+    }
+
+    #[test]
+    fn each_model_carries_its_cost_as_counted_its_floor_included() {
+        let mut spend = Spend::new(Budget::default());
+        spend.start_turn();
+        let report = spend.report(&[usage(Some("gpt-6.2-sol"), 300_000, 0)]);
+        spend.add(&report);
+        // The output after a long request keeps its tier: 1.5 $, not 1 $.
+        let added = spend.add(&[
+            usage(Some("gpt-6.2-sol"), 0, 100_000),
+            usage(Some("claude-opus-5-5"), 0, 1_000_000),
+            usage(Some("local"), 10, 0),
+        ]);
+        assert_eq!(added.per_model.len(), 3);
+        let (usd, estimated) = added.per_model[0];
+        assert!((usd.unwrap() - 1.5).abs() < 1e-9, "{added:?}");
+        assert!(estimated);
+        assert_eq!(added.per_model[1], (Some(20.0), false));
+        assert_eq!(added.per_model[2], (None, false));
+        assert_eq!(
+            added.known_usd,
+            added
+                .per_model
+                .iter()
+                .filter_map(|(usd, _)| *usd)
+                .sum::<f64>()
+        );
     }
 
     #[test]

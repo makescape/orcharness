@@ -1,4 +1,5 @@
-//! What a window reads: status, folders, journal, transcript, changes, models, activity.
+//! What a window reads: status, folders, journal, transcript, changes, models, activity,
+//! usage.
 
 use crate::engines::EngineChoice;
 use crate::hub::TaskState;
@@ -7,6 +8,9 @@ use crate::{activity, api, changes, engines, explorer, files, hub, HarnessHost};
 use codeharness_core::engine::ModelInfo;
 use codeharness_core::flags::Flag;
 use codeharness_core::harness::placement as workspace;
+use codeharness_core::harness::usage_summary;
+use codeharness_rpc::usage::{CostSplit, UsageBucket, UsageProvider, UsageSummary};
+use codeharness_store::journal::UsageQuery;
 use codeharness_store::transcript;
 use codeharness_store::transcript::Entry;
 use std::path::Path;
@@ -20,6 +24,56 @@ const REVIEW_PROTOCOL: u32 = if cfg!(feature = "orchestration") {
 } else {
     0
 };
+
+/// The longest period `harness_usage_summary` reads.
+const USAGE_MAX_DAYS: i64 = 100;
+
+/// A period of quarter hours, not empty, of [`USAGE_MAX_DAYS`] at most.
+fn usage_range(since_ms: i64, until_ms: i64) -> Result<(), String> {
+    if until_ms <= since_ms {
+        return Err("période d'usage vide : untilMs doit suivre sinceMs".into());
+    }
+    let slot = usage_summary::SLOT_MS;
+    if since_ms.rem_euclid(slot) != 0 || until_ms.rem_euclid(slot) != 0 {
+        return Err(
+            "période d'usage invalide : ses bornes tombent sur un quart d'heure UTC".into(),
+        );
+    }
+    // Checked: bounds far apart overflow and would wrap into a short period.
+    let length = until_ms.checked_sub(since_ms);
+    if length.is_none_or(|length| length > USAGE_MAX_DAYS * 86_400_000) {
+        return Err(format!(
+            "période d'usage trop longue : {USAGE_MAX_DAYS} jours au plus"
+        ));
+    }
+    Ok(())
+}
+
+fn bucket(bucket: usage_summary::ProviderBucket) -> UsageBucket {
+    let counts = bucket.counts;
+    UsageBucket {
+        slot_start_ms: bucket.slot_start_ms,
+        provider: bucket.provider,
+        model: bucket.model,
+        input: counts.input,
+        cache_read: counts.cache_read,
+        cache_write: counts.cache_write,
+        cache_write_long: counts.cache_write_long,
+        output: counts.output,
+        cost_usd: counts.cost_usd,
+        cost_split: match counts.cost_split {
+            usage_summary::CostSplit::Exact => CostSplit::Exact,
+            usage_summary::CostSplit::Proportional => CostSplit::Proportional,
+        },
+        reports: counts.reports,
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
 
 impl HarnessHost {
     pub fn status(&self) -> api::StatusView {
@@ -177,6 +231,60 @@ impl HarnessHost {
             .kinds_since(since_ms, &activity::kinds())
             .map_err(|e| e.to_string())?;
         Ok(activity::summarize(&events, utc_offset_minutes))
+    }
+
+    /// Tokens and cost of `[since_ms, until_ms)` per quarter hour, provider and model,
+    /// deleted tasks included (`usage_summary`).
+    pub fn usage_summary(&self, since_ms: i64, until_ms: i64) -> Result<UsageSummary, String> {
+        usage_range(since_ms, until_ms)?;
+        let journal = self.ready_ref()?.harness.journal();
+        // The turns, sub-agents and engines' usage: what says the engine of a report.
+        let mut kinds = activity::kinds();
+        kinds.extend(usage_summary::STARTS);
+        kinds.sort_unstable();
+        kinds.dedup();
+        let starts: Vec<&str> = kinds
+            .iter()
+            .copied()
+            .filter(|kind| *kind != usage_summary::USAGE)
+            .collect();
+        // One snapshot: a task deleted meanwhile is counted live or retained, never both
+        // nor without its engine. Turns and sub-agents started out of the period are read
+        // for the few tasks that need them; `usage.retained`, one per deleted task,
+        // whenever it was deleted: its slots are filtered by period.
+        let query = UsageQuery {
+            since_ms,
+            until_ms,
+            kinds: &kinds,
+            starts: &starts,
+            retained: usage_summary::RETAINED,
+        };
+        let read = journal
+            .usage_read(&query, |period| {
+                usage_summary::unresolved_tasks(period, since_ms, until_ms)
+            })
+            .map_err(|e| e.to_string())?;
+        let mut events = read.period;
+        events.extend(read.earlier);
+        events.extend(read.retained);
+        let summary = usage_summary::summarize(&events, since_ms, until_ms, |engine| {
+            activity::provider_of(engine).map(str::to_owned)
+        });
+        Ok(UsageSummary {
+            since_ms,
+            until_ms,
+            read_at_ms: now_ms(),
+            prices_as_of: codeharness_core::harness::PRICES_AS_OF.to_owned(),
+            buckets: summary.buckets.into_iter().map(bucket).collect(),
+            providers: summary
+                .providers
+                .into_iter()
+                .map(|p| UsageProvider {
+                    provider: p.provider,
+                    tasks: p.tasks,
+                })
+                .collect(),
+        })
     }
 
     pub fn changes(&self, task_id: &str) -> Result<changes::Changes, String> {
