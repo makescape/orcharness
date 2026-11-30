@@ -27,7 +27,7 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
     };
     use codeharness::sandbox::testing;
     let data = tempfile::Builder::new()
-        .prefix(testing::SANDBOX_TEST_PREFIX)
+        .prefix(&testing::sandbox_test_prefix())
         .tempdir_in(testing::sandbox_temp_root())
         .unwrap();
     let worktree = data.path().join("worktrees").join("t");

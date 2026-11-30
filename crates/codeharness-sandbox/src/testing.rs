@@ -66,28 +66,36 @@ pub fn seatbelt_or_skip() -> bool {
 /// Git cannot run in an AppContainer under `C:\Users` (it cannot `stat` it), so on Windows
 /// such tests stay outside the profile, as the data directory does (`docs/agents/windows.md`),
 /// but in this single folder rather than scattered at the root of the drive. Each test takes
-/// a folder of its own beneath it (a `TempDir` with the prefix [`SANDBOX_TEST_PREFIX`]), removed
-/// when the test ends; one older than an hour was left by an interrupted run and is removed
-/// here.
+/// a folder of its own beneath it (a `TempDir` named with [`sandbox_test_prefix`]), removed
+/// when the test ends. That removal often fails on Windows (a kernel still holds its files
+/// as the test returns), so every folder whose test process has ended is removed here, by
+/// the next test that asks for the root: never one of a test still running.
 pub fn sandbox_temp_root() -> std::path::PathBuf {
     #[cfg(windows)]
     {
         let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         let root = std::path::PathBuf::from(format!(r"{drive}\codeharness-tmp"));
         std::fs::create_dir_all(&root).expect("dossier des tests sandboxés");
-        let stale = std::time::Duration::from_secs(3600);
         for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|at| at.elapsed().ok())
-                .is_some_and(|age| age > stale);
-            let ours = entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(SANDBOX_TEST_PREFIX);
-            if old && ours {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix(SANDBOX_TEST_PREFIX) else {
+                continue;
+            };
+            // `<pid>-<random>`; a folder without a pid (written before the pid was in its
+            // name) is ended once it is an hour old.
+            let ended = match rest
+                .split_once('-')
+                .and_then(|(pid, _)| pid.parse::<u32>().ok())
+            {
+                Some(pid) => !alive(pid),
+                None => entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(3600)),
+            };
+            if ended {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
@@ -97,8 +105,37 @@ pub fn sandbox_temp_root() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
-/// The prefix of a test's own folder under [`sandbox_temp_root`].
+/// The start of every test folder's name under [`sandbox_temp_root`].
 pub const SANDBOX_TEST_PREFIX: &str = "codeharness-test-";
+
+/// The prefix of this test process's folders: [`SANDBOX_TEST_PREFIX`], then its pid, which
+/// [`sandbox_temp_root`] reads to know whether the folder is still in use.
+pub fn sandbox_test_prefix() -> String {
+    format!("{SANDBOX_TEST_PREFIX}{}-", std::process::id())
+}
+
+/// Whether process `pid` is still running (Windows). One that cannot be opened for another
+/// reason than not existing counts as running: its folder is kept.
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    /// `STILL_ACTIVE`: the exit code of a process that has not exited.
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: a handle opened here, read once and closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0u32;
+        let read = GetExitCodeProcess(process, &mut code);
+        CloseHandle(process);
+        read == 0 || code == STILL_ACTIVE
+    }
+}
 
 /// The package managers an engine is installed with by the installer tests of
 /// the engine crates (DEV-ESC-97), ignored by default: they need the network.

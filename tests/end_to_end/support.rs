@@ -26,7 +26,7 @@ pub(crate) fn python() -> Option<PathBuf> {
 pub(crate) fn tempdir() -> tempfile::TempDir {
     use codeharness::sandbox::testing;
     tempfile::Builder::new()
-        .prefix(testing::SANDBOX_TEST_PREFIX)
+        .prefix(&testing::sandbox_test_prefix())
         .tempdir_in(testing::sandbox_temp_root())
         .unwrap()
 }

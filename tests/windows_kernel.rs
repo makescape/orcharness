@@ -50,7 +50,7 @@ struct Fixture {
 
 fn fixture(python: PathBuf) -> Fixture {
     let data = tempfile::Builder::new()
-        .prefix(testing::SANDBOX_TEST_PREFIX)
+        .prefix(&testing::sandbox_test_prefix())
         .tempdir_in(testing::sandbox_temp_root())
         .unwrap();
     let base = data.path().to_path_buf();
@@ -306,7 +306,7 @@ fn write_file_reaches_a_subfolder_and_a_protected_one_asks_a_human() {
     git(repo, &["commit", "-q", "-m", "init"]);
 
     let data = tempfile::Builder::new()
-        .prefix(testing::SANDBOX_TEST_PREFIX)
+        .prefix(&testing::sandbox_test_prefix())
         .tempdir_in(testing::sandbox_temp_root())
         .unwrap();
     let refused = || Decision::Deny {
