@@ -4,7 +4,8 @@
 //
 //   bun scripts-release.ts --key <ed25519.pem> [--out <dir>] [--min-codescape 0.1.0]
 //                          [--previous <codeharness-catalog.json> | --no-previous]
-//                          [--previous-public-key <hex>] <package.tar.gz>...
+//                          [--previous-public-key <hex>] [--catalog-name <file name>]
+//                          [--carry <signed catalog> --carry-public-key <hex>] <package.tar.gz>...
 //
 // Each archive is a package built by `bun scripts-package.ts --archive` from the commit of tag
 // `v<version>`; it is copied as `codeharness-<target>.tar.gz`. The catalog keeps the previous
@@ -12,6 +13,11 @@
 // and adds one entry per archive. It is the exact UTF-8 JSON string signed in Ed25519, written
 // with its signature as `codeharness-catalog.json`. Nothing is published: the script prints the
 // `gh release` commands to run once the assets are checked.
+//
+// A key rotation (30/11/2026: a key generated on Windows, the former one on the MacBook): the
+// new catalog goes under `--catalog-name codeharness-catalog-next.json`, and `--carry` copies the
+// former `codeharness-catalog.json` unchanged (its signature checked against `--carry-public-key`),
+// so that an app that trusts only the former key sees the same feed until it trusts both.
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -33,7 +39,16 @@ const option = (name: string) => {
   if (!value || value.startsWith('--')) throw new Error(`${name} attend une valeur`)
   return value
 }
-const valued = new Set(['--key', '--out', '--min-codescape', '--previous', '--previous-public-key'])
+const valued = new Set([
+  '--key',
+  '--out',
+  '--min-codescape',
+  '--previous',
+  '--previous-public-key',
+  '--catalog-name',
+  '--carry',
+  '--carry-public-key',
+])
 const archives = args.filter((arg, at) => !arg.startsWith('--') && !valued.has(args[at - 1] ?? ''))
 
 function run(cmd: string[], cwd = root): string {
@@ -125,13 +140,29 @@ if (!flag('--no-previous')) {
   previous = old.releases.slice(0, KEPT)
 }
 
+const catalogName = option('--catalog-name') ?? 'codeharness-catalog.json'
+if (!/^codeharness-catalog[a-z0-9-]*\.json$/.test(catalogName)) throw new Error(`nom de catalogue refusé : ${catalogName}`)
 const catalog = JSON.stringify({ schema: 1, releases: [...entries, ...previous] })
 if (Buffer.byteLength(catalog) > CATALOG_LIMIT) throw new Error('catalogue trop grand')
 const signature = sign(null, Buffer.from(catalog), privateKey)
 if (!verify(null, Buffer.from(catalog), ownPublic, signature)) throw new Error('signature non vérifiable')
-writeFileSync(join(out, 'codeharness-catalog.json'), `${JSON.stringify({ catalog, signature: signature.toString('hex') })}\n`)
+writeFileSync(join(out, catalogName), `${JSON.stringify({ catalog, signature: signature.toString('hex') })}\n`)
 
-const assets = [...entries.map(entry => basename(entry.url)), 'codeharness-catalog.json']
+const extra: string[] = []
+if (option('--carry')) {
+  if (catalogName === 'codeharness-catalog.json') throw new Error('--carry demande un autre --catalog-name')
+  const carried = readFileSync(option('--carry')!, 'utf8')
+  const envelope = JSON.parse(carried) as { catalog: string; signature: string }
+  const key = publicFromHex(option('--carry-public-key') ?? '')
+  if (!verify(null, Buffer.from(envelope.catalog), key, Buffer.from(envelope.signature, 'hex'))) {
+    throw new Error('--carry : signature invalide pour --carry-public-key')
+  }
+  // The bytes as published: an app that trusts only the former key reads the same feed.
+  writeFileSync(join(out, 'codeharness-catalog.json'), carried)
+  extra.push('codeharness-catalog.json')
+}
+
+const assets = [...entries.map(entry => basename(entry.url)), catalogName, ...extra]
 console.error(`[release] ${tag} (${build}), clé publique ${rawPublic(ownPublic)}`)
 for (const entry of entries) console.error(`[release] ${entry.target} : ${entry.size} octets, sha256 ${entry.sha256}`)
 console.error(`[release] ${previous.length} entrée(s) précédente(s) gardée(s) ; fichiers dans ${out}`)
@@ -140,4 +171,4 @@ console.log([
   `gh release download ${tag} --repo ${REPOSITORY} --dir <vérif> && comparer les sha256`,
   `gh release edit ${tag} --repo ${REPOSITORY} --draft=false --latest`,
 ].join('\n'))
-if (!existsSync(join(out, 'codeharness-catalog.json'))) process.exit(1)
+if (!existsSync(join(out, catalogName))) process.exit(1)

@@ -156,3 +156,24 @@ keep their name `codeharness.tar.gz`.
 Tried on 30/11/2026 with a throwaway key: the published catalog's signature checked against the production key, the
 Windows 0.2.3 entry added before the macOS 0.2.2 and 0.2.1 ones, and inser's reader (`src-tauri/src/harness/package.rs`
 in inser) refusing the throwaway key, then, given it, reading the entry, extracting the archive and checking each file.
+
+### Key rotation (30/11/2026)
+
+The former release key lives on the MacBook only. A new Ed25519 key was generated on the Windows PC
+(`%USERPROFILE%\.codeharness-release\signing-key.pem`, readable by the user alone; public key
+`387bcd0b3cbf0c15d24f96c74dfb3813a14caeadf98558618677c68798c3a6ab`). Back it up outside the PC: a lost key cannot
+sign a catalog the clients accept. Codescape builds trust only the former key (`0af18e57…`, in
+`CODESCAPE_UPDATE_PUBLIC_KEY` at build time), so v0.2.3 was published with:
+
+```sh
+bun scripts-release.ts --key "$USERPROFILE/.codeharness-release/signing-key.pem"   --previous <v0.2.2 codeharness-catalog.json> --previous-public-key 0af18e57…   --catalog-name codeharness-catalog-next.json   --carry <v0.2.2 codeharness-catalog.json> --carry-public-key 0af18e57…   dist/packages/codeharness-0.2.3+8d3e33e-x86_64-pc-windows-msvc.tar.gz
+```
+
+`codeharness-catalog-next.json` (new key) lists Windows 0.2.3 and the macOS 0.2.2 and 0.2.1 entries;
+`codeharness-catalog.json` is the v0.2.2 catalog byte for byte, so Codescape reads the same feed as before. inser trusts
+both keys and reads `-next` first. To finish the rotation: build Codescape with both keys
+(`CODESCAPE_UPDATE_PUBLIC_KEY=387bcd0b…,0af18e57…`), ship it, then sign `codeharness-catalog.json` itself with the new
+key (`--previous-public-key 387bcd0b…` from then on) and stop publishing `-next`. Until then a macOS release signed on
+the MacBook must also be added to `-next` from this PC.
+Published on 30/11/2026: [v0.2.3](https://github.com/makescape/codeharness-releases/releases/tag/v0.2.3), draft
+assets compared with the local files before it became latest, and both catalogs read back anonymously.
