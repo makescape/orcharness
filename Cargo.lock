@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-api",
  "codeharness-bench",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-api"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-core",
  "codeharness-platform",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-bench"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-core",
  "codeharness-engine-codex",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aho-corasick",
  "codeharness-git",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-engine-acp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-core",
  "codeharness-kernel",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-engine-claude"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-core",
  "codeharness-kernel",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-engine-codex"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-core",
  "codeharness-kernel",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-git"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-platform",
  "libc",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-host"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64",
  "chrono",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-kernel"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-platform",
  "codeharness-protocol",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-mcp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "libc",
  "rcgen",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-platform"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "dunce",
  "libc",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-protocol"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-rpc"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-sandbox"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-platform",
  "landlock",
@@ -466,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-search"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-git",
  "codeharness-platform",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "codeharness-store"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "codeharness-platform",
  "rusqlite",
