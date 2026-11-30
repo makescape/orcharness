@@ -16,8 +16,9 @@ to the project's `origin`, then a draft pull request or the address to open one.
   A given name is validated, never rewritten: `[A-Za-z0-9._-]`, at most 64, no `..`, no leading `.`/`-`, no
   trailing `.`/`.lock`. The message is `message`, else the first line of `title` (72 characters at most), else
   `Changements de la tâche codeharness <task>`.
-- The commit: `git commit-tree -p <base> -m <message> <tree of the latest checkpoint>`. Author, committer and
-  signing come from the user's Git configuration (system file included, for identity and credential helpers).
+- The commit: `git commit-tree -p <base> -m <message> <tree of the latest checkpoint>`. Author and committer come
+  from the user's Git configuration (system file included, for identity and credential helpers). It is not signed:
+  `commit-tree` signs only with `-S` and ignores `commit.gpgSign` (measured with git 2.55 on 30/11/2026).
 - Branch: `update-ref <ref> <commit> ""`, which only creates. Push: `git push --porcelain --no-verify
   --no-follow-tags --no-signed --recurse-submodules=no origin <ref>:<ref>`, never forced, no tags.
 - Pull request, only after a successful push. GitHub with `gh` on the login PATH and `gh auth status --hostname
@@ -37,6 +38,14 @@ to the project's `origin`, then a draft pull request or the address to open one.
 - Invalid branch name; `codeharness/<slug>` already a local branch, or present on `origin` (`ls-remote`).
 - No `origin`; `origin` unreachable; commit, branch or push failure. A failed push removes the local branch it
   just created (only if it still points at the new commit) and the refusal says so: a retry starts clean.
+- The repository's own configuration (`.git/config`, `config.worktree`, and the files they include) names a program
+  git would start on the network (`PROGRAM_KEYS` of `codeharness-git`: `core.sshCommand`, `core.gitProxy`,
+  `core.alternateRefsCommand`, a `credential.*helper`, `remote.*.receivepack`, `uploadpack` or `vcs`, a
+  `protocol.*allow`). Checked before anything is written, then again before `ls-remote` and `push`. A task working
+  in place on a folder around the project can write that file, and the program would run outside the sandbox
+  (escape found on 30/11/2026: each of these ran a program of the test's choice, `insteadOf` included to reach ssh).
+  The system and global files are the user's and keep their say. A user who set one of these for this repository
+  moves it to the global file, or publishes with their own git.
 
 ## What never leaves the machine (`publish/guard.rs`, 13/11/2026)
 
@@ -80,6 +89,10 @@ without override first.
 - Never touched: the working copy, the index, HEAD, the current branch, existing branches and tags. Checkpoint
   commits (`refs/codeharness/checkpoints/<task>`) are never pushed. Hooks never run (`core.hooksPath` names no
   folder: `/dev/null`, `//./NUL` on Windows).
+- An `origin` on this machine (a path or `file://`, after `insteadOf`) is reached with codeharness's own
+  `--receive-pack` and `--upload-pack` (`hardened_remote`): git runs them in that repository, which a task can make
+  and name `origin`. Its hooks, fsmonitor, automatic gc and alternates command do not run, and a push to the branch
+  it has checked out is refused rather than written through its working copy and filters.
 - Git runs in the project (never from a worktree), with the filter overrides of `codeharness-git` and
   `--end-of-options` before user-influenced refs; object ids are checked hexadecimal before use.
 
@@ -103,7 +116,9 @@ it the command and its session are killed. Git's messages are passed on with the
 
 - No RPC/UI yet (phase 2). The host function reads the flag as loaded when the host started.
 - `gh` only for github.com; GitHub Enterprise and self-hosted GitLab get no address.
-- Signing: a GPG/SSH signer that needs a passphrase has no terminal; the commit fails within the deadline.
+- The repository's configuration is read before each network command, not held: a writer between that read and
+  git's own leaves a window of milliseconds. A server reached over the network runs what its owner chose, as for
+  the user's own `git push`.
 - On Windows the deadline kills `git` only, not an `ssh` it started (a reader thread may then wait on its pipe
   until it ends). Hook and `gh` tests are Unix-only.
 - A value is known only from a secret file the bounded walk finds (or the open task's registry): a secret in a file

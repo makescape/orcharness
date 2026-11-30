@@ -123,7 +123,7 @@ pub(crate) fn command_checkout(repo: &Path) -> Result<Command, GitError> {
 /// Where git looks for hooks: a place no file can be. On Windows `/dev/null` is a
 /// folder of the drive for git, and one of the work tree for git-lfs, which
 /// writes its hooks there: the device itself instead.
-const NO_HOOKS: &str = match cfg!(windows) {
+pub(crate) const NO_HOOKS: &str = match cfg!(windows) {
     true => "core.hooksPath=//./NUL",
     false => "core.hooksPath=/dev/null",
 };

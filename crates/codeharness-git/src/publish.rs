@@ -42,6 +42,14 @@ pub enum PublishError {
     Push(String),
     #[error("{0} n’a pas répondu en {1} s")]
     Timeout(String, u64),
+    #[error(
+        "publication refusée : la configuration du dépôt nomme un programme que git lancerait \
+         ({}). Une tâche travaillant dans un dossier autour du projet peut l’avoir écrit : \
+         vérifie .git/config, déplace ce réglage dans ta configuration globale s’il est le tien, \
+         ou publie avec ton propre git",
+        .0.join(", ")
+    )]
+    RepositoryPrograms(Vec<String>),
 }
 
 /// A branch name given by the user: refused rather than rewritten, so the
@@ -106,6 +114,110 @@ fn object_id(id: &str) -> Result<&str, GitError> {
 /// filter, which `GIT_CONFIG_NOSYSTEM` keeps out elsewhere.
 fn plumbing(repo: &Path) -> Result<Command, GitError> {
     command_whole(repo)
+}
+
+/// Keys that name a program git would start for `ls-remote` or `push`, or that
+/// lead it to one: ssh and its proxy, a credential helper, the command run in
+/// place of `git-receive-pack` or `git-upload-pack` on this machine, a remote
+/// helper, the transports allowed (`ext::` runs a command), and the command
+/// listing an alternate's refs. An address rewritten by `insteadOf` is not among
+/// them: it leads nowhere `remote.origin.url` itself could not, and a remote on
+/// this machine is reached hardened ([`on_this_machine`]).
+const PROGRAM_KEYS: &str = r"^(core\.(sshcommand|gitproxy|alternaterefscommand)|credential\..*helper|remote\..*\.(receivepack|uploadpack|vcs)|protocol\..*allow)$";
+
+/// Whether git reaches `url` on this machine, by running `git-receive-pack` or
+/// `git-upload-pack` itself in that repository: a path or `file://`, as git
+/// tells them from an scp-like `host:path` (a `/` before the first `:`, or a
+/// drive letter on Windows).
+fn on_this_machine(url: &str) -> bool {
+    // `<helper>::<address>`: a remote helper, as git reads it first.
+    if url
+        .split_once("::")
+        .is_some_and(|(helper, _)| !helper.contains('/'))
+    {
+        return false;
+    }
+    if let Some((scheme, _)) = url.split_once("://") {
+        return scheme.eq_ignore_ascii_case("file");
+    }
+    let drive = url.len() >= 2
+        && url.as_bytes()[0].is_ascii_alphabetic()
+        && url.as_bytes()[1] == b':'
+        && cfg!(windows);
+    match url.find(':') {
+        None => true,
+        Some(colon) => drive || url[..colon].contains('/'),
+    }
+}
+
+/// The command git runs in a repository on this machine to take a push, or to
+/// list its refs: that repository is the remote's, and a task working in place
+/// can make one and name it `origin`. Its hooks, fsmonitor, background
+/// maintenance and alternates command never run, and the branch it has checked
+/// out is never written through its working copy (`updateInstead` would run its
+/// filters). Quoted for the shell git runs it with.
+fn hardened_remote(program: &str) -> String {
+    let no_hooks = crate::command::NO_HOOKS;
+    format!(
+        "git -c {no_hooks} -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false \
+         -c receive.autogc=false -c receive.denyCurrentBranch=refuse \
+         -c core.alternateRefsCommand= {program}"
+    )
+}
+
+/// `--receive-pack` or `--upload-pack` with [`hardened_remote`] when `origin`, as
+/// the command would reach it, is on this machine; nothing otherwise.
+fn remote_program(repo: &Path, push: bool) -> Result<Vec<String>, PublishError> {
+    let args: &[&str] = match push {
+        true => &["remote", "get-url", "--push", "--end-of-options", "origin"],
+        false => &["remote", "get-url", "--end-of-options", "origin"],
+    };
+    let url = checked(args, local(repo, args)?)?;
+    if !on_this_machine(&url) {
+        return Ok(Vec::new());
+    }
+    Ok(vec![match push {
+        true => format!("--receive-pack={}", hardened_remote("receive-pack")),
+        false => format!("--upload-pack={}", hardened_remote("upload-pack")),
+    }])
+}
+
+/// The keys the repository's own files set (`local`, `worktree`, and what they
+/// include), from the `git config -z --show-scope` records git matched with
+/// [`PROGRAM_KEYS`], once each in order. The system and global files are the user's: a
+/// task cannot write them.
+fn repository_programs_in(listed: &[u8]) -> Vec<String> {
+    let mut fields = listed.split(|b| *b == 0);
+    let mut keys: Vec<String> = Vec::new();
+    while let (Some(scope), Some(record)) = (fields.next(), fields.next()) {
+        if !matches!(scope, b"local" | b"worktree") {
+            continue;
+        }
+        let key = record.split(|b| *b == b'\n').next().unwrap_or_default();
+        let key = String::from_utf8_lossy(key).into_owned();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Refused when the repository's configuration names a program git would start
+/// on the network: a task working in place on a folder around the project can
+/// write that file, and the command would run it outside the sandbox. Read again
+/// before each network command, the file may change in between.
+fn without_repository_programs(repo: &Path) -> Result<(), PublishError> {
+    let args = ["config", "-z", "--show-scope", "--get-regexp", PROGRAM_KEYS];
+    let output = local(repo, &args)?;
+    // 1: no such key.
+    if output.status.code() != Some(1) {
+        checked(&args, output.clone())?;
+    }
+    let keys = repository_programs_in(&output.stdout);
+    match keys.is_empty() {
+        true => Ok(()),
+        false => Err(PublishError::RepositoryPrograms(keys)),
+    }
 }
 
 fn local(repo: &Path, args: &[&str]) -> Result<Output, GitError> {
@@ -421,7 +533,10 @@ pub fn remove_branch(repo: &Path, reference: &str, commit: &str) -> Result<(), G
 }
 
 /// The URL `origin` fetches from, `insteadOf` applied; `NoOrigin` when the project has none.
+/// Refused, before anything is written, when the repository names a program the
+/// publication would run ([`without_repository_programs`]).
 pub fn origin_url(repo: &Path) -> Result<String, PublishError> {
+    without_repository_programs(repo)?;
     let args = ["config", "--get", "remote.origin.url"];
     let output = local(repo, &args)?;
     if output.status.code() == Some(1) {
@@ -438,14 +553,12 @@ pub fn remote_branch_exists(
     reference: &str,
     timeout: Duration,
 ) -> Result<bool, PublishError> {
+    without_repository_programs(repo)?;
     let mut command = plumbing(repo)?;
-    command.args([
-        "ls-remote",
-        "--refs",
-        "--end-of-options",
-        "origin",
-        reference,
-    ]);
+    command
+        .args(["ls-remote", "--refs"])
+        .args(remote_program(repo, false)?)
+        .args(["--end-of-options", "origin", reference]);
     let output = output_within(command, "git ls-remote origin", timeout)?;
     if !output.status.success() {
         return Err(PublishError::Remote(git_message(&output)));
@@ -459,19 +572,20 @@ pub fn remote_branch_exists(
 /// Pushes `reference` alone to the same name on `origin`: never forced, no
 /// tag, no submodule, no hook, no signed push.
 pub fn push_branch(repo: &Path, reference: &str, timeout: Duration) -> Result<(), PublishError> {
+    without_repository_programs(repo)?;
     let refspec = format!("{reference}:{reference}");
     let mut command = plumbing(repo)?;
-    command.args([
-        "push",
-        "--porcelain",
-        "--no-verify",
-        "--no-follow-tags",
-        "--no-signed",
-        "--recurse-submodules=no",
-        "--end-of-options",
-        "origin",
-        refspec.as_str(),
-    ]);
+    command
+        .args([
+            "push",
+            "--porcelain",
+            "--no-verify",
+            "--no-follow-tags",
+            "--no-signed",
+            "--recurse-submodules=no",
+        ])
+        .args(remote_program(repo, true)?)
+        .args(["--end-of-options", "origin", refspec.as_str()]);
     let output = output_within(command, "git push origin", timeout)?;
     // `--porcelain` marks a rejected ref with `!`.
     let rejected = String::from_utf8_lossy(&output.stdout)
@@ -697,6 +811,164 @@ mod tests {
         assert_eq!(display_url("git@github.com:o/r.git"), "github.com:o/r.git");
         assert_eq!(display_url("/srv/git/r.git"), "/srv/git/r.git");
         assert_eq!(display_url("C:/repos/r.git"), "C:/repos/r.git");
+    }
+
+    /// A project whose `origin` is a bare repository beside it, and a commit to publish.
+    fn published_project(dir: &Path) -> (std::path::PathBuf, String) {
+        let repo = crate::tests::init_repo(dir);
+        let origin = dir.join("origin.git");
+        let git = |args: &[&str]| crate::command::git_direct(&repo, args, &[]).unwrap();
+        git(&["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        (repo, commit)
+    }
+
+    /// A task working in place on a folder around the project can write its
+    /// configuration: what it names there must not run when the user publishes.
+    #[test]
+    fn a_program_the_repository_names_never_runs_at_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, commit) = published_project(dir.path());
+        let ran = dir.path().join("ran");
+        // Whatever git appends to it, the program leaves `ran`.
+        let spy = format!(
+            "sh -c 'echo ran > \"{}\"' spy",
+            ran.to_string_lossy().replace('\\', "/")
+        );
+        let config = |args: &[&str]| crate::command::git_direct(&repo, args, &[]).unwrap();
+        let timeout = Duration::from_secs(60);
+        let reference = branch_ref("x");
+        create_branch(&repo, &reference, &commit).unwrap();
+        let included = dir.path().join("task.config");
+        let included = included.to_string_lossy().replace('\\', "/");
+        let settings: [&[(&str, &str)]; 4] = [
+            // Run in place of `git-receive-pack` for an `origin` on this machine.
+            &[("remote.origin.receivepack", &spy)],
+            &[("remote.origin.uploadpack", &spy)],
+            // An address rewritten to ssh, which runs the repository's ssh.
+            &[
+                ("url.ssh://git@h.invalid/.insteadOf", "/"),
+                ("core.sshCommand", &spy),
+            ],
+            // Through a file the repository includes.
+            &[("include.path", &included)],
+        ];
+        // A helper runs for an address that asks for credentials: its ssh here.
+        let helper = format!("[core]\n\tsshCommand = {spy}\n[credential]\n\thelper = !{spy}\n");
+        std::fs::write(&included, helper).unwrap();
+        for setting in settings {
+            for (key, value) in setting {
+                config(&["config", key, value]);
+            }
+            for result in [
+                origin_url(&repo).map(drop),
+                remote_branch_exists(&repo, &reference, timeout).map(drop),
+                push_branch(&repo, &reference, timeout),
+            ] {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, PublishError::RepositoryPrograms(_)),
+                    "{setting:?}: {error}"
+                );
+            }
+            assert!(!ran.exists(), "{setting:?} ran");
+            for (key, _) in setting {
+                config(&["config", "--unset", key]);
+            }
+        }
+        // Without them, the same push goes through, and the hooks of the
+        // repository it reaches on this machine, which a task can make and name
+        // `origin`, run neither.
+        let hooks = dir.path().join("origin.git/hooks");
+        let hook = format!("#!/bin/sh\n{spy}\n");
+        for name in [
+            "pre-receive",
+            "update",
+            "post-receive",
+            "post-update",
+            "reference-transaction",
+        ] {
+            std::fs::write(hooks.join(name), &hook).unwrap();
+        }
+        assert!(!remote_branch_exists(&repo, &reference, timeout).unwrap());
+        push_branch(&repo, &reference, timeout).unwrap();
+        assert!(remote_branch_exists(&repo, &reference, timeout).unwrap());
+        assert!(!ran.exists(), "a hook of origin ran");
+
+        // A remote with a working copy, the pushed branch checked out there:
+        // refused rather than written through its filters.
+        let checkout = dir.path().join("checkout");
+        let there = |args: &[&str]| crate::command::git_direct(&checkout, args, &[]).unwrap();
+        std::fs::create_dir(&checkout).unwrap();
+        there(&["init", "-q"]);
+        there(&["config", "receive.denyCurrentBranch", "updateInstead"]);
+        there(&["config", "filter.own.smudge", &spy]);
+        there(&["symbolic-ref", "HEAD", "refs/heads/codeharness/y"]);
+        std::fs::write(checkout.join(".git/info/attributes"), "* filter=own\n").unwrap();
+        config(&["remote", "set-url", "origin", checkout.to_str().unwrap()]);
+        let reference = branch_ref("y");
+        create_branch(&repo, &reference, &commit).unwrap();
+        assert!(matches!(
+            push_branch(&repo, &reference, timeout),
+            Err(PublishError::Push(_))
+        ));
+        assert!(!ran.exists(), "a filter of origin ran");
+    }
+
+    #[test]
+    fn a_remote_on_this_machine_is_told_from_one_reached_by_network() {
+        for local in [
+            "/srv/r.git",
+            "./r",
+            "r",
+            "file:///srv/r.git",
+            "FILE://h/r",
+            "a/b:c",
+        ] {
+            assert!(on_this_machine(local), "{local}");
+        }
+        for remote in [
+            "git@github.com:o/r.git",
+            "github.com:o/r",
+            "https://github.com/o/r.git",
+            "ssh://git@h/r",
+            "ext::sh -c x",
+            "x::y",
+        ] {
+            assert!(!on_this_machine(remote), "{remote}");
+        }
+        assert_eq!(on_this_machine("C:/repos/r.git"), cfg!(windows));
+    }
+
+    #[test]
+    fn the_programs_of_the_repository_are_told_from_the_user_s() {
+        let listed = |records: &[(&str, &str)]| -> Vec<u8> {
+            records
+                .iter()
+                .flat_map(|(scope, record)| format!("{scope}\0{record}\0").into_bytes())
+                .collect()
+        };
+        let programs = |records: &[(&str, &str)]| repository_programs_in(&listed(records));
+        // The user's own files name their programs.
+        for scope in ["system", "global", "command"] {
+            assert!(programs(&[(scope, "core.sshcommand\nssh -i k")]).is_empty());
+        }
+        assert_eq!(
+            programs(&[
+                ("local", "core.sshcommand\nssh -i k"),
+                ("worktree", "credential.https://h.helper\n!x"),
+                ("local", "remote.origin.receivepack\nx"),
+                ("local", "core.sshcommand\nssh -i other"),
+                ("global", "credential.helper\nmanager"),
+            ]),
+            [
+                "core.sshcommand",
+                "credential.https://h.helper",
+                "remote.origin.receivepack"
+            ]
+        );
+        assert!(programs(&[]).is_empty());
     }
 
     #[test]

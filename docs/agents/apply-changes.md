@@ -41,8 +41,8 @@ program on every file, the user's own included); an `lfs.customtransfer.*` outsi
 program run to fetch, whatever address it is given); or a `url.*.insteadOf` in any file that rewrites the dead address
 (git-lfs would then reach a server, through `core.sshCommand` or a credential helper). Measured with git-lfs 3.7.1,
 which reads these keys with their case; no older one was tried. Such a project's LFS files can then read as modified,
-and « Appliquer » refuses them. Not covered: the programs a repository's configuration names for git's own network
-commands at publication (`core.sshCommand`, a credential helper).
+and « Appliquer » refuses them. The programs a repository's configuration names for git's own network commands are
+refused at publication ([publish changes](../publish-changes.md)).
 
 Before applying, the harness journals `task.apply_intent` with the source and target checkpoints and the Git trees
 expected before and after the patch, restricted to its touched paths. A private index computes the postimage without
