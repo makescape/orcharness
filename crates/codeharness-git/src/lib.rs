@@ -88,6 +88,10 @@ pub(crate) mod tests {
         let identity: Vec<(&str, &OsStr)> =
             IDENTITY.iter().map(|(k, v)| (*k, OsStr::new(*v))).collect();
         git(&repo, ["init", "-q", "-b", "main"], &[]).unwrap();
+        // Whatever the machine says (Git for Windows sets it system-wide): the
+        // tests compare the files of this checkout byte for byte.
+        git(&repo, ["config", "core.autocrlf", "false"], &[]).unwrap();
+        git(&repo, ["config", "core.eol", "lf"], &[]).unwrap();
         std::fs::write(repo.join("README.md"), "bonjour\n").unwrap();
         std::fs::write(repo.join(".gitignore"), "ignored/\n").unwrap();
         git(&repo, ["add", "."], &[]).unwrap();

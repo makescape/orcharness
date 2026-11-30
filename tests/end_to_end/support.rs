@@ -96,6 +96,9 @@ pub(crate) fn repo(dir: &Path) -> PathBuf {
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // The files are compared byte for byte, whatever the machine's git says
+    // (Git for Windows sets it system-wide).
+    git(&repo, &["config", "core.autocrlf", "false"]);
     std::fs::write(repo.join("data.csv"), "ville,ventes\nLyon,3\nNantes,5\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "init"]);

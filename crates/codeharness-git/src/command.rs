@@ -84,6 +84,21 @@ fn command_for(dir: &Path, separate: Option<Separate>) -> Result<Command, GitErr
     Ok(command)
 }
 
+/// As [`command_direct`], for a command that reads or writes the files of the
+/// user's own checkout: with the line endings their git uses there. Git for
+/// Windows sets `core.autocrlf` in its system configuration, which [`bare`]
+/// leaves out: a file their git checked out in CRLF would read as modified. Not
+/// for codeharness's work trees and folders, written and read without it.
+pub(crate) fn command_checkout(repo: &Path) -> Result<Command, GitError> {
+    let line_endings = line_ending_overrides(bare(repo, None))?;
+    let mut command = command_direct(repo)?;
+    command.args(line_endings);
+    // Nothing is stored in the repository from these files, and git's warning
+    // about a conversion it could not undo would read as a command that failed.
+    command.args(["-c", "core.safecrlf=false"]);
+    Ok(command)
+}
+
 /// The command without the filter settings, which it serves to read.
 pub(crate) fn bare(dir: &Path, separate: Option<(&Path, &Path)>) -> Command {
     let mut command = Command::new("git");
@@ -178,20 +193,14 @@ fn unknown_filters(listed: &[u8]) -> Option<Vec<String>> {
 /// the user wrote, or from one a task left in a folder, and it may run a file
 /// of the work tree: either way, code a task chose would run outside the
 /// sandbox. Such files are then stored as they are on disk.
-fn filter_overrides(mut bare: Command) -> Result<Vec<String>, GitError> {
-    let args = ["config", "-z", "--get-regexp", r"^filter\."];
-    let output = bare.args(args).output().map_err(GitError::Spawn)?;
-    // 1: no filter at all. Anything else: the configuration could not be read.
-    if !output.status.success() && output.status.code() != Some(1) {
-        let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
-        return Err(failed(&args, &output.stderr));
-    }
+fn filter_overrides(bare: Command) -> Result<Vec<String>, GitError> {
+    let listed = configured(bare, r"^filter\.")?;
     let mut overrides = Vec::new();
     let unexpected = |name: &str| GitError::Failed {
         command: "config".into(),
         stderr: format!("filtre git au nom inattendu : {name}"),
     };
-    let names = unknown_filters(&output.stdout).ok_or_else(|| unexpected("(non UTF-8)"))?;
+    let names = unknown_filters(&listed).ok_or_else(|| unexpected("(non UTF-8)"))?;
     for name in names {
         // `-c` splits at the first `=`: such a name could not be emptied.
         if name.contains('=') {
@@ -203,6 +212,42 @@ fn filter_overrides(mut bare: Command) -> Result<Vec<String>, GitError> {
         overrides.extend(["-c".to_owned(), format!("filter.{name}.required=false")]);
     }
     Ok(overrides)
+}
+
+/// `-c` settings repeating the `core.autocrlf` and `core.eol` of the whole
+/// configuration of `bare`'s repository, the system's included. These two keys
+/// only, which name no program: the filters and every other key of the system
+/// configuration stay out of the command they are given to.
+fn line_ending_overrides(mut bare: Command) -> Result<Vec<String>, GitError> {
+    bare.env_remove("GIT_CONFIG_NOSYSTEM");
+    Ok(repeated(&configured(bare, r"^core\.(autocrlf|eol)$")?))
+}
+
+/// `-c` settings from the records of [`configured`], in the order git reads them:
+/// the last one of a key wins, as it did there. A key written without `=` is
+/// true, as `-c key` alone is.
+fn repeated(listed: &[u8]) -> Vec<String> {
+    listed
+        .split(|b| *b == 0)
+        .filter(|record| !record.is_empty())
+        .flat_map(|record| {
+            let setting = String::from_utf8_lossy(record).replacen('\n', "=", 1);
+            ["-c".to_owned(), setting]
+        })
+        .collect()
+}
+
+/// The entries of the configuration of `bare`'s repository whose key matches
+/// `pattern`: `key LF value NUL` records, `key NUL` for a key written without `=`.
+fn configured(mut bare: Command, pattern: &str) -> Result<Vec<u8>, GitError> {
+    let args = ["config", "-z", "--get-regexp", pattern];
+    let output = bare.args(args).output().map_err(GitError::Spawn)?;
+    // 1: no such key. Anything else: the configuration could not be read.
+    if !output.status.success() && output.status.code() != Some(1) {
+        let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+        return Err(failed(&args, &output.stderr));
+    }
+    Ok(output.stdout)
 }
 
 pub(crate) fn failed(args: &[std::ffi::OsString], stderr: &[u8]) -> GitError {
@@ -255,6 +300,19 @@ where
     run(command_for(dir, None)?, args, envs)
 }
 
+/// [`git_direct`] with [`command_checkout`]: for the files of the user's checkout.
+pub(crate) fn git_checkout<I, S>(
+    repo: &Path,
+    args: I,
+    envs: &[(&str, &OsStr)],
+) -> Result<String, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run(command_checkout(repo)?, args, envs)
+}
+
 /// For a work tree codeharness has not registered, with codeharness's own `git_dir`:
 /// git never looks for a repository from `work_tree`.
 pub(crate) fn git_separate<I, S>(
@@ -274,7 +332,11 @@ where
     run(command_for(work_tree, Some(separate))?, args, envs)
 }
 
-fn run<I, S>(mut command: Command, args: I, envs: &[(&str, &OsStr)]) -> Result<String, GitError>
+pub(crate) fn run<I, S>(
+    mut command: Command,
+    args: I,
+    envs: &[(&str, &OsStr)],
+) -> Result<String, GitError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -468,6 +530,26 @@ mod tests {
             "one unknown command is enough"
         );
         assert_eq!(unknown_filters(b"filter.\xff.clean\nx\0"), None);
+    }
+
+    #[test]
+    fn line_endings_are_repeated_in_the_order_git_reads_them() {
+        assert_eq!(
+            repeated(b"core.autocrlf\0core.eol\ncrlf\0core.autocrlf\ninput\0core.autocrlf\n\0"),
+            [
+                "-c",
+                // Written without `=`: true.
+                "core.autocrlf",
+                "-c",
+                "core.eol=crlf",
+                "-c",
+                "core.autocrlf=input",
+                "-c",
+                // Written with nothing after `=`: false.
+                "core.autocrlf=",
+            ]
+        );
+        assert!(repeated(b"").is_empty());
     }
 
     #[test]

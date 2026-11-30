@@ -10,6 +10,19 @@ whole operation is refused (`ApplyError::Dirty`); a project that has moved is al
 turn. `task.changes_applied` retains the applied checkpoint: the next time starts from it, not the base. A session working
 in a folder is already working there: no button.
 
+The project's working copy is read and written with the line endings of the user's git (defect found on 30/11/2026).
+codeharness's git ignores the system configuration (`GIT_CONFIG_NOSYSTEM`), where Git for Windows sets
+`core.autocrlf=true`: a CRLF checkout, clean for the user, was refused as already changed, and the patch did not match
+it. The commands that touch that copy (the dirty check of apply and of rebase, `git apply`, the comparison with the
+recorded images) repeat `core.autocrlf` and `core.eol` as the whole configuration resolves them (`command_checkout`).
+No other key of the system configuration reaches them: its filters, hooks and programs stay out, and so do
+`core.symlinks`, `core.longpaths` and `git-lfs` set there only. They also set `core.safecrlf=false`, since git's
+warning about a line ending would read as a failed command. Applying leaves the files as the user's `git apply` would:
+a patched file takes the checkout's line endings, and one the task wrote in CRLF stays in CRLF. A task's worktree,
+checkpoints, the assembly of a plan and folders worked in place are unchanged, written and read without the system
+configuration: a file a task wrote in CRLF is stored so in its checkpoint, and published so, unless an attribute or the
+user's global configuration normalizes it.
+
 Before applying, the harness journals `task.apply_intent` with the source and target checkpoints and the Git trees
 expected before and after the patch, restricted to its touched paths. A private index computes the postimage without
 changing the user's index. New receipts and cancellations name the exact intention's journal sequence. A repeated

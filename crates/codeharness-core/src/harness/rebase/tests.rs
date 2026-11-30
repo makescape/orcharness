@@ -63,6 +63,9 @@ fn project(dir: &Path) -> PathBuf {
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // The files are compared byte for byte, whatever the machine's git says
+    // (Git for Windows sets it system-wide).
+    git(&repo, &["config", "core.autocrlf", "false"]);
     std::fs::write(repo.join("a.txt"), lines(&[])).unwrap();
     std::fs::write(repo.join("b.txt"), "b\n").unwrap();
     std::fs::write(repo.join("img.bin"), [0u8, 1, 2, 3]).unwrap();

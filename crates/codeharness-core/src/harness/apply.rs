@@ -489,6 +489,9 @@ mod tests {
             );
         };
         git(&["init", "-q", "-b", "main"]);
+        // The files are compared byte for byte, whatever the machine's git says
+        // (Git for Windows sets it system-wide).
+        git(&["config", "core.autocrlf", "false"]);
         std::fs::write(repo.join("a.txt"), "before\n").unwrap();
         std::fs::write(repo.join("b.txt"), "before\n").unwrap();
         git(&["add", "a.txt", "b.txt"]);

@@ -1,14 +1,15 @@
 //! Bringing the work of a task into its repository: the diff between two of its
 //! commits lands in the user's working tree, uncommitted. Git applies all of it
-//! or nothing, and a file the user has changed there is never overwritten.
+//! or nothing, and a file the user has changed there is never overwritten. That
+//! tree is read and written with the line endings of the user's git.
 
-use crate::command::{command_direct, failed, git_direct};
+use crate::command::{command_checkout, command_direct, failed, git_checkout, git_direct, run};
 use crate::GitError;
 use crate::Worktree;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
@@ -53,7 +54,7 @@ fn dirty(repo: &Path, paths: &[String]) -> Result<Vec<String>, GitError> {
         "--".to_owned(),
     ];
     args.extend(paths.iter().map(|path| format!(":(literal){path}")));
-    let listed = git_direct(repo, args, &[])?;
+    let listed = git_checkout(repo, args, &[])?;
     Ok(listed
         .split('\0')
         .filter_map(|entry| entry.get(3..))
@@ -237,9 +238,20 @@ pub fn validate_apply_images(
     Ok(())
 }
 
-/// Whether the target files exactly match a recorded tree or commit, including
-/// missing and untracked files. The temporary index never changes the user's index.
+/// Whether the files of the user's checkout match a recorded tree or commit, as
+/// their git reads them there, including missing and untracked files. The
+/// temporary index never changes the user's index.
 pub fn matches_apply_image(repo: &Path, tree: &str, paths: &[String]) -> Result<bool, ApplyError> {
+    matches_image(command_checkout, repo, tree, paths)
+}
+
+/// [`matches_apply_image`], the files of `repo` read by the git `reader` makes.
+fn matches_image(
+    reader: fn(&Path) -> Result<Command, GitError>,
+    repo: &Path,
+    tree: &str,
+    paths: &[String],
+) -> Result<bool, ApplyError> {
     require_object_id(tree)?;
     if paths.is_empty() {
         if !matches!(
@@ -268,7 +280,7 @@ pub fn matches_apply_image(repo: &Path, tree: &str, paths: &[String]) -> Result<
                 Err(error) => return Err(GitError::Spawn(error).into()),
             }
         }
-        match git_direct(repo, &refresh, &env) {
+        match run(reader(repo)?, &refresh, &env) {
             Ok(_) => {}
             Err(GitError::Failed { stderr, .. }) if stderr.is_empty() => return Ok(false),
             Err(error) => return Err(error.into()),
@@ -281,7 +293,7 @@ pub fn matches_apply_image(repo: &Path, tree: &str, paths: &[String]) -> Result<
         "--".into(),
     ];
     args.extend(paths.iter().map(|path| format!(":(literal){path}")));
-    if !git_direct(repo, &args, &env)?.is_empty() {
+    if !run(reader(repo)?, &args, &env)?.is_empty() {
         return Ok(false);
     }
     let mut args = vec![
@@ -309,7 +321,7 @@ pub fn apply_changes(repo: &Path, from: &str, to: &str) -> Result<Vec<String>, A
         return Err(ApplyError::Dirty(dirty));
     }
     let patch = patch(repo, from, to)?;
-    let mut child = command_direct(repo)?
+    let mut child = command_checkout(repo)?
         .args(["apply", "--whitespace=nowarn"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -346,7 +358,7 @@ impl Worktree {
         let matches = |image: &str| -> Result<bool, ApplyError> {
             // This also detects ignored paths that exist in the other image;
             // a whole-tree snapshot alone would silently ignore those files.
-            if !matches_apply_image(&self.path, image, &paths)? {
+            if !matches_image(command_direct, &self.path, image, &paths)? {
                 return Ok(false);
             }
             let temporary = tempfile::tempdir().map_err(GitError::Spawn)?;
@@ -971,6 +983,239 @@ mod tests {
             "deux\n"
         );
         assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "à moi\n");
+    }
+
+    /// Set in the process [`under_system_config`] starts.
+    const CHILD: &str = "CODEHARNESS_TEST_SYSTEM_CONFIG";
+
+    /// Whether this process is the one whose git reads `config` as its system
+    /// configuration, and no global one. Otherwise runs `test` again in such a
+    /// process: the environment cannot be changed here while other tests run.
+    fn under_system_config(test: &str, config: &str) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system");
+        let global = dir.path().join("global");
+        std::fs::write(&system, config).unwrap();
+        std::fs::write(&global, "").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("apply::tests::{test}"), "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env("GIT_CONFIG_SYSTEM", &system)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env_remove("GIT_CONFIG_NOSYSTEM")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// The user's own git, which reads their whole configuration.
+    fn user_git(repo: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .envs(IDENTITY)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned()
+    }
+
+    /// A repository the user's git made and checked out, its blobs in LF.
+    fn user_repo(dir: &Path, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        user_git(&repo, &["init", "-q", "-b", "main"]);
+        for (path, text) in files {
+            std::fs::write(repo.join(path), text).unwrap();
+        }
+        user_git(&repo, &["add", "-A"]);
+        user_git(&repo, &["commit", "-q", "-m", "init"]);
+        for (path, _) in files {
+            std::fs::remove_file(repo.join(path)).unwrap();
+        }
+        user_git(&repo, &["checkout", "-q", "--", "."]);
+        repo
+    }
+
+    /// Another date on each file: git no longer trusts its index and reads them again.
+    fn touch(repo: &Path, files: &[&str], seconds: u64) {
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        for path in files {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(repo.join(path))
+                .unwrap();
+            file.set_modified(date).unwrap();
+        }
+    }
+
+    /// Git for Windows sets `core.autocrlf` in its system configuration: the
+    /// user's checkout is in CRLF, and clean for their git. Nothing else of that
+    /// configuration reaches codeharness's git.
+    #[test]
+    fn a_checkout_in_crlf_by_the_system_configuration_takes_the_changes_in_crlf() {
+        let marker = tempfile::tempdir().unwrap();
+        let ran = marker.path().join("ran");
+        let config = format!(
+            "[core]\n\tautocrlf = true\n[filter \"own\"]\n\tclean = \"touch '{0}'; cat\"\n\
+             \tsmudge = \"touch '{0}'; cat\"\n",
+            ran.to_string_lossy().replace('\\', "/")
+        );
+        let test = "a_checkout_in_crlf_by_the_system_configuration_takes_the_changes_in_crlf";
+        if !under_system_config(test, &config) {
+            return;
+        }
+        // The path the outer process wrote in the configuration, not this one's.
+        let ran = std::path::PathBuf::from(
+            user_git(Path::new("."), &["config", "--get", "filter.own.clean"])
+                .split('\'')
+                .nth(1)
+                .unwrap(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["README.md", "rewritten.txt"];
+        let repo = user_repo(
+            dir.path(),
+            &[
+                ("README.md", "bonjour\ndeux\ntrois\n"),
+                ("rewritten.txt", "un\ndeux\n"),
+            ],
+        );
+        let read = |path: &str| std::fs::read_to_string(repo.join(path)).unwrap();
+        assert_eq!(read("README.md"), "bonjour\r\ndeux\r\ntrois\r\n");
+        // The case at hand: clean for the user, modified without their line endings.
+        touch(&repo, &files, 1_000_000_000);
+        let without = git_direct(&repo, ["status", "--porcelain"], &[]).unwrap();
+        assert!(without.contains("README.md"), "{without}");
+        assert_eq!(user_git(&repo, &["status", "--porcelain"]), "");
+
+        std::fs::write(repo.join(".git/info/attributes"), "* filter=own\n").unwrap();
+        let _ = std::fs::remove_file(&ran);
+        let worktree = Worktree::create(&repo, &dir.path().join("wt"), "t-1", "HEAD").unwrap();
+        let write =
+            |path: &str, text: &str| std::fs::write(worktree.path.join(path), text).unwrap();
+        write("README.md", "bonjour\nDEUX\ntrois\n");
+        write("new.txt", "n1\nn2\n");
+        // As a task writes on Windows with Python, for instance.
+        write("rewritten.txt", "un\r\nDEUX\r\n");
+        let base = worktree.base.clone();
+        let to = worktree.checkpoint("tour 1", dir.path()).unwrap().commit;
+
+        touch(&repo, &files, 1_100_000_000);
+        assert!(crate::dirty_files(&repo).unwrap().is_empty());
+        let images = prepare_apply(&repo, &base, &to).unwrap();
+        validate_apply_images(&repo, &base, &to, &images).unwrap();
+        assert!(matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        assert!(!matches_apply_image(&repo, &images.after, &images.paths).unwrap());
+        apply_changes(&repo, &base, &to).unwrap();
+        assert!(matches_apply_image(&repo, &images.after, &images.paths).unwrap());
+        assert!(!matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        assert!(!ran.exists(), "the filter of the system configuration ran");
+
+        assert_eq!(read("README.md"), "bonjour\r\nDEUX\r\ntrois\r\n");
+        assert_eq!(read("new.txt"), "n1\r\nn2\r\n");
+        assert_eq!(read("rewritten.txt"), "un\r\nDEUX\r\n");
+        assert_eq!(
+            crate::dirty_files(&repo).unwrap(),
+            ["README.md", "rewritten.txt", "new.txt"]
+        );
+        // One line changed in each file for the user: no line ending rewritten.
+        assert_eq!(
+            user_git(&repo, &["diff", "--numstat"]),
+            "1\t1\tREADME.md\n1\t1\trewritten.txt"
+        );
+
+        // A file the user really changed is still refused, and nothing is written.
+        user_git(&repo, &["checkout", "-q", "--", "."]);
+        std::fs::remove_file(repo.join("new.txt")).unwrap();
+        std::fs::write(repo.join("README.md"), "bonjour\r\nà moi\r\ntrois\r\n").unwrap();
+        for error in [
+            apply_changes(&repo, &base, &to).unwrap_err(),
+            prepare_apply(&repo, &base, &to).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, ApplyError::Dirty(files) if files == &["README.md"]),
+                "{error}"
+            );
+        }
+        assert!(!matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        assert_eq!(read("README.md"), "bonjour\r\nà moi\r\ntrois\r\n");
+        assert_eq!(read("rewritten.txt"), "un\r\ndeux\r\n");
+        assert!(!repo.join("new.txt").exists());
+
+        // In LF in this checkout, as an editor may leave a file, git warns about the
+        // line endings: a changed one still does not match, without an error.
+        std::fs::write(repo.join("README.md"), "bonjour\nà moi\ntrois\n").unwrap();
+        assert!(!matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        assert!(matches!(
+            apply_changes(&repo, &base, &to),
+            Err(ApplyError::Dirty(_))
+        ));
+        // The same content in LF alone: another size than git recorded, so modified
+        // for the user's git until they add it, and refused here too.
+        std::fs::write(repo.join("README.md"), "bonjour\ndeux\ntrois\n").unwrap();
+        assert!(user_git(&repo, &["status", "--porcelain"]).contains("README.md"));
+        assert!(matches!(
+            apply_changes(&repo, &base, &to),
+            Err(ApplyError::Dirty(_))
+        ));
+
+        // The repository's own setting wins over the system's, as for the user's git.
+        user_git(&repo, &["config", "core.autocrlf", "false"]);
+        for path in files {
+            std::fs::remove_file(repo.join(path)).unwrap();
+        }
+        user_git(&repo, &["checkout", "-q", "--", "."]);
+        touch(&repo, &files, 1_200_000_000);
+        apply_changes(&repo, &base, &to).unwrap();
+        assert!(matches_apply_image(&repo, &images.after, &images.paths).unwrap());
+        assert_eq!(read("README.md"), "bonjour\nDEUX\ntrois\n");
+        assert_eq!(read("new.txt"), "n1\nn2\n");
+    }
+
+    #[test]
+    fn core_eol_of_the_system_configuration_decides_what_is_written() {
+        // The one that is not the platform's own, which git takes when none is set.
+        let (eol, end) = match cfg!(windows) {
+            true => ("lf", "\n"),
+            false => ("crlf", "\r\n"),
+        };
+        let test = "core_eol_of_the_system_configuration_decides_what_is_written";
+        if !under_system_config(test, &format!("[core]\n\teol = {eol}\n")) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = user_repo(
+            dir.path(),
+            &[(".gitattributes", "*.md text\n"), ("README.md", "un\n")],
+        );
+        let worktree = Worktree::create(&repo, &dir.path().join("wt"), "t-1", "HEAD").unwrap();
+        std::fs::write(worktree.path.join("README.md"), "deux\n").unwrap();
+        let to = worktree.checkpoint("tour 1", dir.path()).unwrap().commit;
+        touch(&repo, &["README.md"], 1_000_000_000);
+        let images = prepare_apply(&repo, &worktree.base, &to).unwrap();
+        apply_changes(&repo, &worktree.base, &to).unwrap();
+        assert!(matches_apply_image(&repo, &images.after, &images.paths).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            format!("deux{end}")
+        );
     }
 
     #[test]

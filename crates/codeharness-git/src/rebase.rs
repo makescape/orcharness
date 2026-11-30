@@ -4,7 +4,7 @@
 //! copy, index, HEAD and branches are never written.
 
 use crate::checkpoint::{add_all, FileChange, IDENTITY};
-use crate::command::{command_direct, failed, git, git_direct};
+use crate::command::{command_direct, failed, git, git_checkout, git_direct};
 use crate::merge_tree::{
     self, base_by, parse_version, write_tree, LIST_DRIVERS, MERGE_TREE_MIN_GIT,
 };
@@ -113,9 +113,10 @@ pub fn project_head(repo: &Path) -> Result<String, GitError> {
 }
 
 /// Files of the project's working copy that differ from its HEAD, untracked
-/// ones included. `GIT_OPTIONAL_LOCKS=0`: git does not refresh its index.
+/// ones included, read with the line endings of the user's git.
+/// `GIT_OPTIONAL_LOCKS=0`: git does not refresh its index.
 pub fn dirty_files(repo: &Path) -> Result<Vec<String>, GitError> {
-    let listed = git_direct(
+    let listed = git_checkout(
         repo,
         [
             "status",
