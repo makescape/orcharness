@@ -11,7 +11,7 @@ In an AppContainer, Windows enforces `TEMP` and `TMP`: `%LOCALAPPDATA%\Packages\
 The launcher job also sets a kernel's memory cap (`JOB_OBJECT_LIMIT_JOB_MEMORY`) and, when named by the host, accounts for CPU time (DEV-ESC-87, `docs/agents/kernel-limits.md`); not verified on a Windows machine as of 08/11/2026.
 On Windows `codeharnessd` has no socket: a window starts `codeharnessd --stdio` and talks to it on its standard streams (`docs/agents/codeharnessd-daemon.md`). The package script names `.exe` files and writes `launch.args: ["--stdio"]` for a Windows target. ACP agents are still refused there (`bridge::Bridge::start`), and so is the factory reset. Its two locks are therefore not taken on Windows (`reset::opening`, `MachineGate::attach`). Each one is a file beside the data directory, and with the default `C:\codeharness` that means the drive root, where a standard user cannot create a file. Each start then logged « verrou … non créé : Accès refusé ».
 
-A folder under `C:\Users` is outside the sandbox's reach: neither git nor Node can `stat` `C:\Users`, whose DACL only administrators can change. Granting access to profile parents is therefore useless (measured: git then fails on `C:/Users`, and writing a DACL on `C:\Users\kev` takes 3 minutes because `SetNamedSecurityInfoW` traverses the whole tree). `parents()` excludes them on purpose. `set_home` sets `GIT_DISCOVERY_ACROSS_FILESYSTEM=1`, which suffices for `git status` and read commands. `git init` and Node (`EPERM` on `lstat`) remain blocked in the sandbox: these uses require Full access.
+A folder under `C:SERS` is outside the sandbox's reach: neither git nor Node can `stat` `C:SERS`, whose DACL only administrators can change. Granting access to profile parents is therefore useless (measured: git then fails on `C:/Users`, and writing a DACL on `C:\Users\kev` takes 3 minutes because `SetNamedSecurityInfoW` traverses the whole tree). `parents()` excludes them on purpose. `set_home` sets `GIT_DISCOVERY_ACROSS_FILESYSTEM=1`, which suffices for `git status` and read commands. `git init` and Node (`EPERM` on `lstat`) remain blocked in the sandbox: these uses require Full access.
 
 ### Measured on Windows 11 (build 26300) on 30/11/2026
 
@@ -22,12 +22,32 @@ A folder under `C:\Users` is outside the sandbox's reach: neither git nor Node c
 - **A bare `python` started from the kernel is the machine's**, not the managed environment's: Windows looks beside the starting interpreter before the PATH, and a venv's interpreter lives in the machine's installation (`python_env::a_task_takes_the_prepared_environment_and_its_engine_is_told_so` expects one match there).
 - Excluded on Windows, with their reason beside them: the goal checks and job wakes that need background commands (no Windows backend, `kernel-rlm.md`), the CPU-limit interruption (`kernel-limits.md`), and the two ACP client tests on Unix paths.
 
+### Measured on Windows 11 (build 26300) on 01/12/2026: what an AppContainer costs Claude Code
+
+Details and the table in [prepared sessions](prepared-sessions.md). Claude Code 2.1.332 answers `initialize` in 0.45 s
+outside the sandbox and took 4.9 to 5.0 s in an engine AppContainer, for two waits of its own:
+
+- **The Windows Credential Manager**: each start of Claude Code reads it (`CredReadW`), which takes 0.8 to 1.2 s in
+  a container against nothing measurable outside, and the reads of processes started together wait for one another.
+  Not reduced (it would take giving the container that service). Every start of Claude Code under the sandbox pays
+  it: `claude auth status`, the catalog and account probes, each engine process. Start one process rather than two
+  where one answers both questions (`ClaudeEngine::connect_started`).
+- **Its published model catalog**: 3.5 s of wait budgets run out at every `claude -p`. Under an AppContainer
+  `ClaudeConfig::base_command` sets `CLAUDE_CODE_MODEL_CATALOG_URL=off` (`PUBLISHED_CATALOG_ENV`), which turns that
+  path off; `CODEHARNESS_CLAUDE_PUBLISHED_CATALOG` in the harness's environment leaves Claude Code's default. To
+  recheck when `CLAUDE_VERSION` moves: `cargo run -p codeharness-engine-claude --example start_timing -- <data dir>`
+  with and without that variable; a version that no longer reads the variable would show the wait again, nothing else.
+
+What is not the cause, each measured: the ACL grants and the launcher (1 to 2 ms once granted, 260 ms the first time
+in a process for the login PATH), the AppContainer profile's creation, the data folder being under `C:SERS`, the
+network (0.13 s for an HTTPS request in the container), child processes (none).
+
 ### Availability: no probe yet
 
 `available()` (`appcontainer/launch.rs`) only checks that the launcher exists, so the app can announce AppContainer
 and fail at the first launch. A probe like Linux's (`--probe`: confine nothing, once per process) was studied on
 29/11/2026 and deliberately not written. What fails on a real machine is creating the child: `CreateProcessW` with
-`SECURITY_CAPABILITIES` needs an image the container can read and execute, and a launcher under `C:\Users` (a
+`SECURITY_CAPABILITIES` needs an image the container can read and execute, and a launcher under `C:SERS` (a
 per-user install) is out of any AppContainer's reach until an ACE grants it (a DACL change at every start); the
 profile creation goes through the registry and waits up to 30 s on a mutex. A probe that fails on a working machine
 refuses every task on Windows (fail closed): wrong in that direction it is worse than today, wrong in the other it
@@ -184,8 +204,8 @@ seen. The checks, each from a sentence of this page:
 - the launcher is found ("Every child goes through a launcher"). Not where it lies: the host starts it with its own
   rights and it gives the AppContainer attributes to what it starts, so a per-user launcher can work;
 - the data folder is not in `%USERPROFILE%`, nor under the profiles' folder (the parent of `%USERPROFILE%`, else
-  `C:\Users`): not in `%USERPROFILE%` ("data is in `C:\codeharness`, because `git` fails in AppContainer
-  under `%USERPROFILE%`"), nor elsewhere under `C:\Users` ("A folder under `C:\Users` is outside the sandbox's
+  `C:SERS`): not in `%USERPROFILE%` ("data is in `C:\codeharness`, because `git` fails in AppContainer
+  under `%USERPROFILE%`"), nor elsewhere under `C:SERS` ("A folder under `C:SERS` is outside the sandbox's
   reach").
 
 Not checked, though this page states them: that a declared tool is a `.exe` (the toolchains are folders: telling
@@ -194,7 +214,7 @@ can read beforehand). Technique only, from Codex CLI (`windows-sandbox-rs/src/se
 it picks its Windows mode from the user's configuration and checks a marker its setup leaves, rather than inferring
 availability from the API.
 
-**To verify on a Windows 11 machine** (a per-machine install outside `C:\Users`, then a per-user one), in PowerShell
+**To verify on a Windows 11 machine** (a per-machine install outside `C:SERS`, then a per-user one), in PowerShell
 at the repository root:
 
 ```
@@ -291,7 +311,7 @@ reuses them.
 
 Found by the review of this lot (`lot-flagged-takes`), read in the source, not reproduced:
 
-- It leaves ancestor grants behind. On an install outside `C:\Users`, the normal launch helper it goes through
+- It leaves ancestor grants behind. On an install outside `C:SERS`, the normal launch helper it goes through
   (`launch.rs`, the grants on the parents) can add traverse and attribute entries to scratch and its ancestors. The
   trial's cleanup removes its folder and its profile, and leaves those entries. Fix: a disposable root whose existing
   access already suits a launch.
@@ -307,7 +327,7 @@ cargo test -p codeharness-sandbox --test appcontainer -- trial_launch
 `the_trial_launch_reports_and_leaves_nothing_behind` (the sentence, the trial folder removed, a task's scratch beside
 it untouched, the AppContainer profile's folder gone, a cancelled trial said as such). Then in the app:
 `{"sandbox.windows_trial_launch": true}` in `<data>\flags.json` (or `CODEHARNESS_FLAGS=sandbox.windows_trial_launch=on`),
-restart, and read the trial's line in the log, with a per-machine install outside `C:\Users` and a per-user one.
+restart, and read the trial's line in the log, with a per-machine install outside `C:SERS` and a per-user one.
 
 What would allow turning it on by default: the four defects fixed and reviewed; the test above passing; the trial's
 sentence agreeing with what kernels do in both installs (success where they start, failure where they do not). It
@@ -319,7 +339,7 @@ The `windows` job of `.github/workflows/harness.yml` (`windows-latest`, same tri
 `main` and manual runs) runs clippy for `codeharness-sandbox`, `codeharness-kernel` and `codeharness-platform`, builds
 the launcher and points `CODEHARNESS_SANDBOX_LAUNCHER` at it, then tests those three crates, `tests/fail_closed.rs`,
 `tests/windows_kernel.rs`, `tests/windows_kernel_release.rs` and `kernel_limits::` of `tests/end_to_end/`, with the
-runner's `TEMP` and `TMP` moved out of `C:\Users`. Written on 29/11/2026 from the Linux job and never run: GitHub
+runner's `TEMP` and `TMP` moved out of `C:SERS`. Written on 29/11/2026 from the Linux job and never run: GitHub
 Actions is refused for this account (billing). Only its YAML was checked, and `cargo clippy --target
 x86_64-pc-windows-msvc` for the three crates from macOS; not verified on a Windows machine.
 The tests of `sandbox.windows_guard` are in `tests/appcontainer.rs`, which the sandbox step already runs, and need

@@ -776,6 +776,61 @@ fn warming_starts_claude_code_without_a_prompt_and_the_first_turn_uses_it() {
     assert_eq!(prompts(&fake).len(), 1);
 }
 
+/// `ClaudeEngine::connect_started`, what a prepared session connects with: Claude Code's
+/// process starts and answers `initialize` while the sign-in is checked, no message is
+/// sent, `warm` starts nothing more and the first turn runs on that process. Signed out, it
+/// is refused as `connect` refuses it and leaves no process behind.
+#[test]
+fn a_prepared_connection_starts_claude_code_while_its_sign_in_is_checked() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if codeharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-started", "HEAD")
+        .unwrap();
+    let launches = |fake: &Fake| fake.log().iter().filter(|e| e["argv"][0] == "-p").count();
+    let mut engine = ClaudeEngine::connect_started(
+        fake.config.clone(),
+        Duration::from_secs(20),
+        task.worktree.path.clone(),
+    )
+    .unwrap();
+    assert_eq!(launches(&fake), 1, "started while connecting");
+    assert!(fake.received("initialize"));
+    assert!(prompts(&fake).is_empty(), "no message before the user's");
+    engine.warm().unwrap();
+    assert_eq!(launches(&fake), 1, "nothing more to start");
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!((summary.executed, summary.denied), (1, 0));
+    assert_eq!(launches(&fake), 1, "the turn runs on that process");
+    assert_eq!(prompts(&fake).len(), 1);
+
+    let Some(signed_out) = Fake::new(&[]) else {
+        return;
+    };
+    let plain = ClaudeEngine::connect(signed_out.config.clone(), Duration::from_secs(20))
+        .err()
+        .map(|e| e.0);
+    let started = ClaudeEngine::connect_started(
+        signed_out.config.clone(),
+        Duration::from_secs(20),
+        task.worktree.path.clone(),
+    )
+    .err()
+    .map(|e| e.0);
+    assert!(started.is_some(), "refused without a sign-in");
+    assert_eq!(started, plain, "with the refusal of `connect`");
+    assert!(prompts(&signed_out).is_empty());
+}
+
 /// The user messages Claude Code received, in order.
 fn prompts(fake: &Fake) -> Vec<String> {
     fake.log()

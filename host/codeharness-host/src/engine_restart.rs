@@ -48,6 +48,7 @@ impl Launch {
         harness: &Harness,
         task: &mut Task,
         recap: Option<String>,
+        ahead: bool,
     ) -> Result<Box<dyn Engine>, String> {
         let (identity, resolved) = self.bound.identity(&self.data_dir)?;
         providers::mask(harness, task, &self.bound, &resolved)?;
@@ -132,6 +133,7 @@ impl Launch {
             task.coordinator().is_some(),
             task.has_mcp(),
             program,
+            ahead,
         )?;
         // Where its model acts, checked against the engine itself, then journaled at every
         // start beside its program (`engine.<id>.isolation`): a mismatch refuses the
@@ -169,13 +171,16 @@ pub(crate) struct LiveEngine {
 
 impl LiveEngine {
     /// The first engine of the session; `recap`: what came before, for a reopened task.
+    /// `ahead`: the session is prepared ahead of its first message and [`Self::warm`]
+    /// follows, so the engine may start that while it connects.
     pub fn start(
         harness: &Harness,
         task: &mut Task,
         launch: Launch,
         recap: Option<String>,
+        ahead: bool,
     ) -> Result<Self, String> {
-        let mut engine = launch.connect(harness, task, recap)?;
+        let mut engine = launch.connect(harness, task, recap, ahead)?;
         let model = if harness.mail_enabled()
             || harness.wake_enabled()
             || harness.plan_auto_advance_enabled()
@@ -324,7 +329,7 @@ impl LiveEngine {
             .map_err(|e| e.to_string())?;
         let started = self
             .launch
-            .connect(harness, task, Some(recap.clone()))
+            .connect(harness, task, Some(recap.clone()), false)
             .and_then(|mut engine| match &self.model {
                 Some(choice) => engine
                     .set_model(choice)

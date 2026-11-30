@@ -434,6 +434,7 @@ fn connect_refuses_a_harness_opened_with_the_flag_off() {
         notes: None,
         rules: None,
         program: None,
+        ahead: false,
     };
     let refused = connect(at(&off)).err().unwrap();
     assert!(refused.contains("providers.declarative"), "{refused}");

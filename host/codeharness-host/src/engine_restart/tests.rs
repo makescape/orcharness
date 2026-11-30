@@ -421,7 +421,7 @@ fn the_key_of_an_instance_is_masked_at_every_start_of_its_engine() {
     };
     // Control: unknown to the harness before its engine starts.
     assert!(leaked(KEY));
-    drop(launch.connect(&harness, &mut task, None).unwrap());
+    drop(launch.connect(&harness, &mut task, None, false).unwrap());
     assert!(!leaked(KEY), "masked from the first start");
     host.update_provider_instance(crate::providers::InstanceUpdate {
         instance: view.id.to_string(),

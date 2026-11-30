@@ -342,3 +342,29 @@ fn client_uuids_are_valid_v4_uuids_the_sdk_bridge_accepts() {
     }
     assert_ne!(a, b);
 }
+
+/// A prepared session takes its sign-in from Claude Code's answer to `initialize` only when
+/// that answer names an account signed in; anything else is left to `claude auth status`.
+#[test]
+fn only_an_account_named_with_its_token_source_spares_the_sign_in_check() {
+    let named = json!({ "account": { "apiProvider": "firstParty", "tokenSource": "claude.ai",
+        "email": "kev@exemple.test", "organization": { "name": "Acme" },
+        "subscriptionType": "max" } });
+    let account = account_signed_in(&named).unwrap();
+    assert!(account.logged_in);
+    assert_eq!(account.email.as_deref(), Some("kev@exemple.test"));
+    assert_eq!(account.subscription.as_deref(), Some("max"));
+    assert_eq!(account.organization.as_deref(), Some("Acme"));
+    // What Claude Code 2.1.332 answers signed out, then the shapes that prove nothing.
+    for unproven in [
+        json!({ "account": { "apiProvider": "firstParty", "tokenSource": "none" } }),
+        json!({ "account": { "tokenSource": "none", "email": "kev@exemple.test" } }),
+        json!({ "account": { "tokenSource": "claude.ai" } }),
+        json!({ "account": { "email": "kev@exemple.test", "subscriptionType": "max" } }),
+        json!({ "account": { "tokenSource": "", "email": "" } }),
+        json!({ "account": null }),
+        json!({ "models": [] }),
+    ] {
+        assert!(account_signed_in(&unproven).is_none(), "{unproven}");
+    }
+}

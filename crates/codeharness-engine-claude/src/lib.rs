@@ -297,6 +297,13 @@ impl Gateway {
     }
 }
 
+/// Where Claude Code reads its published model catalog from; codeharness names no address
+/// there under an AppContainer ([`ClaudeConfig::base_command`], `docs/agents/windows.md`).
+pub const PUBLISHED_CATALOG_ENV: &str = "CLAUDE_CODE_MODEL_CATALOG_URL";
+/// Set (to anything) in the harness's own environment, Claude Code keeps its published
+/// catalog under an AppContainer too: to measure the wait again with another version.
+pub const PUBLISHED_CATALOG_KEPT_ENV: &str = "CODEHARNESS_CLAUDE_PUBLISHED_CATALOG";
+
 /// The only variable [`ClaudeConfig::secret_env`] may set in a build for the user: never
 /// an OAuth token of Claude Code (`CLAUDE_CODE_OAUTH_TOKEN`), never a base URL.
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
@@ -508,6 +515,13 @@ impl ClaudeConfig {
             // Otherwise Claude Code uses /tmp/claude-<uid>, shared with every other
             // Claude Code session of the machine and denied by the profile.
             command.env("CLAUDE_CODE_TMPDIR", tmp);
+            // In an AppContainer Claude Code waits out both budgets of its published model
+            // catalog at every start (1.5 s then 2 s, measured with 2.1.332) and goes on
+            // without it. A value that is not an address turns that one path off; the
+            // catalog its API serves to a signed-in account is another path, left as it is.
+            if cfg!(windows) && std::env::var_os(PUBLISHED_CATALOG_KEPT_ENV).is_none() {
+                command.env(PUBLISHED_CATALOG_ENV, "off");
+            }
         }
         // The binary must not replace itself from under a running session.
         command.env("DISABLE_AUTOUPDATER", "1");
@@ -732,6 +746,29 @@ mod tests {
         config.secret_env = key(API_KEY_ENV);
         config.account = accounts::AccountId::cli();
         assert!(config.base_command().is_err());
+    }
+
+    /// Under an AppContainer Claude Code is given no address for its published model
+    /// catalog, whose two waits it would otherwise sit through at every start; anywhere
+    /// else, and outside the sandbox, its environment says nothing of it.
+    #[test]
+    fn the_published_catalog_gets_no_address_under_an_appcontainer_only() {
+        if codeharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::isolated(dir.path());
+        config.program = vec![std::env::current_exe().unwrap().into()];
+        let named = |command: &std::process::Command| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == PUBLISHED_CATALOG_ENV)
+                .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(named(&config.base_command().unwrap()), None, "unsandboxed");
+        config.sandbox = Some(EngineSandbox::default());
+        let expected = cfg!(windows).then(|| Some("off".to_owned()));
+        assert_eq!(named(&config.base_command().unwrap()), expected);
     }
 
     /// OpenRouter as its documentation sets Claude Code up: its address, the key as a
