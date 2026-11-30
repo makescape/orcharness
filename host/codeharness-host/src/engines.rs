@@ -218,6 +218,10 @@ pub(crate) struct InstanceSpec {
     pub home: &'static str,
     /// The machine's own CLI login is an instance of its own (`<driver>-cli`).
     pub borrowed_login: bool,
+    /// Why that borrowed login cannot run with this `engine.sandbox` setting on this
+    /// machine, if it cannot: its instance is then listed unavailable with this reason,
+    /// and holds no account for the rule against duplicates (`providers::identity`).
+    pub borrowed_refusal: fn(engine_sandbox: bool) -> Option<&'static str>,
     /// The sign-in methods it accepts, the first one for a new instance.
     pub auth: &'static [crate::providers::AuthMethod],
     /// The environment variables an instance may set; none until a driver declares one.
@@ -336,6 +340,8 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             instances: InstanceSpec {
                 home: "codex-home",
                 borrowed_login: true,
+                // Only its access token goes to the sandboxed engine: it runs everywhere.
+                borrowed_refusal: |_| None,
                 auth: &[
                     crate::providers::AuthMethod::Subscription,
                     crate::providers::AuthMethod::ApiKey,
@@ -395,6 +401,10 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             instances: InstanceSpec {
                 home: "claude-home",
                 borrowed_login: true,
+                borrowed_refusal: |engine_sandbox| {
+                    (!claude_accounts::cli_runs_with(engine_sandbox))
+                        .then_some(claude_accounts::CLI_UNSANDBOXABLE)
+                },
                 auth: &[
                     crate::providers::AuthMethod::Subscription,
                     crate::providers::AuthMethod::ApiKey,

@@ -55,7 +55,11 @@ else from HOME, because Claude Code saves it by taking a lock `~/.claude.json.lo
 `~/.claude.json.tmp.<pid>.<hex>` (measured on 07/11/2026 with 2.1.319: without them, its lock is refused and the save
 is lost, without the turn failing). On Windows and Linux with `engine.sandbox`, enabled by default since 08/11/2026
 (DEV-ESC-85, `permission-modes.md`), it is refused (`CLI_UNSANDBOXABLE`), never launched outside the sandbox; it runs
-on an SSH machine (`host`), where no engine profile applies. The `claude@natif` bench engine (`bench --account cli`)
+on an SSH machine (`host`), where no engine profile applies. Where it is refused, its instance `claude-cli` is listed
+unavailable with that reason (`InstanceSpec::borrowed_refusal`) and holds no account for the rule against duplicates:
+the same account signs in as an account of codeharness's own, which is then its only usable listing (30/11/2026; before,
+that sign-in was signed out again as a duplicate of a login that could not run, and such a user had no way to run
+Claude). The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
 `--strict-mcp-config` to leave out settings, plugins, hooks, global `CLAUDE.md` and MCP servers from `~/.claude`,
 as with the empty folder for the `default` account (measured on 07/11/2026: otherwise 172 MCP tools and 10 k context

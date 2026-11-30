@@ -361,7 +361,11 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   - a managed instance signed into the same account as an instance listed before it (CLI login first) carries
     `duplicateOf`, on `InstanceView` and in `harness_engine_accounts`;
   - a sign-in that lands on an account already present is immediately signed out, never the CLI one, with a message
-    naming the other one.
+    naming the other one;
+  - a borrowed login that cannot run on the machine (Claude's under `engine.sandbox` on Windows and Linux,
+    `InstanceSpec::borrowed_refusal`) is listed `unavailable` with its reason and is left out of all of the above
+    (30/11/2026): it is never a duplicate nor the holder of one, and signing its account in as one of codeharness's
+    own is kept. An unavailable instance of codeharness's own still holds its account: it can be signed out or removed.
 - A default Codex with no own login, borrowing the CLI one, has no action on its row: it "utilise le login de « Compte
   du CLI »" (uses the login for "CLI account") (`duplicateAction`, `borrowsCli`).
 - Not verified in real use:

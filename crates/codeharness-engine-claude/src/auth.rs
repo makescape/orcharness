@@ -298,6 +298,12 @@ mod tests {
             Some("https://claude.com/a?b=c")
         );
         assert_eq!(sign_in_url("Opening browser to sign in…"), None);
+        // 2.1.332 prints a short link alone on the line after "visit:".
+        assert_eq!(sign_in_url("If the browser didn't open, visit:"), None);
+        assert_eq!(
+            sign_in_url("https://claude.ai/oauth/authorize?z-abc_DEF-123"),
+            Some("https://claude.ai/oauth/authorize?z-abc_DEF-123")
+        );
     }
 
     #[test]
