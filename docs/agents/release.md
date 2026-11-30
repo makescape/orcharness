@@ -1,8 +1,7 @@
 ## Preparing a release of codeharness
 
-This page covers what this repository builds and checks for a release. The signed catalog, the publication on GitHub
-and the Codescape app bundle belong to the desktop app: they are described in Codescape's runbook,
-`docs/codeharness-release.md` in the Codescape repository, and are not repeated here.
+This page covers what this repository builds and checks for a release, and its signed catalog. The Codescape app
+bundle belongs to the desktop app (`docs/codeharness-release.md` in the Codescape repository).
 
 ## Version and tags
 
@@ -134,3 +133,26 @@ and the public manifest under the normal release process.
   bridge's `Invalid input` (checked on 28/11/2026). This is why a real turn per engine through the package is required.
 - Until 29/11/2026 this page described the updater of a previous desktop app (Tauri, `apps/desktop`). That app and
   its folder are gone; Codescape replaced it.
+
+## Signed release for every target
+
+`scripts-release.ts` prepares a release of `makescape/codeharness-releases` from this repository alone (30/11/2026),
+so that every client, Codescape on macOS as inser on Windows, reads one catalog. Build a package per target from the
+commit of tag `vX.Y.Z` (one machine per target), then:
+
+```sh
+bun scripts-release.ts --key <ed25519.pem> <codeharness-0.2.3+<commit>-x86_64-pc-windows-msvc.tar.gz>...
+```
+
+It refuses an archive whose build is not `<version>+<tag commit>`, copies each one as `codeharness-<target>.tar.gz`,
+reads the latest published `codeharness-catalog.json` and checks its signature (`--previous-public-key <hex>` when it
+was signed by another key, `--previous <file>` for a local copy, `--no-previous` for the first release), refuses a
+version already published for one of those targets, keeps the 49 previous entries and adds one per archive, then signs
+the exact catalog string in Ed25519. It publishes nothing: it prints the `gh release` commands (draft, check of the
+downloaded assets, latest). The catalog's format is Codescape's (`schema` 1, `minCodescape` kept), and Codescape keeps
+only its own target before choosing: a Windows entry changes nothing for it. The macOS archives published before 0.2.3
+keep their name `codeharness.tar.gz`.
+
+Tried on 30/11/2026 with a throwaway key: the published catalog's signature checked against the production key, the
+Windows 0.2.3 entry added before the macOS 0.2.2 and 0.2.1 ones, and inser's reader (`src-tauri/src/harness/package.rs`
+in inser) refusing the throwaway key, then, given it, reading the entry, extracting the archive and checking each file.
