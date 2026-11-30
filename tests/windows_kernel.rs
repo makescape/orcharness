@@ -5,6 +5,7 @@ use codeharness::engine::ScriptedEngine;
 use codeharness::kernel::{self, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
 use codeharness::permissions::{Answer, Approver, Card, Decision};
 use codeharness::protocol::Stream;
+use codeharness::sandbox::testing;
 use codeharness::{Harness, HarnessConfig, NullSink};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -38,8 +39,8 @@ impl ExecHandler for Recorder {
     }
 }
 
-/// Laid out like the real data directory: at the root of the system drive,
-/// because git needs to `stat` every parent of its working directory.
+/// Laid out like the real data directory: outside the user's profile (under
+/// `C:\codeharness-tmp`), because git needs to `stat` every parent of its working directory.
 struct Fixture {
     _data: tempfile::TempDir,
     secret: tempfile::TempDir,
@@ -48,10 +49,9 @@ struct Fixture {
 }
 
 fn fixture(python: PathBuf) -> Fixture {
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let data = tempfile::Builder::new()
-        .prefix("codeharness-test-")
-        .tempdir_in(format!(r"{drive}\"))
+        .prefix(testing::SANDBOX_TEST_PREFIX)
+        .tempdir_in(testing::sandbox_temp_root())
         .unwrap();
     let base = data.path().to_path_buf();
     let worktree = base.join("worktrees").join("t");
@@ -305,10 +305,9 @@ fn write_file_reaches_a_subfolder_and_a_protected_one_asks_a_human() {
     git(repo, &["add", "README"]);
     git(repo, &["commit", "-q", "-m", "init"]);
 
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let data = tempfile::Builder::new()
-        .prefix("codeharness-test-")
-        .tempdir_in(format!(r"{drive}\"))
+        .prefix(testing::SANDBOX_TEST_PREFIX)
+        .tempdir_in(testing::sandbox_temp_root())
         .unwrap();
     let refused = || Decision::Deny {
         reason: "non".into(),

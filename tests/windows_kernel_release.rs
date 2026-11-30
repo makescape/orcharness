@@ -25,10 +25,10 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
         eprintln!("ignoré : aucun Python 3 trouvé");
         return;
     };
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    use codeharness::sandbox::testing;
     let data = tempfile::Builder::new()
-        .prefix("codeharness-test-")
-        .tempdir_in(format!(r"{drive}\"))
+        .prefix(testing::SANDBOX_TEST_PREFIX)
+        .tempdir_in(testing::sandbox_temp_root())
         .unwrap();
     let worktree = data.path().join("worktrees").join("t");
     std::fs::create_dir_all(&worktree).unwrap();

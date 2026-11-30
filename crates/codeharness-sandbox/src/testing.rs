@@ -60,6 +60,46 @@ pub fn seatbelt_or_skip() -> bool {
     backend == Some("seatbelt")
 }
 
+/// The one folder under which tests that run a real sandboxed kernel make their data:
+/// `%SystemDrive%\codeharness-tmp` on Windows, the system temporary folder elsewhere.
+///
+/// Git cannot run in an AppContainer under `C:\Users` (it cannot `stat` it), so on Windows
+/// such tests stay outside the profile, as the data directory does (`docs/agents/windows.md`),
+/// but in this single folder rather than scattered at the root of the drive. Each test takes
+/// a folder of its own beneath it (a `TempDir` with the prefix [`SANDBOX_TEST_PREFIX`]), removed
+/// when the test ends; one older than an hour was left by an interrupted run and is removed
+/// here.
+pub fn sandbox_temp_root() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let root = std::path::PathBuf::from(format!(r"{drive}\codeharness-tmp"));
+        std::fs::create_dir_all(&root).expect("dossier des tests sandboxés");
+        let stale = std::time::Duration::from_secs(3600);
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age > stale);
+            let ours = entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(SANDBOX_TEST_PREFIX);
+            if old && ours {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        root
+    }
+    #[cfg(not(windows))]
+    std::env::temp_dir()
+}
+
+/// The prefix of a test's own folder under [`sandbox_temp_root`].
+pub const SANDBOX_TEST_PREFIX: &str = "codeharness-test-";
+
 /// The package managers an engine is installed with by the installer tests of
 /// the engine crates (DEV-ESC-97), ignored by default: they need the network.
 pub const INSTALLERS: [&str; 3] = ["npm", "pnpm", "bun"];

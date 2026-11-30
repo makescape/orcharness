@@ -21,19 +21,14 @@ pub(crate) fn python() -> Option<PathBuf> {
     found
 }
 
-/// Git cannot run in an AppContainer under the user's profile, where `%TEMP%` is:
-/// on Windows, tests live at the root of the system drive, like the data directory.
+/// Git cannot run in an AppContainer under the user's profile, where `%TEMP%` is: on
+/// Windows, tests live outside it, under `C:\codeharness-tmp` (`sandbox_temp_root`).
 pub(crate) fn tempdir() -> tempfile::TempDir {
-    #[cfg(windows)]
-    {
-        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-        tempfile::Builder::new()
-            .prefix("codeharness-test-")
-            .tempdir_in(format!(r"{drive}\"))
-            .unwrap()
-    }
-    #[cfg(not(windows))]
-    tempfile::tempdir().unwrap()
+    use codeharness::sandbox::testing;
+    tempfile::Builder::new()
+        .prefix(testing::SANDBOX_TEST_PREFIX)
+        .tempdir_in(testing::sandbox_temp_root())
+        .unwrap()
 }
 
 // ---- Full turns through the harness -------------------------------------
