@@ -23,7 +23,10 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileS
 import { basename, dirname, join, resolve } from 'node:path'
 
 const REPOSITORY = 'makescape/codeharness-releases'
-const LATEST = `https://github.com/${REPOSITORY}/releases/latest/download/codeharness-catalog.json`
+/** The latest release's catalogs, the one of a key rotation first: it holds every entry. */
+const LATEST = ['codeharness-catalog-next.json', 'codeharness-catalog.json'].map(
+  name => `https://github.com/${REPOSITORY}/releases/latest/download/${name}`,
+)
 const STABLE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/
 const ARCHIVE_LIMIT = 512 * 1024 * 1024
 const CATALOG_LIMIT = 64 * 1024
@@ -123,10 +126,16 @@ let previous: Entry[] = []
 if (!flag('--no-previous')) {
   const text = option('--previous')
     ? readFileSync(option('--previous')!, 'utf8')
-    : await fetch(LATEST).then(response => {
-        if (!response.ok) throw new Error(`catalogue publié illisible : HTTP ${response.status}`)
-        return response.text()
-      })
+    : await (async () => {
+        // During a rotation `codeharness-catalog.json` stays the former key's, without the newer
+        // entries: the `-next` catalog is the predecessor whenever the latest release has one.
+        for (const url of LATEST) {
+          const response = await fetch(url)
+          if (response.ok) return response.text()
+          if (response.status !== 404) throw new Error(`catalogue publié illisible : HTTP ${response.status} (${url})`)
+        }
+        throw new Error('aucun catalogue publié dans la dernière release')
+      })()
   const envelope = JSON.parse(text) as { catalog: string; signature: string }
   const key = option('--previous-public-key') ? publicFromHex(option('--previous-public-key')!) : ownPublic
   if (!verify(null, Buffer.from(envelope.catalog), key, Buffer.from(envelope.signature, 'hex'))) {

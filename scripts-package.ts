@@ -106,7 +106,8 @@ const manifest = {
   launch: { protocol: 1, program, ...(windows ? { args: ['--stdio'] } : {}) },
   rpcProtocol: 1,
   // What the window may ask of this package outside its socket: `codeharnessd --factory-reset`.
-  capabilities: ['factory-reset'],
+  // Not on Windows, where the harness refuses a factory reset (`reset::supported`).
+  capabilities: windows ? [] : ['factory-reset'],
   components: { claudeSdk: sdkManifest.sdkVersion },
   files,
 }

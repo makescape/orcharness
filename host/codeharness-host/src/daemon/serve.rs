@@ -29,7 +29,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// A writer stuck on a client that reads nothing ends instead of living on.
-#[cfg(unix)]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Lines a client may fall behind by before it is dropped: some seconds of deltas.
 #[cfg(unix)]
@@ -42,6 +41,54 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
 /// As long as a write may take, so a slow answer is not taken for a lost one.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(35);
 const UNANSWERED: &str = "arrêt abandonné : la réponse n’a pas pu être envoyée";
+
+/// A writer whose every write is timed: once one has waited longer than its limit, a
+/// watchdog calls `stalled`. The standard streams have no write timeout of their own.
+struct Watched<W> {
+    inner: W,
+    /// When the write in progress started, in ms since `epoch`; 0 between writes.
+    since: Arc<std::sync::atomic::AtomicU64>,
+    epoch: std::time::Instant,
+}
+
+impl<W: Write> Watched<W> {
+    fn spawn(inner: W, limit: Duration, stalled: impl Fn() + Send + 'static) -> Self {
+        let since = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let epoch = std::time::Instant::now();
+        let watched = Arc::clone(&since);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let started = watched.load(std::sync::atomic::Ordering::SeqCst);
+            let now = epoch.elapsed().as_millis() as u64;
+            if started != 0 && now.saturating_sub(started) > limit.as_millis() as u64 {
+                stalled();
+                return;
+            }
+        });
+        Self {
+            inner,
+            since,
+            epoch,
+        }
+    }
+
+    fn timed<T>(&mut self, write: impl FnOnce(&mut W) -> std::io::Result<T>) -> std::io::Result<T> {
+        let now = (self.epoch.elapsed().as_millis() as u64).max(1);
+        self.since.store(now, std::sync::atomic::Ordering::SeqCst);
+        let result = write(&mut self.inner);
+        self.since.store(0, std::sync::atomic::Ordering::SeqCst);
+        result
+    }
+}
+
+impl<W: Write> Write for Watched<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.timed(|inner| inner.write(bytes))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.timed(|inner| inner.flush())
+    }
+}
 
 pub struct Daemon {
     host: HarnessHost,
@@ -110,6 +157,9 @@ impl Daemon {
             .ready_ref()
             .and_then(|ready| ready.reset.client())?;
         self.spawn_background();
+        // A client that stops reading may leave a write blocked with nothing more queued: the
+        // watchdog ends the process once one write has waited too long, so the data lock goes.
+        let output = Watched::spawn(output, WRITE_TIMEOUT, || std::process::exit(1));
         let out = Outbox::spawn(output, STDIO_QUEUE, || std::process::exit(1));
         self.read(input, &out, &Arc::new(client));
         Ok(())
@@ -414,5 +464,54 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert!(UnixStream::connect(&path).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod watched_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, Receiver};
+
+    /// Blocks every write until told, as a pipe nobody reads.
+    struct Stuck(Receiver<()>);
+
+    impl Write for Stuck {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_that_waits_too_long_trips_the_watchdog_and_a_prompt_one_does_not() {
+        let (release, stuck) = channel();
+        let tripped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&tripped);
+        let mut out = Watched::spawn(Stuck(stuck), Duration::from_millis(300), move || {
+            flag.store(true, Ordering::SeqCst)
+        });
+        let writer = std::thread::spawn(move || out.write_all(b"x"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !tripped.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "watchdog never fired");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        release.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+
+        let quiet = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&quiet);
+        let mut out = Watched::spawn(Vec::new(), Duration::from_millis(300), move || {
+            flag.store(true, Ordering::SeqCst)
+        });
+        for _ in 0..50 {
+            out.write_all(b"line\n").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!quiet.load(Ordering::SeqCst));
     }
 }

@@ -568,6 +568,68 @@ mod tests {
         }
     }
 
+    /// Without a change number (a volume with no change journal), a recently changed secret
+    /// file is reported again until its time is old enough to vouch for it: never missed.
+    #[cfg(windows)]
+    #[test]
+    fn a_recent_file_without_change_number_is_unsure_and_a_folder_always_is() {
+        let now = Some(SystemTime::now());
+        let file = |usn| Stamp {
+            modified: now,
+            len: 1,
+            dir: false,
+            link: false,
+            created: 0,
+            usn,
+        };
+        assert!(racy(Some(&file(None))));
+        assert!(!racy(Some(&file(Some(7)))));
+        let folder = Stamp {
+            dir: true,
+            ..file(None)
+        };
+        assert!(racy(Some(&folder)));
+        let old = Stamp {
+            modified: Some(SystemTime::now() - Duration::from_secs(5)),
+            ..file(None)
+        };
+        assert!(!racy(Some(&old)));
+        assert!(!racy(None));
+    }
+
+    /// True when this volume gives change numbers: without them a recently changed secret
+    /// file is reported again on purpose, so an exact list of changes cannot be expected.
+    fn exact(root: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let probe = root.join(".probe-usn");
+            std::fs::write(&probe, "x").unwrap();
+            let exact = codeharness_platform::change_number(&probe).is_some();
+            std::fs::remove_file(probe).unwrap();
+            exact
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = root;
+            true
+        }
+    }
+
+    /// `changed` holds `expected`, and nothing else where the volume allows an exact list.
+    #[track_caller]
+    fn seen(exact: bool, changed: Vec<String>, expected: &[&str]) {
+        if exact {
+            assert_eq!(changed, expected);
+        } else {
+            for path in expected {
+                assert!(
+                    changed.iter().any(|c| c == path),
+                    "{path} missing from {changed:?}"
+                );
+            }
+        }
+    }
+
     /// Writes closer together than a clock tick (Windows stamps a write with its tick,
     /// about 15 ms): every same-size rewrite, every creation is still seen.
     #[test]
@@ -576,17 +638,18 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir(root.join("apps")).unwrap();
         let mut watch = watched(root);
+        let exact = exact(root);
         std::fs::write(root.join(".env"), "A=0").unwrap();
-        assert_eq!(watch.check(root), [".env"]);
+        seen(exact, watch.check(root), &[".env"]);
         for i in 1..200 {
             std::fs::write(root.join(".env"), format!("A={}", i % 10)).unwrap();
-            assert_eq!(watch.check(root), [".env"], "rewrite {i}");
+            seen(exact, watch.check(root), &[".env"]);
         }
         // Under `MAX_FILES` with `.env`: past it, a file is not followed, only reported.
         for i in 0..MAX_FILES - 1 {
             let name = format!("apps/.env.n{i}");
             std::fs::write(root.join(&name), "B=1").unwrap();
-            assert_eq!(watch.check(root), [name.as_str()], "creation {i}");
+            seen(exact, watch.check(root), &[name.as_str()]);
         }
     }
 
