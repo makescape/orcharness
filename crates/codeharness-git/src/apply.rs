@@ -477,6 +477,8 @@ mod tests {
     use crate::command::git;
     use crate::tests::init_repo;
     use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     /// A commit on the side, as a checkpoint is: HEAD and the working tree stay.
     fn side_commit(repo: &Path, files: &[(&str, &str)]) -> (String, String) {
@@ -985,21 +987,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "à moi\n");
     }
 
-    /// Set in the process [`under_system_config`] starts.
-    const CHILD: &str = "CODEHARNESS_TEST_SYSTEM_CONFIG";
+    /// Set in the process [`under_git_config`] starts.
+    const CHILD: &str = "CODEHARNESS_TEST_GIT_CONFIG";
 
-    /// Whether this process is the one whose git reads `config` as its system
-    /// configuration, and no global one. Otherwise runs `test` again in such a
-    /// process: the environment cannot be changed here while other tests run.
-    fn under_system_config(test: &str, config: &str) -> bool {
+    /// Whether this process is the one whose git reads `system` and `global` as
+    /// those two configurations. Otherwise runs `test` again in such a process:
+    /// the environment cannot be changed here while other tests run.
+    fn under_git_config(test: &str, system: &str, global: &str) -> bool {
         if std::env::var_os(CHILD).is_some() {
             return true;
         }
         let dir = tempfile::tempdir().unwrap();
-        let system = dir.path().join("system");
-        let global = dir.path().join("global");
-        std::fs::write(&system, config).unwrap();
-        std::fs::write(&global, "").unwrap();
+        let [system, global] = [("system", system), ("global", global)].map(|(name, config)| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, config).unwrap();
+            path
+        });
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([&format!("apply::tests::{test}"), "--exact", "--nocapture"])
             .env(CHILD, "1")
@@ -1078,7 +1081,7 @@ mod tests {
             ran.to_string_lossy().replace('\\', "/")
         );
         let test = "a_checkout_in_crlf_by_the_system_configuration_takes_the_changes_in_crlf";
-        if !under_system_config(test, &config) {
+        if !under_git_config(test, &config, "") {
             return;
         }
         // The path the outer process wrote in the configuration, not this one's.
@@ -1197,7 +1200,7 @@ mod tests {
             false => ("crlf", "\r\n"),
         };
         let test = "core_eol_of_the_system_configuration_decides_what_is_written";
-        if !under_system_config(test, &format!("[core]\n\teol = {eol}\n")) {
+        if !under_git_config(test, &format!("[core]\n\teol = {eol}\n"), "") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1218,23 +1221,126 @@ mod tests {
         );
     }
 
-    /// Git for Windows declares git-lfs in its system configuration only: the
-    /// user's checkout holds the contents, the repository the pointers.
-    #[test]
-    fn an_lfs_checkout_by_the_system_configuration_takes_the_changes() {
+    /// git-lfs, as its installers declare it.
+    const LFS_CONFIG: &str = "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\
+                              \tsmudge = git-lfs smudge -- %f\n\
+                              \tprocess = git-lfs filter-process\n\trequired = true\n";
+    const LFS_ATTRIBUTES: &str = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
+    const LFS_POINTER: &str = "version https://git-lfs";
+
+    /// Whether git-lfs is installed; a test that needs it says it is skipped.
+    #[track_caller]
+    fn git_lfs() -> bool {
         let installed = std::process::Command::new("git")
             .args(["lfs", "version"])
             .output()
             .is_ok_and(|output| output.status.success());
         if !installed {
             codeharness_sandbox::testing::skip("git-lfs absent");
+        }
+        installed
+    }
+
+    /// The text git stores for `path` in `commit`.
+    fn stored(repo: &Path, commit: &str, path: &str) -> String {
+        git_direct(repo, ["cat-file", "-p", &format!("{commit}:{path}")], &[]).unwrap()
+    }
+
+    /// A content the repository no longer holds, on a server it names, which
+    /// hangs up on whoever calls: counts the calls it gets.
+    fn content_on_a_server(repo: &Path, path: &str) -> Arc<AtomicUsize> {
+        let pointer = stored(repo, "HEAD", path);
+        let oid = pointer.split("sha256:").nth(1).unwrap();
+        let oid = oid.lines().next().unwrap();
+        let object = repo
+            .join(".git/lfs/objects")
+            .join(&oid[..2])
+            .join(&oid[2..4])
+            .join(oid);
+        std::fs::remove_file(object).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/lfs", server.local_addr().unwrap());
+        user_git(repo, &["config", "lfs.url", &url]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        // It ends with the process, which runs this test only.
+        std::thread::spawn(move || {
+            for call in server.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(call);
+            }
+        });
+        calls
+    }
+
+    /// The user ran `git lfs install`: git-lfs is theirs, and reads the
+    /// repository's configuration, which a task working in place around it writes.
+    #[test]
+    fn a_repository_s_settings_run_nothing_through_the_user_s_git_lfs() {
+        let test = "a_repository_s_settings_run_nothing_through_the_user_s_git_lfs";
+        if !git_lfs() || !under_git_config(test, "", LFS_CONFIG) {
             return;
         }
-        let config = "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\
-                      \tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\
-                      \trequired = true\n";
+        let dir = tempfile::tempdir().unwrap();
+        let repo = user_repo(
+            dir.path(),
+            &[(".gitattributes", LFS_ATTRIBUTES), ("a.bin", "contenu\n")],
+        );
+        let calls = content_on_a_server(&repo, "a.bin");
+        // Run where git-lfs runs it, each leaves `spy.ini` there.
+        let spy = "config --file spy.ini spy.ran true";
+        let git_spy = format!("git {spy}");
+        let settings: [&[(&str, &str)]; 3] = [
+            // A program on every file.
+            &[
+                ("lfs.extension.spy.clean", &git_spy),
+                ("lfs.extension.spy.smudge", &git_spy),
+                ("lfs.extension.spy.priority", "0"),
+            ],
+            // A transfer program, run whatever address git-lfs is given.
+            &[
+                ("lfs.standalonetransferagent", "spy"),
+                ("lfs.customtransfer.spy.path", "git"),
+                ("lfs.customtransfer.spy.args", spy),
+            ],
+            // The address rewritten: a server, reached with the repository's ssh.
+            &[
+                ("url.ssh://h.invalid/.insteadOf", "https://"),
+                ("core.sshCommand", &git_spy),
+            ],
+        ];
+        let checkpoint = |task: &str| {
+            let path = dir.path().join(task);
+            let worktree = Worktree::create(&repo, &path, task, "HEAD").unwrap();
+            std::fs::write(worktree.path.join("b.bin"), "autre\n").unwrap();
+            let commit = worktree.checkpoint("tour 1", dir.path()).unwrap().commit;
+            assert!(!worktree.path.join("spy.ini").exists(), "a program ran");
+            assert!(!repo.join("spy.ini").exists(), "a program ran");
+            let held = std::fs::read_to_string(worktree.path.join("a.bin")).unwrap();
+            assert!(held.starts_with(LFS_POINTER), "{held}");
+            stored(&repo, &commit, "b.bin")
+        };
+        for (index, setting) in settings.iter().enumerate() {
+            for (key, value) in setting.iter() {
+                user_git(&repo, &["config", key, value]);
+            }
+            // git-lfs is not run: the file is stored as it is.
+            assert_eq!(checkpoint(&format!("t-{index}")), "autre", "{setting:?}");
+            for (key, _) in setting.iter() {
+                user_git(&repo, &["config", "--unset", key]);
+            }
+        }
+        // Without them it is, and still asks nothing of the server.
+        assert!(checkpoint("t-last").starts_with(LFS_POINTER));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "git-lfs reached a server");
+    }
+
+    /// Git for Windows declares git-lfs in its system configuration only: the
+    /// user's checkout holds the contents, the repository the pointers.
+    #[test]
+    fn an_lfs_checkout_by_the_system_configuration_takes_the_changes() {
         let test = "an_lfs_checkout_by_the_system_configuration_takes_the_changes";
-        if !under_system_config(test, config) {
+        if !git_lfs() || !under_git_config(test, LFS_CONFIG, "") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1242,21 +1348,14 @@ mod tests {
         let repo = user_repo(
             dir.path(),
             &[
-                (
-                    ".gitattributes",
-                    "*.bin filter=lfs diff=lfs merge=lfs -text\n",
-                ),
+                (".gitattributes", LFS_ATTRIBUTES),
                 ("a.bin", "contenu\n"),
                 ("gone.bin", "ailleurs\n"),
             ],
         );
         let read = |path: &str| std::fs::read_to_string(repo.join(path)).unwrap();
-        let pointer = "version https://git-lfs";
-        let stored = |commit: &str, path: &str| {
-            git_direct(&repo, ["cat-file", "-p", &format!("{commit}:{path}")], &[]).unwrap()
-        };
         assert_eq!(read("a.bin"), "contenu\n");
-        assert!(stored("HEAD", "a.bin").starts_with(pointer));
+        assert!(stored(&repo, "HEAD", "a.bin").starts_with(LFS_POINTER));
         // The case at hand: clean for the user, modified without their filter.
         touch(&repo, &files, 1_000_000_000);
         let without = std::process::Command::new("git")
@@ -1272,24 +1371,13 @@ mod tests {
 
         // A content the repository does not hold: the task gets its pointer, and
         // nothing is asked of a server, even one the repository names.
-        let oid = stored("HEAD", "gone.bin");
-        let oid = oid.split("sha256:").nth(1).unwrap().lines().next().unwrap();
-        let object = repo
-            .join(".git/lfs/objects")
-            .join(&oid[..2])
-            .join(&oid[2..4])
-            .join(oid);
-        std::fs::remove_file(object).unwrap();
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        server.set_nonblocking(true).unwrap();
-        let url = format!("http://{}/lfs", server.local_addr().unwrap());
-        user_git(&repo, &["config", "lfs.url", &url]);
+        let calls = content_on_a_server(&repo, "gone.bin");
 
         let worktree = Worktree::create(&repo, &dir.path().join("wt"), "t-1", "HEAD").unwrap();
         let held = |path: &str| std::fs::read_to_string(worktree.path.join(path)).unwrap();
         assert_eq!(held("a.bin"), "contenu\n");
-        assert!(held("gone.bin").starts_with(pointer));
-        assert!(server.accept().is_err(), "git-lfs reached a server");
+        assert!(held("gone.bin").starts_with(LFS_POINTER));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "git-lfs reached a server");
         std::fs::write(worktree.path.join("a.bin"), "nouveau contenu\n").unwrap();
         std::fs::write(worktree.path.join("b.bin"), "autre\n").unwrap();
         let base = worktree.base.clone();
@@ -1303,8 +1391,8 @@ mod tests {
             ["a.bin", "b.bin"]
         );
         let to = to.commit;
-        assert!(stored(&to, "a.bin").starts_with(pointer));
-        assert!(stored(&to, "b.bin").starts_with(pointer));
+        assert!(stored(&repo, &to, "a.bin").starts_with(LFS_POINTER));
+        assert!(stored(&repo, &to, "b.bin").starts_with(LFS_POINTER));
 
         touch(&repo, &["a.bin"], 1_100_000_000);
         let images = prepare_apply(&repo, &base, &to).unwrap();
@@ -1327,28 +1415,14 @@ mod tests {
         assert_eq!(read("a.bin"), "à moi\n");
         assert!(!repo.join("b.bin").exists());
 
-        // A rewrite of the address git-lfs is given would have it run the
-        // configuration's ssh: git-lfs is not run at all then, and the file is
-        // stored as it is.
-        user_git(
-            &repo,
-            &["config", "url.ssh://h.invalid/.insteadOf", "http://"],
-        );
-        std::fs::write(worktree.path.join("d.bin"), "quatre\n").unwrap();
-        let next = worktree.checkpoint("tour 2", dir.path()).unwrap().commit;
-        assert_eq!(stored(&next, "d.bin"), "quatre");
-        user_git(
-            &repo,
-            &["config", "--unset", "url.ssh://h.invalid/.insteadOf"],
-        );
-
-        // So it is with an extension of git-lfs, a program it would run.
+        // An extension of git-lfs is a program it would run: the system's filter
+        // is not repeated then, and the file is stored as it is.
         user_git(&repo, &["config", "lfs.extension.spy.clean", "spy"]);
         user_git(&repo, &["config", "lfs.extension.spy.smudge", "spy"]);
         user_git(&repo, &["config", "lfs.extension.spy.priority", "0"]);
         std::fs::write(worktree.path.join("c.bin"), "trois\n").unwrap();
-        let next = worktree.checkpoint("tour 3", dir.path()).unwrap().commit;
-        assert_eq!(stored(&next, "c.bin"), "trois");
+        let next = worktree.checkpoint("tour 2", dir.path()).unwrap().commit;
+        assert_eq!(stored(&repo, &next, "c.bin"), "trois");
     }
 
     #[test]

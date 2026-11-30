@@ -15,8 +15,8 @@ codeharness's git ignores the system configuration (`GIT_CONFIG_NOSYSTEM`), wher
 `core.autocrlf=true`: a CRLF checkout, clean for the user, was refused as already changed, and the patch did not match
 it. The commands that touch that copy (the dirty check of apply and of rebase, `git apply`, the comparison with the
 recorded images) repeat `core.autocrlf` and `core.eol` as the whole configuration resolves them (`command_checkout`).
-No other key of the system configuration reaches them: its filters, hooks and programs stay out, and so do
-`core.symlinks`, `core.longpaths` and `git-lfs` set there only. They also set `core.safecrlf=false`, since git's
+Beside the known filters (below), no other key of the system configuration reaches them: its hooks, its programs,
+`core.symlinks` and `core.longpaths` stay out. They also set `core.safecrlf=false`, since git's
 warning about a line ending would read as a failed command. Applying leaves the files as the user's `git apply` would:
 a patched file takes the checkout's line endings, and one the task wrote in CRLF stays in CRLF. A task's worktree,
 checkpoints, the assembly of a plan and folders worked in place are unchanged, written and read without the system
@@ -27,14 +27,22 @@ Git LFS declared in the system configuration only, as Git for Windows does, appl
 task's worktree (defect found on 30/11/2026: a clean LFS file read as modified, the patch did not match it, and a file
 a task created was stored whole). The filters the system declares or completes are repeated when their commands are
 known (`system_filters`: `git-lfs`, `git-crypt`); a filter the user's own configuration already declares in full is
-read as before. git-lfs added this way never downloads (`lfs.url` names nothing, `lfs.skipdownloaderrors`): a content
-the repository does not hold stays its pointer, in the worktree as in the project. None is repeated when any
-configuration file declares an `lfs.extension.*` or `lfs.customtransfer.*`, programs git-lfs would start, or a
-`url.*.insteadOf` that rewrites the dead address (git-lfs would then reach a server, through `core.sshCommand` or a
-credential helper). Known gap, older than this change: where the user's own configuration declares git-lfs
-(`git lfs install`), those settings in a repository's configuration are not guarded. Folders worked in place are
-unchanged. Not done: publication sends no LFS content (`--no-verify` skips the hook that uploads it), so
-a published change to an LFS file needs `git lfs push` for its branch.
+read as the user wrote it. Folders worked in place take no filter from the system. Not done: publication sends no LFS
+content (`--no-verify` skips the hook that uploads it), so a published change to an LFS file needs `git lfs push` for
+its branch.
+
+What git-lfs may do under codeharness's git is bounded wherever it is declared, `git lfs install` included (escape
+found on 30/11/2026: a setting of a repository's configuration, which a task working in place around it writes, ran a
+program outside the sandbox at the next checkpoint or worktree). It never downloads (`lfs.url` names nothing,
+`lfs.skipdownloaderrors`, as git itself fetches no missing object): a content the repository does not hold stays its
+pointer, in a task's worktree as in the project, until the user's own git fetches it (`git lfs pull`). It is not run at
+all, and its files are stored as they are on disk, when `lfs_runs_more` finds: an `lfs.extension.*` in any file (a
+program on every file, the user's own included); an `lfs.customtransfer.*` outside the system and global files (a
+program run to fetch, whatever address it is given); or a `url.*.insteadOf` in any file that rewrites the dead address
+(git-lfs would then reach a server, through `core.sshCommand` or a credential helper). Measured with git-lfs 3.7.1,
+which reads these keys with their case; no older one was tried. Such a project's LFS files can then read as modified,
+and « Appliquer » refuses them. Not covered: the programs a repository's configuration names for git's own network
+commands at publication (`core.sshCommand`, a credential helper).
 
 Before applying, the harness journals `task.apply_intent` with the source and target checkpoints and the Git trees
 expected before and after the patch, restricted to its touched paths. A private index computes the postimage without
