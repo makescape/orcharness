@@ -4,6 +4,12 @@
 //! compares) are the same subscription: the later one is a duplicate of the earlier
 //! one in the listing order, the borrowed CLI login first, which cannot be removed.
 //!
+//! A borrowed login that cannot run on this machine (Claude's with the engine sandbox
+//! under AppContainer and Landlock: listed unavailable, with its reason) holds no
+//! account for this rule. codeharness can neither run it nor sign it out, so counting
+//! it would leave its account usable nowhere: the same account signed in as one of
+//! codeharness's own is then the only usable listing of it, and no duplicate.
+//!
 //! Identities come from reads already made (the account views, a sign-in), kept in
 //! `<data>/provider-identities.json`: a listing never starts an engine to compare. An
 //! unknown identity is no duplicate. No secret is kept there, only what the account
@@ -143,10 +149,16 @@ pub(crate) fn duplicates(
     found
 }
 
+/// A borrowed login that cannot run here: it holds no account for the rule (module doc).
+fn out_of_reach(view: &InstanceView) -> bool {
+    view.borrowed && matches!(view.availability, super::Availability::Unavailable(_))
+}
+
 /// Sets `duplicate_of` on the views, in their order.
 pub(super) fn flag_views(data_dir: &Path, views: &mut [InstanceView]) {
     let order: Vec<(String, InstanceId)> = views
         .iter()
+        .filter(|view| !out_of_reach(view))
         .map(|view| (view.driver.clone(), view.id.clone()))
         .collect();
     let found = duplicates(&order, &known(data_dir));
@@ -167,6 +179,8 @@ pub struct ListedAccount {
 }
 
 /// The accounts of `engine` as listed, each flagged when it duplicates an earlier one.
+/// A borrowed login listed with the reason it cannot run (`error`) is left out of the
+/// comparison, as in [`flag_views`].
 pub(crate) fn flag_accounts(
     data_dir: &Path,
     engine: EngineChoice,
@@ -180,10 +194,12 @@ pub(crate) fn flag_accounts(
                 .map(|id| super::instance_of(engine, &id))
         })
         .collect();
-    let order: Vec<(String, InstanceId)> = ids
+    let order: Vec<(String, InstanceId)> = accounts
         .iter()
-        .flatten()
-        .map(|id| (engine.id().to_owned(), id.clone()))
+        .zip(&ids)
+        .filter(|(account, _)| !(account.borrowed && account.error.is_some()))
+        .filter_map(|(_, id)| id.clone())
+        .map(|id| (engine.id().to_owned(), id))
         .collect();
     let found = duplicates(&order, &known(data_dir));
     accounts
@@ -230,7 +246,8 @@ impl HarnessHost {
     /// At the end of a sign-in of `account` (a managed one: the borrowed login is
     /// refused before): when it is signed in to an account another instance of the
     /// same driver already is, it is signed out again (`sign_out`), never the other,
-    /// and the refusal names that one. `read` says who an account is signed in as now;
+    /// and the refusal names that one. A borrowed login that cannot run here is not
+    /// such an instance: its account is signed in here to be usable at all. `read` says who an account is signed in as now;
     /// it serves for the signed-in one, and for the borrowed login when its identity
     /// is not known yet.
     pub(crate) fn settle_sign_in(
@@ -253,6 +270,7 @@ impl HarnessHost {
             view.driver == engine.id()
                 && view.id != id
                 && view.auth == super::AuthMethod::Subscription
+                && !out_of_reach(view)
         });
         for view in earlier {
             if view.borrowed && !known.contains_key(view.id.as_str()) {
@@ -287,6 +305,7 @@ impl HarnessHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::Availability;
     use std::cell::Cell;
 
     fn who(email: &str, organization: Option<&str>) -> Identity {
@@ -299,6 +318,31 @@ mod tests {
 
     fn claude() -> EngineChoice {
         EngineChoice::parse("claude").unwrap()
+    }
+
+    /// A host whose engines start without their profile: the CLI's login runs there on
+    /// every platform, as it does on macOS with the profile.
+    fn host_without_engine_sandbox(data_dir: &Path) -> HarnessHost {
+        use codeharness_core::flags::{write_file, Flag};
+        write_file(data_dir, Flag::EngineSandbox, Some(false)).unwrap();
+        HarnessHost::open(data_dir.to_path_buf())
+    }
+
+    /// Why this host's engine sandbox cannot run Claude's CLI login, if it cannot.
+    fn cli_refusal(host: &HarnessHost) -> Option<&'static str> {
+        let flags = &host.ready_ref().unwrap().flags;
+        let engine_sandbox = codeharness_core::engine::engine_sandboxed(flags);
+        (claude().instances().borrowed_refusal)(engine_sandbox)
+    }
+
+    fn account(id: &str, error: Option<&str>) -> EngineAccount {
+        EngineAccount {
+            id: id.into(),
+            label: None,
+            created_at_ms: None,
+            error: error.map(Into::into),
+            borrowed: id == "cli",
+        }
     }
 
     #[test]
@@ -332,7 +376,7 @@ mod tests {
     #[test]
     fn the_listing_flags_the_managed_duplicate_never_the_borrowed_login() {
         let dir = tempfile::tempdir().unwrap();
-        let host = HarnessHost::open(dir.path().to_path_buf());
+        let host = host_without_engine_sandbox(dir.path());
         remember(
             dir.path(),
             &id("claude-cli"),
@@ -370,17 +414,10 @@ mod tests {
             .unwrap();
         assert!(cli.get("duplicateOf").is_none());
         // The account list says the same.
-        let account = |id: &str| EngineAccount {
-            id: id.into(),
-            label: None,
-            created_at_ms: None,
-            error: None,
-            borrowed: id == "cli",
-        };
         let listed = flag_accounts(
             dir.path(),
             claude(),
-            vec![account("cli"), account("default")],
+            vec![account("cli", None), account("default", None)],
         );
         assert_eq!(listed[1].duplicate_of, Some(id("claude-cli")));
         assert_eq!(listed[0].duplicate_of, None);
@@ -427,10 +464,152 @@ mod tests {
         assert_eq!(duplicate(&host), None);
     }
 
+    /// The dead end this rule had: the CLI's login listed unavailable (it cannot run in
+    /// the engine's sandbox) still made the same account, signed in as one of
+    /// codeharness's own, its duplicate, hidden wherever an instance is chosen. Whatever
+    /// the platform: the views are made here.
+    #[test]
+    fn a_borrowed_login_out_of_reach_makes_no_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        for instance in ["claude-cli", "claude", "claude-travail-1"] {
+            remember(
+                dir.path(),
+                &id(instance),
+                Some(who("kev@example.com", None)),
+            );
+        }
+        let view = |instance: &str, availability: Availability| InstanceView {
+            id: id(instance),
+            driver: "claude".into(),
+            label: None,
+            auth: super::super::AuthMethod::Subscription,
+            borrowed: instance == "claude-cli",
+            default: instance == "claude",
+            availability,
+            created_at_ms: None,
+            legacy_account: None,
+            duplicate_of: None,
+            endpoint: None,
+            base_url: None,
+        };
+        let flagged = |cli: Availability, default: Availability| {
+            let mut views = vec![
+                view("claude-cli", cli),
+                view("claude", default),
+                view("claude-travail-1", Availability::Ready),
+            ];
+            flag_views(dir.path(), &mut views);
+            views
+                .into_iter()
+                .map(|v| v.duplicate_of.map(|d| d.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let unavailable = || Availability::Unavailable("hors du sandbox".into());
+        // Out of reach: the default instance is the account's one usable listing, and
+        // the rule goes on between codeharness's own instances.
+        assert_eq!(
+            flagged(unavailable(), Availability::Ready),
+            [None, None, Some("claude".to_owned())]
+        );
+        // Within reach, the rule as before.
+        assert_eq!(
+            flagged(Availability::Ready, Availability::Ready),
+            [
+                None,
+                Some("claude-cli".to_owned()),
+                Some("claude-cli".to_owned())
+            ]
+        );
+        // Only the borrowed login: an instance of codeharness's own that is unavailable
+        // can be signed out or removed, so it still holds its account.
+        assert_eq!(
+            flagged(unavailable(), unavailable()),
+            [None, None, Some("claude".to_owned())]
+        );
+
+        // The account list says the same, from the reason its CLI entry carries.
+        let listed = |cli_error: Option<&str>| {
+            flag_accounts(
+                dir.path(),
+                claude(),
+                vec![account("cli", cli_error), account("default", None)],
+            )
+            .into_iter()
+            .map(|a| a.duplicate_of)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(Some("hors du sandbox")), [None, None]);
+        assert_eq!(listed(None), [None, Some(id("claude-cli"))]);
+    }
+
+    /// On a real host where the engine sandbox cannot run the CLI's login (Windows and
+    /// Linux, `engine.sandbox` on): that login is listed unavailable with its reason, and
+    /// signing its account in as one of codeharness's own is kept, the only way to run it.
+    #[test]
+    fn the_account_of_a_cli_login_out_of_reach_signs_in_as_codeharness_s_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let Some(reason) = cli_refusal(&host) else {
+            if cfg!(windows) {
+                panic!("AppContainer always refuses the CLI's login");
+            }
+            codeharness_sandbox::testing::skip(
+                "le sandbox du moteur lance le login du CLI sur cette machine",
+            );
+            return;
+        };
+        let views = host.provider_instances().unwrap();
+        let cli = views
+            .iter()
+            .find(|v| v.id.as_str() == "claude-cli")
+            .unwrap();
+        assert_eq!(cli.availability, Availability::Unavailable(reason.into()));
+        // Codex's borrowed login runs in its sandbox: nothing changes for it.
+        let codex = views.iter().find(|v| v.id.as_str() == "codex-cli").unwrap();
+        assert_eq!(codex.availability, Availability::Ready);
+
+        let default = AccountId::default();
+        let read = |_: &AccountId| Some(who("kev@example.com", None));
+        host.settle_sign_in(claude(), &default, read, || panic!("rien à déconnecter"))
+            .unwrap();
+        let known = known(dir.path());
+        assert!(known["claude"].same_account(&who("kev@example.com", None)));
+        // Listed once as usable: the default instance, no duplicate of the CLI's login.
+        remember(
+            dir.path(),
+            &id("claude-cli"),
+            Some(who("kev@example.com", None)),
+        );
+        let views = host.provider_instances().unwrap();
+        let usable: Vec<&str> = views
+            .iter()
+            .filter(|v| v.driver == "claude" && v.availability == Availability::Ready)
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(usable, ["claude"]);
+        assert!(views.iter().all(|v| v.duplicate_of.is_none()));
+
+        // A second sign-in to the same account is still a duplicate, of the default one.
+        let work = host.create_engine_account(claude(), "Travail").unwrap();
+        let work = AccountId::parse(&work.id).unwrap();
+        let signed_out = Cell::new(false);
+        let error = host
+            .settle_sign_in(claude(), &work, read, || {
+                signed_out.set(true);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            error.contains("« Principal »") && error.contains("jamais listé deux fois"),
+            "{error}"
+        );
+        assert!(signed_out.get());
+    }
+
     #[test]
     fn a_sign_in_to_an_account_already_here_is_signed_out_again() {
         let dir = tempfile::tempdir().unwrap();
-        let host = HarnessHost::open(dir.path().to_path_buf());
+        let host = host_without_engine_sandbox(dir.path());
         let account = host.create_engine_account(claude(), "Travail").unwrap();
         let account = AccountId::parse(&account.id).unwrap();
         let cli = AccountId::parse("cli").unwrap();

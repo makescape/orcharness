@@ -178,7 +178,8 @@ nested: the flag still applies only to codeharness mode.
   - Claude CLI account (`cli`) on Linux and Windows: `writable_siblings` does not exist there (`~/.claude.json` writes
     to neighboring names that will be created). Decision: a clear refusal, never launch outside the sandbox or silently
     make an exception. The account list shows `CLI_UNSANDBOXABLE` ("connecte un compte dans escape" (connect an account in codeharness)), the turn refuses it
-    at startup, and "Réglages → Sandbox" says so. On macOS, the profile opens `~/.claude`, `~/.claude.json` and its
+    at startup, its instance is listed unavailable with the same reason (and is then no duplicate holder: the same
+    account signs in as one of codeharness's own, `provider-instances.md`), and "Réglages → Sandbox" says so. On macOS, the profile opens `~/.claude`, `~/.claude.json` and its
     neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login (`tests/cli_login.rs`, ignored
     by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
   - OpenCode on Linux: its local server requires `Services::EngineLoopback`, which Landlock cannot enforce (it filters
