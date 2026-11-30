@@ -25,11 +25,13 @@ pub use catalog::{AgentOrigin, AgentWarning, DeclaredAgent, DeclaredAgents, AGEN
 pub(crate) use declare::AGENT_DIRS;
 pub use model::{Resolved, Role};
 
+use super::agents::AgentSource;
 use super::rules::user_config_dir;
-use super::{Harness, HarnessError, Task};
+use super::systems::BoundSystem;
+use super::{Declaration, Harness, HarnessError, Skills, Task};
 use catalog::Context;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The user's agents, for every project: `$XDG_CONFIG_HOME/codeharness/agents`, else
 /// `~/.config/codeharness/agents`, beside the user's rules and skills.
@@ -58,15 +60,38 @@ impl Harness {
             .as_ref()
             .map(|hub| hub.servers().iter().map(|s| s.name.clone()).collect())
             .unwrap_or_default();
-        Ok(DeclaredAgents::resolve(&Context {
-            root: &task.worktree.path,
-            trusted: &trusted,
-            user: self.config.user_agents.as_deref(),
-            skills: &task.skills,
-            mcp: &mcp,
+        let system = task.system.as_ref().filter(|_| task.system_ready);
+        Ok(self.agents_in(
+            &task.worktree.path,
+            &trusted,
+            &task.skills,
+            &mcp,
             source,
-            system: task.system.as_ref().filter(|_| task.system_ready),
-        }))
+            system,
+        ))
+    }
+
+    /// The agents of a task in `root`: `trusted`, what the project's trust allows of it,
+    /// the user's and codeharness's, kept to the task's `skills` and `mcp` servers and
+    /// resolved against its `source` of sub-agents.
+    pub(super) fn agents_in(
+        &self,
+        root: &Path,
+        trusted: &[Declaration],
+        skills: &Skills,
+        mcp: &[String],
+        source: &dyn AgentSource,
+        system: Option<&BoundSystem>,
+    ) -> DeclaredAgents {
+        DeclaredAgents::resolve(&Context {
+            root,
+            trusted,
+            user: self.config.user_agents.as_deref(),
+            skills,
+            mcp,
+            source,
+            system,
+        })
     }
 
     /// Resolves the agents of `task` again; journaled (`agents.loaded`) when they are
