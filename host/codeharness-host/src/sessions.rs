@@ -697,6 +697,16 @@ impl HarnessHost {
         };
         let view = {
             let mut sessions = self.sessions()?;
+            // The one engine never set up ahead: OpenCode's native driver keeps its
+            // conversation on OpenCode's own server (the user's, possibly another
+            // machine), where connecting creates a session the harness could not be sure
+            // to remove if no message came, and where its tools run outside the kernel.
+            if engine.is_native() {
+                return Err(format!(
+                    "{} ne se prépare pas d’avance : sa session s’ouvre sur le serveur OpenCode, au premier message",
+                    engine.name()
+                ));
+            }
             let (spec, print) = self.new_task(&wanted, permission_mode, runtime.as_ref())?;
             match (ready.prepared.get(&task_id), sessions.get(&task_id)) {
                 (Some(entry), Some(session))

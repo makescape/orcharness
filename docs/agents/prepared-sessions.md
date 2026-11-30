@@ -28,6 +28,33 @@ an empty `CLAUDE_CONFIG_DIR`): spawn and `initialize` 0.55 to 1.5 s, then `syste
 that warm process. How much of the 6 s of a signed-in, sandboxed first turn this removes has to be read in the journal
 of a real session on the new build (`turn.started` to `engine.claude.init`).
 
+## The default for every engine
+
+Loading at once when a session opens is the intended behaviour for every engine, as Claude Code's own CLI loads when
+it is launched. The harness cannot know by itself that a window opened on a folder, so it takes one call, the same
+for every engine, with no flag and no option to remember: `harness_prepare`. A client makes it:
+
+- when a session opens (a folder and an engine are known);
+- when the folder, the engine or the instance changes (a new task id, after `harness_delete` of the previous one).
+
+Not when the model or the permission mode changes: both come with the first message. Per engine, through
+`Engine::warm` (nothing is engine-specific in the host):
+
+| Engine | Set up by the preparation | Left to the first turn |
+| --- | --- | --- |
+| Codex | task, app-server process, sign-in check, `thread/start` | `turn/start` |
+| Claude Code (bridge or `claude -p`) | task, sign-in check, the process and its `initialize` | the user message |
+| ACP agents | task, the agent's process, `initialize`, `session/new` | model and mode of the session, `session/prompt` |
+| OpenRouter and OpenAI-compatible instances (API) | task, the key read from the vault, the model catalog | the HTTPS request: there is no process and no session to start, and no request is made with the key before the message |
+| OpenCode (native driver) | **nothing: `harness_prepare` is refused** | everything, as before |
+
+OpenCode's native driver is the one engine not prepared. Connecting it creates a session on OpenCode's own server
+(the user's, possibly on another machine) and records it for the task (`native-opencode/sessions`); a prepared task
+that got no message would leave that session there, which the harness has no tested way to remove, and its tools run
+outside the kernel and the sandbox. The refusal says so (« ne se prépare pas d’avance »); `harness_start` then starts
+it cold as before. Preparing it would take removing the remote session and its record when a prepared task is
+released, verified against a real OpenCode, which this machine does not have.
+
 ## The call
 
 `harness_prepare` takes the fields of `harness_start` that make the task, and no message (`Prepare` in
@@ -65,7 +92,8 @@ skills, MCP, the engine's connection (`session.engine_ready`), then `Engine::war
 
 - Claude Code: its process and `initialize` (no message is sent);
 - Codex: `thread/start` (its app-server already runs since the connection; no `turn/start`);
-- other engines: nothing more than the connection;
+- an ACP agent: `session/new` (its process already runs since the connection; no `session/prompt`);
+- an API engine: nothing more than the connection, which starts no process;
 - with `runtime.context`, nothing: the first turn sets the engine up itself.
 
 No turn exists before the message: no prompt is sent, no model is asked, nothing is charged, no kernel cell runs. The
@@ -105,5 +133,6 @@ whole path with the scripted Codex on Unix, and `warming_starts_claude_code_with
 in `codeharness-engine-claude/tests/claude.rs` checks `warm` against the fake Claude Code; both files are Unix-only:
 **these two tests were written on Windows and have not been compiled or run**.
 
-Not verified: Claude prepared with an account (above); the 15-minute expiry in a real daemon (its critical section is
+Not verified: Claude prepared with an account (above); an ACP agent or an API engine prepared for real (`warm` of
+the ACP engine is `open_session`, the call its first turn made; no test of it was added, its tests are Unix-only); the 15-minute expiry in a real daemon (its critical section is
 tested, not the wait); macOS and Linux; a trust card raised by a preparation.

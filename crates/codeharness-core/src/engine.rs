@@ -754,8 +754,10 @@ pub trait Engine: Send {
     }
     /// Starts, without a prompt, what the first turn would otherwise wait for: the
     /// engine's own process, its empty conversation. No model request is made and nothing
-    /// is charged; the turn that follows behaves as if this had not been called. Nothing
-    /// by default: an engine that has nothing to start ahead ignores it. Never called once
+    /// is charged; the turn that follows behaves as if this had not been called. Every
+    /// engine with a process or a session of its own implements it (Codex, Claude Code,
+    /// ACP agents); nothing by default, for an engine that only makes requests (the API
+    /// engines). Never called once
     /// a turn ran, nor for a task whose first turn sets the engine up itself
     /// (`runtime.context`).
     fn warm(&mut self) -> Result<(), EngineError> {
