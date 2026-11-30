@@ -230,3 +230,62 @@ pub(crate) fn physical_memory() -> Option<u64> {
             .then_some(status.ullTotalPhys)
     }
 }
+
+/// The update sequence number NTFS last gave `path` (`FSCTL_READ_FILE_USN_DATA`), a link
+/// read as itself: it changes at every write of a file, where its timestamp may not (one
+/// clock tick, about 15 ms, holds several writes). `None` on a volume without a change
+/// journal (FAT, a network share) or a path that cannot be opened.
+pub fn change_number(path: &Path) -> Option<i64> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    const FSCTL_READ_FILE_USN_DATA: u32 = 0x0009_00EB;
+    let name = wide(path.as_os_str());
+    // SAFETY: `name` is NUL-terminated; the handle is owned and closed on drop; the
+    // buffer outlives the call that fills it, and only bytes it wrote are read.
+    unsafe {
+        let handle = CreateFileW(
+            name.as_ptr(),
+            // No access right: attributes only, as `lstat`; a folder opens too.
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        );
+        if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let handle = OwnedHandle::from_raw_handle(handle);
+        let mut record = [0u64; 128];
+        let mut written = 0u32;
+        let read = DeviceIoControl(
+            std::os::windows::io::AsRawHandle::as_raw_handle(&handle),
+            FSCTL_READ_FILE_USN_DATA,
+            null(),
+            0,
+            record.as_mut_ptr().cast(),
+            size_of::<[u64; 128]>() as u32,
+            &mut written,
+            null_mut(),
+        );
+        if read == 0 || written < 48 {
+            return None;
+        }
+        let bytes: &[u8] = std::slice::from_raw_parts(record.as_ptr().cast(), written as usize);
+        let at = match u16::from_le_bytes([bytes[4], bytes[5]]) {
+            // USN_RECORD_V2: the file reference numbers are 8 bytes each.
+            2 => 24,
+            // USN_RECORD_V3: 16 bytes each.
+            3 if written >= 48 => 40,
+            _ => return None,
+        };
+        let usn = i64::from_le_bytes(bytes[at..at + 8].try_into().ok()?);
+        // Zero: the volume keeps no change journal, nothing to compare.
+        (usn != 0).then_some(usn)
+    }
+}

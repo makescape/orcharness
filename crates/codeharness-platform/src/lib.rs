@@ -16,7 +16,7 @@ pub mod terminal;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::user_sid;
+pub use windows::{change_number, user_sid};
 
 /// Unblocks every signal of the calling thread: call it first in `main`, before any thread
 /// or child starts. A process inherits the signal mask of the thread that started it, and
