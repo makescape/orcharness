@@ -2267,19 +2267,23 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let (started_tx, started) = mpsc::channel();
-        let started_tx = Mutex::new(started_tx);
+        let (connected_tx, connected) = mpsc::channel();
+        let (started_tx, connected_tx) = (Mutex::new(started_tx), Mutex::new(connected_tx));
         std::thread::spawn(move || {
             serve_hosts(
                 &theirs,
                 Arc::new(move |job: &Job| {
-                    if job.text == "late.example" {
-                        // The worker is in its connect: the cancel may come now.
-                        let _ = started_tx.lock().unwrap().send(());
-                        while !job.over() {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
+                    if job.text != "late.example" {
+                        return TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()));
                     }
-                    TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()))
+                    // The worker is in its connect: the cancel may come now.
+                    let _ = started_tx.lock().unwrap().send(());
+                    while !job.over() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let stream = TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()));
+                    let _ = connected_tx.lock().unwrap().send(());
+                    stream
                 }),
             )
         });
@@ -2288,16 +2292,23 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the worker never took the request");
         send(&ours, &message(CANCEL, 1, b""), None, 0).unwrap();
-        if let Some((answer, fd)) = wait_message(&ours, Duration::from_millis(500)) {
-            assert!(fd.is_none(), "a socket was sent for a cancelled request");
-            assert_eq!(answered(&answer).map(|(_, id)| id), Some(1));
-        }
+        // Its connect done, its socket reaches the helper's queue before the next
+        // request is even made: whatever it sends for it comes before that answer.
+        connected
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the cancelled connect never finished");
         ask(&ours, ASK_HOST, 2, "next.example");
-        let (answer, fd) = wait_message(&ours, Duration::from_secs(2)).expect("helper gone");
-        assert_eq!(
-            (answered(&answer), fd.is_some()),
-            (Some((CONNECTED, 2)), true)
-        );
+        loop {
+            let (answer, fd) = wait_message(&ours, Duration::from_secs(5)).expect("helper gone");
+            match answered(&answer) {
+                Some((CONNECTED, 2)) => {
+                    assert!(fd.is_some());
+                    break;
+                }
+                Some((_, 1)) => assert!(fd.is_none(), "a socket was sent for a cancelled request"),
+                other => panic!("unexpected answer {other:?}"),
+            }
+        }
     }
 
     /// Closes `stream` with a reset (`SO_LINGER` 0).
