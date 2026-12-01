@@ -71,6 +71,8 @@ const FAKE_VARS: &[&str] = &[
     "FAKE_CALLS",
     "FAKE_LIFETIME",
     "FAKE_FOR",
+    "FAKE_CALL_AT_INTERRUPT",
+    "FAKE_STEER",
 ];
 
 // The fake is configured through process env vars: run these tests one at a time.
@@ -1335,6 +1337,7 @@ fn a_call_pending_at_a_confirmed_interrupt_is_answered_as_aborted() {
         ("FAKE_SIGNED_IN", "1"),
         ("FAKE_TURN", "tools"),
         ("FAKE_LIFETIME", "30"),
+        ("FAKE_CALL_AT_INTERRUPT", "1"),
     ]) else {
         return;
     };
@@ -1371,6 +1374,25 @@ fn a_call_pending_at_a_confirmed_interrupt_is_answered_as_aborted() {
     assert_eq!(answer["result"]["success"], false);
     assert_eq!(
         answer["result"]["contentItems"][0]["text"],
+        "Operation aborted"
+    );
+    // The call that arrived while the interrupt was being confirmed is answered the same.
+    let late = (0..100)
+        .find_map(|_| {
+            let late = fake.log().into_iter().find_map(|e| {
+                e.get("received")
+                    .filter(|m| m["id"] == "late-call")
+                    .cloned()
+            });
+            if late.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            late
+        })
+        .expect("the call that came during the interrupt is answered");
+    assert_eq!(late["result"]["success"], false);
+    assert_eq!(
+        late["result"]["contentItems"][0]["text"],
         "Operation aborted"
     );
 }

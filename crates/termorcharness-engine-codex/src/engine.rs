@@ -1024,11 +1024,18 @@ impl Engine for CodexEngine {
                 Duration::from_secs(2),
             );
             // Requests may already be queued when the crossing is detected. They
-            // are never answered here: that would let the model continue.
+            // are never answered here: that would let the model continue. The tool calls
+            // among them are answered as aborted once the interrupt is confirmed.
+            let mut calls = Vec::new();
             while let Some(remaining) = limit.checked_duration_since(Instant::now()) {
                 let (method, params) = match self.server.next_message(remaining) {
                     Ok(Some(Message::Notification { method, params })) => (method, params),
-                    Ok(Some(Message::Request { .. })) => continue,
+                    Ok(Some(Message::Request { id, method, .. })) => {
+                        if method == "item/tool/call" {
+                            calls.push(id);
+                        }
+                        continue;
+                    }
                     Ok(None) | Err(_) => break,
                 };
                 match method.as_str() {
@@ -1045,7 +1052,7 @@ impl Engine for CodexEngine {
                         // The turn is over: a call it left waiting can no longer let the
                         // model go on, and an answer keeps the thread free of a dangling
                         // call (the same text Claude gets, `engine/mcp.rs`).
-                        if let Some(id) = self.pending_call.take() {
+                        for id in self.pending_call.take().into_iter().chain(calls.drain(..)) {
                             let _ = self
                                 .server
                                 .respond(&id, dynamic_response(false, "Operation aborted"));

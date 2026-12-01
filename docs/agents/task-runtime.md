@@ -256,8 +256,9 @@ the machine host (desktop, SSH) has no setting and keeps 64; Terminal-Bench lift
   (`EngineExit { cap: true }`, which the restart budget does not count); the same session refuses another prompt
   ("session Claude arrêtée"), so the host starts a new Claude Code with the journal's summary in its instructions on
   the next message (`engine-restarts.md`). Codex receives `turn/interrupt` and keeps its thread: the next message is a
-  new turn on it. Once Codex confirms the interrupted turn (`turn/completed`, waited up to 3 s), the call left pending
-  is answered with a failed result, "Operation aborted" (the text pi gives such a call), never before: an answer
+  new turn on it. Once Codex confirms the interrupted turn (`turn/completed`, waited up to 3 s), the call left pending,
+  and any `run_code` call that arrived during that wait, is answered with a failed result, "Operation aborted" (the
+  text pi gives such a call), never before: an answer
   earlier would let the model go on. Without that confirmation it stays unanswered. What a real app-server does with
   the late answer is unverified: the fake logs it (`late_answer`), and the 0.172.0 schema has a
   `serverRequest/resolved` notification (which the engine ignores), but no observation shows an interrupt emits it.

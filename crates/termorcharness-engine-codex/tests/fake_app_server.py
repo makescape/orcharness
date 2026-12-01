@@ -29,6 +29,8 @@ FAKE_TURN=noise    for FAKE_FOR seconds, every 0.05 s, notifications that are no
                    model producing (another turn's and another thread's deltas, rate limits, a
                    retry announced, a command's output, a native command's item started and
                    completed, an empty delta of this turn, an unknown method), then nothing more
+FAKE_CALL_AT_INTERRUPT=1  with `tools`: a new `run_code` call (`late-call`) reaches the client
+                   between its `turn/interrupt` and the interrupted `turn/completed`
 FAKE_LIFETIME=s    the fake exits by itself after s seconds, whatever the client waits for
 FAKE_STRICT=1      every turn has its own id (`U<n>`) and request ids (`s-1-U<n>`, `s-2-U<n>`);
                    `turn/interrupt` drops the turn's pending request (`pending_at_interrupt`)
@@ -429,6 +431,10 @@ def main():
             interrupts[turn_id].set()
             # The worker sees the interruption before the turn is said complete.
             log({"worker_stopped": turn_id, "seen": stopped_workers[turn_id].wait(5)})
+            if os.environ.get("FAKE_CALL_AT_INTERRUPT") == "1":
+                send({"id": "late-call", "method": "item/tool/call", "params": {
+                    "threadId": current_thread, "turnId": turn_id, "callId": "late-call",
+                    "tool": "run_code", "arguments": {"code": "print('late')"}}})
             send({"method": "turn/completed", "params": {"threadId": current_thread,
                   "turn": {"id": turn_id, "status": "interrupted", "items": []}}})
         elif method == "turn/interrupt" and os.environ.get("FAKE_TURN") == "hang_once":
