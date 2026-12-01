@@ -41,15 +41,20 @@ these conditions:
   outside the isolated kernel (`isolation: native`).
 - A kernel session never starts it (`EngineChoice::agent_engines` already guarantees this).
 - The entry has a `gate` (`Entry::gate`, agy: `engines.agy`), and every entry on trial must have one (unit test in
-  `engines/acp_native.rs`). A gated entry is not in `ENGINES` but in `GATED`, so nothing that reads the registry
-  without flags sees it: `EngineChoice::parse`, `all`, `descriptors`, `ENGINE_IDS`, the delegation lists. A host
-  adds back the gated entries its flags open when it starts (`engines::registry`, `EngineChoice::parse_open`,
-  `HarnessHost::engine`): listings, models, maintenance, start, resume, provider instances, engine places and
-  limits all resolve through it. `EngineChoice::parse_on` (sessions already bound, instances) reads the flags now.
-  While the flag is off, a name that resolves to it is refused as on standby, saying to set `engines.agy` in
-  `flags.json` or `TERMORCHARNESS_FLAGS` and restart: the window cannot set it (`harness_flag_set` refuses it).
-  `harness_activity` counts it only once the journal has work of it. No session delegates to a gated entry, flag on
-  or off. `tests/agy_standby.rs` walks every path with the flag off, a fake `agy` proving none runs it.
+  `engines/acp_native.rs`). `EngineChoice::parse` resolves it like any engine. The gate is one host check,
+  `HarnessHost::admit`, against the flags this host read when it opened: every public host method and RPC handler
+  that receives or resolves an engine (models, start, prepare, resume, maintenance and updates, accounts, places
+  and limits, provider instances, catalogs) calls it first, before it probes, spawns, journals or lists anything,
+  so a choice parsed by a client or given by another host is refused all the same. While the flag is off, the
+  refusal says agy is on standby and to set `engines.agy` in `flags.json` or `TERMORCHARNESS_FLAGS`, then restart:
+  the window cannot set it (`harness_flag_set` refuses it). Lists leave it out: `harness_engines`, provider
+  instances (a saved one too), engine places (a kept limit too), `harness_activity` (old turns too), the catalog
+  without an engine, and the engines an unknown name is told. No session delegates to a gated entry, flag on or
+  off. `tests/agy_standby.rs` walks every path with the flag off, a fake `agy` proving none runs it, and starts a
+  session on it with the flag on.
+- Local validation is an operator's explicit action and stays allowed whatever the flag: `validate-engine agy
+  <programme> <dossier-de-données>` and the compatibility validation runner (`compat/validation/runner.rs`) run the
+  contract suite against the real binary, which is how its owner will test agy once he has an account.
 - Like the other native engines, it runs outside the engine sandbox, on its user's own profile and login: its OS
   keyring login could not be reached from an engine sandbox profile anyway. Whether it can run under the sandbox
   is measured later (below).
