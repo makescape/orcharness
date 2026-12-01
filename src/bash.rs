@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Environment variables copied into the sandbox. Everything else (API keys,
 /// tokens, cloud credentials) is dropped: the child starts from an empty env.
-const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"];
+pub const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"];
 
 /// After the shell exits, how long to wait for background processes that
 /// still hold the output pipe before returning what was read so far.
@@ -26,7 +26,13 @@ pub struct Output {
     pub duration: Duration,
 }
 
-pub fn run(command: &str, workdir: &Path, timeout: Duration) -> std::io::Result<Output> {
+/// `env` is added to the allowlisted variables (proxy, placeholder tokens).
+pub fn run(
+    command: &str,
+    workdir: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> std::io::Result<Output> {
     let start = Instant::now();
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
@@ -42,6 +48,7 @@ pub fn run(command: &str, workdir: &Path, timeout: Duration) -> std::io::Result<
             cmd.env(key, value);
         }
     }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     let mut child = cmd.spawn()?;
     let buf = Arc::new(Mutex::new(Capture::default()));
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -183,6 +190,7 @@ mod tests {
             "echo out; echo err >&2; exit 3",
             &tmp(),
             Duration::from_secs(5),
+            &[],
         )
         .unwrap();
         assert_eq!(out.exit_code, Some(3));
@@ -192,7 +200,7 @@ mod tests {
 
     #[test]
     fn env_is_limited_to_allowlist() {
-        let out = run("env", &tmp(), Duration::from_secs(5)).unwrap();
+        let out = run("env", &tmp(), Duration::from_secs(5), &[]).unwrap();
         for line in out.text.lines() {
             let name = line.split('=').next().unwrap();
             // bash itself exports PWD, SHLVL and `_`.
@@ -206,7 +214,13 @@ mod tests {
     #[test]
     fn timeout_kills_process_group() {
         let start = Instant::now();
-        let out = run("sleep 30 & sleep 30", &tmp(), Duration::from_millis(300)).unwrap();
+        let out = run(
+            "sleep 30 & sleep 30",
+            &tmp(),
+            Duration::from_millis(300),
+            &[],
+        )
+        .unwrap();
         assert!(out.timed_out);
         assert!(out.text.contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(5));
