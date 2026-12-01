@@ -935,8 +935,12 @@ impl Engine for ClaudeEngine {
         let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
         let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
         let stop = self.stop_probe.clone();
-        let process = self.ensure_process()?;
+        self.ensure_process()?;
         if Some(mode) != applied {
+            // Unknown until its answer: Claude Code applies a mode before it confirms it, so
+            // a wait cut short (a stop, a timeout) leaves the next prompt to send it again.
+            self.applied_permission_mode = None;
+            let process = self.ensure_process()?;
             process
                 .control_watched(
                     json!({ "subtype": "set_permission_mode", "mode": mode.wire() }),

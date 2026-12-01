@@ -48,6 +48,7 @@ impl Fake {
         std::env::remove_var("FAKE_LATE");
         std::env::remove_var("FAKE_RESUMED");
         std::env::remove_var("FAKE_INIT_DELAY");
+        std::env::remove_var("FAKE_MODE_DELAY");
         std::env::remove_var("FAKE_LIFETIME");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
@@ -2882,4 +2883,69 @@ fn a_stop_answered_by_a_late_initialize_still_sends_no_prompt() {
     assert!(prompts(&fake).is_empty(), "{:?}", prompts(&fake));
     drop(admitted);
     harness.close_task(task).unwrap();
+}
+
+/// A Stop that cuts the wait for `set_permission_mode` leaves the mode Claude Code runs in
+/// unknown (it may have applied it): the next prompt sends its mode again, even the one the
+/// engine had applied before.
+#[test]
+fn a_stop_during_set_permission_mode_makes_the_next_turn_send_its_mode_again() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "hang"),
+        ("FAKE_MODE_DELAY", "3"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stopped.clone();
+    engine.watch_stop(termorcharness_core::engine::StopProbe::new(move || {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| "arrêté par l’utilisateur".to_owned())
+    }));
+    let modes = |fake: &Fake| -> Vec<String> {
+        fake.log()
+            .iter()
+            .filter(|e| e["received"]["request"]["subtype"] == "set_permission_mode")
+            .map(|e| {
+                e["received"]["request"]["mode"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let stopper = {
+        let log = fake.dir.path().join("fake.log");
+        std::thread::spawn(move || {
+            let waited = std::time::Instant::now();
+            while !std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("set_permission_mode")
+            {
+                assert!(waited.elapsed() < Duration::from_secs(20), "no mode sent");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    engine.set_mode(PermissionMode::Plan).unwrap();
+    let error = engine.start_turn("Planifie").unwrap_err();
+    stopper.join().unwrap();
+    assert!(error.0.contains("arrêté par l’utilisateur"), "{error}");
+    assert!(prompts(&fake).is_empty());
+
+    // Back to the mode the engine had applied before: sent again, Claude Code may be in Plan.
+    engine.watch_stop(Default::default());
+    engine.set_mode(PermissionMode::Full).unwrap();
+    engine.start_turn("Écris").unwrap();
+    assert_eq!(modes(&fake), ["plan", "default"]);
+    assert_eq!(prompts(&fake), ["Écris"]);
 }

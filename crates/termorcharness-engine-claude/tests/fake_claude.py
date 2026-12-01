@@ -53,6 +53,7 @@ FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, 
                    output limit before any answer; the retry hangs until interrupted
 FAKE_TURN=api_retry  for FAKE_FOR seconds (default 2.5), an `api_retry` every 0.3 s (529, overloaded) and
                    nothing else, then the turn goes on as `tool`
+FAKE_MODE_DELAY=s  `set_permission_mode` is applied at once, then answered s seconds late
 FAKE_INIT_DELAY=s  `initialize` is answered s seconds late (a cold start), after its MCP handshake
 FAKE_LATE=s        the interrupted turn's last answer (no prompt echo) and its aborted result come s
                    seconds after the interrupt's receipt
@@ -555,6 +556,8 @@ def stream():
                     reply, stopped = interrupt()
                 if request["subtype"] == "set_permission_mode":
                     permission_mode = request["mode"]
+                    if os.environ.get("FAKE_MODE_DELAY"):
+                        time.sleep(float(os.environ["FAKE_MODE_DELAY"]))
                 if request["subtype"] == "get_context_usage":
                     maximum = 200000 if os.environ.get("FAKE_TURN", "").startswith("reasoning_") else 100
                     reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": 5, "kind": "used"}],
