@@ -27,7 +27,7 @@ pub use account::{probe, AccountProbe};
 pub use catalog::models;
 pub use mcp::mcp_reply;
 
-use crate::stream::ClaudeProcess;
+use crate::stream::{ClaudeProcess, StreamError};
 use crate::{auth, context, ClaudeConfig, Mode, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
 use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
@@ -244,12 +244,14 @@ fn account_signed_in(initialized: &Value) -> Option<auth::Status> {
 }
 
 /// Claude Code's process in `cwd` and its answer to `initialize`: no message is sent. A
-/// failure of `initialize` comes with how the process ended.
+/// failure of `initialize` comes with how the process ended. A stop of the turn (`stop`) seen
+/// while it waits for that answer gives the start up: the process is dropped, which ends it.
 fn launch(
     config: &ClaudeConfig,
     cwd: &Path,
     web_search: Option<&termorcharness_core::engine::WebSearchSandbox>,
     turn_timeout: Duration,
+    stop: &termorcharness_core::engine::StopProbe,
 ) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
     let command = if let Some(search) = web_search {
         config.web_search_command(cwd, &search.worktree)
@@ -262,13 +264,15 @@ fn launch(
     if config.mode == Mode::Termorcharness && web_search.is_none() {
         request["sdkMcpServers"] = json!([MCP_SERVER]);
     }
-    let initialized = process.control(
+    let initialized = process.control_watched(
         request,
         config.request_timeout,
         &mut answer_outside_turn(config.capabilities),
+        &mut || stop.check().map_err(|error| error.0),
     );
     let initialized = match initialized {
         Ok(initialized) => initialized,
+        Err(StreamError::Stopped(reason)) => return Err((EngineError(reason), None)),
         Err(error) => {
             let error = error.to_string();
             let exit = process
@@ -318,7 +322,7 @@ impl ClaudeEngine {
         // What `warm` leaves to the first turn is left to it here too.
         let started = match config.persist_session {
             true => None,
-            false => launch(&config, &cwd, None, turn_timeout).ok(),
+            false => launch(&config, &cwd, None, turn_timeout, &Default::default()).ok(),
         };
         let Some((process, initialized)) = started else {
             let mut engine = Self::connect(config, turn_timeout)?;
@@ -443,6 +447,7 @@ impl ClaudeEngine {
                 &cwd,
                 self.web_search.as_ref(),
                 self.turn_timeout,
+                &self.stop_probe,
             );
             match started {
                 Ok((process, _)) => self.process = Some(process),
@@ -957,13 +962,15 @@ impl Engine for ClaudeEngine {
         let session = self.session_id.clone().unwrap_or_default();
         let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
         let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
+        let stop = self.stop_probe.clone();
         let process = self.ensure_process()?;
         if Some(mode) != applied {
             process
-                .control(
+                .control_watched(
                     json!({ "subtype": "set_permission_mode", "mode": mode.wire() }),
                     timeout,
                     &mut answer_outside_turn(capabilities),
+                    &mut || stop.check().map_err(|error| error.0),
                 )
                 .map_err(err)?;
             self.applied_permission_mode = Some(mode);

@@ -99,9 +99,12 @@ within a ceiling. It cuts when the turn timeout (900 s, `--turn-timeout`) has pa
 result sent back, as before, and either the model of the current request wrote nothing new for `ACTIVITY_WINDOW` (300 s)
 or `ACTIVITY_CEILING` (4) turn timeouts have passed since that prompt or result (3,600 s with 900 s). The deadline is
 `min(max(turn timeout, last activity + 300 s), prompt + 4 × turn timeout)` (`termorcharness_core::engine::turn_deadline`).
-Before the engine shows that the provider accepted the prompt (`Engine::prompt_accepted`, when the turn's stop also starts
-being watched), there is no extension at all. The deadline is never earlier than before: a silent turn is cut at the
-same instant, with the same error, the same stop of the engine as a cap and the same events. Only the receive loop waits
+Before the engine shows that the provider accepted the prompt (`Engine::prompt_accepted`), there is no extension at
+all. The turn's stop is watched from then on by Codex and ACP agents, and by Claude Code from its start (its
+`initialize`, its permission mode, its request before any frame: [task-runtime.md](task-runtime.md#stopping-a-turn)).
+The deadline is never earlier than before: a silent turn is cut at the same instant, with the same error and the same
+events. At the cut Claude Code is interrupted and keeps its session once the interrupt is confirmed (since 01/12/2026);
+it is stopped as a cap only when it is not, as an ACP agent always is. Only the receive loop waits
 for the extended deadline. During Claude's recovery of a cut or stalled request, the turn timeout still bounds the
 receipt of new frames, as before: a recovery that has not ended by then fails as a cap. A terminal result already
 buffered can still be settled after it when the interrupt's receipt never came, then the engine is torn down. The stall watchdog fires only before the turn timeout, as before, and past
@@ -145,7 +148,7 @@ without calling a tool is cut at four turn timeouts, with the turn timeout's err
 by the budget in tokens and dollars as far as the engine reports usage during the turn (an ACP agent reports its tokens
 only in its final answer to `session/prompt`: its turn can cross the budget before that answer), the tool-call limit (`max_tool_calls`, [task-runtime.md](task-runtime.md#turn-limits)),
 the model's output limit and a stop of the turn (`Session::stop_turn`, or the user's `harness_stop`, seen within
-`STOP_POLL`, 1 s, once the provider took the prompt). An interruption does not end the turn, and a close raises the stop only with plans or RLM on
+`STOP_POLL`, 1 s, once the provider took the prompt; from its start for Claude Code). An interruption does not end the turn, and a close raises the stop only with plans or RLM on
 ([task-runtime.md](task-runtime.md#stopping-a-turn)): such a close can now wait up to the ceiling instead of the turn
 timeout.
 

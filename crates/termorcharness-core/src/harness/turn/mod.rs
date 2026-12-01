@@ -348,11 +348,18 @@ impl Harness {
             return Err(HarnessError::Stopped(reason));
         }
         self.check_task_system(task)?;
-        // Watched by the engine itself, only once it reads that the provider took the
-        // prompt (`Engine::watch_stop`); before that, nothing changes.
+        // Watched by the engine itself while it waits (`Engine::watch_stop`): once it reads
+        // that the provider took the prompt, or from its start for Claude Code.
         let stop_probe = task.turn_control.stop_probe();
         engine.watch_stop(stop_probe.clone());
-        self.start_runtime_turn(task, consigne, engine)?;
+        // A stop the engine saw while it started (a cold Claude Code's `initialize`): the turn
+        // ends as one stopped before it began, its prompt never sent.
+        if let Err(error) = self.start_runtime_turn(task, consigne, engine) {
+            return Err(match stop_probe.take_seen() {
+                Some(reason) => HarnessError::Stopped(reason),
+                None => error,
+            });
+        }
         if engine.prompt_accepted() {
             if self.jobs_enabled() {
                 self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;

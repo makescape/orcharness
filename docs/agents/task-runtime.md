@@ -351,9 +351,13 @@ else from what its requests announced. Frames of that turn that come after its r
 interrupt (test `late_frames_of_a_stopped_turn_never_reach_the_next_one`). Codex `turn/interrupt` and its 3 s drain, an ACP agent cancelled then stopped as a cap. For a
 stopped engine `exited()` reports the capped stop, and the session's status says the same.
 
-**Before that acceptance**, Claude Code watches the stop too (since 01/12/2026): a slow start or the API's own retries
-can keep it mute for minutes. Seen there, the engine interrupts the request itself, since the harness settles nothing
-for a turn whose prompt was not taken, and keeps its session as above. Every other engine is unchanged: no probe, guard
+**Before that acceptance**, Claude Code watches the stop too (since 01/12/2026), from its start: a cold `initialize`,
+its `set_permission_mode` and its request before any frame of the model (a slow start, the API's own retries) can keep
+it mute for minutes. Seen during the start (`ClaudeProcess::control_watched`, every `STOP_POLL`), the prompt is never
+sent and the turn ends as one stopped before it began (`reason: interrupted`; a process whose `initialize` was cut is
+dropped and started again at the next message; test `a_stop_during_a_cold_start_ends_the_turn_before_its_prompt`).
+Seen once the prompt is sent, the engine interrupts the request itself, since the harness settles nothing for a turn
+whose prompt was not taken, and keeps its session as above. Every other engine is unchanged: no probe, guard
 or early exit before acceptance, the frame that says the prompt was taken is always read, and an engine mute before
 its first frame is not cut by a stop: it ends at its next frame or at its own timeout.
 
@@ -563,8 +567,8 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
 - Claude Code's recovery of a request cut by the output limit or the stall watchdog, after acceptance too
   (`recover_request`: the interrupt's receipt, then the result, up to the request timeout, 30 s, within the turn's
   deadline);
-- any wait before the engine shows the provider took the prompt (above): the start of Claude Code (`initialize`) and of
-  an ACP session, and the first answer of every engine but Claude Code;
+- any wait before the engine shows the provider took the prompt (above): the start of an ACP session, and the first
+  answer of every engine but Claude Code;
 - a synchronous write to a child that stopped reading its stdin (a tool result to Claude Code or an ACP agent; none);
 - Codex's requests (`thread/start`, `turn/start`: 30 s each) and its login refresh;
 - the engine's start by the host before the first turn, and its restart at a later message (`LiveEngine::start` and

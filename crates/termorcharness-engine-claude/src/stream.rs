@@ -37,6 +37,9 @@ pub enum StreamError {
     Control { what: String, message: String },
     #[error("écriture vers Claude Code : {0}")]
     Write(std::io::Error),
+    /// The wait was given up on: the running turn was stopped (`control_watched`).
+    #[error("{0}")]
+    Stopped(String),
 }
 
 fn bridge_loader_hint(error: &std::io::Error) -> &'static str {
@@ -257,12 +260,27 @@ impl ClaudeProcess {
         timeout: Duration,
         on_request: &mut dyn FnMut(&mut Self, &Value) -> Result<bool, StreamError>,
     ) -> Result<Value, StreamError> {
+        self.control_watched(request, timeout, on_request, &mut || Ok(()))
+    }
+
+    /// [`Self::control`], whose wait also asks `watch` every
+    /// [`termorcharness_core::engine::STOP_POLL`] and gives up with [`StreamError::Stopped`]
+    /// on the reason it returns: a turn stopped while Claude Code starts. Its answer, if it
+    /// comes later, is read as any stray frame.
+    pub fn control_watched(
+        &mut self,
+        request: Value,
+        timeout: Duration,
+        on_request: &mut dyn FnMut(&mut Self, &Value) -> Result<bool, StreamError>,
+        watch: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<Value, StreamError> {
         self.next_id += 1;
         let id = format!("termorcharness-{}", self.next_id);
         let what = request["subtype"].as_str().unwrap_or("contrôle").to_owned();
         self.send(&json!({ "type": "control_request", "request_id": id, "request": request }))?;
         let deadline = Instant::now() + timeout;
         loop {
+            watch().map_err(StreamError::Stopped)?;
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() {
                 return Err(StreamError::Timeout {
@@ -270,18 +288,14 @@ impl ClaudeProcess {
                     seconds: timeout.as_secs(),
                 });
             }
-            let message = match self.incoming.recv_timeout(wait) {
+            let slice = wait.min(termorcharness_core::engine::STOP_POLL);
+            let message = match self.incoming.recv_timeout(slice) {
                 Ok(Incoming::Line(message)) => message,
                 Ok(Incoming::Closed(reason)) => {
                     self.closed = Some(reason.clone());
                     return Err(self.closed_error(&reason));
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(StreamError::Timeout {
-                        what,
-                        seconds: timeout.as_secs(),
-                    })
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(self.closed_error("lecteur arrêté"))
                 }
