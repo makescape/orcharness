@@ -44,6 +44,7 @@ impl Fake {
         std::env::remove_var("FAKE_CUTS");
         std::env::remove_var("FAKE_FOR");
         std::env::remove_var("FAKE_ABORT_DELAY");
+        std::env::remove_var("FAKE_ABORT_OUTPUT");
         std::env::remove_var("FAKE_LIFETIME");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
@@ -1173,6 +1174,68 @@ fn interrupted_stream_usage_exhausts_the_budget_before_another_prompt() {
     assert!(!kinds(&harness, id)
         .iter()
         .any(|k| k == "runtime.turn_continued"));
+}
+
+/// A Stop keeps Claude Code's session, so the stopped request's own result comes back: what
+/// it counts beyond what the requests announced is charged, and the budget it crosses
+/// refuses the next message.
+#[test]
+fn a_stopped_turn_is_charged_what_its_final_result_counts() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "started_hang"),
+        ("FAKE_ABORT_OUTPUT", "100000"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-stop-budget";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    harness
+        .set_budget(
+            &mut task,
+            Budget {
+                tokens: Some(1_000),
+                usd: None,
+            },
+        )
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        control.stop("arrêté par l’utilisateur");
+    });
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    assert_eq!(engine.exited(), None);
+    // The request announced 5 tokens; its aborted result counts 100 000 of output.
+    assert!(
+        task.spend().tokens() >= 100_000,
+        "{}",
+        task.spend().tokens()
+    );
+    let refused = harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap_err();
+    assert!(
+        matches!(refused, termorcharness_core::HarnessError::Budget(_)),
+        "{refused}"
+    );
+    assert_eq!(prompts(&fake), ["Réfléchis"]);
 }
 
 #[test]

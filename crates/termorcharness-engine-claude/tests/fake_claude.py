@@ -53,6 +53,7 @@ FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, 
                    output limit before any answer; the retry hangs until interrupted
 FAKE_TURN=api_retry  for FAKE_FOR seconds (default 2.5), an `api_retry` every 0.3 s (529, overloaded) and
                    nothing else, then the turn goes on as `tool`
+FAKE_ABORT_OUTPUT=n  output tokens the aborted result of an interrupt reports (default 0)
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
@@ -188,7 +189,8 @@ def interrupt():
 
 
 def interrupted_result():
-    output = 128000 if os.environ.get("FAKE_TURN") == "reasoning_retry_tool" else 0
+    output = 128000 if os.environ.get("FAKE_TURN") == "reasoning_retry_tool" else int(
+        os.environ.get("FAKE_ABORT_OUTPUT", "0"))
     send({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": "S1",
           "user_message_uuid": prompt_id, "terminal_reason": "aborted_streaming",
           "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0], "errors": [],

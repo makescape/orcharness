@@ -820,8 +820,11 @@ impl Engine for ClaudeEngine {
         self.abandon_request(reason);
     }
 
-    /// A stopped turn may never send a result. Report at least what its requests announced.
+    /// The turn is abandoned first: the interrupted request's own result, drained there,
+    /// settles its usage (`turn_tokens`). A turn whose result never came reports at least what
+    /// its requests announced.
     fn stop_with_usage(&mut self, reason: &str) -> StoppedUsage {
+        self.abandon_turn(reason);
         let complete = self
             .turn_tokens
             .as_ref()
@@ -831,7 +834,6 @@ impl Engine for ClaudeEngine {
             termorcharness_core::usage::add_to(&mut report, &announced);
         }
         self.request_usage.clear();
-        self.abandon_turn(reason);
         StoppedUsage { report, complete }
     }
 

@@ -343,7 +343,9 @@ first, as behind a stop seen at the top of the loop: `stopped = Some(HarnessErro
 usage (`settle_stopped_usage`, the engine's own `stop_with_usage`) and makes the checkpoint, then `turn.failed` with
 `reason: interrupted`. The engine is ended as for that stop: Claude Code gets an error for its open call ("Operation
 aborted") and is interrupted, its process and session kept once the interrupted request's result confirms it (stopped
-as a cap otherwise), Codex `turn/interrupt` and its 3 s drain, an ACP agent cancelled then stopped as a cap. For a
+as a cap otherwise); its usage is settled after that interrupt, from the interrupted request's own result when it
+came (test `a_stopped_turn_is_charged_what_its_final_result_counts`: a budget it crosses refuses the next message),
+else from what its requests announced. Codex `turn/interrupt` and its 3 s drain, an ACP agent cancelled then stopped as a cap. For a
 stopped engine `exited()` reports the capped stop, and the session's status says the same.
 
 **Before that acceptance**, Claude Code watches the stop too (since 01/12/2026): a slow start or the API's own retries
