@@ -23,11 +23,13 @@ use super::rules;
 use super::run::{open_fds, quiet, SETUP_FAILED};
 use crate::Services;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::PipeWriter;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,16 +43,20 @@ const HEADER_LIMIT: usize = 8 * 1024;
 /// Bytes held per direction before reading stops.
 const BUFFER: usize = 64 * 1024;
 
-/// Workers of the helper resolving and connecting at once.
+/// Workers of the helper resolving and connecting to hosts at once.
 const WORKERS: usize = 8;
+/// Workers of the helper connecting to forwarded ports: never behind a host's request.
+const LOOPBACK_WORKERS: usize = 2;
 /// Requests the helper holds at once; past it, it reads no more until the forwarder
 /// takes its answers.
 const HELPER_HELD: usize = 256;
 
-/// One message per request to the helper ([`message`]): its kind, the link's id, then a
-/// host name or a port.
+/// One message per request to the helper ([`request`]): its kind, the link's id, the
+/// milliseconds it may take, then a host name or a port.
 const ASK_HOST: u8 = b'H';
 const ASK_LOOPBACK: u8 = b'L';
+/// The forwarder forgot this link ([`message`] with no text): its request is dropped.
+const CANCEL: u8 = b'C';
 /// The helper's answer, in any order: its code, the link's id, then the socket
 /// (`SCM_RIGHTS`) or a reason.
 const CONNECTED: u8 = 0;
@@ -97,10 +103,7 @@ pub(crate) fn start_helper(plan: &Plan) -> Result<(OwnedFd, libc::pid_t), String
                 std::process::exit(SETUP_FAILED);
             }
             let ports = plan.loopback_ports.clone();
-            serve(
-                &theirs,
-                Arc::new(move |kind, text: &str| answer(kind, text, &ports)),
-            );
+            serve(&theirs, Arc::new(move |job: &Job| answer(job, &ports)));
             std::process::exit(0)
         }
         helper => Ok((ours, helper)),
@@ -130,19 +133,74 @@ fn socket_pair() -> Result<(OwnedFd, OwnedFd), String> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// What the helper does of one request (its kind, its text): a connected socket, or
-/// the code and reason of its refusal.
-type Answer = dyn Fn(u8, &str) -> Result<TcpStream, (u8, String)> + Send + Sync;
+/// One request, as a worker takes it.
+struct Job {
+    id: u64,
+    kind: u8,
+    text: String,
+    /// When its link's own deadline passes in the forwarder.
+    deadline: Instant,
+    /// Set when the forwarder forgets its link ([`CANCEL`]).
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Job {
+    /// Its link is gone, or will be before an answer can reach it.
+    fn over(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+}
+
+/// What the helper does of one request: a connected socket, or the code and reason of
+/// its refusal.
+type Answer = dyn Fn(&Job) -> Result<TcpStream, (u8, String)> + Send + Sync;
+
+/// Answers of the workers, with their request's id.
+type Done = mpsc::Sender<(u64, Result<TcpStream, (u8, String)>)>;
+
+/// Starts `count` workers taking their jobs from `jobs`; whether they all started.
+fn workers(
+    count: usize,
+    jobs: mpsc::Receiver<Job>,
+    done: &Done,
+    wake: &Arc<PipeWriter>,
+    answer: &Arc<Answer>,
+) -> bool {
+    let jobs = Arc::new(Mutex::new(jobs));
+    (0..count).all(|_| {
+        let (jobs, done, wake, answer) = (jobs.clone(), done.clone(), wake.clone(), answer.clone());
+        std::thread::Builder::new()
+            .spawn(move || loop {
+                let job = jobs.lock().ok().and_then(|jobs| jobs.recv().ok());
+                let Some(job) = job else {
+                    return;
+                };
+                // Its client left meanwhile: nothing resolved nor connected for it.
+                let result = match job.over() {
+                    true => Err((FAILED, "demande abandonnée".into())),
+                    false => answer(&job),
+                };
+                if done.send((job.id, result)).is_err() {
+                    return;
+                }
+                let _ = (&*wake).write(&[1]);
+            })
+            .is_ok()
+    })
+}
 
 /// The helper's loop, until the other end is closed. Its workers resolve and connect,
-/// a slow name holding one of them only; this thread reads the requests and writes
-/// the answers, never blocked on either: past [`HELPER_HELD`] requests held, it reads
-/// no more until the forwarder takes answers, which it always does. Threads are
-/// allowed here: the helper is outside the PID namespace.
+/// a slow name holding one of them only, never a forwarded port, which has workers
+/// of its own; a request whose link the forwarder forgot ([`CANCEL`]) or whose
+/// deadline passed is dropped before it is resolved and between two addresses. This
+/// thread reads the requests and writes the answers, never blocked on either: past
+/// [`HELPER_HELD`] requests held, it reads no more until the forwarder takes answers,
+/// which it always does. Threads are allowed here: the helper is outside the PID
+/// namespace.
 fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
-    let (done_tx, done) = mpsc::channel::<(u64, Result<TcpStream, (u8, String)>)>();
-    let (jobs, jobs_rx) = mpsc::channel::<(u64, u8, String)>();
-    let jobs_rx = Arc::new(Mutex::new(jobs_rx));
+    let (done_tx, done) = mpsc::channel();
+    let (hosts, hosts_rx) = mpsc::channel::<Job>();
+    let (loopback, loopback_rx) = mpsc::channel::<Job>();
     // A byte per answer made, so that `poll` wakes for it.
     let Ok((wake_r, wake_w)) = std::io::pipe() else {
         return;
@@ -151,53 +209,37 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
         return;
     }
     let wake_w = Arc::new(wake_w);
-    for _ in 0..WORKERS {
-        let (jobs_rx, done_tx, wake_w, answer) = (
-            jobs_rx.clone(),
-            done_tx.clone(),
-            wake_w.clone(),
-            answer.clone(),
-        );
-        let worker = std::thread::Builder::new().spawn(move || loop {
-            let job = jobs_rx.lock().ok().and_then(|jobs| jobs.recv().ok());
-            let Some((id, kind, text)) = job else {
-                return;
-            };
-            if done_tx.send((id, answer(kind, &text))).is_err() {
-                return;
-            }
-            let _ = (&*wake_w).write(&[1]);
-        });
-        if worker.is_err() {
-            return;
-        }
+    if !workers(WORKERS, hosts_rx, &done_tx, &wake_w, &answer)
+        || !workers(LOOPBACK_WORKERS, loopback_rx, &done_tx, &wake_w, &answer)
+    {
+        return;
     }
     drop(done_tx);
-    // Requests read and not answered yet, their answer queued included.
-    let mut held = 0usize;
-    let mut outbox: VecDeque<(Vec<u8>, Option<TcpStream>)> = VecDeque::new();
+    // Requests read and not answered yet, with what cancels them.
+    let mut held: BTreeMap<u64, Arc<AtomicBool>> = BTreeMap::new();
+    let mut outbox: VecDeque<(u64, Vec<u8>, Option<TcpStream>)> = VecDeque::new();
     let mut buffer = [0u8; 512];
     loop {
         let mut drained = [0u8; 64];
         while matches!((&wake_r).read(&mut drained), Ok(read) if read > 0) {}
         while let Ok((id, result)) = done.try_recv() {
             outbox.push_back(match result {
-                Ok(stream) => (message(CONNECTED, id, b""), Some(stream)),
-                Err((code, reason)) => (message(code, id, reason.as_bytes()), None),
+                Ok(stream) => (id, message(CONNECTED, id, b""), Some(stream)),
+                Err((code, reason)) => (id, message(code, id, reason.as_bytes()), None),
             });
         }
-        while let Some((bytes, stream)) = outbox.front() {
+        while let Some((id, bytes, stream)) = outbox.front() {
             let fd = stream.as_ref().map(AsRawFd::as_raw_fd);
             match send(socket, bytes, fd, libc::MSG_DONTWAIT) {
                 Ok(()) => {
+                    held.remove(id);
                     outbox.pop_front();
-                    held -= 1;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => return,
             }
         }
-        let reading = held < HELPER_HELD;
+        let reading = held.len() < HELPER_HELD;
         let mut events = 0;
         if reading {
             events |= libc::POLLIN;
@@ -229,7 +271,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
             // The forwarder is gone: nobody to answer.
             return;
         }
-        while revents & libc::POLLIN != 0 && held < HELPER_HELD {
+        while revents & libc::POLLIN != 0 && held.len() < HELPER_HELD {
             let read = match receive(socket.as_raw_fd(), &mut buffer, libc::MSG_DONTWAIT) {
                 Ok((0, _)) => return,
                 Ok((read, _)) => read,
@@ -237,17 +279,38 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
                 Err(_) => return,
             };
             // A message without its id cannot be answered: the forwarder's deadline ends it.
-            let Some((kind, id, text)) = parse(&buffer[..read]) else {
+            let Some((kind, id, rest)) = parse(&buffer[..read]) else {
                 continue;
             };
-            held += 1;
-            match std::str::from_utf8(text) {
-                Ok(text) => {
-                    if jobs.send((id, kind, text.to_owned())).is_err() {
-                        return;
-                    }
+            if kind == CANCEL {
+                if let Some(cancelled) = held.get(&id) {
+                    cancelled.store(true, Ordering::Relaxed);
                 }
-                Err(_) => outbox.push_back((message(REFUSED, id, b"demande illisible"), None)),
+                continue;
+            }
+            let Some((budget, text)) = rest.split_first_chunk::<4>() else {
+                continue;
+            };
+            let cancelled = Arc::new(AtomicBool::new(false));
+            held.insert(id, cancelled.clone());
+            let Ok(text) = std::str::from_utf8(text) else {
+                outbox.push_back((id, message(REFUSED, id, b"demande illisible"), None));
+                continue;
+            };
+            let job = Job {
+                id,
+                kind,
+                text: text.to_owned(),
+                deadline: Instant::now()
+                    + Duration::from_millis(u32::from_le_bytes(*budget).into()),
+                cancelled,
+            };
+            let queue = match kind {
+                ASK_LOOPBACK => &loopback,
+                _ => &hosts,
+            };
+            if queue.send(job).is_err() {
+                return;
             }
         }
     }
@@ -268,15 +331,22 @@ fn message(first: u8, id: u64, text: &[u8]) -> Vec<u8> {
     [&[first][..], &id.to_le_bytes(), text].concat()
 }
 
+/// A request for link `id`, which may take `budget` (its link's time left).
+fn request(kind: u8, id: u64, budget: Duration, text: &[u8]) -> Vec<u8> {
+    let millis = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
+    message(kind, id, &[&millis.to_le_bytes()[..], text].concat())
+}
+
 fn parse(message: &[u8]) -> Option<(u8, u64, &[u8])> {
     let (first, rest) = message.split_first()?;
     let (id, text) = rest.split_first_chunk::<8>()?;
     Some((*first, u64::from_le_bytes(*id), text))
 }
 
-fn answer(kind: u8, text: &str, ports: &[u16]) -> Result<TcpStream, (u8, String)> {
+fn answer(job: &Job, ports: &[u16]) -> Result<TcpStream, (u8, String)> {
     let refusal = |reason: String| (REFUSED, reason);
-    match kind {
+    let text = job.text.as_str();
+    match job.kind {
         ASK_HOST => {
             let found = (text, HTTPS)
                 .to_socket_addrs()
@@ -288,7 +358,7 @@ fn answer(kind: u8, text: &str, ports: &[u16]) -> Result<TcpStream, (u8, String)
             if allowed.is_empty() {
                 return Err(refusal(format!("{text} : adresse locale refusée")));
             }
-            connect(&allowed)
+            connect(&allowed, job)
         }
         ASK_LOOPBACK => {
             let port = text
@@ -297,17 +367,25 @@ fn answer(kind: u8, text: &str, ports: &[u16]) -> Result<TcpStream, (u8, String)
                 .filter(|port| ports.contains(port))
                 .ok_or_else(|| refusal(format!("port local {text} non transmis")))?;
             // The address it was declared for, never another service on `::1`.
-            connect(&[SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)])
+            connect(
+                &[SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
+                job,
+            )
         }
         _ => Err(refusal("demande inconnue".into())),
     }
 }
 
-/// The first of `addresses` that answers.
-fn connect(addresses: &[SocketAddr]) -> Result<TcpStream, (u8, String)> {
-    let mut last = String::new();
+/// The first of `addresses` that answers, each given at most [`CONNECT_TIMEOUT`] and
+/// never past `job`'s deadline; none tried once `job` is over.
+fn connect(addresses: &[SocketAddr], job: &Job) -> Result<TcpStream, (u8, String)> {
+    let mut last = String::from("demande abandonnée");
     for address in addresses {
-        match TcpStream::connect_timeout(address, CONNECT_TIMEOUT) {
+        let left = job.deadline.saturating_duration_since(Instant::now());
+        if job.over() || left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(address, CONNECT_TIMEOUT.min(left)) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = format!("{address} : {e}"),
         }
@@ -672,9 +750,10 @@ struct Forwarder {
     listeners: Vec<(TcpListener, Option<u16>)>,
     /// `None` once the helper is gone: every request then fails.
     helper: Option<OwnedFd>,
-    /// Requests not taken by the helper yet, with their link: never more than the
-    /// links waiting, sent as the helper takes them, never waited for.
-    outbox: VecDeque<(u64, Vec<u8>)>,
+    /// Messages not taken by the helper yet, sent as it takes them, never waited for:
+    /// a request with its link, or the cancel (`None`) of a request sent for a link
+    /// forgotten since.
+    outbox: VecDeque<(Option<u64>, Vec<u8>)>,
     /// The links waiting for the helper's answer, which comes in any order.
     pending: BTreeSet<u64>,
     links: BTreeMap<u64, Link>,
@@ -770,10 +849,10 @@ impl Forwarder {
             if !over.is_empty() {
                 // Descriptors freed: the listeners try again.
                 self.starved = false;
-                self.outbox.retain(|(id, _)| !over.contains(id));
                 for id in over {
-                    self.pending.remove(&id);
+                    self.forget(id);
                 }
+                self.flush();
             }
         }
     }
@@ -873,18 +952,40 @@ impl Forwarder {
         }
     }
 
-    /// Asks the helper for a socket for link `id`; its answer comes in any order.
+    /// Asks the helper for a socket for link `id`, within the link's time left; its
+    /// answer comes in any order.
     fn ask(&mut self, id: u64, kind: u8, text: &str) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
         if self.helper.is_none() {
-            if let Some(link) = self.links.get_mut(&id) {
-                link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
-            }
+            link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
             return;
         }
+        let budget = link.deadline.map_or(self.limits.setup, |d| {
+            d.saturating_duration_since(Instant::now())
+        });
         self.outbox
-            .push_back((id, message(kind, id, text.as_bytes())));
+            .push_back((Some(id), request(kind, id, budget, text.as_bytes())));
         self.pending.insert(id);
         self.flush();
+    }
+
+    /// Link `id` is gone: its request is dropped if still here, cancelled in the
+    /// helper if sent, so that no worker of the helper stays on it.
+    fn forget(&mut self, id: u64) {
+        if !self.pending.remove(&id) {
+            return;
+        }
+        match self.outbox.iter().position(|(link, _)| *link == Some(id)) {
+            Some(queued) => {
+                self.outbox.remove(queued);
+            }
+            None if self.helper.is_some() => {
+                self.outbox.push_back((None, message(CANCEL, id, b"")));
+            }
+            None => {}
+        }
     }
 
     /// Sends what the helper takes now, without waiting.
@@ -1169,10 +1270,10 @@ mod tests {
         if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
             return crate::testing::skip("port pris aussi sur 127.0.0.1");
         }
-        assert!(answer(ASK_LOOPBACK, &port.to_string(), &[port]).is_err());
+        assert!(answer(&job(ASK_LOOPBACK, &port.to_string()), &[port]).is_err());
         let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = v4.local_addr().unwrap().port();
-        assert!(answer(ASK_LOOPBACK, &port.to_string(), &[port]).is_ok());
+        assert!(answer(&job(ASK_LOOPBACK, &port.to_string()), &[port]).is_ok());
     }
 
     #[test]
@@ -1195,6 +1296,135 @@ mod tests {
         assert_eq!(
             (&buffer[..read], fd.is_none()),
             (&[REFUSED, b'x'][..], true)
+        );
+    }
+
+    /// A request of `kind` for `text`, with a minute to go.
+    fn job(kind: u8, text: &str) -> Job {
+        Job {
+            id: 0,
+            kind,
+            text: text.into(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Sends the helper a request with a minute to go.
+    fn ask(socket: &OwnedFd, kind: u8, id: u64, text: &str) {
+        let bytes = request(kind, id, Duration::from_secs(60), text.as_bytes());
+        send(socket, &bytes, None, 0).unwrap();
+    }
+
+    /// Code and id of an answer.
+    fn answered(answer: &[u8]) -> Option<(u8, u64)> {
+        parse(answer).map(|(code, id, _)| (code, id))
+    }
+
+    /// A helper on its own thread whose hosts never answer (until their request is
+    /// over) but `fast.example`, and whose forwarded ports connect to `local`.
+    fn stuck_helper(local: SocketAddr) -> OwnedFd {
+        let (ours, theirs) = socket_pair().unwrap();
+        std::thread::spawn(move || {
+            serve(
+                &theirs,
+                Arc::new(move |job: &Job| {
+                    if job.kind == ASK_HOST && job.text != "fast.example" {
+                        while !job.over() {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        return Err((FAILED, "injoignable".into()));
+                    }
+                    TcpStream::connect(local).map_err(|e| (FAILED, e.to_string()))
+                }),
+            )
+        });
+        ours
+    }
+
+    /// Every host worker stuck on an unreachable host: a forwarded port, which has
+    /// workers of its own, is still connected at once.
+    #[test]
+    fn a_forwarded_port_never_waits_behind_unreachable_hosts() {
+        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let helper = stuck_helper(local.local_addr().unwrap());
+        for id in 0..WORKERS as u64 + 2 {
+            ask(&helper, ASK_HOST, id, "unreachable.example");
+        }
+        ask(&helper, ASK_LOOPBACK, 100, "1234");
+        let (answer, fd) = wait_message(&helper, Duration::from_millis(500)).expect("waited");
+        assert_eq!(answered(&answer), Some((CONNECTED, 100)));
+        assert!(fd.is_some());
+    }
+
+    /// A cancelled request frees its worker: the next host is answered at once.
+    #[test]
+    fn a_cancelled_request_frees_its_worker() {
+        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let helper = stuck_helper(local.local_addr().unwrap());
+        for id in 0..WORKERS as u64 + 4 {
+            ask(&helper, ASK_HOST, id, "unreachable.example");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        for id in 0..WORKERS as u64 + 4 {
+            send(&helper, &message(CANCEL, id, b""), None, 0).unwrap();
+        }
+        ask(&helper, ASK_HOST, 100, "fast.example");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (answer, _) =
+                wait_message(&helper, left).expect("still held by cancelled requests");
+            if answered(&answer) == Some((CONNECTED, 100)) {
+                break;
+            }
+        }
+    }
+
+    /// A request carries its link's time left, and the helper gives up at that point.
+    #[test]
+    fn a_request_ends_with_its_links_time() {
+        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let helper = stuck_helper(local.local_addr().unwrap());
+        let bytes = request(
+            ASK_HOST,
+            7,
+            Duration::from_millis(200),
+            b"unreachable.example",
+        );
+        send(&helper, &bytes, None, 0).unwrap();
+        let (answer, _) =
+            wait_message(&helper, Duration::from_secs(2)).expect("held past its time");
+        assert_eq!(answered(&answer), Some((FAILED, 7)));
+        // A connection attempt is cut at the deadline too (TEST-NET, never routed).
+        let mut late = job(ASK_HOST, "192.0.2.1");
+        late.deadline = Instant::now() + Duration::from_millis(300);
+        let started = Instant::now();
+        assert!(connect(&["192.0.2.1:443".parse().unwrap()], &late).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The forwarder cancels in the helper the request of a link it forgets.
+    #[test]
+    fn a_forgotten_link_is_cancelled_in_the_helper() {
+        let (proxy, helper) = forwarder_with(Limits {
+            pending: 64,
+            setup: Duration::from_millis(300),
+        });
+        let _client = proxied(proxy, "slow.example");
+        let (asked, _) = wait_message(&helper, Duration::from_secs(2)).expect("no request");
+        let (kind, id, rest) = parse(&asked).unwrap();
+        assert_eq!(kind, ASK_HOST);
+        let budget = u32::from_le_bytes(*rest.first_chunk::<4>().unwrap());
+        assert!(budget <= 300, "{budget}");
+        let (cancel, _) = wait_message(&helper, Duration::from_secs(2)).expect("no cancel");
+        assert_eq!(
+            parse(&cancel).map(|(kind, id, _)| (kind, id)),
+            Some((CANCEL, id))
         );
     }
 
@@ -1223,8 +1453,8 @@ mod tests {
         std::thread::spawn(move || {
             serve(
                 &theirs,
-                Arc::new(move |_, text: &str| {
-                    if text == "slow.example" {
+                Arc::new(move |job: &Job| {
+                    if job.text == "slow.example" {
                         std::thread::sleep(Duration::from_secs(2));
                         return Err((FAILED, "lent".into()));
                     }
@@ -1232,8 +1462,8 @@ mod tests {
                 }),
             )
         });
-        send(&ours, &message(ASK_HOST, 1, b"slow.example"), None, 0).unwrap();
-        send(&ours, &message(ASK_HOST, 2, b"fast.example"), None, 0).unwrap();
+        ask(&ours, ASK_HOST, 1, "slow.example");
+        ask(&ours, ASK_HOST, 2, "fast.example");
         let (first, fd) = wait_message(&ours, Duration::from_secs(1)).expect("no answer");
         assert_eq!(
             parse(&first).map(|(code, id, _)| (code, id)),
