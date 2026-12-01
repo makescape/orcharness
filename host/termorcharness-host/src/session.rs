@@ -939,6 +939,8 @@ fn run(
     // the engine's instructions list the skills and the agents, and say whether
     // `termorcharness.mcp` has servers. The agents come last: they keep to the task's skills and
     // servers.
+    // Each engine reads the user's own skills and MCP servers of its agent.
+    task.set_engine(spec.engine.id());
     let attached = harness
         .settle_trust(&mut task)
         .and_then(|_| harness.load_skills(&mut task))

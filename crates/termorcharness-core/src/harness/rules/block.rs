@@ -48,10 +48,11 @@ pub enum Origin {
 
 /// The engine a block of rules is for: through termorcharness, each gets the files it
 /// would read natively ([`Audience`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RulesFor {
     Claude,
     Codex,
+    #[default]
     Other,
 }
 

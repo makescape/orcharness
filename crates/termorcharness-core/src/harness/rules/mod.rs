@@ -136,6 +136,12 @@ impl Harness {
         takes: bool,
         engine: RulesFor,
     ) -> Result<(), HarnessError> {
+        // The engine of this turn: another one since the last turn reads its own
+        // user files from now on, its MCP servers before this message.
+        if task.engine != engine {
+            task.engine = engine;
+            self.refresh_mcp(task)?;
+        }
         let user = self.user_rules()?;
         let rules = Rules::read(&task.worktree.path, &task.rules.dir, &user);
         if rules.same_as(&task.rules.journal()) {

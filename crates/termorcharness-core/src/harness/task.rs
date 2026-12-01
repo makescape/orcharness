@@ -316,6 +316,9 @@ pub struct Task {
     pub(super) trust: super::trust::TaskTrust,
     /// The skills as the engine last got them.
     pub(super) skills: Skills,
+    /// The engine of the session, whose own user files (skills, MCP servers) the task
+    /// reads ([`Task::set_engine`]); [`rules::RulesFor::Other`] until the host says.
+    pub(super) engine: rules::RulesFor,
     /// The declared agents as the engine last got them.
     pub(super) declared_agents: DeclaredAgents,
     /// The declared MCP servers as last journaled (`mcp.servers`).
@@ -479,6 +482,13 @@ impl Task {
     /// For the host, to act on the running turn from another thread.
     pub fn turn_control(&self) -> TurnControl {
         self.turn_control.clone()
+    }
+
+    /// The host says which engine the session runs on (its registry id), before the
+    /// skills and the MCP servers are loaded: each engine gets the user's own of its
+    /// agent. Each turn says it again ([`super::Harness::refresh_rules`]).
+    pub fn set_engine(&mut self, engine: &str) {
+        self.engine = rules::RulesFor::of(engine);
     }
 
     /// The host says which model and effort the session's engine now runs on: what its
@@ -1019,6 +1029,7 @@ impl Harness {
             rules: Rules::default(),
             trust: Default::default(),
             skills: Skills::default(),
+            engine: Default::default(),
             declared_agents: DeclaredAgents::default(),
             mcp_journaled: None,
             taint: Default::default(),
