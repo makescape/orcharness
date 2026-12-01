@@ -484,6 +484,48 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
     assert!(context[0]["size"].as_u64().unwrap() > 0, "{context:?}");
 }
 
+/// A task reopened on a new OpenCode process loads its session (`session/load`, which
+/// 2.2.6 declares): the model gets the first turn's history with the next message, and the
+/// history OpenCode replays is never journaled as the new turn's. Its cost comes in
+/// dollars with its usage: the budget counts it (the fake model costs nothing).
+#[test]
+fn a_reopened_task_loads_its_opencode_session() {
+    use termorcharness_core::engine::Engine;
+    let Some(opencode) = OpenCode::new(json!({})) else {
+        return;
+    };
+    let repo = repo(opencode.dir.path(), None);
+    let (harness, _) = opencode.harness();
+    let mut task = harness.create_task(&repo, "oc-load", "HEAD").unwrap();
+    let mut first = opencode.engine(&task.worktree.path);
+    assert!(first.supports_runtime());
+    let earlier = harness
+        .run_turn(&mut task, "Écris hello.txt", &mut first)
+        .unwrap();
+    let session = first.runtime_session().unwrap();
+    drop(first);
+    let mut second = opencode.engine(&task.worktree.path);
+    second.restore_session(&session).unwrap();
+    let later = harness
+        .run_turn(&mut task, "MARQUEUR-SUITE", &mut second)
+        .unwrap();
+    assert_eq!(second.runtime_session(), Some(session));
+    // The model saw the first turn with the new message, in one conversation.
+    let requests = opencode.provider.requests();
+    let last = requests
+        .iter()
+        .rev()
+        .find(|r| r.to_string().contains("MARQUEUR-SUITE") && !tools(r).is_empty())
+        .expect("the second turn reaches the model");
+    assert!(last.to_string().contains("Écris hello.txt"), "{last}");
+    // The replayed answer is not said again: the turn has its own messages only.
+    assert_eq!(later.messages.len(), earlier.messages.len(), "{later:?}");
+    assert_eq!(later.executed, 1);
+    let context = events(&harness, "oc-load", "engine.opencode.context");
+    let cost = &context.last().unwrap()["cost"];
+    assert!(cost.is_null() || cost["currency"] == "USD", "{context:?}");
+}
+
 /// A project, or the agent's own global configuration, that reopens OpenCode's tools
 /// (rules for every agent and for termorcharness's, another default agent, a server of its
 /// own) does not: the model still only has the kernel's, `delegate` included when the
