@@ -601,8 +601,10 @@ pub(crate) fn connect_target(header: &[u8]) -> Result<String, &'static str> {
 
 /// Whether `bytes` open with the framing of a TLS ClientHello: a whole record header
 /// of the handshake type (`0x16`), version 3.1 to 3.3 (the record version every TLS
-/// 1.0 to 1.3 client hello carries) and a length a handshake record may have (4 to
-/// 2^14 bytes), then the ClientHello message type (`0x01`); `None` until those six
+/// 1.0 to 1.3 client hello carries) and a length a handshake record may have (1 to
+/// 2^14 bytes: a ClientHello may be split over several records, RFC 8446 5.1, but
+/// none is empty), then the ClientHello message type (`0x01`), the first byte of the
+/// handshake whatever its first record holds; `None` until those six
 /// bytes came. The framing only: the hello itself is not parsed, and nothing past it
 /// is checked.
 fn tls_start(bytes: &[u8]) -> Option<bool> {
@@ -623,7 +625,7 @@ fn tls_start(bytes: &[u8]) -> Option<bool> {
         return Some(false);
     }
     if let [_, _, _, high, low, ..] = bytes {
-        if !(4..=1 << 14).contains(&u16::from_be_bytes([*high, *low])) {
+        if !(1..=1 << 14).contains(&u16::from_be_bytes([*high, *low])) {
             return Some(false);
         }
     }
@@ -1747,6 +1749,9 @@ mod tests {
             [&b"\x16\x03\x01\x02\x00\x01"[..], b"rest"].concat(),
             b"\x16\x03\x03\x00\x04\x01".to_vec(),
             b"\x16\x03\x02\x40\x00\x01".to_vec(),
+            // A ClientHello split over records, its first one of 1 to 3 bytes.
+            b"\x16\x03\x01\x00\x01\x01".to_vec(),
+            b"\x16\x03\x03\x00\x03\x01\x00\x02".to_vec(),
         ] {
             assert_eq!(tls_start(&valid), Some(true), "{valid:?}");
         }
@@ -1758,7 +1763,8 @@ mod tests {
             b"SSH-2.0",
             // Three valid bytes, then garbage: a length no record has.
             b"\x16\x03\x01garbage",
-            b"\x16\x03\x01\x00\x03\x01",
+            // An empty handshake record (RFC 8446 5.1 forbids it).
+            b"\x16\x03\x01\x00\x00\x01",
             b"\x16\x03\x01\x40\x01\x01",
             // A whole header, then another handshake message than a ClientHello.
             b"\x16\x03\x01\x02\x00\x02",
