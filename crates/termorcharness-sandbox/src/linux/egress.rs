@@ -29,7 +29,7 @@ use std::net::{
 };
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `NO_PROXY` of the program: its own server, reached directly.
 pub(crate) const NO_PROXY: &str = "127.0.0.1,localhost,::1";
@@ -558,7 +558,7 @@ pub(crate) fn start_forwarder(helper: OwnedFd, ports: &[u16]) -> Result<u16, Str
                 eprintln!("termorcharness-sandbox-launch : relais réseau : {reason}");
                 std::process::exit(SETUP_FAILED);
             }
-            Forwarder::new(listeners, helper).run()
+            Forwarder::new(listeners, helper, LIMITS).run()
         }
         _ => Ok(proxy_port),
     }
@@ -580,10 +580,12 @@ struct Link {
     /// Dropped once `down` is written.
     closing: bool,
     broken: bool,
+    /// Until it relays (its request read, the helper's answer): cut once passed.
+    deadline: Option<Instant>,
 }
 
 impl Link {
-    fn new(client: TcpStream, proxied: bool) -> Self {
+    fn new(client: TcpStream, proxied: bool, deadline: Instant) -> Self {
         Link {
             client,
             upstream: None,
@@ -595,6 +597,7 @@ impl Link {
             upstream_done: false,
             closing: false,
             broken: false,
+            deadline: Some(deadline),
         }
     }
 
@@ -608,8 +611,14 @@ impl Link {
     }
 
     /// Half-closes each side whose other side ended and is written out; whether
-    /// the link is over.
-    fn settle(&mut self) -> bool {
+    /// the link is over, which it is once its deadline passed before it relays.
+    fn settle(&mut self, now: Instant) -> bool {
+        if self.upstream.is_some() {
+            self.deadline = None;
+        }
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.broken = true;
+        }
         if self.broken || (self.closing && self.down.is_empty()) {
             return true;
         }
@@ -646,10 +655,29 @@ struct Forwarder {
     pending: BTreeSet<u64>,
     links: BTreeMap<u64, Link>,
     next: u64,
+    limits: Limits,
+    /// Out of descriptors at the last `accept`: the listeners wait for one to free.
+    starved: bool,
 }
 
+/// What the forwarder lets wait before relaying: how many connections at once (the
+/// rest wait in the kernel's backlog), and for how long each.
+#[derive(Clone, Copy)]
+struct Limits {
+    pending: usize,
+    setup: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    pending: 64,
+    setup: Duration::from_secs(30),
+};
+
+/// How long the listeners wait, out of descriptors, when no link may free one.
+const STARVED_RETRY: Duration = Duration::from_secs(1);
+
 impl Forwarder {
-    fn new(listeners: Vec<(TcpListener, Option<u16>)>, helper: OwnedFd) -> Self {
+    fn new(listeners: Vec<(TcpListener, Option<u16>)>, helper: OwnedFd, limits: Limits) -> Self {
         for (listener, _) in &listeners {
             let _ = listener.set_nonblocking(true);
         }
@@ -660,14 +688,41 @@ impl Forwarder {
             pending: BTreeSet::new(),
             links: BTreeMap::new(),
             next: 0,
+            limits,
+            starved: false,
         }
+    }
+
+    /// The links not relaying yet.
+    fn waiting(&self) -> usize {
+        self.links.values().filter(|l| l.deadline.is_some()).count()
+    }
+
+    /// How long `poll` may sleep: until the next deadline, or the next try at
+    /// `accept` while out of descriptors; `-1` for ever.
+    fn timeout(&self, now: Instant) -> libc::c_int {
+        let retry = self.starved.then(|| now + STARVED_RETRY);
+        let until = self
+            .links
+            .values()
+            .filter_map(|l| l.deadline)
+            .chain(retry)
+            .min();
+        until.map_or(-1, |until| {
+            let wait = until.saturating_duration_since(now).as_millis() + 1;
+            wait.min(libc::c_int::MAX as u128) as libc::c_int
+        })
     }
 
     fn run(mut self) -> ! {
         loop {
             let (mut polled, owners) = self.interests();
+            let timeout = self.timeout(Instant::now());
             // SAFETY: a valid array of pollfd, its length given.
-            let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as _, -1) };
+            let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as _, timeout) };
+            if ready == 0 {
+                self.starved = false;
+            }
             if ready < 0 {
                 if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
                     continue;
@@ -680,14 +735,17 @@ impl Forwarder {
                 }
             }
             let mut over = Vec::new();
+            let now = Instant::now();
             self.links.retain(|id, link| {
-                let done = link.settle();
+                let done = link.settle(now);
                 if done {
                     over.push(*id);
                 }
                 !done
             });
             if !over.is_empty() {
+                // Descriptors freed: the listeners try again.
+                self.starved = false;
                 self.outbox.retain(|(id, _)| !over.contains(id));
                 for id in over {
                     self.pending.remove(&id);
@@ -709,8 +767,12 @@ impl Forwarder {
             });
             owners.push(owner);
         };
+        // Full, or out of descriptors: new connections wait in the backlog, never
+        // waking the loop for an `accept` that cannot take them.
+        let accepting = !self.starved && self.waiting() < self.limits.pending;
         for (index, (listener, _)) in self.listeners.iter().enumerate() {
-            add(listener.as_raw_fd(), libc::POLLIN, Owner::Listener(index));
+            let events = if accepting { libc::POLLIN } else { 0 };
+            add(listener.as_raw_fd(), events, Owner::Listener(index));
         }
         if let Some(helper) = &self.helper {
             let mut events = libc::POLLIN;
@@ -763,13 +825,24 @@ impl Forwarder {
 
     fn accept(&mut self, index: usize) {
         let port = self.listeners[index].1;
-        while let Ok((client, _)) = self.listeners[index].0.accept() {
+        while self.waiting() < self.limits.pending {
+            let client = match self.listeners[index].0.accept() {
+                Ok((client, _)) => client,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let starved = [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM];
+                    self.starved = e.raw_os_error().is_some_and(|e| starved.contains(&e));
+                    return;
+                }
+            };
             if client.set_nonblocking(true).is_err() {
                 continue;
             }
             let id = self.next;
             self.next += 1;
-            self.links.insert(id, Link::new(client, port.is_none()));
+            let deadline = Instant::now() + self.limits.setup;
+            self.links
+                .insert(id, Link::new(client, port.is_none(), deadline));
             if let Some(port) = port {
                 self.ask(id, ASK_LOOPBACK, &port.to_string());
             }
@@ -1192,6 +1265,10 @@ mod tests {
 
     /// A forwarder on its own thread with a proxy on 127.0.0.1, and the helper's end.
     fn forwarder() -> (SocketAddr, OwnedFd) {
+        forwarder_with(LIMITS)
+    }
+
+    fn forwarder_with(limits: Limits) -> (SocketAddr, OwnedFd) {
         let (ours, helper) = socket_pair().unwrap();
         // The smallest queue towards the helper: a few requests fill it.
         let size: libc::c_int = 1;
@@ -1207,7 +1284,7 @@ mod tests {
         };
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = proxy.local_addr().unwrap();
-        let forwarder = Forwarder::new(vec![(proxy, None)], ours);
+        let forwarder = Forwarder::new(vec![(proxy, None)], ours, limits);
         std::thread::spawn(move || forwarder.run());
         (address, helper)
     }
@@ -1253,5 +1330,105 @@ mod tests {
             .expect("the tunnel stopped relaying");
         assert_eq!(&again, b"again");
         drop(waiting);
+    }
+
+    /// Past its limit of connections waiting, the forwarder leaves new ones in the
+    /// backlog until one of them ends.
+    #[test]
+    fn connections_past_the_limit_wait_in_the_backlog() {
+        let (proxy, _helper) = forwarder_with(Limits {
+            pending: 2,
+            setup: Duration::from_secs(30),
+        });
+        let first = TcpStream::connect(proxy).unwrap();
+        let _second = TcpStream::connect(proxy).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut third = TcpStream::connect(proxy).unwrap();
+        third.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        third
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        assert!(third.read(&mut byte).is_err(), "served past the limit");
+        drop(first);
+        third
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert_eq!(status(&mut third), "HTTP/1.1 405 Method Not Allowed");
+    }
+
+    /// A connection that does not finish its request, or whose answer does not come,
+    /// is cut at its deadline.
+    #[test]
+    fn a_connection_that_does_not_set_up_in_time_is_cut() {
+        let (proxy, _helper) = forwarder_with(Limits {
+            pending: 64,
+            setup: Duration::from_millis(200),
+        });
+        let mut silent = TcpStream::connect(proxy).unwrap();
+        // The helper never answers this one.
+        let mut unanswered = proxied(proxy, "slow.example");
+        for client in [&mut silent, &mut unanswered] {
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut byte = [0u8; 1];
+            assert_eq!(client.read(&mut byte).unwrap(), 0);
+        }
+    }
+
+    /// The process's CPU time, in clock ticks.
+    fn cpu_ticks(pid: libc::pid_t) -> u64 {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<&str> = stat
+            .rsplit(')')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    }
+
+    /// Out of descriptors, the forwarder stops polling its listener instead of spinning
+    /// on an `accept` that fails, and takes connections again once one frees.
+    #[test]
+    fn out_of_descriptors_the_forwarder_waits_instead_of_spinning() {
+        let (ours, _helper) = socket_pair().unwrap();
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = proxy.local_addr().unwrap();
+        // SAFETY: the child only fills its descriptor table and runs the forwarder.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // Every free descriptor taken but three.
+            let mut taken = Vec::new();
+            // SAFETY: plain syscalls.
+            while let fd @ 0.. = unsafe { libc::dup(0) } {
+                taken.push(fd);
+            }
+            for fd in taken.iter().rev().take(3) {
+                // SAFETY: a descriptor duplicated above.
+                unsafe { libc::close(*fd) };
+            }
+            Forwarder::new(vec![(proxy, None)], ours, LIMITS).run();
+        }
+        let clients: Vec<TcpStream> = (0..10)
+            .map(|_| TcpStream::connect(address).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let before = cpu_ticks(child);
+        std::thread::sleep(Duration::from_secs(1));
+        let spent = cpu_ticks(child) - before;
+        drop(clients);
+        let mut late = TcpStream::connect(address).unwrap();
+        late.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        late.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let answer = status(&mut late);
+        // SAFETY: plain syscalls on our own child.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert!(spent < 20, "{spent} ticks in one second");
+        assert_eq!(answer, "HTTP/1.1 405 Method Not Allowed");
     }
 }
