@@ -3,13 +3,14 @@
 //! providers (list, sign in from a terminal, sign out). Every command runs with the
 //! agent's own environment, the one of its sessions ([`AcpConfig::side_command`]): its
 //! folders in the data directory, never the user's, and no variable of an engine or of
-//! termorcharness. No secret crosses termorcharness: a key is typed in the agent's own terminal prompt.
+//! termorcharness. The provider key is typed in the agent's own terminal prompt.
 use crate::AcpConfig;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// A command of the agent outside a session (`--version`, `auth list`…) that does not end
@@ -156,11 +157,17 @@ pub use termorcharness_platform::terminal::shell_quote;
 fn text(value: &OsStr) -> io::Result<&str> {
     value
         .to_str()
-        .ok_or_else(|| io::Error::other(format!("valeur non UTF-8 : {value:?}")))
+        .ok_or_else(|| io::Error::other("valeur non UTF-8 dans le script de connexion"))
 }
 
-/// The text of the login script: `env -i` leaves nothing of the terminal's environment
-/// but its kind and language, then sets the agent's own, as its sessions get it.
+const TERMINAL_ENV: &[(&str, &str)] = &[
+    ("TERM", "xterm-256color"),
+    ("COLORTERM", ""),
+    ("LANG", "en_US.UTF-8"),
+];
+
+/// The script sends allowlisted terminal variables to a clean shell through a pipe.
+/// Only the agent's explicit settings are written into the script.
 pub fn login_script_text(
     agent: &str,
     cwd: &Path,
@@ -170,28 +177,69 @@ pub fn login_script_text(
 ) -> io::Result<String> {
     let mut lines = vec![
         "#!/bin/sh".to_owned(),
+        "set +x".to_owned(),
         format!("# termorcharness : connexion d’un fournisseur de {agent}."),
-        format!("# La clé se tape ici, dans {agent} : termorcharness ne la voit jamais. Ce fichier ne contient aucun secret."),
+        format!("# La clé se tape ici, dans {agent} : termorcharness ne la voit jamais."),
         format!("cd {} || exit 1", shell_quote(text(cwd.as_os_str())?)),
-        "/usr/bin/env -i \\".to_owned(),
-        "  TERM=\"${TERM:-xterm-256color}\" \\".to_owned(),
-        "  COLORTERM=\"${COLORTERM:-}\" \\".to_owned(),
-        "  LANG=\"${LANG:-en_US.UTF-8}\" \\".to_owned(),
+        // Shell builtins quote the values for the pipe without putting them in process arguments.
+        // Keep the terminal on fd 3 while the clean shell reads its commands from the pipe.
+        r#"(
+  exec 3<&0
+  {
+    emit() {
+      value=$2
+      printf "export %s='" "$1"
+      while :; do
+        case $value in
+          *\'*)
+            printf "%s%s" "${value%%\'*}" "'\''"
+            value=${value#*\'}
+            ;;
+          *) break ;;
+        esac
+      done
+      printf "%s'\n" "$value"
+    }
+    printf '%s\n' 'unset PWD SHLVL _'"#
+            .to_owned(),
     ];
+    for (name, default) in TERMINAL_ENV {
+        lines.push(format!("    emit {name} \"${{{name}:-{default}}}\""));
+    }
+    for &name in crate::INHERITED_ENV {
+        // The script cannot apply the Rust value filter to terminal NODE_OPTIONS.
+        if name != "NODE_OPTIONS" && !TERMINAL_ENV.iter().any(|(key, _)| *key == name) {
+            lines.push(format!(
+                "    if [ \"${{{name}+x}}\" = x ]; then emit {name} \"${name}\"; fi"
+            ));
+        }
+    }
     for (key, value) in env {
         let key = text(key)?;
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if !key
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
             return Err(io::Error::other(format!("variable invalide : {key}")));
         }
-        lines.push(format!(
-            "  {} \\",
-            shell_quote(&format!("{key}={}", text(value)?))
-        ));
+        if !crate::INHERITED_ENV
+            .iter()
+            .any(|name| crate::same_env_name(key.as_ref(), name.as_ref()))
+        {
+            lines.push(format!("    emit {key} {}", shell_quote(text(value)?)));
+        }
     }
     let mut call = vec![shell_quote(text(program)?)];
     call.extend(args.iter().map(|arg| shell_quote(arg)));
-    lines.push(format!("  {}", call.join(" ")));
+    lines.push(format!(
+        "    printf '%s\\n' {}",
+        shell_quote(&format!("exec {} <&3 3<&-", call.join(" ")))
+    ));
     lines.extend([
+        "  } 3<&- | /usr/bin/env -i /bin/sh -s".to_owned(),
+        ")".to_owned(),
         "status=$?".to_owned(),
         "echo".to_owned(),
         "if [ \"$status\" -eq 0 ]; then".to_owned(),
@@ -295,7 +343,8 @@ impl AcpConfig {
             .ok_or_else(|| io::Error::other("programme de l’agent ACP vide"))?;
         let mut command = Command::new(program);
         command.args(args);
-        self.prepare(&mut command)?;
+        self.prepare(&mut command, None)?;
+        self.apply_vault_env(&mut command)?;
         Ok(command)
     }
 
@@ -378,21 +427,18 @@ impl AcpConfig {
     }
 
     /// Writes the script a terminal runs to sign a provider in (`login` of its entry),
-    /// private and without secret, in the agent's folder.
+    /// private from creation, with proxy and CA values inherited at runtime.
     pub fn login_script(&self) -> io::Result<LoginScript> {
         let setup = self.setup().map_err(io::Error::other)?;
         let program = self
             .program
             .first()
             .ok_or_else(|| io::Error::other("programme de l’agent ACP vide"))?;
-        std::fs::create_dir_all(&self.work_dir)?;
-        termorcharness_platform::restrict_dir(&self.work_dir)?;
         let mut env = vec![(
-            OsString::from("PATH"),
+            "PATH".into(),
             termorcharness_platform::shell_path::login_path(),
         )];
-        env.extend((self.agent.env)(&self.work_dir)?);
-        env.extend(self.env.iter().cloned());
+        env.extend(self.setup_agent_env()?);
         let script = login_script_text(
             self.agent.name,
             &self.work_dir,
@@ -407,14 +453,31 @@ impl AcpConfig {
             "login.sh"
         };
         let path = self.work_dir.join(name);
-        let staged = self.work_dir.join(format!("{name}.part"));
-        std::fs::write(&staged, script)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let staged = self
+            .work_dir
+            .join(format!("{name}.{}-{next}.part", std::process::id()));
+        let mut file = termorcharness_platform::private_file(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+        )
+        .open(&staged)?;
+        let written = (|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            }
+            #[cfg(windows)]
+            termorcharness_platform::restrict_file(&staged)?;
+            file.write_all(script.as_bytes())
+        })();
+        drop(file);
+        let published = written.and_then(|()| std::fs::rename(&staged, &path));
+        if published.is_err() {
+            let _ = std::fs::remove_file(&staged);
         }
-        std::fs::rename(&staged, &path)?;
+        published?;
         let command = format!("sh {}", shell_quote(text(path.as_os_str())?));
         Ok(LoginScript { path, command })
     }
@@ -460,8 +523,10 @@ mod tests {
 
     #[test]
     fn a_variable_name_that_is_not_one_is_refused() {
-        let env = [(OsString::from("A=B"), OsString::from("c"))];
-        assert!(login_script_text("X", Path::new("/"), &env, "x".as_ref(), &[]).is_err());
+        for key in ["A=B", "9VAR"] {
+            let env = [(OsString::from(key), OsString::from("c"))];
+            assert!(login_script_text("X", Path::new("/"), &env, "x".as_ref(), &[]).is_err());
+        }
     }
 
     /// The script, run by `sh`, gives its program the agent's environment and nothing of
@@ -470,13 +535,27 @@ mod tests {
     #[test]
     fn the_login_script_runs_the_program_with_the_agent_environment_only() {
         use std::os::unix::fs::PermissionsExt;
+        const PROXY: &str =
+            "https://fixture:p'ass word@proxy.invalid:8080\nUNRELATED=not-an-assignment\n";
+        const CA: &str = "/test/company CA.pem";
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("dossier de l'agent");
         std::fs::create_dir_all(&folder).unwrap();
         let program = dir.path().join("faux programme");
         std::fs::write(
             &program,
-            "#!/bin/sh\npwd > \"$OUT/pwd\"\nenv > \"$OUT/env\"\nfor a in \"$@\"; do echo \"[$a]\"; done > \"$OUT/args\"\n",
+            r#"#!/bin/sh
+pwd > "$OUT/pwd"
+env > "$OUT/env"
+printf '[%s]\n' "$@" > "$OUT/args"
+printf '%s' "$HTTPS_PROXY" > "$OUT/proxy"
+printf '%s' "$CURL_CA_BUNDLE" > "$OUT/ca"
+if [ "${UNRELATED+x}" = x ]; then exit 1; fi
+if [ -r "/proc/$$/cmdline" ]; then
+    cat "/proc/$$/cmdline" "/proc/$PPID/cmdline" > "$OUT/proc-args"
+fi
+IFS= read -r input && printf '%s' "$input" > "$OUT/input"
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -489,6 +568,10 @@ mod tests {
                 OsString::from("CONFIG"),
                 OsString::from(r#"{"a": "l'eau $HOME"}"#),
             ),
+            (
+                "HTTPS_PROXY".into(),
+                "https://stale:dummy@proxy.invalid".into(),
+            ),
         ];
         let text = login_script_text(
             "Agent",
@@ -499,19 +582,59 @@ mod tests {
         )
         .unwrap();
         assert!(text.contains("termorcharness ne la voit jamais"));
+        assert!(!text.contains("fixture:"));
+        assert!(!text.contains("stale:"));
+        assert!(!text.contains(CA));
+        // Record the transient env invocation before the real env replaces its own process.
+        let env_wrapper = dir.path().join("record env");
+        std::fs::write(
+            &env_wrapper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexec /usr/bin/env \"$@\"\n",
+                shell_quote(out.join("env-args").to_str().unwrap()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&env_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = dir.path().join("login.sh");
-        std::fs::write(&script, &text).unwrap();
-        let status = Command::new("/bin/sh")
+        let instrumented = text.replacen(
+            "/usr/bin/env",
+            &shell_quote(env_wrapper.to_str().unwrap()),
+            1,
+        );
+        std::fs::write(&script, instrumented).unwrap();
+        let mut child = Command::new("/bin/sh")
             .arg(&script)
+            .env_clear()
             .env("ANTHROPIC_API_KEY", "sk-ant-secret")
             .env("OPENAI_API_KEY", "sk-secret")
+            .env("HTTPS_PROXY", PROXY)
+            .env("CURL_CA_BUNDLE", CA)
+            .env("NODE_OPTIONS", "--require /untrusted.js")
             .env("TERM", "xterm-test")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .status()
+            .spawn()
             .unwrap();
-        assert!(status.success());
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"input test\n")
+            .unwrap();
+        assert!(child.wait().unwrap().success());
         let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap();
         assert_eq!(read("args"), "[auth]\n[login]\n[--x y]\n");
+        assert_eq!(read("input"), "input test");
+        assert_eq!(read("proxy"), PROXY);
+        assert_eq!(read("ca"), CA);
+        assert_eq!(read("env-args"), "-i\n/bin/sh\n-s\n");
+        #[cfg(target_os = "linux")]
+        {
+            let argv = read("proc-args");
+            assert!(argv.contains("--x y\0"));
+            assert!(!argv.contains("fixture:") && !argv.contains(CA));
+        }
         assert_eq!(
             Path::new(read("pwd").trim()).canonicalize().unwrap(),
             folder.canonicalize().unwrap()
@@ -519,8 +642,8 @@ mod tests {
         let env = read("env");
         assert!(env.contains("CONFIG={\"a\": \"l'eau $HOME\"}\n"), "{env}");
         assert!(env.contains("TERM=xterm-test\n"), "{env}");
-        assert!(!env.contains("API_KEY"), "{env}");
-        assert!(!env.contains("secret"), "{env}");
+        assert!(!env.contains("API_KEY"));
+        assert!(!env.contains("NODE_OPTIONS"));
     }
 
     #[cfg(unix)]
@@ -591,8 +714,30 @@ mod tests {
     #[test]
     fn the_login_script_is_private_and_runs_the_login_of_the_entry() {
         use std::os::unix::fs::PermissionsExt;
+        use termorcharness_core::engine_env::{SecretEnv, SecretValue};
+        const PROXY: &str = "http://test-user:p'ass@proxy.invalid:8080";
+        const CA: &str = "/test/private ca.pem";
+        if std::env::var("HTTPS_PROXY").as_deref() != Ok(PROXY)
+            || std::env::var("CURL_CA_BUNDLE").as_deref() != Ok(CA)
+        {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "setup::tests::the_login_script_is_private_and_runs_the_login_of_the_entry",
+                ])
+                .env("HTTPS_PROXY", PROXY)
+                .env("CURL_CA_BUNDLE", CA)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        let config = AcpConfig::new(&AGENT, dir.path());
+        let mut config = AcpConfig::new(&AGENT, dir.path());
+        config.secret_env = SecretEnv::new(vec![(
+            "OPENROUTER_API_KEY".into(),
+            SecretValue::new("dummy-vault-token".into()),
+        )]);
         let script = config.login_script().unwrap();
         assert!(script.path.starts_with(dir.path().join("acp/essai")));
         let mode = std::fs::metadata(&script.path)
@@ -601,9 +746,18 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o700);
         let text = std::fs::read_to_string(&script.path).unwrap();
-        assert!(text.contains("'/bin/echo' 'login'"), "{text}");
-        assert!(text.contains("/usr/bin/env -i"), "{text}");
+        assert!(text.contains(&shell_quote("exec '/bin/echo' 'login' <&3 3<&-")));
+        assert!(text.contains("/usr/bin/env -i"));
+        assert!(text.contains("HTTPS_PROXY") && !text.contains("test-user:"));
+        assert!(text.contains("CURL_CA_BUNDLE") && !text.contains(CA));
+        assert!(!text.contains("OPENROUTER_API_KEY") && !text.contains("dummy-vault-token"));
         assert!(script.command.starts_with("sh '"), "{}", script.command);
+        assert!(Command::new("/bin/sh")
+            .arg(&script.path)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
         // Written again, the same file.
         assert_eq!(config.login_script().unwrap().path, script.path);
     }

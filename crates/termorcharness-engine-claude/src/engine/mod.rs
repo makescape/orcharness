@@ -883,7 +883,9 @@ impl Engine for ClaudeEngine {
     }
 
     /// Before the first turn it only sets the command line. Afterwards the
-    /// conversation lives in the process: it changes through the control protocol.
+    /// conversation lives in the process: it changes through the control protocol, and
+    /// each part the process accepts is kept even when a later one is refused, so a
+    /// choice set next changes what the process really runs on.
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
         let model = choice.model.clone().filter(|name| name != DEFAULT_MODEL);
         let fast = choice.fast.is_some();
@@ -895,6 +897,7 @@ impl Engine for ClaudeEngine {
                 process
                     .control(request, timeout, &mut answer_outside_turn(capabilities))
                     .map_err(err)?;
+                self.config.model = model.clone();
                 // Claude can leave Auto when the selected model changes.
                 if self.applied_permission_mode == Some(ClaudePermissionMode::Auto) {
                     self.applied_permission_mode = None;
@@ -906,6 +909,7 @@ impl Engine for ClaudeEngine {
                 process
                     .control(request, timeout, &mut answer_outside_turn(capabilities))
                     .map_err(err)?;
+                self.config.effort = choice.effort.clone();
             }
             if fast != self.config.fast {
                 let settings = json!({ "fastMode": fast.then_some(true) });

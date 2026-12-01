@@ -114,4 +114,53 @@ mod tests {
         assert_eq!(native_notes(Some(ask)), None);
         assert_eq!(native_notes(None), None);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_host_chooses_agy_without_passing_unrelated_secrets_to_its_version_probe() {
+        const CHILD: &str = "TERMORCHARNESS_TEST_AGY_PROBE_DATA";
+        const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+        if let Some(data) = std::env::var_os(CHILD) {
+            assert_eq!(std::env::var(TOKEN).as_deref(), Ok("dummy"));
+            let choice = EngineChoice::parse("agy")
+                .unwrap()
+                .program(Path::new(&data))
+                .unwrap();
+            assert_eq!(choice.chosen.unwrap().version.as_deref(), Some(AGY.version));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("env-names");
+        let program = crate::programs::version::tests::fake(
+            dir.path(),
+            "agy",
+            &format!(
+                "test \"$1\" = --version || exit 1\n\
+                 if [ \"${{{TOKEN}+x}}\" ]; then echo '{TOKEN}'; fi > '{}'\n\
+                 echo 'agy {}'",
+                seen.display(),
+                AGY.version
+            ),
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::the_host_chooses_agy_without_passing_unrelated_secrets_to_its_version_probe"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+            ])
+            .env(CHILD, dir.path().join("data"))
+            .env("TERMORCHARNESS_AGY", program)
+            .env(TOKEN, "dummy")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let names = std::fs::read_to_string(seen).unwrap();
+        assert!(!names.lines().any(|name| name == TOKEN));
+    }
 }

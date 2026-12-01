@@ -66,6 +66,7 @@ FAKE_ABORT_OUTPUT=n  output tokens the aborted result of an interrupt reports (d
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
+FAKE_REFUSE_EFFORT=1  `apply_flag_settings` that sets an effort is refused (other controls succeed)
 FAKE_CODE=...      code of the run_code call (default: an addition)
 """
 import json
@@ -551,6 +552,11 @@ def stream():
                     time.sleep(float(os.environ["FAKE_INTERRUPT_ERROR"]))
                     assistant([{"type": "text", "text": "Natural answer after a failed interrupt."}])
                     result()
+                    return
+                if (os.environ.get("FAKE_REFUSE_EFFORT") == "1" and request["subtype"] == "apply_flag_settings"
+                        and request["settings"].get("effortLevel") is not None):
+                    send({"type": "control_response", "response": {"subtype": "error", "request_id": request_id,
+                                                                   "error": "effort not available"}})
                     return
                 if request["subtype"] == "interrupt":
                     mode = os.environ.get("FAKE_TURN")

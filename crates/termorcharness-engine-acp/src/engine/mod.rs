@@ -50,6 +50,7 @@ enum Waiting {
 
 pub struct AcpEngine {
     config: AcpConfig,
+    withheld_env: Vec<String>,
     name: String,
     process: Option<AgentProcess>,
     bridge: Bridge,
@@ -67,6 +68,8 @@ pub struct AcpEngine {
     /// tool result: what extends the turn timeout.
     last_activity: Option<Instant>,
     prompt_accepted: bool,
+    /// The last `start_turn` failed on the model set ([`Engine::model_refused`]).
+    model_refused: bool,
     /// Id of the `session/prompt` of the running turn.
     prompt: Option<Value>,
     steps: VecDeque<EngineStep>,
@@ -103,6 +106,7 @@ impl AcpEngine {
     pub fn connect(config: AcpConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
         termorcharness_sandbox::require().map_err(err)?;
         let command = config.command().map_err(err)?;
+        let withheld_env = crate::withheld_env(&command);
         let (sender, receiver) = rpc::channel();
         let bridge =
             Bridge::start(&config.work_dir, config.capabilities, sender.clone()).map_err(err)?;
@@ -115,6 +119,7 @@ impl AcpEngine {
         Ok(Self {
             name: format!("termorcharness-{}", config.agent.id),
             config,
+            withheld_env,
             process: Some(process),
             bridge,
             init,
@@ -125,6 +130,7 @@ impl AcpEngine {
             activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
             last_activity: None,
             prompt_accepted: false,
+            model_refused: false,
             prompt: None,
             steps: VecDeque::new(),
             waiting: None,
@@ -348,7 +354,7 @@ impl Engine for AcpEngine {
     }
 
     fn withheld_env(&self) -> Vec<String> {
-        termorcharness_core::engine_env::withheld()
+        self.withheld_env.clone()
     }
 
     fn id(&self) -> &str {
@@ -390,12 +396,16 @@ impl Engine for AcpEngine {
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.prompt_accepted = false;
+        self.model_refused = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("agent ACP arrêté : {reason}")));
         }
         self.steps.clear();
         self.open_session()?;
-        self.apply_model()?;
+        if let Err(error) = self.apply_model() {
+            self.model_refused = true;
+            return Err(error);
+        }
         self.apply_mode()?;
         let mut prompt = Vec::new();
         // Without `systemPrompt`, the instructions come with the first message.
@@ -430,6 +440,10 @@ impl Engine for AcpEngine {
 
     fn prompt_accepted(&self) -> bool {
         self.prompt_accepted
+    }
+
+    fn model_refused(&self) -> bool {
+        self.model_refused
     }
 
     fn watch_stop(&mut self, stop: termorcharness_core::engine::StopProbe) {

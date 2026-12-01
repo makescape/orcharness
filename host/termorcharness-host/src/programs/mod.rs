@@ -173,7 +173,7 @@ pub fn choose(
 ) -> Choice {
     let scratch = scratch(data_dir);
     choose_reading(engine, name, spec, data_dir, |path| {
-        version::read(path, &scratch)
+        version::read_engine(engine, path, &scratch, false)
     })
 }
 
@@ -362,7 +362,7 @@ mod tests {
 
     fn read(path: &Path) -> Result<Option<String>, String> {
         let dir = path.parent().unwrap().join("scratch");
-        version::read(path, &dir)
+        version::read_engine("codex", path, &dir, false)
     }
 
     #[test]
