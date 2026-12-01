@@ -28,8 +28,11 @@ FAKE_TURN=noise          for FAKE_FOR seconds, every 0.05 s, updates that are no
                          notification), then nothing more
 FAKE_COST               the cost of each turn: `usage_update` of FAKE_TURN=tool then gives the session's
                         whole cost so far, in FAKE_CURRENCY (default USD)
+FAKE_TOTALS             instead, the session's whole cost after each turn in turn (`10,8,11`), in USD
 FAKE_LOAD=1             declares loadSession; `session/load` replays the session (a message of each
-                        side, its usage with a cost of FAKE_LOAD_COST, default 0.5 USD) then answers
+                        side, its usage without a cost, as OpenCode 2.2.6 replays) then answers; the
+                        session's cost so far is then FAKE_LOAD_COST (default 0.5 USD); the
+                        session `gone` is refused, as one OpenCode no longer has
 FAKE_NEW=silent         `session/new` is never answered
 FAKE_LIFETIME           seconds after which the agent exits by itself, whatever the client waits for
 FAKE_PID                a file the agent writes its pid to when it starts
@@ -138,7 +141,11 @@ def turn(rid, params):
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
         text(session, "Résultat : " + result["result"]["content"][0]["text"].split("\n")[0])
         used = {"sessionUpdate": "usage_update", "used": 1200, "size": 200000}
-        if os.environ.get("FAKE_COST"):
+        if os.environ.get("FAKE_TOTALS"):
+            totals = [float(t) for t in os.environ["FAKE_TOTALS"].split(",")]
+            state["turns"] = state.get("turns", 0) + 1
+            used["cost"] = {"amount": totals[state["turns"] - 1], "currency": "USD"}
+        elif os.environ.get("FAKE_COST"):
             state["cost"] = state.get("cost", 0.0) + float(os.environ["FAKE_COST"])
             used["cost"] = {"amount": state["cost"],
                             "currency": os.environ.get("FAKE_CURRENCY", "USD")}
@@ -308,6 +315,8 @@ def handle(message):
                                         "type": "select", "currentValue": "m1", "options": [
                 {"value": "m1", "name": "Model one"}, {"value": "m2", "name": "Model two"}]}]
         send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "session/load" and params.get("sessionId") == "gone":
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "Session not found"}})
     elif method == "session/load" and os.environ.get("FAKE_LOAD") == "1":
         state["cwd"] = params["cwd"]
         servers = params.get("mcpServers", [])
@@ -319,8 +328,7 @@ def handle(message):
                          "content": {"type": "text", "text": "Question d'avant"}})
         update(session, {"sessionUpdate": "agent_message_chunk", "messageId": "old",
                          "content": {"type": "text", "text": "Réponse d'avant"}})
-        update(session, {"sessionUpdate": "usage_update", "used": 900, "size": 200000,
-                         "cost": {"amount": state["cost"], "currency": "USD"}})
+        update(session, {"sessionUpdate": "usage_update", "used": 900, "size": 200000})
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method in ("session/set_mode", "session/set_config_option", "session/set_model"):
         send({"jsonrpc": "2.0", "id": rid, "result": {}})

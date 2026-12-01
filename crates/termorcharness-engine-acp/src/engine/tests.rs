@@ -39,6 +39,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
         cwd: None,
         session: None,
         resume: None,
+        resumed: false,
         turn_timeout,
         deadline: None,
         activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,

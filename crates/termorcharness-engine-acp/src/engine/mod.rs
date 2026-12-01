@@ -26,6 +26,11 @@ use termorcharness_core::permissions::PermissionMode;
 
 pub(crate) mod turn;
 
+/// Said with the first message of a session loaded again (`session/load`).
+const RESUMED: &str = "This task was reopened: the conversation above is restored, but the \
+    Python kernel may be new. Inspect its state before relying on earlier variables; never \
+    replay past actions to recreate them.";
+
 fn err(error: impl std::fmt::Display) -> EngineError {
     EngineError(error.to_string())
 }
@@ -59,6 +64,8 @@ pub struct AcpEngine {
     session: Option<Session>,
     /// The agent's session to load instead of opening a new one ([`Engine::restore_session`]).
     resume: Option<String>,
+    /// A session was loaded: its first prompt says the kernel may be new.
+    resumed: bool,
     turn_timeout: Duration,
     /// The turn timeout, counted from the prompt or the last tool result sent back.
     deadline: Option<Instant>,
@@ -82,9 +89,10 @@ pub struct AcpEngine {
     terminals: Terminals,
     /// Last `usage_update` of the turn.
     context: Option<Value>,
-    /// The session's cost in US dollars so far, from its last `usage_update` that gave one
-    /// in USD (ACP's cost is the session's whole), and what the running turn added to the
-    /// cost known when it started: the budget counts it ([`turn::turn_tokens`]).
+    /// The session's cost in US dollars so far: the most its `usage_update`s gave in USD
+    /// (ACP's cost is the session's whole; one lower never lowers it), or the journaled one
+    /// of a session loaded again ([`Engine::set_session_cost`]); and what the running turn
+    /// added to the cost known when it started: the budget counts it.
     session_cost: Option<f64>,
     turn_cost: Option<f64>,
     turn_cost_from: f64,
@@ -129,6 +137,7 @@ impl AcpEngine {
             cwd: None,
             session: None,
             resume: None,
+            resumed: false,
             turn_timeout,
             deadline: None,
             activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
@@ -203,48 +212,43 @@ impl AcpEngine {
             .cwd
             .clone()
             .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
-        let mut params = json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] });
+        let params = json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] });
         let timeout = self.config.request_timeout;
-        let (id, answer) = match self.resume.take() {
-            // Its history replays as updates before the answer: drained, never journaled
-            // again, but for the session's cost so far, which the next turn counts from.
-            // The instructions are in that history already.
+        let loaded = match self.resume.take() {
             Some(id) => {
-                params["sessionId"] = json!(id);
-                let process = self.process()?;
-                let answer = process
-                    .request("session/load", params, timeout)
-                    .map_err(err)?;
-                let replayed = process.drain_updates(&id);
-                if let Some(usd) = replayed
-                    .iter()
-                    .filter(|u| u["sessionUpdate"] == "usage_update")
-                    .filter_map(|u| turn::usd_cost(&u["cost"]))
-                    .next_back()
-                {
-                    self.session_cost = Some(usd);
+                let mut load = params.clone();
+                load["sessionId"] = json!(id);
+                let answer = self.process()?.request("session/load", load, timeout);
+                // Its history replays as updates before the answer: drained, never
+                // journaled again. The instructions are in that history already.
+                self.process()?.drain_updates(&id);
+                match answer {
+                    Ok(answer) => Some((id, answer)),
+                    // Gone, or refused: a new session, the recap in its instructions, its
+                    // cost counted from nothing.
+                    Err(error) => {
+                        self.steps.push_back(EngineStep::Event {
+                            kind: self.kind("resume"),
+                            payload: json!({
+                                "sessionId": id, "loaded": false, "error": error.to_string(),
+                            }),
+                        });
+                        self.session_cost = None;
+                        None
+                    }
                 }
+            }
+            None => None,
+        };
+        let (id, answer, loaded) = match loaded {
+            Some((id, answer)) => {
                 self.instructions_sent = true;
-                (id, answer)
+                self.resumed = true;
+                (id, answer, true)
             }
             None => {
-                // `append` keeps the agent's own prompt, termorcharness's instructions after it.
-                if self.init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object()
-                {
-                    params["systemPrompt"] = json!({ "mode": "append", "content": [
-                        { "type": "text", "text": self.config.instructions() },
-                    ] });
-                    self.instructions_sent = true;
-                }
-                let answer = self
-                    .process()?
-                    .request("session/new", params, timeout)
-                    .map_err(err)?;
-                let id = answer["sessionId"]
-                    .as_str()
-                    .ok_or_else(|| EngineError("session/new : sessionId absent".into()))?
-                    .to_owned();
-                (id, answer)
+                let (id, answer) = self.new_session(params, timeout)?;
+                (id, answer, false)
             }
         };
         let id = id.as_str();
@@ -271,9 +275,35 @@ impl AcpEngine {
                 "protocolVersion": self.init["protocolVersion"],
                 "agentCapabilities": self.init["agentCapabilities"],
                 "sessionId": id,
+                "loaded": loaded,
             }),
         });
         Ok(())
+    }
+
+    /// `session/new` in the task folder, termorcharness's instructions in its system prompt
+    /// when the agent takes one.
+    fn new_session(
+        &mut self,
+        mut params: Value,
+        timeout: Duration,
+    ) -> Result<(String, Value), EngineError> {
+        // `append` keeps the agent's own prompt, termorcharness's instructions after it.
+        if self.init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object() {
+            params["systemPrompt"] = json!({ "mode": "append", "content": [
+                { "type": "text", "text": self.config.instructions() },
+            ] });
+            self.instructions_sent = true;
+        }
+        let answer = self
+            .process()?
+            .request("session/new", params, timeout)
+            .map_err(err)?;
+        let id = answer["sessionId"]
+            .as_str()
+            .ok_or_else(|| EngineError("session/new : sessionId absent".into()))?
+            .to_owned();
+        Ok((id, answer))
     }
 
     /// The model of the composer, in the open session. Back to the agent's own choice,
@@ -427,7 +457,17 @@ impl Engine for AcpEngine {
     /// The agent keeps its sessions, and loads one again (`session/load`) when it says it
     /// can (`loadSession`): a reopened task goes on with its history, not a recap.
     fn supports_runtime(&self) -> bool {
+        self.loads_sessions()
+    }
+
+    fn loads_sessions(&self) -> bool {
         self.init["agentCapabilities"]["loadSession"] == true
+    }
+
+    fn set_session_cost(&mut self, usd: f64) {
+        if usd.is_finite() && usd >= 0.0 {
+            self.session_cost = Some(self.session_cost.map_or(usd, |known| known.max(usd)));
+        }
     }
 
     fn runtime_identity(&self) -> String {
@@ -483,6 +523,10 @@ impl Engine for AcpEngine {
         // Without `systemPrompt`, the instructions come with the first message.
         if !std::mem::replace(&mut self.instructions_sent, true) {
             prompt.push(json!({ "type": "text", "text": self.config.instructions() }));
+        }
+        // A session loaded again goes on with its history; only the kernel is new.
+        if std::mem::take(&mut self.resumed) {
+            prompt.push(json!({ "type": "text", "text": RESUMED }));
         }
         prompt.push(json!({ "type": "text", "text": consigne }));
         let session = self.session.as_ref().expect("opened above").id.clone();

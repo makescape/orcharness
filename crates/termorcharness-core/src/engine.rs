@@ -685,6 +685,16 @@ pub trait Engine: Send {
     fn restore_session(&mut self, _session: &str) -> Result<(), EngineError> {
         Err(EngineError("reprise native indisponible".into()))
     }
+    /// The engine keeps its conversations and takes one back by its id
+    /// ([`Self::restore_session`]) whatever the runtime options: a reopened task goes on in
+    /// it rather than from a recap (an ACP agent that declares `loadSession`). Its id is
+    /// the `sessionId` of its last `engine.<id>.init`.
+    fn loads_sessions(&self) -> bool {
+        false
+    }
+    /// The cost in US dollars of the session the engine loads again, as it last reported
+    /// it (journaled): its next cost counts from there, never from less.
+    fn set_session_cost(&mut self, _usd: f64) {}
     fn reset_context(&mut self) -> Result<(), EngineError> {
         Err(EngineError(
             "reconstruction du contexte indisponible".into(),

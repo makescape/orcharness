@@ -187,7 +187,9 @@ impl AcpEngine {
                     "cost": update["cost"],
                 }));
                 if let Some(usd) = usd_cost(&update["cost"]).filter(|_| provider) {
-                    self.session_cost = Some(usd);
+                    // A total that went down (the agent's own accounting) charges nothing
+                    // and never lowers what the next turn counts from.
+                    self.session_cost = Some(self.session_cost.map_or(usd, |s| s.max(usd)));
                     self.turn_cost = Some((usd - self.turn_cost_from).max(0.0));
                 }
             }
@@ -259,6 +261,11 @@ impl AcpEngine {
                 json!({ "measured": false, "stopReason": reason })
             }
         };
+        // The session's cost as the budget knows it: where a session loaded again counts from.
+        let mut usage = usage;
+        if let Some(usd) = self.session_cost {
+            usage["sessionUsd"] = json!(usd);
+        }
         self.steps.push_back(EngineStep::Event {
             kind: self.kind("usage"),
             payload: usage,

@@ -295,7 +295,7 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
     let Some(plain) = Fake::new(&[("FAKE_TURN", "tool")]) else {
         return;
     };
-    assert!(!plain.engine(plain.dir.path()).supports_runtime());
+    assert!(!plain.engine(plain.dir.path()).loads_sessions());
     let Some(fake) = Fake::new(&[
         ("FAKE_TURN", "tool"),
         ("FAKE_LOAD", "1"),
@@ -307,8 +307,10 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
     let (harness, _) = fake.harness(Decision::Allow);
     let mut task = harness.create_task(&repo, "acp-load", "HEAD").unwrap();
     let mut engine = fake.engine(&task.worktree.path);
-    assert!(engine.supports_runtime());
+    assert!(engine.loads_sessions() && engine.supports_runtime());
     assert_eq!(engine.runtime_session(), None);
+    // 0.50 journaled by the earlier process: the replay carries no cost, as on 2.2.6.
+    engine.set_session_cost(0.5);
     engine.restore_session("S0").unwrap();
     harness.run_turn(&mut task, "Calcule", &mut engine).unwrap();
     assert_eq!(engine.runtime_session().as_deref(), Some("S0"));
@@ -319,9 +321,18 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
     assert_eq!(loaded[0]["cwd"], json!(task.worktree.path));
     assert_eq!(loaded[0]["mcpServers"].as_array().unwrap().len(), 1);
     assert!(fake.received("session/new").is_empty());
-    // The instructions are in the history it loaded: not sent again.
-    let prompt = &fake.received("session/prompt")[0]["prompt"];
-    assert_eq!(prompt.as_array().unwrap().len(), 1, "{prompt}");
+    // The instructions are in the history it loaded: not sent again, only that the kernel
+    // may be new, then the message.
+    let prompt = fake.received("session/prompt")[0]["prompt"].clone();
+    let texts: Vec<&str> = prompt
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts.len(), 2, "{prompt}");
+    assert!(texts[0].starts_with("This task was reopened"), "{prompt}");
+    assert_eq!(texts[1], "Calcule");
     let journal = serde_json::to_string(
         &harness
             .journal()
@@ -334,15 +345,81 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
     .unwrap();
     assert!(!journal.contains("Réponse d'avant"), "{journal}");
     assert!(!journal.contains("Question d'avant"), "{journal}");
-    // 0.5 replayed, 0.625 after the turn: the turn cost 0.125.
+    // 0.50 journaled, 0.625 reported after the turn: the turn cost 0.125, and the session's
+    // cost is journaled for the next load.
     let usage = events(&harness, "acp-load", "budget.usage");
     assert_eq!(usage.last().unwrap()["added"]["usd"], 0.125, "{usage:?}");
+    assert_eq!(
+        events(&harness, "acp-load", "engine.fake.usage")[0]["sessionUsd"],
+        0.625
+    );
     // A context rebuilt from the recap opens a new session at the next turn.
     engine.reset_context().unwrap();
     assert_eq!(engine.runtime_session(), None);
     harness.run_turn(&mut task, "Encore", &mut engine).unwrap();
     assert_eq!(fake.received("session/new").len(), 1);
     assert!(engine.restore_session("S0").is_err(), "already open");
+}
+
+/// A session the agent no longer has is not loaded: the turn runs in a new session with
+/// the instructions (and the recap they hold), the journal says why, and the cost counts
+/// from nothing.
+#[test]
+fn a_session_the_agent_no_longer_has_starts_a_new_one_with_the_instructions() {
+    let Some(fake) = Fake::new(&[
+        ("FAKE_TURN", "tool"),
+        ("FAKE_LOAD", "1"),
+        ("FAKE_COST", "0.25"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _) = fake.harness(Decision::Allow);
+    let mut task = harness.create_task(&repo, "acp-gone", "HEAD").unwrap();
+    let mut engine = fake.engine(&task.worktree.path);
+    engine.set_session_cost(5.0);
+    engine.restore_session("gone").unwrap();
+    harness.run_turn(&mut task, "Calcule", &mut engine).unwrap();
+    assert_eq!(fake.received("session/new").len(), 1);
+    assert_eq!(engine.runtime_session().as_deref(), Some("S1"));
+    let resume = &events(&harness, "acp-gone", "engine.fake.resume")[0];
+    assert_eq!(
+        (&resume["sessionId"], &resume["loaded"]),
+        (&json!("gone"), &json!(false))
+    );
+    let prompt = fake.received("session/prompt")[0]["prompt"].to_string();
+    assert!(
+        prompt.contains("termorcharness") && !prompt.contains("This task was reopened"),
+        "{prompt}"
+    );
+    let usage = events(&harness, "acp-gone", "budget.usage");
+    assert_eq!(usage.last().unwrap()["added"]["usd"], 0.25);
+}
+
+/// A session total that goes down (10, then 8) charges nothing and never lowers what the
+/// next turn counts from: 10, 8, 11 charges 10, 0, then 1.
+#[test]
+fn a_session_cost_that_goes_down_never_lowers_its_baseline() {
+    let Some(fake) = Fake::new(&[("FAKE_TURN", "tool"), ("FAKE_TOTALS", "10,8,11")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _) = fake.harness(Decision::Allow);
+    let mut task = harness.create_task(&repo, "acp-down", "HEAD").unwrap();
+    let mut engine = fake.engine(&task.worktree.path);
+    for consigne in ["Un", "Deux", "Trois"] {
+        harness.run_turn(&mut task, consigne, &mut engine).unwrap();
+    }
+    let added: Vec<Value> = events(&harness, "acp-down", "budget.usage")
+        .iter()
+        .map(|u| u["added"]["usd"].clone())
+        .collect();
+    assert_eq!(added, [json!(10.0), json!(0.0), json!(1.0)]);
+    let journaled: Vec<Value> = events(&harness, "acp-down", "engine.fake.usage")
+        .iter()
+        .map(|u| u["sessionUsd"].clone())
+        .collect();
+    assert_eq!(journaled, [json!(10.0), json!(10.0), json!(11.0)]);
 }
 
 #[test]
