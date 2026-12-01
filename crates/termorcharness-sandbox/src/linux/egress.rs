@@ -7,7 +7,10 @@
 //!   answers `host` (connect to it on port 443) and `loopback port` (connect to a
 //!   forwarded port of the machine's 127.0.0.1) by passing the connected socket back
 //!   (`SCM_RIGHTS`). It resolves the name itself and refuses, after the resolution,
-//!   any address of this machine (its interfaces) or of its link ([`refused`]). Confined like an engine: TCP out to 443, 53 and the forwarded ports;
+//!   any address of this machine (its interfaces) or of its link ([`refused`]).
+//!   Its workers answer in any order, and neither it nor the forwarder ever waits
+//!   on the other to write. Confined like an engine: TCP out to 443, 53 and the
+//!   forwarded ports; it may start threads, being outside the PID namespace;
 //! - the forwarder, forked by the init inside the namespace: a CONNECT proxy on
 //!   127.0.0.1 (`HTTPS_PROXY` of the program) and one listener per forwarded port,
 //!   whose connections it asks the helper for, then copies both ways. One thread,
@@ -19,12 +22,13 @@ use super::plan::Plan;
 use super::rules;
 use super::run::{open_fds, quiet, SETUP_FAILED};
 use crate::Services;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// `NO_PROXY` of the program: its own server, reached directly.
@@ -37,10 +41,18 @@ const HEADER_LIMIT: usize = 8 * 1024;
 /// Bytes held per direction before reading stops.
 const BUFFER: usize = 64 * 1024;
 
-/// One message per request to the helper: its kind, then a host name or a port.
+/// Workers of the helper resolving and connecting at once.
+const WORKERS: usize = 8;
+/// Requests the helper holds at once; past it, it reads no more until the forwarder
+/// takes its answers.
+const HELPER_HELD: usize = 256;
+
+/// One message per request to the helper ([`message`]): its kind, the link's id, then a
+/// host name or a port.
 const ASK_HOST: u8 = b'H';
 const ASK_LOOPBACK: u8 = b'L';
-/// The helper's answer: its first byte, then the socket (`SCM_RIGHTS`) or a reason.
+/// The helper's answer, in any order: its code, the link's id, then the socket
+/// (`SCM_RIGHTS`) or a reason.
 const CONNECTED: u8 = 0;
 const REFUSED: u8 = 1;
 const FAILED: u8 = 2;
@@ -84,7 +96,11 @@ pub(crate) fn start_helper(plan: &Plan) -> Result<(OwnedFd, libc::pid_t), String
                 eprintln!("termorcharness-sandbox-launch : sortie réseau : {reason}");
                 std::process::exit(SETUP_FAILED);
             }
-            serve(&theirs, &plan.loopback_ports);
+            let ports = plan.loopback_ports.clone();
+            serve(
+                &theirs,
+                Arc::new(move |kind, text: &str| answer(kind, text, &ports)),
+            );
             std::process::exit(0)
         }
         helper => Ok((ours, helper)),
@@ -114,31 +130,153 @@ fn socket_pair() -> Result<(OwnedFd, OwnedFd), String> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// The helper's loop: one request at a time, until the other end is closed.
-fn serve(socket: &OwnedFd, ports: &[u16]) {
-    let mut request = [0u8; 512];
-    loop {
-        let read = match receive(socket.as_raw_fd(), &mut request, 0) {
-            Ok((0, _)) | Err(_) => return,
-            Ok((read, _)) => read,
-        };
-        let sent = match answer(&request[..read], ports) {
-            Ok(stream) => send(socket, &[CONNECTED], Some(stream.as_raw_fd())),
-            Err((code, reason)) => send(socket, &[&[code], reason.as_bytes()].concat(), None),
-        };
-        if sent.is_err() {
+/// What the helper does of one request (its kind, its text): a connected socket, or
+/// the code and reason of its refusal.
+type Answer = dyn Fn(u8, &str) -> Result<TcpStream, (u8, String)> + Send + Sync;
+
+/// The helper's loop, until the other end is closed. Its workers resolve and connect,
+/// a slow name holding one of them only; this thread reads the requests and writes
+/// the answers, never blocked on either: past [`HELPER_HELD`] requests held, it reads
+/// no more until the forwarder takes answers, which it always does. Threads are
+/// allowed here: the helper is outside the PID namespace.
+fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
+    let (done_tx, done) = mpsc::channel::<(u64, Result<TcpStream, (u8, String)>)>();
+    let (jobs, jobs_rx) = mpsc::channel::<(u64, u8, String)>();
+    let jobs_rx = Arc::new(Mutex::new(jobs_rx));
+    // A byte per answer made, so that `poll` wakes for it.
+    let Ok((wake_r, wake_w)) = std::io::pipe() else {
+        return;
+    };
+    if nonblocking(wake_r.as_raw_fd()).is_err() || nonblocking(wake_w.as_raw_fd()).is_err() {
+        return;
+    }
+    let wake_w = Arc::new(wake_w);
+    for _ in 0..WORKERS {
+        let (jobs_rx, done_tx, wake_w, answer) = (
+            jobs_rx.clone(),
+            done_tx.clone(),
+            wake_w.clone(),
+            answer.clone(),
+        );
+        let worker = std::thread::Builder::new().spawn(move || loop {
+            let job = jobs_rx.lock().ok().and_then(|jobs| jobs.recv().ok());
+            let Some((id, kind, text)) = job else {
+                return;
+            };
+            if done_tx.send((id, answer(kind, &text))).is_err() {
+                return;
+            }
+            let _ = (&*wake_w).write(&[1]);
+        });
+        if worker.is_err() {
             return;
+        }
+    }
+    drop(done_tx);
+    // Requests read and not answered yet, their answer queued included.
+    let mut held = 0usize;
+    let mut outbox: VecDeque<(Vec<u8>, Option<TcpStream>)> = VecDeque::new();
+    let mut buffer = [0u8; 512];
+    loop {
+        let mut drained = [0u8; 64];
+        while matches!((&wake_r).read(&mut drained), Ok(read) if read > 0) {}
+        while let Ok((id, result)) = done.try_recv() {
+            outbox.push_back(match result {
+                Ok(stream) => (message(CONNECTED, id, b""), Some(stream)),
+                Err((code, reason)) => (message(code, id, reason.as_bytes()), None),
+            });
+        }
+        while let Some((bytes, stream)) = outbox.front() {
+            let fd = stream.as_ref().map(AsRawFd::as_raw_fd);
+            match send(socket, bytes, fd, libc::MSG_DONTWAIT) {
+                Ok(()) => {
+                    outbox.pop_front();
+                    held -= 1;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => return,
+            }
+        }
+        let reading = held < HELPER_HELD;
+        let mut events = 0;
+        if reading {
+            events |= libc::POLLIN;
+        }
+        if !outbox.is_empty() {
+            events |= libc::POLLOUT;
+        }
+        let mut polled = [
+            libc::pollfd {
+                fd: socket.as_raw_fd(),
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: a valid array of pollfd, its length given.
+        if unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) } < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        let revents = polled[0].revents;
+        if revents & libc::POLLIN == 0 && revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            // The forwarder is gone: nobody to answer.
+            return;
+        }
+        while revents & libc::POLLIN != 0 && held < HELPER_HELD {
+            let read = match receive(socket.as_raw_fd(), &mut buffer, libc::MSG_DONTWAIT) {
+                Ok((0, _)) => return,
+                Ok((read, _)) => read,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => return,
+            };
+            // A message without its id cannot be answered: the forwarder's deadline ends it.
+            let Some((kind, id, text)) = parse(&buffer[..read]) else {
+                continue;
+            };
+            held += 1;
+            match std::str::from_utf8(text) {
+                Ok(text) => {
+                    if jobs.send((id, kind, text.to_owned())).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => outbox.push_back((message(REFUSED, id, b"demande illisible"), None)),
+            }
         }
     }
 }
 
-fn answer(request: &[u8], ports: &[u16]) -> Result<TcpStream, (u8, String)> {
+fn nonblocking(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: plain syscalls on an open descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// One message of the pair: its first byte (a request's kind, an answer's code), the
+/// id of the link it is for, then its text (a host, a port, a reason).
+fn message(first: u8, id: u64, text: &[u8]) -> Vec<u8> {
+    [&[first][..], &id.to_le_bytes(), text].concat()
+}
+
+fn parse(message: &[u8]) -> Option<(u8, u64, &[u8])> {
+    let (first, rest) = message.split_first()?;
+    let (id, text) = rest.split_first_chunk::<8>()?;
+    Some((*first, u64::from_le_bytes(*id), text))
+}
+
+fn answer(kind: u8, text: &str, ports: &[u16]) -> Result<TcpStream, (u8, String)> {
     let refusal = |reason: String| (REFUSED, reason);
-    let (kind, text) = request
-        .split_first()
-        .ok_or_else(|| refusal("demande vide".into()))?;
-    let text = std::str::from_utf8(text).map_err(|_| refusal("demande illisible".into()))?;
-    match *kind {
+    match kind {
         ASK_HOST => {
             let found = (text, HTTPS)
                 .to_socket_addrs()
@@ -253,7 +391,12 @@ fn host_addresses() -> std::io::Result<Vec<IpAddr>> {
 type Control = [u64; 4];
 
 /// One message, with `fd` passed along when given.
-fn send(socket: &OwnedFd, bytes: &[u8], fd: Option<RawFd>) -> std::io::Result<()> {
+fn send(
+    socket: &OwnedFd,
+    bytes: &[u8],
+    fd: Option<RawFd>,
+    flags: libc::c_int,
+) -> std::io::Result<()> {
     let mut control: Control = [0; 4];
     let mut iov = libc::iovec {
         iov_base: bytes.as_ptr() as *mut libc::c_void,
@@ -279,7 +422,7 @@ fn send(socket: &OwnedFd, bytes: &[u8], fd: Option<RawFd>) -> std::io::Result<()
     }
     loop {
         // SAFETY: a valid descriptor and message.
-        if unsafe { libc::sendmsg(socket.as_raw_fd(), &header, libc::MSG_NOSIGNAL) } >= 0 {
+        if unsafe { libc::sendmsg(socket.as_raw_fd(), &header, flags | libc::MSG_NOSIGNAL) } >= 0 {
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
@@ -415,17 +558,7 @@ pub(crate) fn start_forwarder(helper: OwnedFd, ports: &[u16]) -> Result<u16, Str
                 eprintln!("termorcharness-sandbox-launch : relais réseau : {reason}");
                 std::process::exit(SETUP_FAILED);
             }
-            for (listener, _) in &listeners {
-                let _ = listener.set_nonblocking(true);
-            }
-            Forwarder {
-                listeners,
-                helper: Some(helper),
-                pending: VecDeque::new(),
-                links: BTreeMap::new(),
-                next: 0,
-            }
-            .run()
+            Forwarder::new(listeners, helper).run()
         }
         _ => Ok(proxy_port),
     }
@@ -506,13 +639,30 @@ struct Forwarder {
     listeners: Vec<(TcpListener, Option<u16>)>,
     /// `None` once the helper is gone: every request then fails.
     helper: Option<OwnedFd>,
-    /// The links waiting for the helper, in the order it answers.
-    pending: VecDeque<u64>,
+    /// Requests not taken by the helper yet, with their link: never more than the
+    /// links waiting, sent as the helper takes them, never waited for.
+    outbox: VecDeque<(u64, Vec<u8>)>,
+    /// The links waiting for the helper's answer, which comes in any order.
+    pending: BTreeSet<u64>,
     links: BTreeMap<u64, Link>,
     next: u64,
 }
 
 impl Forwarder {
+    fn new(listeners: Vec<(TcpListener, Option<u16>)>, helper: OwnedFd) -> Self {
+        for (listener, _) in &listeners {
+            let _ = listener.set_nonblocking(true);
+        }
+        Forwarder {
+            listeners,
+            helper: Some(helper),
+            outbox: VecDeque::new(),
+            pending: BTreeSet::new(),
+            links: BTreeMap::new(),
+            next: 0,
+        }
+    }
+
     fn run(mut self) -> ! {
         loop {
             let (mut polled, owners) = self.interests();
@@ -529,7 +679,20 @@ impl Forwarder {
                     self.handle(owner, poll.revents);
                 }
             }
-            self.links.retain(|_, link| !link.settle());
+            let mut over = Vec::new();
+            self.links.retain(|id, link| {
+                let done = link.settle();
+                if done {
+                    over.push(*id);
+                }
+                !done
+            });
+            if !over.is_empty() {
+                self.outbox.retain(|(id, _)| !over.contains(id));
+                for id in over {
+                    self.pending.remove(&id);
+                }
+            }
         }
     }
 
@@ -550,7 +713,11 @@ impl Forwarder {
             add(listener.as_raw_fd(), libc::POLLIN, Owner::Listener(index));
         }
         if let Some(helper) = &self.helper {
-            add(helper.as_raw_fd(), libc::POLLIN, Owner::Helper);
+            let mut events = libc::POLLIN;
+            if !self.outbox.is_empty() {
+                events |= libc::POLLOUT;
+            }
+            add(helper.as_raw_fd(), events, Owner::Helper);
         }
         for (id, link) in &self.links {
             let mut events = 0;
@@ -579,7 +746,12 @@ impl Forwarder {
     fn handle(&mut self, owner: Owner, revents: libc::c_short) {
         match owner {
             Owner::Listener(index) => self.accept(index),
-            Owner::Helper => self.answers(),
+            Owner::Helper => {
+                if revents & libc::POLLOUT != 0 {
+                    self.flush();
+                }
+                self.answers();
+            }
             Owner::Client(id) => self.client(id, revents),
             Owner::Upstream(id) => {
                 if let Some(link) = self.links.get_mut(&id) {
@@ -604,24 +776,36 @@ impl Forwarder {
         }
     }
 
-    /// Asks the helper for a socket for link `id`; its answer comes in order.
+    /// Asks the helper for a socket for link `id`; its answer comes in any order.
     fn ask(&mut self, id: u64, kind: u8, text: &str) {
-        let sent = match &self.helper {
-            Some(helper) => send(helper, &[&[kind], text.as_bytes()].concat(), None).is_ok(),
-            None => false,
-        };
-        if sent {
-            self.pending.push_back(id);
-        } else {
-            self.helper_gone();
+        if self.helper.is_none() {
             if let Some(link) = self.links.get_mut(&id) {
                 link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
+            }
+            return;
+        }
+        self.outbox
+            .push_back((id, message(kind, id, text.as_bytes())));
+        self.pending.insert(id);
+        self.flush();
+    }
+
+    /// Sends what the helper takes now, without waiting.
+    fn flush(&mut self) {
+        while let (Some(helper), Some((_, request))) = (&self.helper, self.outbox.front()) {
+            match send(helper, request, None, libc::MSG_DONTWAIT) {
+                Ok(()) => {
+                    self.outbox.pop_front();
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(_) => return self.helper_gone(),
             }
         }
     }
 
     fn helper_gone(&mut self) {
         self.helper = None;
+        self.outbox.clear();
         for id in std::mem::take(&mut self.pending) {
             if let Some(link) = self.links.get_mut(&id) {
                 link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
@@ -641,16 +825,18 @@ impl Forwarder {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(_) => return self.helper_gone(),
             };
-            let Some(link) = self
-                .pending
-                .pop_front()
-                .and_then(|id| self.links.get_mut(&id))
-            else {
-                // Its client left meanwhile: the socket is dropped.
+            let Some((code, id, reason)) = parse(&buffer[..read]) else {
                 continue;
             };
-            let reason = String::from_utf8_lossy(&buffer[1..read]);
-            match (buffer[0], fd) {
+            // Its client left meanwhile: the socket is dropped.
+            if !self.pending.remove(&id) {
+                continue;
+            }
+            let Some(link) = self.links.get_mut(&id) else {
+                continue;
+            };
+            let reason = String::from_utf8_lossy(reason);
+            match (code, fd) {
                 (CONNECTED, Some(fd)) => {
                     let stream = TcpStream::from(fd);
                     if stream.set_nonblocking(true).is_err() {
@@ -886,12 +1072,10 @@ mod tests {
         if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
             return crate::testing::skip("port pris aussi sur 127.0.0.1");
         }
-        let request = [&[ASK_LOOPBACK][..], port.to_string().as_bytes()].concat();
-        assert!(answer(&request, &[port]).is_err());
+        assert!(answer(ASK_LOOPBACK, &port.to_string(), &[port]).is_err());
         let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = v4.local_addr().unwrap().port();
-        let request = [&[ASK_LOOPBACK][..], port.to_string().as_bytes()].concat();
-        assert!(answer(&request, &[port]).is_ok());
+        assert!(answer(ASK_LOOPBACK, &port.to_string(), &[port]).is_ok());
     }
 
     #[test]
@@ -899,8 +1083,8 @@ mod tests {
         let (ours, theirs) = socket_pair().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        send(&theirs, &[CONNECTED], Some(stream.as_raw_fd())).unwrap();
-        send(&theirs, &[REFUSED, b'x'], None).unwrap();
+        send(&theirs, &[CONNECTED], Some(stream.as_raw_fd()), 0).unwrap();
+        send(&theirs, &[REFUSED, b'x'], None, 0).unwrap();
         let mut buffer = [0u8; 16];
         let (read, fd) = receive(ours.as_raw_fd(), &mut buffer, 0).unwrap();
         assert_eq!((read, buffer[0]), (1, CONNECTED));
@@ -915,5 +1099,159 @@ mod tests {
             (&buffer[..read], fd.is_none()),
             (&[REFUSED, b'x'][..], true)
         );
+    }
+
+    /// Waits up to `limit` for one message on `socket`.
+    fn wait_message(socket: &OwnedFd, limit: Duration) -> Option<(Vec<u8>, Option<OwnedFd>)> {
+        let mut poll = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut poll, 1, limit.as_millis() as libc::c_int) } != 1 {
+            return None;
+        }
+        let mut buffer = [0u8; 1024];
+        let (read, fd) = receive(socket.as_raw_fd(), &mut buffer, 0).ok()?;
+        Some((buffer[..read].to_vec(), fd))
+    }
+
+    /// A slow name holds back none of the other requests, whose answers come first.
+    #[test]
+    fn a_slow_answer_holds_back_no_other_request() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            serve(
+                &theirs,
+                Arc::new(move |_, text: &str| {
+                    if text == "slow.example" {
+                        std::thread::sleep(Duration::from_secs(2));
+                        return Err((FAILED, "lent".into()));
+                    }
+                    TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()))
+                }),
+            )
+        });
+        send(&ours, &message(ASK_HOST, 1, b"slow.example"), None, 0).unwrap();
+        send(&ours, &message(ASK_HOST, 2, b"fast.example"), None, 0).unwrap();
+        let (first, fd) = wait_message(&ours, Duration::from_secs(1)).expect("no answer");
+        assert_eq!(
+            parse(&first).map(|(code, id, _)| (code, id)),
+            Some((CONNECTED, 2))
+        );
+        assert!(fd.is_some());
+        let (second, _) = wait_message(&ours, Duration::from_secs(5)).expect("no answer");
+        assert_eq!(
+            parse(&second).map(|(code, id, _)| (code, id)),
+            Some((FAILED, 1))
+        );
+    }
+
+    /// A proxy connection through the forwarder: CONNECT, then its status line read.
+    fn proxied(proxy: SocketAddr, host: &str) -> TcpStream {
+        let mut client = TcpStream::connect(proxy).unwrap();
+        write!(
+            client,
+            "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        )
+        .unwrap();
+        client
+    }
+
+    /// The helper's side: answers the next request with a socket to `upstream`.
+    fn answer_with(helper: &OwnedFd, upstream: SocketAddr) {
+        let (request, _) = wait_message(helper, Duration::from_secs(5)).expect("no request");
+        let (_, id, _) = parse(&request).unwrap();
+        let stream = TcpStream::connect(upstream).unwrap();
+        send(
+            helper,
+            &message(CONNECTED, id, b""),
+            Some(stream.as_raw_fd()),
+            0,
+        )
+        .unwrap();
+    }
+
+    /// Echoes each connection it accepts.
+    fn echo() -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut reading = stream.try_clone().unwrap();
+                    let _ = std::io::copy(&mut reading, &mut &stream);
+                });
+            }
+        });
+        address
+    }
+
+    /// A forwarder on its own thread with a proxy on 127.0.0.1, and the helper's end.
+    fn forwarder() -> (SocketAddr, OwnedFd) {
+        let (ours, helper) = socket_pair().unwrap();
+        // The smallest queue towards the helper: a few requests fill it.
+        let size: libc::c_int = 1;
+        // SAFETY: an int option on an open socket.
+        unsafe {
+            libc::setsockopt(
+                ours.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = proxy.local_addr().unwrap();
+        let forwarder = Forwarder::new(vec![(proxy, None)], ours);
+        std::thread::spawn(move || forwarder.run());
+        (address, helper)
+    }
+
+    /// Reads the proxy's status line and the rest of its answer's head.
+    fn status(client: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && client.read(&mut byte).unwrap_or(0) == 1 {
+            head.push(byte[0]);
+        }
+        String::from_utf8_lossy(&head)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The helper stops taking requests (a resolver stuck, its queue full): the tunnels
+    /// already open keep relaying, the requests wait in the forwarder.
+    #[test]
+    fn a_stalled_helper_never_holds_back_the_established_tunnels() {
+        let (proxy, helper) = forwarder();
+        let upstream = echo();
+        let mut tunnel = proxied(proxy, "one.example");
+        answer_with(&helper, upstream);
+        assert_eq!(status(&mut tunnel), "HTTP/1.1 200 Connection established");
+        tunnel
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut echoed = [0u8; 8];
+        tunnel.write_all(b"\x16\x03\x01hello").unwrap();
+        tunnel.read_exact(&mut echoed).unwrap();
+        // The helper reads nothing more: its queue fills, then the forwarder's.
+        let waiting: Vec<TcpStream> = (0..60)
+            .map(|i| proxied(proxy, &format!("n{i}.example")))
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        tunnel.write_all(b"again").unwrap();
+        let mut again = [0u8; 5];
+        tunnel
+            .read_exact(&mut again)
+            .expect("the tunnel stopped relaying");
+        assert_eq!(&again, b"again");
+        drop(waiting);
     }
 }
