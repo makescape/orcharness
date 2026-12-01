@@ -94,7 +94,7 @@ pub(crate) enum Hold {
     Apply,
     /// Publishing this task's checkpoint while Git and the remote are busy.
     Publish,
-    /// Preparing, materializing or reconciling an automatic plan assembly.
+    /// RETIRED(wp6): automatic-plan assembly is gone; kept while its host module holds it.
     #[cfg(feature = "orchestration")]
     Assembly,
 }
@@ -162,37 +162,6 @@ impl HarnessHost {
             .task_events(task_id)
             .map_err(|e| e.to_string())?;
         let mut holds = Vec::new();
-        let plan_ids: std::collections::HashSet<_> =
-            plans.iter().map(|plan| plan.id.clone()).collect();
-        let mut revisions = std::collections::HashSet::new();
-        for event in events
-            .iter()
-            .rev()
-            .filter(|event| matches!(event.kind.as_str(), "plan.revision_held" | "plan.revised"))
-        {
-            let Some(id) = event.payload["proposalId"].as_str() else {
-                continue;
-            };
-            if !revisions.insert(id) || event.kind != "plan.revision_held" {
-                continue;
-            }
-            let (Some(plan), Some(node), Some(reason)) = (
-                event.payload["plan"].as_str(),
-                event.payload["node"].as_str(),
-                event.payload["reason"].as_str(),
-            ) else {
-                continue;
-            };
-            if plan_ids.contains(plan) {
-                holds.push(termorcharness_rpc::session::PlanHold {
-                    plan: plan.into(),
-                    node: node.into(),
-                    state: "revision_held".into(),
-                    reason: reason.into(),
-                    action: "Résoudre le blocage puis reprendre le plan".into(),
-                });
-            }
-        }
         for plan in plans {
             for node in plan.nodes {
                 let (state, reason, action) = match node.state {
@@ -270,9 +239,6 @@ impl HarnessHost {
             .harness
             .set_plan_paused(task_id, paused)
             .map_err(|error| error.to_string())?;
-        if matches!(action, PlanAction::Resume) {
-            ready.postman.advance_plan(task_id);
-        }
         if matches!(action, PlanAction::Stop) {
             let active = self.sessions()?.contains_key(task_id);
             if active {
@@ -416,32 +382,6 @@ impl HarnessHost {
 
     fn reserve_deletion<'a>(&'a self, task_id: &'a str) -> Result<Held<'a>, String> {
         self.hold(task_id, Hold::Deletion, |_| Ok(()))
-    }
-
-    /// The instance the workers of a coordinator on `bound` take by default: the one the
-    /// coordinator fell back from when it runs on a quota relay (its workers keep the
-    /// identity their plan approved, and are relayed themselves when refused), else its own.
-    fn workers_bound(
-        &self,
-        task_id: &str,
-        engine: EngineChoice,
-        bound: &providers::Bound,
-    ) -> providers::Bound {
-        let Ok(ready) = self.ready_ref() else {
-            return bound.clone();
-        };
-        let home = ready
-            .harness
-            .journal()
-            .task_events(task_id)
-            .ok()
-            .and_then(|events| crate::fallback::journaled_home(&events, &bound.id));
-        match home {
-            Some(home) => self
-                .bind_instance(engine, Some(&home), &crate::engines::AccountId::default())
-                .unwrap_or_else(|_| bound.clone()),
-            None => bound.clone(),
-        }
     }
 
     /// Where the workers of a coordinator on `home` run; `None` when only stopping them.
@@ -785,7 +725,7 @@ impl HarnessHost {
     /// Reopens a task closed here or by an earlier launch of the app, on its
     /// worktree, and runs `turn` as its next one. A task still open, or one
     /// that never started, is refused. `account`: the Claude account to go on
-    /// with; `None` keeps the one of the journal (an older window says none).
+    /// with; `None` keeps the one of the journal (a window that names none).
     /// Claude Code's own history stays in the folder of an account, so the
     /// engine always starts over from the recap, whichever account it was.
     pub fn resume(
@@ -862,9 +802,7 @@ impl HarnessHost {
             )
             .map_err(|e| e.to_string())?;
         let workers = workers
-            .then(|| {
-                self.host_workers(Some((engine, self.workers_bound(&task_id, engine, &bound))))
-            })
+            .then(|| self.host_workers(Some((engine, bound.clone()))))
             .transpose()?;
         let session = Session::spawn_keyed(
             Arc::clone(&ready.harness),
@@ -986,8 +924,7 @@ impl HarnessHost {
         session.send_keyed(turn, identity)
     }
 
-    /// Refuses the waiting cards and stops the running cell, and the workers it started;
-    /// a request waiting for its quota stops waiting.
+    /// Refuses the waiting cards and stops the running cell, and the workers it started.
     pub fn interrupt(&self, task_id: &str) -> Result<bool, String> {
         let ready = self.ready_ref()?;
         ready
@@ -996,11 +933,8 @@ impl HarnessHost {
         // An OpenCode server that does not answer must not keep the task from stopping
         // here: its turn is abandoned locally, and marked unconfirmed by the engine.
         let native = crate::opencode_native::forms::interrupt(&ready.data_dir, task_id);
-        // A request waiting for its quota (`quota.wait`) stops waiting.
-        let interrupted = self.with_session(task_id, |s| {
-            let cancelled = s.cancel_quota_wait();
-            s.interrupt() || cancelled
-        })? || matches!(native, Ok(true));
+        let interrupted =
+            self.with_session(task_id, |s| s.interrupt())? || matches!(native, Ok(true));
         self.stop_workers(task_id, "interrompu")?;
         if let Err(error) = native {
             return Err(format!(
@@ -1091,16 +1025,6 @@ impl HarnessHost {
     ) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
-        if let Some(task) = ready
-            .harness
-            .answer_plan_revision_card(card_id, &answer)
-            .map_err(|error| error.to_string())?
-        {
-            if let Some(session) = self.sessions()?.get(&task) {
-                session.advance_plan(false);
-            }
-            return Ok(());
-        }
         ready.approver.answer(card_id, answer)
     }
 }
@@ -1145,7 +1069,9 @@ fn engine_account(engine: EngineChoice, account: Option<AccountId>) -> AccountId
 }
 
 /// The instance [`HarnessHost::resume`] binds, resolved as it does: named, else the
-/// journal's on this engine, else its account's. The quota fallback reads it first.
+/// journal's on this engine, else its account's.
+/// RETIRED(wp6): only the retired quota fallback reads it.
+#[allow(dead_code)]
 pub(crate) fn resume_target(
     harness: &termorcharness_core::harness::Harness,
     task_id: &str,

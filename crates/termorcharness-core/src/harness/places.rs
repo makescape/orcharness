@@ -340,13 +340,6 @@ impl Harness {
     #[cfg(feature = "orchestration")]
     pub(super) fn take_back_place(&self, task: &Task, engine: Option<String>) {
         let Some(engine) = engine else { return };
-        // A mail-enabled coordinator interrupted through TurnControl alone must
-        // not re-enter an unbounded queue. Preserve wait's existing interrupted
-        // coordinator exception; workers never use it for question hand-back.
-        if self.mail_enabled() && task.turn_control.interrupted() {
-            self.places.force_take(&engine, &task.id);
-            return;
-        }
         let stopped =
             || task.agents_stop.load(Ordering::SeqCst) || task.turn_control.stopped().is_some();
         if !self
@@ -354,40 +347,6 @@ impl Harness {
             .wait_take_until(&engine, &task.id, None, stopped)
         {
             self.places.force_take(&engine, &task.id);
-        }
-    }
-
-    /// A mail wait cannot resume its engine without a place. On timeout the turn
-    /// fails explicitly; its RAII guard still releases any place it actually owns.
-    #[cfg(feature = "orchestration")]
-    pub(super) fn take_back_mail_place(
-        &self,
-        task: &Task,
-        engine: Option<String>,
-        deadline: Instant,
-    ) -> Result<(), HarnessError> {
-        let stopped = || {
-            task.turn_control.interrupted()
-                || task.turn_control.stopped().is_some()
-                || task.agents_stop.load(Ordering::SeqCst)
-        };
-        if stopped() {
-            return Err(HarnessError::Stopped(
-                "attente de messagerie interrompue".into(),
-            ));
-        }
-        let Some(engine) = engine else { return Ok(()) };
-        if self
-            .places
-            .wait_take_until(&engine, &task.id, Some(deadline), stopped)
-        {
-            Ok(())
-        } else if stopped() {
-            Err(HarnessError::Stopped(
-                "attente de messagerie interrompue".into(),
-            ))
-        } else {
-            Err(HarnessError::MailPlaceTimeout(engine))
         }
     }
 }
@@ -402,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn mail_handback_times_out_and_removes_its_fifo_entry() {
+    fn a_deadline_wait_times_out_and_removes_its_fifo_entry() {
         let places = places(1);
         places.try_take("codex", "busy").unwrap();
         let deadline = Instant::now() + Duration::from_millis(30);

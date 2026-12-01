@@ -29,12 +29,11 @@ pub type Rebase = Result<Rebased, String>;
 
 enum Command {
     Turn(Turn, bool, Option<String>),
-    /// Reconcile automatic plans on the owning thread without waking the model.
-    AdvancePlan,
     /// Back to a checkpoint between two turns: the thread owns the task (DEV-ESC-81).
     Restore(String, Sender<Restored>),
     /// Replayed on the project's current commit between two turns (`changes.rebase`).
     Rebase(bool, Sender<Rebase>),
+    /// RETIRED(wp6): automatic-plan assembly is gone; kept while its host module names it.
     #[cfg(feature = "orchestration")]
     Assembly(
         crate::assembly::AssemblyAction,
@@ -141,44 +140,10 @@ struct Admission {
     queued: usize,
     mail_queued: bool,
     closing: bool,
-    enabled: bool,
-    rlm_enabled: bool,
-    /// Automatic turns for the task's finished background commands (`kernel.jobs`), without
-    /// the durable queue of human turns that `enabled` brings.
+    /// Automatic turns for the task's finished background commands (`kernel.jobs`).
     job_wakes: bool,
-    plans_enabled: bool,
-    plan_queued: bool,
-    plan_resumed: bool,
-    /// `quota.wait`: a request refused for its quota waits here (`crate::quota_wait`).
-    quota: Option<crate::quota_wait::Parked>,
-    /// The woken request whose turn runs now.
-    woken: Option<crate::quota_wait::Woken>,
-    /// The user interrupted since the last admission: a refusal now parks nothing.
-    interrupted: bool,
     /// Prepared ahead of its first message, which has not come ([`Session::first_turn`]).
     prepared: bool,
-}
-
-impl Admission {
-    /// Any admitted turn replaces a waiting request and ends the woken one's chain.
-    fn admitted(&mut self) {
-        if let Some(parked) = self.quota.take() {
-            parked.record(
-                "replaced",
-                "un autre tour admis remplace la demande en attente",
-            );
-        }
-        self.woken = None;
-        self.interrupted = false;
-    }
-}
-
-/// What the end of a refused turn needs for its wait decision.
-struct QuotaEnd {
-    harness: Arc<Harness>,
-    task_id: String,
-    turn: u32,
-    consigne: Option<String>,
 }
 
 impl Shared {
@@ -206,10 +171,6 @@ impl Shared {
             if admission.closing {
                 return false;
             }
-            if mail && harness.rlm_enabled() && admission.queued > 0 {
-                // A queued human turn can consume the completion without another inference.
-                return false;
-            }
         }
         if mail {
             match harness.admit_mail_turn(task_id) {
@@ -230,62 +191,10 @@ impl Shared {
         if admission.closing {
             return false;
         }
-        admission.admitted();
         admission.queued += 1;
         drop(admission);
         self.set(TaskState::Running, None);
         true
-    }
-
-    /// The end of a turn, and for a request refused for its quota (`quota.wait` on, `ended`
-    /// given) the wait decision, in the same critical section as the next admission.
-    fn end_turn_quota(&self, error: Option<String>, ended: Option<QuotaEnd>) {
-        let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
-        let woken = admission.woken.take();
-        let interrupted = std::mem::take(&mut admission.interrupted);
-        let mut note = None;
-        if let Some(ended) = ended.filter(|_| error.is_some() && !admission.closing) {
-            let now_ms = crate::quota_wait::now_ms();
-            let outcome = crate::quota_wait::decide(crate::quota_wait::Ended {
-                harness: &ended.harness,
-                task_id: &ended.task_id,
-                turn: ended.turn,
-                consigne: ended.consigne,
-                woken,
-                interrupted,
-                queued: admission.queued > 0,
-                now: std::time::Instant::now(),
-                now_ms,
-            });
-            match outcome {
-                crate::quota_wait::Outcome::Park(parked) => {
-                    let time = crate::quota_wait::local_time(parked.resets_at_ms, now_ms);
-                    parked.record(
-                        "wait",
-                        &format!("quota épuisé : en attente {time}, puis la même demande repart sur le même compte"),
-                    );
-                    note = Some(format!("En attente de quota {time}"));
-                    admission.quota = Some(parked);
-                }
-                crate::quota_wait::Outcome::Said(decision, reason) => {
-                    crate::quota_wait::record(
-                        &ended.harness,
-                        &ended.task_id,
-                        serde_json::json!({ "decision": decision, "reason": reason }),
-                    );
-                    note = Some(reason);
-                }
-                crate::quota_wait::Outcome::Nothing => {}
-            }
-        }
-        self.set(
-            if admission.queued == 0 {
-                TaskState::Idle
-            } else {
-                TaskState::Running
-            },
-            note.or(error),
-        );
     }
 
     fn end_turn(&self, error: Option<String>) {
@@ -496,11 +405,7 @@ impl Session {
         let shared = Arc::new(Shared::new(view, hub, worker));
         {
             let mut admission = shared.admission.lock().unwrap_or_else(|p| p.into_inner());
-            admission.enabled =
-                harness.mail_enabled() || harness.wake_enabled() || harness.rlm_enabled();
-            admission.rlm_enabled = harness.rlm_enabled();
             admission.job_wakes = harness.jobs_enabled();
-            admission.plans_enabled = harness.plan_auto_advance_enabled() && spec.workers.is_some();
             admission.queued = 1;
             admission.prepared = prepared.is_some();
         }
@@ -517,15 +422,6 @@ impl Session {
                 .into_iter()
                 .map(|(turn, id)| (turn, Some(id)))
                 .collect(),
-            (Some(queue), Origin::Reopen)
-                if harness.mail_enabled() || harness.wake_enabled() || harness.rlm_enabled() =>
-            {
-                queue
-                    .reopen(&spec.task_id, first)?
-                    .into_iter()
-                    .map(|(turn, id)| (turn, Some(id)))
-                    .collect()
-            }
             (Some(queue), Origin::Reopen) => {
                 let mut pending: Vec<_> = queue
                     .recover(&spec.task_id)?
@@ -543,22 +439,6 @@ impl Session {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .queued = initial.len();
-        if spec.origin == Origin::Reopen
-            && spec.workers.is_some()
-            && harness.plan_auto_advance_enabled()
-            && initial
-                .iter()
-                .all(|(turn, _)| turn.permission_mode.is_none() && turn.model.is_none())
-        {
-            shared
-                .admission
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .plan_queued = true;
-            commands
-                .send(Command::AdvancePlan)
-                .map_err(|e| e.to_string())?;
-        }
         for (turn, id) in initial {
             commands
                 .send(Command::Turn(turn, false, id))
@@ -566,10 +446,6 @@ impl Session {
         }
         let worker = Arc::clone(&shared);
         let task_id = spec.task_id.clone();
-        let plan_postman = spec
-            .postman
-            .clone()
-            .filter(|_| harness.plan_auto_advance_enabled());
         let thread = std::thread::Builder::new()
             .name(format!("termorcharness-task-{}", spec.task_id))
             .spawn(move || {
@@ -582,13 +458,6 @@ impl Session {
                         serde_json::json!({}),
                     ) {
                         eprintln!("[termorcharness] échec de démarrage non journalisé : {error}");
-                    }
-                }
-                if let Some(postman) = plan_postman {
-                    match harness.mail_coordinator(&task_id) {
-                        Ok(Some(coordinator)) => postman.queue_plan(&coordinator, false),
-                        Ok(None) => {}
-                        Err(error) => eprintln!("[termorcharness] plan de {task_id} : {error}"),
                     }
                 }
             })
@@ -694,7 +563,6 @@ impl Session {
             };
         }
         admission.prepared = false;
-        admission.admitted();
         admission.queued += 1;
         if view.state == TaskState::Idle {
             view.state = TaskState::Running;
@@ -703,8 +571,8 @@ impl Session {
         Ok(view.clone())
     }
 
-    /// Human and automatic turns share this admission lock. With mail disabled,
-    /// the old refusal while running is preserved.
+    /// Human and automatic turns share this admission lock. An unkeyed human turn is
+    /// refused while the task runs; a keyed one goes through the durable queue.
     pub fn send(&self, turn: Turn) -> Result<(), String> {
         self.enqueue(turn, false, None)
     }
@@ -728,84 +596,19 @@ impl Session {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    /// A request waits for its quota and its time came.
-    pub(crate) fn quota_due(&self, now: std::time::Instant) -> bool {
-        self.admission()
-            .quota
-            .as_ref()
-            .is_some_and(|p| now >= p.due)
+    /// RETIRED(wp6): `quota.wait` is gone; no request ever waits for its quota.
+    pub(crate) fn quota_due(&self, _now: std::time::Instant) -> bool {
+        false
     }
 
+    /// RETIRED(wp6): `quota.wait` is gone; no request ever waits for its quota.
     pub(crate) fn quota_waits(&self) -> bool {
-        self.admission().quota.is_some()
+        false
     }
 
-    /// The wake of the waiting request, claimed and queued in the critical section of a
-    /// send: a cancel, a message or a close that came first wins. `Ok(false)`: nothing sent.
-    pub(crate) fn claim_quota_wake(&self, now: std::time::Instant) -> Result<bool, String> {
-        let mut admission = self.admission();
-        if !admission.quota.as_ref().is_some_and(|p| now >= p.due) {
-            return Ok(false);
-        }
-        let Some(parked) = admission.quota.take() else {
-            return Ok(false);
-        };
-        if admission.closing {
-            parked.record("abandoned", "session fermée : attente abandonnée");
-            return Ok(false);
-        }
-        if now > parked.deadline {
-            parked.record(
-                "gave_up",
-                "attente de 7 jours dépassée : la tâche reste en échec, relance-la à la main",
-            );
-            return Ok(false);
-        }
-        let idle = admission.queued == 0 && self.shared.view().state == TaskState::Idle;
-        if !idle {
-            parked.record("replaced", "la session n'est plus au repos : aucun réveil");
-            return Ok(false);
-        }
-        let wakes = parked.wakes + 1;
-        let woken = crate::quota_wait::Woken {
-            origin_seq: parked.origin_seq,
-            wakes,
-            deadline: parked.deadline,
-        };
-        let mut wake = parked;
-        wake.wakes = wakes;
-        wake.record(
-            "resume",
-            &format!(
-                "heure de retour du quota passée : réveil {wakes} sur {}, la même demande repart",
-                crate::quota_wait::MAX_WAKES
-            ),
-        );
-        let turn = Turn::goal(std::mem::take(&mut wake.consigne));
-        match self.admit(&mut admission, turn, false, None) {
-            Ok(sent) => {
-                admission.woken = sent.then_some(woken);
-                Ok(sent)
-            }
-            Err(error) => {
-                wake.record("abandoned", &format!("réveil refusé : {error}"));
-                Err(error)
-            }
-        }
-    }
-
-    /// The user's interruption ends a wait: journaled, the status line says so.
-    pub(crate) fn cancel_quota_wait(&self) -> bool {
-        let mut admission = self.admission();
-        let Some(parked) = admission.quota.take() else {
-            return false;
-        };
-        parked.record("cancelled", "attente du quota annulée par l'utilisateur");
-        if admission.queued == 0 && self.shared.view().state == TaskState::Idle {
-            self.shared
-                .set(TaskState::Idle, Some("Attente du quota annulée".into()));
-        }
-        true
+    /// RETIRED(wp6): `quota.wait` is gone; nothing is ever woken.
+    pub(crate) fn claim_quota_wake(&self, _now: std::time::Instant) -> Result<bool, String> {
+        Ok(false)
     }
 
     fn enqueue(
@@ -838,26 +641,22 @@ impl Session {
             return Err("la tâche est terminée".into());
         }
         if mail {
-            if !(admission.enabled || admission.job_wakes)
-                || admission.mail_queued
-                || view.state != TaskState::Idle
-            {
+            if !admission.job_wakes || admission.mail_queued || view.state != TaskState::Idle {
                 return Ok(false);
             }
-        } else if !admission.enabled && view.state != TaskState::Idle {
+        } else if view.state != TaskState::Idle {
             return Err("la tâche travaille déjà".into());
         }
-        // From here the turn is admitted, durably or not: a waiting request is replaced.
-        admission.admitted();
-        let id = if !mail && (admission.enabled || identity.is_some()) {
-            let queue = self.queue.as_ref().ok_or("file durable indisponible")?;
-            let (id, created) = queue.accept_keyed(&view.task_id, &turn, identity, None)?;
-            if !created {
-                return Ok(false);
+        let id = match identity.filter(|_| !mail) {
+            Some(identity) => {
+                let queue = self.queue.as_ref().ok_or("file durable indisponible")?;
+                let (id, created) = queue.accept_keyed(&view.task_id, &turn, identity, None)?;
+                if !created {
+                    return Ok(false);
+                }
+                Some(id)
             }
-            Some(id)
-        } else {
-            None
+            None => None,
         };
         self.commands
             .send(Command::Turn(turn, mail, id))
@@ -881,25 +680,9 @@ impl Session {
         }
     }
 
-    pub(crate) fn advance_plan(&self, resumed: bool) {
-        let mut admission = self
-            .shared
-            .admission
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if !admission.plans_enabled || admission.closing {
-            return;
-        }
-        admission.plan_resumed |= resumed;
-        if !admission.plan_queued && self.commands.send(Command::AdvancePlan).is_ok() {
-            admission.plan_queued = true;
-        }
-    }
-
     /// Stops the running cell and sub-agents, if any. The engine's turn itself goes on,
     /// knowing the user interrupted: it starts no worker and waits for none any more.
     pub fn interrupt(&self) -> bool {
-        self.admission().interrupted = true;
         if let Some(stop) = &*self
             .shared
             .agents_stop
@@ -983,21 +766,11 @@ impl Session {
             .admission
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(parked) = admission.quota.take() {
-            parked.record("abandoned", "session fermée : attente abandonnée");
-        }
         // A wake already queued must not run a turn ahead of the close.
-        if admission.enabled || admission.plans_enabled || admission.job_wakes {
+        if admission.job_wakes {
             admission.closing = true;
         }
-        let stop_admission = admission.plans_enabled || admission.rlm_enabled;
         drop(admission);
-        if stop_admission {
-            if let Some(control) = &*self.turn_control() {
-                control.stop("la session a été fermée");
-                control.interrupt();
-            }
-        }
         let _ = self.commands.send(Command::Close);
     }
 
@@ -1021,6 +794,7 @@ impl Session {
         Ok(answered)
     }
 
+    /// RETIRED(wp6): automatic-plan assembly is gone; kept while its host module calls it.
     #[cfg(feature = "orchestration")]
     pub(crate) fn assembly(
         &self,
@@ -1306,9 +1080,6 @@ fn run(
             eprintln!("[termorcharness] objectif de {} : {error}", task.id);
         }
     }
-    // A worker's refusal is its plan's to answer: a worker never waits here.
-    let quota_wait =
-        spec.flags.on(termorcharness_core::flags::Flag::QuotaWait) && spec.worker.is_none();
     loop {
         match harness.collect_rlm_jobs(&mut task) {
             Ok(true) => {
@@ -1322,7 +1093,6 @@ fn run(
                 break;
             }
         }
-        let mut from_goal = false;
         let command = if let Some(prompt) = goal_prompt.take() {
             match inbox.try_recv() {
                 Ok(command) => {
@@ -1340,7 +1110,6 @@ fn run(
                         task.clear_goal_turn();
                         continue;
                     }
-                    from_goal = true;
                     Ok(Command::Turn(Turn::goal(prompt), false, None))
                 }
             }
@@ -1383,42 +1152,6 @@ fn run(
         };
         let (mut turn, mail, admission_id) = match command {
             Ok(Command::Turn(turn, mail, id)) => (turn, mail, id),
-            Ok(Command::AdvancePlan) => {
-                let mut admission = shared.admission.lock().unwrap_or_else(|p| p.into_inner());
-                admission.plan_queued = false;
-                let resumed = std::mem::take(&mut admission.plan_resumed);
-                let allowed = !admission.closing;
-                drop(admission);
-                #[cfg(feature = "orchestration")]
-                if allowed {
-                    let machine = crate::reset::gate::machine(&spec.data_dir);
-                    loop {
-                        match machine.enter() {
-                            Ok(_work) => {
-                                let result = if resumed {
-                                    harness.resume_automatic_plans(&task)
-                                } else {
-                                    harness.advance_automatic_plans(&task)
-                                };
-                                if let Err(error) = result {
-                                    eprintln!("[termorcharness] plan de {} : {error}", task.id);
-                                }
-                                break;
-                            }
-                            Err(error) if error == crate::reset::gate::UPDATING => {
-                                let Some(postman) = &spec.postman else { break };
-                                if postman.defer_plan(&task.id, resumed) {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-                #[cfg(not(feature = "orchestration"))]
-                let _ = (resumed, allowed);
-                continue;
-            }
             // Between two turns, here or nowhere: the task is this thread's. The kernel
             // stops, and the engine reads why with its next message.
             Ok(Command::Restore(checkpoint, answer)) => {
@@ -1454,15 +1187,6 @@ fn run(
         // The user's stop (`harness_stop`) holds from here to the turn's end, its
         // preparation included, and for this turn alone.
         let admitted = task.turn_control().admit();
-        // `quota.wait`: the request as it may be sent again, text only.
-        let resend = (quota_wait
-            && !mail
-            && !from_goal
-            && turn.attachments.is_empty()
-            && turn.review.is_none()
-            && !turn.request_review
-            && !turn.consigne.trim_start().starts_with('/'))
-        .then(|| turn.consigne.clone());
         let moved = match turn.permission_mode.take() {
             Some(mode) => harness.set_mode(&mut task, mode).map_err(|e| e.to_string()),
             None => Ok(()),
@@ -1487,13 +1211,8 @@ fn run(
                 Some(choice) => {
                     engine.set_model(&choice)?;
                     task.set_model(&choice);
-                    if harness.mail_enabled() || harness.wake_enabled() || harness.plan_auto_advance_enabled() {
-                        harness.journal().append(&task.id, None, "task.model_selected",
-                            serde_json::json!({"engine": spec.engine.id(), "model": choice.model, "effort": choice.effort, "fast": choice.fast}))
-                            .map_err(|e| e.to_string())?;
-                    }
                     Ok(())
-                },
+                }
                 None => Ok(()),
             });
         // `/goal …` (`runtime.goal`): the goal's first turn replaces this one; a control
@@ -1543,15 +1262,9 @@ fn run(
             (_, error) => error,
         };
         let failed = error.is_some();
-        let ended = quota_wait.then(|| QuotaEnd {
-            harness: Arc::clone(harness),
-            task_id: task.id.clone(),
-            turn: task.turn(),
-            consigne: resend,
-        });
-        shared.end_turn_quota(error, ended);
+        shared.end_turn(error);
         if let Some(postman) = &spec.postman {
-            postman.turn_ended(&task.id, task.coordinator(), failed);
+            postman.turn_ended(&task.id, failed);
         }
         goal_step(harness, &mut task, &mut goal_prompt, &mut goal_wait);
     }
@@ -1631,7 +1344,7 @@ fn goal_step(
 }
 
 #[cfg(all(test, feature = "orchestration"))]
-mod mail_tests;
+mod admission_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1665,10 +1378,10 @@ mod tests {
 
     #[cfg(all(not(windows), not(feature = "server")))]
     #[test]
-    fn closing_an_automatic_coordinator_blocks_worker_admission_immediately() {
+    fn closing_a_session_with_job_wakes_blocks_worker_admission_immediately() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = super::Session::reset_fixture(dir.path().into(), "coordinator", None);
-        session.shared.admission.lock().unwrap().plans_enabled = true;
+        session.shared.admission.lock().unwrap().job_wakes = true;
         assert!(!session.blocks_plan_admission());
         session.close();
         assert!(session.blocks_plan_admission());
@@ -1810,262 +1523,6 @@ mod tests {
     }
 }
 
-/// The wait of a request refused for its quota, in the session's critical section: parked
-/// at the end of a refused turn, then claimed, cancelled or replaced, with a session whose
-/// commands the test reads instead of a thread.
-#[cfg(test)]
-mod quota_wait_tests {
-    use super::*;
-    use crate::quota_wait::{Parked, KIND, MAX_WAIT};
-    use serde_json::{json, Value};
-    use std::time::{Duration, Instant};
-    use termorcharness_core::refusal::Refusal;
-
-    struct Fixture {
-        _dir: tempfile::TempDir,
-        harness: Arc<Harness>,
-        session: Session,
-        inbox: Receiver<Command>,
-    }
-
-    const TASK: &str = "t-wait";
-
-    fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
-        let harness = Arc::new(
-            Harness::open(
-                termorcharness_core::HarnessConfig::new(dir.path().join("data")),
-                Arc::new(termorcharness_core::permissions::StaticApprover(
-                    termorcharness_core::permissions::Decision::Allow,
-                )),
-                Arc::new(termorcharness_core::NullSink),
-            )
-            .unwrap(),
-        );
-        let view = TaskView {
-            task_id: TASK.into(),
-            repo: "/r".into(),
-            engine: "codex",
-            account: None,
-            instance: "codex-b".into(),
-            isolation: engines::Isolation::Kernel,
-            state: TaskState::Idle,
-            error: None,
-        };
-        let (commands, inbox) = mpsc::channel();
-        let session = Session {
-            commands,
-            shared: Arc::new(Shared::new(view, Arc::new(Hub::default()), None)),
-            thread: None,
-            queue: None,
-            system_id: None,
-            coordinator_id: None,
-            coordinator_repo: None,
-        };
-        Fixture {
-            _dir: dir,
-            harness,
-            session,
-            inbox,
-        }
-    }
-
-    impl Fixture {
-        /// Turn `turn` of the task refused for its quota, reset a minute ahead, nothing done.
-        fn refuse(&self, turn: u32, consigne: &str) -> i64 {
-            let journal = self.harness.journal();
-            journal
-                .append(
-                    TASK,
-                    Some(turn),
-                    "turn.started",
-                    json!({ "consigne": consigne }),
-                )
-                .unwrap();
-            let refusal = Refusal::Quota {
-                limit: Some("five_hour".into()),
-                resets_at_ms: Some(crate::quota_wait::now_ms() + 60_000),
-            };
-            journal
-                .append(
-                    TASK,
-                    Some(turn),
-                    "turn.failed",
-                    json!({ "error": "refusé", "refusal": refusal.payload() }),
-                )
-                .unwrap()
-                .seq
-        }
-
-        /// The session thread's end of turn `turn`, refused, as it runs it.
-        fn end(&self, turn: u32, consigne: &str) {
-            self.session.shared.end_turn_quota(
-                Some("refusé".into()),
-                Some(QuotaEnd {
-                    harness: Arc::clone(&self.harness),
-                    task_id: TASK.into(),
-                    turn,
-                    consigne: Some(consigne.into()),
-                }),
-            );
-        }
-
-        /// The session thread takes the queued turn, as `take_turn` does.
-        fn take(&self) -> String {
-            let Ok(Command::Turn(turn, false, _)) = self.inbox.try_recv() else {
-                panic!("no turn queued");
-            };
-            self.session.shared.take_turn(&self.harness, TASK, false);
-            turn.consigne
-        }
-
-        fn parked(&self) -> Option<(i64, i64, u32, String)> {
-            self.session
-                .admission()
-                .quota
-                .as_ref()
-                .map(|p| (p.failed_seq, p.origin_seq, p.wakes, p.consigne.clone()))
-        }
-
-        fn due(&self) -> Instant {
-            self.session.admission().quota.as_ref().unwrap().due
-        }
-
-        fn decisions(&self) -> Vec<String> {
-            self.harness
-                .journal()
-                .task_events(TASK)
-                .unwrap()
-                .into_iter()
-                .filter(|e| e.kind == KIND)
-                .map(|e| e.payload["decision"].as_str().unwrap().to_owned())
-                .collect()
-        }
-    }
-
-    #[test]
-    fn a_parked_request_wakes_once_at_its_time_with_its_own_consigne() {
-        let f = fixture();
-        let seq = f.refuse(2, "Écris le rapport");
-        f.end(2, "Écris le rapport");
-        assert_eq!(f.parked(), Some((seq, seq, 0, "Écris le rapport".into())));
-        let view = f.session.view();
-        assert_eq!(view.state, TaskState::Idle);
-        assert!(view.error.unwrap().starts_with("En attente de quota jusqu"));
-        // Before its time: nothing.
-        let due = f.due();
-        assert!(!f.session.quota_due(due - Duration::from_millis(1)));
-        assert_eq!(
-            f.session.claim_quota_wake(due - Duration::from_millis(1)),
-            Ok(false)
-        );
-        assert!(f.inbox.try_recv().is_err());
-        // At its time: once.
-        assert_eq!(f.session.claim_quota_wake(due), Ok(true));
-        assert_eq!(f.session.claim_quota_wake(due), Ok(false));
-        assert_eq!(f.take(), "Écris le rapport");
-        assert_eq!(f.decisions(), ["wait", "resume"]);
-        // Refused again: the same request, one wake counted.
-        let again = f.refuse(3, "Écris le rapport");
-        f.end(3, "Écris le rapport");
-        assert_eq!(f.parked(), Some((again, seq, 1, "Écris le rapport".into())));
-    }
-
-    #[test]
-    fn an_interruption_cancels_the_wait_before_the_wake_and_during_it() {
-        let f = fixture();
-        f.refuse(2, "A");
-        f.end(2, "A");
-        let due = f.due();
-        // Waiting: the interruption cancels, the wake finds nothing.
-        assert!(f.session.cancel_quota_wait());
-        assert_eq!(f.session.claim_quota_wake(due), Ok(false));
-        assert!(f.inbox.try_recv().is_err());
-        assert_eq!(f.decisions(), ["wait", "cancelled"]);
-        assert_eq!(
-            f.session.view().error.as_deref(),
-            Some("Attente du quota annulée")
-        );
-
-        // Woken, then interrupted while its turn runs and refused again: never parked.
-        let f = fixture();
-        f.refuse(2, "A");
-        f.end(2, "A");
-        let due = f.due();
-        assert_eq!(f.session.claim_quota_wake(due), Ok(true));
-        f.take();
-        f.session.interrupt();
-        f.refuse(3, "A");
-        f.end(3, "A");
-        assert_eq!(f.parked(), None);
-        assert_eq!(f.decisions(), ["wait", "resume", "cancelled"]);
-
-        // Interrupted between the refusal and the end of the turn: not parked either.
-        let f = fixture();
-        f.session.interrupt();
-        f.refuse(2, "A");
-        f.end(2, "A");
-        assert_eq!(f.parked(), None);
-        assert_eq!(f.decisions(), ["cancelled"]);
-    }
-
-    #[test]
-    fn a_message_replaces_the_waiting_request_and_only_its_own_can_wake() {
-        let f = fixture();
-        f.refuse(2, "Ancienne consigne");
-        f.end(2, "Ancienne consigne");
-        let due = f.due();
-        f.session
-            .send(Turn::goal("Nouvelle consigne".into()))
-            .unwrap();
-        assert_eq!(f.parked(), None);
-        assert_eq!(f.session.claim_quota_wake(due), Ok(false));
-        assert_eq!(f.take(), "Nouvelle consigne");
-        // The new message refused for its quota in turn: it waits, as its own request.
-        let seq = f.refuse(3, "Nouvelle consigne");
-        f.end(3, "Nouvelle consigne");
-        assert_eq!(f.parked(), Some((seq, seq, 0, "Nouvelle consigne".into())));
-        assert_eq!(f.session.claim_quota_wake(f.due()), Ok(true));
-        assert_eq!(f.take(), "Nouvelle consigne");
-        assert_eq!(f.decisions(), ["wait", "replaced", "wait", "resume"]);
-    }
-
-    #[test]
-    fn a_close_abandons_the_wait_and_a_spent_deadline_gives_up() {
-        let f = fixture();
-        f.refuse(2, "A");
-        f.end(2, "A");
-        f.session.close();
-        assert_eq!(f.parked(), None);
-        assert_eq!(f.decisions(), ["wait", "abandoned"]);
-
-        let f = fixture();
-        let seq = f.refuse(2, "A");
-        let now = Instant::now();
-        f.session.admission().quota = Some(Parked {
-            harness: Arc::clone(&f.harness),
-            task_id: TASK.into(),
-            failed_seq: seq,
-            origin_seq: seq,
-            wakes: 1,
-            due: now,
-            deadline: now,
-            resets_at_ms: 0,
-            consigne: "A".into(),
-        });
-        // The daemon was held past the deadline (an apply, an update): no wake.
-        assert_eq!(
-            f.session.claim_quota_wake(now + Duration::from_secs(1)),
-            Ok(false)
-        );
-        assert!(f.inbox.try_recv().is_err());
-        assert_eq!(f.decisions(), ["gave_up"]);
-        let _ = (MAX_WAIT, Value::Null);
-    }
-}
-
-/// A session prepared ahead of its first message, with a session whose commands the test
-/// reads instead of a thread: who may claim it, and until when.
 #[cfg(test)]
 mod prepared_tests {
     use super::*;
