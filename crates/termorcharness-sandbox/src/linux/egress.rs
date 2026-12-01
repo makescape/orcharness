@@ -1916,8 +1916,7 @@ mod tests {
         let (ours, _helper) = socket_pair().unwrap();
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = proxy.local_addr().unwrap();
-        // SAFETY: the child only fills its descriptor table and runs the forwarder.
-        let child = unsafe { libc::fork() };
+        let child = super::super::run::fork_for_test();
         if child == 0 {
             // Nothing of the other tests' sockets kept (their resets would wait for it).
             quiet(&open_fds(), &[proxy.as_raw_fd(), ours.as_raw_fd()]);
@@ -2063,8 +2062,7 @@ mod tests {
                 kept.push(stream);
             }
         });
-        // SAFETY: the child only narrows its descriptors and runs the helper.
-        let child = unsafe { libc::fork() };
+        let child = super::super::run::fork_for_test();
         if child == 0 {
             quiet(&open_fds(), &[theirs.as_raw_fd()]);
             let limit = libc::rlimit {
@@ -2157,8 +2155,7 @@ mod tests {
             0,
         )
         .unwrap();
-        // SAFETY: the child only fills its table and reads one message.
-        let child = unsafe { libc::fork() };
+        let child = super::super::run::fork_for_test();
         if child == 0 {
             quiet(&open_fds(), &[ours.as_raw_fd()]);
             // SAFETY: plain syscalls.
@@ -2388,8 +2385,7 @@ mod tests {
             );
         }
         let (ours, theirs) = socket_pair().unwrap();
-        // SAFETY: the child only lowers its limit and runs the helper.
-        let child = unsafe { libc::fork() };
+        let child = super::super::run::fork_for_test();
         if child == 0 {
             quiet(&open_fds(), &[theirs.as_raw_fd()]);
             let none = libc::rlimit {

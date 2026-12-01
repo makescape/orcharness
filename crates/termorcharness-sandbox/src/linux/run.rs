@@ -498,6 +498,16 @@ fn forward_signals(pid: libc::pid_t) {
     }
 }
 
+/// `fork(2)` for a test: the child's pid, 0 in the child; panics when it fails, so that
+/// no test ever signals the `-1` a failed fork returns (every process of the user).
+#[cfg(test)]
+pub(super) fn fork_for_test() -> libc::pid_t {
+    // SAFETY: the caller's child only runs what its test gives it.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork : {}", std::io::Error::last_os_error());
+    pid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,12 +517,14 @@ mod tests {
     /// disposition is per process.
     #[test]
     fn a_child_reaped_behind_our_back_is_an_error() {
-        // SAFETY: the child forks once more and exits.
-        let child = unsafe { libc::fork() };
+        let child = fork_for_test();
         if child == 0 {
             // SAFETY: plain syscalls in the child.
             unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
             let grandchild = unsafe { libc::fork() };
+            if grandchild < 0 {
+                unsafe { libc::_exit(2) };
+            }
             if grandchild == 0 {
                 unsafe { libc::_exit(7) };
             }
@@ -524,8 +536,7 @@ mod tests {
             unsafe { libc::_exit(code) };
         }
         assert_eq!(code(wait_child(child).unwrap()), 0);
-        // SAFETY: plain syscall.
-        let ordinary = unsafe { libc::fork() };
+        let ordinary = fork_for_test();
         if ordinary == 0 {
             unsafe { libc::_exit(7) };
         }
