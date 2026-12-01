@@ -240,11 +240,9 @@ pub const FLAGS: &[FlagSpec] = &[
         default: true,
         stage: Stage::Beta,
         block: "Autres processus enfants · termorcharness-sandbox",
-        summary: "En mode termorcharness, Codex (app-server) et Claude Code tournent sous le sandbox de la \
-                  plateforme (Seatbelt, AppContainer, Landlock) : leur dossier de compte en écriture, les \
-                  worktrees en lecture, le dossier personnel illisible hors ces exceptions (les dossiers \
-                  système restent lisibles), TCP sortant limité à HTTPS et DNS (UDP ouvert sous Landlock, \
-                  tout port sortant sous AppContainer), trousseau sur macOS. Actif par défaut ; sans effet \
+        summary: "En mode termorcharness, Codex (app-server) et Claude Code tournent sous le profil moteur du \
+                  sandbox de la plateforme (Seatbelt, AppContainer, Landlock), dont les droits exacts par \
+                  plateforme sont décrits dans docs/agents/permission-modes.md. Actif par défaut ; sans effet \
                   sous le backend host (machine SSH sans sandbox) ni dans un conteneur de banc. Hors \
                   sandbox : OpenCode natif et agy, avec les droits de l'utilisateur.",
     },

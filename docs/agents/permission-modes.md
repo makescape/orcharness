@@ -93,10 +93,11 @@ backend there), Windows and Linux.
 ## Engine sandbox (`engine.sandbox`)
 
 Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in termorcharness mode,
-codex app-server, Claude Code and the kernel ACP driver (CLI and bench) run under their own profile (`Services::Engine` in
-`termorcharness-sandbox`: their account folder writable, worktrees and task folder readable, the user's home unreadable
-outside these exceptions while system folders stay readable, outgoing TCP limited to HTTPS and DNS (UDP stays open under
-Landlock, any outgoing port under AppContainer), keychain on macOS). **Not covered** (checked 01/12/2026): OpenCode in the app, whose native
+codex app-server and Claude Code run under their own profile (`Services::Engine` in `termorcharness-sandbox`, built by
+`EngineSandbox::profile`); the kernel ACP driver of the CLI and bench asks for `Services::EngineLoopback`, refused under
+Landlock. In broad terms the engine writes only its account folder and reads the worktrees, the task folder and its own
+program; the exact rights and network limits differ per backend and are the code's: `seatbelt.rs`, `linux/rules.rs` and
+`linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): OpenCode in the app, whose native
 driver (`opencode_native/server.rs`) starts `opencode serve` without any wrapper, with the user's HOME and OpenCode login,
 and native ACP agents (`agy`), which `native()` in `termorcharness-engine-acp/src/native/mod.rs` takes out of the engine
 sandbox. Both run with the rights of the user's account. Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
