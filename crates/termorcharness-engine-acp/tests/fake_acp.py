@@ -26,6 +26,10 @@ FAKE_TURN=noise          for FAKE_FOR seconds, every 0.05 s, updates that are no
                          producing (usage, mode, commands, plan, a tool call's progress, another
                          session's text, an empty text chunk, a repeated tool call, an unknown
                          notification), then nothing more
+FAKE_COST               the cost of each turn: `usage_update` of FAKE_TURN=tool then gives the session's
+                        whole cost so far, in FAKE_CURRENCY (default USD)
+FAKE_LOAD=1             declares loadSession; `session/load` replays the session (a message of each
+                        side, its usage with a cost of FAKE_LOAD_COST, default 0.5 USD) then answers
 FAKE_NEW=silent         `session/new` is never answered
 FAKE_LIFETIME           seconds after which the agent exits by itself, whatever the client waits for
 FAKE_PID                a file the agent writes its pid to when it starts
@@ -133,7 +137,12 @@ def turn(rid, params):
         log({"tool_result": result})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
         text(session, "Résultat : " + result["result"]["content"][0]["text"].split("\n")[0])
-        update(session, {"sessionUpdate": "usage_update", "used": 1200, "size": 200000})
+        used = {"sessionUpdate": "usage_update", "used": 1200, "size": 200000}
+        if os.environ.get("FAKE_COST"):
+            state["cost"] = state.get("cost", 0.0) + float(os.environ["FAKE_COST"])
+            used["cost"] = {"amount": state["cost"],
+                            "currency": os.environ.get("FAKE_CURRENCY", "USD")}
+        update(session, used)
         usage = {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
     elif kind == "client":
         edit = {"toolCallId": "e1", "title": "Edit notes/n.txt", "kind": "edit", "status": "pending"}
@@ -274,7 +283,7 @@ def handle(message):
             log({"home_readable": True})
         except OSError:
             log({"home_readable": False})
-        capabilities = {"loadSession": False, "promptCapabilities": {},
+        capabilities = {"loadSession": os.environ.get("FAKE_LOAD") == "1", "promptCapabilities": {},
                         "mcpCapabilities": {"http": False, "sse": False}}
         if os.environ.get("FAKE_SYSTEM_PROMPT") == "1":
             capabilities["sessionCapabilities"] = {"systemPrompt": {}}
@@ -299,6 +308,20 @@ def handle(message):
                                         "type": "select", "currentValue": "m1", "options": [
                 {"value": "m1", "name": "Model one"}, {"value": "m2", "name": "Model two"}]}]
         send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "session/load" and os.environ.get("FAKE_LOAD") == "1":
+        state["cwd"] = params["cwd"]
+        servers = params.get("mcpServers", [])
+        if servers:
+            state["mcp"] = Mcp(servers[0])
+        session = params["sessionId"]
+        state["cost"] = float(os.environ.get("FAKE_LOAD_COST", "0.5"))
+        update(session, {"sessionUpdate": "user_message_chunk",
+                         "content": {"type": "text", "text": "Question d'avant"}})
+        update(session, {"sessionUpdate": "agent_message_chunk", "messageId": "old",
+                         "content": {"type": "text", "text": "Réponse d'avant"}})
+        update(session, {"sessionUpdate": "usage_update", "used": 900, "size": 200000,
+                         "cost": {"amount": state["cost"], "currency": "USD"}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method in ("session/set_mode", "session/set_config_option", "session/set_model"):
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/prompt":

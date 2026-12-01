@@ -22,6 +22,7 @@ fn split(usage: &Value, model: Option<&str>) -> TokenUsage {
         cache_write: short,
         cache_write_long: long + unsplit,
         output: field("output_tokens"),
+        cost_usd: None,
     }
 }
 
@@ -181,6 +182,7 @@ mod tests {
                 cache_write: 50,
                 cache_write_long: 0,
                 output: 3,
+                cost_usd: None,
             }
         );
         assert_eq!(request_tokens(&request("<synthetic>", 1, 0)), None);

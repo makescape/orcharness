@@ -80,6 +80,12 @@ pub struct AcpEngine {
     terminals: Terminals,
     /// Last `usage_update` of the turn.
     context: Option<Value>,
+    /// The session's cost in US dollars so far, from its last `usage_update` that gave one
+    /// in USD (ACP's cost is the session's whole), and what the running turn added to the
+    /// cost known when it started: the budget counts it ([`turn::turn_tokens`]).
+    session_cost: Option<f64>,
+    turn_cost: Option<f64>,
+    turn_cost_from: f64,
     plan: bool,
     instructions_sent: bool,
     next_tool: u64,
@@ -135,6 +141,9 @@ impl AcpEngine {
             tracker: Tracker::default(),
             terminals: Terminals::default(),
             context: None,
+            session_cost: None,
+            turn_cost: None,
+            turn_cost_from: 0.0,
             plan: false,
             instructions_sent: false,
             next_tool: 0,
@@ -417,6 +426,8 @@ impl Engine for AcpEngine {
         self.message_id = None;
         self.tracker.clear();
         self.context = None;
+        self.turn_cost = None;
+        self.turn_cost_from = self.session_cost.unwrap_or(0.0);
         self.failed = None;
         self.refusal = None;
         self.last_activity = None;

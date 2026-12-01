@@ -251,6 +251,41 @@ fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
     assert_eq!(fake.received("session/new").len(), 1);
 }
 
+/// The cost the agent gives in `usage_update` (the session's whole, in USD) counts against
+/// the task's budget, turn by turn: the model has no price of termorcharness's. Another
+/// currency is no cost, and the price table, which knows no such model, counts nothing.
+#[test]
+fn the_cost_the_agent_reports_in_dollars_counts_against_the_budget() {
+    for (currency, expected) in [("USD", Some(0.25)), ("EUR", None)] {
+        let Some(fake) = Fake::new(&[
+            ("FAKE_TURN", "tool"),
+            ("FAKE_COST", "0.125"),
+            ("FAKE_CURRENCY", currency),
+        ]) else {
+            return;
+        };
+        let repo = repo(fake.dir.path());
+        let (harness, _) = fake.harness(Decision::Allow);
+        let mut task = harness.create_task(&repo, "acp-cost", "HEAD").unwrap();
+        let mut engine = fake.engine(&task.worktree.path);
+        for consigne in ["Calcule", "Encore"] {
+            harness.run_turn(&mut task, consigne, &mut engine).unwrap();
+        }
+        let usages = events(&harness, "acp-cost", "budget.usage");
+        assert_eq!(usages.len(), 2, "{currency} : {usages:?}");
+        let last = usages.last().unwrap();
+        assert_eq!(last["tokens"], 30, "{currency}");
+        assert_eq!(
+            last["usd"].as_f64().filter(|_| last["priced"] == true),
+            expected,
+            "{currency} : {last}"
+        );
+        if expected.is_some() {
+            assert_eq!(last["added"]["usd"], 0.125);
+        }
+    }
+}
+
 #[test]
 fn an_agent_that_is_not_the_validated_version_is_stopped_at_startup() {
     let Some(fake) = Fake::new(&[("FAKE_VERSION", "1.0.1")]) else {
