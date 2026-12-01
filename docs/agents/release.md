@@ -1,7 +1,7 @@
 ## Preparing a release of termorcharness
 
-This page covers what this repository builds and checks for a release, and its signed catalog. The Codescape app
-bundle belongs to the desktop app (`docs/termorcharness-release.md` in the Codescape repository).
+This page covers what this repository builds and checks for a release. The Codescape app bundle belongs to the
+desktop app (`docs/codeharness-release.md` in the Codescape repository).
 
 ## Version and tags
 
@@ -44,14 +44,14 @@ The package is built for the machine that builds it: there is no cross-compilati
 
 ## Targets
 
-Only macOS on Apple Silicon (`aarch64-apple-darwin`) is packaged today, built locally on such a Mac. Linux and
-Windows have backends in the code (`linux.md`, `windows.md`) but no package.
+macOS on Apple Silicon (`aarch64-apple-darwin`) and, since 0.2.3, Windows (`x86_64-pc-windows-msvc`) are packaged,
+each built locally on such a machine. Linux has a backend in the code (`linux.md`) but no package.
 
 ## Continuous integration
 
 There is none: the GitHub Actions workflows were removed on 01/12/2026 (GitHub Actions is refused for this account).
-Every check below, and the validation in `AGENTS.md`, runs locally. The published archive is built by Codescape's
-release workflow from the tag (according to Codescape's runbook; that workflow is not in this repository).
+Every check below, and the validation in `AGENTS.md`, runs locally. Nothing publishes the archives any more: the
+release repository was deleted on 01/12/2026 (see History).
 
 ## Package smoke test
 
