@@ -355,6 +355,8 @@ impl Client {
 /// The task's MCP servers and their open connections.
 pub struct Hub {
     servers: Vec<ServerSpec>,
+    /// Each server's secrets, sorted once ([`redact::Masks`]).
+    masks: BTreeMap<String, redact::Masks>,
     clients: BTreeMap<String, Client>,
     timeout: Duration,
     tls: Tls,
@@ -365,8 +367,13 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(servers: Vec<ServerSpec>, timeout: Duration) -> Self {
+        let masks = servers
+            .iter()
+            .map(|spec| (spec.name.clone(), redact::Masks::new(&spec.secrets)))
+            .collect();
         Self {
             servers,
+            masks,
             clients: BTreeMap::new(),
             timeout,
             tls: Tls::default(),
@@ -467,8 +474,8 @@ impl Hub {
     }
 
     fn mask(&self, name: &str, text: &str) -> String {
-        match self.servers.iter().find(|s| s.name == name) {
-            Some(spec) => spec.mask(text),
+        match self.masks.get(name) {
+            Some(masks) => masks.text(text).into_owned(),
             None => text.to_owned(),
         }
     }
@@ -541,8 +548,8 @@ impl Hub {
     }
 
     fn masked(&self, name: &str, mut value: Value) -> Value {
-        if let Some(spec) = self.servers.iter().find(|s| s.name == name) {
-            redact::mask_value(&mut value, &spec.secrets);
+        if let Some(masks) = self.masks.get(name) {
+            masks.value(&mut value);
         }
         value
     }

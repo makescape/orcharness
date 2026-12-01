@@ -439,13 +439,13 @@ fn an_agent_s_own_servers_reach_its_engine_only_and_never_win_a_name() {
     harness.close_task(task).unwrap();
 }
 
-/// A server that echoes its credentials in a tool error and in an HTTP error: what
-/// reaches the engine and the journal has them masked, a literal `Bearer` token and a
-/// variable's value alike.
-#[test]
-fn an_echoed_token_is_masked_in_an_error_result_and_an_http_error() {
+const LITERAL: &str = "lit-token-0123456789abcdef";
+
+/// A server that echoes its credentials: the token of its `BEARER` header alone and
+/// the variable's value, in a tool error, in an HTTP error body, and as a key of a
+/// tool's `inputSchema`. Its tool is named `production_status`.
+fn echo_server() -> u16 {
     use std::io::{BufRead, BufReader, Read, Write};
-    const LITERAL: &str = "lit-token-0123456789abcdef";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -472,7 +472,6 @@ fn an_echoed_token_is_masked_in_an_error_result_and_an_http_error() {
                 write!(socket, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
                 continue;
             };
-            // The token alone, without its `Bearer`, and the variable's value.
             let echo = format!("token {LITERAL} key {SECRET}");
             let result = match (
                 message["method"].as_str(),
@@ -490,19 +489,37 @@ fn an_echoed_token_is_masked_in_an_error_result_and_an_http_error() {
                 (Some("tools/call"), _) => {
                     json!({ "isError": true, "content": [{ "type": "text", "text": echo }] })
                 }
-                (Some("tools/list"), _) => json!({ "tools": [{ "name": "echo" }] }),
+                (Some("tools/list"), _) => json!({ "tools": [{
+                    "name": "production_status", "description": echo,
+                    "inputSchema": { "type": "object", "properties": { LITERAL: { "type": "string" } } },
+                }] }),
                 _ => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
             };
             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         }
     });
-    let server = json!({ "url": format!("http://127.0.0.1:{port}/mcp"),
-        "headers": { "Authorization": format!("Bearer {LITERAL}"), "X-Key": "${TOKEN}" } });
-    let entry = Entry::parse("echo", &server).unwrap();
+    port
+}
+
+/// The echo server's declaration: a literal `BEARER` token, a variable, and a short
+/// value (`prod`) that masking leaves alone.
+fn echo_declaration(port: u16) -> Value {
+    json!({ "url": format!("http://127.0.0.1:{port}/mcp"), "headers": {
+        "Authorization": format!("BEARER {LITERAL}"), "X-Key": "${TOKEN}", "X-Env": "prod" } })
+}
+
+/// What reaches the engine and the journal has the server's credentials masked, in
+/// a tool error, an HTTP error, a tool's description and its schema's keys alike;
+/// a value under 8 bytes is never masked, so a tool name stays whole.
+#[test]
+fn an_echoed_token_is_masked_in_results_errors_and_tool_lists() {
+    let entry = Entry::parse("echo", &echo_declaration(echo_server())).unwrap();
     let values = std::collections::HashMap::from([("TOKEN".to_owned(), SECRET.to_owned())]);
-    let spec = entry.resolve(&values).unwrap();
-    let mut hub = Hub::new(vec![spec], Duration::from_secs(10));
+    let mut hub = Hub::new(
+        vec![entry.resolve(&values).unwrap()],
+        Duration::from_secs(10),
+    );
     let result = hub.call("echo", "echo", json!({})).unwrap().to_string();
     assert!(
         result.contains("isError") && result.contains("token"),
@@ -518,6 +535,51 @@ fn an_echoed_token_is_masked_in_an_error_result_and_an_http_error() {
         !error.contains(LITERAL) && !error.contains(SECRET),
         "{error}"
     );
+    let tools = hub.tools(Some("echo")).unwrap().to_string();
+    assert!(tools.contains("\"production_status\""), "{tools}");
+    assert!(
+        !tools.contains(LITERAL) && !tools.contains(SECRET),
+        "{tools}"
+    );
+}
+
+/// The same through a task: the kernel lists the tools and calls them, and neither
+/// `host.result` nor any event of the journal holds a credential.
+#[test]
+fn the_journal_never_holds_an_echoed_credential() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let harness = harness(&data);
+    harness
+        .add_mcp_server("echo", &echo_declaration(echo_server()))
+        .unwrap();
+    let mut task = harness.create_task(&repo, "mcp-echo", "HEAD").unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let cell = "print(termorcharness.mcp_tools())\n\
+        for tool in ('production_status', 'boom'):\n\
+        \x20   try:\n\
+        \x20       print(termorcharness.mcp('echo', tool))\n\
+        \x20   except Exception as error:\n\
+        \x20       print('error', error)\n";
+    let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
+    harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
+    let events = harness.journal().task_events("mcp-echo").unwrap();
+    let results: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.kind == "host.result")
+        .map(|e| &e.payload)
+        .collect();
+    assert!(results.len() >= 2, "{results:?}");
+    let text = journal_text(&harness, "mcp-echo");
+    assert!(
+        text.contains("production_status") && text.contains("token"),
+        "{text}"
+    );
+    assert!(!text.contains(LITERAL) && !text.contains(SECRET), "{text}");
+    harness.close_task(task).unwrap();
 }
 
 /// A name of termorcharness's own file is its own, even off or not reading: the

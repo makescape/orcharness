@@ -194,13 +194,19 @@ impl Entry {
             }
         };
         // A header or a variable given to the server is a secret whatever its source,
-        // written as it is or from a variable; so is the token of a `Bearer <token>`,
-        // which a server may echo alone.
+        // written as it is or from a variable; so is the token of an authorization
+        // scheme (`Bearer`, `Basic`, `Token`, in any case), which a server may echo
+        // alone. Only those of `redact::SHORTEST_SECRET` bytes or more are masked.
         let given = spec.headers.iter().chain(&spec.env).map(|(_, value)| value);
         for value in given {
             let token = value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "));
+                .split_once(char::is_whitespace)
+                .and_then(|(scheme, token)| {
+                    ["bearer", "basic", "token"]
+                        .iter()
+                        .any(|known| scheme.eq_ignore_ascii_case(known))
+                        .then_some(token)
+                });
             for secret in std::iter::once(value.as_str()).chain(token) {
                 let secret = secret.trim();
                 if !secret.is_empty() && !secrets.iter().any(|s| s == secret) {
