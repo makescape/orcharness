@@ -37,13 +37,15 @@ pub use methods::{Method, METHODS, STARTS_WORK};
 /// Raise it only for an incompatible change of the wire: a method or a field removed or
 /// renamed, a field whose meaning or type changes, a new required parameter, a change of
 /// the envelope or of the event frame. A new method, or a new field an older peer may
-/// ignore, keeps it. Nothing refuses a peer of another version yet: it is announced only.
+/// ignore, keeps it. termorcli refuses a package, and a daemon, of another version.
 ///
-/// Exception, 01/12/2026: the deletion of the orchestration experiments removed methods
-/// (`harness_review_remark`, `harness_budget_*`, `harness_worker_project*`,
-/// `harness_plan_assembly`, `harness_schedules*`, `harness_quota_fallbacks*`), the
-/// engine-named account aliases and the `legacy` key of `server_methods`, without raising
-/// it: no client still calls them, and termorcli's methods are unchanged. The same day,
-/// for the same reason, the native OpenCode driver's `harness_opencode_*` methods and
-/// their types went with it (OpenCode runs through ACP).
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 2, 01/12/2026: the native OpenCode driver's four `harness_opencode_*` methods and their
+/// types were removed (OpenCode runs through ACP), the engine descriptor gained
+/// `terminalLogin`, and `harness_start`, `harness_resume` and `harness_send` an optional
+/// `images`. The removals alone are incompatible; a termorcli built on protocol 2 ships with it.
+/// The same day, the deletion of the orchestration experiments (`harness_review_remark`,
+/// `harness_budget_*`, `harness_worker_project*`, `harness_plan_assembly`,
+/// `harness_schedules*`, `harness_quota_fallbacks*`, the engine-named account aliases and
+/// the `legacy` key of `server_methods`) went in without a bump of its own: no client
+/// called them.
+pub const PROTOCOL_VERSION: u32 = 2;
