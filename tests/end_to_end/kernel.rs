@@ -802,3 +802,49 @@ fn a_cut_output_is_kept_whole_for_a_later_cell() {
     assert_eq!(String::from_utf8_lossy(&status.stdout), "");
     harness.close_task(task).unwrap();
 }
+
+/// A script of an earlier version still calls a removed kernel method: it is refused as
+/// unknown, and the journal keeps only the size of what it passed, never the data.
+#[test]
+fn a_removed_host_method_is_refused_without_its_data_in_the_journal() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness.create_task(&repo, "removed", "HEAD").unwrap();
+    for method in ["rlm.state_save", "rlm.llm_query"] {
+        let outcome = cell(
+            &harness,
+            &mut task,
+            // Built in the cell: its code, journaled as the tool's input, never holds it.
+            &format!(
+                "termorcharness.call('{method}', name='n', value='-'.join(['business', 'data', '7f3a']))"
+            ),
+        );
+        assert!(
+            outcome["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown host method"),
+            "{outcome}"
+        );
+    }
+    let events = harness.journal().task_events("removed").unwrap();
+    let calls: Vec<_> = events.iter().filter(|e| e.kind == "host.call").collect();
+    assert_eq!(calls.len(), 2);
+    for event in events {
+        assert!(
+            !event.payload.to_string().contains("business-data-7f3a"),
+            "{} {}",
+            event.kind,
+            event.payload
+        );
+    }
+    harness.close_task(task).unwrap();
+}
