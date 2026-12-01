@@ -677,7 +677,8 @@ fn nothing_a_child_detaches_outlives_it() {
 }
 
 /// A caller that ignores SIGCHLD (inherited across its exec) changes nothing: the
-/// launcher still waits for its init, and its egress helper, by their own pids.
+/// launcher still waits for its init, and its egress helpers, by their own pids, and
+/// the program gets SIGCHLD as the caller left it, ignored or not.
 #[test]
 fn an_ignored_sigchld_of_the_caller_changes_nothing() {
     use std::os::unix::process::CommandExt;
@@ -694,30 +695,34 @@ fn an_ignored_sigchld_of_the_caller_changes_nothing() {
     if termorcharness_sandbox::loopback_status().is_ok() {
         let mut loopback = engine;
         loopback.services = Services::EngineLoopback;
+        loopback.loopback_ports = vec![9];
         profiles.push(loopback);
     }
+    let code = "import signal\n\
+        print('ignored' if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN else 'default')\n\
+        raise SystemExit(3)";
     for profile in &profiles {
-        let mut launch = sandboxed(
-            &python,
-            &["-I", "-c", "raise SystemExit(3)"],
-            profile,
-            &account,
-        );
-        // SAFETY: only a signal disposition set, between fork and exec.
-        unsafe {
-            launch.pre_exec(|| {
-                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-                Ok(())
-            });
+        for ignored in [true, false] {
+            let mut launch = sandboxed(&python, &["-I", "-c", code], profile, &account);
+            if ignored {
+                // SAFETY: only a signal disposition set, between fork and exec.
+                unsafe {
+                    launch.pre_exec(|| {
+                        libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                        Ok(())
+                    });
+                }
+            }
+            let output = launch.stderr(Stdio::piped()).output().unwrap();
+            let seen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            assert_eq!(
+                (output.status.code(), seen.as_str()),
+                (Some(3), if ignored { "ignored" } else { "default" }),
+                "{:?}: {}",
+                profile.services,
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
-        let output = launch.stderr(Stdio::piped()).output().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(3),
-            "{:?}: {}",
-            profile.services,
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 }
 

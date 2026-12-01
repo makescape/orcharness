@@ -33,7 +33,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Exit code of a launch that failed before the program ran.
 pub(super) const SETUP_FAILED: i32 = 125;
@@ -137,11 +137,7 @@ fn probe_loopback() -> Result<(), String> {
 }
 
 fn run(plan: &Plan) -> Result<i32, String> {
-    // An ignored SIGCHLD, inherited from the caller, would have the kernel reap the
-    // children on its own: `waitpid` would never see the init end, and the pid of a
-    // child reaped so could be another process's by the time the launcher signals it.
-    // SAFETY: plain syscall, before any child.
-    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    reset_sigchld();
     let filter = filter::program(plan.services)?;
     let loopback = plan.services == Services::EngineLoopback;
     // In the user's network namespace, before the launcher leaves it.
@@ -275,6 +271,21 @@ fn launcher_gone(alive: &PipeReader) -> bool {
 
 /// The program: confined, then executed, reaching HTTPS through the forwarder's
 /// `proxy` port when it has one. Returns only on failure.
+/// Whether the caller ignored SIGCHLD ([`reset_sigchld`]): the program gets it so again.
+static CALLER_IGNORES_SIGCHLD: AtomicBool = AtomicBool::new(false);
+
+/// An ignored SIGCHLD, inherited from the caller, would have the kernel reap the
+/// launcher's and the init's children on its own: `waitpid` would never see them
+/// end, and the pid of a child reaped so could be another process's by the time the
+/// launcher signals it. Reset to its default before any child, the caller's choice
+/// kept for the program ([`start`]). A handler never survives an `exec`: only an
+/// ignored SIGCHLD can come in.
+fn reset_sigchld() {
+    // SAFETY: plain syscall, before any child.
+    let before = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    CALLER_IGNORES_SIGCHLD.store(before == libc::SIG_IGN, Ordering::Relaxed);
+}
+
 fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
     // SAFETY: plain syscall.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
@@ -290,6 +301,10 @@ fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
         command
             .env("NO_PROXY", egress::NO_PROXY)
             .env("no_proxy", egress::NO_PROXY);
+    }
+    if CALLER_IGNORES_SIGCHLD.load(Ordering::Relaxed) {
+        // SAFETY: plain syscall, right before the exec: the caller's disposition back.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
     }
     let error = command.exec();
     eprintln!(
