@@ -676,6 +676,56 @@ fn nothing_a_child_detaches_outlives_it() {
     );
 }
 
+/// A caller that ignores SIGCHLD (inherited across its exec) changes nothing: the
+/// launcher still waits for its init, and its egress helpers, by their own pids, and
+/// the program gets SIGCHLD as the caller left it, ignored or not.
+#[test]
+fn an_ignored_sigchld_of_the_caller_changes_nothing() {
+    use std::os::unix::process::CommandExt;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let python = python().unwrap();
+    let engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    let mut profiles = vec![engine.clone()];
+    if termorcharness_sandbox::loopback_status().is_ok() {
+        let mut loopback = engine;
+        loopback.services = Services::EngineLoopback;
+        loopback.loopback_ports = vec![9];
+        profiles.push(loopback);
+    }
+    let code = "import signal\n\
+        print('ignored' if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN else 'default')\n\
+        raise SystemExit(3)";
+    for profile in &profiles {
+        for ignored in [true, false] {
+            let mut launch = sandboxed(&python, &["-I", "-c", code], profile, &account);
+            if ignored {
+                // SAFETY: only a signal disposition set, between fork and exec.
+                unsafe {
+                    launch.pre_exec(|| {
+                        libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                        Ok(())
+                    });
+                }
+            }
+            let output = launch.stderr(Stdio::piped()).output().unwrap();
+            let seen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            assert_eq!(
+                (output.status.code(), seen.as_str()),
+                (Some(3), if ignored { "ignored" } else { "default" }),
+                "{:?}: {}",
+                profile.services,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
 /// The program's end is the caller's: its exit code, its signal; and the
 /// caller's signals reach it.
 #[test]
@@ -841,6 +891,56 @@ fn an_engine_with_a_loopback_server_reaches_only_its_own_namespace() {
     );
 }
 
+/// The forwarded ports share nothing with the proxy: with every connection the proxy
+/// lets wait taken (and more in its backlog), the forwarded model server still answers
+/// at once, through the namespace's real listener.
+#[test]
+fn a_full_proxy_never_delays_a_forwarded_port() {
+    use std::io::Write;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        termorcharness_sandbox::testing::skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let forwarded = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = forwarded.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in forwarded.incoming().flatten() {
+            let _ = stream.write_all(b"pong");
+        }
+    });
+    let python = python().unwrap();
+    let mut engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    engine.services = Services::EngineLoopback;
+    engine.loopback_ports = vec![port];
+    // 64 connections that never finish their CONNECT fill the proxy; 16 more wait in
+    // its backlog; one more is then not even read.
+    let code = format!(
+        "import os, socket, time\n\
+         proxy = ('127.0.0.1', int(os.environ['HTTPS_PROXY'].rsplit(':', 1)[1]))\n\
+         held = [socket.create_connection(proxy, 5) for _ in range(80)]\n\
+         time.sleep(0.3)\n\
+         late = socket.create_connection(proxy, 5)\n\
+         late.sendall(b'GET / HTTP/1.1\\r\\n\\r\\n')\n\
+         late.settimeout(0.3)\n\
+         try:\n    full = late.recv(1) == b''\nexcept socket.timeout:\n    full = True\n\
+         started = time.monotonic()\n\
+         stream = socket.create_connection(('127.0.0.1', {port}), 5)\n\
+         stream.settimeout(5)\n\
+         got = b''\n\
+         while len(got) < 4:\n    chunk = stream.recv(4)\n    if not chunk:\n        break\n    got += chunk\n\
+         print(full, got.decode() or 'closed', time.monotonic() - started < 1)"
+    );
+    let answer = run_python(&code, &engine, &account);
+    assert_eq!(answer, "True pong True");
+}
+
 /// A ^C sent to the caller's process group reaches the program, which may carry on:
 /// its egress helper, out of that group, still serves it afterwards.
 #[test]
@@ -908,8 +1008,9 @@ fn an_interrupt_to_the_launchers_group_leaves_the_egress_helper_running() {
     server.join().unwrap();
 }
 
-/// A launch whose setup fails after the egress helper started (a protected path
-/// that cannot be bound) still reaps it: nothing is left for its parent's reaper.
+/// A launch whose setup fails after its egress helpers started (a protected path
+/// that cannot be bound) still reaps both, the CONNECT lane's and the forwarded
+/// ports' (one port forwarded): nothing is left for its parent's reaper.
 #[test]
 fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
     if !landlock_or_skip() || python().is_none() {
@@ -926,6 +1027,8 @@ fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
     let mut engine = termorcharness_sandbox::EngineSandbox::default()
         .profile(&python, std::slice::from_ref(&account));
     engine.services = Services::EngineLoopback;
+    // Both lanes, so both helpers are forked before the failing mount.
+    engine.loopback_ports = vec![9];
     let launch = sandboxed(&python, &["-I", "-c", "pass"], &engine, &account);
     let mut args: Vec<String> = launch
         .get_args()
@@ -948,29 +1051,44 @@ fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
         "args": args,
         "env": env,
     });
-    // A subreaper of its own: an orphaned helper would come back to it as a child.
+    // A subreaper of its own (checked, or the test fails): an orphaned helper would
+    // come back to it as a child.
     let reaper = "import ctypes, json, os, subprocess, sys, time\n\
-        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\n\
+        libc = ctypes.CDLL(None, use_errno=True)\n\
+        flag = ctypes.c_int(0)\n\
+        if libc.prctl(36, 1, 0, 0, 0) != 0 or libc.prctl(37, ctypes.byref(flag), 0, 0, 0) != 0 \
+        or flag.value != 1:\n    sys.exit('PR_SET_CHILD_SUBREAPER refusé : %d' % ctypes.get_errno())\n\
         spec = json.loads(sys.argv[1])\n\
         env = dict(os.environ, **spec['env'])\n\
-        code = subprocess.run([spec['program']] + spec['args'], env=env, \
-        stderr=subprocess.DEVNULL).returncode\n\
+        run = subprocess.run([spec['program']] + spec['args'], env=env, \
+        stderr=subprocess.PIPE, text=True)\n\
         time.sleep(0.5)\n\
         left = 0\n\
         while True:\n    try:\n        pid, _ = os.waitpid(-1, os.WNOHANG)\n    \
         except ChildProcessError:\n        break\n    if pid == 0:\n        left += 1\n        \
         break\n    left += 1\n\
-        print(code, left)";
+        print(json.dumps({'code': run.returncode, 'left': left, 'stderr': run.stderr}))";
     let output = Command::new(&python)
         .args(["-I", "-c", reaper, &spec.to_string()])
         .output()
         .unwrap();
-    let answer = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        answer.trim(),
-        "125 0",
+    assert!(
+        output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The launcher failed on the protected path, which it binds after forking the
+    // helper (`run`): a failure before the fork would name something else.
+    let stderr = answer["stderr"].as_str().unwrap();
+    assert!(
+        stderr.contains("chemin protégé") && stderr.contains("missing"),
+        "{stderr}"
+    );
+    assert_eq!(
+        (answer["code"].as_i64(), answer["left"].as_i64()),
+        (Some(125), Some(0)),
+        "{stderr}"
     );
 }
 

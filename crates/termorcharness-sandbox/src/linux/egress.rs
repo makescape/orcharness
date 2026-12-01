@@ -1,7 +1,8 @@
 //! The way out of an engine's network namespace (`Services::EngineLoopback`). Its
 //! loopback is its own: the engine binds an ephemeral port there and talks to its
-//! own server, and reaches nothing else by itself. Two processes of the launcher
-//! give it the rest:
+//! own server, and reaches nothing else by itself. Processes of the launcher give it
+//! the rest, in two [`Lane`]s that share nothing (the CONNECT proxy's, the forwarded
+//! ports'), each with the two processes below:
 //!
 //! - the egress helper, forked before the namespaces, in the user's network: it
 //!   answers `host` (connect to it on port 443) and `loopback port` (connect to a
@@ -32,7 +33,7 @@ use std::net::{
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `NO_PROXY` of the program: its own server, reached directly.
 pub(crate) const NO_PROXY: &str = "127.0.0.1,localhost,::1";
@@ -44,9 +45,9 @@ const HEADER_LIMIT: usize = 8 * 1024;
 /// Bytes held per direction before reading stops.
 const BUFFER: usize = 64 * 1024;
 
-/// Workers of the helper resolving and connecting to hosts at once.
+/// Workers of the hosts' helper resolving and connecting at once.
 const WORKERS: usize = 8;
-/// Workers of the helper connecting to forwarded ports: never behind a host's request.
+/// Workers of the forwarded ports' helper.
 const LOOPBACK_WORKERS: usize = 2;
 /// Requests the helper holds at once; past it, it reads no more until the forwarder
 /// takes its answers.
@@ -63,6 +64,11 @@ const CANCEL: u8 = b'C';
 const CONNECTED: u8 = 0;
 const REFUSED: u8 = 1;
 const FAILED: u8 = 2;
+/// The helper's first message: its workers started, or why not (then it ends).
+const READY: u8 = 3;
+const NOT_READY: u8 = 4;
+/// How long the init waits for a lane to say it is ready.
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
 const BAD_REQUEST: &str = "400 Bad Request";
@@ -70,10 +76,37 @@ const FORBIDDEN: &str = "403 Forbidden";
 const NOT_ALLOWED: &str = "405 Method Not Allowed";
 const BAD_GATEWAY: &str = "502 Bad Gateway";
 
-/// Forks the egress helper, which serves until the launcher dies or the forwarder
-/// closes its end; returns that end (close-on-exec) and its pid, for the launcher
-/// to reap. Before the namespaces.
-pub(crate) fn start_helper(plan: &Plan) -> Result<(OwnedFd, libc::pid_t), String> {
+/// The two ways out of the namespace, which share nothing: neither process, socket
+/// pair, queue, worker nor limit. CONNECT traffic, however much of it, never delays a
+/// forwarded port (the user's model server).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Lane {
+    /// The CONNECT proxy, to port 443 of other hosts.
+    Hosts,
+    /// The forwarded ports of 127.0.0.1.
+    Loopback,
+}
+
+impl Lane {
+    /// What this lane's helper answers, with how many workers.
+    fn helper(self, ports: Vec<u16>) -> (Arc<Answer>, usize) {
+        match self {
+            Lane::Hosts => (Arc::new(|job: &Job| answer(job, &[])), WORKERS),
+            Lane::Loopback => (
+                Arc::new(move |job: &Job| match job.kind {
+                    ASK_LOOPBACK => answer(job, &ports),
+                    _ => Err((REFUSED, "demande inconnue".into())),
+                }),
+                LOOPBACK_WORKERS,
+            ),
+        }
+    }
+}
+
+/// Forks the egress helper of `lane`, which serves until the launcher dies or the
+/// forwarder closes its end; returns that end (close-on-exec) and its pid, for the
+/// launcher to reap. Before the namespaces.
+pub(crate) fn start_helper(plan: &Plan, lane: Lane) -> Result<(OwnedFd, libc::pid_t), String> {
     let (ours, theirs) = socket_pair()?;
     // SAFETY: plain syscall.
     let launcher = unsafe { libc::getpid() };
@@ -103,8 +136,8 @@ pub(crate) fn start_helper(plan: &Plan) -> Result<(OwnedFd, libc::pid_t), String
                 eprintln!("termorcharness-sandbox-launch : sortie réseau : {reason}");
                 std::process::exit(SETUP_FAILED);
             }
-            let ports = plan.loopback_ports.clone();
-            serve(&theirs, Arc::new(move |job: &Job| answer(job, &ports)));
+            let (answer, workers) = lane.helper(plan.loopback_ports.clone());
+            serve(&theirs, answer, workers);
             std::process::exit(0)
         }
         helper => Ok((ours, helper)),
@@ -140,7 +173,7 @@ struct Job {
     kind: u8,
     text: String,
     /// When its link's own deadline passes in the forwarder.
-    deadline: Instant,
+    deadline: Monotonic,
     /// Set when the forwarder forgets its link ([`CANCEL`]).
     cancelled: Arc<AtomicBool>,
 }
@@ -148,7 +181,7 @@ struct Job {
 impl Job {
     /// Its link is gone, or will be before an answer can reach it.
     fn over(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+        self.cancelled.load(Ordering::Relaxed) || monotonic_now() >= self.deadline
     }
 }
 
@@ -166,9 +199,9 @@ fn workers(
     done: &Done,
     wake: &Arc<PipeWriter>,
     answer: &Arc<Answer>,
-) -> bool {
+) -> std::io::Result<()> {
     let jobs = Arc::new(Mutex::new(jobs));
-    (0..count).all(|_| {
+    (0..count).try_for_each(|_| {
         let (jobs, done, wake, answer) = (jobs.clone(), done.clone(), wake.clone(), answer.clone());
         std::thread::Builder::new()
             .spawn(move || loop {
@@ -186,7 +219,7 @@ fn workers(
                 }
                 let _ = (&*wake).write(&[1]);
             })
-            .is_ok()
+            .map(drop)
     })
 }
 
@@ -198,21 +231,30 @@ fn workers(
 /// [`HELPER_HELD`] requests held, it reads no more until the forwarder takes answers,
 /// which it always does. Threads are allowed here: the helper is outside the PID
 /// namespace.
-fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
+///
+/// Its first message says whether it is ready ([`READY`], its workers started) or
+/// why not ([`NOT_READY`], then it ends): the init reads it ([`helper_ready`]) before
+/// the program starts.
+fn serve(socket: &OwnedFd, answer: Arc<Answer>, count: usize) {
     let (done_tx, done) = mpsc::channel();
-    let (hosts, hosts_rx) = mpsc::channel::<Job>();
-    let (loopback, loopback_rx) = mpsc::channel::<Job>();
+    let (jobs, jobs_rx) = mpsc::channel::<Job>();
     // A byte per answer made, so that `poll` wakes for it.
-    let Ok((wake_r, wake_w)) = std::io::pipe() else {
-        return;
+    let started = std::io::pipe().and_then(|(wake_r, wake_w)| {
+        nonblocking(wake_r.as_raw_fd())?;
+        nonblocking(wake_w.as_raw_fd())?;
+        let wake_w = Arc::new(wake_w);
+        workers(count, jobs_rx, &done_tx, &wake_w, &answer)?;
+        Ok(wake_r)
+    });
+    let wake_r = match started {
+        Ok(wake_r) => wake_r,
+        Err(e) => {
+            let reason = format!("workers non démarrés : {e}");
+            let _ = send(socket, &message(NOT_READY, 0, reason.as_bytes()), None, 0);
+            return;
+        }
     };
-    if nonblocking(wake_r.as_raw_fd()).is_err() || nonblocking(wake_w.as_raw_fd()).is_err() {
-        return;
-    }
-    let wake_w = Arc::new(wake_w);
-    if !workers(WORKERS, hosts_rx, &done_tx, &wake_w, &answer)
-        || !workers(LOOPBACK_WORKERS, loopback_rx, &done_tx, &wake_w, &answer)
-    {
+    if send(socket, &message(READY, 0, b""), None, 0).is_err() {
         return;
     }
     drop(done_tx);
@@ -230,6 +272,13 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
             });
         }
         while let Some((id, bytes, stream)) = outbox.front_mut() {
+            // Cancelled since its worker connected: no socket travels for nobody.
+            let cancelled = held.get(id).is_some_and(|c| c.load(Ordering::Relaxed));
+            if stream.is_some() && cancelled {
+                held.remove(id);
+                outbox.pop_front();
+                continue;
+            }
             let fd = stream.as_ref().map(AsRawFd::as_raw_fd);
             match send(socket, bytes, fd, libc::MSG_DONTWAIT) {
                 Ok(()) => {
@@ -295,7 +344,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
                 }
                 continue;
             }
-            let Some((budget, text)) = rest.split_first_chunk::<4>() else {
+            let Some((deadline, text)) = rest.split_first_chunk::<8>() else {
                 continue;
             };
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -308,15 +357,10 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
                 id,
                 kind,
                 text: text.to_owned(),
-                deadline: Instant::now()
-                    + Duration::from_millis(u32::from_le_bytes(*budget).into()),
+                deadline: u64::from_le_bytes(*deadline),
                 cancelled,
             };
-            let queue = match kind {
-                ASK_LOOPBACK => &loopback,
-                _ => &hosts,
-            };
-            if queue.send(job).is_err() {
+            if jobs.send(job).is_err() {
                 return;
             }
         }
@@ -346,10 +390,32 @@ fn message(first: u8, id: u64, text: &[u8]) -> Vec<u8> {
     [&[first][..], &id.to_le_bytes(), text].concat()
 }
 
-/// A request for link `id`, which may take `budget` (its link's time left).
-fn request(kind: u8, id: u64, budget: Duration, text: &[u8]) -> Vec<u8> {
-    let millis = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
-    message(kind, id, &[&millis.to_le_bytes()[..], text].concat())
+/// A request for link `id`, answered by `deadline` (its link's) at the latest.
+fn request(kind: u8, id: u64, deadline: Monotonic, text: &[u8]) -> Vec<u8> {
+    message(kind, id, &[&deadline.to_le_bytes()[..], text].concat())
+}
+
+/// An instant on `CLOCK_MONOTONIC`, in nanoseconds: one clock for the forwarder and
+/// the helper whatever their namespaces (the launcher makes no time namespace), carried
+/// as is from one to the other, never converted on the way.
+type Monotonic = u64;
+
+fn monotonic_now() -> Monotonic {
+    // SAFETY: a zeroed timespec, filled by the call.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: plain syscall writing `now`.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
+/// `wait` from now on.
+fn after(wait: Duration) -> Monotonic {
+    monotonic_now().saturating_add(wait.as_nanos() as u64)
+}
+
+/// What is left until `deadline`, zero once passed.
+fn until(deadline: Monotonic) -> Duration {
+    Duration::from_nanos(deadline.saturating_sub(monotonic_now()))
 }
 
 fn parse(message: &[u8]) -> Option<(u8, u64, &[u8])> {
@@ -396,7 +462,7 @@ fn answer(job: &Job, ports: &[u16]) -> Result<TcpStream, (u8, String)> {
 fn connect(addresses: &[SocketAddr], job: &Job) -> Result<TcpStream, (u8, String)> {
     let mut last = String::from("demande abandonnée");
     for address in addresses {
-        let left = job.deadline.saturating_duration_since(Instant::now());
+        let left = until(job.deadline);
         if job.over() || left.is_zero() {
             break;
         }
@@ -601,8 +667,10 @@ pub(crate) fn connect_target(header: &[u8]) -> Result<String, &'static str> {
 
 /// Whether `bytes` open with the framing of a TLS ClientHello: a whole record header
 /// of the handshake type (`0x16`), version 3.1 to 3.3 (the record version every TLS
-/// 1.0 to 1.3 client hello carries) and a length a handshake record may have (4 to
-/// 2^14 bytes), then the ClientHello message type (`0x01`); `None` until those six
+/// 1.0 to 1.3 client hello carries) and a length a handshake record may have (1 to
+/// 2^14 bytes: a ClientHello may be split over several records, RFC 8446 5.1, but
+/// none is empty), then the ClientHello message type (`0x01`), the first byte of the
+/// handshake whatever its first record holds; `None` until those six
 /// bytes came. The framing only: the hello itself is not parsed, and nothing past it
 /// is checked.
 fn tls_start(bytes: &[u8]) -> Option<bool> {
@@ -623,7 +691,7 @@ fn tls_start(bytes: &[u8]) -> Option<bool> {
         return Some(false);
     }
     if let [_, _, _, high, low, ..] = bytes {
-        if !(4..=1 << 14).contains(&u16::from_be_bytes([*high, *low])) {
+        if !(1..=1 << 14).contains(&u16::from_be_bytes([*high, *low])) {
             return Some(false);
         }
     }
@@ -657,26 +725,90 @@ fn status_answer(status: &str, reason: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Waits for the first message of a lane's helper: ready, or the reason it is not.
+fn helper_ready(helper: &OwnedFd) -> Result<(), String> {
+    let failed = |reason: &str| format!("sortie réseau du sandbox non démarrée : {reason}");
+    if !readable(helper.as_raw_fd(), READY_TIMEOUT) {
+        return Err(failed("pas de réponse"));
+    }
+    let mut buffer = [0u8; 512];
+    match receive(helper.as_raw_fd(), &mut buffer, libc::MSG_DONTWAIT) {
+        Ok((read, _)) => match parse(&buffer[..read]) {
+            Some((READY, _, _)) => Ok(()),
+            Some((NOT_READY, _, reason)) => Err(failed(&String::from_utf8_lossy(reason))),
+            _ if read == 0 => Err(failed("arrêtée avant d'être prête")),
+            _ => Err(failed("réponse inattendue")),
+        },
+        Err(e) => Err(failed(&e.to_string())),
+    }
+}
+
+/// Whether `fd` has something to read (or its end) within `limit`.
+fn readable(fd: RawFd, limit: Duration) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline = after(limit);
+    loop {
+        let wait = (until(deadline).as_millis() as libc::c_int).max(0);
+        // SAFETY: one valid pollfd.
+        match unsafe { libc::poll(&mut poll, 1, wait) } {
+            1 => return true,
+            0 => return false,
+            _ if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted => {}
+            _ => return false,
+        }
+    }
+}
+
 /// Binds, in the namespace, the proxy on an ephemeral port of 127.0.0.1 and each
-/// forwarded port, then forks the forwarder, which owns them with `helper`; returns
-/// the proxy's port. Called by the init, before the program.
-pub(crate) fn start_forwarder(helper: OwnedFd, ports: &[u16]) -> Result<u16, String> {
+/// forwarded port, then forks one forwarder per [`Lane`]: the proxy's with `hosts`, the
+/// forwarded ports' with `loopback` (their helper's ends); returns the proxy's port.
+/// Called by the init, before the program.
+pub(crate) fn start_forwarders(
+    hosts: OwnedFd,
+    loopback: Option<OwnedFd>,
+    ports: &[u16],
+) -> Result<u16, String> {
     let bind = |port: u16| {
         TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .map_err(|e| format!("port local {port} du sandbox : {e}"))
     };
     let proxy = bind(0)?;
     let proxy_port = proxy.local_addr().map_err(|e| e.to_string())?.port();
-    let mut listeners = vec![(proxy, None)];
+    let mut forwarded = Vec::new();
     for port in ports {
-        listeners.push((bind(*port)?, Some(*port)));
+        forwarded.push((bind(*port)?, Some(*port)));
     }
+    // Each lane ready (its helper's workers started, its forwarder confined with its
+    // listeners) before the program starts, or the launch fails.
+    helper_ready(&hosts)?;
+    start_forwarder(hosts, vec![(proxy, None)])?;
+    if let Some(loopback) = loopback {
+        helper_ready(&loopback)?;
+        start_forwarder(loopback, forwarded)?;
+    }
+    Ok(proxy_port)
+}
+
+/// Forks a forwarder owning `listeners` and `helper`, its helper's end; returns once
+/// it is confined and about to serve, or why it is not.
+fn start_forwarder(
+    helper: OwnedFd,
+    listeners: Vec<(TcpListener, Option<u16>)>,
+) -> Result<(), String> {
+    let failed = |reason: &str| format!("relais réseau du sandbox non démarré : {reason}");
+    let (ready_r, mut ready_w) = std::io::pipe().map_err(|e| failed(&e.to_string()))?;
     // SAFETY: the init has a single thread.
     match unsafe { libc::fork() } {
-        -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
+        -1 => Err(failed(&std::io::Error::last_os_error().to_string())),
         0 => {
+            drop(ready_r);
             let mut keep: Vec<RawFd> = listeners.iter().map(|(l, _)| l.as_raw_fd()).collect();
             keep.push(helper.as_raw_fd());
+            keep.push(ready_w.as_raw_fd());
             quiet(&open_fds(), &keep);
             // No file but the devices, no bind nor connect: it only accepts.
             let nothing = Plan {
@@ -688,9 +820,23 @@ pub(crate) fn start_forwarder(helper: OwnedFd, ports: &[u16]) -> Result<u16, Str
                 eprintln!("termorcharness-sandbox-launch : relais réseau : {reason}");
                 std::process::exit(SETUP_FAILED);
             }
-            Forwarder::new(listeners, helper, LIMITS).run()
+            let forwarder = Forwarder::new(listeners, helper, LIMITS);
+            if ready_w.write_all(&[1]).is_err() {
+                std::process::exit(SETUP_FAILED);
+            }
+            drop(ready_w);
+            forwarder.run()
         }
-        _ => Ok(proxy_port),
+        _ => {
+            drop(ready_w);
+            let mut byte = [0u8; 1];
+            match readable(ready_r.as_raw_fd(), READY_TIMEOUT)
+                && (&ready_r).read(&mut byte).is_ok_and(|read| read == 1)
+            {
+                true => Ok(()),
+                false => Err(failed("arrêté avant d'être prêt")),
+            }
+        }
     }
 }
 
@@ -715,11 +861,11 @@ struct Link {
     held: bool,
     /// Until it relays (its request read, the helper's answer, the TLS start through
     /// the proxy): cut once passed.
-    deadline: Option<Instant>,
+    deadline: Option<Monotonic>,
 }
 
 impl Link {
-    fn new(client: TcpStream, proxied: bool, deadline: Instant) -> Self {
+    fn new(client: TcpStream, proxied: bool, deadline: Monotonic) -> Self {
         Link {
             client,
             upstream: None,
@@ -747,7 +893,7 @@ impl Link {
 
     /// Half-closes each side whose other side ended and is written out; whether
     /// the link is over, which it is once its deadline passed before it relays.
-    fn settle(&mut self, now: Instant) -> bool {
+    fn settle(&mut self, now: Monotonic) -> bool {
         if self.held && self.upstream.is_some() {
             match tls_start(&self.up) {
                 Some(true) => self.held = false,
@@ -756,11 +902,12 @@ impl Link {
                 None => {}
             }
         }
-        if self.upstream.is_some() && !self.held {
-            self.deadline = None;
-        }
+        // Expired before it relays, even if its answer came in the same wake-up.
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             self.broken = true;
+        }
+        if self.upstream.is_some() && !self.held {
+            self.deadline = None;
         }
         if self.broken || (self.closing && self.down.is_empty()) {
             return true;
@@ -844,8 +991,10 @@ impl Forwarder {
 
     /// How long `poll` may sleep: until the next deadline, or the next try at
     /// `accept` while out of descriptors; `-1` for ever.
-    fn timeout(&self, now: Instant) -> libc::c_int {
-        let retry = self.starved.then(|| now + STARVED_RETRY);
+    fn timeout(&self, now: Monotonic) -> libc::c_int {
+        let retry = self
+            .starved
+            .then(|| now.saturating_add(STARVED_RETRY.as_nanos() as u64));
         let until = self
             .links
             .values()
@@ -853,15 +1002,15 @@ impl Forwarder {
             .chain(retry)
             .min();
         until.map_or(-1, |until| {
-            let wait = until.saturating_duration_since(now).as_millis() + 1;
-            wait.min(libc::c_int::MAX as u128) as libc::c_int
+            let wait = until.saturating_sub(now) / 1_000_000 + 1;
+            wait.min(libc::c_int::MAX as u64) as libc::c_int
         })
     }
 
     fn run(mut self) -> ! {
         loop {
             let (mut polled, owners) = self.interests();
-            let timeout = self.timeout(Instant::now());
+            let timeout = self.timeout(monotonic_now());
             // SAFETY: a valid array of pollfd, its length given.
             let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as _, timeout) };
             if ready == 0 {
@@ -879,7 +1028,7 @@ impl Forwarder {
                 }
             }
             let mut over = Vec::new();
-            let now = Instant::now();
+            let now = monotonic_now();
             self.links.retain(|id, link| {
                 let done = link.settle(now);
                 if done {
@@ -902,10 +1051,11 @@ impl Forwarder {
         let mut polled = Vec::new();
         let mut owners = Vec::new();
         // A socket with nothing awaited is left out (a negative descriptor): a hang-up
-        // it reports would wake the loop for nothing.
-        let mut add = |fd: RawFd, events: libc::c_short, owner: Owner| {
+        // it reports would wake the loop for nothing. A client waiting for the helper
+        // stays in (`watched`): its hang-up or reset is what is awaited.
+        let mut add = |fd: RawFd, events: libc::c_short, owner: Owner, watched: bool| {
             polled.push(libc::pollfd {
-                fd: if events == 0 { -1 } else { fd },
+                fd: if events == 0 && !watched { -1 } else { fd },
                 events,
                 revents: 0,
             });
@@ -916,14 +1066,14 @@ impl Forwarder {
         let accepting = !self.starved && self.waiting() < self.limits.pending;
         for (index, (listener, _)) in self.listeners.iter().enumerate() {
             let events = if accepting { libc::POLLIN } else { 0 };
-            add(listener.as_raw_fd(), events, Owner::Listener(index));
+            add(listener.as_raw_fd(), events, Owner::Listener(index), false);
         }
         if let Some(helper) = &self.helper {
             let mut events = libc::POLLIN;
             if !self.outbox.is_empty() {
                 events |= libc::POLLOUT;
             }
-            add(helper.as_raw_fd(), events, Owner::Helper);
+            add(helper.as_raw_fd(), events, Owner::Helper, false);
         }
         for (id, link) in &self.links {
             let mut events = 0;
@@ -934,7 +1084,15 @@ impl Forwarder {
             if !link.down.is_empty() {
                 events |= libc::POLLOUT;
             }
-            add(link.client.as_raw_fd(), events, Owner::Client(*id));
+            // Waiting for the helper: a client that leaves (its reset, its hang-up, its
+            // end of stream through the proxy, whose request is complete) frees its place
+            // and cancels its request at once.
+            let waiting =
+                link.header.is_none() && link.upstream.is_none() && !link.closing && !link.broken;
+            if waiting && link.proxied {
+                events |= libc::POLLRDHUP;
+            }
+            add(link.client.as_raw_fd(), events, Owner::Client(*id), waiting);
             if let Some(upstream) = &link.upstream {
                 let mut events = 0;
                 // Nothing of the server reaches the client before its ClientHello passed.
@@ -944,7 +1102,7 @@ impl Forwarder {
                 if !link.up.is_empty() && !link.held {
                     events |= libc::POLLOUT;
                 }
-                add(upstream.as_raw_fd(), events, Owner::Upstream(*id));
+                add(upstream.as_raw_fd(), events, Owner::Upstream(*id), false);
             }
         }
         (polled, owners)
@@ -985,7 +1143,7 @@ impl Forwarder {
             }
             let id = self.next;
             self.next += 1;
-            let deadline = Instant::now() + self.limits.setup;
+            let deadline = after(self.limits.setup);
             self.links
                 .insert(id, Link::new(client, port.is_none(), deadline));
             if let Some(port) = port {
@@ -1004,11 +1162,9 @@ impl Forwarder {
             link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
             return;
         }
-        let budget = link.deadline.map_or(self.limits.setup, |d| {
-            d.saturating_duration_since(Instant::now())
-        });
+        let deadline = link.deadline.unwrap_or_else(|| after(self.limits.setup));
         self.outbox
-            .push_back((Some(id), request(kind, id, budget, text.as_bytes())));
+            .push_back((Some(id), request(kind, id, deadline, text.as_bytes())));
         self.pending.insert(id);
         self.flush();
     }
@@ -1106,7 +1262,8 @@ impl Forwarder {
             link.broken = true;
             return;
         }
-        if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+        let gone = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
+        if revents & (libc::POLLIN | gone) == 0 {
             return;
         }
         let Some(header) = &mut link.header else {
@@ -1116,7 +1273,7 @@ impl Forwarder {
                     Ok(false) => {}
                     Err(_) => link.broken = true,
                 }
-            } else if revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            } else if revents & gone != 0 {
                 link.broken = true;
             }
             return;
@@ -1198,6 +1355,12 @@ fn write_out(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    /// [`serve`] with the hosts' helper's workers.
+    fn serve_hosts(socket: &OwnedFd, answer: Arc<Answer>) {
+        serve(socket, answer, WORKERS)
+    }
 
     #[test]
     fn only_connect_to_port_443_passes_the_proxy() {
@@ -1351,14 +1514,14 @@ mod tests {
             id: 0,
             kind,
             text: text.into(),
-            deadline: Instant::now() + Duration::from_secs(60),
+            deadline: after(Duration::from_secs(60)),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Sends the helper a request with a minute to go.
     fn ask(socket: &OwnedFd, kind: u8, id: u64, text: &str) {
-        let bytes = request(kind, id, Duration::from_secs(60), text.as_bytes());
+        let bytes = request(kind, id, after(Duration::from_secs(60)), text.as_bytes());
         send(socket, &bytes, None, 0).unwrap();
     }
 
@@ -1372,7 +1535,7 @@ mod tests {
     fn stuck_helper(local: SocketAddr) -> OwnedFd {
         let (ours, theirs) = socket_pair().unwrap();
         std::thread::spawn(move || {
-            serve(
+            serve_hosts(
                 &theirs,
                 Arc::new(move |job: &Job| {
                     if job.kind == ASK_HOST && job.text != "fast.example" {
@@ -1388,19 +1551,76 @@ mod tests {
         ours
     }
 
-    /// Every host worker stuck on an unreachable host: a forwarded port, which has
-    /// workers of its own, is still connected at once.
+    /// The lanes share nothing: with the CONNECT lane full everywhere (256 requests
+    /// held by its helper, every worker stuck, 64 connections waiting in its forwarder,
+    /// more in its backlog), a forwarded port still answers at once, through its own
+    /// forwarder's listener and its own helper.
     #[test]
-    fn a_forwarded_port_never_waits_behind_unreachable_hosts() {
-        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let helper = stuck_helper(local.local_addr().unwrap());
-        for id in 0..WORKERS as u64 + 2 {
-            ask(&helper, ASK_HOST, id, "unreachable.example");
+    fn a_full_connect_lane_never_delays_a_forwarded_port() {
+        // The CONNECT lane: a helper whose hosts never answer, filled to its limit.
+        let (hosts_end, theirs) = socket_pair().unwrap();
+        std::thread::spawn(move || {
+            serve_hosts(
+                &theirs,
+                Arc::new(|job: &Job| {
+                    while !job.over() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err((FAILED, "injoignable".into()))
+                }),
+            )
+        });
+        helper_ready(&hosts_end).unwrap();
+        for id in 0..HELPER_HELD as u64 {
+            ask(&hosts_end, ASK_HOST, 1_000_000 + id, "unreachable.example");
         }
-        ask(&helper, ASK_LOOPBACK, 100, "1234");
-        let (answer, fd) = wait_message(&helper, Duration::from_millis(500)).expect("waited");
-        assert_eq!(answered(&answer), Some((CONNECTED, 100)));
-        assert!(fd.is_some());
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let proxy_at = proxy.local_addr().unwrap();
+        let hosts = Forwarder::new(vec![(proxy, None)], hosts_end, LIMITS);
+        std::thread::spawn(move || hosts.run());
+        let waiting: Vec<TcpStream> = (0..LIMITS.pending + 16)
+            .map(|i| proxied(proxy_at, &format!("n{i}.example")))
+            .collect();
+        // The forwarded ports' lane, as the launcher wires it.
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in server.incoming().flatten() {
+                let _ = stream.write_all(b"pong");
+            }
+        });
+        let (loopback_end, theirs) = socket_pair().unwrap();
+        std::thread::spawn(move || {
+            let (answer, workers) = Lane::Loopback.helper(vec![target]);
+            serve(&theirs, answer, workers)
+        });
+        helper_ready(&loopback_end).unwrap();
+        let forwarded = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let forwarded_at = forwarded.local_addr().unwrap();
+        let loopback = Forwarder::new(vec![(forwarded, Some(target))], loopback_end, LIMITS);
+        std::thread::spawn(move || loopback.run());
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        let mut client = TcpStream::connect(forwarded_at).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut pong = [0u8; 4];
+        client
+            .read_exact(&mut pong)
+            .expect("the forwarded port waited");
+        assert_eq!(&pong, b"pong");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        // The CONNECT lane is indeed full: one more is not even read.
+        let mut late = proxied(proxy_at, "late.example");
+        late.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        assert!(late.read(&mut [0u8; 1]).is_err());
+        drop(waiting);
     }
 
     /// A cancelled request frees its worker: the next host is answered at once.
@@ -1435,7 +1655,7 @@ mod tests {
         let bytes = request(
             ASK_HOST,
             7,
-            Duration::from_millis(200),
+            after(Duration::from_millis(200)),
             b"unreachable.example",
         );
         send(&helper, &bytes, None, 0).unwrap();
@@ -1444,7 +1664,7 @@ mod tests {
         assert_eq!(answered(&answer), Some((FAILED, 7)));
         // A connection attempt is cut at the deadline too (TEST-NET, never routed).
         let mut late = job(ASK_HOST, "192.0.2.1");
-        late.deadline = Instant::now() + Duration::from_millis(300);
+        late.deadline = after(Duration::from_millis(300));
         let started = Instant::now();
         assert!(connect(&["192.0.2.1:443".parse().unwrap()], &late).is_err());
         assert!(
@@ -1465,8 +1685,8 @@ mod tests {
         let (asked, _) = wait_message(&helper, Duration::from_secs(2)).expect("no request");
         let (kind, id, rest) = parse(&asked).unwrap();
         assert_eq!(kind, ASK_HOST);
-        let budget = u32::from_le_bytes(*rest.first_chunk::<4>().unwrap());
-        assert!(budget <= 300, "{budget}");
+        let deadline = u64::from_le_bytes(*rest.first_chunk::<8>().unwrap());
+        assert!(deadline <= monotonic_now() + 300_000_000, "{deadline}");
         let (cancel, _) = wait_message(&helper, Duration::from_secs(2)).expect("no cancel");
         assert_eq!(
             parse(&cancel).map(|(kind, id, _)| (kind, id)),
@@ -1475,19 +1695,19 @@ mod tests {
     }
 
     /// Waits up to `limit` for one message on `socket`.
+    /// A helper's [`READY`] is skipped: its answers are what the tests read.
     fn wait_message(socket: &OwnedFd, limit: Duration) -> Option<(Vec<u8>, Option<OwnedFd>)> {
-        let mut poll = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd.
-        if unsafe { libc::poll(&mut poll, 1, limit.as_millis() as libc::c_int) } != 1 {
-            return None;
+        let deadline = after(limit);
+        loop {
+            if !readable(socket.as_raw_fd(), until(deadline)) {
+                return None;
+            }
+            let mut buffer = [0u8; 1024];
+            let (read, fd) = receive(socket.as_raw_fd(), &mut buffer, 0).ok()?;
+            if read == 0 || buffer[0] != READY {
+                return Some((buffer[..read].to_vec(), fd));
+            }
         }
-        let mut buffer = [0u8; 1024];
-        let (read, fd) = receive(socket.as_raw_fd(), &mut buffer, 0).ok()?;
-        Some((buffer[..read].to_vec(), fd))
     }
 
     /// A slow name holds back none of the other requests, whose answers come first.
@@ -1497,7 +1717,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            serve(
+            serve_hosts(
                 &theirs,
                 Arc::new(move |job: &Job| {
                     if job.text == "slow.example" {
@@ -1699,6 +1919,8 @@ mod tests {
         // SAFETY: the child only fills its descriptor table and runs the forwarder.
         let child = unsafe { libc::fork() };
         if child == 0 {
+            // Nothing of the other tests' sockets kept (their resets would wait for it).
+            quiet(&open_fds(), &[proxy.as_raw_fd(), ours.as_raw_fd()]);
             // Every free descriptor taken but three.
             let mut taken = Vec::new();
             // SAFETY: plain syscalls.
@@ -1747,6 +1969,9 @@ mod tests {
             [&b"\x16\x03\x01\x02\x00\x01"[..], b"rest"].concat(),
             b"\x16\x03\x03\x00\x04\x01".to_vec(),
             b"\x16\x03\x02\x40\x00\x01".to_vec(),
+            // A ClientHello split over records, its first one of 1 to 3 bytes.
+            b"\x16\x03\x01\x00\x01\x01".to_vec(),
+            b"\x16\x03\x03\x00\x03\x01\x00\x02".to_vec(),
         ] {
             assert_eq!(tls_start(&valid), Some(true), "{valid:?}");
         }
@@ -1758,7 +1983,8 @@ mod tests {
             b"SSH-2.0",
             // Three valid bytes, then garbage: a length no record has.
             b"\x16\x03\x01garbage",
-            b"\x16\x03\x01\x00\x03\x01",
+            // An empty handshake record (RFC 8446 5.1 forbids it).
+            b"\x16\x03\x01\x00\x00\x01",
             b"\x16\x03\x01\x40\x01\x01",
             // A whole header, then another handshake message than a ClientHello.
             b"\x16\x03\x01\x02\x00\x02",
@@ -1796,27 +2022,38 @@ mod tests {
         assert_eq!(received.join().unwrap(), b"");
     }
 
-    /// In a forked child: closes every descriptor but `keep` and the standard ones,
-    /// then allows no more than `limit` (descriptors and sockets in flight alike).
-    fn narrow(keep: RawFd, limit: libc::rlim_t) {
-        for fd in open_fds() {
-            if fd > 2 && fd != keep {
-                // SAFETY: the child's own descriptors, nothing uses them any more.
-                unsafe { libc::close(fd) };
-            }
-        }
-        let limit = libc::rlimit {
-            rlim_cur: limit,
-            rlim_max: limit,
-        };
-        // SAFETY: plain syscall.
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    /// Whether this process is exempt from the limit on sockets in flight
+    /// (`CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN` in effect, `net/unix/scm.c`).
+    fn exempt_from_the_inflight_limit() -> bool {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let effective = status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+            .unwrap_or(u64::MAX);
+        // CAP_SYS_ADMIN is capability 21, CAP_SYS_RESOURCE 24 (linux/capability.h).
+        effective & (1 << 21 | 1 << 24) != 0
+    }
+
+    /// Bytes queued for reading on `socket`, every message of a seqpacket pair summed.
+    fn queued(socket: &OwnedFd) -> usize {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: an int filled by the call.
+        unsafe { libc::ioctl(socket.as_raw_fd(), libc::FIONREAD, &mut bytes) };
+        bytes as usize
     }
 
     /// Sockets the forwarder has not taken yet count against the helper's limit: past
     /// it (`ETOOMANYREFS`), each request fails alone and the helper keeps serving.
     #[test]
     fn a_socket_that_cannot_travel_fails_its_request_only() {
+        if exempt_from_the_inflight_limit() {
+            return crate::testing::skip(
+                "CAP_SYS_RESOURCE ou CAP_SYS_ADMIN en vigueur : aucune limite de sockets en transit",
+            );
+        }
+        // Few descriptors, enough for one worker; at most LIMIT + 1 sockets in flight.
+        const LIMIT: usize = 10;
         let (ours, theirs) = socket_pair().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
@@ -1829,29 +2066,51 @@ mod tests {
         // SAFETY: the child only narrows its descriptors and runs the helper.
         let child = unsafe { libc::fork() };
         if child == 0 {
-            narrow(theirs.as_raw_fd(), 24);
+            quiet(&open_fds(), &[theirs.as_raw_fd()]);
+            let limit = libc::rlimit {
+                rlim_cur: LIMIT as libc::rlim_t,
+                rlim_max: LIMIT as libc::rlim_t,
+            };
+            // SAFETY: plain syscall.
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
             serve(
                 &theirs,
-                Arc::new(move |_: &Job| {
-                    TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()))
+                // The worker may get ahead of the thread sending its sockets: its table
+                // then fills for a moment, which is not the limit tested here.
+                Arc::new(move |_: &Job| loop {
+                    match TcpStream::connect(address) {
+                        Err(e) if e.raw_os_error() == Some(libc::EMFILE) => {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        other => return other.map_err(|e| (FAILED, e.to_string())),
+                    }
                 }),
+                1,
             );
             std::process::exit(0);
         }
         drop(theirs);
-        let count = 60u64;
+        let count = 40u64;
         for id in 0..count {
             ask(&ours, ASK_HOST, id, "host.example");
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // Nothing read until an answer that is not a socket is queued: past the
+        // CONNECTED answers that may be in flight (9 bytes each), every byte more is a
+        // failed one's. No answer read means no socket taken: the limit holds meanwhile.
+        let sockets_at_most = (LIMIT + 1) * message(CONNECTED, 0, b"").len();
+        let limit_seen = wait_for(|| queued(&ours) > sockets_at_most);
         let mut failed = 0;
+        let mut reasons = BTreeSet::new();
         for _ in 0..count {
-            let (answer, _) = wait_message(&ours, Duration::from_secs(5)).expect("helper gone");
+            let Some((answer, _)) = wait_message(&ours, Duration::from_secs(5)) else {
+                break;
+            };
             let (code, _, reason) = parse(&answer).unwrap();
-            // A worker may also find the table full while sockets wait to go.
-            if code == FAILED && String::from_utf8_lossy(reason).contains("socket non transmis") {
+            let reason = String::from_utf8_lossy(reason).into_owned();
+            if code == FAILED && reason.contains("socket non transmis") {
                 failed += 1;
             }
+            reasons.insert(reason);
         }
         // Once the sockets are taken, the next one travels.
         ask(&ours, ASK_HOST, 1000, "host.example");
@@ -1861,12 +2120,27 @@ mod tests {
             libc::kill(child, libc::SIGKILL);
             libc::waitpid(child, std::ptr::null_mut(), 0);
         }
-        assert!(failed > 0, "the limit was never reached");
+        assert!(
+            limit_seen && failed > 0,
+            "limit seen {limit_seen}, {failed} failed, answers {reasons:?}"
+        );
         let (answer, fd) = last.expect("helper gone");
         assert_eq!(
             (answered(&answer), fd.is_some()),
             (Some((CONNECTED, 1000)), true)
         );
+    }
+
+    /// Polls `condition` for up to 10 s.
+    fn wait_for(condition: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     /// A socket that does not fit in the receiver's table arrives without it
@@ -1886,6 +2160,7 @@ mod tests {
         // SAFETY: the child only fills its table and reads one message.
         let child = unsafe { libc::fork() };
         if child == 0 {
+            quiet(&open_fds(), &[ours.as_raw_fd()]);
             // SAFETY: plain syscalls.
             while unsafe { libc::dup(0) } >= 0 {}
             let mut buffer = [0u8; 64];
@@ -1942,5 +2217,218 @@ mod tests {
         let mut banner = [0u8; 16];
         tls.read_exact(&mut banner).unwrap();
         assert_eq!(&banner, b"SSH-2.0-banner\r\n");
+    }
+
+    /// The deadline is absolute: time a request spent queued before the helper read it
+    /// counts, and a request past it is dropped without being answered by a worker.
+    #[test]
+    fn time_spent_queued_counts_against_a_request() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let bytes = request(
+            ASK_HOST,
+            9,
+            after(Duration::from_millis(200)),
+            b"host.example",
+        );
+        send(&ours, &bytes, None, 0).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let asked = Arc::new(AtomicBool::new(false));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            serve_hosts(
+                &theirs,
+                Arc::new(move |_: &Job| {
+                    seen.store(true, Ordering::Relaxed);
+                    Err((FAILED, "résolu".into()))
+                }),
+            )
+        });
+        let (answer, _) = wait_message(&ours, Duration::from_secs(2)).expect("no answer");
+        let (code, id, reason) = parse(&answer).unwrap();
+        assert_eq!((code, id), (FAILED, 9));
+        assert_eq!(String::from_utf8_lossy(reason), "demande abandonnée");
+        assert!(!asked.load(Ordering::Relaxed));
+    }
+
+    /// An answer handled in the wake-up that passes the link's deadline does not open
+    /// it: the deadline is checked before relaying clears it.
+    #[test]
+    fn a_link_answered_after_its_deadline_is_cut() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let upstream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut link = Link::new(client, false, after(Duration::from_millis(50)));
+        link.upstream = Some(upstream);
+        assert!(link.settle(after(Duration::from_secs(1))));
+    }
+
+    /// A connection that completes after its request was cancelled is not sent: the
+    /// socket is dropped in the helper, and the helper goes on.
+    #[test]
+    fn a_socket_connected_after_its_cancel_is_not_sent() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started_tx, started) = mpsc::channel();
+        let started_tx = Mutex::new(started_tx);
+        std::thread::spawn(move || {
+            serve_hosts(
+                &theirs,
+                Arc::new(move |job: &Job| {
+                    if job.text == "late.example" {
+                        // The worker is in its connect: the cancel may come now.
+                        let _ = started_tx.lock().unwrap().send(());
+                        while !job.over() {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()))
+                }),
+            )
+        });
+        ask(&ours, ASK_HOST, 1, "late.example");
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker never took the request");
+        send(&ours, &message(CANCEL, 1, b""), None, 0).unwrap();
+        if let Some((answer, fd)) = wait_message(&ours, Duration::from_millis(500)) {
+            assert!(fd.is_none(), "a socket was sent for a cancelled request");
+            assert_eq!(answered(&answer).map(|(_, id)| id), Some(1));
+        }
+        ask(&ours, ASK_HOST, 2, "next.example");
+        let (answer, fd) = wait_message(&ours, Duration::from_secs(2)).expect("helper gone");
+        assert_eq!(
+            (answered(&answer), fd.is_some()),
+            (Some((CONNECTED, 2)), true)
+        );
+    }
+
+    /// Closes `stream` with a reset (`SO_LINGER` 0).
+    fn reset(stream: TcpStream) {
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: a linger option on an open socket.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+    }
+
+    /// A client that resets its connection while its request waits for the helper is
+    /// dropped at once, its request cancelled: through the proxy and a forwarded port.
+    #[test]
+    fn a_client_that_leaves_while_its_request_waits_is_cancelled() {
+        let (ours, helper) = socket_pair().unwrap();
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let forwarded = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (proxy_at, forwarded_at) =
+            (proxy.local_addr().unwrap(), forwarded.local_addr().unwrap());
+        let forwarder = Forwarder::new(vec![(proxy, None), (forwarded, Some(9))], ours, LIMITS);
+        std::thread::spawn(move || forwarder.run());
+        for through_proxy in [true, false] {
+            let client = match through_proxy {
+                true => proxied(proxy_at, "slow.example"),
+                false => TcpStream::connect(forwarded_at).unwrap(),
+            };
+            let (asked, _) = wait_message(&helper, Duration::from_secs(2)).expect("no request");
+            let (_, id, _) = parse(&asked).unwrap();
+            reset(client);
+            let (cancel, _) =
+                wait_message(&helper, Duration::from_secs(1)).expect("not cancelled at once");
+            assert_eq!(
+                parse(&cancel).map(|(kind, id, _)| (kind, id)),
+                Some((CANCEL, id))
+            );
+        }
+    }
+
+    /// A link's deadline reaches the helper's worker unchanged: one `CLOCK_MONOTONIC`
+    /// value end to end, no conversion that a pause between two clock reads would shift.
+    #[test]
+    fn a_deadline_crosses_the_pair_unchanged() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            serve_hosts(
+                &theirs,
+                Arc::new(move |job: &Job| {
+                    *record.lock().unwrap() = Some(job.deadline);
+                    Err((FAILED, "vu".into()))
+                }),
+            )
+        });
+        let deadline = after(Duration::from_secs(60));
+        send(
+            &ours,
+            &request(ASK_HOST, 4, deadline, b"host.example"),
+            None,
+            0,
+        )
+        .unwrap();
+        wait_message(&ours, Duration::from_secs(2)).expect("no answer");
+        assert_eq!(*seen.lock().unwrap(), Some(deadline));
+    }
+
+    /// A helper whose workers cannot start (no thread left to this user: a full
+    /// `RLIMIT_NPROC`) says why as its first message, and the init's wait reads it as
+    /// a failed lane, in French.
+    #[test]
+    fn a_helper_whose_workers_cannot_start_fails_its_lane() {
+        if exempt_from_the_inflight_limit() {
+            return crate::testing::skip(
+                "CAP_SYS_RESOURCE ou CAP_SYS_ADMIN en vigueur : RLIMIT_NPROC non appliqué",
+            );
+        }
+        let (ours, theirs) = socket_pair().unwrap();
+        // SAFETY: the child only lowers its limit and runs the helper.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            quiet(&open_fds(), &[theirs.as_raw_fd()]);
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: plain syscall.
+            unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) };
+            serve(
+                &theirs,
+                Arc::new(|_: &Job| Err((FAILED, "jamais".into()))),
+                2,
+            );
+            std::process::exit(0);
+        }
+        drop(theirs);
+        let ready = helper_ready(&ours);
+        // SAFETY: plain syscalls on our own child.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        let reason = ready.unwrap_err();
+        assert!(
+            reason.starts_with("sortie réseau du sandbox non démarrée : workers non démarrés"),
+            "{reason}"
+        );
+    }
+
+    /// A lane is ready only on its helper's [`READY`]: an end with nothing said, or
+    /// silence, is a failed lane.
+    #[test]
+    fn a_lane_is_ready_only_once_its_helper_says_so() {
+        let (ours, theirs) = socket_pair().unwrap();
+        send(&theirs, &message(READY, 0, b""), None, 0).unwrap();
+        assert_eq!(helper_ready(&ours), Ok(()));
+        drop(theirs);
+        assert!(helper_ready(&ours)
+            .unwrap_err()
+            .contains("arrêtée avant d'être prête"));
     }
 }
