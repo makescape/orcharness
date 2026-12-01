@@ -295,7 +295,7 @@ impl AcpConfig {
             .ok_or_else(|| io::Error::other("programme de l’agent ACP vide"))?;
         let mut command = Command::new(program);
         command.args(args);
-        self.prepare(&mut command)?;
+        self.prepare(&mut command, None)?;
         Ok(command)
     }
 

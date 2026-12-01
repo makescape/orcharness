@@ -58,6 +58,9 @@ termorcharness-host
 
 A native agent is described by the same `AcpAgent` as a kernel one (id, program, arguments, `agentInfo.name`,
 validated version, environment), listed in `NATIVE_AGENTS`, never in `AGENTS`: the kernel driver never starts it.
+Native launches use the same environment allowlist as the [kernel driver](acp-agents.md#acp-agents).
+The `agy` descriptor adds the profile directory variables and, on Linux, the session bus and runtime directory
+for its existing login and OS keyring.
 `AcpEngine::connect` starts the FIFO bridge unconditionally (`engine/mod.rs:106`) and `client.rs` turns `fs/*` and
 `terminal/*` into `run_code` cells: the native engine shares neither.
 

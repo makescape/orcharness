@@ -297,15 +297,8 @@ impl OpenCode {
 
     /// `opencode <args>` with the agent's environment, as termorcharness starts it.
     fn run(&self, cwd: &Path, args: &[&str]) -> Vec<u8> {
-        let template = self.config.command().unwrap();
-        let mut command = Command::new(template.get_program());
-        command.args(args).current_dir(cwd);
-        for (key, value) in template.get_envs() {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
-        }
+        let mut command = self.config.side_command(args).unwrap();
+        command.current_dir(cwd);
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
