@@ -209,295 +209,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeharness"
-version = "0.2.4"
-dependencies = [
- "codeharness-api",
- "codeharness-bench",
- "codeharness-core",
- "codeharness-engine-acp",
- "codeharness-engine-claude",
- "codeharness-engine-codex",
- "codeharness-git",
- "codeharness-host",
- "codeharness-kernel",
- "codeharness-mcp",
- "codeharness-platform",
- "codeharness-protocol",
- "codeharness-sandbox",
- "codeharness-search",
- "codeharness-store",
- "libc",
- "rcgen",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "codeharness-api"
-version = "0.2.4"
-dependencies = [
- "codeharness-core",
- "codeharness-platform",
- "codeharness-store",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "codeharness-bench"
-version = "0.2.4"
-dependencies = [
- "codeharness-core",
- "codeharness-engine-codex",
- "codeharness-git",
- "codeharness-kernel",
- "codeharness-mcp",
- "codeharness-platform",
- "codeharness-protocol",
- "codeharness-store",
- "globset",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "codeharness-core"
-version = "0.2.4"
-dependencies = [
- "aho-corasick",
- "codeharness-git",
- "codeharness-kernel",
- "codeharness-mcp",
- "codeharness-platform",
- "codeharness-protocol",
- "codeharness-sandbox",
- "codeharness-search",
- "codeharness-store",
- "core-foundation-sys",
- "icu_casemap",
- "icu_normalizer",
- "ignore",
- "libc",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "url",
-]
-
-[[package]]
-name = "codeharness-engine-acp"
-version = "0.2.4"
-dependencies = [
- "codeharness-core",
- "codeharness-kernel",
- "codeharness-platform",
- "codeharness-sandbox",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "codeharness-engine-claude"
-version = "0.2.4"
-dependencies = [
- "codeharness-core",
- "codeharness-kernel",
- "codeharness-platform",
- "codeharness-sandbox",
- "codeharness-store",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "codeharness-engine-codex"
-version = "0.2.4"
-dependencies = [
- "codeharness-core",
- "codeharness-kernel",
- "codeharness-platform",
- "codeharness-sandbox",
- "codeharness-store",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "codeharness-git"
-version = "0.2.4"
-dependencies = [
- "codeharness-platform",
- "codeharness-sandbox",
- "libc",
- "serde",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "codeharness-host"
-version = "0.2.4"
-dependencies = [
- "base64",
- "chrono",
- "codeharness-api",
- "codeharness-core",
- "codeharness-engine-acp",
- "codeharness-engine-claude",
- "codeharness-engine-codex",
- "codeharness-git",
- "codeharness-kernel",
- "codeharness-platform",
- "codeharness-rpc",
- "codeharness-sandbox",
- "codeharness-store",
- "flate2",
- "getrandom 0.3.4",
- "html5ever",
- "ignore",
- "libc",
- "reqwest",
- "rusqlite",
- "security-framework",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "tokio",
- "zip",
-]
-
-[[package]]
-name = "codeharness-kernel"
-version = "0.2.4"
-dependencies = [
- "codeharness-platform",
- "codeharness-protocol",
- "codeharness-sandbox",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "codeharness-mcp"
-version = "0.2.4"
-dependencies = [
- "libc",
- "rcgen",
- "rustls",
- "rustls-platform-verifier",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "codeharness-platform"
-version = "0.2.4"
-dependencies = [
- "dunce",
- "libc",
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "codeharness-protocol"
-version = "0.2.4"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "codeharness-rpc"
-version = "0.2.4"
-dependencies = [
- "serde",
- "serde_json",
- "ts-rs",
-]
-
-[[package]]
-name = "codeharness-sandbox"
-version = "0.2.4"
-dependencies = [
- "codeharness-platform",
- "landlock",
- "libc",
- "seccompiler",
- "serde_json",
- "tempfile",
- "thiserror",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "codeharness-search"
-version = "0.2.4"
-dependencies = [
- "codeharness-git",
- "codeharness-platform",
- "globset",
- "libc",
- "memmap2",
- "notify",
- "rayon",
- "regex",
- "regex-syntax",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "codeharness-store"
-version = "0.2.4"
-dependencies = [
- "codeharness-platform",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2356,6 +2067,295 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "termorcharness"
+version = "0.2.4"
+dependencies = [
+ "libc",
+ "rcgen",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "termorcharness-api",
+ "termorcharness-bench",
+ "termorcharness-core",
+ "termorcharness-engine-acp",
+ "termorcharness-engine-claude",
+ "termorcharness-engine-codex",
+ "termorcharness-git",
+ "termorcharness-host",
+ "termorcharness-kernel",
+ "termorcharness-mcp",
+ "termorcharness-platform",
+ "termorcharness-protocol",
+ "termorcharness-sandbox",
+ "termorcharness-search",
+ "termorcharness-store",
+ "thiserror",
+]
+
+[[package]]
+name = "termorcharness-api"
+version = "0.2.4"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "termorcharness-core",
+ "termorcharness-platform",
+ "termorcharness-store",
+ "thiserror",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "termorcharness-bench"
+version = "0.2.4"
+dependencies = [
+ "globset",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "termorcharness-core",
+ "termorcharness-engine-codex",
+ "termorcharness-git",
+ "termorcharness-kernel",
+ "termorcharness-mcp",
+ "termorcharness-platform",
+ "termorcharness-protocol",
+ "termorcharness-store",
+ "thiserror",
+]
+
+[[package]]
+name = "termorcharness-core"
+version = "0.2.4"
+dependencies = [
+ "aho-corasick",
+ "core-foundation-sys",
+ "icu_casemap",
+ "icu_normalizer",
+ "ignore",
+ "libc",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "termorcharness-git",
+ "termorcharness-kernel",
+ "termorcharness-mcp",
+ "termorcharness-platform",
+ "termorcharness-protocol",
+ "termorcharness-sandbox",
+ "termorcharness-search",
+ "termorcharness-store",
+ "thiserror",
+ "url",
+]
+
+[[package]]
+name = "termorcharness-engine-acp"
+version = "0.2.4"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "termorcharness-core",
+ "termorcharness-kernel",
+ "termorcharness-platform",
+ "termorcharness-sandbox",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "termorcharness-engine-claude"
+version = "0.2.4"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "termorcharness-core",
+ "termorcharness-kernel",
+ "termorcharness-platform",
+ "termorcharness-sandbox",
+ "termorcharness-store",
+ "thiserror",
+]
+
+[[package]]
+name = "termorcharness-engine-codex"
+version = "0.2.4"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "termorcharness-core",
+ "termorcharness-kernel",
+ "termorcharness-platform",
+ "termorcharness-sandbox",
+ "termorcharness-store",
+ "thiserror",
+]
+
+[[package]]
+name = "termorcharness-git"
+version = "0.2.4"
+dependencies = [
+ "libc",
+ "serde",
+ "tempfile",
+ "termorcharness-platform",
+ "termorcharness-sandbox",
+ "thiserror",
+]
+
+[[package]]
+name = "termorcharness-host"
+version = "0.2.4"
+dependencies = [
+ "base64",
+ "chrono",
+ "flate2",
+ "getrandom 0.3.4",
+ "html5ever",
+ "ignore",
+ "libc",
+ "reqwest",
+ "rusqlite",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "termorcharness-api",
+ "termorcharness-core",
+ "termorcharness-engine-acp",
+ "termorcharness-engine-claude",
+ "termorcharness-engine-codex",
+ "termorcharness-git",
+ "termorcharness-kernel",
+ "termorcharness-platform",
+ "termorcharness-rpc",
+ "termorcharness-sandbox",
+ "termorcharness-store",
+ "tokio",
+ "zip",
+]
+
+[[package]]
+name = "termorcharness-kernel"
+version = "0.2.4"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "termorcharness-platform",
+ "termorcharness-protocol",
+ "termorcharness-sandbox",
+ "thiserror",
+]
+
+[[package]]
+name = "termorcharness-mcp"
+version = "0.2.4"
+dependencies = [
+ "libc",
+ "rcgen",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "termorcharness-platform"
+version = "0.2.4"
+dependencies = [
+ "dunce",
+ "libc",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "termorcharness-protocol"
+version = "0.2.4"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "termorcharness-rpc"
+version = "0.2.4"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ts-rs",
+]
+
+[[package]]
+name = "termorcharness-sandbox"
+version = "0.2.4"
+dependencies = [
+ "landlock",
+ "libc",
+ "seccompiler",
+ "serde_json",
+ "tempfile",
+ "termorcharness-platform",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "termorcharness-search"
+version = "0.2.4"
+dependencies = [
+ "globset",
+ "libc",
+ "memmap2",
+ "notify",
+ "rayon",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "termorcharness-git",
+ "termorcharness-platform",
+ "thiserror",
+]
+
+[[package]]
+name = "termorcharness-store"
+version = "0.2.4"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "termorcharness-platform",
+ "thiserror",
 ]
 
 [[package]]

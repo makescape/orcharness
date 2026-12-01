@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { report, validate, type Campaign } from './native-report'
 
 function campaign(): Campaign {
-  return { format: 'codeharness-native-comparison/1', pilot: false,
+  return { format: 'termorcharness-native-comparison/1', pilot: false,
     protocol: { repeat: 1, caseNames: ['bug'], model: 'model', effort: 'low', arms: [{ id: 'native' }, { id: 'sdk' }] },
     results: ['native', 'sdk'].map(arm => ({ case: 'bug', arm, repeat: 1, exit: 0, auditExit: 0, record: { runs: [{
       passed: true, invalid: false, turnErrors: [], models: ['model'], tokens: 100, seconds: 1,
@@ -39,7 +39,7 @@ test('medium campaigns require effort recorded by the actual CLI run', () => {
 
 test('protocol 4: a review configuration without its reviewer session is invalid, never a score', () => {
   const c = campaign(); c.protocol.version = 4; c.protocol.effort = 'medium'
-  c.protocol.arms[1] = { id: 'sdk', engine: 'claude@codeharness', sdk: true, context: true, verify: true, review: 'always' }
+  c.protocol.arms[1] = { id: 'sdk', engine: 'claude@termorcharness', sdk: true, context: true, verify: true, review: 'always' }
   for (const result of c.results) result.record!.claudeEffort = 'medium'
   const runtime = c.results[1]!.record!.runs[0]!.runtime
   Object.assign(runtime, { verifications: 1, reviewSessions: 0, reviewTrigger: 'always' })

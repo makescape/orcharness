@@ -5,11 +5,11 @@
 > Current state. The target model (provider instances, based on T3 Code, decision of 08/11/2026) is in
 > `provider-instances.md`: all new account code follows it, and each migration step updates that file.
 
-**Claude** follows the t3code model (decision of 05/11/2026): the user signs in within codeharness, Claude Code
-keeps its login in a `CLAUDE_CONFIG_DIR`, and reads and renews it itself. codeharness never reads, passes or renews
+**Claude** follows the t3code model (decision of 05/11/2026): the user signs in within termorcharness, Claude Code
+keeps its login in a `CLAUDE_CONFIG_DIR`, and reads and renews it itself. termorcharness never reads, passes or renews
 a token, and makes no inference using this account. No direct API calls with the Claude Code identity.
 The account and quotas are read from the control protocol, without inference: `initialize` (`account`) and `get_usage`
-(`rate_limits`, as in T3 Code), in `engine/account.rs` of `codeharness-engine-claude`; the journal (`engine.claude.rate_limit`,
+(`rate_limits`, as in T3 Code), in `engine/account.rs` of `termorcharness-engine-claude`; the journal (`engine.claude.rate_limit`,
 which carries the account) is the fallback. A session refuses to start without a sign-in: `claude auth status` says so
 (`ClaudeEngine::connect`), except for a session prepared ahead, whose engine process is started first and whose
 `initialize` answer is the check when it names an account with its token source (`connect_started`, 01/12/2026,
@@ -27,47 +27,47 @@ The account is selected in `ModelPicker` and passed with the session (`account` 
 (`journaled_account`, `default` for an older journal). Changing it follows the engine-change path. Sub-agents use the
 task's account; sub-agents of a Codex task use the default account. Removing an account is refused while a session
 uses it or a sign-out for that account is in progress. A sign-in still pending (an added account whose page was closed,
-08/11/2026) no longer blocks removal: `reserve_removal` (`logins.rs` in `codeharness-host`) cancels it, then waits for its
+08/11/2026) no longer blocks removal: `reserve_removal` (`logins.rs` in `termorcharness-host`) cancels it, then waits for its
 reservation to drop, which happens only after `claude auth login` is killed and waited for (`login_detached_as`), so
 the folder is no longer being written when it is deleted; after 40 s (`SIGN_IN_STOP`, longer than the 30 s for
 `claude auth status`, which does not read the cancellation), removal fails and the account stays. This wait happens
 outside the session lock, which the check "no session on this account" then reacquires for the duration of removal.
-The console also cancels the sign-in it knows about before calling remove, for an older `codeharness-server` that still
+The console also cancels the sign-in it knows about before calling remove, for an older `termorcharness-server` that still
 refuses it ("Réessayer" (retry) works). `default` cannot be removed: it remains the account of a session without
 `account`. When not signed in, it leaves a machine's list as soon as another account can run (`shown`, called by
-`claude_account_list`, the `AccountBook` on the Claude entry in `codeharness-host/src/engines.rs`, request of 07/11/2026),
+`claude_account_list`, the `AccountBook` on the Claude entry in `termorcharness-host/src/engines.rs`, request of 07/11/2026),
 except during its sign-in; by itself, it remains, because signing into it is the entry point.
 These accounts are named Claude only in this entry and in the engine crate: the host serves them through
 `HarnessHost::engine_accounts` and related methods, the console through `loadEngineAccounts` and
 `useEngineAccountsOn(engine, machine)` (`accounts.ts`, provider lists), and "Forfait et usage" (plan and usage), "Réglages → Connexions" (Settings → Connections)
 (`HostAccounts`), `ModelPicker` and "Nouvelle session" (New session) use them for every engine whose registry says `accounts`.
-The last selected account is stored per provider, `escape-<provider>-account-v1`: `codeharness-claude-account-v1` for
+The last selected account is stored per provider, `escape-<provider>-account-v1`: `termorcharness-claude-account-v1` for
 Claude, the previous key. A session has only one `account`, that of the engine with multiple accounts (`accountsEngine`:
 its own, otherwise the first in the registry).
 
 The **CLI account** (`cli`, "Compte du CLI" (CLI account), request of 06/11/2026, based on T3 Code) replaces the rule
 "escape does not borrow the login from `~/.claude`": Claude Code runs there with its default configuration, without
-`CLAUDE_CONFIG_DIR` and with the real HOME, with the same isolation flags as every codeharness session
+`CLAUDE_CONFIG_DIR` and with the real HOME, with the same isolation flags as every termorcharness session
 (`--setting-sources=`, `--safe-mode`, `--strict-mcp-config`, `--tools ""`, `--no-session-persistence`,
 `--disable-slash-commands`, `CLAUDE*` and `ANTHROPIC*` variables removed). Listed only if `claude auth status` says
-it is signed in; codeharness does not sign it in or out, writes nothing in `~/.claude`, and its menu only keeps
+it is signed in; termorcharness does not sign it in or out, writes nothing in `~/.claude`, and its menu only keeps
 "Actualiser" (Refresh).
 Under Seatbelt with `engine.sandbox`, the profile opens `~/.claude` and `~/.claude.json` with their sibling files
-`~/.claude.json.<suffix>` allowed to be created (`writable_siblings` in `codeharness-sandbox`, a Seatbelt regex), nothing
+`~/.claude.json.<suffix>` allowed to be created (`writable_siblings` in `termorcharness-sandbox`, a Seatbelt regex), nothing
 else from HOME, because Claude Code saves it by taking a lock `~/.claude.json.lock` and renaming a
 `~/.claude.json.tmp.<pid>.<hex>` (measured on 07/11/2026 with 2.1.319: without them, its lock is refused and the save
 is lost, without the turn failing). On Windows and Linux with `engine.sandbox`, enabled by default since 08/11/2026
 (DEV-ESC-85, `permission-modes.md`), it is refused (`CLI_UNSANDBOXABLE`), never launched outside the sandbox; it runs
 on an SSH machine (`host`), where no engine profile applies. Where it is refused, its instance `claude-cli` is listed
 unavailable with that reason (`InstanceSpec::borrowed_refusal`) and holds no account for the rule against duplicates:
-the same account signs in as an account of codeharness's own, which is then its only usable listing (30/11/2026; before,
+the same account signs in as an account of termorcharness's own, which is then its only usable listing (30/11/2026; before,
 that sign-in was signed out again as a duplicate of a login that could not run, and such a user had no way to run
 Claude). The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
 `--strict-mcp-config` to leave out settings, plugins, hooks, global `CLAUDE.md` and MCP servers from `~/.claude`,
 as with the empty folder for the `default` account (measured on 07/11/2026: otherwise 172 MCP tools and 10 k context
 tokens). The `bench` table records the account (`claudeAccount`). The binary is found as in T3 Code: connection
-shell PATH (`codeharness-platform/src/shell_path.rs`), shell wrappers ignored, npm `.cmd` shim followed to the `.exe`.
+shell PATH (`termorcharness-platform/src/shell_path.rs`), shell wrappers ignored, npm `.cmd` shim followed to the `.exe`.
 
 **Codex** uses `codex-home` first, otherwise the CLI login (`~/.codex/auth.json`) through `with_cli_login()`: only the
 access token passes to the sandboxed engine, via `chatgptAuthTokens` on app-server. Never copy this file or the refresh
@@ -86,33 +86,33 @@ The model and effort are selected in the composer. The catalog comes from the en
 Claude Code's `initialize`, without inference), and the choice is sent with every message (`Turn.model`,
 `Engine::set_model`), stored on the local session (`setSessionModel`). It applies to this and subsequent turns without
 restarting the engine: `turn/start` for Codex, `set_model` and `apply_flag_settings` in Claude's control protocol.
-Codex `ultra` effort has been removed: it delegates to sub-agents, which are disabled in codeharness. Fast mode follows the
+Codex `ultra` effort has been removed: it delegates to sub-agents, which are disabled in termorcharness. Fast mode follows the
 same path (`ModelChoice.fast`, `ModelInfo.fast`): Codex declares it per model (`service_tiers`) and receives it as
 `serviceTier` on `turn/start`; Claude Code declares it through `supportsFastMode` and receives it through
 `--fast-mode on` and then `apply_flag_settings` (`fastMode`); without this, an SDK session returns
 `sdk_opt_in_required`. It costs more usage, and Claude also uses usage credits.
 With the CLI login, `codex-home` has no account: `codex debug models` returns the embedded list there, without the
 account's models. `cli_catalog` then reads the CLI's `models_cache.json`, without secrets, if its version is the one
-codeharness runs (`accepted_versions`). These verbs depend on versions: recheck them when changing `CODEX_VERSION` or
+termorcharness runs (`accepted_versions`). These verbs depend on versions: recheck them when changing `CODEX_VERSION` or
 `CLAUDE_VERSION`, and a verb missing from a newer Claude Code fails the turn that uses it.
 
-`CODEX_VERSION` is the Codex version validated by the contract test: the one codeharness downloads (changing it requires
+`CODEX_VERSION` is the Codex version validated by the contract test: the one termorcharness downloads (changing it requires
 updating the `PACKAGES` sha256 values and the compatibility manifest), and the only one the CLI and bench run. The app
 also accepts the machine's Codex at another version that the manifest says is `supported` ("Engine programs" below).
-Claude Code's version is not required (decision of 06/11/2026): codeharness neither bundles nor installs Claude Code, and
+Claude Code's version is not required (decision of 06/11/2026): termorcharness neither bundles nor installs Claude Code, and
 uses the machine's version. `CLAUDE_VERSION` (2.1.319 on 07/11/2026) is the version validated by the contract test,
-which also tries every control protocol verb codeharness sends, without an account; `can_use_tool` is checked only by an
+which also tries every control protocol verb termorcharness sends, without an account; `can_use_tool` is checked only by an
 actual turn (`tests/cli_login.rs`, ignored by default). The contract tests prefer it when the native installer kept it;
 when Claude Code is missing, the command offered installs the latest (`curl -fsSL https://claude.ai/install.sh | bash`,
 `irm https://claude.ai/install.ps1 | iex` on Windows), never this version.
 The baseline remains `check_init`: a session exposing a tool other than ours is stopped, and the version is journaled
-in its `system/init`. The MCP server codeharness hosts for Claude Code is called `kernel` (DEV-ESC-60, 07/11/2026): the
+in its `system/init`. The MCP server termorcharness hosts for Claude Code is called `kernel` (DEV-ESC-60, 07/11/2026): the
 model sees `mcp__kernel__run_code` and `mcp__kernel__delegate`, checked by `check_init`, `can_use_tool`,
 `--allowedTools` and the contract test; an older journal says `mcp__escape__…`, and analysis (`analysis/replay`)
 accepts both names when reading.
 On the console side, a repository path is validated with `isAbsolutePath` and named with `folderName`
 (`local-sessions.ts`), never with `startsWith('/')` or `split('/')`: the folder selector returns `C:\…` on Windows.
-Attachments go in `.codeharness-attachments/` in the worktree (`attachments.rs` in `codeharness-host`), where the kernel and
+Attachments go in `.termorcharness-attachments/` in the worktree (`attachments.rs` in `termorcharness-host`), where the kernel and
 engine can read them. Checkpoints exclude the reserved directory independently of its ignore file. Each attachment is
 created exclusively; if its name aliases an existing file on the current filesystem, a bounded retry chooses another
 name without overwriting either attachment.

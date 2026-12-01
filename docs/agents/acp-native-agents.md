@@ -8,7 +8,7 @@ another third-party harness, out of scope here).
 
 ## Goal
 
-One driver that runs any CLI agent speaking the Agent Client Protocol (v1, JSON-RPC over stdio) as a codeharness
+One driver that runs any CLI agent speaking the Agent Client Protocol (v1, JSON-RPC over stdio) as a termorcharness
 engine **with its own tools**, the way T3 Code's `acpRegistry` driver does. Each agent is a descriptor plus a contract
 test, never driver code of its own. First agent: Google Antigravity CLI (`agy acp`). Candidates afterwards: Gemini
 CLI, Cursor agent, any other ACP agent whose terms allow it.
@@ -44,14 +44,14 @@ these conditions:
 ## Shape
 
 ```
-codeharness-engine-acp
+termorcharness-engine-acp
   rpc.rs, catalog::session_models, check::check_initialize   shared
   native/mod.rs        NativeAcpEngine: Engine, no bridge, no fs/terminal, no Tracker stop
   native/turn.rs       what the agent sends during a turn
   native/permission.rs request_permission -> harness card; allow_once or reject only
   native/tree.rs       the agent's process tree: group on Unix, Job Object on Windows
   native/agy.rs        the agy descriptor
-codeharness-host
+termorcharness-host
   engines/acp_native.rs  registry entry (Driver::Native), connect, models
 ```
 
@@ -62,7 +62,7 @@ validated version, environment), listed in `NATIVE_AGENTS`, never in `AGENTS`: t
 
 ## Instructions
 
-The engine does not take codeharness's kernel instructions or the project rules (`takes_rules() == false`): its tools
+The engine does not take termorcharness's kernel instructions or the project rules (`takes_rules() == false`): its tools
 are its own and it reads the project's files itself. The first prompt carries only the operator note (the recap of a
 reopened task), without the permission mode notes, which describe the kernel.
 
@@ -101,14 +101,14 @@ but do not stop it.
 
 ## Profile, login and accounts
 
-- The agent keeps its own login and profile; codeharness has no account for it (`AuthMethod::AgentProviders`). It
+- The agent keeps its own login and profile; termorcharness has no account for it (`AuthMethod::AgentProviders`). It
   never reads the keyring or credential files.
 - Milestone 1 login: the user signs in once by running `agy` in their own terminal; an agent that answers that it is
   not signed in fails the turn with that hint in French. An in-app login script (`agy acp --login`, 0700, no secret)
   comes later.
 - The agent's own settings (`~/.gemini/antigravity-cli/settings.json` for agy) are its user's and are not rewritten:
   its own rules and hooks also apply.
-- One machine user, one subscription: no pooling across codeharness users or remote clients of a shared server.
+- One machine user, one subscription: no pooling across termorcharness users or remote clients of a shared server.
 
 ## Usage and quota
 
@@ -149,12 +149,12 @@ Re-read the terms when adding another agent; each agent records its terms check 
 
 ## Contract tests
 
-- `codeharness-engine-acp/tests/acp_native.rs` with a cross-platform fake ACP agent (`tests/fake_native_acp.py`)
+- `termorcharness-engine-acp/tests/acp_native.rs` with a cross-platform fake ACP agent (`tests/fake_native_acp.py`)
   that waits for the card answer before acting: allow once, reject, a request without reject option, `allow_always`
   never chosen, an edit completed without a request (session stopped), native tool facts (paths, exit), a request
   for `fs/*` refused, cancel (tree killed, no orphan), wrong `agentInfo.name` or version (refused), modes other than
   Ask refused.
-- Real binary (`CODEHARNESS_AGY`, `CODEHARNESS_CONTRACT_REQUIRED=1`): initialize identity and version, model list,
+- Real binary (`TERMORCHARNESS_AGY`, `TERMORCHARNESS_CONTRACT_REQUIRED=1`): initialize identity and version, model list,
   one turn in Ask where a file write produces a card **before** the file exists, a rejected write leaves no file.
   This run needs a signed-in account and is manual; until it passes, `AGY_VERSION` is unvalidated and the entry
   stays in dev mode.

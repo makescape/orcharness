@@ -1,15 +1,15 @@
-use codeharness::permissions::{Decision, StaticApprover};
-use codeharness::{Harness, HarnessConfig, NullSink};
 use serde_json::json;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Arc;
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::{Harness, HarnessConfig, NullSink};
 
 fn delete(data: &Path, task: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_codeharness"))
+    Command::new(env!("CARGO_BIN_EXE_termorcharness"))
         .args(["task", "delete", task, "--data"])
         .arg(data)
-        .env("CODEHARNESS_SANDBOX", "none")
+        .env("TERMORCHARNESS_SANDBOX", "none")
         .output()
         .unwrap()
 }
@@ -25,7 +25,7 @@ fn deleting_an_unknown_task_is_an_error() {
 
 #[test]
 fn task_delete_refuses_an_open_turn_and_removes_a_finished_task() {
-    if codeharness::sandbox::testing::backend_or_skip().is_none() {
+    if termorcharness::sandbox::testing::backend_or_skip().is_none() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

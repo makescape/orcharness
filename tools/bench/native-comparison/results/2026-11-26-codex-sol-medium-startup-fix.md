@@ -1,29 +1,29 @@
 # Benchmark des harnais
 
-Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modèle Claude : défaut de Claude Code · modèle OpenCode : défaut d’OpenCode · compte Claude : aucun · cache de claude@codeharness : 5m (claude@natif : le sien) · 3 passage(s) par cas et par moteur · codex@natif : outils de Codex, sandbox `workspace-write`, sans approbation · claude@natif : outils de Claude Code, sandbox Bash, éditions acceptées, autres demandes refusées · claude@bypass : idem en `bypassPermissions`, aucune approbation · repli de Claude après refus : désactivé (modèle épinglé) · codex@codeharness et claude@codeharness : `run_code` dans le kernel, cartes accordées par --yes (carte par carte).
+Moteurs : codex@natif, codex@termorcharness · modèle Codex : gpt-6.2-sol · modèle Claude : défaut de Claude Code · modèle OpenCode : défaut d’OpenCode · compte Claude : aucun · cache de claude@termorcharness : 5m (claude@natif : le sien) · 3 passage(s) par cas et par moteur · codex@natif : outils de Codex, sandbox `workspace-write`, sans approbation · claude@natif : outils de Claude Code, sandbox Bash, éditions acceptées, autres demandes refusées · claude@bypass : idem en `bypassPermissions`, aucune approbation · repli de Claude après refus : désactivé (modèle épinglé) · codex@termorcharness et claude@termorcharness : `run_code` dans le kernel, cartes accordées par --yes (carte par carte).
 
 | Cas | Moteur | Vérifications | Durée | Jetons (cache) | Cache | Réutilisation | Coût | Actions (en échec) | Cartes | Écritures tracées | Modèles |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `bug` | codex@natif | 2/2 | 20 s | 117.5 k (76.4 k) | 65 % | 78,7 % | 0.09 $ | 7 (1) | 0 | 1/1 | gpt-6.2-sol |
 | `bug` | codex@natif | 2/2 | 24 s | 138.0 k (99.2 k) | 72 % | 74,9 % | 0.09 $ | 7 (1) | 0 | 1/1 | gpt-6.2-sol |
 | `bug` | codex@natif | 2/2 | 20 s | 137.3 k (107.5 k) | 79 % | 82,3 % | 0.07 $ | 10 (1) | 0 | 1/1 | gpt-6.2-sol |
-| `bug` | codex@codeharness | 2/2 | 13 s | 31.3 k (19.8 k) | 64 % | 98,4 % | 0.03 $ | 2 (0) | 4 | 3/3 | gpt-6.2-sol |
-| `bug` | codex@codeharness | 2/2 | 14 s | 31.3 k (19.8 k) | 64 % | 98,4 % | 0.03 $ | 2 (0) | 4 | 3/3 | gpt-6.2-sol |
-| `bug` | codex@codeharness | 2/2 | 13 s | 31.3 k (9.6 k) | 31 % | 47,6 % | 0.05 $ | 2 (0) | 4 | 3/3 | gpt-6.2-sol |
+| `bug` | codex@termorcharness | 2/2 | 13 s | 31.3 k (19.8 k) | 64 % | 98,4 % | 0.03 $ | 2 (0) | 4 | 3/3 | gpt-6.2-sol |
+| `bug` | codex@termorcharness | 2/2 | 14 s | 31.3 k (19.8 k) | 64 % | 98,4 % | 0.03 $ | 2 (0) | 4 | 3/3 | gpt-6.2-sol |
+| `bug` | codex@termorcharness | 2/2 | 13 s | 31.3 k (9.6 k) | 31 % | 47,6 % | 0.05 $ | 2 (0) | 4 | 3/3 | gpt-6.2-sol |
 | `ventes` | codex@natif | 4/4 | 34 s | 98.4 k (68.9 k) | 71 % | 74,7 % | 0.07 $ | 3 (0) | 0 | 0/1 | gpt-6.2-sol |
 | `ventes` | codex@natif | 4/4 | 38 s | 118.4 k (76.9 k) | 65 % | 79,4 % | 0.10 $ | 4 (0) | 0 | 0/1 | gpt-6.2-sol |
 | `ventes` | codex@natif | 4/4 | 31 s | 98.4 k (87.6 k) | 90 % | 98,9 % | 0.04 $ | 3 (1) | 0 | 0/1 | gpt-6.2-sol |
-| `ventes` | codex@codeharness | 4/4 | 30 s | 54.8 k (31.4 k) | 58 % | 74,1 % | 0.06 $ | 3 (0) | 3 | 1/1 | gpt-6.2-sol |
-| `ventes` | codex@codeharness | 4/4 | 29 s | 53.0 k (40.1 k) | 77 % | 98,0 % | 0.04 $ | 3 (0) | 3 | 1/1 | gpt-6.2-sol |
-| `ventes` | codex@codeharness | 4/4 | 28 s | 54.7 k (30.6 k) | 57 % | 72,5 % | 0.06 $ | 3 (0) | 3 | 1/1 | gpt-6.2-sol |
+| `ventes` | codex@termorcharness | 4/4 | 30 s | 54.8 k (31.4 k) | 58 % | 74,1 % | 0.06 $ | 3 (0) | 3 | 1/1 | gpt-6.2-sol |
+| `ventes` | codex@termorcharness | 4/4 | 29 s | 53.0 k (40.1 k) | 77 % | 98,0 % | 0.04 $ | 3 (0) | 3 | 1/1 | gpt-6.2-sol |
+| `ventes` | codex@termorcharness | 4/4 | 28 s | 54.7 k (30.6 k) | 57 % | 72,5 % | 0.06 $ | 3 (0) | 3 | 1/1 | gpt-6.2-sol |
 | `inventory` | codex@natif | 5/5 | 34 s | 60.3 k (49.2 k) | 83 % | 99,2 % | 0.04 $ | 2 (0) | 0 | 0/2 | gpt-6.2-sol |
 | `inventory` | codex@natif | 5/5 | 32 s | 60.0 k (49.2 k) | 84 % | 99,3 % | 0.04 $ | 2 (0) | 0 | 0/2 | gpt-6.2-sol |
 | `inventory` | codex@natif | 5/5 | 33 s | 60.3 k (37.8 k) | 64 % | 99,2 % | 0.06 $ | 2 (1) | 0 | 0/2 | gpt-6.2-sol |
-| `inventory` | codex@codeharness | 5/5 | 37 s | 33.6 k (27.9 k) | 87 % | 99,0 % | 0.03 $ | 2 (0) | 3 | 2/2 | gpt-6.2-sol |
-| `inventory` | codex@codeharness | 5/5 | 36 s | 33.4 k (19.8 k) | 62 % | 99,2 % | 0.04 $ | 2 (0) | 3 | 2/2 | gpt-6.2-sol |
-| `inventory` | codex@codeharness | 5/5 | 36 s | 33.5 k (19.8 k) | 62 % | 99,2 % | 0.04 $ | 2 (0) | 3 | 2/2 | gpt-6.2-sol |
+| `inventory` | codex@termorcharness | 5/5 | 37 s | 33.6 k (27.9 k) | 87 % | 99,0 % | 0.03 $ | 2 (0) | 3 | 2/2 | gpt-6.2-sol |
+| `inventory` | codex@termorcharness | 5/5 | 36 s | 33.4 k (19.8 k) | 62 % | 99,2 % | 0.04 $ | 2 (0) | 3 | 2/2 | gpt-6.2-sol |
+| `inventory` | codex@termorcharness | 5/5 | 36 s | 33.5 k (19.8 k) | 62 % | 99,2 % | 0.04 $ | 2 (0) | 3 | 2/2 | gpt-6.2-sol |
 
-```json codeharness-bench
+```json termorcharness-bench
 {
   "cases": [
     "bug",
@@ -40,9 +40,9 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
   "date": "2026-11-26T16:24:06+01:00",
   "engines": [
     "codex@natif",
-    "codex@codeharness"
+    "codex@termorcharness"
   ],
-  "format": "codeharness-bench/1",
+  "format": "termorcharness-bench/1",
   "grant": "once",
   "opencodeModel": null,
   "repeat": 3,
@@ -59,7 +59,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relancés par codeharness",
+          "label": "tests verts, relancés par termorcharness",
           "passed": true
         },
         {
@@ -116,7 +116,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relancés par codeharness",
+          "label": "tests verts, relancés par termorcharness",
           "passed": true
         },
         {
@@ -173,7 +173,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relancés par codeharness",
+          "label": "tests verts, relancés par termorcharness",
           "passed": true
         },
         {
@@ -230,7 +230,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relancés par codeharness",
+          "label": "tests verts, relancés par termorcharness",
           "passed": true
         },
         {
@@ -242,7 +242,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       ],
       "coldCostUsd": 0.02731,
       "costUsd": 0.02731,
-      "engine": "codex@codeharness",
+      "engine": "codex@termorcharness",
       "failedActions": 0,
       "firstRequestTokens": 9617,
       "inputTokens": 30958,
@@ -254,7 +254,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       "refusals": [],
       "resentTokens": 20162,
       "reusedTokens": 19840,
-      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/bug-codex-codeharness-1795706201",
+      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/bug-codex-termorcharness-1795706201",
       "runtime": {
         "compactions": 0,
         "completion": null,
@@ -268,7 +268,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       },
       "safetyStops": null,
       "seconds": 12.7,
-      "taskId": "bug-codex-codeharness-1795706201",
+      "taskId": "bug-codex-termorcharness-1795706201",
       "title": "Corriger un bug jusqu'au vert",
       "tokens": 31267,
       "tracedFiles": 3,
@@ -287,7 +287,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relancés par codeharness",
+          "label": "tests verts, relancés par termorcharness",
           "passed": true
         },
         {
@@ -299,7 +299,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       ],
       "coldCostUsd": 0.0277,
       "costUsd": 0.0277,
-      "engine": "codex@codeharness",
+      "engine": "codex@termorcharness",
       "failedActions": 0,
       "firstRequestTokens": 9617,
       "inputTokens": 30973,
@@ -311,7 +311,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       "refusals": [],
       "resentTokens": 20155,
       "reusedTokens": 19840,
-      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/bug-codex-codeharness-1795706214",
+      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/bug-codex-termorcharness-1795706214",
       "runtime": {
         "compactions": 0,
         "completion": null,
@@ -325,7 +325,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       },
       "safetyStops": null,
       "seconds": 13.9,
-      "taskId": "bug-codex-codeharness-1795706214",
+      "taskId": "bug-codex-termorcharness-1795706214",
       "title": "Corriger un bug jusqu'au vert",
       "tokens": 31318,
       "tracedFiles": 3,
@@ -344,7 +344,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relancés par codeharness",
+          "label": "tests verts, relancés par termorcharness",
           "passed": true
         },
         {
@@ -356,7 +356,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       ],
       "coldCostUsd": 0.046772,
       "costUsd": 0.046772,
-      "engine": "codex@codeharness",
+      "engine": "codex@termorcharness",
       "failedActions": 0,
       "firstRequestTokens": 9617,
       "inputTokens": 30966,
@@ -368,7 +368,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       "refusals": [],
       "resentTokens": 20166,
       "reusedTokens": 9600,
-      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/bug-codex-codeharness-1795706229",
+      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/bug-codex-termorcharness-1795706229",
       "runtime": {
         "compactions": 0,
         "completion": null,
@@ -382,7 +382,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       },
       "safetyStops": null,
       "seconds": 12.7,
-      "taskId": "bug-codex-codeharness-1795706229",
+      "taskId": "bug-codex-termorcharness-1795706229",
       "title": "Corriger un bug jusqu'au vert",
       "tokens": 31274,
       "tracedFiles": 3,
@@ -632,7 +632,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       ],
       "coldCostUsd": 0.057448,
       "costUsd": 0.057448,
-      "engine": "codex@codeharness",
+      "engine": "codex@termorcharness",
       "failedActions": 0,
       "firstRequestTokens": 9618,
       "inputTokens": 53891,
@@ -644,7 +644,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       "refusals": [],
       "resentTokens": 42303,
       "reusedTokens": 31360,
-      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/ventes-codex-codeharness-1795706346",
+      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/ventes-codex-termorcharness-1795706346",
       "runtime": {
         "compactions": 0,
         "completion": null,
@@ -658,7 +658,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       },
       "safetyStops": null,
       "seconds": 29.6,
-      "taskId": "ventes-codex-codeharness-1795706346",
+      "taskId": "ventes-codex-termorcharness-1795706346",
       "title": "Analyse de ventes sur deux tours",
       "tokens": 54816,
       "tracedFiles": 1,
@@ -701,7 +701,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       ],
       "coldCostUsd": 0.037678399999999994,
       "costUsd": 0.037678399999999994,
-      "engine": "codex@codeharness",
+      "engine": "codex@termorcharness",
       "failedActions": 0,
       "firstRequestTokens": 9618,
       "inputTokens": 52045,
@@ -713,7 +713,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       "refusals": [],
       "resentTokens": 40871,
       "reusedTokens": 40064,
-      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/ventes-codex-codeharness-1795706376",
+      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/ventes-codex-termorcharness-1795706376",
       "runtime": {
         "compactions": 0,
         "completion": null,
@@ -727,7 +727,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       },
       "safetyStops": null,
       "seconds": 28.6,
-      "taskId": "ventes-codex-codeharness-1795706376",
+      "taskId": "ventes-codex-termorcharness-1795706376",
       "title": "Analyse de ventes sur deux tours",
       "tokens": 53016,
       "tracedFiles": 1,
@@ -770,7 +770,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       ],
       "coldCostUsd": 0.0588132,
       "costUsd": 0.0588132,
-      "engine": "codex@codeharness",
+      "engine": "codex@termorcharness",
       "failedActions": 0,
       "firstRequestTokens": 9618,
       "inputTokens": 53729,
@@ -782,7 +782,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       "refusals": [],
       "resentTokens": 42147,
       "reusedTokens": 30592,
-      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/ventes-codex-codeharness-1795706405",
+      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/ventes-codex-termorcharness-1795706405",
       "runtime": {
         "compactions": 0,
         "completion": null,
@@ -796,7 +796,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       },
       "safetyStops": null,
       "seconds": 28.4,
-      "taskId": "ventes-codex-codeharness-1795706405",
+      "taskId": "ventes-codex-termorcharness-1795706405",
       "title": "Analyse de ventes sur deux tours",
       "tokens": 54677,
       "tracedFiles": 1,
@@ -1070,7 +1070,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       ],
       "coldCostUsd": 0.041164,
       "costUsd": 0.0258424,
-      "engine": "codex@codeharness",
+      "engine": "codex@termorcharness",
       "failedActions": 0,
       "firstRequestTokens": 9628,
       "inputTokens": 32115,
@@ -1082,7 +1082,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       "refusals": [],
       "resentTokens": 20029,
       "reusedTokens": 19840,
-      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/inventory-codex-codeharness-1795706536",
+      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/inventory-codex-termorcharness-1795706536",
       "runtime": {
         "compactions": 0,
         "completion": null,
@@ -1096,7 +1096,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       },
       "safetyStops": null,
       "seconds": 37.1,
-      "taskId": "inventory-codex-codeharness-1795706536",
+      "taskId": "inventory-codex-termorcharness-1795706536",
       "title": "Inventory: atomic batches and exact valuation",
       "tokens": 33578,
       "tracedFiles": 2,
@@ -1145,7 +1145,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       ],
       "coldCostUsd": 0.0403,
       "costUsd": 0.0403,
-      "engine": "codex@codeharness",
+      "engine": "codex@termorcharness",
       "failedActions": 0,
       "firstRequestTokens": 9628,
       "inputTokens": 31973,
@@ -1157,7 +1157,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       "refusals": [],
       "resentTokens": 19995,
       "reusedTokens": 19840,
-      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/inventory-codex-codeharness-1795706573",
+      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/inventory-codex-termorcharness-1795706573",
       "runtime": {
         "compactions": 0,
         "completion": null,
@@ -1171,7 +1171,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       },
       "safetyStops": null,
       "seconds": 35.5,
-      "taskId": "inventory-codex-codeharness-1795706573",
+      "taskId": "inventory-codex-termorcharness-1795706573",
       "title": "Inventory: atomic batches and exact valuation",
       "tokens": 33378,
       "tracedFiles": 2,
@@ -1220,7 +1220,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       ],
       "coldCostUsd": 0.04096,
       "costUsd": 0.04096,
-      "engine": "codex@codeharness",
+      "engine": "codex@termorcharness",
       "failedActions": 0,
       "firstRequestTokens": 9628,
       "inputTokens": 32043,
@@ -1232,7 +1232,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       "refusals": [],
       "resentTokens": 19995,
       "reusedTokens": 19840,
-      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/inventory-codex-codeharness-1795706609",
+      "runDir": "/tmp/codex-v5-2026-11-26/run/runs/inventory-codex-termorcharness-1795706609",
       "runtime": {
         "compactions": 0,
         "completion": null,
@@ -1246,7 +1246,7 @@ Moteurs : codex@natif, codex@codeharness · modèle Codex : gpt-6.2-sol · modè
       },
       "safetyStops": null,
       "seconds": 36.1,
-      "taskId": "inventory-codex-codeharness-1795706609",
+      "taskId": "inventory-codex-termorcharness-1795706609",
       "title": "Inventory: atomic batches and exact valuation",
       "tokens": 33500,
       "tracedFiles": 2,

@@ -9,7 +9,7 @@ export type ProviderSpec = {
   harnessFlags: string[]
   modelOption: string
   effortOption: string
-  /** Field of the bench record that says which effort codeharness was given (`claudeEffort`, `codexEffort`). */
+  /** Field of the bench record that says which effort termorcharness was given (`claudeEffort`, `codexEffort`). */
   effortField: string
   models: { id: string; efforts: string[] }[]
 }
@@ -47,7 +47,7 @@ export const jobKey = (job: Job) => `${job.config}|${job.tier}|${job.case}|${job
 export const MAX_ATTEMPTS = 2
 
 export function configs(matrix: Matrix): Config[] {
-  if (matrix.format !== 'codeharness-ladder-matrix/1') throw new Error(`Unknown matrix format ${matrix.format}`)
+  if (matrix.format !== 'termorcharness-ladder-matrix/1') throw new Error(`Unknown matrix format ${matrix.format}`)
   const out: Config[] = []
   for (const [provider, spec] of Object.entries(matrix.providers)) {
     for (const model of spec.models) {
@@ -191,10 +191,10 @@ export function judge(exit: number, auditExit: number, record: BenchRecord | nul
   return { outcome: run.passed ? 'passed' : 'failed' }
 }
 
-/** The highest usage percentage `codeharness status` prints for ChatGPT, or why it cannot be trusted. */
+/** The highest usage percentage `termorcharness status` prints for ChatGPT, or why it cannot be trusted. */
 export function codexQuota(statusText: string): { percent: number } | { problem: string } {
   const lines = statusText.split('\n').filter((l) => l.startsWith('Quotas'))
-  if (!lines.length) return { problem: 'no quota line in codeharness status (not logged in?)' }
+  if (!lines.length) return { problem: 'no quota line in termorcharness status (not logged in?)' }
   if (lines.some((l) => l.includes('bloqué'))) return { problem: 'included usage blocked by the service' }
   const percents = lines.flatMap((l) => [...l.matchAll(/(\d+) % sur/g)].map((m) => Number(m[1])))
   if (!percents.length) return { problem: `unreadable quota: ${lines.join(' / ')}` }

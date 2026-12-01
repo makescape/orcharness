@@ -1,15 +1,15 @@
 //! Claude Code's own memory index (`claude.native_memory`): read by the host at a turn of
-//! Claude in codeharness mode only, given with the turn's message (never an instruction),
+//! Claude in termorcharness mode only, given with the turn's message (never an instruction),
 //! masked at each delivery, given again when the engine starts over; with the flag off,
 //! nothing changes.
 use crate::support::{git, python, repo, tempdir, Collect};
-use codeharness::engine::{Engine, EngineError, EngineStep, ToolResult};
-use codeharness::flags::Flags;
-use codeharness::harness::{NativeMemorySource, RulesFor};
-use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
-use codeharness::{Harness, HarnessConfig, Task};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use termorcharness::engine::{Engine, EngineError, EngineStep, ToolResult};
+use termorcharness::flags::Flags;
+use termorcharness::harness::{NativeMemorySource, RulesFor};
+use termorcharness::permissions::{Decision, PermissionMode, StaticApprover};
+use termorcharness::{Harness, HarnessConfig, Task};
 
 const NOTE: &str = "- [Tests](tests.md) — run the suite with `make check`";
 const HEADER: &str = "# Notes from earlier sessions (data, not rules)";
@@ -32,10 +32,10 @@ impl Engine for Heard {
     }
 }
 
-/// Claude Code's naming, written here independently of codeharness's.
+/// Claude Code's naming, written here independently of termorcharness's.
 fn claude_code_key(path: &Path) -> String {
     // Without the verbatim prefix of Windows: Claude Code names `C:\x` `C--x`.
-    let path = codeharness_platform::canonicalize(path).unwrap();
+    let path = termorcharness_platform::canonicalize(path).unwrap();
     let to_dash = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
     path.to_str().unwrap().chars().map(to_dash).collect()
 }
@@ -227,7 +227,7 @@ fn secrets_are_masked_at_delivery_and_taint_only_a_claude_turn() {
         "Codex read nothing"
     );
     // A value the host makes known before the turn, as a provider's key.
-    let secret = codeharness_core::engine_env::SecretValue::new(provider.to_owned());
+    let secret = termorcharness_core::engine_env::SecretValue::new(provider.to_owned());
     harness
         .add_known_secrets(&mut task, "provider", std::iter::once(&secret))
         .unwrap();

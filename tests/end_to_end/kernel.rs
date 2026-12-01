@@ -1,14 +1,14 @@
 use crate::support::{cell, harness, python, repo, task_tools, tempdir, write_tool, Collect};
-use codeharness::engine::ScriptedEngine;
-use codeharness::kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
-use codeharness::permissions::{Decision, StaticApprover};
-use codeharness::protocol::Stream;
-use codeharness::{kernel, Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
+use termorcharness::engine::ScriptedEngine;
+use termorcharness::kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::protocol::Stream;
+use termorcharness::{kernel, Harness, HarnessConfig};
 
 #[derive(Default)]
 struct Recorder {
@@ -52,7 +52,7 @@ pub(crate) struct Sandbox {
 
 pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
     let dir = tempdir();
-    let base = codeharness_platform::canonicalize(dir.path()).unwrap();
+    let base = termorcharness_platform::canonicalize(dir.path()).unwrap();
     let worktree = base.join("wt");
     let home = base.join("home");
     std::fs::create_dir_all(&worktree).unwrap();
@@ -122,7 +122,7 @@ fn kernel_keeps_python_state_and_reports_errors_and_output() {
         "{trace}"
     );
     assert!(
-        !trace.contains("codeharness_kernel.py"),
+        !trace.contains("termorcharness_kernel.py"),
         "kernel frames are hidden: {trace}"
     );
 
@@ -156,7 +156,7 @@ def attempt(name, action):
     except Exception as e:
         results[name] = type(e).__name__
 attempt("worktree", lambda: open("out.txt", "w").write("x"))
-attempt("tmp", lambda: open("/tmp/codeharness-leak-{pid}", "w").write("x"))
+attempt("tmp", lambda: open("/tmp/termorcharness-leak-{pid}", "w").write("x"))
 attempt("home", lambda: open({secret:?}).read())
 attempt("net", lambda: socket.create_connection(("1.1.1.1", 443), timeout=2))
 attempt("environ", lambda: (_ for _ in ()).throw(KeyError()) if "CARGO" in "".join(os.environ) else None)
@@ -288,7 +288,7 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
         ..Default::default()
     };
     let ok = kernel
-        .exec("codeharness.write_file('a.txt', 'hi')", &mut allowed)
+        .exec("termorcharness.write_file('a.txt', 'hi')", &mut allowed)
         .unwrap();
     assert_eq!(ok.value.as_deref(), Some("{'bytes': 2}"));
     assert_eq!(
@@ -309,14 +309,14 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
         .exec(
             "import os\n\
              root = os.getcwd()\n\
-             codeharness.write_file(os.path.join(root, 'src', 'abs.txt'), 'x')\n\
-             codeharness.write_file('./b/../c.txt', 'x')\n\
+             termorcharness.write_file(os.path.join(root, 'src', 'abs.txt'), 'x')\n\
+             termorcharness.write_file('./b/../c.txt', 'x')\n\
              os.makedirs('ailleurs', exist_ok=True)\n\
              os.chdir('ailleurs')\n\
-             codeharness.write_file('/etc/hosts', 'x')\n\
+             termorcharness.write_file('/etc/hosts', 'x')\n\
              os.chdir(root)\n\
-             codeharness.grep('x', path=root)\n\
-             codeharness.grep('x', path=os.path.join(root, 'src'))",
+             termorcharness.grep('x', path=root)\n\
+             termorcharness.grep('x', path=os.path.join(root, 'src'))",
             &mut paths,
         )
         .unwrap();
@@ -343,7 +343,7 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
     };
     let denied = kernel
         .exec(
-            "try:\n    codeharness.write_file('.env', 'x')\nexcept HostError as e:\n    r = str(e)\nr",
+            "try:\n    termorcharness.write_file('.env', 'x')\nexcept HostError as e:\n    r = str(e)\nr",
             &mut refused,
         )
         .unwrap();
@@ -362,8 +362,8 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
         .exec(
             "from pathlib import Path\n\
              for p in ['crlf.php', 'lf.php', 'mixed.php', 'new.php']:\n\
-             \x20   codeharness.write_file(p, 'x\\ny\\n')\n\
-             codeharness.write_file('crlf.php', Path('crlf.php').read_text())",
+             \x20   termorcharness.write_file(p, 'x\\ny\\n')\n\
+             termorcharness.write_file('crlf.php', Path('crlf.php').read_text())",
             &mut written,
         )
         .unwrap();
@@ -436,7 +436,7 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
         return;
     }
     let dir = tempdir();
-    // Another app's temporary file, next to codeharness's own data in $TMPDIR.
+    // Another app's temporary file, next to termorcharness's own data in $TMPDIR.
     let foreign = tempfile::tempdir().unwrap();
     std::fs::write(foreign.path().join("clipboard.png"), b"private").unwrap();
     let repo = repo(dir.path());
@@ -449,7 +449,7 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
     let code = format!(
         "import os, subprocess\nout = {{}}\nfor name, path in [('tmpdir', {foreign:?}), ('home', {home:?}), ('stat', {foreign:?} + '/clipboard.png')]:\n    try:\n        os.stat(path) if name == 'stat' else os.listdir(path)\n        out[name] = 'lu'\n    except OSError as e:\n        out[name] = type(e).__name__\nout['git'] = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\nsorted(out.items())",
         foreign = foreign.path().to_string_lossy(),
-        home = codeharness_platform::home_dir().unwrap().to_string_lossy(),
+        home = termorcharness_platform::home_dir().unwrap().to_string_lossy(),
     );
     harness
         .run_turn(
@@ -624,7 +624,7 @@ fn killing_the_harness_kills_what_the_cells_started() {
                 p = subprocess.Popen([sys.executable, '-c', beat])\n\
                 print('CHILD', p.pid, flush=True)\n\
                 time.sleep(120)";
-    let mut harness = Command::new(env!("CARGO_BIN_EXE_codeharness"))
+    let mut harness = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
         .args(["demo", repo.to_str().unwrap(), cell, "--yes", "--data"])
         .arg(dir.path().join("data"))
         .env("NO_COLOR", "1")
@@ -728,7 +728,7 @@ fn running_the_tests_leaves_no_bytecode_in_the_worktree() {
 /// A cell's output past what the model reads is kept whole by the kernel, in its
 /// scratch directory: the result names the file and a later cell reads it back.
 // The kernel keeps a cut output only where it can open its folder safely (`dir_fd`):
-// Windows says `unsupported` instead (`KeptStatus`, codeharness-protocol).
+// Windows says `unsupported` instead (`KeptStatus`, termorcharness-protocol).
 #[cfg(not(windows))]
 #[test]
 fn a_cut_output_is_kept_whole_for_a_later_cell() {
@@ -811,7 +811,7 @@ fn restored_variables_never_replace_the_kernels_own_names() {
     let mut sb = sandbox(python, Duration::from_secs(10));
     sb.config.helpers = vec!["rlm_variables".into()];
     let mut kernel = KernelSupervisor::new(sb.config.clone());
-    let sent = json!({"codeharness": 1, "HostError": 2, "_x": 3, "None": 4, "kept": [5]});
+    let sent = json!({"termorcharness": 1, "HostError": 2, "_x": 3, "None": 4, "kept": [5]});
     let start = kernel
         .ensure_started_with(|| sent.as_object().unwrap().clone())
         .unwrap()
@@ -823,7 +823,7 @@ fn restored_variables_never_replace_the_kernels_own_names() {
     let mut out = Recorder::default();
     let result = kernel
         .exec(
-            "type(codeharness).__name__, HostError.__name__, '_x' in globals(), \
+            "type(termorcharness).__name__, HostError.__name__, '_x' in globals(), \
              globals().get('None'), kept",
             &mut out,
         )

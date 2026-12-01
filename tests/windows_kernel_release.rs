@@ -1,10 +1,10 @@
 //! A closed kernel leaves no AppContainer profile. Alone in its test binary:
 //! it watches a directory that every other kernel of the machine writes to.
 #![cfg(windows)]
-use codeharness::kernel::{self, KernelConfig, KernelSupervisor};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
+use termorcharness::kernel::{self, KernelConfig, KernelSupervisor};
 
 fn profiles() -> HashSet<PathBuf> {
     let packages = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Packages");
@@ -14,7 +14,7 @@ fn profiles() -> HashSet<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("codeharness.kernel."))
+                .is_some_and(|name| name.to_string_lossy().starts_with("termorcharness.kernel."))
         })
         .collect()
 }
@@ -25,7 +25,7 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
         eprintln!("ignoré : aucun Python 3 trouvé");
         return;
     };
-    use codeharness::sandbox::testing;
+    use termorcharness::sandbox::testing;
     let data = tempfile::Builder::new()
         .prefix(&testing::sandbox_test_prefix())
         .tempdir_in(testing::sandbox_temp_root())

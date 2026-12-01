@@ -1,6 +1,6 @@
 # Security model
 
-Codeharness runs code that a model writes. This page says what it protects, what it does not, and where each guarantee
+Termorcharness runs code that a model writes. This page says what it protects, what it does not, and where each guarantee
 is described in detail. When a detail page and this page disagree, the detail page and the code win.
 
 ## Trust boundaries
@@ -12,7 +12,7 @@ is described in detail. When a detail page and this page disagree, the detail pa
 | The engine (Codex, Claude Code, ACP agents) | No | Its own sandbox profile, on by default ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox)). |
 | Repository content: rules, skills, MCP servers, agents | Rules (`AGENTS.md`) are read regardless; the rest only after the user trusts the project | Declarations are fingerprinted; a changed one is dropped until trusted again ([project trust](docs/agents/project-trust.md)). |
 | MCP servers | No | Under a confining backend, a stdio server runs sandboxed, without network unless declared, and cannot read the worktree; on an SSH machine under `host` it runs unconfined. `mcp.call` has a card in Ask and Auto, none in Full access ([MCP servers](docs/agents/mcp-servers.md)). |
-| Web content | No | `codeharness.fetch` connects only to addresses it has checked as public; search results are only checked to be HTTP(S) URLs with a host and may name any address, private ones included. Returned text and URLs are untrusted ([web access](docs/agents/web-access.md), `crates/codeharness-core/src/harness/web.rs`). |
+| Web content | No | `termorcharness.fetch` connects only to addresses it has checked as public; search results are only checked to be HTTP(S) URLs with a host and may name any address, private ones included. Returned text and URLs are untrusted ([web access](docs/agents/web-access.md), `crates/termorcharness-core/src/harness/web.rs`). |
 
 ## What the kernel sandbox prevents
 
@@ -23,7 +23,7 @@ modes](docs/agents/permission-modes.md)):
 - **Ask** (default for the harness and CLI) and **Auto**: sandboxed kernel with no network, the user's home and chosen
   temporary roots denied except the task paths (see the platform list below), the worktree writable. Policy-protected
   paths (`.env`, `.github`, `Cargo.lock`, `bun.lock`) are read-only in the kernel profile, with the platform
-  differences below; `codeharness.write_file` writes them through the host, after its card. Auto only waives the
+  differences below; `termorcharness.write_file` writes them through the host, after its card. Auto only waives the
   routine `run_code` card; protected paths, `mcp.call` and web HostCalls keep theirs.
 - **Full access**: the kernel runs outside the sandbox (see below).
 
@@ -35,8 +35,8 @@ Per platform, for the kernel:
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
   `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own
   exceptions. Data elsewhere that the user can read (for example under `/opt/homebrew` or `/usr/local`) stays
-  readable. No network (`crates/codeharness-sandbox/src/seatbelt.rs`, `default_denied_roots` in
-  `crates/codeharness-sandbox/src/lib.rs`). Through libproc and the process sysctls, processes outside the kernel's
+  readable. No network (`crates/termorcharness-sandbox/src/seatbelt.rs`, `default_denied_roots` in
+  `crates/termorcharness-sandbox/src/lib.rs`). Through libproc and the process sysctls, processes outside the kernel's
   sandbox can be neither listed nor inspected (command line, process record, path); the sysctls are a deny-list, which
   covers only what it names, `getpgid` and `getsid` still tell that a pid exists and its group and session ids, and
   the engine profile does not have this rule. `multiprocessing` primitives built on POSIX named semaphores (`Lock`, `Pool`,
@@ -98,7 +98,7 @@ Under `engine.sandbox` the engine can write its account folder, read worktrees a
 HTTPS and DNS, and use the keychain on macOS. Its profile denies the same roots as the kernel's, minus readable
 exceptions for its program, what its package manager installed beside it and its account paths; outside those roots,
 what the user can read stays readable to it, with the same platform nuances as above (`EngineSandbox::profile` in
-`crates/codeharness-sandbox/src/lib.rs`). Full access does not take the engine out of its sandbox; turning
+`crates/termorcharness-sandbox/src/lib.rs`). Full access does not take the engine out of its sandbox; turning
 `engine.sandbox` off or the `host` backend does. Platform differences: on Windows the engine can reach every outbound
 port; on Linux UDP stays open to it; on macOS it can list the user's processes and read their command lines, which the
 kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox),
@@ -108,9 +108,9 @@ kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-e
 
 - **Full access**: no cards, and the kernel runs with the user's PATH and HOME, network on, and every file the user
   can reach. Taint is still journaled, but tainted exits are sent without a card ([taint](docs/agents/taint.md)).
-- **`host` backend on an SSH machine**: `codeharness-server` uses Landlock when the machine has it, unless its daemon
-  environment sets `CODEHARNESS_SANDBOX=host`; otherwise, or when so forced, it runs `host` (`settle_server_backend`
-  in `crates/codeharness-sandbox/src/backend.rs`), where children run with the account's rights, the engine is not
+- **`host` backend on an SSH machine**: `termorcharness-server` uses Landlock when the machine has it, unless its daemon
+  environment sets `TERMORCHARNESS_SANDBOX=host`; otherwise, or when so forced, it runs `host` (`settle_server_backend`
+  in `crates/termorcharness-sandbox/src/backend.rs`), where children run with the account's rights, the engine is not
   sandboxed and stdio MCP servers run unconfined. Plan and `delegate` are refused there; the reason is logged and
   shown ([remote hosts](docs/agents/remote-hosts.md)). SSH login is the only authentication to the remote daemon.
 - **`engine.sandbox` off**: a user flag; the engine then runs unconfined while the kernel keeps its profile.
@@ -132,13 +132,13 @@ rights. Two recent cases:
 ## Secrets
 
 - **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and
-  TMPDIR (`crates/codeharness-kernel/src/spawn.rs`). In Full access it inherits the user's environment minus engine
+  TMPDIR (`crates/termorcharness-kernel/src/spawn.rs`). In Full access it inherits the user's environment minus engine
   variables (`ANTHROPIC*`, `CLAUDE*`, `CODEX*`, `OPENAI*`…, `is_engine_variable`). Where the container or the host is
   the sandbox (`host` on an SSH machine, the bench container), the kernel inherits the daemon's environment minus the
   same variables, in every mode (until 29/11/2026, Ask and Auto kept them there). Engines get a filtered environment
   (`engine_env`: code-loading variables such as `NODE_OPTIONS --require`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` are
   withheld). A stdio MCP server keeps only PATH, locale and its declared `env`, plus its own HOME and TMPDIR
-  (`crates/codeharness-core/src/mcp.rs`).
+  (`crates/termorcharness-core/src/mcp.rs`).
 - **Masking**: known token formats are redacted. Values discovered in secret files of the task folder (`.env`,
   `.npmrc`, `*.pem`…) and judged eligible are masked in several encodings, on the covered paths (cell output, HostCall
   parameters and results, sub-agent and worker reports, the journal and cards) ([known
@@ -147,7 +147,7 @@ rights. Two recent cases:
   ordinary-looking values (under 8 characters, numbers, paths, `localhost`…) are excluded on purpose. A value printed
   before its file is discovered, or written by the model itself, can reach the journal in clear. Results of OpenCode's
   native tools go to the model as the engine sends them, unmasked; only the journal's copy is masked, and the task is
-  tainted instead ([taint](docs/agents/taint.md), `crates/codeharness-core/src/harness/turn/native.rs`).
+  tainted instead ([taint](docs/agents/taint.md), `crates/termorcharness-core/src/harness/turn/native.rs`).
 - **Taint**: a task that may have seen a secret, as far as the harness observes it, is tainted for its whole life. In
   Ask and Auto, each recognized exit (`mcp.call`, `secret.call`, web HostCalls, native exits) then needs its own
   non-groupable card. Exceptions: Full access lifts these cards; `delegate` is not an exit, so a sub-agent from

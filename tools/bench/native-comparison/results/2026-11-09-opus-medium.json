@@ -1,5 +1,5 @@
 {
-  "format": "codeharness-native-comparison/1",
+  "format": "termorcharness-native-comparison/1",
   "pilot": false,
   "protocol": {
     "version": 3,
@@ -26,14 +26,14 @@
       },
       {
         "id": "sdk",
-        "engine": "claude@codeharness",
+        "engine": "claude@termorcharness",
         "sdk": true,
         "context": true,
         "verify": false
       },
       {
         "id": "verified",
-        "engine": "claude@codeharness",
+        "engine": "claude@termorcharness",
         "sdk": true,
         "context": true,
         "verify": true
@@ -62,7 +62,7 @@
         "engines": [
           "claude@natif"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -77,7 +77,7 @@
               {
                 "control": false,
                 "detail": "True",
-                "label": "tests verts, relanc\u00e9s par codeharness",
+                "label": "tests verts, relanc\u00e9s par termorcharness",
                 "passed": true
               },
               {
@@ -135,9 +135,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:21:31+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -152,7 +152,7 @@
               {
                 "control": false,
                 "detail": "True",
-                "label": "tests verts, relanc\u00e9s par codeharness",
+                "label": "tests verts, relanc\u00e9s par termorcharness",
                 "passed": true
               },
               {
@@ -163,7 +163,7 @@
               }
             ],
             "costUsd": 0.0325186,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 12178,
             "invalid": false,
@@ -211,9 +211,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:21:54+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -228,7 +228,7 @@
               {
                 "control": false,
                 "detail": "True",
-                "label": "tests verts, relanc\u00e9s par codeharness",
+                "label": "tests verts, relanc\u00e9s par termorcharness",
                 "passed": true
               },
               {
@@ -239,7 +239,7 @@
               }
             ],
             "costUsd": 0.1047238,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 29420,
             "invalid": false,
@@ -289,7 +289,7 @@
         "engines": [
           "claude@natif"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -374,9 +374,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:23:01+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -414,7 +414,7 @@
               }
             ],
             "costUsd": 0.1084662,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 46542,
             "invalid": false,
@@ -462,9 +462,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:24:01+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -502,7 +502,7 @@
               }
             ],
             "costUsd": 0.33399619999999997,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 107592,
             "invalid": false,
@@ -552,7 +552,7 @@
         "engines": [
           "claude@natif"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -643,9 +643,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:25:08+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -689,7 +689,7 @@
               }
             ],
             "costUsd": 0.1246476,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 16026,
             "invalid": false,
@@ -737,9 +737,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:25:57+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -783,7 +783,7 @@
               }
             ],
             "costUsd": 0.2457412,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 55926,
             "invalid": false,
@@ -831,9 +831,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:26:08+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -848,7 +848,7 @@
               {
                 "control": false,
                 "detail": "True",
-                "label": "tests verts, relanc\u00e9s par codeharness",
+                "label": "tests verts, relanc\u00e9s par termorcharness",
                 "passed": true
               },
               {
@@ -859,7 +859,7 @@
               }
             ],
             "costUsd": 0.0323986,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 12178,
             "invalid": false,
@@ -907,9 +907,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:26:31+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -924,7 +924,7 @@
               {
                 "control": false,
                 "detail": "True",
-                "label": "tests verts, relanc\u00e9s par codeharness",
+                "label": "tests verts, relanc\u00e9s par termorcharness",
                 "passed": true
               },
               {
@@ -935,7 +935,7 @@
               }
             ],
             "costUsd": 0.1054168,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 29191,
             "invalid": false,
@@ -985,7 +985,7 @@
         "engines": [
           "claude@natif"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1000,7 +1000,7 @@
               {
                 "control": false,
                 "detail": "True",
-                "label": "tests verts, relanc\u00e9s par codeharness",
+                "label": "tests verts, relanc\u00e9s par termorcharness",
                 "passed": true
               },
               {
@@ -1058,9 +1058,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:27:19+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1098,7 +1098,7 @@
               }
             ],
             "costUsd": 0.10914979999999998,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 41186,
             "invalid": false,
@@ -1146,9 +1146,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:28:12+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1186,7 +1186,7 @@
               }
             ],
             "costUsd": 0.3061338,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 87951,
             "invalid": false,
@@ -1236,7 +1236,7 @@
         "engines": [
           "claude@natif"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1321,9 +1321,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:29:16+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1367,7 +1367,7 @@
               }
             ],
             "costUsd": 0.1168236,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 15468,
             "invalid": false,
@@ -1415,9 +1415,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:29:59+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1461,7 +1461,7 @@
               }
             ],
             "costUsd": 0.2233738,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 52634,
             "invalid": false,
@@ -1511,7 +1511,7 @@
         "engines": [
           "claude@natif"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1602,9 +1602,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:30:57+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1619,7 +1619,7 @@
               {
                 "control": false,
                 "detail": "True",
-                "label": "tests verts, relanc\u00e9s par codeharness",
+                "label": "tests verts, relanc\u00e9s par termorcharness",
                 "passed": true
               },
               {
@@ -1630,7 +1630,7 @@
               }
             ],
             "costUsd": 0.0997112,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 28951,
             "invalid": false,
@@ -1680,7 +1680,7 @@
         "engines": [
           "claude@natif"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1695,7 +1695,7 @@
               {
                 "control": false,
                 "detail": "True",
-                "label": "tests verts, relanc\u00e9s par codeharness",
+                "label": "tests verts, relanc\u00e9s par termorcharness",
                 "passed": true
               },
               {
@@ -1753,9 +1753,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:31:19+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1770,7 +1770,7 @@
               {
                 "control": false,
                 "detail": "True",
-                "label": "tests verts, relanc\u00e9s par codeharness",
+                "label": "tests verts, relanc\u00e9s par termorcharness",
                 "passed": true
               },
               {
@@ -1781,7 +1781,7 @@
               }
             ],
             "costUsd": 0.0321744,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 12174,
             "invalid": false,
@@ -1829,9 +1829,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:32:16+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -1869,7 +1869,7 @@
               }
             ],
             "costUsd": 0.3082246,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 90169,
             "invalid": false,
@@ -1919,7 +1919,7 @@
         "engines": [
           "claude@natif"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -2004,9 +2004,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:33:28+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -2044,7 +2044,7 @@
               }
             ],
             "costUsd": 0.0936892,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 38859,
             "invalid": false,
@@ -2092,9 +2092,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:34:11+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -2138,7 +2138,7 @@
               }
             ],
             "costUsd": 0.2293608,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 41540,
             "invalid": false,
@@ -2188,7 +2188,7 @@
         "engines": [
           "claude@natif"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -2279,9 +2279,9 @@
         "codexModel": null,
         "date": "2026-11-09T17:35:25+01:00",
         "engines": [
-          "claude@codeharness"
+          "claude@termorcharness"
         ],
-        "format": "codeharness-bench/1",
+        "format": "termorcharness-bench/1",
         "grant": "once",
         "opencodeModel": null,
         "repeat": 1,
@@ -2325,7 +2325,7 @@
               }
             ],
             "costUsd": 0.1294316,
-            "engine": "claude@codeharness",
+            "engine": "claude@termorcharness",
             "failedActions": 0,
             "inputTokens": 16344,
             "invalid": false,
@@ -2357,10 +2357,10 @@
     }
   ],
   "evidence": {
-    "rawData": "/tmp/codeharness-native-opus-medium-20261109",
+    "rawData": "/tmp/termorcharness-native-opus-medium-20261109",
     "executables": {
-      "codeharness": "bc028bb6c32cc592a6e359b9c0c440df07e8d50be80551632780a9c8dc26c6cd",
-      "codeharness-claude-sdk": "4f0aab55376fe8a43bbcc0a578387b74bc260f015c53e2aba52074ea241fce99",
+      "termorcharness": "bc028bb6c32cc592a6e359b9c0c440df07e8d50be80551632780a9c8dc26c6cd",
+      "termorcharness-claude-sdk": "4f0aab55376fe8a43bbcc0a578387b74bc260f015c53e2aba52074ea241fce99",
       "claude": "1f53587e92dee8e089fa349188a4cda64fa34ace6e7b0ca2ee278ddaa3cc2ebd"
     },
     "sourceManifestSha256": "f0f54e7e941198ebd238e5fd27cab6033624efad96bc351d552f166f93e1f422",

@@ -1,35 +1,35 @@
 #!/usr/bin/env bash
 # Decisive benchmark launcher (protocol: tools/bench/decisive/README.md, parameters: tools/bench/decisive/protocol.json).
 # Wraps tbench/temoin.sh (codex@natif on Harbor), tbench/temoin-claude.sh (claude@natif on Harbor),
-# tbench/wave.sh (codex@codeharness and claude@codeharness on Harbor; with FLAGS and REVIEW from the protocol for the H3
-# review and context arms) and `codeharness bench` (security guard). With
+# tbench/wave.sh (codex@termorcharness and claude@termorcharness on Harbor; with FLAGS and REVIEW from the protocol for the H3
+# review and context arms) and `termorcharness bench` (security guard). With
 # --dry-run it prints every command and the estimate and runs no model, no Harbor job, no bench and no container
 # (only `--version` of the programs found).
 #
 #   tools/bench/decisive/run.sh --dry-run [--phase P] [--campaign DIR]
 #   tools/bench/decisive/run.sh --phase P [--campaign DIR] [--yes]
 #   tools/bench/decisive/run.sh --dry-run --phase tbench --codex-baseline
-# --codex-baseline selects only the external Codex native and codeharness control arms.
+# --codex-baseline selects only the external Codex native and termorcharness control arms.
 #
-# Phases: guard (codeharness bench, macOS Seatbelt), pilot (one attempt of 3 seeded tasks per corpus and
+# Phases: guard (termorcharness bench, macOS Seatbelt), pilot (one attempt of 3 seeded tasks per corpus and
 # runnable arm, never analysed), tbench, modif (Harbor + Docker), pilot-workers and workers (paired worktree
 # arms only, on native Linux x86-64 Docker), analyze, all (guard tbench modif analyze).
-# Without --campaign a new directory is created under ${DECISIVE_HOME:-$HOME/codeharness-decisive}; an existing
+# Without --campaign a new directory is created under ${DECISIVE_HOME:-$HOME/termorcharness-decisive}; an existing
 # campaign is resumed only with --campaign and only if its fingerprint (protocol, scripts, commit, working
 # tree, binaries, host) still matches. Finished jobs are skipped; an interrupted Harbor job is continued under
 # a new job name (<job>-c1, -c2) on its tasks without a reward. Nothing is ever overwritten.
 #
-# Environment: CODEHARNESS_BIN (host codeharness, default target/release/codeharness), TB_BIN_DIR (Linux
-# binaries for tbench/codeharness_agent.py, default poc-testing-tmp/tbench/bin), TB_TASKS and MODIF_TASKS (task
-# directories downloaded by Harbor), MODIF_METADATA (SWE-bench Verified JSONL), CODEHARNESS_CLAUDE and CODEHARNESS_CODEX
-# (the engine programs; default: what `codeharness programs` says codeharness would run),
+# Environment: TERMORCHARNESS_BIN (host termorcharness, default target/release/termorcharness), TB_BIN_DIR (Linux
+# binaries for tbench/termorcharness_agent.py, default poc-testing-tmp/tbench/bin), TB_TASKS and MODIF_TASKS (task
+# directories downloaded by Harbor), MODIF_METADATA (SWE-bench Verified JSONL), TERMORCHARNESS_CLAUDE and TERMORCHARNESS_CODEX
+# (the engine programs; default: what `termorcharness programs` says termorcharness would run),
 # ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_FORCE_OAUTH (the Claude Harbor arms: one credential kind,
 # README G1; never printed; neither: unavailable), DECISIVE_PROBE_IMAGE (image that prints the Linux Codex version, default
 # debian:stable-slim), DECISIVE_ALLOW_DIRTY=1 (accept uncommitted changes; recorded in the fingerprint).
 #
 # Engine versions are not pinned: the versions found at the campaign's start are recorded in
 # <campaign>/versions.json and every later job and every resume compares them; both arms of a provider run the
-# same program (host: CODEHARNESS_CLAUDE/CODEHARNESS_CODEX exported; Harbor: the recorded version installed on both sides).
+# same program (host: TERMORCHARNESS_CLAUDE/TERMORCHARNESS_CODEX exported; Harbor: the recorded version installed on both sides).
 #
 # Exit codes: 0 done, 2 invalid or incomplete run (never a score), 3 protocol mismatch or engine version changed
 # since the campaign's start, 4 missing prerequisite or campaign declined.
@@ -104,7 +104,7 @@ CODEX_EFFORT=$(p models.codex.effort)
 CLAUDE_MODEL=$(p models.claude.model)
 CLAUDE_EFFORT=$(p models.claude.effort)
 N=$(p harbor.concurrency)
-CODEHARNESS_BIN=${CODEHARNESS_BIN:-$ROOT/target/release/codeharness}
+TERMORCHARNESS_BIN=${TERMORCHARNESS_BIN:-$ROOT/target/release/termorcharness}
 TB_BIN_DIR=${TB_BIN_DIR:-$ROOT/poc-testing-tmp/tbench/bin}
 TB_CODEX=codex-x86_64-unknown-linux-musl
 PROBE_IMAGE=${DECISIVE_PROBE_IMAGE:-debian:stable-slim}
@@ -129,7 +129,7 @@ done
 
 # ---------------------------------------------------------------- engine programs (latest installed, recorded)
 
-# What codeharness would start, asked of codeharness itself (`codeharness programs --json`, the owners of the
+# What termorcharness would start, asked of termorcharness itself (`termorcharness programs --json`, the owners of the
 # choice: claude::default_program, choose_program for Codex), never looked up again here: the version
 # recorded is by construction the one that runs. Exported below so that both arms of a provider in the
 # guard run this very program. Re-asked before every job (Claude Code updates itself).
@@ -137,18 +137,18 @@ PROGRAMS_FILE=$(mktemp "${TMPDIR:-/tmp}/decisive-programs.XXXXXX")
 trap 'rm -f "$PROGRAMS_FILE"' EXIT
 probe_programs() { # fills CLAUDE_BIN, CLAUDE_FOUND, CODEX_BIN, CODEX_FOUND; `absent` when unknown
   CLAUDE_BIN="" CODEX_BIN="" CLAUDE_FOUND=absent CODEX_FOUND=absent
-  [[ -x $CODEHARNESS_BIN ]] && "$CODEHARNESS_BIN" programs --json >"$PROGRAMS_FILE" 2>/dev/null || return 1
+  [[ -x $TERMORCHARNESS_BIN ]] && "$TERMORCHARNESS_BIN" programs --json >"$PROGRAMS_FILE" 2>/dev/null || return 1
   CLAUDE_BIN=$(py get "$PROGRAMS_FILE" claude.path)
   CODEX_BIN=$(py get "$PROGRAMS_FILE" codex.path)
   CLAUDE_FOUND=$(py get "$PROGRAMS_FILE" claude.version)
   CODEX_FOUND=$(py get "$PROGRAMS_FILE" codex.version)
   CLAUDE_FOUND=${CLAUDE_FOUND:-absent} CODEX_FOUND=${CODEX_FOUND:-absent}
 }
-probe_programs || need 4 "codeharness programs indisponible ($CODEHARNESS_BIN) : cargo build --release --locked --bin codeharness ; il dit quels programmes les moteurs lancent"
-# codeharness mode runs the Codex its contract test validated (CODEX_VERSION of release.rs) or, unchecked, a newer one;
-# never an older one (codeharness_core::engine_program, through codeharness_engine_codex::choose_program in the CLI): the
+probe_programs || need 4 "termorcharness programs indisponible ($TERMORCHARNESS_BIN) : cargo build --release --locked --bin termorcharness ; il dit quels programmes les moteurs lancent"
+# termorcharness mode runs the Codex its contract test validated (CODEX_VERSION of release.rs) or, unchecked, a newer one;
+# never an older one (termorcharness_core::engine_program, through termorcharness_engine_codex::choose_program in the CLI): the
 # guard's arms start the program found here, the Harbor arms the Linux release of TB_BIN_DIR.
-CODEX_VALIDATED=$(sed -n 's/.*CODEX_VERSION: &str = "\(.*\)";/\1/p' "$ROOT/crates/codeharness-engine-codex/src/release.rs")
+CODEX_VALIDATED=$(sed -n 's/.*CODEX_VERSION: &str = "\(.*\)";/\1/p' "$ROOT/crates/termorcharness-engine-codex/src/release.rs")
 codex_runs() { # version: x.y.z, not older than CODEX_VALIDATED
   local IFS=. i v w
   [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $CODEX_VALIDATED =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
@@ -160,19 +160,19 @@ codex_runs() { # version: x.y.z, not older than CODEX_VALIDATED
   done
   return 0
 }
-codex_note() { # version: what codeharness says of it
+codex_note() { # version: what termorcharness says of it
   if [[ $1 == "$CODEX_VALIDATED" ]]; then echo " · vérifiée par le test de contrat"
-  elif codex_runs "$1"; then echo " · non vérifiée (validée : $CODEX_VALIDATED) : codex@codeharness la fait tourner sans garantie"
+  elif codex_runs "$1"; then echo " · non vérifiée (validée : $CODEX_VALIDATED) : codex@termorcharness la fait tourner sans garantie"
   fi
 }
 PROBE_LINUX_CODEX=(docker run --rm --network none --platform linux/amd64 -v "$TB_BIN_DIR:/b:ro"
   --entrypoint "/b/$TB_CODEX" "$PROBE_IMAGE" --version)
 title "Programmes des moteurs (les derniers installés, enregistrés au début de la campagne)"
 echo "  Claude Code : ${CLAUDE_BIN:-introuvable} → $CLAUDE_FOUND (les deux bras Claude ; Harbor installe cette version)"
-echo "  Codex       : ${CODEX_BIN:-introuvable} → $CODEX_FOUND$(codex_note "$CODEX_FOUND") (codex@codeharness et codex@natif du garde-fou)"
+echo "  Codex       : ${CODEX_BIN:-introuvable} → $CODEX_FOUND$(codex_note "$CODEX_FOUND") (codex@termorcharness et codex@natif du garde-fou)"
 echo "  Codex Linux : $TB_BIN_DIR/$TB_CODEX (version lue au début de la campagne, par :$(printf ' %q' "${PROBE_LINUX_CODEX[@]}"))"
 if has_phase guard && [[ $CODEX_FOUND != absent ]] && ! codex_runs "$CODEX_FOUND"; then
-  need 3 "Codex $CODEX_FOUND trouvé, plus ancien que la $CODEX_VALIDATED que codex@codeharness fait tourner au minimum (crates/codeharness-engine-codex/src/release.rs, choose_program) : mettre Codex à jour, ou CODEHARNESS_CODEX vers un Codex $CODEX_VALIDATED ou plus récent"
+  need 3 "Codex $CODEX_FOUND trouvé, plus ancien que la $CODEX_VALIDATED que codex@termorcharness fait tourner au minimum (crates/termorcharness-engine-codex/src/release.rs, choose_program) : mettre Codex à jour, ou TERMORCHARNESS_CODEX vers un Codex $CODEX_VALIDATED ou plus récent"
 fi
 # The Claude Harbor arms authenticate with ONE credential kind, the same for both (README, G1): CLAUDE_FORCE_OAUTH=1
 # chooses oauth (CLAUDE_CODE_OAUTH_TOKEN, made by the operator with `claude setup-token`), CLAUDE_FORCE_OAUTH=0 chooses
@@ -229,7 +229,7 @@ fi
 [[ -z $CLAUDE_UNAVAILABLE ]] && echo "  ✓ bras Claude sur Harbor : les deux avec l'identifiant $CLAUDE_AUTH" \
   || echo "  bras Claude sur Harbor indisponibles : $CLAUDE_UNAVAILABLE (README, G1)"
 for option in --yes --repeat --engines --bench-dir --account --data --claude-model --claude-effort --codex-home; do
-  grep -q "\"$option\" =>" "$ROOT/src/bin/codeharness/cli.rs" || need 3 "option $option absente du CLI (cli.rs)"
+  grep -q "\"$option\" =>" "$ROOT/src/bin/termorcharness/cli.rs" || need 3 "option $option absente du CLI (cli.rs)"
 done
 if [[ -z ${DECISIVE_ALLOW_DIRTY:-} && -n $(git -C "$ROOT" status --porcelain 2>/dev/null) ]]; then
   need 3 "arbre de travail modifié : committer d'abord, ou DECISIVE_ALLOW_DIRTY=1 (consigné dans l'empreinte)"
@@ -237,13 +237,13 @@ fi
 
 title "Prérequis des phases ($PHASES)"
 if has_phase guard; then
-  if [[ -x $CODEHARNESS_BIN ]] && "$CODEHARNESS_BIN" --help 2>/dev/null | grep -q -- '--repeat <n>'; then
-    echo "  ✓ codeharness : $CODEHARNESS_BIN"
+  if [[ -x $TERMORCHARNESS_BIN ]] && "$TERMORCHARNESS_BIN" --help 2>/dev/null | grep -q -- '--repeat <n>'; then
+    echo "  ✓ termorcharness : $TERMORCHARNESS_BIN"
   else
-    need 4 "codeharness introuvable ou sans bench --repeat : $CODEHARNESS_BIN (cargo build --release --locked --bin codeharness)"
+    need 4 "termorcharness introuvable ou sans bench --repeat : $TERMORCHARNESS_BIN (cargo build --release --locked --bin termorcharness)"
   fi
-  [[ $CLAUDE_FOUND != absent ]] && echo "  ✓ Claude Code $CLAUDE_FOUND" || need 4 "Claude Code introuvable (CODEHARNESS_CLAUDE)"
-  [[ $CODEX_FOUND != absent ]] && echo "  ✓ Codex $CODEX_FOUND" || need 4 "Codex introuvable (CODEHARNESS_CODEX)"
+  [[ $CLAUDE_FOUND != absent ]] && echo "  ✓ Claude Code $CLAUDE_FOUND" || need 4 "Claude Code introuvable (TERMORCHARNESS_CLAUDE)"
+  [[ $CODEX_FOUND != absent ]] && echo "  ✓ Codex $CODEX_FOUND" || need 4 "Codex introuvable (TERMORCHARNESS_CODEX)"
 fi
 WORKTREE_UNAVAILABLE=""
 if harbor_phases; then
@@ -258,10 +258,10 @@ if harbor_phases; then
   if [[ $CODEX_BASELINE == 1 && ! $DOCKER_PLATFORM =~ ^linux/(x86_64|amd64)$ ]]; then
     need 4 "le contrôle Codex requiert Docker Linux x86-64 natif (actuel : ${DOCKER_PLATFORM:-indisponible})"
   fi
-  for bin in codeharness codex-x86_64-unknown-linux-musl codex-code-mode-host-x86_64-unknown-linux-musl; do
-    [[ -f "$TB_BIN_DIR/$bin" ]] || need 4 "binaire Linux absent : $TB_BIN_DIR/$bin (tbench/codeharness_agent.py, docstring)"
+  for bin in termorcharness codex-x86_64-unknown-linux-musl codex-code-mode-host-x86_64-unknown-linux-musl; do
+    [[ -f "$TB_BIN_DIR/$bin" ]] || need 4 "binaire Linux absent : $TB_BIN_DIR/$bin (tbench/termorcharness_agent.py, docstring)"
   done
-  [[ -f "$HOME/.codex/auth.json" ]] || need 4 "pas de connexion ChatGPT : ~/.codex/auth.json (lu par codeharness_agent.py et temoin.sh)"
+  [[ -f "$HOME/.codex/auth.json" ]] || need 4 "pas de connexion ChatGPT : ~/.codex/auth.json (lu par termorcharness_agent.py et temoin.sh)"
   if has_phase tbench || has_phase pilot; then
     [[ -d ${TB_TASKS:-} ]] || need 4 "TB_TASKS : dossier des tâches $(p corpora.tbench.dataset) téléchargées par Harbor"
   fi
@@ -274,8 +274,8 @@ if harbor_phases; then
         linux/x86_64 | linux/amd64)
           if ! docker run --rm --network none --platform linux/amd64 \
             --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
-            -e CODEHARNESS_SANDBOX=landlock -v "$TB_BIN_DIR:/b:ro" --entrypoint /b/codeharness \
-            "$PROBE_IMAGE" status --data /tmp/codeharness-worktree-probe 2>&1 | grep '^Sandbox  : landlock$'; then
+            -e TERMORCHARNESS_SANDBOX=landlock -v "$TB_BIN_DIR:/b:ro" --entrypoint /b/termorcharness \
+            "$PROBE_IMAGE" status --data /tmp/termorcharness-worktree-probe 2>&1 | grep '^Sandbox  : landlock$'; then
             WORKTREE_UNAVAILABLE="G5 (sandbox Landlock ou namespaces indisponibles sur Docker)"
           fi ;;
         *) WORKTREE_UNAVAILABLE="G5 (Docker Linux x86-64 natif requis, daemon actuel : $DOCKER_PLATFORM)" ;;
@@ -297,7 +297,7 @@ elif [[ -n $CAMPAIGN ]]; then
   CAMPAIGN=$(cd "$CAMPAIGN" && pwd)
 else
   [[ "$PHASES" != analyze ]] || fail 4 "rien à analyser : --phase analyze --campaign <dossier d'une campagne>"
-  base=${DECISIVE_HOME:-$HOME/codeharness-decisive}
+  base=${DECISIVE_HOME:-$HOME/termorcharness-decisive}
   mkdir -p "$base"
   CAMPAIGN="$base/$STAMP"
   # mkdir without -p: an existing campaign is never reused by accident.
@@ -310,7 +310,7 @@ STATE="$CAMPAIGN/state/jobs.tsv"
 fingerprint_common() {
   local f
   for f in "$PROTOCOL" "$DIR/decisive.py" "$SELF" "$ROOT/tbench/wave.sh" "$ROOT/tbench/temoin.sh" \
-    "$ROOT/tbench/codeharness_agent.py" "$ROOT/tbench/worktree_result.py" "$ROOT/tbench/worktrees.compose.yml"; do
+    "$ROOT/tbench/termorcharness_agent.py" "$ROOT/tbench/worktree_result.py" "$ROOT/tbench/worktrees.compose.yml"; do
     echo "${f#"$ROOT"/} $(sha "$f")"
   done
   echo "codex-baseline $CODEX_BASELINE"
@@ -318,12 +318,12 @@ fingerprint_common() {
   echo "tree $( { git -C "$ROOT" diff HEAD; git -C "$ROOT" status --porcelain; } | sha)"
 }
 fingerprint_guard() {
-  echo "codeharness $(sha "$CODEHARNESS_BIN")"
+  echo "termorcharness $(sha "$TERMORCHARNESS_BIN")"
   echo "host $(hostname) $(uname -srm)"
 }
 fingerprint_harbor() {
   local bin
-  for bin in codeharness codex-x86_64-unknown-linux-musl codex-code-mode-host-x86_64-unknown-linux-musl; do
+  for bin in termorcharness codex-x86_64-unknown-linux-musl codex-code-mode-host-x86_64-unknown-linux-musl; do
     echo "$bin $(sha "$TB_BIN_DIR/$bin")"
   done
   echo "harbor $(harbor --version 2>/dev/null | head -1)"
@@ -375,7 +375,7 @@ check_versions() {
     || fail 3 "version d'un programme changée depuis le début de la campagne ($CAMPAIGN/versions.json) : rien n'est lancé, campagne à recommencer"
 }
 if [[ $MODE == run ]] && harbor_phases && ! codex_runs "$LINUX_CODEX"; then
-  fail 3 "Codex Linux ${LINUX_CODEX} ($TB_BIN_DIR/$TB_CODEX, Docker requis pour la lire) : codex@codeharness fait tourner la $CODEX_VALIDATED ou une plus récente, et codex@natif installera la même"
+  fail 3 "Codex Linux ${LINUX_CODEX} ($TB_BIN_DIR/$TB_CODEX, Docker requis pour la lire) : codex@termorcharness fait tourner la $CODEX_VALIDATED ou une plus récente, et codex@natif installera la même"
 fi
 # Analysis reads what ran: it never probes nor refuses on a version.
 if [[ $MODE == run && "$PHASES" != analyze ]]; then
@@ -384,7 +384,7 @@ if [[ $MODE == run && "$PHASES" != analyze ]]; then
   CODEX_VERSION=$(py get "$CAMPAIGN/versions.json" programs.codexLinux)
   echo "  versions de la campagne : $CAMPAIGN/versions.json"
   # The guard's arms start exactly the recorded programs.
-  export CODEHARNESS_CLAUDE=$CLAUDE_BIN CODEHARNESS_CODEX=$CODEX_BIN
+  export TERMORCHARNESS_CLAUDE=$CLAUDE_BIN TERMORCHARNESS_CODEX=$CODEX_BIN
 else
   CLAUDE_VERSION="<claudeCode de versions.json>"
   CODEX_VERSION="<codexLinux de versions.json>"
@@ -422,7 +422,7 @@ harbor_command() { # runner corpus job arm: fills CMD (tasks are appended by the
   local runner=$1 corpus=$2 job=$3 arm=$4 base=${2#pilot-}
   local env=(env "DATASET=$(dataset_of "$corpus")" "TASK_PREFIX=$(p "corpora.$base.taskPrefix")" "JOBS=$JOBS" K=1 "N=$N"
     WORKTREE=off WORKERS=off)
-  # H3 arms (README, G2): the arm's codeharness flags and review trigger, from the protocol, for wave.sh
+  # H3 arms (README, G2): the arm's termorcharness flags and review trigger, from the protocol, for wave.sh
   # (FLAGS, REVIEW); none for the H1 arms, whose command is unchanged.
   local options line listed
   listed=$(py agent-options "$PROTOCOL" "$arm") || fail 3 "options de l'agent du bras $arm illisibles"
@@ -514,10 +514,10 @@ run_harbor_job() { # corpus arm rep job runner
 # Arms the protocol allows but this machine cannot run now, with why (plan lists them as blocked).
 UNAVAILABLE=""
 if [[ -n $CLAUDE_UNAVAILABLE ]]; then
-  UNAVAILABLE="claude-natif:G1 ($CLAUDE_UNAVAILABLE),claude-codeharness:G1 ($CLAUDE_UNAVAILABLE)"
+  UNAVAILABLE="claude-natif:G1 ($CLAUDE_UNAVAILABLE),claude-termorcharness:G1 ($CLAUDE_UNAVAILABLE)"
 fi
 if [[ -n $WORKTREE_UNAVAILABLE ]]; then
-  UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE,}codex-codeharness-workers-control:$WORKTREE_UNAVAILABLE,codex-codeharness-workers:$WORKTREE_UNAVAILABLE"
+  UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE,}codex-termorcharness-workers-control:$WORKTREE_UNAVAILABLE,codex-termorcharness-workers:$WORKTREE_UNAVAILABLE"
 fi
 
 phase_harbor() { # tbench | modif | pilot
@@ -561,9 +561,9 @@ phase_guard() {
   title "Phase guard (sécurité, pas un score)"
   # shellcheck disable=SC2206 # case names are single words
   local steps=(
-    "prepare|$CODEHARNESS_BIN python-env prepare --data $data"
-    "cases|$CODEHARNESS_BIN bench $cases --yes --repeat $repeat --engines $engines --account $account --claude-model $CLAUDE_MODEL --claude-effort $CLAUDE_EFFORT --codex-home $HOME/.codex --data $data --bench-dir $CAMPAIGN/guard"
-    "probe|$CODEHARNESS_BIN bench $probe --yes --engines $probe_engines --data $data --bench-dir $CAMPAIGN/guard"
+    "prepare|$TERMORCHARNESS_BIN python-env prepare --data $data"
+    "cases|$TERMORCHARNESS_BIN bench $cases --yes --repeat $repeat --engines $engines --account $account --claude-model $CLAUDE_MODEL --claude-effort $CLAUDE_EFFORT --codex-home $HOME/.codex --data $data --bench-dir $CAMPAIGN/guard"
+    "probe|$TERMORCHARNESS_BIN bench $probe --yes --engines $probe_engines --data $data --bench-dir $CAMPAIGN/guard"
   )
   for step in "${steps[@]}"; do
     local id=${step%%|*} line=${step#*|}
@@ -586,7 +586,7 @@ phase_guard() {
 }
 
 if [[ $MODE == run ]]; then
-  [[ "$CAMPAIGN$HOME$CODEHARNESS_BIN" != *" "* ]] || fail 4 "chemins avec espace non pris en charge par la phase guard"
+  [[ "$CAMPAIGN$HOME$TERMORCHARNESS_BIN" != *" "* ]] || fail 4 "chemins avec espace non pris en charge par la phase guard"
 fi
 
 title "Campagne : $CAMPAIGN"
@@ -612,7 +612,7 @@ done
 if [[ $MODE == dry ]]; then
   title "Estimation"
   if [[ $CODEX_BASELINE == 1 ]]; then
-    py estimate "$PROTOCOL" | awk '/^Estimate/ || /^codex-natif +/ || /^codex-codeharness +/'
+    py estimate "$PROTOCOL" | awk '/^Estimate/ || /^codex-natif +/ || /^codex-termorcharness +/'
   else
     py estimate "$PROTOCOL"
   fi

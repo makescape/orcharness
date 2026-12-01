@@ -1,0 +1,376 @@
+//! Where a session works. A git repository gets a worktree; anything else is
+//! worked on as it is, and a session without a project has a folder of its own.
+use super::task::{written_by_a_task, Written};
+use ignore::WalkBuilder;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Folders of the sessions without a project, in the data directory.
+const SESSIONS: &str = "sessions";
+/// Where the harness keeps the worktrees of its tasks.
+#[cfg(test)]
+const WORKTREES: &str = "worktrees";
+/// A folder task keeps a private history of the whole folder: past this size,
+/// each snapshot would cost more than the task itself.
+const MAX_FOLDER_FILES: usize = 20_000;
+const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Placement {
+    Worktree,
+    Folder,
+}
+
+/// Why a session works in the folder itself rather than in a worktree, so that
+/// the app says the true reason. `Missing`: there is nothing to work in, and
+/// no session starts there ([`placement`] refuses it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FolderReason {
+    /// Not in a git repository.
+    NoRepository,
+    /// In a git repository without a commit: a worktree has nothing to start from.
+    NoCommit,
+    /// Sessions without a project, and folders a task already worked in place,
+    /// stay folders whatever git says of them now.
+    InPlace,
+    /// The folder is gone (deleted, moved, renamed).
+    Missing,
+}
+
+/// What a session would do in a folder. `branch` is the one checked out in a
+/// repository, none on a detached HEAD: the worktree of a task has no branch of
+/// its own, so this is all that says where its work starts. `reason`: why a
+/// folder is not given a worktree, none for one that is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FolderInfo {
+    pub kind: Placement,
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FolderReason>,
+}
+
+/// Whether `folder` is there to work in. Only its absence is `Ok(false)`: a
+/// file in its place, or a folder that cannot be read, is an error of its own.
+pub fn exists(folder: &Path) -> Result<bool, String> {
+    match fs::metadata(folder) {
+        Ok(found) if found.is_dir() => Ok(true),
+        Ok(_) => Err(format!("{} n'est pas un dossier", folder.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{} : {e}", folder.display())),
+    }
+}
+
+/// The refusal of a folder that is gone, said the same wherever it is met.
+pub fn missing(folder: &Path) -> String {
+    format!(
+        "{} n'existe plus : il a été supprimé, déplacé ou renommé",
+        folder.display()
+    )
+}
+
+/// A worktree needs a repository with a commit.
+fn has_commit(dir: &Path) -> Result<bool, String> {
+    termorcharness_git::has_commit(dir).map_err(|e| format!("{} : {e}", dir.display()))
+}
+
+/// The branch checked out in `dir`, if any.
+pub fn current_branch(dir: &Path) -> Result<Option<String>, String> {
+    termorcharness_git::current_branch(dir).map_err(|e| e.to_string())
+}
+
+/// The folder of a session started without a project. Not a repository.
+pub fn session_folder(data_dir: &Path, task_id: &str) -> Result<PathBuf, String> {
+    let path = data_dir.join(SESSIONS).join(task_id);
+    fs::create_dir_all(&path).map_err(|e| format!("{} : {e}", path.display()))?;
+    termorcharness_platform::canonicalize(&path).map_err(|e| format!("{} : {e}", path.display()))
+}
+
+/// Removes the folder of a deleted session started without a project.
+pub fn remove_session_folder(data_dir: &Path, task_id: &str) -> Result<(), String> {
+    let path = data_dir.join(SESSIONS).join(task_id);
+    match fs::remove_dir_all(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{} : {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The session on screen says what it was told: a folder changed since then does not start.
+pub fn confirmed(data_dir: &Path, folder: &Path, expected: Placement) -> Result<Placement, String> {
+    let found = placement(data_dir, folder)?;
+    if found == expected {
+        Ok(found)
+    } else {
+        Err(format!(
+            "{} a changé depuis son choix : ouvre une nouvelle session",
+            folder.display()
+        ))
+    }
+}
+
+pub fn placement(data_dir: &Path, folder: &Path) -> Result<Placement, String> {
+    placement_and_reason(data_dir, folder).map(|(placement, _)| placement)
+}
+
+/// [`placement`], and why a folder is not given a worktree. A folder that is
+/// gone is refused: git would only say it cannot change into it.
+pub fn placement_and_reason(
+    data_dir: &Path,
+    folder: &Path,
+) -> Result<(Placement, Option<FolderReason>), String> {
+    if !exists(folder)? {
+        return Err(missing(folder));
+    }
+    // Resolved once: what is checked here is what git is then asked about.
+    let asked =
+        termorcharness_platform::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    // A task could write there, `.git` included: git is not asked what that folder
+    // is. Sessions without a project and folders worked in place stay folders.
+    match written_by_a_task(data_dir, &asked) {
+        Some(Written::Worktree) => {
+            return Err(format!(
+                "{} est le worktree d'une session : ouvre son projet",
+                folder.display()
+            ))
+        }
+        Some(Written::Folder) => return Ok((Placement::Folder, Some(FolderReason::InPlace))),
+        None => {}
+    }
+    if !termorcharness_git::is_repository(&asked)
+        .map_err(|e| format!("{} : {e}", asked.display()))?
+    {
+        return Ok((Placement::Folder, Some(FolderReason::NoRepository)));
+    }
+    Ok(if has_commit(&asked)? {
+        (Placement::Worktree, None)
+    } else {
+        (Placement::Folder, Some(FolderReason::NoCommit))
+    })
+}
+
+/// Refuses a folder too big to snapshot, before anything of it is copied. Only
+/// what a snapshot takes counts: the `.gitignore` files of the folder and the
+/// user's global ones, as `git add -A` reads them from termorcharness's private history.
+/// Not `git ls-files`: it lists a whole home folder before its first line,
+/// and this walk stops at the limit.
+pub fn check_size(folder: &Path) -> Result<(), String> {
+    let too_big = || {
+        format!(
+            "{} est trop gros pour une tâche sans git : initialise git ou choisis un sous-dossier",
+            folder.display()
+        )
+    };
+    let (mut files, mut bytes) = (0, 0);
+    let walk = WalkBuilder::new(folder)
+        .standard_filters(false)
+        .git_ignore(true)
+        .git_global(true)
+        .require_git(false)
+        .filter_entry(|entry| entry.file_name() != OsStr::new(".git"))
+        .build();
+    // What termorcharness cannot list, git will not snapshot either.
+    for entry in walk.flatten() {
+        // Links are not followed: a link counts as one small file.
+        if entry.file_type().is_none_or(|kind| kind.is_dir()) {
+            continue;
+        }
+        files += 1;
+        bytes += entry.metadata().map_or(0, |found| found.len());
+        if files > MAX_FOLDER_FILES || bytes > MAX_FOLDER_BYTES {
+            return Err(too_big());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(dir: &Path, args: &[&str]) {
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{args:?}");
+    }
+
+    fn commit(dir: &Path) {
+        run(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_detached_head_has_no_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        run(dir.path(), &["init", "-q", "-b", "trunk"]);
+        commit(dir.path());
+        assert_eq!(
+            current_branch(dir.path()).unwrap().as_deref(),
+            Some("trunk")
+        );
+        run(dir.path(), &["checkout", "-q", "--detach"]);
+        assert_eq!(current_branch(dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_repository_with_a_commit_gets_a_worktree() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let place = || placement(data.path(), folder.path()).unwrap();
+        assert_eq!(place(), Placement::Folder);
+        run(folder.path(), &["init", "-q"]);
+        assert_eq!(place(), Placement::Folder);
+        commit(folder.path());
+        assert_eq!(place(), Placement::Worktree);
+    }
+
+    #[test]
+    fn a_folder_says_why_it_gets_no_worktree() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let reason = || placement_and_reason(data.path(), folder.path()).unwrap();
+        assert_eq!(
+            reason(),
+            (Placement::Folder, Some(FolderReason::NoRepository))
+        );
+        run(folder.path(), &["init", "-q"]);
+        assert_eq!(reason(), (Placement::Folder, Some(FolderReason::NoCommit)));
+        commit(folder.path());
+        assert_eq!(reason(), (Placement::Worktree, None));
+        let session = session_folder(data.path(), "t1").unwrap();
+        assert_eq!(
+            placement_and_reason(data.path(), &session).unwrap(),
+            (Placement::Folder, Some(FolderReason::InPlace))
+        );
+    }
+
+    /// Deleted after it was chosen: refused with what happened, never with
+    /// git's « cannot change to », nor taken for a folder without git.
+    #[test]
+    fn a_folder_that_is_gone_is_refused_as_such() {
+        let data = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("projet");
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(exists(&folder), Ok(true));
+        fs::remove_dir(&folder).unwrap();
+        assert_eq!(exists(&folder), Ok(false));
+        let refused = placement(data.path(), &folder).unwrap_err();
+        assert!(refused.contains("n'existe plus"), "{refused}");
+        assert!(confirmed(data.path(), &folder, Placement::Folder)
+            .unwrap_err()
+            .contains("n'existe plus"));
+        fs::write(&folder, "un fichier").unwrap();
+        assert!(exists(&folder)
+            .unwrap_err()
+            .contains("n'est pas un dossier"));
+    }
+
+    #[test]
+    fn a_folder_that_changed_since_its_choice_does_not_start() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let confirm = |expected| confirmed(data.path(), folder.path(), expected);
+        assert_eq!(confirm(Placement::Folder), Ok(Placement::Folder));
+        run(folder.path(), &["init", "-q"]);
+        commit(folder.path());
+        assert!(confirm(Placement::Folder).is_err());
+        assert_eq!(confirm(Placement::Worktree), Ok(Placement::Worktree));
+    }
+
+    #[test]
+    fn a_session_folder_is_not_a_repository() {
+        let data = tempfile::tempdir().unwrap();
+        let path = session_folder(data.path(), "desk-t").unwrap();
+        assert!(path.is_dir());
+        assert!(!path.join(".git").exists());
+        assert_eq!(placement(data.path(), &path), Ok(Placement::Folder));
+    }
+
+    #[test]
+    fn a_folder_a_task_worked_in_stays_a_folder_whatever_appears_in_it() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir_all(folder.path().join("src")).unwrap();
+        let history = crate::harness::folder_history(data.path(), folder.path()).unwrap();
+        fs::create_dir_all(&history).unwrap();
+        // What the task could leave: a repository with a commit.
+        run(folder.path(), &["init", "-q"]);
+        commit(folder.path());
+        let place = |dir: &Path| placement(data.path(), dir);
+        assert_eq!(place(folder.path()), Ok(Placement::Folder));
+        assert_eq!(place(&folder.path().join("src")), Ok(Placement::Folder));
+        // Nothing says who made that repository: without the history, git is asked.
+        fs::remove_dir_all(&history).unwrap();
+        assert_eq!(place(folder.path()), Ok(Placement::Worktree));
+    }
+
+    #[test]
+    fn the_worktree_of_a_task_is_not_a_project() {
+        let data = tempfile::tempdir().unwrap();
+        let worktree = data.path().join(WORKTREES).join("desk-t");
+        fs::create_dir_all(worktree.join("src")).unwrap();
+        // Whatever the task left there, a repository of its own included.
+        run(&worktree, &["init", "-q"]);
+        commit(&worktree);
+        assert!(placement(data.path(), &worktree).is_err());
+        assert!(placement(data.path(), &worktree.join("src")).is_err());
+    }
+
+    #[test]
+    fn a_session_folder_stays_a_folder_inside_a_repository() {
+        let data = tempfile::tempdir().unwrap();
+        run(data.path(), &["init", "-q"]);
+        commit(data.path());
+        let path = session_folder(data.path(), "desk-t").unwrap();
+        assert_eq!(placement(data.path(), &path), Ok(Placement::Folder));
+    }
+
+    #[test]
+    fn a_small_folder_passes_and_a_crowded_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "a").unwrap();
+        assert!(check_size(dir.path()).is_ok());
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        for index in 0..=MAX_FOLDER_FILES {
+            fs::File::create(sub.join(index.to_string())).unwrap();
+        }
+        assert!(check_size(dir.path()).is_err());
+    }
+
+    /// What the folder ignores stays out of its snapshots: `node_modules`, say.
+    #[test]
+    fn what_the_folder_ignores_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "node_modules\n").unwrap();
+        let ignored = dir.path().join("node_modules");
+        fs::create_dir(&ignored).unwrap();
+        for index in 0..=MAX_FOLDER_FILES {
+            fs::File::create(ignored.join(index.to_string())).unwrap();
+        }
+        assert!(check_size(dir.path()).is_ok());
+        fs::remove_file(dir.path().join(".gitignore")).unwrap();
+        assert!(check_size(dir.path()).is_err());
+    }
+}

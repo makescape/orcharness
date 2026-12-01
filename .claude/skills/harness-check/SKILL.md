@@ -5,36 +5,36 @@ description: Verify a Rust change in this harness workspace (src, crates, host, 
 
 # Verify a Rust change
 
-One Cargo workspace (`crates/*`, `host/*` and the root `codeharness` package), one `Cargo.lock`. The validation
+One Cargo workspace (`crates/*`, `host/*` and the root `termorcharness` package), one `Cargo.lock`. The validation
 commands are in `AGENTS.md`; run them from the repository root.
 
 | Files touched | Commands (from the root) |
 | --- | --- |
 | Any Rust (`src`, `crates/*`, `host/*`, `tests`) | `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` |
-| `codeharness-sandbox` (features `container`, `host`) or `codeharness-host` (feature `server`) | add `cargo check -p codeharness-host --features server --bin codeharness-server` and `cargo check --features tbench` |
-| `host/codeharness-rpc` (wire contract) | `cargo test -p codeharness-rpc`; regenerate `packages/harness-client` with `CODEHARNESS_WRITE_CONTRACT=1 cargo test -p codeharness-rpc typescript` |
+| `termorcharness-sandbox` (features `container`, `host`) or `termorcharness-host` (feature `server`) | add `cargo check -p termorcharness-host --features server --bin termorcharness-server` and `cargo check --features tbench` |
+| `host/termorcharness-rpc` (wire contract) | `cargo test -p termorcharness-rpc`; regenerate `packages/harness-client` with `TERMORCHARNESS_WRITE_CONTRACT=1 cargo test -p termorcharness-rpc typescript` |
 | `claude-sdk` (Claude bridge) | `cd claude-sdk && bun run check && bun test && bun run build` |
 | Documentation links (`README.md`, `AGENTS.md`, `docs/agents`, `tools/bench/**/README.md`, skills) | `cargo test --test doc_links` |
 
-One crate during development: `cargo test -p codeharness-git`; one test: `cargo test -p codeharness-core recap`.
+One crate during development: `cargo test -p termorcharness-git`; one test: `cargo test -p termorcharness-core recap`.
 At the very end, run the full workspace line, never only the modified crate.
 
-Consumers take `codeharness-host`, `codeharness-rpc`, `codeharness-platform` and the launcher crates as Git dependencies pinned to a
+Consumers take `termorcharness-host`, `termorcharness-rpc`, `termorcharness-platform` and the launcher crates as Git dependencies pinned to a
 revision: never modify a consumer application to make this workspace compile or pass its tests.
 
 ## Pitfalls
 
 - Always pass `--data` with the CLI: `cargo run -q -- <commande> --data <dossier>`. Without it, it writes to the real
-  default data directory (`C:\codeharness` on Windows, `~/Library/Application Support/codeharness` on macOS).
+  default data directory (`C:\termorcharness` on Windows, `~/Library/Application Support/termorcharness` on macOS).
 - On Windows, test directories go through `tempdir()` (system drive root): under `C:\Users`, git and Node fail in AppContainer.
 - Exclude a test from a platform only case by case, with its reason written down.
-- A test that cannot run here goes through `codeharness_sandbox::testing` (`backend_or_skip`, `seatbelt_or_skip`, `skip`) and then
+- A test that cannot run here goes through `termorcharness_sandbox::testing` (`backend_or_skip`, `seatbelt_or_skip`, `skip`) and then
   `return`: one `SAUTÉ <test> (<fichier:ligne>) : <raison>` line in the `cargo test` output, never a silent `return`. libtest still counts
-  the test as `ok`: read the `SAUTÉ` lines. With `CODEHARNESS_CONTRACT_REQUIRED=1`, a skip fails the test.
+  the test as `ok`: read the `SAUTÉ` lines. With `TERMORCHARNESS_CONTRACT_REQUIRED=1`, a skip fails the test.
   On Linux, the Landlock backend requires kernel 6.7+ and user namespaces: without them, any test that launches an engine
   or a kernel is skipped. In Docker, launch the container with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`
   (never `--privileged`), and run tests as a non-root user. Only contracts for missing CLIs are then skipped; on macOS, none are.
-- Contract tests (`crates/codeharness-engine-*/tests`) launch installed Codex and Claude Code offline: no subscription is used. A Codex or OpenCode that is not the pinned version is skipped (`SAUTÉ`); the Claude contract checks the installed version whatever it is and prints a `CONTRAT … pas la version validée` line when it is not `CLAUDE_VERSION`. Only `CODEHARNESS_<ENGINE>_CONTRACT_VERSION`, when someone sets it (nightly drift, `validate-engine`), requires an exact version: if a test fails on it, read that variable and `CODEX_VERSION` / `CLAUDE_VERSION` before fixing anything else.
+- Contract tests (`crates/termorcharness-engine-*/tests`) launch installed Codex and Claude Code offline: no subscription is used. A Codex or OpenCode that is not the pinned version is skipped (`SAUTÉ`); the Claude contract checks the installed version whatever it is and prints a `CONTRAT … pas la version validée` line when it is not `CLAUDE_VERSION`. Only `TERMORCHARNESS_<ENGINE>_CONTRACT_VERSION`, when someone sets it (nightly drift, `validate-engine`), requires an exact version: if a test fails on it, read that variable and `CODEX_VERSION` / `CLAUDE_VERSION` before fixing anything else.
 - A `bench` run whose control (`"control": true`) fails is invalid: do not derive a score from it.
 
 ## When it fails at runtime

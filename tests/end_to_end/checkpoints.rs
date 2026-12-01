@@ -1,14 +1,14 @@
 //! Back to a checkpoint, and a new task forked from one (DEV-ESC-48): real
 //! git, real kernel, and the user's repository left as it was.
 use crate::support::{git, python, repo, tempdir};
-use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use codeharness::harness::placement::session_folder;
-use codeharness::harness::{Forked, Identity};
-use codeharness::permissions::{Decision, StaticApprover};
-use codeharness::{Harness, HarnessConfig, HarnessError, NullSink, Task};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+use termorcharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use termorcharness::harness::placement::session_folder;
+use termorcharness::harness::{Forked, Identity};
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::{Harness, HarnessConfig, HarnessError, NullSink, Task};
 
 /// Plays its cells and keeps the message of each turn as the engine got it.
 struct Listening(ScriptedEngine, Vec<String>);
@@ -136,7 +136,7 @@ fn a_worktree_goes_back_to_a_checkpoint_and_the_backup_undoes_it() {
 
 /// `journal check` finds no error in the task.
 fn assert_checked(harness: &Harness, task: &str) {
-    use codeharness::analysis::{analyze, Severity};
+    use termorcharness::analysis::{analyze, Severity};
     let report = analyze(&harness.journal().task_events(task).unwrap());
     let errors: Vec<_> = report
         .findings
@@ -217,7 +217,7 @@ fn a_fork_starts_from_a_checkpoint_with_a_recap_and_leaves_its_source_alone() {
         account: Some("travail-1".into()),
         instance: Some("claude-travail-1".into()),
     };
-    let mode = codeharness::permissions::PermissionMode::default();
+    let mode = termorcharness::permissions::PermissionMode::default();
     let mut source = harness
         .create_task_as(&repo, "src-1", "HEAD", mode, identity)
         .unwrap();

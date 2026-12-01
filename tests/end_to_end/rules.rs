@@ -1,13 +1,13 @@
-//! The project rules: read once by codeharness, each engine with the files it reads natively,
+//! The project rules: read once by termorcharness, each engine with the files it reads natively,
 //! journaled with their digests, and given again when they change.
 use crate::support::{git, python, repo, tempdir, Collect};
-use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use codeharness::harness::{Audience, NativeUserRules, RulesFor};
-use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
-use codeharness::{Harness, HarnessConfig};
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use termorcharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use termorcharness::harness::{Audience, NativeUserRules, RulesFor};
+use termorcharness::permissions::{Decision, PermissionMode, StaticApprover};
+use termorcharness::{Harness, HarnessConfig};
 
 /// Keeps the consigne of each turn as the engine got it, and answers nothing.
 /// `native`: it reads the project's files itself, as a native engine of the bench.
@@ -37,7 +37,7 @@ impl Engine for Heard {
 #[derive(Default)]
 struct Agents(Mutex<Vec<(String, Option<String>)>>);
 
-impl codeharness::harness::AgentSource for Agents {
+impl termorcharness::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
@@ -64,7 +64,7 @@ fn open(dir: &Path, user: &Path) -> Harness {
 
 #[test]
 fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() {
-    if python().is_none() || codeharness::sandbox::backend().is_none() {
+    if python().is_none() || termorcharness::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -76,7 +76,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     std::fs::write(repo.join("app/CLAUDE.md"), "App rule.\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "rules"]);
-    let user = dir.path().join("config/codeharness/AGENTS.md");
+    let user = dir.path().join("config/termorcharness/AGENTS.md");
     std::fs::create_dir_all(user.parent().unwrap()).unwrap();
     std::fs::write(&user, "Answer in French.\n").unwrap();
 
@@ -95,7 +95,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     assert_eq!(&files[1..], ["AGENTS.md", "docs/style.md", "app/CLAUDE.md"]);
     let block = task
         .rules()
-        .block(codeharness::harness::RulesFor::Codex)
+        .block(termorcharness::harness::RulesFor::Codex)
         .unwrap()
         .to_owned();
     for rule in [
@@ -203,7 +203,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     let task = harness.reopen_task("rules-1").unwrap().task;
     assert!(task
         .rules()
-        .block(codeharness::harness::RulesFor::Codex)
+        .block(termorcharness::harness::RulesFor::Codex)
         .unwrap()
         .contains("Answer in English."));
     let events = harness.journal().task_events("rules-1").unwrap();

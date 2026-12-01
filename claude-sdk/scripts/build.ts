@@ -23,7 +23,7 @@ for (const target of targets) {
   const out = process.argv.includes('--server') ? join(dist, target.triple) : dist
   const staging = await mkdtemp(join(dist, '.build-'))
   try {
-    const executable = `codeharness-claude-sdk${target.triple.includes('windows') ? '.exe' : ''}`
+    const executable = `termorcharness-claude-sdk${target.triple.includes('windows') ? '.exe' : ''}`
     const built = Bun.spawnSync(['bun', 'build', 'src/main.ts', '--compile', `--target=${target.bun}`, '--outfile', join(staging, executable)], { cwd: root, stdio: ['inherit', 'inherit', 'inherit'] })
     if (built.exitCode !== 0) throw new Error(`Bridge compilation failed (${built.exitCode})`)
     const sha256 = createHash('sha256').update(await readFile(join(staging, executable))).digest('hex')

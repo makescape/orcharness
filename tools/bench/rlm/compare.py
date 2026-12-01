@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a matched codeharness corpus benchmark and score exact results from its journal."""
+"""Run a matched termorcharness corpus benchmark and score exact results from its journal."""
 
 import argparse
 import json
@@ -55,7 +55,7 @@ def fixture(worktree):
     subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
     subprocess.run([*git, "add", "corpus"], check=True)
     subprocess.run(
-        [*git, "-c", "user.name=codeharness Bench", "-c", "user.email=bench@example.invalid",
+        [*git, "-c", "user.name=termorcharness Bench", "-c", "user.email=bench@example.invalid",
          "commit", "-qm", "Corpus fixture"], check=True,
     )
     return sorted(oracle)
@@ -106,21 +106,21 @@ def main():
     parser.add_argument("--reverse", action="store_true", help="Run the RLM arm first")
     options = parser.parse_args()
     binary = options.binary.resolve(strict=True)
-    root = Path(tempfile.mkdtemp(prefix="codeharness-rlm-bench-")).resolve()
+    root = Path(tempfile.mkdtemp(prefix="termorcharness-rlm-bench-")).resolve()
     print(f"Run evidence in {root}", flush=True)
     oracle = fixture(root / "fixture")
     report = {"model": options.model, "effort": options.effort, "budgetTokens": options.budget_tokens,
               "oracle": oracle, "arms": []}
     arms = ("rlm", "baseline") if options.reverse else ("baseline", "rlm")
     # Preserve the invoking operator's connection. Explicit flags select each arm.
-    env = {key: value for key, value in os.environ.items() if key != "CODEHARNESS_FLAGS"}
+    env = {key: value for key, value in os.environ.items() if key != "TERMORCHARNESS_FLAGS"}
     with options.output.open("x", encoding="utf-8") as output:
         for runtime in arms:
             data = root / runtime
             instruction = PROMPT
             if runtime == "rlm":
-                instruction += " For each of north, south and west, choose candidate excerpts locally and call codeharness.llm_query exactly once on that partition. Aggregate the three results in Python."
-            args = [str(binary), "--data", str(data), "--yes", "--engine", "codex@codeharness",
+                instruction += " For each of north, south and west, choose candidate excerpts locally and call termorcharness.llm_query exactly once on that partition. Aggregate the three results in Python."
+            args = [str(binary), "--data", str(data), "--yes", "--engine", "codex@termorcharness",
                     "--model", options.model, "--effort", options.effort, "--budget-tokens", str(options.budget_tokens),
                     "--flag", f"kernel.rlm={'on' if runtime == 'rlm' else 'off'}"]
             if options.codex_home:

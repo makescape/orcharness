@@ -7,16 +7,16 @@ A second exception, granted on 21/11/2026: the goal loop, designed in [goal-loop
 
 ## Scope and ownership
 
-`codeharness-core/src/harness/runtime/` owns the task loop, around each engine's inference loop.
+`termorcharness-core/src/harness/runtime/` owns the task loop, around each engine's inference loop.
 The kernel runs tools; it does not decide when the task ends or what history is sent to the provider. Claude keeps
 its inference loop in the official binary launched by the public SDK. Codex keeps its loop in the app-server.
 This is not a direct model API client like the harness described by MiaAI_lab.
 
 ```
-Console / CLI / codeharness-server
+Console / CLI / termorcharness-server
              |
              v
- codeharness-core : context -> candidate -> declared tests -> review -> correction (0..2)
+ termorcharness-core : context -> candidate -> declared tests -> review -> correction (0..2)
              |                                          |
              v                                          v
  Engine (Codex / Claude SDK)                    Independent auxiliary engine
@@ -56,25 +56,25 @@ CLI example, after building the bridge:
 ```sh
 bun --cwd apps/desktop run build:sdk
 cd harness
-cargo build --bin codeharness
-CODEHARNESS_CLAUDE_SDK=/absolute/path/codeharness-claude-sdk target/debug/codeharness run /path/to/project \
-  "Implement the requested change" --engine claude@codeharness --account cli --data /tmp/runtime-example \
+cargo build --bin termorcharness
+TERMORCHARNESS_CLAUDE_SDK=/absolute/path/termorcharness-claude-sdk target/debug/termorcharness run /path/to/project \
+  "Implement the requested change" --engine claude@termorcharness --account cli --data /tmp/runtime-example \
   --flag runtime.context=on --flag runtime.verify=on
 ```
 
 ## Explicit chat messages
 
 Set `kernel.explicit_messages` to `true` in the harness data directory's `flags.json` or launch with
-`CODEHARNESS_FLAGS=kernel.explicit_messages=on`. The flag is experimental and defaults to off.
+`TERMORCHARNESS_FLAGS=kernel.explicit_messages=on`. The flag is experimental and defaults to off.
 
-In codeharness mode, `codeharness.say(text)` publishes progress from a Python cell. `codeharness.say(text, final=True)` stages
+In termorcharness mode, `termorcharness.say(text)` publishes progress from a Python cell. `termorcharness.say(text, final=True)` stages
 the answer from a successful cell. The harness publishes the final answer after configured verification and the Git
 checkpoint. Provider assistant text is ignored, and Python output appears in the execution activity. If the engine
 ends without staging an answer, the harness requests it once and reports an error if it is still missing.
 
 ## Programmable review
 
-`ReviewConfig` in `codeharness-core` belongs to the caller, never the model. It is validated then journaled
+`ReviewConfig` in `termorcharness-core` belongs to the caller, never the model. It is validated then journaled
 (`verification.configured`) and read for each candidate, including after reopening. Fields: `trigger` (`always`;
 `on_failure`, default; `manual`), `reviewer` (`inherit`, default; `engine` with engine/model/effort; `agent` with
 declared name), `instructions`, `checks`, `maxCells` (0..32, default 24: with 8, reviewers ran out before running the work) and `maxCorrections` (0..2, default 2). If
@@ -91,7 +91,7 @@ requires an explicit `request_review`, consumed once and kept across restart; co
 reviewed. A skipped review remains `unverified`, even if checks pass. A refused check remains `needs_human`.
 `maxCorrections: 0` allows a review without automatic correction.
 
-What the reviewer is asked is codeharness's own (`REVIEW_GUIDANCE`, `review_prompt` in `runtime/verification.rs`), the
+What the reviewer is asked is termorcharness's own (`REVIEW_GUIDANCE`, `review_prompt` in `runtime/verification.rs`), the
 caller's `instructions` coming on top: check each explicit requirement of the objective one by one (output files,
 formats, paths, numbers, constraints) and run the commands or tests it names; and when a result rests on a choice the
 objective leaves open, decide which reading the objective and its materials support, say why and state exactly what
@@ -173,13 +173,13 @@ The user does not need a Bun installation or package resolution. Packages remain
 rules described in [claude-runtime-context.md](claude-runtime-context.md); this implementation does not constitute
 Anthropic's commercial approval.
 
-**Default transport since 12/11/2026.** In codeharness mode Claude goes through the bridge unless `claude.sdk` is turned
-off (`flags.json`, `CODEHARNESS_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `codeharness flags set claude.sdk off`),
-which returns to `claude -p`. The decision aligns codeharness with T3 Code, Synara and OpenCode, which drive Claude Code
+**Default transport since 12/11/2026.** In termorcharness mode Claude goes through the bridge unless `claude.sdk` is turned
+off (`flags.json`, `TERMORCHARNESS_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `termorcharness flags set claude.sdk off`),
+which returns to `claude -p`. The decision aligns termorcharness with T3 Code, Synara and OpenCode, which drive Claude Code
 through the same SDK; it is not a measured gain: on 12/11/2026 the two transports were indistinguishable on macOS
 (`BENCH.md`, 30/30 and 20/20 runs). Native and bypass sessions, the model catalogue and the account probe still use the
 CLI directly. A bridge that is missing or does not start is an error that names the places searched and the way back,
-never a silent return to `claude -p`: `codeharness` run from a build tree needs `CODEHARNESS_CLAUDE_SDK`. Not yet run on
+never a silent return to `claude -p`: `termorcharness` run from a build tree needs `TERMORCHARNESS_CLAUDE_SDK`. Not yet run on
 Windows, desktop Linux or an SSH machine; an SSH machine whose server predates the change keeps `claude -p`. Under the
 SDK no tool-call timeout is set on Claude Code's side (the CLI path passes one in `--mcp-config`): the kernel's cell
 timeout and the turn deadline, both in Rust, bound a call on either path.
@@ -230,26 +230,26 @@ reason for 64 is written anywhere: it came unmeasured with the extraction of thi
 126 runs) used at most 12 actions in a whole run. It bounds a model that loops inside one turn, and what that spends:
 each call is another provider request that reads the whole context again. The CLI sets it with `--max-tool-calls <n>`;
 the machine host (desktop, SSH) has no setting and keeps 64; Terminal-Bench lifts it to 2000
-(`tbench/codeharness_agent.py`).
+(`tbench/termorcharness_agent.py`).
 
 - **Warning.** On the last `TOOL_CALLS_WARNING` (5) calls of a turn, each completed result carries a note in
   English, headed `--- turn limit ---`: how many calls remain and the limit, a request to wrap up and give the final
-  answer (with `codeharness.say(text, final=True)` when `kernel.explicit_messages` is on; after the last call it says
-  that even `codeharness.say` is a call), and that a call past the limit is not run and stops the turn. The turn loop
+  answer (with `termorcharness.say(text, final=True)` when `kernel.explicit_messages` is on; after the last call it says
+  that even `termorcharness.say` is a call), and that a call past the limit is not run and stops the turn. The turn loop
   sets it as the field `turnLimit` of the result; `turn_limit_note` (`engine.rs`) gives it to each engine apart from
   the cell's text. Claude Code (direct CLI and SDK bridge) and ACP agents get it as a separate MCP text block after
   the cell's text and images; Codex as a separate `inputText` item of the dynamic tool response. The direct OpenRouter
   engine has one text per tool message: there the note stays text, appended after the cut output
   (`render_result_with_note`). In every case it is still text the model reads, not a structured signal. A line of the
   cell's stdout, value or error that holds the header is rewritten `--- turn limit (printed by the cell) ---`, so
-  the output cannot carry a second real header; a cell can still print a sentence starting with `[codeharness]`.
+  the output cannot carry a second real header; a cell can still print a sentence starting with `[termorcharness]`.
   Earlier results carry nothing, and the instructions do not change: the prompt cache is not affected. A refused call
   carries no note. Five is a margin chosen, not measured: meant to leave room to check the work, give the answer (a
   call of its own in explicit mode) and redo a failed cell.
 - **Budget note** (29/11/2026). A task with a budget whose limit is at 80% or more gets a note of the same kind on
   the next completed result, once per limit and turn (`budget_note`, details in
   [budgets-and-places.md](budgets-and-places.md), "Model note"). It travels in the same `turnLimit` field, under the
-  one header: the budget note first, the calls left last, each its own `[codeharness]` paragraph. A task without a
+  one header: the budget note first, the calls left last, each its own `[termorcharness]` paragraph. A task without a
   budget never sees it.
 - **Rebuilt context.** With `runtime.context` on, the result is journaled with its `turnLimit` (`tool.result`), but
   the context rebuilt from the journal leaves the field out (`project_range`, `harness/runtime/context.rs`): a note
@@ -280,7 +280,7 @@ Sub-agents (`delegate`) have their own bound, `MAX_CELLS` (60, unmeasured, `harn
 refused with a request for the report, and the sub-agent is stopped after five more (`MAX_DENIED_AFTER_LIMIT`). The
 reviewer has `maxCells` (above).
 
-**A response cut by the output limit.** codeharness never sees the provider's request; it reads what the engine
+**A response cut by the output limit.** termorcharness never sees the provider's request; it reads what the engine
 reports and continues the same engine session with a new prompt:
 
 | Case | Continuations per turn | Prompt sent | `cause` |
@@ -296,7 +296,7 @@ was cut again, with no cell; the attempts each took about 20 minutes and 128,000
 (commit 94728aa, was 2): one turn met five stalled API streams. 3 with d66e0cb, unmeasured (the server flag behind
 `resumable` was off). What a continuation costs: one more request that reads the session's whole context again
 (mostly from the cache), plus what the model writes. What is lost: a reasoning cut loses the reasoning; Claude Code
-drops it and codeharness sends none of it back (a prompt quoting it was refused as `[reasoning_extraction]`). A cut
+drops it and termorcharness sends none of it back (a prompt quoting it was refused as `[reasoning_extraction]`). A cut
 tool call never reaches the kernel: Claude Code reports the error instead of the call, nothing runs, and the
 continuation says so. Whether Claude Code keeps the cut text in its own history is not verified. Each continuation
 journals `runtime.turn_continued` (`error`, `attempt`, `max`, `cause`) after the budget and the runtime's room are
@@ -306,18 +306,18 @@ and the engine's error otherwise. The prompt had been accepted, so the turn's st
 message runs on a new session with the summary.
 
 Codex runs its own loop in the app-server; its protocol (0.172.0) has no error code for an output cut, and a dynamic
-tool call reaches codeharness only with its complete arguments. A turn Codex reports as failed is not continued; the
+tool call reaches termorcharness only with its complete arguments. A turn Codex reports as failed is not continued; the
 next message goes on in the same thread. What Codex does itself with a cut response is not verified. The direct
 OpenRouter engine fails the turn on `finish_reason: length`.
 
 Tests: `tests/end_to_end/tool_call_limit.rs` (scripted engine: the note on the last five calls only, the call past the
-limit not run, checkpoint before `turn.failed`, the next message); in `codeharness-engine-claude/tests/claude.rs`
+limit not run, checkpoint before `turn.failed`, the next message); in `termorcharness-engine-claude/tests/claude.rs`
 (fake Claude Code `FAKE_TURN=tools`, `cut_tool`, `cut_once`, `cut_always`)
 `the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_session`,
 `a_tool_call_cut_in_its_arguments_never_runs_and_the_turn_continues`,
 `after_the_continuations_are_spent_the_next_message_runs_on_a_new_session`,
 `a_response_cut_by_the_output_limit_continues_in_the_same_turn`, `continuations_stop_after_four_and_the_turn_fails`,
-`two_reasoning_cuts_fail_after_one_continuation`; in `codeharness-engine-codex/tests/codex.rs` (fake app-server
+`two_reasoning_cuts_fail_after_one_continuation`; in `termorcharness-engine-codex/tests/codex.rs` (fake app-server
 `FAKE_TURN=tools`, `fail_once`) `the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_thread`
 and `a_failed_codex_turn_is_not_continued_and_the_next_message_keeps_the_thread`. The end-to-end tests also cover a
 background command running at the limit and a native turn with a confirmed and an unconfirmed stop; the engine tests
@@ -627,7 +627,7 @@ Tests (fakes with a lifetime of their own, 20 to 30 s, so a missed stop fails in
   an interruption alone giving it); in the engines, with the same task never closed,
   `after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session` (fake Claude Code `started_hang`),
   `..._on_a_new_agent` (fake ACP agent) and `..._in_the_kept_thread` (fake Codex `hang_once`); in the host,
-  through `codeharnessd` and the scripted Codex (`tests/codeharnessd.rs`),
+  through `termorcharnessd` and the scripted Codex (`tests/termorcharnessd.rs`),
   `harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message` (`server_methods` lists it; ended within
   3 s of the Stop; a second Stop and a Stop with no turn harmless; the next two messages run to their end in the same
   thread, the message sent at once after an idle Stop gets its cell's whole result),
@@ -643,7 +643,7 @@ Tests (fakes with a lifetime of their own, 20 to 30 s, so a missed stop fails in
   `quota_wait::tests::a_stopped_turn_is_never_parked`,
   `session::tests::a_user_stop_raises_no_turn_stop_on_native_opencode` (the decision only; the native OpenCode fakes
   need the real `opencode` program, and no native turn was stopped through `harness_stop`: read in the code). The
-  `codeharnessd` cell test also checks that no reply ever reached the withheld call, and the `runtime.context` one that
+  `termorcharnessd` cell test also checks that no reply ever reached the withheld call, and the `runtime.context` one that
   the next prompt went to a new thread (the fake gives each thread its own id).
 
 The SDK bridge path of Claude Code was not run (bridge not built here), and no real engine was stopped.

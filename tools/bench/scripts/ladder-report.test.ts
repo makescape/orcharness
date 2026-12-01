@@ -30,9 +30,9 @@ test('the reading is fixed: success first, then a 20 % cost threshold', () => {
 })
 
 test('a campaign renders, inherited tiers said as not run', () => {
-  const matrix: Matrix = { format: 'codeharness-ladder-matrix/1', providers: { p: { native: 'p@natif', harness: 'p@codeharness', nativeFlags: [], harnessFlags: [], modelOption: '--model', effortOption: '--effort', effortField: 'e', models: [{ id: 'm', efforts: ['low', 'high'] }] } } }
+  const matrix: Matrix = { format: 'termorcharness-ladder-matrix/1', providers: { p: { native: 'p@natif', harness: 'p@termorcharness', nativeFlags: [], harnessFlags: [], modelOption: '--model', effortOption: '--effort', effortField: 'e', models: [{ id: 'm', efforts: ['low', 'high'] }] } } }
   const protocol: Protocol = { version: 1, tiers: [{ id: 'L1', cases: ['a'], maxRunUsd: 1 }], rounds: { saturated: 1, discriminating: 3 }, inheritSaturation: true, maxCampaignUsd: 50, codexQuotaStopPercent: 90, providerErrorStreak: 3 }
-  const markdown = report({ format: 'codeharness-ladder/1', protocol, matrix, providers: ['p'], started: '2026-11-26T12:00:00Z', spentUsd: 1.5,
+  const markdown = report({ format: 'termorcharness-ladder/1', protocol, matrix, providers: ['p'], started: '2026-11-26T12:00:00Z', spentUsd: 1.5,
     stoppedProviders: {}, programs: { claude: { version: '2.1.332' }, codex: { version: null } },
     results: [row('native', 'passed', 1), row('harness', 'passed', 0.5)] })
   expect(markdown).toContain('| p/m/low | 1/1 | 1/1 | 1.0000 | 0.5000 | −50.0 %')

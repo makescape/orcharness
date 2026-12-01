@@ -1,20 +1,20 @@
-<img src="docs/images/codeharness.svg" alt="Codeharness icon" width="120" height="120">
+<img src="docs/images/termorcharness.svg" alt="Termorcharness icon" width="120" height="120">
 
-# Codeharness
+# Termorcharness
 
-Codeharness is a Rust harness that drives coding engines (Claude Code, the Codex CLI, Agent Client Protocol agents such as OpenCode, and OpenRouter models) through one task loop. A task in a Git repository with a commit gets its own worktree; a plain folder is worked in place, and a folder once worked in place stays so even after it becomes a repository with a commit ([session placement](docs/agents/session-placement.md)). In a kernel session (the default, `<engine>@codeharness`) the model runs code through one tool, `run_code` (beside it, delegation and worker tools where those are on), and what it writes runs in a Python kernel. Where a confining backend exists (Seatbelt, Landlock, AppContainer), that kernel is confined in the Plan, Ask and Auto permission modes and not in Full access; on an SSH host that falls back to the `host` backend there is no confinement in any mode. A native session (an engine's own tools, native OpenCode for instance) does not go through that kernel: its tools act outside the kernel, under what the engine itself enforces ([SECURITY.md](SECURITY.md) says what is and is not covered there). The task's events are recorded in a SQLite journal (live text deltas are shown while the model writes and are not journaled: [streaming](docs/agents/streaming.md)). It is the execution backend of the desktop app [Codescape](https://github.com/makescape/codescape), and part of it can be run on its own through the `codeharness` CLI.
+Termorcharness is a Rust harness that drives coding engines (Claude Code, the Codex CLI, Agent Client Protocol agents such as OpenCode, and OpenRouter models) through one task loop. A task in a Git repository with a commit gets its own worktree; a plain folder is worked in place, and a folder once worked in place stays so even after it becomes a repository with a commit ([session placement](docs/agents/session-placement.md)). In a kernel session (the default, `<engine>@termorcharness`) the model runs code through one tool, `run_code` (beside it, delegation and worker tools where those are on), and what it writes runs in a Python kernel. Where a confining backend exists (Seatbelt, Landlock, AppContainer), that kernel is confined in the Plan, Ask and Auto permission modes and not in Full access; on an SSH host that falls back to the `host` backend there is no confinement in any mode. A native session (an engine's own tools, native OpenCode for instance) does not go through that kernel: its tools act outside the kernel, under what the engine itself enforces ([SECURITY.md](SECURITY.md) says what is and is not covered there). The task's events are recorded in a SQLite journal (live text deltas are shown while the model writes and are not journaled: [streaming](docs/agents/streaming.md)). It is the execution backend of the desktop app [Codescape](https://github.com/makescape/codescape), and part of it can be run on its own through the `termorcharness` CLI.
 
 ## Platforms
 
 - **macOS on Apple Silicon**: the only packaged target (`scripts-package.ts`), sandboxed with Seatbelt.
-- **Linux**: the backend builds and its sandbox (Landlock and user namespaces) has its own tests (`crates/codeharness-sandbox/tests/linux.rs`), but there is no package. The kernel must have Landlock ABI 4 (Linux 6.7) and allow unprivileged user namespaces; see [Linux](docs/agents/linux.md) for the requirements and for what to do when the sandbox cannot start.
+- **Linux**: the backend builds and its sandbox (Landlock and user namespaces) has its own tests (`crates/termorcharness-sandbox/tests/linux.rs`), but there is no package. The kernel must have Landlock ABI 4 (Linux 6.7) and allow unprivileged user namespaces; see [Linux](docs/agents/linux.md) for the requirements and for what to do when the sandbox cannot start.
 - **Windows**: there is a backend (AppContainer), but it has not been verified on a Windows machine ([Windows](docs/agents/windows.md)).
 
 ## Requirements
 
 - The program of each engine you want to drive: Claude Code (`claude`), the Codex CLI (`codex`) or OpenCode (`opencode`). Which program is picked and which versions are known to work: [engine programs](docs/agents/engine-programs.md); how accounts are signed in: [engine accounts](docs/agents/engine-accounts.md).
-- For Claude with codeharness's kernel (`claude@codeharness`), the Claude SDK bridge as well: the `claude.sdk` flag is on by default and routes those turns through `codeharness-claude-sdk`. A package carries it beside `codeharnessd`; a source checkout builds it with `(cd claude-sdk && bun run build)` into `claude-sdk/dist/`, and the standalone CLI finds it through `CODEHARNESS_CLAUDE_SDK`, `runtime/claude-sdk/` in the data directory, or beside its own executable. Without it such a turn fails with an error naming where it looked; `claude.sdk=off` goes back to driving `claude -p` directly (`crates/codeharness-engine-claude/src/sdk.rs`).
-- OpenRouter models need an OpenRouter key and go through the host (Codescape); the standalone CLI has no OpenRouter engine and rejects any engine name outside its list (`codeharness --help`).
+- For Claude with termorcharness's kernel (`claude@termorcharness`), the Claude SDK bridge as well: the `claude.sdk` flag is on by default and routes those turns through `termorcharness-claude-sdk`. A package carries it beside `termorcharnessd`; a source checkout builds it with `(cd claude-sdk && bun run build)` into `claude-sdk/dist/`, and the standalone CLI finds it through `TERMORCHARNESS_CLAUDE_SDK`, `runtime/claude-sdk/` in the data directory, or beside its own executable. Without it such a turn fails with an error naming where it looked; `claude.sdk=off` goes back to driving `claude -p` directly (`crates/termorcharness-engine-claude/src/sdk.rs`).
+- OpenRouter models need an OpenRouter key and go through the host (Codescape); the standalone CLI has no OpenRouter engine and rejects any engine name outside its list (`termorcharness --help`).
 - Platform limits under the engine sandbox (on by default): on Linux, OpenCode and the Claude CLI account are refused ([Linux](docs/agents/linux.md)). Which engines start on Windows has not been verified on a Windows machine.
 - Python 3.11 or later for the kernel.
 - To build from source: stable Rust, Git, and [Bun](https://bun.sh) for the Claude bridge, the package script and the TypeScript tooling.
@@ -24,20 +24,20 @@ Codeharness is a Rust harness that drives coding engines (Claude Code, the Codex
 ### Install in Codescape
 
 1. Build an archive on an Apple Silicon Mac (below).
-2. In Codescape (its interface is in French), open **Réglages → Extensions → Choisir un paquet…** and select the `codeharness-*.tar.gz` it printed. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-codeharness)
+2. In Codescape (its interface is in French), open **Réglages → Extensions → Choisir un paquet…** and select the `termorcharness-*.tar.gz` it printed. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-termorcharness)
 
 There is no CI: archives are built locally. To build one, clone the repository and run:
 
 ```sh
-git clone https://github.com/makescape/codeharness.git
-cd codeharness
+git clone https://github.com/makescape/termorcharness.git
+cd termorcharness
 (cd claude-sdk && bun install --frozen-lockfile && bun run build)
 bun scripts-package.ts --archive
 ```
 
 ### Build for Windows
 
-On Windows 11, the same two steps build `codeharnessd.exe` and the Claude bridge with the MSVC toolchain. The daemon has no socket there: a client starts `bin\codeharnessd.exe --stdio --data <directory>` and exchanges JSON lines with it on its standard streams. [Daemon guide](docs/agents/codeharnessd-daemon.md)
+On Windows 11, the same two steps build `termorcharnessd.exe` and the Claude bridge with the MSVC toolchain. The daemon has no socket there: a client starts `bin\termorcharnessd.exe --stdio --data <directory>` and exchanges JSON lines with it on its standard streams. [Daemon guide](docs/agents/termorcharnessd-daemon.md)
 
 ```powershell
 cd claude-sdk; bun install --frozen-lockfile; bun run build; cd ..
@@ -46,16 +46,16 @@ bun scripts-package.ts --archive
 
 ### Install the standalone CLI
 
-Run these commands from the Codeharness checkout.
+Run these commands from the Termorcharness checkout.
 
 ```sh
-cargo install --path . --bin codeharness --locked --root "$HOME/.local"
-"$HOME/.local/bin/codeharness" --version
+cargo install --path . --bin termorcharness --locked --root "$HOME/.local"
+"$HOME/.local/bin/termorcharness" --version
 ```
 
-To remove the CLI, run `cargo uninstall --root "$HOME/.local" codeharness`. The install prefix and the harness data directory are independent.
+To remove the CLI, run `cargo uninstall --root "$HOME/.local" termorcharness`. The install prefix and the harness data directory are independent.
 
-The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Application Support/codeharness`, on Linux too, where this macOS-style path is a known limit ([Linux](docs/agents/linux.md#known-limits)). The CLI takes another with `--data <directory>`, the host and `codeharnessd` with `CODEHARNESS_DATA`.
+The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Application Support/termorcharness`, on Linux too, where this macOS-style path is a known limit ([Linux](docs/agents/linux.md#known-limits)). The CLI takes another with `--data <directory>`, the host and `termorcharnessd` with `TERMORCHARNESS_DATA`.
 
 ## Development
 
@@ -65,36 +65,36 @@ The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Appl
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint all Rust targets. |
 | `cargo test --workspace` | Run the Rust workspace tests. |
 | `(cd claude-sdk && bun run check && bun test && bun run build)` | Type-check, test, and build the Claude bridge. |
-| `cargo test -p codeharness-rpc` | Verify the generated TypeScript contract. |
-| `CODEHARNESS_WRITE_CONTRACT=1 cargo test -p codeharness-rpc typescript` | Regenerate the TypeScript contract. |
+| `cargo test -p termorcharness-rpc` | Verify the generated TypeScript contract. |
+| `TERMORCHARNESS_WRITE_CONTRACT=1 cargo test -p termorcharness-rpc typescript` | Regenerate the TypeScript contract. |
 
-The full workspace suite requires the pinned Claude Code and OpenCode binaries listed in [engine programs](docs/agents/engine-programs.md). Native stream tests use a local fake provider. CLI contract tests that allow skips fail when a required binary is missing if `CODEHARNESS_CONTRACT_REQUIRED=1` is set.
+The full workspace suite requires the pinned Claude Code and OpenCode binaries listed in [engine programs](docs/agents/engine-programs.md). Native stream tests use a local fake provider. CLI contract tests that allow skips fail when a required binary is missing if `TERMORCHARNESS_CONTRACT_REQUIRED=1` is set.
 
 Use an explicit data directory when inspecting a development profile. `cargo run -- status --data <directory>` shows the profile status. `cargo run -- api get "/v1/outcomes?since=24h" --data <directory>` reads recent failures from a running host.
 
 ### Feature flags
 
-[`crates/codeharness-core/src/flags.rs`](crates/codeharness-core/src/flags.rs) defines 36 flags, each with a short description. All are Experimental (30) or Beta (6); five are on by default: `claude.sdk`, `engine.sandbox`, `kernel.jobs`, `kernel.python_env` and `web.access`. A flag never switches off the sandbox's floor, the permission policy or the tool checks.
+[`crates/termorcharness-core/src/flags.rs`](crates/termorcharness-core/src/flags.rs) defines 36 flags, each with a short description. All are Experimental (30) or Beta (6); five are on by default: `claude.sdk`, `engine.sandbox`, `kernel.jobs`, `kernel.python_env` and `web.access`. A flag never switches off the sandbox's floor, the permission policy or the tool checks.
 
-Each value comes from the last of these that sets it: the default, then `flags.json` in the data directory, then `CODEHARNESS_FLAGS` (comma-separated, `name=on`, `name=off`, or a bare `name` for on), then `--flag name=on` on the CLI. An unknown name or value is an error. `codeharness flags` lists every flag with its value and source; `codeharness flags set <flag> on|off|default` writes or removes it in `flags.json`.
+Each value comes from the last of these that sets it: the default, then `flags.json` in the data directory, then `TERMORCHARNESS_FLAGS` (comma-separated, `name=on`, `name=off`, or a bare `name` for on), then `--flag name=on` on the CLI. An unknown name or value is an error. `termorcharness flags` lists every flag with its value and source; `termorcharness flags set <flag> on|off|default` writes or removes it in `flags.json`.
 
 ## Client integration
 
-Rust clients pin `codeharness-host`, `codeharness-rpc`, `codeharness-platform`, and the launcher crates to an immutable Git revision and maintain their own Cargo lockfile. Desktop builds leave the host's `server` feature disabled. Install [the generated TypeScript client](packages/harness-client/README.md) with Bun from that same revision.
+Rust clients pin `termorcharness-host`, `termorcharness-rpc`, `termorcharness-platform`, and the launcher crates to an immutable Git revision and maintain their own Cargo lockfile. Desktop builds leave the host's `server` feature disabled. Install [the generated TypeScript client](packages/harness-client/README.md) with Bun from that same revision.
 
-Codescape pins the repository, version, and revision in [`harness.lock`](https://github.com/makescape/codescape/blob/main/harness.lock). Its `make harness` target builds the pinned revision and installs the package. The native Claude bridge can also be supplied separately as `claude-sdk/dist/codeharness-claude-sdk` with its `manifest.json`. [Bridge packaging](claude-sdk/README.md)
+Codescape pins the repository, version, and revision in [`harness.lock`](https://github.com/makescape/codescape/blob/main/harness.lock). Its `make harness` target builds the pinned revision and installs the package. The native Claude bridge can also be supplied separately as `claude-sdk/dist/termorcharness-claude-sdk` with its `manifest.json`. [Bridge packaging](claude-sdk/README.md)
 
 ## Security
 
-[Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. In short, under a confining backend: the kernel is confined in Plan, Ask and Auto, and runs outside the sandbox in Full access; engines run under their own sandbox profile unless `engine.sandbox` is turned off. On an SSH machine without a sandbox backend, `codeharness-server` falls back to `host`, where the kernel in every mode, the other children, the engine and stdio MCP servers run with the account's rights. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
+[Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. In short, under a confining backend: the kernel is confined in Plan, Ask and Auto, and runs outside the sandbox in Full access; engines run under their own sandbox profile unless `engine.sandbox` is turned off. On an SSH machine without a sandbox backend, `termorcharness-server` falls back to `host`, where the kernel in every mode, the other children, the engine and stdio MCP servers run with the account's rights. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
 
 ## Repository layout
 
 - Core runtime, engines, kernels, containment, Git, and storage. [crates/](crates/)
-- Machine host and versioned RPC contract. [host/codeharness-host/](host/codeharness-host/) · [host/codeharness-rpc/](host/codeharness-rpc/)
+- Machine host and versioned RPC contract. [host/termorcharness-host/](host/termorcharness-host/) · [host/termorcharness-rpc/](host/termorcharness-rpc/)
 - Claude Agent SDK bridge and generated TypeScript client. [claude-sdk/](claude-sdk/) · [packages/harness-client/](packages/harness-client/)
 - Standalone CLI and integration tests. [src/](src/) · [tests/](tests/)
-- Bundled use cases, benchmark tools, and Terminal-Bench runners. [Case fixtures](crates/codeharness-bench/fixtures/) · [Benchmark tools](tools/bench/) · [Terminal-Bench](tbench/)
+- Bundled use cases, benchmark tools, and Terminal-Bench runners. [Case fixtures](crates/termorcharness-bench/fixtures/) · [Benchmark tools](tools/bench/) · [Terminal-Bench](tbench/)
 
 ## Documentation
 
@@ -102,4 +102,4 @@ Topic guides are in [docs/agents/](docs/agents/), starting with [the architectur
 
 ## Licence
 
-Codeharness is under the [Apache License, Version 2.0](LICENSE); [NOTICE](NOTICE) names what it bundles under another licence.
+Termorcharness is under the [Apache License, Version 2.0](LICENSE); [NOTICE](NOTICE) names what it bundles under another licence.

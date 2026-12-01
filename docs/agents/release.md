@@ -1,17 +1,17 @@
-## Preparing a release of codeharness
+## Preparing a release of termorcharness
 
 This page covers what this repository builds and checks for a release, and its signed catalog. The Codescape app
-bundle belongs to the desktop app (`docs/codeharness-release.md` in the Codescape repository).
+bundle belongs to the desktop app (`docs/termorcharness-release.md` in the Codescape repository).
 
 ## Version and tags
 
 There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.4 today). Every crate takes it
-(`version.workspace = true`); it is read as `codeharness_core::VERSION`, journaled in each `task.created`
-(`codeharnessVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
+(`version.workspace = true`); it is read as `termorcharness_core::VERSION`, journaled in each `task.created`
+(`termorcharnessVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
 (`claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `claude-sdk/dist/manifest.json`.
 
 A package carries a build id, `<version>+<7-character commit>`, with `.dirty.<UTC time>` appended when tracked files
-have uncommitted changes (`scripts-package.ts`). It is baked into `codeharnessd` (`CODEHARNESS_BUILD_ID`, read by
+have uncommitted changes (`scripts-package.ts`). It is baked into `termorcharnessd` (`TERMORCHARNESS_BUILD_ID`, read by
 `daemon/local.rs`) and written as `version` in the package's `harness.json`, so the manifest and the running daemon
 report the same id.
 
@@ -23,7 +23,7 @@ This repository defines no data compatibility floor. The floor that refuses a do
 
 ## Building the package
 
-The package is what Codescape installs: `bin/codeharnessd`, `bin/codeharness-claude-sdk` beside it, the `LICENSE`
+The package is what Codescape installs: `bin/termorcharnessd`, `bin/termorcharness-claude-sdk` beside it, the `LICENSE`
 (Apache-2.0) and `NOTICE` that go with any copy, `LICENSE.models-dev` (the MIT text of the catalog the daemon
 embeds), and a `harness.json` manifest that pins each file by SHA-256 and
 executable bit, with the build id, the target triple, the launch program, the RPC protocol and the bridge's SDK
@@ -34,9 +34,9 @@ version.
 bun scripts-package.ts --archive
 ```
 
-`scripts-package.ts` builds `codeharnessd` in release mode (`cargo build --release --locked`) for the host triple
+`scripts-package.ts` builds `termorcharnessd` in release mode (`cargo build --release --locked`) for the host triple
 reported by `rustc -vV`, refuses a bridge built for another version or target or whose file does not match its
-manifest, and writes the folder `dist/packages/codeharness-<build id>-<target>/` (or under `--out <dir>`). With
+manifest, and writes the folder `dist/packages/termorcharness-<build id>-<target>/` (or under `--out <dir>`). With
 `--archive` it also writes the `.tar.gz` beside it and prints its path. `--sdk <dir>` takes the bridge from another
 folder. (`packages/harness-client` is something else: the generated TypeScript client of the RPC contract.)
 
@@ -55,20 +55,20 @@ release workflow from the tag (according to Codescape's runbook; that workflow i
 
 ## Package smoke test
 
-`host/codeharness-host/tests/package_smoke.rs` checks a built archive. Run it after building:
+`host/termorcharness-host/tests/package_smoke.rs` checks a built archive. Run it after building:
 
 ```sh
 (cd claude-sdk && bun install --frozen-lockfile && bun run build)
 archive=$(bun scripts-package.ts --archive)
-CODEHARNESS_PACKAGE="$archive" CODEHARNESS_CONTRACT_REQUIRED=1 cargo test -p codeharness-host --test package_smoke
+TERMORCHARNESS_PACKAGE="$archive" TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test -p termorcharness-host --test package_smoke
 ```
 
-`CODEHARNESS_PACKAGE` names the archive or a package folder; without it the test is skipped, and
-`CODEHARNESS_CONTRACT_REQUIRED=1` turns any skip (no package, no sandbox, no Python 3) into a failure.
+`TERMORCHARNESS_PACKAGE` names the archive or a package folder; without it the test is skipped, and
+`TERMORCHARNESS_CONTRACT_REQUIRED=1` turns any skip (no package, no sandbox, no Python 3) into a failure.
 
 What runs: the test file is `#![cfg(unix)]`, so on Windows it compiles to zero tests. On macOS or Linux, with a package, it runs three tests against scripted agents
 (`fake_claude.py`, `daemon_codex.py`: no model call, no account), each daemon started as Codescape starts it
-(`--codeharnessd --data <folder>`) in a throwaway folder, with `engine.sandbox` and `kernel.python_env` off in its
+(`--termorcharnessd --data <folder>`) in a throwaway folder, with `engine.sandbox` and `kernel.python_env` off in its
 data (the scripted agents live in the checkout, which the engine profile denies); the kernel stays in the machine's
 sandbox. What each asserts:
 
@@ -76,10 +76,10 @@ sandbox. What each asserts:
   its execute bit. Not checked: a file of the archive that the manifest does not list (an extra file passes), and
   that a file not marked executable lacks the bit.
 - **Claude** (`the_packaged_claude_bridge_runs_a_turn_with_run_code`): `server_version` equals the manifest's
-  `version`; with `CODEHARNESS_CLAUDE_SDK` removed, a folder task in Auto ends idle with no `error` update, no
+  `version`; with `TERMORCHARNESS_CLAUDE_SDK` removed, a folder task in Auto ends idle with no `error` update, no
   `failed` state and no `turn.failed` in its transcript; the transcript contains `total 8` somewhere (the cell's
   output: this can match the tool result alone, it does not prove an assistant answer); the scripted CLI recorded a
-  `run_code` answer that is not an error; and the CLI's recorded parent is `bin/codeharness-claude-sdk` of the
+  `run_code` answer that is not an error; and the CLI's recorded parent is `bin/termorcharness-claude-sdk` of the
   installed copy.
 - **Codex** (`the_packaged_daemon_runs_a_codex_turn_with_run_code`): the same turn checks, then `hello.txt` written
   by the cell holds `bonjour`.
@@ -104,13 +104,13 @@ bridge.
 ## Contract drift
 
 To check a newer Codex, Claude Code or OpenCode release against the contract, install it and run its engine's
-contract tests with `CODEHARNESS_<ENGINE>` pointing at the program, `CODEHARNESS_<ENGINE>_CONTRACT_VERSION` set to
-its exact version and `CODEHARNESS_CONTRACT_REQUIRED=1`:
+contract tests with `TERMORCHARNESS_<ENGINE>` pointing at the program, `TERMORCHARNESS_<ENGINE>_CONTRACT_VERSION` set to
+its exact version and `TERMORCHARNESS_CONTRACT_REQUIRED=1`:
 
 ```sh
-cargo test -p codeharness-engine-codex --test contract
-cargo test -p codeharness-engine-claude --test contract --test sdk_contract   # bridge built first
-cargo test -p codeharness-engine-acp --test opencode
+cargo test -p termorcharness-engine-codex --test contract
+cargo test -p termorcharness-engine-claude --test contract --test sdk_contract   # bridge built first
+cargo test -p termorcharness-engine-acp --test opencode
 ```
 
 The tests are `#![cfg(unix)]`. A pass is evidence for that version on that platform only: to adopt it, follow the

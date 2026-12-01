@@ -2,10 +2,10 @@
 
 ## Harness on Linux
 
-On Linux, the `landlock` backend (DEV-ESC-27, `codeharness-sandbox/src/linux/`) is selected without an environment variable as soon as the kernel has Landlock ABI 4 (Linux 6.7: files and TCP ports) and unprivileged user namespaces work, including `/proc` in the PID namespace; otherwise there is no backend, and the refusal names the situation and what to do (table under "When the sandbox cannot start"). A probe (`--probe` of the launcher) checks this once per process. `CODEHARNESS_SANDBOX=none` always refuses; `host` (`codeharness-server`) and `container` (bench), when explicitly selected, take precedence over Landlock. `codeharness-server` (SSH machine) also uses Landlock when available on the machine, and sets `CODEHARNESS_SANDBOX=host` only as a fallback, with the reason for that refusal (DEV-ESC-86, 08/11/2026, `remote-hosts.md`); the static musl binary compiles and applies Landlock and seccomp as they are (measured on 08/11/2026 in Docker, aarch64).
+On Linux, the `landlock` backend (DEV-ESC-27, `termorcharness-sandbox/src/linux/`) is selected without an environment variable as soon as the kernel has Landlock ABI 4 (Linux 6.7: files and TCP ports) and unprivileged user namespaces work, including `/proc` in the PID namespace; otherwise there is no backend, and the refusal names the situation and what to do (table under "When the sandbox cannot start"). A probe (`--probe` of the launcher) checks this once per process. `TERMORCHARNESS_SANDBOX=none` always refuses; `host` (`termorcharness-server`) and `container` (bench), when explicitly selected, take precedence over Landlock. `termorcharness-server` (SSH machine) also uses Landlock when available on the machine, and sets `TERMORCHARNESS_SANDBOX=host` only as a fallback, with the reason for that refusal (DEV-ESC-86, 08/11/2026, `remote-hosts.md`); the static musl binary compiles and applies Landlock and seccomp as they are (measured on 08/11/2026 in Docker, aarch64).
 Measured on Linux 7.2 (OrbStack, aarch64), ABI 10, in a `rust:1` container launched with `--security-opt seccomp=unconfined` (Docker's seccomp profile refuses `unshare`) and `--security-opt systempaths=unconfined` (a masked `/proc` cannot be remounted), never `--privileged`.
 
-Every child goes through a launcher, as on Windows: the executable itself (`--codeharness-sandbox-launch`, `run_launcher_if_asked` at the start of `main`), or the `codeharness-sandbox-launch` binary next to a test binary. No `pre_exec`: the harness has threads, and after a `fork` it could neither allocate nor enter a user namespace (`unshare(CLONE_NEWUSER)` is refused for a process with multiple threads). Three processes: the launcher, held by the caller, enters new user (same uid), mount and PID namespaces, prepares mounts and relays its signals; init, PID 1 in the namespace, mounts its `/proc`, reaps orphans and dies with the launcher (`PDEATHSIG`); the program is confined by Landlock then seccomp just before its `exec`. When init dies, the kernel kills the whole PID namespace: a `setsid` or double `fork` from a cell survives neither its kernel nor the harness. The launcher exits like the program (code or same signal). A cell sees the pids in its namespace, not those of the host.
+Every child goes through a launcher, as on Windows: the executable itself (`--termorcharness-sandbox-launch`, `run_launcher_if_asked` at the start of `main`), or the `termorcharness-sandbox-launch` binary next to a test binary. No `pre_exec`: the harness has threads, and after a `fork` it could neither allocate nor enter a user namespace (`unshare(CLONE_NEWUSER)` is refused for a process with multiple threads). Three processes: the launcher, held by the caller, enters new user (same uid), mount and PID namespaces, prepares mounts and relays its signals; init, PID 1 in the namespace, mounts its `/proc`, reaps orphans and dies with the launcher (`PDEATHSIG`); the program is confined by Landlock then seccomp just before its `exec`. When init dies, the kernel kills the whole PID namespace: a `setsid` or double `fork` from a cell survives neither its kernel nor the harness. The launcher exits like the program (code or same signal). A cell sees the pids in its namespace, not those of the host.
 
 Confinement does not use cgroup v2: only the `user@<uid>.service` subtree of a systemd session is delegated to the user; an SSH session is not, and Docker mounts `/sys/fs/cgroup` read-only (measured). The PID namespace serves this role without root or delegation. A kernel's memory and CPU caps (DEV-ESC-87) use cgroup v2 when delegated, otherwise monitoring from the host: `docs/agents/kernel-limits.md`.
 
@@ -17,7 +17,7 @@ Confinement does not use cgroup v2: only the `user@<uid>.service` subtree of a s
 
 ### Known limits
 
-- The default data folder is still `~/Library/Application Support/codeharness` on Linux, a macOS-style path; `CODEHARNESS_DATA` (host, `codeharnessd`) or `--data` (CLI) chooses another.
+- The default data folder is still `~/Library/Application Support/termorcharness` on Linux, a macOS-style path; `TERMORCHARNESS_DATA` (host, `termorcharnessd`) or `--data` (CLI) chooses another.
 - Moving it to the XDG location was tried and withdrawn on 29/11/2026: the new location first has to be reconciled with the sandbox's denied roots (a data home reached through a symlink, a store under a folder opened as a task) and with existing installations before it can be the default.
 
 ### When the sandbox cannot start
@@ -45,7 +45,7 @@ exit; the launcher's normal path reads and writes `/proc/self` without a bound a
 whose `/proc` stalls could not start a sandbox before this change either.
 
 In every case the whole Linux backend is refused: no kernel, engine or MCP server starts (fail closed;
-`codeharness-server` falls back to `host` with this reason).
+`termorcharness-server` falls back to `host` with this reason).
 
 | Reading (and the failed step it must match) | Remedy it makes relevant | Breadth |
 |---|---|---|
@@ -62,12 +62,12 @@ In every case the whole Linux backend is refused: no kernel, engine or MCP serve
 | `kernel.apparmor_restrict_unprivileged_userns = 1`, any namespace step, after the profile above | Last resort: that sysctl at 0, which lifts the restriction for the whole machine | protection off, whole machine |
 | `/proc` of the namespace refused (separate message, `ns::PROC_HELP`) | `--security-opt systempaths=unconfined` | protection off |
 
-A profile for the AppArmor remedy (path to adapt), in `/etc/apparmor.d/codeharness`:
+A profile for the AppArmor remedy (path to adapt), in `/etc/apparmor.d/termorcharness`:
 
 ```
 abi <abi/4.0>,
 include <tunables/global>
-profile codeharness /opt/codeharness/codeharness flags=(unconfined) {
+profile termorcharness /opt/termorcharness/termorcharness flags=(unconfined) {
   userns,
 }
 ```
@@ -138,7 +138,7 @@ tests below):
 
 - The placeholders are real files of the user's worktree while the kernel runs, which in a session is most of the time.
   `git status` lists `?? .env`, `?? Cargo.lock`, `?? bun.lock`, `?? .github` in a project that has none. Worse, a
-  turn's checkpoint runs `git add -A` (`codeharness-git`, `checkpoint::add_all`), so each placeholder is recorded as a
+  turn's checkpoint runs `git add -A` (`termorcharness-git`, `checkpoint::add_all`), so each placeholder is recorded as a
   new empty file in the task's change: applying or publishing it writes an empty `.env` or `Cargo.lock` into the project
   (read from the code; `git add -A` staging them is measured).
 - A host tool fills a placeholder as if the file were absent: `cargo metadata` wrote a 145-byte `Cargo.lock` into the
@@ -174,7 +174,7 @@ gives:
   placeholder exists, the launch fails and nothing lists it, so nothing removes it; a failed unlink also discards its
   record. Fix: track a creation before the fallible record write, and keep a record when its removal fails.
 
-**Tests** (`crates/codeharness-sandbox/tests/linux.rs`, run in the container above):
+**Tests** (`crates/termorcharness-sandbox/tests/linux.rs`, run in the container above):
 `under_the_absent_guard_an_absent_protected_path_cannot_be_created` (`open` for writing `EROFS`, `O_CREAT | O_EXCL`
 `EEXIST`, `rename` onto it `EBUSY`, `link` onto it `EEXIST`, `mkdir` `EEXIST`, beneath it `ENOTDIR`, the folder
 writable for other names, nothing left after a normal end; each attempt passes on a twin without the flag),
@@ -183,7 +183,7 @@ writable for other names, nothing left after a normal end; each attempt passes o
 `known_defect_a_placeholder_removed_on_the_host_lifts_the_protection` and
 `known_defect_git_sees_the_placeholders_while_the_kernel_runs` (`git status` and `git add -A`). With the flag off,
 `paths_denied_to_writes_stay_read_only_beneath_a_writable_root` and the end-to-end
-`the_kernel_cannot_write_a_protected_path_itself_but_codeharness_can_after_its_card` are unchanged.
+`the_kernel_cannot_write_a_protected_path_itself_but_termorcharness_can_after_its_card` are unchanged.
 
 **What would have to be true to turn it on by default**: the placeholders kept out of every git operation of the
 harness (checkpoints, the task's change, apply, publish) and out of what the user's tools see, which the real file
@@ -195,7 +195,7 @@ of the worktree), no deletion of a replaced or reused file, and one registry per
 
 ### Bench only: the reviewer's kernel without namespaces
 
-In `container` mode (`tbench` build, feature `container` of `codeharness-sandbox`) no child is wrapped, except the
+In `container` mode (`tbench` build, feature `container` of `termorcharness-sandbox`) no child is wrapped, except the
 read-only kernel of an auxiliary session (reviewer, compaction summary: `KernelConfig::confined_in_container`, set
 by `runtime/auxiliary.rs`). It goes through the same launcher in a mode without namespaces (`--landlock-only`,
 `linux/landlock_only.rs`, unknown to the default build): descriptors above 4 closed, every capability dropped,

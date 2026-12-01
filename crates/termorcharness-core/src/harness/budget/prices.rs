@@ -1,0 +1,487 @@
+//! Public API prices per model, the only table of them in termorcharness: the cost of a
+//! task is an API-equivalent cost, as `harness/BENCH.md` computes it, even on a
+//! subscription. A model absent from the table has no price: never one guessed.
+//!
+//! A price may have tiers by prompt size: a request whose prompt is over a tier's
+//! threshold is billed wholly at that tier's rates.
+use crate::usage::TokenUsage;
+use std::sync::OnceLock;
+
+/// When the compiled prices below were read, journaled with every cost (`pricesAsOf`).
+pub const PRICES_AS_OF: &str = "2026-11-26";
+
+/// Dollars per million tokens. `None`: the provider bills no such tokens, or the
+/// price is not known; tokens of that kind then leave the cost unknown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rates {
+    pub input: f64,
+    pub cache_read: f64,
+    /// The provider's shorter cache write (5 minutes at Anthropic).
+    pub cache_write: Option<f64>,
+    /// Its longer cache write (one hour at Anthropic), or of a duration not said.
+    pub cache_write_long: Option<f64>,
+    pub output: f64,
+}
+
+/// Rates of a request whose prompt (input, cache reads and cache writes) is over
+/// `above` tokens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tier {
+    pub above: u64,
+    pub rates: Rates,
+}
+
+/// The price of a model: its standard rates, then its tiers by ascending threshold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Price {
+    pub standard: Rates,
+    pub tiers: Vec<Tier>,
+}
+
+impl Price {
+    /// The rates of a request of `prompt` tokens, and whether a tier was applied.
+    fn rates_for(&self, prompt: u64) -> (&Rates, bool) {
+        match self.tiers.iter().rev().find(|tier| prompt > tier.above) {
+            Some(tier) => (&tier.rates, true),
+            None => (&self.standard, false),
+        }
+    }
+}
+
+/// What tokens cost. `estimated`: the dollars may be above what the provider bills,
+/// never below (a tier applied to a report that may hold several requests, or a
+/// request's tier carried within its turn); otherwise the table's prices applied
+/// exactly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cost {
+    pub usd: f64,
+    pub estimated: bool,
+}
+
+/// The compiled table, with each model's tiers.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Prices {
+    models: Vec<(String, Price)>,
+}
+
+/// Sources: Anthropic first-party API prices (the pricing page of the Claude
+/// platform documentation, read 2026-11-13: every Claude row below, cache reads
+/// included; Claude Opus 5 and Claude Opus 4.8 added 2026-11-22, the models Claude
+/// Code fell back to after Opus 5.5 refusals with `claude.refusal_fallback` (Opus 4.8
+/// for a `cyber` refusal); cache writes at 1.25× the input for 5 minutes and 2× for one hour,
+/// which the costs Claude Code journaled confirm for Opus 5.5 in `BENCH.md`),
+/// OpenAI through LiteLLM as Harbor counts Codex (`BENCH.md`, Terminal-Bench);
+/// gpt-6.2-sol and gpt-6.2-astra from OpenAI's API pricing page and model pages,
+/// read 2026-11-26 (standard tier), with their long-context rate ([`LONG_CONTEXT`]).
+/// Not known for either: their cache writes (30 min and 12 h), whose tokens leave the
+/// cost unknown. Claude Haiku 5.5 is left out: its price depends on the size of each
+/// prompt, which was not read. Fast tiers are left out too.
+const STANDARD: &[(&str, Rates)] = &[
+    (
+        "claude-opus-5-5",
+        Rates {
+            input: 4.0,
+            cache_read: 0.20,
+            cache_write: Some(5.0),
+            cache_write_long: Some(8.0),
+            output: 20.0,
+        },
+    ),
+    (
+        "claude-opus-5",
+        Rates {
+            input: 5.0,
+            cache_read: 0.50,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
+        },
+    ),
+    (
+        "claude-opus-4-8",
+        Rates {
+            input: 5.0,
+            cache_read: 0.50,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
+        },
+    ),
+    (
+        "claude-sonnet-5-5",
+        Rates {
+            input: 2.0,
+            cache_read: 0.10,
+            cache_write: Some(2.5),
+            cache_write_long: Some(4.0),
+            output: 10.0,
+        },
+    ),
+    (
+        "claude-fable-5-2",
+        Rates {
+            input: 8.0,
+            cache_read: 0.20,
+            cache_write: Some(10.0),
+            cache_write_long: Some(16.0),
+            output: 40.0,
+        },
+    ),
+    (
+        "claude-fable-5-1",
+        Rates {
+            input: 10.0,
+            cache_read: 0.25,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        },
+    ),
+    (
+        "gpt-6.1-sol",
+        Rates {
+            input: 2.0,
+            cache_read: 0.10,
+            cache_write: None,
+            cache_write_long: None,
+            output: 10.0,
+        },
+    ),
+    (
+        "gpt-6.2-sol",
+        Rates {
+            input: 2.0,
+            cache_read: 0.10,
+            cache_write: None,
+            cache_write_long: None,
+            output: 10.0,
+        },
+    ),
+    (
+        "gpt-6.2-astra",
+        Rates {
+            input: 8.0,
+            cache_read: 0.40,
+            cache_write: None,
+            cache_write_long: None,
+            output: 40.0,
+        },
+    ),
+];
+
+/// The long-context rate of GPT-6.2 (same reading as [`STANDARD`], 2026-11-26): a
+/// request over 272K input tokens has its input and cache reads doubled and its
+/// output at 1.5×. The threshold is read as 272 000 tokens of the whole prompt,
+/// cache included, the reading that never bills too little.
+const LONG_CONTEXT: &[(&str, Tier)] = &[
+    (
+        "gpt-6.2-sol",
+        Tier {
+            above: 272_000,
+            rates: Rates {
+                input: 4.0,
+                cache_read: 0.20,
+                cache_write: None,
+                cache_write_long: None,
+                output: 15.0,
+            },
+        },
+    ),
+    (
+        "gpt-6.2-astra",
+        Tier {
+            above: 272_000,
+            rates: Rates {
+                input: 16.0,
+                cache_read: 0.80,
+                cache_write: None,
+                cache_write_long: None,
+                output: 60.0,
+            },
+        },
+    ),
+];
+
+impl Prices {
+    /// The compiled table, built once.
+    pub(super) fn table() -> &'static Self {
+        static TABLE: OnceLock<Prices> = OnceLock::new();
+        TABLE.get_or_init(Self::compiled)
+    }
+
+    fn compiled() -> Self {
+        let models = STANDARD
+            .iter()
+            .map(|(id, standard)| {
+                let tiers = LONG_CONTEXT
+                    .iter()
+                    .filter(|(tiered, _)| tiered == id)
+                    .map(|(_, tier)| *tier)
+                    .collect();
+                (
+                    (*id).to_owned(),
+                    Price {
+                        standard: *standard,
+                        tiers,
+                    },
+                )
+            })
+            .collect();
+        Self { models }
+    }
+
+    /// The price of `model`, named as the provider does or after a provider prefix
+    /// (`anthropic/claude-opus-5-5`, as an ACP agent names it).
+    pub(super) fn price(&self, model: &str) -> Option<&Price> {
+        let bare = model.rsplit('/').next().unwrap_or(model);
+        self.models
+            .iter()
+            .find(|(id, _)| id == bare)
+            .map(|(_, price)| price)
+    }
+
+    /// What `usage` costs, its requests taken as at least `floor` prompt tokens each
+    /// when that is more than its own prompt: `None` when its model or one of its
+    /// kinds of tokens has no price.
+    pub(super) fn cost(&self, usage: &TokenUsage, floor: u64) -> Option<Cost> {
+        let price = self.price(usage.model.as_deref()?)?;
+        let prompt = prompt_tokens(usage);
+        let (rates, tiered) = price.rates_for(prompt.max(floor));
+        let billed = |tokens: u64, per_million: Option<f64>| match tokens {
+            0 => Some(0.0),
+            n => per_million.map(|p| n as f64 * p / 1_000_000.0),
+        };
+        let usd = billed(usage.input, Some(rates.input))?
+            + billed(usage.cache_read, Some(rates.cache_read))?
+            + billed(usage.cache_write, rates.cache_write)?
+            + billed(usage.cache_write_long, rates.cache_write_long)?
+            + billed(usage.output, Some(rates.output))?;
+        // A cost that is not a number is no cost: unknown, never journaled as `null`.
+        if !usd.is_finite() {
+            return None;
+        }
+        Some(Cost {
+            usd,
+            estimated: tiered,
+        })
+    }
+}
+
+/// The tokens of the prompt, which a tier's threshold measures.
+pub(super) fn prompt_tokens(usage: &TokenUsage) -> u64 {
+    // Saturating: a wrapped sum would pick a cheaper tier.
+    [usage.cache_read, usage.cache_write, usage.cache_write_long]
+        .into_iter()
+        .fold(usage.input, u64::saturating_add)
+}
+
+/// The compiled price of `model` ([`Prices::price`]).
+pub fn price(model: &str) -> Option<Price> {
+    Prices::table().price(model).cloned()
+}
+
+/// What `usage` costs in dollars at the compiled prices; `None` when its model or
+/// one of its kinds of tokens has no price.
+pub fn cost(usage: &TokenUsage) -> Option<f64> {
+    Prices::table().cost(usage, 0).map(|cost| cost.usd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(model: Option<&str>) -> TokenUsage {
+        TokenUsage {
+            model: model.map(str::to_owned),
+            input: 1_000_000,
+            cache_read: 1_000_000,
+            cache_write: 0,
+            cache_write_long: 1_000_000,
+            output: 1_000_000,
+        }
+    }
+
+    fn request(model: &str, input: u64, cache_read: u64, output: u64) -> TokenUsage {
+        TokenUsage {
+            model: Some(model.into()),
+            input,
+            cache_read,
+            output,
+            ..TokenUsage::default()
+        }
+    }
+
+    #[test]
+    fn a_known_model_is_priced_by_kind_of_token() {
+        // 4 + 0.20 + 8 + 20, BENCH.md's decomposition of Opus 5.5.
+        let opus = cost(&usage(Some("claude-opus-5-5"))).unwrap();
+        assert!((opus - 32.2).abs() < 1e-9, "{opus}");
+        let prefixed = cost(&usage(Some("anthropic/claude-opus-5-5"))).unwrap();
+        assert!((prefixed - opus).abs() < 1e-9);
+        // 5 + 0.50 + 10 + 25: Opus 5, which answers after an Opus 5.5 refusal, is priced too
+        // (a whole Terminal-Bench task had no cost without it, 22/11/2026).
+        let fallback = cost(&usage(Some("claude-opus-5"))).unwrap();
+        assert!((fallback - 40.5).abs() < 1e-9, "{fallback}");
+        // Same prices for Opus 4.8, the fallback of a `cyber` refusal.
+        let cyber = cost(&usage(Some("claude-opus-4-8"))).unwrap();
+        assert!((cyber - 40.5).abs() < 1e-9, "{cyber}");
+        // 8 + 0.20 + 16 + 40: workers and sub-agents of a Fable session are priced too.
+        let fable = cost(&usage(Some("claude-fable-5-2"))).unwrap();
+        assert!((fable - 64.2).abs() < 1e-9, "{fable}");
+        // 2 + 0.10 + 4 + 10: Sonnet 5.5 reads its cache at half the price of Opus 5.5.
+        let sonnet = cost(&usage(Some("claude-sonnet-5-5"))).unwrap();
+        assert!((sonnet - 16.1).abs() < 1e-9, "{sonnet}");
+    }
+
+    #[test]
+    fn a_cache_write_is_priced_at_its_duration() {
+        let prices = Prices::table();
+        let write = |short: u64, long: u64| TokenUsage {
+            model: Some("claude-opus-5-5".into()),
+            cache_write: short,
+            cache_write_long: long,
+            ..TokenUsage::default()
+        };
+        // 1.25× the input for 5 minutes, 2× for an hour (or a duration not said).
+        let short = prices.cost(&write(1_000_000, 0), 0).unwrap();
+        assert_eq!(
+            short,
+            Cost {
+                usd: 5.0,
+                estimated: false
+            }
+        );
+        let long = prices.cost(&write(0, 1_000_000), 0).unwrap();
+        assert_eq!(
+            long,
+            Cost {
+                usd: 8.0,
+                estimated: false
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_price_is_never_guessed() {
+        assert_eq!(cost(&usage(None)), None);
+        assert_eq!(cost(&usage(Some("claude-opus-5-5@fast"))), None);
+        assert_eq!(cost(&usage(Some("llama-local"))), None);
+        assert_eq!(cost(&usage(Some("claude-haiku-5-5"))), None);
+        // OpenAI cache writes have no known price: such tokens leave the cost unknown,
+        // under the long-context tier too.
+        assert_eq!(cost(&usage(Some("gpt-6.1-sol"))), None);
+        assert_eq!(cost(&usage(Some("gpt-6.2-sol"))), None);
+        let codex = TokenUsage {
+            cache_write_long: 0,
+            ..usage(Some("gpt-6.1-sol"))
+        };
+        assert!((cost(&codex).unwrap() - 12.1).abs() < 1e-9);
+        // GPT-6.1 Sol has no long-context tier in the table: its 2 M token prompt
+        // stays at the standard rate, as before.
+        assert!(Prices::table()
+            .price("gpt-6.1-sol")
+            .unwrap()
+            .tiers
+            .is_empty());
+    }
+
+    #[test]
+    fn a_request_over_the_threshold_is_billed_wholly_at_its_tier() {
+        let prices = Prices::table();
+        // 272 000 prompt tokens: the standard rate, exact. 0.272 × 2 + 0.01 × 10.
+        let at = prices
+            .cost(&request("gpt-6.2-sol", 272_000, 0, 10_000), 0)
+            .unwrap();
+        assert!((at.usd - 0.644).abs() < 1e-9, "{at:?}");
+        assert!(!at.estimated);
+        // 300 000 uncached input tokens of Sol: 1.20 $ at the doubled rate, not 0.60 $,
+        // and the output at 1.5×: 0.01 × 15.
+        let over = prices
+            .cost(&request("gpt-6.2-sol", 300_000, 0, 10_000), 0)
+            .unwrap();
+        assert!((over.usd - 1.35).abs() < 1e-9, "{over:?}");
+        assert!(over.estimated, "a report may hold more than one request");
+        // Cache reads count in the prompt and are doubled too: 0.1 × 4 + 0.2 × 0.20.
+        let cached = prices
+            .cost(&request("gpt-6.2-sol", 100_000, 200_000, 0), 0)
+            .unwrap();
+        assert!((cached.usd - 0.44).abs() < 1e-9, "{cached:?}");
+        // Astra: 16 + 60 per million at the tier.
+        let astra = prices
+            .cost(&request("gpt-6.2-astra", 300_000, 0, 1_000), 0)
+            .unwrap();
+        assert!((astra.usd - (4.8 + 0.06)).abs() < 1e-9, "{astra:?}");
+        // A report without prompt, after a request over the threshold: its floor.
+        let rest = prices
+            .cost(&request("gpt-6.2-sol", 0, 0, 1_000_000), 300_000)
+            .unwrap();
+        assert_eq!(
+            rest,
+            Cost {
+                usd: 15.0,
+                estimated: true
+            }
+        );
+    }
+
+    #[test]
+    fn the_compiled_tiers_never_cost_less() {
+        for (id, price) in &Prices::table().models {
+            let mut before = &price.standard;
+            for tier in &price.tiers {
+                assert!(not_cheaper(before, &tier.rates), "{id}");
+                before = &tier.rates;
+            }
+        }
+        assert!(Prices::table().price("gpt-6.2-sol").unwrap().tiers.len() == 1);
+    }
+
+    #[test]
+    fn a_cost_that_is_not_a_number_is_unknown() {
+        // The largest counts a report can hold: prompt sizes saturate, never wrap.
+        let usage = TokenUsage {
+            model: Some("m".into()),
+            input: u64::MAX,
+            cache_read: u64::MAX,
+            cache_write: u64::MAX,
+            cache_write_long: u64::MAX,
+            output: u64::MAX,
+        };
+        assert_eq!(prompt_tokens(&usage), u64::MAX);
+        let rates = Rates {
+            input: 10.0,
+            cache_read: 1.0,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        };
+        let mut prices = Prices {
+            models: vec![(
+                "m".into(),
+                Price {
+                    standard: rates,
+                    tiers: Vec::new(),
+                },
+            )],
+        };
+        assert!(prices.cost(&usage, 0).unwrap().usd.is_finite());
+        prices.models[0].1.standard.input = f64::MAX;
+        assert_eq!(prices.cost(&usage, 0), None);
+    }
+
+    /// Whether `next` bills each kind of token at least as much as `before`: with a
+    /// floor carried within a turn, a cheaper higher tier would bill a short request
+    /// below its price. An unknown rate (`None`) is above any: a known one may not follow.
+    fn not_cheaper(before: &Rates, next: &Rates) -> bool {
+        let known = |before: Option<f64>, next: Option<f64>| match (before, next) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(before), Some(next)) => next >= before,
+        };
+        next.input >= before.input
+            && next.cache_read >= before.cache_read
+            && known(before.cache_write, next.cache_write)
+            && known(before.cache_write_long, next.cache_write_long)
+            && next.output >= before.output
+    }
+}

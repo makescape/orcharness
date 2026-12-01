@@ -1,17 +1,17 @@
 //! Real kernel, real AppContainer, real git on Windows. Skipped (with a message)
 //! when no Python 3 is installed.
 #![cfg(windows)]
-use codeharness::engine::ScriptedEngine;
-use codeharness::kernel::{self, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
-use codeharness::permissions::{Answer, Approver, Card, Decision};
-use codeharness::protocol::Stream;
-use codeharness::sandbox::testing;
-use codeharness::{Harness, HarnessConfig, NullSink};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use termorcharness::engine::ScriptedEngine;
+use termorcharness::kernel::{self, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use termorcharness::permissions::{Answer, Approver, Card, Decision};
+use termorcharness::protocol::Stream;
+use termorcharness::sandbox::testing;
+use termorcharness::{Harness, HarnessConfig, NullSink};
 
 fn python() -> Option<PathBuf> {
     let found = kernel::find_python();
@@ -40,7 +40,7 @@ impl ExecHandler for Recorder {
 }
 
 /// Laid out like the real data directory: outside the user's profile (under
-/// `C:\codeharness-tmp`), because git needs to `stat` every parent of its working directory.
+/// `C:\termorcharness-tmp`), because git needs to `stat` every parent of its working directory.
 struct Fixture {
     _data: tempfile::TempDir,
     secret: tempfile::TempDir,
@@ -331,7 +331,7 @@ fn write_file_reaches_a_subfolder_and_a_protected_one_asks_a_human() {
 out = []
 for path in ["rapport/mois/total.txt", ".github/ci.yml", r".github\deploy.yml", r"Z:\autre.txt"]:
     try:
-        codeharness.write_file(path, "x")
+        termorcharness.write_file(path, "x")
         out.append("écrit")
     except HostError:
         out.append("refusé")

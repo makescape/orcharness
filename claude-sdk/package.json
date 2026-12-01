@@ -1,5 +1,5 @@
 {
-  "name": "codeharness-claude-sdk",
+  "name": "termorcharness-claude-sdk",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",

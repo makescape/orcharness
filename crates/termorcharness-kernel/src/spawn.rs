@@ -1,0 +1,655 @@
+//! Starting the kernel process: script, sandbox command, environment, fd 3/4 channel.
+
+use crate::limits::Setup;
+use crate::python::{kernel_path, python_prefix, system_path};
+use crate::{python_env, Event, Kernel, KernelConfig, KernelError, KERNEL_SOURCE, OUTPUTS_DIR};
+use std::ffi::{OsStr, OsString};
+use std::io::{PipeReader, PipeWriter, Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use termorcharness_protocol::{self as protocol, FromKernel, ToKernel};
+use termorcharness_sandbox::{self as sandbox, SandboxError, SandboxProfile};
+
+const STDERR_TAIL: usize = 16 * 1024;
+
+fn install_script(runtime_dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(runtime_dir)?;
+    termorcharness_platform::restrict_dir(runtime_dir)?;
+    let path = runtime_dir.join("termorcharness_kernel.py");
+    // The embedded source is the only trusted copy: checked on every spawn, and
+    // replaced whole when it differs, never truncated in place. A kernel of the
+    // same data directory may be reading it at its start (two sub-agents at
+    // once): a truncated script ran empty and closed its channel.
+    let trusted = || std::fs::read(&path).is_ok_and(|text| text == KERNEL_SOURCE.as_bytes());
+    if trusted() {
+        return Ok(path);
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let partial = runtime_dir.join(format!(
+        ".termorcharness_kernel.py.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let mut file = termorcharness_platform::private_file(
+        std::fs::OpenOptions::new().write(true).create_new(true),
+    )
+    .open(&partial)?;
+    let written = std::io::Write::write_all(&mut file, KERNEL_SOURCE.as_bytes());
+    drop(file);
+    if let Err(error) = written.and_then(|()| std::fs::rename(&partial, &path)) {
+        let _ = std::fs::remove_file(&partial);
+        // Windows refuses to replace a file a kernel holds open: another spawn
+        // has put the same script in place meanwhile.
+        if !trusted() {
+            return Err(error);
+        }
+    }
+    Ok(path)
+}
+
+/// Credentials and settings of the engines and of termorcharness: a kernel in full
+/// access gets the user's environment, but it has no use for these. An ACP agent
+/// does not inherit them either (`termorcharness-engine-acp`): it runs on its own login.
+pub fn is_engine_variable(name: &std::ffi::OsStr) -> bool {
+    const PREFIXES: [&str; 8] = [
+        "ANTHROPIC",
+        "CLAUDE",
+        "CMUX",
+        "CODEX",
+        "TERMORCHARNESS",
+        "OPENAI",
+        "OPENROUTER",
+        "OPENCODE",
+    ];
+    let name = name.to_string_lossy().to_uppercase();
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// The kernel's process, started, before it says it is ready.
+struct Launched {
+    child: Child,
+    executable: PathBuf,
+    profile: SandboxProfile,
+    to_kernel: PipeWriter,
+    from_kernel: PipeReader,
+}
+
+impl Kernel {
+    pub fn spawn(config: &KernelConfig) -> Result<Self, KernelError> {
+        Self::spawn_with(config, serde_json::Map::new())
+    }
+
+    /// [`Self::spawn`], with JSON `variables` set in the namespace before the first cell.
+    pub fn spawn_with(
+        config: &KernelConfig,
+        variables: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, KernelError> {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut setup = Setup::prepare(config.limits);
+        let launched = match Self::launch(config, &setup) {
+            // Moving into a cgroup created for it may still be refused (a
+            // delegation without the parent's `cgroup.procs`): the caps fall
+            // back to the watcher, and the journal says why.
+            #[cfg(target_os = "linux")]
+            Err(KernelError::Spawn(error)) if setup.cgroup.is_some() => {
+                setup = setup.without_cgroup(format!(
+                    "cgroup v2 : le kernel n'a pas pu y entrer ({error}) : plafonds tenus par \
+                     échantillonnage"
+                ));
+                Self::launch(config, &setup)?
+            }
+            other => other?,
+        };
+        let Launched {
+            mut child,
+            executable,
+            profile,
+            to_kernel: to_kernel_w,
+            from_kernel: from_kernel_r,
+        } = launched;
+
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buffer) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut tail) = tail.lock() {
+                        tail.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                        if tail.len() > STDERR_TAIL {
+                            let cut = tail.len() - STDERR_TAIL;
+                            let cut = (cut..tail.len())
+                                .find(|i| tail.is_char_boundary(*i))
+                                .unwrap_or(0);
+                            tail.drain(..cut);
+                        }
+                    }
+                }
+            });
+        }
+        let (sender, events) = mpsc::channel();
+        let watcher = sender.clone();
+        let open = Arc::new(AtomicBool::new(true));
+        let reader_open = Arc::clone(&open);
+        std::thread::spawn(move || {
+            let mut reader = from_kernel_r;
+            loop {
+                match protocol::read_frame::<_, FromKernel>(&mut reader) {
+                    Ok(Some(frame)) => {
+                        if sender.send(Event::Frame(frame)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        reader_open.store(false, Ordering::SeqCst);
+                        let _ = sender.send(Event::Closed(None));
+                        return;
+                    }
+                    Err(error) => {
+                        reader_open.store(false, Ordering::SeqCst);
+                        let _ = sender.send(Event::Closed(Some(error.to_string())));
+                        return;
+                    }
+                }
+            }
+        });
+
+        let pid = child.id();
+        let mut kernel = Self {
+            child,
+            writer: Arc::new(Mutex::new(to_kernel_w)),
+            events,
+            stderr_tail,
+            current: Arc::new(AtomicU64::new(0)),
+            interrupted: Arc::new(AtomicU64::new(0)),
+            open,
+            profile,
+            next_exec: 0,
+            alive: true,
+            watch: None,
+            limits: Default::default(),
+            stopped_for: None,
+            python_version: String::new(),
+            executable,
+            pid,
+        };
+        let init = ToKernel::Init {
+            protocol: protocol::PROTOCOL_VERSION,
+            task_id: config.task_id.clone(),
+            worktree: config.worktree.to_string_lossy().into_owned(),
+            helpers: config.helpers.clone(),
+            // Not UTF-8: no path the kernel could be given, so nothing is kept.
+            outputs: config
+                .keep_outputs
+                .then(|| config.scratch_dir.join(OUTPUTS_DIR))
+                .and_then(|dir| dir.to_str().map(str::to_owned)),
+            variables,
+        };
+        // Encoded here, written by a thread: a kernel that does not read its init (several
+        // MiB with variables, over a pipe's buffer) cannot block the start past its
+        // deadline. Killed then, the kernel closes the pipe and the write ends.
+        let mut frame = Vec::new();
+        protocol::write_frame(&mut frame, &init)?;
+        let writer = Arc::clone(&kernel.writer);
+        std::thread::spawn(move || {
+            if let Ok(mut writer) = writer.lock() {
+                let _ = writer.write_all(&frame).and_then(|()| writer.flush());
+            }
+        });
+        match kernel.events.recv_timeout(config.startup_timeout) {
+            Ok(Event::Frame(FromKernel::Ready {
+                protocol, python, ..
+            })) if protocol == protocol::PROTOCOL_VERSION => {
+                kernel.python_version = python;
+                // Once it runs: a Windows job exists by then, to be opened by name.
+                let (watch, limits) = setup.watch(pid, watcher);
+                kernel.watch = watch;
+                kernel.limits = limits;
+                Ok(kernel)
+            }
+            Ok(Event::Frame(other)) => {
+                kernel.kill();
+                Err(KernelError::Handshake(format!(
+                    "trame inattendue {other:?}"
+                )))
+            }
+            Ok(Event::Closed(reason)) => {
+                kernel.kill();
+                Err(KernelError::Handshake(format!(
+                    "{} {}",
+                    reason.unwrap_or_else(|| "canal fermé".into()),
+                    kernel.stderr()
+                )))
+            }
+            Ok(Event::Limit { .. }) => {
+                kernel.kill();
+                Err(KernelError::Handshake(
+                    "plafond dépassé au démarrage".into(),
+                ))
+            }
+            Err(_) => {
+                kernel.kill();
+                Err(KernelError::Handshake("délai de démarrage dépassé".into()))
+            }
+        }
+    }
+
+    /// Starts the process, with its caps (`setup`), and hands down the channel.
+    fn launch(config: &KernelConfig, setup: &Setup) -> Result<Launched, KernelError> {
+        let script = install_script(&config.runtime_dir).map_err(KernelError::Spawn)?;
+        // Outside the sandbox, the task's own environment over termorcharness's: what the
+        // kernel installs never reaches the one every task shares.
+        let python = match (&config.python_env, config.sandboxed) {
+            (Some(env), false) => env.own_python().map_err(|error| {
+                KernelError::Spawn(std::io::Error::other(format!(
+                    "environnement Python de la tâche : {error}"
+                )))
+            })?,
+            _ => config.python.clone(),
+        };
+        std::fs::create_dir_all(&config.scratch_dir).map_err(KernelError::Spawn)?;
+        let (writable, worktree) = match config.read_only {
+            true => (
+                vec![config.scratch_dir.clone()],
+                Some(config.worktree.clone()),
+            ),
+            false => (
+                vec![config.worktree.clone(), config.scratch_dir.clone()],
+                None,
+            ),
+        };
+        let profile = SandboxProfile {
+            writable,
+            writable_siblings: Vec::new(),
+            write_denied: config.write_denied.clone(),
+            git_protected: if config.git_protected {
+                vec![config.worktree.clone()]
+            } else {
+                Vec::new()
+            },
+            windows_guard: config.windows_guard,
+            linux_absent_guard: config.linux_absent_guard.clone(),
+            readable: [config.runtime_dir.clone()]
+                .into_iter()
+                .chain(worktree)
+                .chain(python_prefix(&python))
+                .chain(config.readable_roots.iter().cloned())
+                .chain(config.tool_dirs.iter().cloned())
+                .collect(),
+            denied: config.denied_roots.clone(),
+            services: sandbox::Services::None,
+        };
+        let script_arg = script.to_str().ok_or_else(|| {
+            KernelError::Sandbox(SandboxError::InvalidPath(script.display().to_string()))
+        })?;
+        // UTF-8 mode: Python's default encoding is otherwise the ANSI code page on
+        // Windows (cp1252), and `open(f).read()` mangled a UTF-8 file's accents. Unix
+        // gets it from `LANG` below; `-I` ignores every `PYTHON*` variable, so it is an
+        // option here, the same on every system.
+        let arguments = ["-I", "-B", "-X", "utf8", script_arg];
+        // The bench container confines no child but this one (an auxiliary
+        // session's read-only kernel): confined, or refused, never unwrapped.
+        let confined_in_container = config.sandboxed
+            && config.confined_in_container
+            && sandbox::backend() == Some(sandbox::CONTAINER);
+        let mut command = if confined_in_container {
+            if !config.read_only {
+                return Err(KernelError::Sandbox(SandboxError::Unsupported(
+                    "kernel confiné dans le conteneur : lecture seule exigée",
+                )));
+            }
+            sandbox::container_read_only_command(&python, &arguments, &profile)?
+        } else if config.sandboxed {
+            sandbox::command(&python, &arguments, &profile)?
+        } else {
+            sandbox::unconfined_command(&python, &arguments)?
+        };
+        let (to_kernel_r, to_kernel_w) = std::io::pipe().map_err(KernelError::Spawn)?;
+        let (from_kernel_r, from_kernel_w) = std::io::pipe().map_err(KernelError::Spawn)?;
+        #[cfg(unix)]
+        let child_in: OwnedFd = to_kernel_r.into();
+        #[cfg(unix)]
+        let child_out: OwnedFd = from_kernel_w.into();
+        #[cfg(unix)]
+        let (in_fd, out_fd) = (child_in.as_raw_fd(), child_out.as_raw_fd());
+        set_environment(
+            &mut command,
+            config,
+            &python,
+            // Asked only of a sandboxed kernel, as before: Full access never probes the
+            // backend, whose launcher may be slow or stuck.
+            config.sandboxed && sandbox::unwrapped(),
+            confined_in_container,
+            &std::env::vars_os().collect::<Vec<_>>(),
+        );
+        // Bytecode of the worktree's modules, from the kernel and the tests it
+        // runs, goes to scratch: in the worktree it would join the task's diff.
+        // A prefix the user's terminal sets is theirs to keep.
+        if config.sandboxed || std::env::var_os("PYTHONPYCACHEPREFIX").is_none() {
+            command.env("PYTHONPYCACHEPREFIX", config.scratch_dir.join("pycache"));
+        }
+        command
+            .env("LANG", "en_US.UTF-8")
+            .current_dir(&config.worktree)
+            .stderr(Stdio::piped());
+        // What the kernel starts keeps UTF-8 mode too (`-X utf8` is the kernel's alone):
+        // a `python` it runs reads the same files the same way.
+        #[cfg(windows)]
+        command.env("PYTHONUTF8", "1");
+        // Windows has no fd 3 and 4 to hand down: frames travel on stdin and
+        // stdout, which the kernel moves aside before running any cell.
+        #[cfg(windows)]
+        command
+            .stdin(Stdio::from(to_kernel_r))
+            .stdout(Stdio::from(from_kernel_w));
+        #[cfg(unix)]
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+        setup.apply(&mut command);
+        // Written `0` before the exec: the kernel's first instruction already
+        // runs in its cgroup, and so does everything it starts.
+        #[cfg(target_os = "linux")]
+        let cgroup = setup.cgroup_procs();
+        // SAFETY: only async-signal-safe libc calls between fork and exec.
+        #[cfg(unix)]
+        unsafe {
+            command.pre_exec(move || {
+                // Move both ends above 3/4 first so dup2 never clobbers one with the other.
+                let a = libc::fcntl(in_fd, libc::F_DUPFD_CLOEXEC, 10);
+                let b = libc::fcntl(out_fd, libc::F_DUPFD_CLOEXEC, 10);
+                if a < 0 || b < 0 || libc::dup2(a, 3) < 0 || libc::dup2(b, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Own process group: a kill reaches whatever the cell spawned.
+                if libc::setpgid(0, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(procs) = &cgroup {
+                    let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    let moved = fd >= 0 && libc::write(fd, b"0".as_ptr().cast(), 1) == 1;
+                    let error = std::io::Error::last_os_error();
+                    if fd >= 0 {
+                        libc::close(fd);
+                    }
+                    if !moved {
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().map_err(KernelError::Spawn)?;
+        // Close the child's ends here, otherwise EOF is never seen on either side.
+        drop(command);
+        #[cfg(unix)]
+        drop((child_in, child_out));
+        Ok(Launched {
+            child,
+            executable: python,
+            profile,
+            to_kernel: to_kernel_w,
+            from_kernel: from_kernel_r,
+        })
+    }
+}
+
+/// Windows names a variable without regard to ASCII case (`Path` is `PATH`), as
+/// `std::env::var` reads it there; Unix exactly.
+const NAMES_IGNORE_CASE: bool = cfg!(windows);
+
+/// What a Windows process cannot start without, kept in a confined kernel.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ESSENTIALS: [&str; 4] = ["SystemRoot", "windir", "ComSpec", "PATHEXT"];
+
+/// Whether the inherited `name` is the variable `wanted`, by the platform's rule.
+fn same_variable(name: &OsStr, wanted: &str, ignore_case: bool) -> bool {
+    match ignore_case {
+        true => name
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(wanted)),
+        false => name == wanted,
+    }
+}
+
+/// The value of `wanted` in `inherited`, by the platform's rule.
+fn lookup<'a>(
+    inherited: &'a [(OsString, OsString)],
+    wanted: &str,
+    ignore_case: bool,
+) -> Option<&'a OsStr> {
+    inherited
+        .iter()
+        .find(|(name, _)| same_variable(name, wanted, ignore_case))
+        .map(|(_, value)| value.as_os_str())
+}
+
+/// The kernel's environment, by where it runs: outside the sandbox (full access),
+/// unwrapped where the container or the host is the sandbox (`unwrapped`), or in
+/// the sandbox from an emptied environment. `inherited`: this process's environment,
+/// as `std::env::vars_os` gives it.
+fn set_environment(
+    command: &mut Command,
+    config: &KernelConfig,
+    python: &Path,
+    unwrapped: bool,
+    confined_in_container: bool,
+    inherited: &[(OsString, OsString)],
+) {
+    let path = || {
+        lookup(inherited, "PATH", NAMES_IGNORE_CASE)
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let withhold_engine_variables = |command: &mut Command| {
+        for (name, _) in inherited {
+            if is_engine_variable(name) {
+                command.env_remove(name);
+            }
+        }
+    };
+    if !config.sandboxed {
+        // A terminal of the user, without what belongs to the engines.
+        command.env("PATH", kernel_path(python, &config.tool_dirs, &[path()]));
+        withhold_engine_variables(command);
+    } else if unwrapped {
+        // The container or the host is the sandbox: cells inherit the image's
+        // environment (PATH, CARGO_HOME, JAVA_HOME…) like a shell in it would, but
+        // not the engines' variables (provider keys), as in full access; no cell of
+        // the bench or of termorcharness-server reads one. This is about inheritance
+        // only: where the OS lets it, an unwrapped cell may still read another
+        // process's initial environment (Linux `/proc/<pid>/environ`).
+        // The image's PATH order is kept: no /usr/bin ahead of it.
+        command.env("PATH", kernel_path(python, &config.tool_dirs, &[path()]));
+        withhold_engine_variables(command);
+        // The confined read-only kernel keeps the image's toolchains, but
+        // writes only where the product's would: its scratch directory.
+        if confined_in_container {
+            command
+                .env("HOME", &config.scratch_dir)
+                .env("TMPDIR", &config.scratch_dir);
+        }
+    } else {
+        command
+            .env_clear()
+            .env(
+                "PATH",
+                kernel_path(python, &config.tool_dirs, &system_path(python)),
+            )
+            .env("HOME", &config.scratch_dir)
+            .env("TMPDIR", &config.scratch_dir);
+        // What a Windows process cannot start without.
+        #[cfg(windows)]
+        for name in WINDOWS_ESSENTIALS {
+            if let Some(value) = lookup(inherited, name, NAMES_IGNORE_CASE) {
+                command.env(name, value);
+            }
+        }
+        sandbox::set_home(command, &config.scratch_dir, &config.scratch_dir);
+        // Its own HOME: matplotlib would list every font of the machine at
+        // the first figure. The kernel copies the environment's cache itself,
+        // inside the sandbox: this folder is its own, and a cell can make it a
+        // link the host must never write through.
+        if let Some(cache) = config
+            .python_env
+            .as_ref()
+            .and_then(|env| python_env::fonts::fresh_cache(&env.shared))
+        {
+            command
+                .env("MPLCONFIGDIR", config.scratch_dir.join(".matplotlib"))
+                .env("TERMORCHARNESS_FONT_CACHE", cache);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A kernel reading the script at its start reads it whole, whatever
+    /// another spawn of the same data directory does meanwhile.
+    #[test]
+    fn the_script_is_replaced_whole_never_truncated_under_a_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = install_script(dir.path()).unwrap();
+        std::fs::write(&path, "tampered").unwrap();
+        let mut held = std::fs::File::open(&path).unwrap();
+        assert_eq!(install_script(dir.path()).unwrap(), path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), KERNEL_SOURCE);
+        let mut old = String::new();
+        held.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "tampered");
+        // Unchanged, it is left alone; nothing is left beside it.
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        install_script(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Where the container or the host is the sandbox, a kernel in Ask, Auto or Plan
+    /// inherits the daemon's environment: never its engine variables (provider keys),
+    /// as in full access. The image's other variables stay.
+    #[test]
+    fn a_kernel_the_container_or_host_confines_gets_no_engine_variable() {
+        const KEY: &str = "OPENAI_API_KEY";
+        const KEPT: &str = "JAVA_HOME";
+        // The daemon's environment, given as data: this process's is left alone.
+        let inherited: Vec<(OsString, OsString)> =
+            [(KEY, "sk-test"), (KEPT, "/opt/java"), ("PATH", "/usr/bin")]
+                .map(|(name, value)| (name.into(), value.into()))
+                .into();
+        let dir = tempfile::tempdir().unwrap();
+        let config = KernelConfig {
+            python: PathBuf::from("/usr/bin/python3"),
+            python_env: None,
+            task_id: "t".into(),
+            worktree: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("runtime"),
+            scratch_dir: dir.path().join("home"),
+            denied_roots: Vec::new(),
+            readable_roots: Vec::new(),
+            write_denied: Vec::new(),
+            git_protected: false,
+            windows_guard: false,
+            linux_absent_guard: None,
+            tool_dirs: Vec::new(),
+            sandboxed: true,
+            read_only: false,
+            confined_in_container: false,
+            exec_timeout: std::time::Duration::from_secs(1),
+            interrupt_grace: std::time::Duration::from_secs(1),
+            startup_timeout: std::time::Duration::from_secs(1),
+            limits: Default::default(),
+            helpers: Vec::new(),
+            keep_outputs: false,
+        };
+        let removed = |config: &KernelConfig, unwrapped: bool, confined: bool| {
+            let mut command = Command::new("/bin/true");
+            set_environment(
+                &mut command,
+                config,
+                &config.python,
+                unwrapped,
+                confined,
+                &inherited,
+            );
+            let envs: Vec<_> = command.get_envs().collect();
+            let key = envs
+                .iter()
+                .any(|(name, value)| *name == KEY && value.is_none());
+            let kept = !envs.iter().any(|(name, _)| *name == KEPT);
+            (key, kept)
+        };
+        // Ask or Auto under `host` or the bench container, then Plan, then full access.
+        assert_eq!(removed(&config, true, false), (true, true));
+        let plan = KernelConfig {
+            read_only: true,
+            ..config.clone()
+        };
+        assert_eq!(removed(&plan, true, false), (true, true));
+        assert_eq!(removed(&plan, true, true), (true, true));
+        let full = KernelConfig {
+            sandboxed: false,
+            ..config
+        };
+        assert_eq!(removed(&full, false, false), (true, true));
+    }
+
+    /// Windows finds its variables whatever their case, as `std::env::var` does there:
+    /// a parent's `Path` is the kernel's search path; Unix compares names exactly.
+    #[test]
+    fn inherited_names_follow_the_platform_rule_of_case() {
+        let inherited: Vec<(OsString, OsString)> = [
+            ("Path", "C:\\bin"),
+            ("WinDir", "C:\\Windows"),
+            ("ComSpec", "cmd.exe"),
+            ("SYSTEMROOT", "C:\\Windows"),
+            ("PathExt", ".EXE"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()))
+        .into();
+        assert_eq!(
+            lookup(&inherited, "PATH", true),
+            Some(OsStr::new("C:\\bin"))
+        );
+        for name in WINDOWS_ESSENTIALS {
+            assert!(lookup(&inherited, name, true).is_some(), "{name}");
+        }
+        assert_eq!(lookup(&inherited, "PATH", false), None);
+        assert_eq!(
+            lookup(&inherited, "Path", false),
+            Some(OsStr::new("C:\\bin"))
+        );
+        assert!(!same_variable(OsStr::new("PATHS"), "PATH", true));
+    }
+
+    #[test]
+    fn a_kernel_in_full_access_gets_no_engine_variable() {
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "codex_home",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENCODE_AUTH_CONTENT",
+            "OPENCODE_DB",
+        ] {
+            assert!(is_engine_variable(std::ffi::OsStr::new(name)), "{name}");
+        }
+        for name in ["PATH", "HOME", "USERPROFILE", "GITHUB_TOKEN"] {
+            assert!(!is_engine_variable(std::ffi::OsStr::new(name)), "{name}");
+        }
+    }
+}

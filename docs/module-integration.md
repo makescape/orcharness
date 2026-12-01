@@ -1,6 +1,6 @@
 # Module integration (13/11/2026)
 
-Seven modules built separately at `319c157c` (spec: codeharness `docs/agents/module-roadmap.md`) are combined in this
+Seven modules built separately at `319c157c` (spec: termorcharness `docs/agents/module-roadmap.md`) are combined in this
 worktree, uncommitted. Patches applied in order fallback, broker, providers, schedules, then (each built on those
 four) rebase, combine, publish; then two hardening deltas built on that seven-module state: A (publish, rebase,
 combine) and B (fallback, broker, providers, schedules).
@@ -9,23 +9,23 @@ combine) and B (fallback, broker, providers, schedules).
 
 | Flag | Owner | Detail |
 |---|---|---|
-| `quota.fallback` | `host/codeharness-host/src/fallback/` | `docs/quota-fallback.md` |
-| `secrets.broker` | `crates/codeharness-core/src/harness/secret_broker/` | `docs/secret-broker.md` |
-| `providers.declarative` | `host/codeharness-host/src/providers/declarative*` | `docs/declarative-providers.md` |
-| `schedules` | `host/codeharness-host/src/schedules/` | `docs/schedules.md` |
-| `changes.rebase` | `crates/codeharness-core/src/harness/rebase/`, `codeharness-git/src/rebase.rs` | `docs/rebase-changes.md` |
-| `plan.combine` | `crates/codeharness-core/src/harness/plan/combine/`, `codeharness-git/src/combine.rs` | `docs/plan-combine.md` |
-| `changes.publish` | `crates/codeharness-core/src/harness/publish/`, `codeharness-git/src/publish.rs` | `docs/publish-changes.md` |
+| `quota.fallback` | `host/termorcharness-host/src/fallback/` | `docs/quota-fallback.md` |
+| `secrets.broker` | `crates/termorcharness-core/src/harness/secret_broker/` | `docs/secret-broker.md` |
+| `providers.declarative` | `host/termorcharness-host/src/providers/declarative*` | `docs/declarative-providers.md` |
+| `schedules` | `host/termorcharness-host/src/schedules/` | `docs/schedules.md` |
+| `changes.rebase` | `crates/termorcharness-core/src/harness/rebase/`, `termorcharness-git/src/rebase.rs` | `docs/rebase-changes.md` |
+| `plan.combine` | `crates/termorcharness-core/src/harness/plan/combine/`, `termorcharness-git/src/combine.rs` | `docs/plan-combine.md` |
+| `changes.publish` | `crates/termorcharness-core/src/harness/publish/`, `termorcharness-git/src/publish.rs` | `docs/publish-changes.md` |
 
 ## Wiring outside the owner directories
 
-- All seven: `crates/codeharness-core/src/flags.rs`: one `Flag` variant, one `FlagSpec`, one line in the snapshot test.
-- fallback: `codeharness-host` `lib.rs`, `rpc.rs` (`harness_resume`/`harness_send` through the fallback wrappers, the old
+- All seven: `crates/termorcharness-core/src/flags.rs`: one `Flag` variant, one `FlagSpec`, one line in the snapshot test.
+- fallback: `termorcharness-host` `lib.rs`, `rpc.rs` (`harness_resume`/`harness_send` through the fallback wrappers, the old
   call when off), `sessions.rs` (`resume_target`).
-- broker: `codeharness-core` `harness/mod.rs`, `config.rs` (`secret_store`), `host.rs`, `authorize.rs`, `permissions.rs`,
+- broker: `termorcharness-core` `harness/mod.rs`, `config.rs` (`secret_store`), `host.rs`, `authorize.rs`, `permissions.rs`,
   `taint.rs` (`EXITS`), `cell.rs` and `secret_watch.rs` (echoed values kept), `engine.rs` (`Capabilities.service`);
-  kernel `init` frame `helpers` (`codeharness-protocol`, `codeharness-kernel`, `codeharness_kernel.py`); `codeharness-mcp/src/tls.rs`;
-  `codeharness-host` `lib.rs` (`VaultStore`), `secret_identities.rs`; CLI `secret set|remove|list` (`secrets.rs`).
+  kernel `init` frame `helpers` (`termorcharness-protocol`, `termorcharness-kernel`, `termorcharness_kernel.py`); `termorcharness-mcp/src/tls.rs`;
+  `termorcharness-host` `lib.rs` (`VaultStore`), `secret_identities.rs`; CLI `secret set|remove|list` (`secrets.rs`).
 - providers: `engines.rs` (`DECLARATIVE`, `parse_on`), `engines/openrouter*.rs`, `engines/isolation.rs`,
   `opencode_native/mod.rs`, `providers/*`, `workers.rs` (delegate, workers, plans), `activity.rs`, `activity/cost.rs`.
 - schedules: `lib.rs`, `daemon/serve.rs` (`schedules::spawn`, returns at once when off), `Cargo.toml` (chrono).
@@ -33,19 +33,19 @@ combine) and B (fallback, broker, providers, schedules).
   `checkpoints/*`, `resume/reopen.rs`, `workers/*`, `plan/run.rs`, host `changes.rs`, `rebase.rs`, `session.rs`,
   `sessions.rs`); the open session's search index follows the base (`follow_base`); CLI `task rebase`.
 - combine: `engine.rs` (`Capabilities.combine`), `engine_tools.rs`, `plan/{graph,mod,run}.rs`, `task.rs`,
-  `workers/spawn.rs`, `codeharness-git/src/worktree.rs` (`create_at`).
+  `workers/spawn.rs`, `termorcharness-git/src/worktree.rs` (`create_at`).
 - publish: `harness/mod.rs`, `config.rs`, `publish/guard.rs`, `permissions.rs` (`Policy::protected_prefix`),
-  `secret_values/mod.rs` (`find_bytes`, `longest`), `codeharness-git/src/publish.rs`, host `sessions.rs`, CLI `task publish`.
-- Git 2.38 fallback: `codeharness-git/src/merge_tree.rs` (synthetic commits on the base, markers renamed; 2.40+ keeps
-  `--merge-base`); `CODEHARNESS_GIT_MERGE_BASE=synthetic` forces it.
-- Root crate: `codeharness-host` (vault, default feature `orchestration`), `libc` on Unix; dev-dependency `rusqlite`.
+  `secret_values/mod.rs` (`find_bytes`, `longest`), `termorcharness-git/src/publish.rs`, host `sessions.rs`, CLI `task publish`.
+- Git 2.38 fallback: `termorcharness-git/src/merge_tree.rs` (synthetic commits on the base, markers renamed; 2.40+ keeps
+  `--merge-base`); `TERMORCHARNESS_GIT_MERGE_BASE=synthetic` forces it.
+- Root crate: `termorcharness-host` (vault, default feature `orchestration`), `libc` on Unix; dev-dependency `rusqlite`.
 
 ## Conflicts resolved
 
 - Seven modules: `flags.rs` (variant, spec, snapshot line, all kept in order); module lists in `harness/mod.rs`,
-  `codeharness-git/src/lib.rs`; CLI `main.rs` help and match arms; `tasks.rs` module doc.
+  `termorcharness-git/src/lib.rs`; CLI `main.rs` help and match arms; `tasks.rs` module doc.
 - Hardening: A applied cleanly on the seven-module state; B applied cleanly except this file, rewritten here.
-  `Cargo.toml`/`Cargo.lock` (A: `rusqlite` dev; B: `codeharness-host`, `libc`), `harness/mod.rs`, `task.rs`, CLI
+  `Cargo.toml`/`Cargo.lock` (A: `rusqlite` dev; B: `termorcharness-host`, `libc`), `harness/mod.rs`, `task.rs`, CLI
   `main.rs` (A: `task publish|rebase`; B: `secret set|remove|list`) merged without conflict, both sides kept.
 
 ## Interactions between modules
@@ -87,46 +87,46 @@ combine) and B (fallback, broker, providers, schedules).
   they did not reproduce or explain the earlier intermittent failure and do not establish that it is fixed.
 - Later on 16/11, after integrating the updater gate, `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` passed on macOS. `cargo test --workspace` stopped at
-  `codeharness-search`: `a_write_is_found_by_the_very_next_search`,
+  `termorcharness-search`: `a_write_is_found_by_the_very_next_search`,
   `changes_from_before_during_and_after_the_baseline_are_all_seen`, and
   `the_index_gives_the_scan_reply_through_every_kind_of_change` failed, including on a serial rerun. The failures
   concern watcher startup or reliance on its Git fallback; the test assertions observed did not show incorrect
   search results. A separate temporary Git worktree probe did start and prime the watcher, so the cause remains
-  unconfirmed. `cargo test -p codeharness-store` passed independently after the workspace stopped. The test expecting
+  unconfirmed. `cargo test -p termorcharness-store` passed independently after the workspace stopped. The test expecting
   Matplotlib, Linux-container-only tests, and several Codex contracts skipped their checks in this environment.
   The latter contracts passed separately for the installed Codex 0.169.0, not the pinned 0.164.0. The Claude SDK
-  signed-out contract passed separately with `CODEHARNESS_CLAUDE_SDK` set to the locally built bridge.
+  signed-out contract passed separately with `TERMORCHARNESS_CLAUDE_SDK` set to the locally built bridge.
 - After the target directory was cleaned and the development profiles changed, a fresh serial
-  `cargo test -p codeharness-search --test search -- --test-threads=1` passed all seven tests. A fresh
+  `cargo test -p termorcharness-search --test search -- --test-threads=1` passed all seven tests. A fresh
   `cargo test --workspace` also exited successfully on macOS, including those seven tests. The earlier failures
   and the different behavior of the copied test executable remain unexplained; neither run proves their root cause.
-- A locked `cargo check --target x86_64-pc-windows-msvc --tests` passed for `codeharness-sandbox`, `codeharness-platform`,
-  `codeharness-git`, `codeharness-search`, and `codeharness-rpc` from macOS. The full workspace cross-check stopped in the
+- A locked `cargo check --target x86_64-pc-windows-msvc --tests` passed for `termorcharness-sandbox`, `termorcharness-platform`,
+  `termorcharness-git`, `termorcharness-search`, and `termorcharness-rpc` from macOS. The full workspace cross-check stopped in the
   C toolchain because the Windows SDK headers were unavailable (`ring` reported `assert.h` missing).
   The AppContainer tests still need execution on Windows. The latest published run for `bbf973b` covered macOS only.
-- With `CODEHARNESS_GIT_MERGE_BASE=synthetic`: `cargo test -p codeharness-git` (43 passed); `cargo test -p codeharness-core --lib --
+- With `TERMORCHARNESS_GIT_MERGE_BASE=synthetic`: `cargo test -p termorcharness-git` (43 passed); `cargo test -p termorcharness-core --lib --
   harness::rebase:: harness::plan:: harness::publish::` (47); `cargo test --test end_to_end -- plan_combine::
-  publish_rebase::` (12); `cargo test -p codeharness-host -- rebase` (2).
+  publish_rebase::` (12); `cargo test -p termorcharness-host -- rebase` (2).
 - Built binary, empty data dir, flags off: `task publish` and `task rebase` exit 1 naming their flag; so do
   `secret list|set|remove` since 13/11/2026 (before: `list` and `set` exit 1 for want of an identity, `remove` 0).
 
 ## Flags off: what still differs from 319c157
 
-Removed by the hardening: OpenRouter bodies are byte-identical (golden test); the kernel has no `codeharness.service`
+Removed by the hardening: OpenRouter bodies are byte-identical (golden test); the kernel has no `termorcharness.service`
 and its init frame is byte-identical; a raw `secret.call` is refused exactly as an unknown method; engine
 instructions and tools are the pinned ones. What remains:
 
 - `activity::kinds()` reads one more event kind; `summarize` adds a row only when the journal holds declarative
   work. Nobody notices with the flag never turned on.
 - `HarnessConfig::secret_store` is set by the host, never read. Not noticeable.
-- The root CLI links `codeharness-host` (with `orchestration`) and `libc` on Unix: a larger binary, nothing visible.
+- The root CLI links `termorcharness-host` (with `orchestration`) and `libc` on Unix: a larger binary, nothing visible.
 - New CLI subcommands: in the pinned binary `task publish|rebase` and `secret ...` print the usage and exit 2. Now
   `task publish|rebase` exit 1 naming the flag and create the data dir's `journal.sqlite3` if missing; `secret
   set|remove|list` exit 1 naming `secrets.broker` and read neither the identities file nor the vault (13/11/2026).
   A user typing these commands notices; a model does not.
 - A plan carrying `combine` is refused whole, with a reason naming the flag instead of serde's "unknown field".
   A model that sends it notices the different text; the outcome is the same.
-- The kernel script defines `ServiceResponse` and `_service` at module level without attaching them to `codeharness`:
+- The kernel script defines `ServiceResponse` and `_service` at module level without attaching them to `termorcharness`:
   only a cell introspecting the kernel's `__main__` module could see them.
 - Public Rust API: `Capabilities` (`combine`, `service`), `KernelConfig.helpers`, `ToKernel::Init.helpers` are new
   fields; a full struct literal elsewhere must add them. No user or model sees it.
@@ -134,7 +134,7 @@ instructions and tools are the pinned ones. What remains:
 ## Limits that still stand
 
 - Nothing ran on Windows; `cargo check` for the Windows target stops in C dependencies on this Mac (`aws-lc-sys`,
-  `ring`, `libsqlite3-sys`); only `codeharness-git` checks for it.
+  `ring`, `libsqlite3-sys`); only `termorcharness-git` checks for it.
 - publish: the timeout kills `git`, not an `ssh` it started; ancestors of the base missing from `origin` are pushed
   without scanning; a secret value is known only if the bounded walk finds its file or an open task already masks
   it (a broker value: only while the task that got it is open, after a reopen only from its next call); a
@@ -142,7 +142,7 @@ instructions and tools are the pinned ones. What remains:
   (13/11/2026); `gh`, hook and host session tests are Unix-only.
 - Git 2.38 path exercised only with the installed Git (2.54) forced to it, never on an old Git.
 - fallback: a session with workers enabled but none started loses the worker tools on a fallback triggered by `send`.
-- broker: the CLI `run` has no vault, so `codeharness.service` is refused there; `secret set` writes to the vault of
+- broker: the CLI `run` has no vault, so `termorcharness.service` is refused there; `secret set` writes to the vault of
   `--data`; no missing-secret card.
 - schedules: an interrupted start is journaled and never replayed; not wired into the desktop window's embedded host.
 - None of the seven modules has an RPC method or a screen.
@@ -167,8 +167,8 @@ desktop's end-to-end suite:
 
 ## Phase 2, harness side (13/11/2026)
 
-- Contract: `codeharness-rpc/src/modules.rs` (DTOs, generated into `packages/harness-client/src/contract.ts`), thirteen
-  methods in `METHODS`, routed by `rpc::dispatch` to `codeharness-host/src/modules.rs`, which holds the arms, the check
+- Contract: `termorcharness-rpc/src/modules.rs` (DTOs, generated into `packages/harness-client/src/contract.ts`), thirteen
+  methods in `METHODS`, routed by `rpc::dispatch` to `termorcharness-host/src/modules.rs`, which holds the arms, the check
   of the flag and the one way a settings file is replaced (`write_whole`, `replace`). Each module keeps its rule:
   `fallback::policy::{view, save}`, `schedules::file::{view, save}`, `secret_identities` (`HarnessHost` methods),
   `providers::manage::add_provider_endpoint`.

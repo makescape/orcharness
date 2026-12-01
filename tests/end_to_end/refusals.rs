@@ -2,12 +2,12 @@
 //! the same session goes on, a bounded number of times; a used-up quota or a spending
 //! limit ends the turn at once, journaled with its kind for the host to relay or wait.
 use crate::support::{harness, repo, tempdir, Collect};
-use codeharness::engine::{Engine, EngineError, EngineStep, ToolResult};
-use codeharness::permissions::{Decision, StaticApprover};
-use codeharness::refusal::Refusal;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use termorcharness::engine::{Engine, EngineError, EngineStep, ToolResult};
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::refusal::Refusal;
 
 /// Refuses its first `refusals.len()` requests with each refusal in turn, then answers.
 struct Refusing {
@@ -52,7 +52,7 @@ impl Engine for Refusing {
     }
 }
 
-fn events(h: &codeharness::Harness, task: &str) -> Vec<codeharness::journal::Event> {
+fn events(h: &termorcharness::Harness, task: &str) -> Vec<termorcharness::journal::Event> {
     h.journal().events(task, 0, 1000).unwrap()
 }
 

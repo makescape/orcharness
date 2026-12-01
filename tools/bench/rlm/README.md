@@ -1,15 +1,15 @@
 # RLM corpus comparison
 
-The fixture contains 240 synthetic incident reports in three partitions. The oracle contains the nine reports that jointly confirm an early webhook acknowledgement and a duplicate actual charge. Both arms use the same corpus, prompt, model and budget. The RLM prompt also asks for one measured subcall per partition and Python aggregation. Each arm opens a fresh codeharness data directory. The elapsed time spans the whole CLI invocation. The report splits input, cache and output tokens into parent and child totals and uses the harness's API-equivalent prices.
+The fixture contains 240 synthetic incident reports in three partitions. The oracle contains the nine reports that jointly confirm an early webhook acknowledgement and a duplicate actual charge. Both arms use the same corpus, prompt, model and budget. The RLM prompt also asks for one measured subcall per partition and Python aggregation. Each arm opens a fresh termorcharness data directory. The elapsed time spans the whole CLI invocation. The report splits input, cache and output tokens into parent and child totals and uses the harness's API-equivalent prices.
 
 ```sh
-cargo build --locked --bin codeharness
-python3 -B tools/bench/rlm/compare.py --binary target/debug/codeharness \
+cargo build --locked --bin termorcharness
+python3 -B tools/bench/rlm/compare.py --binary target/debug/termorcharness \
   --codex-home ~/.codex --model gpt-6.1-sol --effort low \
-  --output /tmp/codeharness-rlm-report.json
+  --output /tmp/termorcharness-rlm-report.json
 ```
 
-`--codex-home` is optional and selects an already authenticated home when codeharness cannot borrow the default login. Use `--reverse` to change arm order and a fresh report path on each run. A failed arm stays in the report. Full journals and CLI logs stay in the private temporary directory printed at startup. The CLI automatically approves actions against this generated, read-only benchmark fixture.
+`--codex-home` is optional and selects an already authenticated home when termorcharness cannot borrow the default login. Use `--reverse` to change arm order and a fresh report path on each run. A failed arm stays in the report. Full journals and CLI logs stay in the private temporary directory printed at startup. The CLI automatically approves actions against this generated, read-only benchmark fixture.
 
 ## Reference run on 15 November 2026
 

@@ -3,14 +3,14 @@ import { createHash } from 'node:crypto'
 import { rename, rm, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
-const root = new URL('./host/codeharness-host/src/model_catalog/', import.meta.url)
+const root = new URL('./host/termorcharness-host/src/model_catalog/', import.meta.url)
 const sources = [
   { file: 'models-dev.json', url: 'https://models.dev/api.json?type=all' },
   { file: 'openrouter.json', url: 'https://openrouter.ai/api/v1/models' },
 ]
 const maxBytes = 32 * 1024 * 1024
 const prepared = await Promise.all(sources.map(async (source) => {
-  const response = await fetch(source.url, { headers: { 'User-Agent': 'codeharness' }, signal: AbortSignal.timeout(30_000) })
+  const response = await fetch(source.url, { headers: { 'User-Agent': 'termorcharness' }, signal: AbortSignal.timeout(30_000) })
   if (!response.ok) throw new Error(`${source.file}: HTTP ${response.status}`)
   const reader = response.body?.getReader()
   if (!reader) throw new Error(`${source.file}: empty response`)

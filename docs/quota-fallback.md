@@ -1,7 +1,7 @@
 # Quota fallback (`quota.fallback`)
 
-Experimental, off by default. Owner: `host/codeharness-host/src/fallback/` (`decide.rs` pure decision, `policy.rs` file,
-`mod.rs` host edge, `relay.rs` the relay after a refused turn). Turn it on per machine: `flags.json` `{"quota.fallback": true}`, `CODEHARNESS_FLAGS` or `--flag`.
+Experimental, off by default. Owner: `host/termorcharness-host/src/fallback/` (`decide.rs` pure decision, `policy.rs` file,
+`mod.rs` host edge, `relay.rs` the relay after a refused turn). Turn it on per machine: `flags.json` `{"quota.fallback": true}`, `TERMORCHARNESS_FLAGS` or `--flag`.
 
 ## Contract
 
@@ -95,7 +95,7 @@ later change chosen in the window ends the chain. This survives a restart: the j
 ## Refused turns (phase 3, 26/11/2026)
 
 **Classification (core).** `Engine::refusal()` says why the provider refused the turn that just failed, journaled as
-`refusal` in `turn.failed` (`codeharness_core::refusal`): `quota` (`limit`, `resetsAtMs`), `rate_limited`
+`refusal` in `turn.failed` (`termorcharness_core::refusal`): `quota` (`limit`, `resetsAtMs`), `rate_limited`
 (`retryAfterMs`), `overloaded`, `connection`, `spend_cap`. Claude reads the turn's `rate_limit_event` whose status is
 `rejected` first (window and reset time), then the assistant `error`, `api_error_status` and the result's words (a plain
 429 is never a quota); Codex reads `codexErrorInfo` (`usageLimitExceeded`, `rateLimitExceeded`, `serverOverloaded`,
@@ -155,7 +155,7 @@ results), the engines' `refusal` tests.
 ## Waiting for the quota in the session (`quota.wait`, 28/11/2026)
 
 Experimental, off by default, settable from a window. Separate from the relay above, which it does not change and
-whose file it never uses. Owner: `host/codeharness-host/src/quota_wait.rs` (decision, wake loop, start-up sweep) and
+whose file it never uses. Owner: `host/termorcharness-host/src/quota_wait.rs` (decision, wake loop, start-up sweep) and
 the admission state of `session.rs`. With both flags on, both run: the relay answers from its file as described above,
 and the session's wait does what this section says.
 
@@ -219,7 +219,7 @@ stop the wait.
   counts a wake; cancel before the wake, interruption during the woken turn, interruption before the park; a message
   replaces the wait and only its own request wakes after its refusal; close abandons; a deadline passed during a hold
   gives up.
-- `tests/quota_wait.rs`, `codeharnessd` with the scripted Codex on the non-default instance `codex-b`, reset two
+- `tests/quota_wait.rs`, `termorcharnessd` with the scripted Codex on the non-default instance `codex-b`, reset two
   seconds ahead, real clock: parked with its status line, woken, the second prompt the fake received equal to the
   first, journal `turn.failed`, `wait`, `resume`, `turn.started`, `turn.finished` in order, no engine change; a
   message replacing the wait, refused in turn, the only one woken; a turn that ran a cell (`no_wake`) and a time in
@@ -229,7 +229,7 @@ stop the wait.
 gets `no_wake`. A worker never waits. The wake sends the same text again, so an engine that kept the refused prompt in
 its own session sees it twice. The window has no dedicated state or cancel button: the status line, the thread notices
 and "Interrompre" are all it has. Not tried against a real used-up account, Claude Code included (its structured
-event is covered by `codeharness-engine-claude`'s classification tests only).
+event is covered by `termorcharness-engine-claude`'s classification tests only).
 
 ### Known defects: keep `quota.wait` off (review of 28/11/2026)
 

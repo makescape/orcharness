@@ -1,0 +1,22 @@
+[package]
+name = "termorcharness-git"
+description = "Detached worktree per task and checkpoints per turn."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+termorcharness-platform.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# A bounded network command is killed with its whole process group (`publish`).
+libc.workspace = true
+
+[dev-dependencies]
+# `testing`: a test that needs git-lfs says it was skipped where it is missing.
+termorcharness-sandbox.workspace = true
+tempfile.workspace = true

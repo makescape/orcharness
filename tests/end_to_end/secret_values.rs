@@ -1,15 +1,15 @@
 //! DEV-ESC-84: the values of the task's secret files are masked in every form a
 //! cell may print them in, taint the task, and never reach the journal.
 use crate::support::{git, python, tempdir, Collect};
-use codeharness::engine::{
-    render_result, Engine, EngineError, EngineStep, ScriptedEngine, ToolResult,
-};
-use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
-use codeharness::redact::REDACTED;
-use codeharness::taint::TaintSource;
-use codeharness::{Harness, HarnessConfig};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use termorcharness::engine::{
+    render_result, Engine, EngineError, EngineStep, ScriptedEngine, ToolResult,
+};
+use termorcharness::permissions::{Decision, PermissionMode, StaticApprover};
+use termorcharness::redact::REDACTED;
+use termorcharness::taint::TaintSource;
+use termorcharness::{Harness, HarnessConfig};
 
 /// No known token format: only its file says it is a secret.
 const VALUE: &str = "Tr0ub4dor-and-3-horses";
@@ -76,9 +76,9 @@ pub(crate) fn plain_forms(value: &str) -> Vec<String> {
     ]
 }
 
-/// Every file codeharness wrote in `data` but the task's folder and its history,
+/// Every file termorcharness wrote in `data` but the task's folder and its history,
 /// which hold `.env` itself: the journal (SQLite and its WAL) and the transcripts.
-pub(crate) fn written_by_codeharness(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+pub(crate) fn written_by_termorcharness(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
     let mut folders = vec![data.to_path_buf()];
     while let Some(folder) = folders.pop() {
@@ -99,7 +99,7 @@ pub(crate) fn written_by_codeharness(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 }
 
 fn assert_absent_from(data: &Path, value: &str) {
-    let files = written_by_codeharness(data);
+    let files = written_by_termorcharness(data);
     assert!(
         files
             .iter()
@@ -120,7 +120,7 @@ fn assert_absent_from(data: &Path, value: &str) {
     }
 }
 
-fn masked_forms(task: &codeharness::Task) -> Vec<String> {
+fn masked_forms(task: &termorcharness::Task) -> Vec<String> {
     let mut forms: Vec<String> = task
         .taint()
         .iter()
@@ -354,7 +354,7 @@ fn a_dotenv_rewritten_by_a_cell_has_its_new_value_masked_at_the_next_turn() {
 /// hold it in clear, and read back once the value changed it would no longer be
 /// masked.
 // The kernel keeps a cut output only where it can open its folder safely (`dir_fd`):
-// Windows says `unsupported` instead (`KeptStatus`, codeharness-protocol).
+// Windows says `unsupported` instead (`KeptStatus`, termorcharness-protocol).
 #[cfg(not(windows))]
 #[test]
 fn a_long_output_holding_a_masked_value_is_not_kept() {

@@ -8,22 +8,22 @@ The CLI now records `claudeEffort` per run and the runner requires medium.
 SDK only −49.4% equivalent API cost; systematic review +27.1% compared with native.
 
 **Protocol 4 (12/11/2026), nothing else changed:** the `verified` configuration names its review trigger,
-`always`, passed as a policy file (`--review-config`); codeharness's default is now `on_failure`, which never reviews a
+`always`, passed as a policy file (`--review-config`); termorcharness's default is now `on_failure`, which never reviews a
 run whose declared checks pass, whereas on 09/11 every candidate was reviewed (12 reviews in 9 runs). A `verified`
 run in which no reviewer session ran, or one with a verified candidate and no reviewer session, is invalid, never a
 score (`runProblem`, `tools/bench/scripts/runtime-rules.ts`; `native-report.ts` refuses it too). Claude Code is no longer
-pinned (`cliVersion` removed): the runner records what `codeharness programs --json` says codeharness runs (2.1.322 on
+pinned (`cliVersion` removed): the runner records what `termorcharness programs --json` says termorcharness runs (2.1.322 on
 this Mac on 12/11/2026; its local contract validation lives in the app's data directory and was not read here), uses that program for every arm and stops if it changes.
 The preflight prints the estimate from the medium campaign of 09/11: 2.11 M tokens, 14 min of runs, 4.28 $ API
 equivalent for 27 runs (`native` 1.540 $, `sdk` 0.779 $, `verified` 1.957 $), with Claude Code 2.1.319.
 
 **Superseded by the [ladder](../ladder/README.md) (26/11/2026)**, which plays these cases among others for every model and effort. **Protocol 5 (26/11/2026):** two arms only, `native` and `sdk-only` (`claude.sdk` on, `runtime.context` and
-`runtime.verify` off), the configuration the app ships with codeharness 0.2.0, so the campaign says whether the
+`runtime.verify` off), the configuration the app ships with termorcharness 0.2.0, so the campaign says whether the
 shipped harness is still cheaper than native Claude Code. 3 cases × 2 arms × 3 repetitions, 18 runs. The `sdk` and
 `verified` arms described below belong to protocols 3 and 4. The cases `ledger`, `slots` and `quota` of the 12/11
 campaigns are not in this repository and are not run.
 **Protocol 6 (28/11/2026):** the `sdk-only` arm takes `--user-rules`, so both arms read the user's rule files: native
-Claude Code reads `~/.claude/CLAUDE.md` from a campaign folder under the home, codeharness gives it to its engine. The
+Claude Code reads `~/.claude/CLAUDE.md` from a campaign folder under the home, termorcharness gives it to its engine. The
 campaign refuses a `--data` folder outside the home. Without equal rules, a quality comparison measures the rules.
 
 Protocol fixed before the campaign in `protocol.json`: 3 cases × 3 configurations ×

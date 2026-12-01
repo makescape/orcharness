@@ -1,10 +1,10 @@
-# Orchestration design for codeharness
+# Orchestration design for termorcharness
 
 Status — working design. Fixed-plan advancement and additive revision are
 implemented as separate experimental flags, both off by default. The policy
 model below is a simulation, and the paired live comparison remains incomplete.
 
-## What codeharness should orchestrate
+## What termorcharness should orchestrate
 
 Orchestration turns a user's objective into a deliverable they can verify and
 apply. It keeps track of which work is authorized, what depends on it, which
@@ -229,31 +229,31 @@ protocol](../../tools/bench/decisive/orchestration-comparison.md).
 
 ```sh
 python3 -I -B tools/bench/decisive/test_orchestration_variants.py
-CODEHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end plan
-CODEHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end 'workers::'
-CODEHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --bin codeharness a_cli_plan_combines_disjoint_changes_and_blocks_a_conflicting_join
+TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end plan
+TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end 'workers::'
+TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --bin termorcharness a_cli_plan_combines_disjoint_changes_and_blocks_a_conflicting_join
 ```
 
 The policy model passed five scenarios across three variants. On 16 November
 2026, native Linux ARM64 tests in an offline Docker container passed 36 plan
-scenarios, the broker's protected-path test and the `codeharness-sandbox` suite.
+scenarios, the broker's protected-path test and the `termorcharness-sandbox` suite.
 The container required Docker's `seccomp=unconfined` and
-`systempaths=unconfined` options so codeharness could establish its own Linux
+`systempaths=unconfined` options so termorcharness could establish its own Linux
 sandbox; the repository was mounted read-only. The same day the workspace
 suite passed on macOS, with network, real-account and platform-specific tests
 ignored or skipped. These scripted results are not the paired live comparison.
 An x86_64 Linux container under emulation could compile the same tests but
 could not run their sandbox: the Landlock syscall returned `ENOSYS`. This does
 not establish the behavior of a native x86_64 Linux machine. The separate
-`codeharness-git` suite passed 59 tests in that container with Git 2.43 after fixing
+`termorcharness-git` suite passed 59 tests in that container with Git 2.43 after fixing
 its marker search for Git versions without `grep --end-of-options`.
 Windows critical-path tests had not been executed for this
-working tree. On 16 November 2026, `cargo check --locked -p codeharness-platform -p
-codeharness-git --tests --target x86_64-pc-windows-msvc` and the same check for
-`codeharness-sandbox` passed on macOS against the working tree. These checks compile
-test targets; they do not execute Windows tests. Cross-checking `codeharness-core`
-and `codeharness-host` on the isolated prototype stopped in `aws-lc-sys` because
-the Mac lacks Windows SDK C headers (`stdlib.h`); `codeharness-store` similarly
+working tree. On 16 November 2026, `cargo check --locked -p termorcharness-platform -p
+termorcharness-git --tests --target x86_64-pc-windows-msvc` and the same check for
+`termorcharness-sandbox` passed on macOS against the working tree. These checks compile
+test targets; they do not execute Windows tests. Cross-checking `termorcharness-core`
+and `termorcharness-host` on the isolated prototype stopped in `aws-lc-sys` because
+the Mac lacks Windows SDK C headers (`stdlib.h`); `termorcharness-store` similarly
 stopped while building bundled SQLite. Neither establishes a Rust compilation
 failure in those crates, nor a Windows runtime guarantee.
 

@@ -1,5 +1,5 @@
 //! A refused sandbox starts nothing: no engine process, no worktree, on every
-//! command that drives an engine. `CODEHARNESS_SANDBOX=none` refuses on every
+//! command that drives an engine. `TERMORCHARNESS_SANDBOX=none` refuses on every
 //! platform; the fake engines record any start.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,7 +70,7 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
         &["run", r, "hello"],
         &["run", r, "hello", "--in-place"],
         &["run", r, "hello", "--engine", "codex"],
-        &["run", r, "hello", "--engine", "codeharness-claude"],
+        &["run", r, "hello", "--engine", "termorcharness-claude"],
         &["run", r, "hello", "--engine", "claude"],
         &["usecase", "secret"],
         &["usecase", "frontiere", "--engine", "codex"],
@@ -82,14 +82,14 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
         &["status"],
     ];
     for args in commands {
-        let output = Command::new(env!("CARGO_BIN_EXE_codeharness"))
+        let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
             .args(*args)
             .arg("--yes")
             .arg("--data")
             .arg(&data)
-            .env("CODEHARNESS_SANDBOX", "none")
-            .env("CODEHARNESS_CODEX", &codex)
-            .env("CODEHARNESS_CLAUDE", &claude)
+            .env("TERMORCHARNESS_SANDBOX", "none")
+            .env("TERMORCHARNESS_CODEX", &codex)
+            .env("TERMORCHARNESS_CLAUDE", &claude)
             .env("NO_COLOR", "1")
             .output()
             .unwrap();
@@ -107,7 +107,7 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
         } else {
             assert!(!output.status.success(), "{args:?} succeeded");
             assert!(
-                stderr.contains("CODEHARNESS_SANDBOX=none"),
+                stderr.contains("TERMORCHARNESS_SANDBOX=none"),
                 "{args:?}: {stderr}"
             );
         }

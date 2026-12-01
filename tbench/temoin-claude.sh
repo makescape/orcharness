@@ -3,7 +3,7 @@
 #   CLAUDE_VERSION=2.1.322 CLAUDE_AUTH=api-key K=1 N=4 setsid nohup tbench/temoin-claude.sh <job> <task…> > <log> 2>&1 &
 # Harbor installs CLAUDE_VERSION in each container (official bootstrap script, npm on Alpine) and authenticates
 # from the operator's environment with the credential kind CLAUDE_AUTH names, the same as tbench/wave.sh passes
-# to claude@codeharness: api-key (ANTHROPIC_API_KEY) or oauth (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, run by
+# to claude@termorcharness: api-key (ANTHROPIC_API_KEY) or oauth (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, run by
 # the operator, through Harbor's CLAUDE_FORCE_OAUTH). The other credential is removed from Harbor's environment.
 # Optional environment: DATASET, TASK_PREFIX, JOBS, SETUP, K, N, CLAUDE_MODEL, TB_CLAUDE_EFFORT or CLAUDE_EFFORT (max by default:
 # Terminal-Bench rule, BENCH.md 16/11/2026, the same as tbench/wave.sh), AGENT_TIMEOUT (Harbor's
@@ -40,7 +40,7 @@ for name in "$@"; do filters+=(-i "$prefix/$name"); done
 [ ${#filters[@]} -gt 0 ] || { echo "temoin-claude.sh : au moins une tâche" >&2; exit 2; }
 limits=()
 if [ -n "${AGENT_TIMEOUT:-}" ]; then limits+=(--agent-timeout-multiplier "$AGENT_TIMEOUT"); fi
-# The model under test answers every request: no refusal fallback (BENCH.md), as codeharness sets it for its own.
+# The model under test answers every request: no refusal fallback (BENCH.md), as termorcharness sets it for its own.
 exec harbor run -y -q -d "${DATASET:-terminal-bench/terminal-bench@4.0.0}" "${filters[@]}" ${limits[@]+"${limits[@]}"} \
   -a claude-code -m "anthropic/${CLAUDE_MODEL:-claude-opus-5-5}" \
   --ak "version=$CLAUDE_VERSION" --ak "reasoning_effort=$claude_effort" --ak disable_web_search=true \

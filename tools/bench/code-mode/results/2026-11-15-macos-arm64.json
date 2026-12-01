@@ -4,7 +4,7 @@
   "claudeVersion": "2.1.325 (Claude Code)",
   "sha256": {
     "claude": "84590fefe6338be9087f5814b61f9a54c5f21524163a4c127cb5a808e31009f2",
-    "codeharnessd": "698a20a5ce1a41218299947575137f4bf7b949d137461e5051e0172b84b6e626",
+    "termorcharnessd": "698a20a5ce1a41218299947575137f4bf7b949d137461e5051e0172b84b6e626",
     "sdk": "134728c118b2f4d94e6a830c0903efdcf853727a275a6eacf0e389a52a42de23"
   },
   "model": "claude-opus-5-5",
@@ -13,7 +13,7 @@
   "arms": [
     "native-off",
     "native-on",
-    "codeharness-sdk"
+    "termorcharness-sdk"
   ],
   "runs": [
     {
@@ -108,10 +108,10 @@
     },
     {
       "repetition": 1,
-      "arm": "codeharness-sdk",
+      "arm": "termorcharness-sdk",
       "passed": true,
       "seconds": 14.577967208999997,
-      "answer": "I ran the audit without changing any files. The task only needed reading, so plan mode didn't block it.\n\n**Findings:**\n- There are 18 Markdown files under `docs/agents` (`access/`, `runtime/`, `tools/`). Each has 3 local relative links: a cross-section link, a link back to itself with `#reference` on the end, and a \"Related\" link.\n- I skipped 36 links: 18 that only point to a spot on the same page (`#reference`) and 18 to `https://example.org/guide`.\n- 54 local links were checked. I resolved each one from the folder of the file it's in, after removing any `#...` part.\n- All the cross-section and self links work. 6 \"Related\" links point to `missing-0N.md` files that don't exist.\n\nI couldn't write the plan file: the only write tool here (`codeharness.write_file`) is refused in plan mode, and there is no other one. There's nothing to change anyway, since you asked for the fixture to stay as it is.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
+      "answer": "I ran the audit without changing any files. The task only needed reading, so plan mode didn't block it.\n\n**Findings:**\n- There are 18 Markdown files under `docs/agents` (`access/`, `runtime/`, `tools/`). Each has 3 local relative links: a cross-section link, a link back to itself with `#reference` on the end, and a \"Related\" link.\n- I skipped 36 links: 18 that only point to a spot on the same page (`#reference`) and 18 to `https://example.org/guide`.\n- 54 local links were checked. I resolved each one from the folder of the file it's in, after removing any `#...` part.\n- All the cross-section and self links work. 6 \"Related\" links point to `missing-0N.md` files that don't exist.\n\nI couldn't write the plan file: the only write tool here (`termorcharness.write_file`) is refused in plan mode, and there is no other one. There's nothing to change anyway, since you asked for the fixture to stay as it is.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
       "model": "claude-opus-5-5",
       "codeMode": false,
       "tools": {
@@ -196,7 +196,7 @@
     },
     {
       "repetition": 2,
-      "arm": "codeharness-sdk",
+      "arm": "termorcharness-sdk",
       "passed": true,
       "seconds": 13.670191958000004,
       "answer": "I checked the links under `docs/agents` and found 6 broken ones. I only read files and changed nothing, including the fixture.\n\nThere are 18 Markdown files (`access/`, `runtime/` and `tools/`, `page-01.md` to `page-06.md` in each). Each file has 3 local relative links, which gives 54 checked:\n- **Section:** points to the same page number in another folder. All of these work.\n- **Page:** points to the file itself. The `#reference` part was removed before checking, and all of these work.\n- **Related:** points to another page in the same folder. Six of these point to `missing-NN.md` files that don't exist.\n\nAs asked, I skipped the external `https://` links and the fragment-only `#reference` links.\n\nThe task didn't need a plan file or any changes, so I did the check directly.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",
@@ -284,7 +284,7 @@
     },
     {
       "repetition": 3,
-      "arm": "codeharness-sdk",
+      "arm": "termorcharness-sdk",
       "passed": true,
       "seconds": 14.720116875000002,
       "answer": "I checked all the local relative links under `docs/agents` and found 6 broken ones. I only read files, so nothing in the fixture changed.\n\n- **What was checked:** 18 Markdown files in three folders (`access`, `runtime`, `tools`), each with 3 local relative links, for 54 in total. I resolved each link from the folder of the file it's in, after removing any `#...` fragment.\n- **What was skipped:** the external `https://example.org/guide` links and the `#reference` links that only point within the same page.\n- **What's broken:** every broken link is a \"Related\" link to a `missing-0N.md` file that doesn't exist. All the `Section` links between folders and all the `Page` links to the file itself resolve correctly.\n\nPlan mode is on, but I wrote no plan file: this audit only reads files, so the answer is complete without one. There's nothing to fix unless you'd like those 6 links corrected or removed.\n\nRESULT {\"checked\":54,\"broken\":[[\"docs/agents/access/page-01.md\",\"missing-00.md\"],[\"docs/agents/access/page-04.md\",\"missing-01.md\"],[\"docs/agents/runtime/page-01.md\",\"missing-02.md\"],[\"docs/agents/runtime/page-04.md\",\"missing-03.md\"],[\"docs/agents/tools/page-01.md\",\"missing-04.md\"],[\"docs/agents/tools/page-04.md\",\"missing-05.md\"]]}",

@@ -1,5 +1,5 @@
 {
-  "format": "codeharness-ladder-protocol/1",
+  "format": "termorcharness-ladder-protocol/1",
   "version": 1,
   "tiers": [
     { "id": "L1", "cases": ["slug", "wordfreq"], "maxRunUsd": 1 },
@@ -9,8 +9,8 @@
     { "id": "L5", "cases": ["exprcalc", "orders"], "maxRunUsd": 4 }
   ],
   "caseSources": {
-    "bug": "crates/codeharness-bench/fixtures/bug",
-    "ventes": "crates/codeharness-bench/fixtures/ventes",
+    "bug": "crates/termorcharness-bench/fixtures/bug",
+    "ventes": "crates/termorcharness-bench/fixtures/ventes",
     "inventory": "tools/bench/native-comparison/cases/inventory"
   },
   "rounds": { "saturated": 1, "discriminating": 3 },

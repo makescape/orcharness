@@ -1,23 +1,23 @@
 //! The mail a turn carries around a stop, with the real Claude Code adapter and its fake
-//! process (`crates/codeharness-engine-claude/tests/fake_claude.py`): until Claude Code says
+//! process (`crates/termorcharness-engine-claude/tests/fake_claude.py`): until Claude Code says
 //! the provider took the prompt, a stop waits for that, as it always did: in these cases
 //! mail stays pending when no prompt was sent, and is delivered once when this turn's
 //! acceptance was journaled. Checked on the durable state after the task is reopened.
 use crate::support::{repo, tempdir};
-use codeharness::claude::engine::ClaudeEngine;
-use codeharness::claude::ClaudeConfig;
-use codeharness::flags::Flags;
-use codeharness::permissions::{Decision, StaticApprover};
-use codeharness::{Harness, HarnessConfig, HarnessError, NullSink};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use termorcharness::claude::engine::ClaudeEngine;
+use termorcharness::claude::ClaudeConfig;
+use termorcharness::flags::Flags;
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::{Harness, HarnessConfig, HarnessError, NullSink};
 
 // The fake reads its scenario from this process's environment: one test at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 const FAKE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/crates/codeharness-engine-claude/tests/fake_claude.py"
+    "/crates/termorcharness-engine-claude/tests/fake_claude.py"
 );
 
 /// What became of a turn's mail around its stop, read after the task is reopened.
@@ -35,8 +35,8 @@ struct AfterStop {
 /// `mode`, stopped `stop` after its start (or before it), then reopens the task. `None`
 /// when the machine cannot run the fake (no sandbox, no Python).
 fn mail_after_a_stop(mode: &str, stop: Option<Duration>) -> Option<AfterStop> {
-    codeharness::sandbox::testing::backend_or_skip()?;
-    let python = codeharness::kernel::find_python()?;
+    termorcharness::sandbox::testing::backend_or_skip()?;
+    let python = termorcharness::kernel::find_python()?;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir();
     let repo = repo(dir.path());
@@ -48,7 +48,10 @@ fn mail_after_a_stop(mode: &str, stop: Option<Duration>) -> Option<AfterStop> {
     std::env::set_var("FAKE_TURN", mode);
     // Its own lifetime: a stop that is never seen fails the test at 30 s, never hangs it.
     std::env::set_var("FAKE_LIFETIME", "30");
-    std::env::set_var("FAKE_CLAUDE_VERSION", codeharness::claude::CLAUDE_VERSION);
+    std::env::set_var(
+        "FAKE_CLAUDE_VERSION",
+        termorcharness::claude::CLAUDE_VERSION,
+    );
     let mut harness_config = HarnessConfig::new(dir.path().join("data"));
     harness_config.flags =
         Flags::load(&harness_config.data_dir, Some("orchestration.mail"), &[]).unwrap();

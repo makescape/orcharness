@@ -2,14 +2,16 @@
 //! say how many remain, the call past it is not run, the turn is checkpointed and fails
 //! with `reason: tool_call_limit`, and the next message of the same task runs.
 use crate::support::{git, python, repo, tempdir, Collect};
-use codeharness::engine::{render_result_with_note, Engine, EngineError, EngineStep, ToolResult};
-use codeharness::harness::LimitCheckpoint;
-use codeharness::permissions::{Decision, StaticApprover};
-use codeharness::{Harness, HarnessConfig, HarnessError};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
+use termorcharness::engine::{
+    render_result_with_note, Engine, EngineError, EngineStep, ToolResult,
+};
+use termorcharness::harness::LimitCheckpoint;
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::{Harness, HarnessConfig, HarnessError};
 
 fn open(dir: &Path, max_tool_calls: usize) -> Harness {
     let mut config = HarnessConfig::new(dir.join("data"));
@@ -59,7 +61,7 @@ impl Engine for Looping {
                 name: "run_code".into(),
                 input: json!({ "code": match (&self.first, n) {
                     (Some(code), 1) => code.clone(),
-                    _ => format!("codeharness.write_file('t{turn}-{n}.txt', 'x')"),
+                    _ => format!("termorcharness.write_file('t{turn}-{n}.txt', 'x')"),
                 } }),
             })
             .collect();
@@ -196,7 +198,7 @@ fn a_background_command_still_running_at_the_limit_is_said() {
     let mut task = harness.create_task(&repo, "limit-job", "HEAD").unwrap();
     let mut engine = Looping::new(4);
     engine.first = Some(
-        "job = codeharness.start_job(['/bin/sh', '-c', 'sleep 3; echo late > late.txt'])".into(),
+        "job = termorcharness.start_job(['/bin/sh', '-c', 'sleep 3; echo late > late.txt'])".into(),
     );
     let error = harness
         .run_turn(&mut task, "Boucle", &mut engine)

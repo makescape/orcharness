@@ -1,13 +1,15 @@
 use crate::support::{python, repo, tempdir};
-use codeharness::engine::{DeltaKind, Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use codeharness::flags::Flags;
-use codeharness::journal::Event;
-use codeharness::permissions::{Decision, StaticApprover};
-use codeharness::{EventSink, Harness, HarnessConfig, HarnessError};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use termorcharness::engine::{
+    DeltaKind, Engine, EngineError, EngineStep, ScriptedEngine, ToolResult,
+};
+use termorcharness::flags::Flags;
+use termorcharness::journal::Event;
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::{EventSink, Harness, HarnessConfig, HarnessError};
 
 #[derive(Default)]
 struct ChatSink {
@@ -65,7 +67,7 @@ fn cell(code: &str) -> EngineStep {
 }
 
 fn chat_texts(events: &[Event]) -> Vec<String> {
-    use codeharness_store::transcript::{project, Block, Role};
+    use termorcharness_store::transcript::{project, Block, Role};
     project(events)
         .into_iter()
         .filter(|entry| entry.role == Role::Assistant)
@@ -149,16 +151,16 @@ fn explicit_messages_reach_chat_while_provider_text_and_stdout_stay_out_of_bubbl
         .create_task(&repo, "explicit-messages", "HEAD")
         .unwrap();
     assert!(task
-        .project_context(codeharness::harness::RulesFor::Codex)
+        .project_context(termorcharness::harness::RulesFor::Codex)
         .unwrap()
-        .contains("codeharness.say(text, final=True)"));
+        .contains("termorcharness.say(text, final=True)"));
     let mut engine = ScriptedEngine::new(vec![
         text_delta(),
         EngineStep::Event {
             kind: "message".into(),
-            payload: json!({"text": "RAW_EVENT_MESSAGE", "source": "codeharness.say", "final": true}),
+            payload: json!({"text": "RAW_EVENT_MESSAGE", "source": "termorcharness.say", "final": true}),
         },
-        cell("codeharness.say('Je calcule.')\nprint('KERNEL_STDOUT')\ncodeharness.say('Total : 8.', final=True)"),
+        cell("termorcharness.say('Je calcule.')\nprint('KERNEL_STDOUT')\ntermorcharness.say('Total : 8.', final=True)"),
         raw_message(),
     ]);
     let summary = harness
@@ -167,11 +169,11 @@ fn explicit_messages_reach_chat_while_provider_text_and_stdout_stay_out_of_bubbl
     let events = harness.journal().task_events(&task.id).unwrap();
     assert_eq!(summary.messages, ["Je calcule.", "Total : 8."]);
     assert_eq!(chat_texts(&events), summary.messages);
-    let delivery: Vec<_> = codeharness_store::transcript::project(&events)
+    let delivery: Vec<_> = termorcharness_store::transcript::project(&events)
         .into_iter()
         .filter_map(|entry| entry.message)
         .collect();
-    use codeharness_store::transcript::MessageKind;
+    use termorcharness_store::transcript::MessageKind;
     assert_eq!(delivery, [MessageKind::Progress, MessageKind::Final]);
     assert!(sink.deltas.lock().unwrap().is_empty());
     assert!(!events
@@ -196,11 +198,11 @@ fn explicit_messages_recover_once_and_discard_a_final_from_a_failed_cell() {
     let mut engine = Scenario::new(vec![
         vec![
             cell(
-                "codeharness.say('Abandoned candidate', final=True)\nraise RuntimeError('failed')",
+                "termorcharness.say('Abandoned candidate', final=True)\nraise RuntimeError('failed')",
             ),
             raw_message(),
         ],
-        vec![cell("codeharness.say('Recovered final.', final=True)")],
+        vec![cell("termorcharness.say('Recovered final.', final=True)")],
         vec![raw_message()],
         vec![raw_message()],
     ]);
@@ -217,7 +219,7 @@ fn explicit_messages_recover_once_and_discard_a_final_from_a_failed_cell() {
     ));
     assert_eq!(engine.prompts.len(), 4);
     for index in [1, 3] {
-        assert!(engine.prompts[index].contains("codeharness.say(text, final=True)"));
+        assert!(engine.prompts[index].contains("termorcharness.say(text, final=True)"));
     }
     let events = harness.journal().task_events(&task.id).unwrap();
     assert_eq!(chat_texts(&events), ["Recovered final."]);
@@ -247,7 +249,7 @@ fn explicit_messages_mask_secrets_and_reject_duplicate_finals() {
     let (harness, _) = setup(dir.path(), true);
     let mut task = harness.create_task(&repo, "explicit-mask", "HEAD").unwrap();
     let mut engine = ScriptedEngine::new(vec![cell(
-        "token = open('.env').read().strip().split('=', 1)[1]\ncodeharness.say('progress ' + token)\ncodeharness.say('final ' + token, final=True)\ntry:\n    codeharness.say('duplicate', final=True)\nexcept HostError as exc:\n    print(exc)",
+        "token = open('.env').read().strip().split('=', 1)[1]\ntermorcharness.say('progress ' + token)\ntermorcharness.say('final ' + token, final=True)\ntry:\n    termorcharness.say('duplicate', final=True)\nexcept HostError as exc:\n    print(exc)",
     )]);
     let summary = harness.run_turn(&mut task, "Report.", &mut engine).unwrap();
     let events = harness.journal().task_events(&task.id).unwrap();
@@ -283,7 +285,7 @@ fn explicit_messages_are_opt_in_and_do_not_change_native_chat() {
 #[cfg(feature = "orchestration")]
 #[test]
 fn explicit_messages_publish_the_corrected_final_after_verification() {
-    use codeharness::harness::{
+    use termorcharness::harness::{
         CompletionStatus, ReviewConfig, ReviewTrigger, RuntimeOptions, VerificationCheck,
     };
     let Some(_) = python() else { return };
@@ -313,11 +315,11 @@ fn explicit_messages_publish_the_corrected_final_after_verification() {
         .unwrap();
     harness.set_verification_checks(&task, &[VerificationCheck {
         name: "check cannot write a chat message".into(),
-        code: "try:\n    codeharness.call('chat.say', text='CHECK_BUBBLE', final=False)\nexcept HostError:\n    refused = True\nelse:\n    refused = False\nrefused".into(),
+        code: "try:\n    termorcharness.call('chat.say', text='CHECK_BUBBLE', final=False)\nexcept HostError:\n    refused = True\nelse:\n    refused = False\nrefused".into(),
     }]).unwrap();
     let mut engine = Scenario::new(vec![
-        vec![cell("codeharness.say('Unreviewed draft', final=True)")],
-        vec![cell("codeharness.say('Corrected answer.', final=True)")],
+        vec![cell("termorcharness.say('Unreviewed draft', final=True)")],
+        vec![cell("termorcharness.say('Corrected answer.', final=True)")],
     ]);
     *engine.reviews.lock().unwrap() = VecDeque::from([
         r#"{"status":"needs_work","summary":"REVIEW_DRAFT_TRACE"}"#,
@@ -330,12 +332,12 @@ fn explicit_messages_publish_the_corrected_final_after_verification() {
     assert_eq!(summary.messages, ["Corrected answer."]);
     let events = harness.journal().task_events(&task.id).unwrap();
     assert_eq!(chat_texts(&events), summary.messages);
-    let entries = codeharness_store::transcript::project(&events);
+    let entries = termorcharness_store::transcript::project(&events);
     let notices = entries
         .iter()
         .flat_map(|entry| &entry.content)
         .filter_map(|block| match block {
-            codeharness_store::transcript::Block::Notice { text, .. } => Some(text),
+            termorcharness_store::transcript::Block::Notice { text, .. } => Some(text),
             _ => None,
         });
     assert!(notices

@@ -2,12 +2,12 @@
 //! carried on across a stop of the harness in the middle, without a duplicate.
 use crate::support::Collect;
 use crate::workers::{answer, coordinator, eventually, kinds, setup, tool, write, Gate, Workers};
-use codeharness::engine::ScriptedEngine;
-use codeharness::harness::{replay_plans, NodeState, WorkerSource, WorkerState};
-use codeharness::{Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use termorcharness::engine::ScriptedEngine;
+use termorcharness::harness::{replay_plans, NodeState, WorkerSource, WorkerState};
+use termorcharness::{Harness, HarnessConfig};
 
 fn plan(c: &str) -> Value {
     json!({ "tasks": [
@@ -300,7 +300,7 @@ fn a_stop_of_the_turn_ends_wait_at_once() {
         "wait ended {after:?} after the stop"
     );
     assert!(
-        matches!(ran, Err(codeharness::HarnessError::Stopped(_))),
+        matches!(ran, Err(termorcharness::HarnessError::Stopped(_))),
         "{ran:?}"
     );
     let waited = answer(&at.harness, "plan-s", "wait");
@@ -455,7 +455,7 @@ fn a_paused_plan_keeps_ready_steps_on_hold_across_reopen() {
 }
 
 fn automatic_flags(config: &mut HarnessConfig, extra: &str) {
-    config.flags = codeharness::flags::Flags::load(
+    config.flags = termorcharness::flags::Flags::load(
         &config.data_dir,
         Some(&format!("plan.auto-advance,{extra}")),
         &[],
@@ -757,7 +757,7 @@ fn automatic_plan_keeps_the_first_accepted_checkpoint_after_pause_and_new_worker
     crate::support::git(&at.repo, &["gc", "--prune=now"]);
     assert_eq!(
         task.worktree
-            .commit_of(&format!("refs/codeharness/plans/plan-frozen/{first}"))
+            .commit_of(&format!("refs/termorcharness/plans/plan-frozen/{first}"))
             .unwrap(),
         first
     );
@@ -856,8 +856,8 @@ fn automatic_plan_rejects_a_stale_result_and_an_unresolved_launch_intent() {
 
 #[test]
 fn automatic_plan_holds_after_permission_change_and_incomplete_budget() {
-    use codeharness::harness::Budget;
-    use codeharness::permissions::PermissionMode;
+    use termorcharness::harness::Budget;
+    use termorcharness::permissions::PermissionMode;
 
     let Some(at) = crate::workers::setup_with(|config| {
         automatic_flags(config, "orchestration.pool");
@@ -914,9 +914,9 @@ fn automatic_plan_holds_after_permission_change_and_incomplete_budget() {
 
 #[test]
 fn automatic_plan_holds_a_local_budget_after_a_failed_partially_measured_turn() {
-    use codeharness::engine::{Engine, EngineError, EngineStep, ToolResult};
-    use codeharness::harness::Budget;
-    use codeharness::usage::TokenUsage;
+    use termorcharness::engine::{Engine, EngineError, EngineStep, ToolResult};
+    use termorcharness::harness::Budget;
+    use termorcharness::usage::TokenUsage;
 
     struct FailsAfterUsage(bool);
     impl Engine for FailsAfterUsage {
@@ -990,7 +990,7 @@ fn automatic_plan_holds_a_local_budget_after_a_failed_partially_measured_turn() 
 
 #[test]
 fn automatic_plan_holds_when_a_local_budget_is_added_after_unmeasured_usage() {
-    use codeharness::harness::Budget;
+    use termorcharness::harness::Budget;
 
     let Some(at) = crate::workers::setup_with(|config| automatic_flags(config, "")) else {
         return;
@@ -1065,7 +1065,7 @@ fn initial_revision_worker(
     at: &crate::workers::Setup,
     id: &str,
     extra: usize,
-) -> codeharness::Task {
+) -> termorcharness::Task {
     let mut task = coordinator(at, id);
     let mut nodes = vec![json!({"id":"a", "title":"a", "prompt":write("one.txt", "one\n")})];
     for index in 0..extra {
@@ -1102,8 +1102,8 @@ fn revision_of(at: &crate::workers::Setup, id: &str) -> Value {
     }})
 }
 
-fn allow_revision(card: &codeharness::permissions::Card, at: &crate::workers::Setup) {
-    use codeharness::permissions::{Answer, Decision, Scope};
+fn allow_revision(card: &termorcharness::permissions::Card, at: &crate::workers::Setup) {
+    use termorcharness::permissions::{Answer, Decision, Scope};
     assert!(!card.groupable);
     at.gate.answer(
         &card.id,
@@ -1196,7 +1196,7 @@ fn plan_revision_asks_in_auto_mode_and_reopens_a_durable_approval_exactly_once()
 
 #[test]
 fn durable_revision_returns_before_the_answer_and_reopens_without_a_model_turn() {
-    use codeharness::permissions::{Decision, Scope};
+    use termorcharness::permissions::{Decision, Scope};
     let Some(at) = crate::workers::setup_with(|config| automatic_flags(config, "plan.revision"))
     else {
         return;
@@ -1231,7 +1231,7 @@ fn durable_revision_returns_before_the_answer_and_reopens_without_a_model_turn()
         .unwrap()
         .pop()
         .unwrap();
-    let approved = codeharness::permissions::Answer {
+    let approved = termorcharness::permissions::Answer {
         decision: Decision::Allow,
         scope: Scope::Task,
     };
@@ -1310,7 +1310,7 @@ fn plan_revision_rejects_stale_evidence_and_an_existing_node_without_approval() 
 
 #[test]
 fn plan_revision_holds_a_human_decision_when_the_shared_budget_changes() {
-    use codeharness::harness::Budget;
+    use termorcharness::harness::Budget;
     let Some(at) = crate::workers::setup_with(|config| {
         automatic_flags(config, "plan.revision,orchestration.pool");
     }) else {
@@ -1515,7 +1515,7 @@ fn an_automatic_plan_waits_for_a_worker_relayed_after_its_quota_ran_out() {
     // The relay resumes A: same task, same worktree, the half already there.
     let mut relayed = harness.reopen_task(a).unwrap().task;
     let mut engine = ScriptedEngine::from_cells(&[
-        "text = open('partial.txt').read()\ncodeharness.write_file('done.txt', text + 'fin\\n')",
+        "text = open('partial.txt').read()\ntermorcharness.write_file('done.txt', text + 'fin\\n')",
     ]);
     harness
         .run_turn(&mut relayed, "Continue on the relay", &mut engine)

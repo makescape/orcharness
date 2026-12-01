@@ -1,10 +1,10 @@
 use crate::support::{cell, harness, python, repo, tempdir, Collect};
-use codeharness::engine::{EngineStep, ScriptedEngine, ToolResult};
-use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
-use codeharness::{transcript, Harness};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
+use termorcharness::engine::{EngineStep, ScriptedEngine, ToolResult};
+use termorcharness::permissions::{Decision, PermissionMode, StaticApprover};
+use termorcharness::{transcript, Harness};
 
 /// A refusing approver: a card in either mode would make the cell fail.
 #[test]
@@ -50,7 +50,7 @@ fn only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks() 
         assert_eq!(cell(&harness, &mut task, &code)["value"], expected, "{id}");
         // DEV-ESC-101: the engine is told what the cell just met, first in the task's context.
         let context = task
-            .project_context(codeharness::harness::RulesFor::Codex)
+            .project_context(termorcharness::harness::RulesFor::Codex)
             .unwrap();
         assert!(context.starts_with(told), "{id}: {context}");
         let events = harness.journal().task_events(id).unwrap();
@@ -63,7 +63,7 @@ fn only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks() 
 
 #[test]
 fn plan_mode_cannot_change_the_worktree_whatever_the_cell_tries() {
-    if python().is_none() || codeharness::sandbox::backend().is_none() {
+    if python().is_none() || termorcharness::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -76,7 +76,7 @@ fn plan_mode_cannot_change_the_worktree_whatever_the_cell_tries() {
     let path = task.worktree.path.join("written.txt");
     let cell_code = "import os\nprint(sorted(os.listdir('.'))[:1] != [])\n\
 try:\n    open('written.txt', 'w').write('x')\n    print('open-ok')\nexcept OSError:\n    print('open-refused')\n\
-try:\n    codeharness.write_file('written.txt', 'x')\n    print('host-ok')\nexcept Exception:\n    print('host-refused')";
+try:\n    termorcharness.write_file('written.txt', 'x')\n    print('host-ok')\nexcept Exception:\n    print('host-refused')";
     cell(&harness, &mut task, cell_code);
     let printed = |harness: &Harness| -> String {
         let events = harness.journal().task_events("plan-1").unwrap();
@@ -114,18 +114,18 @@ struct AgentEngine {
     dead: bool,
 }
 
-impl codeharness::engine::Engine for AgentEngine {
+impl termorcharness::engine::Engine for AgentEngine {
     fn name(&self) -> &str {
         "agent"
     }
 
-    fn start_turn(&mut self, consigne: &str) -> Result<(), codeharness::engine::EngineError> {
+    fn start_turn(&mut self, consigne: &str) -> Result<(), termorcharness::engine::EngineError> {
         self.dead = consigne == "Meurs";
         Ok(())
     }
 
-    fn exited(&mut self) -> Option<codeharness::engine::EngineExit> {
-        self.dead.then(|| codeharness::engine::EngineExit {
+    fn exited(&mut self) -> Option<termorcharness::engine::EngineExit> {
+        self.dead.then(|| termorcharness::engine::EngineExit {
             signal: Some(9),
             reason: Some("fin de flux".into()),
             ..Default::default()
@@ -135,9 +135,9 @@ impl codeharness::engine::Engine for AgentEngine {
     fn next(
         &mut self,
         last: Option<ToolResult>,
-    ) -> Result<EngineStep, codeharness::engine::EngineError> {
+    ) -> Result<EngineStep, termorcharness::engine::EngineError> {
         if self.dead {
-            return Err(codeharness::engine::EngineError(
+            return Err(termorcharness::engine::EngineError(
                 "agent arrêté : fin de flux".into(),
             ));
         }
@@ -166,14 +166,14 @@ impl codeharness::engine::Engine for AgentEngine {
 
 struct Agents;
 
-impl codeharness::harness::AgentSource for Agents {
+impl termorcharness::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn codeharness::engine::Engine>, String> {
+    ) -> Result<Box<dyn termorcharness::engine::Engine>, String> {
         if engine != "codex" {
             return Err(format!("{engine} n'est pas connecté"));
         }
@@ -193,7 +193,7 @@ except OSError:\n    print('read-only', open('data.csv').readline())";
 
 #[test]
 fn sub_agents_run_in_parallel_read_only_and_report_their_failures() {
-    if python().is_none() || codeharness::sandbox::backend().is_none() {
+    if python().is_none() || termorcharness::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -258,7 +258,7 @@ fn sub_agents_run_in_parallel_read_only_and_report_their_failures() {
 
 #[test]
 fn a_task_without_a_source_of_agents_refuses_delegate() {
-    if python().is_none() || codeharness::sandbox::backend().is_none() {
+    if python().is_none() || termorcharness::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();

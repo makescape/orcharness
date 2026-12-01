@@ -1,9 +1,9 @@
 use crate::support::{git, harness, harness_with_flags, python, repo, tempdir, Collect, Scripted};
-use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use codeharness::permissions::Decision;
-use codeharness::transcript;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use termorcharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use termorcharness::permissions::Decision;
+use termorcharness::transcript;
 
 #[test]
 fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first() {
@@ -19,7 +19,7 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
 
     let mut engine = ScriptedEngine::from_cells(&[
         "import csv\nrows = list(csv.DictReader(open('data.csv')))\ntotal = sum(int(r['ventes']) for r in rows)\nprint('total', total)",
-        "codeharness.write_file('rapport/total.txt', f'{total}\\n')\ncodeharness.info()['taskId']",
+        "termorcharness.write_file('rapport/total.txt', f'{total}\\n')\ntermorcharness.info()['taskId']",
     ]);
     let summary = harness
         .run_turn(&mut task, "Calcule le total des ventes", &mut engine)
@@ -61,9 +61,12 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
             "{expected} missing from {kinds:?}"
         );
     }
-    // The journal says which codeharness ran the task.
+    // The journal says which termorcharness ran the task.
     let created = journal.iter().find(|e| e.kind == "task.created").unwrap();
-    assert_eq!(created.payload["codeharnessVersion"], codeharness::VERSION);
+    assert_eq!(
+        created.payload["termorcharnessVersion"],
+        termorcharness::VERSION
+    );
     let card = kinds.iter().position(|k| *k == "permission.card").unwrap();
     let started = kinds.iter().position(|k| *k == "kernel.started").unwrap();
     assert!(card < started, "nothing runs before the card is answered");
@@ -89,7 +92,7 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
         // On by default everywhere (DEV-ESC-85, see `Flag::EngineSandbox`), with its source.
         json!({ "on": true, "source": "default" })
     );
-    let report = codeharness::analysis::analyze(&events);
+    let report = termorcharness::analysis::analyze(&events);
     assert_eq!(report.findings, Vec::new());
     let summary = &report.tasks[0];
     assert_eq!(
@@ -161,11 +164,11 @@ fn every_file_a_cell_changes_is_journaled_whatever_wrote_it() {
         ],
         "the read-only cell adds no event"
     );
-    let report = codeharness::analysis::analyze(&events);
+    let report = termorcharness::analysis::analyze(&events);
     assert_eq!(report.findings, Vec::new());
 }
 
-/// An engine whose process went without some of codeharness's variables (DEV-ESC-97).
+/// An engine whose process went without some of termorcharness's variables (DEV-ESC-97).
 struct Withholding(ScriptedEngine);
 
 impl Engine for Withholding {

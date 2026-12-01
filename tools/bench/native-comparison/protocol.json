@@ -3,7 +3,7 @@
   "repeat": 3,
   "model": "claude-opus-5-5",
   "effort": "medium",
-  "programs": "not pinned: the latest installed Claude Code, as codeharness chooses it (codeharness programs --json), recorded in campaign.json at the start and checked again before every run",
+  "programs": "not pinned: the latest installed Claude Code, as termorcharness chooses it (termorcharness programs --json), recorded in campaign.json at the start and checked again before every run",
   "sdkVersion": "0.3.318",
   "account": "cli",
   "caseNames": ["bug", "ventes", "inventory"],
@@ -11,6 +11,6 @@
   "maxRunUsd": 2,
   "arms": [
     {"id":"native", "engine":"claude@natif", "sdk":false, "context":false, "verify":false},
-    {"id":"sdk-only", "engine":"claude@codeharness", "sdk":true, "context":false, "verify":false, "userRules":true}
+    {"id":"sdk-only", "engine":"claude@termorcharness", "sdk":true, "context":false, "verify":false, "userRules":true}
   ]
 }

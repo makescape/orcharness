@@ -1,15 +1,15 @@
-//! Images shown to the model (DEV-ESC-34): `codeharness.show`, figures left open,
+//! Images shown to the model (DEV-ESC-34): `termorcharness.show`, figures left open,
 //! MCP images. Through the real kernel, with an engine that keeps what the
 //! harness hands it back.
 use super::support::{harness_with_flags, python, repo, tempdir, Collect};
-use codeharness::engine::{
-    render_result, Engine, EngineError, EngineStep, ScriptedEngine, ToolResult,
-};
-use codeharness::image::ToolImage;
-use codeharness::permissions::{Decision, StaticApprover};
-use codeharness::{Harness, HarnessConfig};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+use termorcharness::engine::{
+    render_result, Engine, EngineError, EngineStep, ScriptedEngine, ToolResult,
+};
+use termorcharness::image::ToolImage;
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::{Harness, HarnessConfig};
 
 /// A complete PNG of `width` x `height` as far as the harness checks one
 /// (chunks, sizes), without valid pixels: for the fake MCP server.
@@ -102,7 +102,7 @@ pub(crate) fn assert_no_base64(harness: &Harness, task: &str) {
 }
 
 #[test]
-fn codeharness_show_hands_the_image_to_the_engine_and_the_journal_keeps_its_hash() {
+fn termorcharness_show_hands_the_image_to_the_engine_and_the_journal_keeps_its_hash() {
     if python().is_none() {
         return;
     }
@@ -111,11 +111,11 @@ fn codeharness_show_hands_the_image_to_the_engine_and_the_journal_keeps_its_hash
     let harness = harness_with_flags(dir.path(), &[], Arc::new(Collect::default()));
     let mut task = harness.create_task(&repo, "img-1", "HEAD").unwrap();
     let code = cell(
-        r#"print(codeharness.show(png(40, 30), label='plot'))
+        r#"print(termorcharness.show(png(40, 30), label='plot'))
 import os
 path = os.path.join(os.path.expanduser('~'), 'shot.png')
 open(path, 'wb').write(png(20, 10, (0, 0, 255)))
-codeharness.show(path)
+termorcharness.show(path)
 class Figure:
     dpi = 100
     number = 7
@@ -123,7 +123,7 @@ class Figure:
         return (0.32, 0.24)
     def savefig(self, buffer, format, dpi):
         buffer.write(png(round(32 * dpi / 100), round(24 * dpi / 100)))
-codeharness.show(Figure())"#,
+termorcharness.show(Figure())"#,
     );
     let (mut engine, results) = Recording::new(&[code]);
     harness.run_turn(&mut task, "Montre", &mut engine).unwrap();
@@ -183,11 +183,11 @@ codeharness.show(Figure())"#,
     assert!(call.payload["params"]["base64Chars"].as_u64().unwrap() > 0);
     assert_no_base64(&harness, "img-1");
     // The transcript names them in the result of the cell, for the window.
-    let refs: Vec<(String, u32)> = codeharness::transcript::project(&events)
+    let refs: Vec<(String, u32)> = termorcharness::transcript::project(&events)
         .into_iter()
         .flat_map(|e| e.content)
         .flat_map(|block| match block {
-            codeharness::transcript::Block::ToolResult { images, .. } => images,
+            termorcharness::transcript::Block::ToolResult { images, .. } => images,
             _ => Vec::new(),
         })
         .map(|image| (image.sha256, image.width))
@@ -208,7 +208,7 @@ fn images_are_bounded_per_cell_and_per_turn_and_the_model_is_told() {
     let mut task = harness.create_task(&repo, "img-2", "HEAD").unwrap();
     let shows = |count: usize| {
         cell(&format!(
-            "for i in range({count}):\n    try:\n        codeharness.show(png(8, 8, (i, 0, 0)), label=f'n{{i}}')\n    except HostError as error:\n        print('refused:', error)"
+            "for i in range({count}):\n    try:\n        termorcharness.show(png(8, 8, (i, 0, 0)), label=f'n{{i}}')\n    except HostError as error:\n        print('refused:', error)"
         ))
     };
     let (mut engine, results) = Recording::new(&[shows(5), shows(4), shows(4)]);
@@ -252,11 +252,11 @@ fn an_image_over_the_limits_is_shrunk_with_pillow_and_refused_without() {
         r#"import importlib.util
 print('pillow', importlib.util.find_spec('PIL') is not None)
 try:
-    codeharness.show(png(2000, 10), label='wide')
+    termorcharness.show(png(2000, 10), label='wide')
 except HostError as error:
     print('refused:', error)
 try:
-    codeharness.show(b'<svg/>', label='svg')
+    termorcharness.show(b'<svg/>', label='svg')
 except HostError as error:
     print('refused:', error)"#,
     );
@@ -293,8 +293,8 @@ fn matplotlib_figures_reach_the_model_through_show_and_at_the_end_of_a_cell() {
         .status()
         .is_ok_and(|s| s.success());
     if !has {
-        codeharness::sandbox::testing::skip(format_args!(
-            "matplotlib absent de {} (CODEHARNESS_PYTHON pour en donner un)",
+        termorcharness::sandbox::testing::skip(format_args!(
+            "matplotlib absent de {} (TERMORCHARNESS_PYTHON pour en donner un)",
             python.display()
         ));
         return;
@@ -335,7 +335,9 @@ fn the_images_of_an_mcp_result_follow_the_same_path() {
     let repo = repo(dir.path());
     let mut config = HarnessConfig::new(dir.path().join("data"));
     config.mcp_servers =
-        vec![codeharness::mcp::ServerSpec::parse(&super::search_mcp::fake_mcp_server()).unwrap()];
+        vec![
+            termorcharness::mcp::ServerSpec::parse(&super::search_mcp::fake_mcp_server()).unwrap(),
+        ];
     let harness = Harness::open(
         config,
         Arc::new(StaticApprover(Decision::Allow)),
@@ -344,7 +346,7 @@ fn the_images_of_an_mcp_result_follow_the_same_path() {
     .unwrap();
     let mut task = harness.create_task(&repo, "img-5", "HEAD").unwrap();
     let (mut engine, results) =
-        Recording::new(&["print(codeharness.mcp('db', 'shot'))".to_owned()]);
+        Recording::new(&["print(termorcharness.mcp('db', 'shot'))".to_owned()]);
     harness.run_turn(&mut task, "Capture", &mut engine).unwrap();
 
     let shown = images(&results.lock().unwrap()[0]);
@@ -367,11 +369,11 @@ fn the_images_of_an_mcp_result_follow_the_same_path() {
         .find(|e| e.kind == "host.result" && e.payload["method"] == "mcp.call")
         .unwrap();
     assert_eq!(
-        result.payload["summary"]["codeharnessImages"][0]["sent"],
+        result.payload["summary"]["termorcharnessImages"][0]["sent"],
         true
     );
     assert_eq!(
-        result.payload["summary"]["codeharnessImages"][1]["sent"],
+        result.payload["summary"]["termorcharnessImages"][1]["sent"],
         false
     );
     assert_no_base64(&harness, "img-5");

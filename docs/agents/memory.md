@@ -1,18 +1,18 @@
 # Long-term memory
 
 Native Claude Code keeps notes it writes for itself and loads their index at the start of every session. Through
-codeharness, Claude neither reads nor writes them: the bridge passes `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
+termorcharness, Claude neither reads nor writes them: the bridge passes `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
 (`claude-sdk/src/main.ts`), the account is isolated (`CLAUDE_CONFIG_DIR`, [engine-accounts.md](engine-accounts.md)),
-and the model has only `run_code`. Codex has memories of its own, off unless the user turns them on; codeharness
+and the model has only `run_code`. Codex has memories of its own, off unless the user turns them on; termorcharness
 neither turns them on nor off. pi 1.7.0 and Unharnessed 0.9.8 have no agent-written memory. This page covers the
 read-only relay of Claude Code's index (built, behind a flag to leave off: known defects below) and the design of a
-memory of codeharness's own (not built).
+memory of termorcharness's own (not built).
 
 ## Relaying Claude Code's index, read-only (28/11/2026, revised after review)
 
 Flag `claude.native_memory`, experimental, **off by default**: these notes are written by the agent, outside the
 user's review, and would enter every Claude session of the project. Sole owner: `harness/native_memory.rs` in
-`codeharness-core`, called from `start_runtime_turn` (`harness/turn/phases.rs`).
+`termorcharness-core`, called from `start_runtime_turn` (`harness/turn/phases.rs`).
 
 **Where Claude Code keeps it.** Established from Claude Code 2.1.318's bundled code (the binary of
 `@anthropic-ai/claude-agent-sdk-darwin-arm64` 0.3.318, read on 28/11/2026) and checked against the folder names under
@@ -21,7 +21,7 @@ else `~/.claude`. `<key>` is the project folder (where the session was opened), 
 every character but `[A-Za-z0-9]` replaced by `-` (`/Users/me/.cache/x` gives `-Users-me--cache-x`). Claude Code also
 maps a linked worktree to its main worktree, by reading its git metadata.
 
-**How codeharness computes the key.** From the path alone of the folder the user opened, resolved by the host
+**How termorcharness computes the key.** From the path alone of the folder the user opened, resolved by the host
 (`task.worktree.repo` and the session folder; never the task's worktree under the data directory): its parents are
 walked up to the first holding a `.git` entry, tested for existence only (`lstat`), never opened or read. A `.git`
 folder makes that parent the root; a `.git` that is anything else (a linked worktree's file, a link, a FIFO) relays
@@ -30,7 +30,7 @@ ASCII (Claude Code counts UTF-16 units after NFC), a relative path, or a folder 
 
 **A limit inherited from Claude Code: keys collide.** `/work/example_a`, `/work/example-a` and `/work/example.a` all
 give `-work-example-a`. Claude Code run natively shares one memory between them, and so does the relay: the notes may
-have been written in another folder of the same key. Codeharness does not try to tell them apart (it reads none of the
+have been written in another folder of the same key. Termorcharness does not try to tell them apart (it reads none of the
 user's transcripts). The flag's summary, the thread's notice ("notes du dossier de mémoire <clé>, que Claude Code
 partage entre les chemins de même clé") and the model's header say so.
 
@@ -39,10 +39,10 @@ user moved (`autoMemoryDirectory`) or turned off (`autoMemoryEnabled: false`) th
 not relayed correctly (the default folder's notes, if any, are given). Only the host's environment is looked at:
 `CLAUDE_CODE_DISABLE_AUTO_MEMORY`, `CLAUDE_COWORK_MEMORY_PATH_OVERRIDE`, `CLAUDE_CODE_REMOTE_MEMORY_DIR` or
 `CLAUDE_CODE_PROJECT_DIR_NAME` relay nothing. No topic file the index links to: the model is told they exist and are
-not given. The CLI and the bench never read the memory (`HarnessConfig::native_memory` is set by `codeharness-host`
+not given. The CLI and the bench never read the memory (`HarnessConfig::native_memory` is set by `termorcharness-host`
 only; `--user-rules` does not set it).
 
-**How the index is read.** At a turn of Claude in codeharness mode only (engine `claude`, codeharness's instructions,
+**How the index is read.** At a turn of Claude in termorcharness mode only (engine `claude`, termorcharness's instructions,
 no native tools): a Codex, ACP or native turn reads, masks, journals and taints nothing. On the session machine,
 outside the sandbox, from a descriptor of the folder above `<config>`, component by component with `O_NOFOLLOW`
 (`read_package_file` in `harness/fs.rs`): `<config>`, `projects`, the key folder and `memory` must be real folders, the
@@ -84,7 +84,7 @@ Tests: `harness::native_memory::tests` (Claude Code's key and its collisions, `.
 links, hard links, FIFOs and folders on the way, control bytes, masking before the cut, bounds),
 `tests/end_to_end/native_memory.rs` (Claude only and with its message, never another project's notes, two folders of
 one key, flag off, change and removal, new engine, secrets masked at delivery and taint at a Claude turn only), and
-`claude_code_s_notes_are_said…` in `codeharness-store`; the fixtures compute Claude Code's key on their own. The frozen
+`claude_code_s_notes_are_said…` in `termorcharness-store`; the fixtures compute Claude Code's key on their own. The frozen
 snapshots `capabilities_off.json` and `instructions_off.txt` are untouched: no instruction changes, flag on or off.
 
 ### Known defects: leave the flag off
@@ -102,7 +102,7 @@ maintainer's request, as it stood. None of these is fixed, but the one marked so
   what followed its first `+` or `/` (also in `harness/web.rs`, `harness/agents.rs` and `harness/host.rs`). The block is
   now made by `SecretValues::sanitize`, one pass over the union of both sets of ranges ("One pass with the redaction" in
   [taint.md](taint.md)). (A private key with CRLF line ends also passed; that one is fixed in
-  `codeharness-store/src/redact.rs`.)
+  `termorcharness-store/src/redact.rs`.)
 - **Removed notes come back.** With `runtime.context`, a native resume restores the user message that carried the
   notes after the index was deleted or the flag turned off; the new engine has no delivery state and is told nothing.
 - **Quoted notes leave their channel.** A note the model quotes in its answer is copied by the recap
@@ -110,7 +110,7 @@ maintainer's request, as it stood. None of these is fixed, but the one marked so
 - **A stalled file system stalls the turn** (a network mount): the read is bounded in bytes, not in time, and
   cancellation is not checked again before the message is sent.
 
-## Design: a memory kept by codeharness (proposal, not built)
+## Design: a memory kept by termorcharness (proposal, not built)
 
 **Aim.** Notes that help every engine on a project, which the user has seen and approved, rather than notes one agent
 writes unseen. Nothing below exists yet; open questions are marked **Q**.
@@ -120,7 +120,7 @@ expires?, sha256, state: "proposed" | "active" | "revoked" }`. Text only, at mos
 `memory/<sha256 of the project path>.json` in the data directory, keyed like project trust (`trust/store.rs`,
 `project_of`: the repository whose `.git` the worktrees share, else the folder), written whole and atomically; user
 notes in `memory/user.json`. Unreadable: counts as empty, said in the thread, never a stop. **Q:** a project's notes
-in its repository (`.codeharness/memory.md`, reviewed like code) instead of, or besides, the data directory.
+in its repository (`.termorcharness/memory.md`, reviewed like code) instead of, or besides, the data directory.
 
 **Life cycle.** *Propose*: the model calls a host method `memory.propose(text, scope)` from the kernel (a HostCall,
 like `skill.load`); the harness journals it and shows a card, `RequestKind::Memory` beside `Trust`
@@ -147,14 +147,14 @@ by itself (proposed answer: never, in any mode).
 
 **Against what exists.** Rules ([project-rules.md](project-rules.md)) are the user's instructions and prevail; notes
 are facts that may be wrong. Project trust ([project-trust.md](project-trust.md)) gives the per-project key and the
-card pattern. The per-session JSON state (`codeharness.state`, [kernel-rlm.md](kernel-rlm.md)) is data for one
+card pattern. The per-session JSON state (`termorcharness.state`, [kernel-rlm.md](kernel-rlm.md)) is data for one
 session's code, not context for the model. Skills ([skills.md](skills.md)) are procedures, loaded on demand. The relay
-above is read-only and Claude-only; it stays separate, and a "copy into codeharness's memory" action could later turn a
+above is read-only and Claude-only; it stays separate, and a "copy into termorcharness's memory" action could later turn a
 Claude Code note into a proposal.
 
 **What changes.** Core: `harness/memory/` (store, block with the turn's message for every engine, as the relay does,
 refresh before each message, provenance of external content, journal `memory.proposed`, `memory.decided`, `memory.changed`). Host: Réglages handlers, the card. RPC
-(`codeharness-rpc`, generated `packages/harness-client`): list, decide, edit, revoke, export. App: the card and the page.
+(`termorcharness-rpc`, generated `packages/harness-client`): list, decide, edit, revoke, export. App: the card and the page.
 
 **Steps.** 1. Store and block, notes written by hand in Réglages only (flag `memory.notes`, off). 2. `memory.propose`
 and the card. 3. Provenance marks and taint refusal. 4. Expiry and export. Measured on the bench, with and without
@@ -164,5 +164,5 @@ mistakes, step 2 stops there.
 
 **Not done, and why.** No memory written without approval: it is exactly the unreviewed-content risk above. No
 automatic summary of sessions into notes: it would turn every hostile input into a candidate note. No notes from the
-model in Claude Code's folder: codeharness never writes the user's native files. No retrieval or embeddings: a few
+model in Claude Code's folder: termorcharness never writes the user's native files. No retrieval or embeddings: a few
 dozen short notes fit in the instructions.

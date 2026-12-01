@@ -1,9 +1,9 @@
 # Prepared sessions (`harness_prepare`)
 
 Added on 30/11/2026. A client that knows a session is about to start (its window is open on a folder, an engine is
-chosen) says so, and the harness does at once what the first turn otherwise waits for. Code: `host/codeharness-host/src/prepare.rs`
+chosen) says so, and the harness does at once what the first turn otherwise waits for. Code: `host/termorcharness-host/src/prepare.rs`
 (the book of prepared tasks, their removal), `sessions.rs` (`HarnessHost::prepare`, the claim in `start_with_system`),
-`session.rs` (`Session::prepare`, `Session::first_turn`), `Engine::warm` in `codeharness-core`.
+`session.rs` (`Session::prepare`, `Session::first_turn`), `Engine::warm` in `termorcharness-core`.
 
 ## Why
 
@@ -34,7 +34,7 @@ The journal of the owner's first prepared Claude session (Windows 11, harness 0.
 account signed in, AppContainer, bridge) gave the preparation 7.16 s: 0.13 s to the task and its program, 1.47 s to
 `engine.claude.isolation` (the sign-in check, `claude auth status`), 5.56 s from `session.engine_ready` to
 `session.prepared` (`Engine::warm`: the process and its `initialize`). The same stages were then timed signed out on a
-throwaway data folder with `examples/start_timing.rs` of `codeharness-engine-claude` (debug build, bridge of
+throwaway data folder with `examples/start_timing.rs` of `termorcharness-engine-claude` (debug build, bridge of
 `claude-sdk/dist`, three runs or more each):
 
 | Stage, signed out | Outside the sandbox | AppContainer, before | AppContainer, after |
@@ -62,7 +62,7 @@ with the container's environment stay at 0.36 to 0.60 s. Claude Code's own start
   log says so). `initialize` answers the same five models with and without it. The catalog its API serves to a
   signed-in account is another path, untouched (`CLAUDE_CODE_MODEL_CATALOG=0` and `DISABLE_TELEMETRY=1` remove the
   wait too, and were not chosen because they turn that one off as well). Why the published path waits in the
-  container and not outside was not found. `CODEHARNESS_CLAUDE_PUBLISHED_CATALOG` set in the harness's environment
+  container and not outside was not found. `TERMORCHARNESS_CLAUDE_PUBLISHED_CATALOG` set in the harness's environment
   keeps Claude Code's default, to measure again with another version.
 
 The second start of Claude Code is removed for a prepared session: `Launch::connect` tells the engine the session is
@@ -78,7 +78,7 @@ Expected for a signed-in prepared session, **not measured** (no account may be s
 that the 5.56 s held the same catalog wait as signed out (the journal gives the total only; the signed-out start
 took 4.9 to 5.3 s on the same machine). To read it: prepare a Claude session with the new build and read
 `session.engine_ready` to `session.prepared` in its journal, or run, with no session open on that folder,
-`cargo run -p codeharness-engine-claude --example start_timing -- <data dir> --prepared` (no prompt is sent).
+`cargo run -p termorcharness-engine-claude --example start_timing -- <data dir> --prepared` (no prompt is sent).
 
 A preparation refused for want of a sign-in now takes longer to say so (3.2 s against 1.5 s, signed out with the
 bridge): the process is started, `auth status` asked, then the bridge given its second to stop.
@@ -116,7 +116,7 @@ released, verified against a real OpenCode, which this machine does not have.
 ## The call
 
 `harness_prepare` takes the fields of `harness_start` that make the task, and no message (`Prepare` in
-`codeharness-rpc`): `taskId`, `repo`, `engine`, `account`, `instance`, `placement`, `permissionMode`, `workers`,
+`termorcharness-rpc`): `taskId`, `repo`, `engine`, `account`, `instance`, `placement`, `permissionMode`, `workers`,
 `system`, `systemDigest`, `runtime`, and the composer's `model`, `effort`, `fast`. It answers the task's view, in state
 `starting`; a `status` update says `idle` once it is ready, or `failed` with the reason.
 
@@ -181,21 +181,21 @@ process and one worktree for at most 15 minutes.
 
 ## Verified, and not
 
-Run on Windows 11 on 30/11/2026 against `codeharnessd --stdio` on a throwaway data folder with the real Codex: the
+Run on Windows 11 on 30/11/2026 against `termorcharnessd --stdio` on a throwaway data folder with the real Codex: the
 timings above; a prepared task deleted unused (no event, no folder left); prepared for Codex then started on another
 engine (removed, cold start); prepared on an engine that cannot start (status `failed`, removed by itself); a first
 message during the set-up, in another mode (one `task.created`, `task.mode_changed` before `turn.started`); the
 daemon killed with a task prepared (removed at the next opening).
 
 Tests: `prepare::tests` (book, listing, sweep, release, the wire's checks), `session::prepared_tests` (who may claim,
-expiry). `a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing` in `tests/codeharnessd.rs` runs the
+expiry). `a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing` in `tests/termorcharnessd.rs` runs the
 whole path with the scripted Codex on Unix, and `warming_starts_claude_code_without_a_prompt_and_the_first_turn_uses_it`
-in `codeharness-engine-claude/tests/claude.rs` checks `warm` against the fake Claude Code; both files are Unix-only:
+in `termorcharness-engine-claude/tests/claude.rs` checks `warm` against the fake Claude Code; both files are Unix-only:
 **these two tests were written on Windows and have not been compiled or run**.
 
 Run on Windows 11 on 01/12/2026: the stage timings above, signed out;
 `the_published_catalog_gets_no_address_under_an_appcontainer_only` and
-`only_an_account_named_with_its_token_source_spares_the_sign_in_check` (unit tests of `codeharness-engine-claude`).
+`only_an_account_named_with_its_token_source_spares_the_sign_in_check` (unit tests of `termorcharness-engine-claude`).
 `a_prepared_connection_starts_claude_code_while_its_sign_in_is_checked` in `tests/claude.rs` is Unix-only: **written
 on Windows, not compiled or run**; its fake Claude Code names no account in `initialize`, so it covers the
 `auth status` branch only.

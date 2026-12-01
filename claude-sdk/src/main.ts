@@ -64,8 +64,8 @@ async function initialize() {
     mcpServers: { kernel: createSdkMcpServer({ name: 'kernel', version: '1', tools }) },
     strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.persistent ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },
     includePartialMessages: true, persistSession: args.persistent,
-    resume: args.values.get('--codeharness-sdk-resume'),
-    sessionId: args.values.get('--codeharness-sdk-session'),
+    resume: args.values.get('--termorcharness-sdk-resume'),
+    sessionId: args.values.get('--termorcharness-sdk-session'),
     model: args.values.get('--model'),
     // A display flag alone preserves Claude Code's configured thinking mode.
     extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },

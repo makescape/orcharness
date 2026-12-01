@@ -2,9 +2,9 @@ import { expect, test } from 'bun:test'
 import { codexQuota, configs, judge, jobKey, nextJob, providerStuck, states, unpriced, type Job, type Matrix, type Outcome, type Protocol, type Result } from './ladder-rules'
 
 const matrix: Matrix = {
-  format: 'codeharness-ladder-matrix/1',
+  format: 'termorcharness-ladder-matrix/1',
   providers: {
-    p: { native: 'p@natif', harness: 'p@codeharness', nativeFlags: [], harnessFlags: [], modelOption: '--model', effortOption: '--effort', effortField: 'pEffort',
+    p: { native: 'p@natif', harness: 'p@termorcharness', nativeFlags: [], harnessFlags: [], modelOption: '--model', effortOption: '--effort', effortField: 'pEffort',
       models: [{ id: 'm', efforts: ['low', 'high'] }] },
   },
 }
@@ -109,7 +109,7 @@ test('judge tells a measured run from one that measured nothing', () => {
   expect(judge(2, 0, { pEffort: 'low', runs: [run] }, expected).outcome).toBe('invalid')
   expect(judge(0, 1, { pEffort: 'low', runs: [run] }, expected).reason).toBe('journal audit failed')
   expect(judge(0, 0, { pEffort: 'high', runs: [run] }, expected).reason).toContain('pEffort high')
-  expect(judge(0, 0, { pEffort: 'low', runs: [{ ...run, engine: 'p@codeharness' }] }, expected).outcome).toBe('invalid')
+  expect(judge(0, 0, { pEffort: 'low', runs: [{ ...run, engine: 'p@termorcharness' }] }, expected).outcome).toBe('invalid')
   expect(judge(0, 0, { pEffort: 'low', runs: [{ ...run, models: ['other'] }] }, expected).reason).toContain('m requested')
   expect(judge(0, 0, { pEffort: 'low', runs: [{ ...run, models: ['vendor/m[1m]'] }] }, expected).outcome).toBe('passed')
   expect(judge(0, 0, { pEffort: 'low', runs: [{ ...run, costUsd: null }] }, expected).reason).toBe('unknown cost')
@@ -117,7 +117,7 @@ test('judge tells a measured run from one that measured nothing', () => {
     .toEqual({ outcome: 'error', reason: 'délai du tour dépassé' })
 })
 
-test('the Codex quota guard reads codeharness status and refuses what it cannot read', () => {
+test('the Codex quota guard reads termorcharness status and refuses what it cannot read', () => {
   expect(codexQuota('ChatGPT  : x · offre pro\nQuotas   : codex · 23 % sur 5 h, 71 % sur 7 j · crédits 12\n')).toEqual({ percent: 71 })
   expect(codexQuota('ChatGPT  : non connecté\n')).toHaveProperty('problem')
   expect(codexQuota('Quotas   : codex · aucune fenêtre\n')).toHaveProperty('problem')
