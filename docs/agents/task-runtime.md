@@ -398,8 +398,12 @@ Nothing else is measured.
 **What the cleanup can take after detection** (the existing stop path's bounds, read in the code, not measured; they
 add up):
 - Claude Code: one deadline, the request timeout (30 s), for everything: the error answer to its open call, its
-  interrupt's receipt and its result; when the result did not come, a second interrupt and a bridge's close get only
-  what is left of it, then the kill (`stop_until`; test
+  interrupt's receipt and its result; when the result did not come, reading how a bridge ended, a second interrupt
+  and a bridge's close get only what is left of it, then the kill. A control request is written without blocking past
+  its own timeout on Unix (a line left half written closes the stream); on Windows the write may still block
+  (`stop_until`, `ClaudeProcess::send_until`, `exit_within`; tests
+  `a_control_request_to_a_child_that_never_reads_ends_at_its_timeout`,
+  `a_bridge_that_closed_its_output_is_settled_within_the_time_left`, and
   `the_wait_after_a_stop_is_bounded_by_the_request_timeout_when_claude_never_answers`, a Claude Code that answers
   nothing, 2 s of request timeout, the turn ended less than 4 s after the Stop).
 - Codex: `turn/interrupt` (2 s) and a drain to 3 s in all.

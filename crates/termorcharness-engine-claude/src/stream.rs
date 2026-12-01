@@ -187,6 +187,15 @@ impl ClaudeProcess {
 
     /// How the process ended, `None` while it runs (DEV-ESC-100).
     pub fn exit(&mut self) -> Option<termorcharness_core::engine::EngineExit> {
+        self.exit_within(SHUTDOWN_GRACE)
+    }
+
+    /// [`Self::exit`], giving a bridge whose output closed at most `limit` to exit before it
+    /// is ended: what is left of a deadline.
+    pub fn exit_within(
+        &mut self,
+        limit: Duration,
+    ) -> Option<termorcharness_core::engine::EngineExit> {
         // Only the Unix branch below may learn more about the process.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut ended = self.reaped || exited_unreaped(&mut self.child);
@@ -200,7 +209,7 @@ impl ClaudeProcess {
             // About to be collected below (or killed then collected, once its stream closed):
             // its group goes first, while that id is still its own, so no Claude Code outlives it.
             if !ended {
-                ended = wait_unreaped(&mut self.child, SHUTDOWN_GRACE);
+                ended = wait_unreaped(&mut self.child, limit.min(SHUTDOWN_GRACE));
             }
             kill_group(&self.child);
         }
@@ -239,6 +248,62 @@ impl ClaudeProcess {
             .write_all(&line)
             .and_then(|_| self.stdin.flush())
             .map_err(StreamError::Write)
+    }
+
+    /// [`Self::send`] that never blocks past `deadline`: `false` when the child did not take
+    /// the whole line by then. A line left half written would corrupt the stream, so the
+    /// stream is then closed: every later send fails and the engine stops the process.
+    fn send_until(&mut self, message: &Value, deadline: Instant) -> Result<bool, StreamError> {
+        if let Some(reason) = &self.closed {
+            return Err(self.closed_error(&reason.clone()));
+        }
+        let mut line = json_line(message).into_bytes();
+        line.push(b'\n');
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.stdin.as_raw_fd();
+            // SAFETY: `fd` is this child's stdin, open for the life of `self`.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return self.send(message).map(|()| true);
+            }
+            let mut written = 0;
+            let sent = loop {
+                // SAFETY: the slice is valid for its length.
+                let n = unsafe {
+                    libc::write(fd, line[written..].as_ptr().cast(), line.len() - written)
+                };
+                if n > 0 {
+                    written += n as usize;
+                    if written == line.len() {
+                        break Ok(true);
+                    }
+                    continue;
+                }
+                let error = std::io::Error::last_os_error();
+                if n < 0 && error.kind() != std::io::ErrorKind::WouldBlock {
+                    break Err(StreamError::Write(error));
+                }
+                if Instant::now() >= deadline {
+                    break Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            // SAFETY: as above; the flags read before are put back.
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+            if !matches!(sent, Ok(true)) && written > 0 {
+                self.closed = Some("écriture vers Claude Code interrompue".into());
+            }
+            sent
+        }
+        #[cfg(not(unix))]
+        {
+            // No non-blocking pipe write on Windows here: the write may block, as before.
+            let _ = deadline;
+            self.send(message).map(|()| true)
+        }
     }
 
     pub fn respond(&mut self, request_id: &Value, response: Value) -> Result<(), StreamError> {
@@ -280,8 +345,14 @@ impl ClaudeProcess {
         self.next_id += 1;
         let id = format!("termorcharness-{}", self.next_id);
         let what = request["subtype"].as_str().unwrap_or("contrôle").to_owned();
-        self.send(&json!({ "type": "control_request", "request_id": id, "request": request }))?;
         let deadline = Instant::now() + timeout;
+        let message = json!({ "type": "control_request", "request_id": id, "request": request });
+        if !self.send_until(&message, deadline)? {
+            return Err(StreamError::Timeout {
+                what,
+                seconds: timeout.as_secs(),
+            });
+        }
         loop {
             watch().map_err(StreamError::Stopped)?;
             let wait = deadline.saturating_duration_since(Instant::now());
@@ -465,6 +536,54 @@ fn exited_unreaped(child: &mut Child) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// A child that never reads its input: a control request too large for the pipe cannot
+    /// block past its timeout, and the stream is then closed (its line half written).
+    #[test]
+    fn a_control_request_to_a_child_that_never_reads_ends_at_its_timeout() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let mut process = ClaudeProcess::spawn(command).unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let big = "x".repeat(4 << 20);
+            let started = Instant::now();
+            let answer = process.control(
+                json!({ "subtype": "interrupt", "pad": big }),
+                Duration::from_millis(300),
+                &mut |_, _| Ok(false),
+            );
+            let _ = done.send((answer.is_err(), started.elapsed(), process.closed.is_some()));
+        });
+        let (failed, took, closed) = ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the write blocked past its timeout");
+        assert!(failed && closed);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A bridge that closed its output and keeps running: how it ended is read within the
+    /// time given, never the 2 s of its usual grace.
+    #[test]
+    fn a_bridge_that_closed_its_output_is_settled_within_the_time_left() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "exec 1>&-; sleep 30"])
+            .env("TERMORCHARNESS_SDK_BRIDGE", "1");
+        let mut process = ClaudeProcess::spawn(command).unwrap();
+        assert!(
+            process.next(Duration::from_secs(5)).is_err(),
+            "its output closed"
+        );
+        let started = Instant::now();
+        let exit = process.exit_within(Duration::from_millis(200));
+        assert!(exit.is_some());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn a_missing_bridge_interpreter_includes_an_actionable_hint() {

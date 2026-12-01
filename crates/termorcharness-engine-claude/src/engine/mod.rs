@@ -467,13 +467,17 @@ impl ClaudeEngine {
         self.stop_until(reason, cap, None);
     }
 
-    /// [`Self::stop`] within `until`, when one is given: its interrupt and a bridge's close
-    /// get only what is left of it, never their own 10 s and 2 s.
+    /// [`Self::stop`] within `until`, when one is given: reading how a bridge ended, its
+    /// interrupt (written without blocking past it) and its close get only what is left of
+    /// it, never their own 2 s, 10 s and 2 s.
     fn stop_until(&mut self, reason: &str, cap: bool, until: Option<Instant>) {
         if let Some(mut process) = self.process.take() {
-            // Ended on its own: that is the cause. Otherwise termorcharness stops it now.
-            self.exit = process.exit();
             let left = |until: Instant| until.saturating_duration_since(Instant::now());
+            // Ended on its own: that is the cause. Otherwise termorcharness stops it now.
+            self.exit = match until {
+                Some(until) => process.exit_within(left(until)),
+                None => process.exit(),
+            };
             if self.exit.is_none() {
                 let wait = until.map_or(STOP_INTERRUPT, |until| left(until).min(STOP_INTERRUPT));
                 if !wait.is_zero() {
