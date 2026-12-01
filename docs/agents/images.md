@@ -8,8 +8,8 @@ A cell shows an image to the model (DEV-ESC-34, 07/11/2026): `termorcharness.sho
 
 A message may carry images (01/12/2026, parity gap 3): the optional `images` field of `harness_start`, `harness_resume`
 and `harness_send` (`ImageInput` in `packages/harness-client`: `content`, a `data:image/png|jpeg|gif|webp;base64,` URL,
-and an optional `name`). `PROTOCOL_VERSION` stays 1: a client that sends none is unchanged, and a host older than this
-field ignores it. They are checked once, at the RPC boundary (`ToolImage::from_data_url` in `image.rs`, called by
+and an optional `name`). The field alone needs no `PROTOCOL_VERSION` bump: a client that sends none is unchanged, and a host
+older than this field ignores it (the bump to 2 the same day is for removed methods, `host/termorcharness-rpc/src/lib.rs`). They are checked once, at the RPC boundary (`ToolImage::from_data_url` in `image.rs`, called by
 `attachments::decode_images` in `termorcharness-host`): the claimed type must be one of the four formats, then the bytes
 alone decide, with the same limits as a cell's images (complete structure, 1568 px, 2 MiB) and 10 per message
 (`MAX_IMAGES_PER_TURN`). A message that fails is refused whole, in French, before anything is admitted, its error naming the element and never

@@ -13,6 +13,8 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+// Generated from `termorcharness-rpc`, kept fresh by its test: the manifest announces what the daemon speaks.
+import { PROTOCOL_VERSION } from './packages/harness-client/src/contract'
 
 const root = import.meta.dir
 const args = process.argv.slice(2)
@@ -104,7 +106,7 @@ const manifest = {
   version: buildId,
   target,
   launch: { protocol: 1, program, ...(windows ? { args: ['--stdio'] } : {}) },
-  rpcProtocol: 1,
+  rpcProtocol: PROTOCOL_VERSION,
   // What the window may ask of this package outside its socket: `termorcharnessd --factory-reset`.
   // Not on Windows, where the harness refuses a factory reset (`reset::supported`).
   capabilities: windows ? [] : ['factory-reset'],

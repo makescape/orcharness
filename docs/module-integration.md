@@ -160,4 +160,4 @@ desktop's end-to-end suite:
   `secret_identities` (`HarnessHost` methods), `providers::manage::add_provider_endpoint`.
 - `harness_flags` lists every flag as applied and as the next start will apply it; `harness_flag_set` keeps one in
   `flags.json`, for the module flags only (`SETTABLE`): `engine.sandbox` and the others are refused.
-- `Card.secretRequest` (above, `docs/secret-broker.md`). `PROTOCOL_VERSION` stays 1: additions only.
+- `Card.secretRequest` (above, `docs/secret-broker.md`). Additions only: no `PROTOCOL_VERSION` bump.

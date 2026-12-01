@@ -5,7 +5,7 @@
 // ---------- envelope ----------
 
 /** The version of the wire this build speaks (`rpcProtocol` of `harness_status`). */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export type Request = { id: number, method: string, params: unknown, };
 
