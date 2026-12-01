@@ -75,7 +75,7 @@ fn create_task(options: &Options, harness: &Harness, repo: &str, id: &str) -> Re
         false => None,
     };
     let task = if options.in_place {
-        harness.create_task_in_place(Path::new(repo), id)
+        harness.create_task_in_place_on(Path::new(repo), id, Some(kind.registry_id()))
     } else {
         let mode = termorcharness::permissions::PermissionMode::default();
         let identity = termorcharness::harness::Identity {

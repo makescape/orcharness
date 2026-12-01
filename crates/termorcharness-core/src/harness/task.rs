@@ -776,11 +776,25 @@ impl Harness {
     /// made for the run (Terminal-Bench): elsewhere the user's checkout would
     /// change with no review, so it is refused.
     pub fn create_task_in_place(&self, repo: &Path, task_id: &str) -> Result<Task, HarnessError> {
+        self.create_task_in_place_on(repo, task_id, None)
+    }
+
+    /// [`Self::create_task_in_place`] on `engine` (a registry id), whose user files it reads.
+    pub fn create_task_in_place_on(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        engine: Option<&str>,
+    ) -> Result<Task, HarnessError> {
         let python = self.preflight(task_id)?;
         if sandbox::backend() != Some(sandbox::CONTAINER) {
             return Err(HarnessError::InPlace);
         }
-        let user = self.user_rules(Default::default())?;
+        let identity = Identity {
+            engine: engine.map(str::to_owned),
+            ..Identity::default()
+        };
+        let user = self.user_rules(rules::RulesFor::of(engine.unwrap_or_default()))?;
         let scratch = self.scratch(task_id)?;
         // termorcharness's repository for the task lives in its data, never in the task directory.
         let git_dir = self.config.data_dir.join("repos").join(task_id);
@@ -788,7 +802,7 @@ impl Harness {
             return Err(HarnessError::TaskExists(task_id.into()));
         }
         let worktree = Worktree::in_place(repo, &git_dir, task_id)?;
-        let start = Start::new(PermissionMode::default(), Identity::default());
+        let start = Start::new(PermissionMode::default(), identity);
         self.start_task(worktree, scratch, task_id, python, None, start, ("", user))
     }
 
