@@ -295,7 +295,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
                 }
                 continue;
             }
-            let Some((budget, text)) = rest.split_first_chunk::<4>() else {
+            let Some((deadline, text)) = rest.split_first_chunk::<8>() else {
                 continue;
             };
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -308,8 +308,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
                 id,
                 kind,
                 text: text.to_owned(),
-                deadline: Instant::now()
-                    + Duration::from_millis(u32::from_le_bytes(*budget).into()),
+                deadline: instant(u64::from_le_bytes(*deadline)),
                 cancelled,
             };
             let queue = match kind {
@@ -346,10 +345,45 @@ fn message(first: u8, id: u64, text: &[u8]) -> Vec<u8> {
     [&[first][..], &id.to_le_bytes(), text].concat()
 }
 
-/// A request for link `id`, which may take `budget` (its link's time left).
-fn request(kind: u8, id: u64, budget: Duration, text: &[u8]) -> Vec<u8> {
-    let millis = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
-    message(kind, id, &[&millis.to_le_bytes()[..], text].concat())
+/// A request for link `id`, answered by `deadline` (its link's) at the latest.
+fn request(kind: u8, id: u64, deadline: Instant, text: &[u8]) -> Vec<u8> {
+    message(
+        kind,
+        id,
+        &[&monotonic(deadline).to_le_bytes()[..], text].concat(),
+    )
+}
+
+/// `CLOCK_MONOTONIC` now, in nanoseconds: one clock for the forwarder and the helper,
+/// whatever their namespaces (the launcher makes no time namespace).
+fn monotonic_now() -> u64 {
+    // SAFETY: a zeroed timespec, filled by the call.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: plain syscall writing `now`.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
+/// `at` on `CLOCK_MONOTONIC`, in nanoseconds: the same instant in another process.
+fn monotonic(at: Instant) -> u64 {
+    let now = Instant::now();
+    let base = monotonic_now();
+    match at.checked_duration_since(now) {
+        Some(ahead) => base.saturating_add(ahead.as_nanos() as u64),
+        None => base.saturating_sub(now.duration_since(at).as_nanos() as u64),
+    }
+}
+
+/// The [`Instant`] of `at`, nanoseconds on `CLOCK_MONOTONIC`.
+fn instant(at: u64) -> Instant {
+    let now = Instant::now();
+    let base = monotonic_now();
+    match at.checked_sub(base) {
+        Some(ahead) => now + Duration::from_nanos(ahead),
+        None => now
+            .checked_sub(Duration::from_nanos(base - at))
+            .unwrap_or(now),
+    }
 }
 
 fn parse(message: &[u8]) -> Option<(u8, u64, &[u8])> {
@@ -758,11 +792,12 @@ impl Link {
                 None => {}
             }
         }
-        if self.upstream.is_some() && !self.held {
-            self.deadline = None;
-        }
+        // Expired before it relays, even if its answer came in the same wake-up.
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             self.broken = true;
+        }
+        if self.upstream.is_some() && !self.held {
+            self.deadline = None;
         }
         if self.broken || (self.closing && self.down.is_empty()) {
             return true;
@@ -1006,11 +1041,11 @@ impl Forwarder {
             link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
             return;
         }
-        let budget = link.deadline.map_or(self.limits.setup, |d| {
-            d.saturating_duration_since(Instant::now())
-        });
+        let deadline = link
+            .deadline
+            .unwrap_or_else(|| Instant::now() + self.limits.setup);
         self.outbox
-            .push_back((Some(id), request(kind, id, budget, text.as_bytes())));
+            .push_back((Some(id), request(kind, id, deadline, text.as_bytes())));
         self.pending.insert(id);
         self.flush();
     }
@@ -1360,7 +1395,12 @@ mod tests {
 
     /// Sends the helper a request with a minute to go.
     fn ask(socket: &OwnedFd, kind: u8, id: u64, text: &str) {
-        let bytes = request(kind, id, Duration::from_secs(60), text.as_bytes());
+        let bytes = request(
+            kind,
+            id,
+            Instant::now() + Duration::from_secs(60),
+            text.as_bytes(),
+        );
         send(socket, &bytes, None, 0).unwrap();
     }
 
@@ -1437,7 +1477,7 @@ mod tests {
         let bytes = request(
             ASK_HOST,
             7,
-            Duration::from_millis(200),
+            Instant::now() + Duration::from_millis(200),
             b"unreachable.example",
         );
         send(&helper, &bytes, None, 0).unwrap();
@@ -1467,8 +1507,8 @@ mod tests {
         let (asked, _) = wait_message(&helper, Duration::from_secs(2)).expect("no request");
         let (kind, id, rest) = parse(&asked).unwrap();
         assert_eq!(kind, ASK_HOST);
-        let budget = u32::from_le_bytes(*rest.first_chunk::<4>().unwrap());
-        assert!(budget <= 300, "{budget}");
+        let deadline = u64::from_le_bytes(*rest.first_chunk::<8>().unwrap());
+        assert!(deadline <= monotonic_now() + 300_000_000, "{deadline}");
         let (cancel, _) = wait_message(&helper, Duration::from_secs(2)).expect("no cancel");
         assert_eq!(
             parse(&cancel).map(|(kind, id, _)| (kind, id)),
@@ -1948,5 +1988,48 @@ mod tests {
         let mut banner = [0u8; 16];
         tls.read_exact(&mut banner).unwrap();
         assert_eq!(&banner, b"SSH-2.0-banner\r\n");
+    }
+
+    /// The deadline is absolute: time a request spent queued before the helper read it
+    /// counts, and a request past it is dropped without being answered by a worker.
+    #[test]
+    fn time_spent_queued_counts_against_a_request() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let bytes = request(
+            ASK_HOST,
+            9,
+            Instant::now() + Duration::from_millis(200),
+            b"host.example",
+        );
+        send(&ours, &bytes, None, 0).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let asked = Arc::new(AtomicBool::new(false));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            serve(
+                &theirs,
+                Arc::new(move |_: &Job| {
+                    seen.store(true, Ordering::Relaxed);
+                    Err((FAILED, "résolu".into()))
+                }),
+            )
+        });
+        let (answer, _) = wait_message(&ours, Duration::from_secs(2)).expect("no answer");
+        let (code, id, reason) = parse(&answer).unwrap();
+        assert_eq!((code, id), (FAILED, 9));
+        assert_eq!(String::from_utf8_lossy(reason), "demande abandonnée");
+        assert!(!asked.load(Ordering::Relaxed));
+    }
+
+    /// An answer handled in the wake-up that passes the link's deadline does not open
+    /// it: the deadline is checked before relaying clears it.
+    #[test]
+    fn a_link_answered_after_its_deadline_is_cut() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let upstream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut link = Link::new(client, false, Instant::now() + Duration::from_millis(50));
+        link.upstream = Some(upstream);
+        assert!(link.settle(Instant::now() + Duration::from_secs(1)));
     }
 }
