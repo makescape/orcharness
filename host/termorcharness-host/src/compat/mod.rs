@@ -9,7 +9,7 @@
 //! newer one may be read online ([`online`], the only part that needs the network): HTTPS
 //! only, at most once an hour, kept in `compat-manifest.json` of the data directory; one
 //! that does not read, or whose `version` is lower than the one known, is ignored. It is
-//! published in the public repository makescape/escape-compat ([`PUBLISHED_URL`]);
+//! published in the public repository makescape/termorcharness-compat ([`PUBLISHED_URL`]);
 //! `TERMORCHARNESS_COMPAT_URL` sets another address, or `off` none, and without one nothing is
 //! requested.
 pub mod contracts;
@@ -24,10 +24,10 @@ pub use termorcharness_core::compat::{
     Compatibility, Manifest, Policy, RangeStatus, Status, EMBEDDED,
 };
 
-/// Where the manifest is published: the public repository makescape/escape-compat (decided
+/// Where the manifest is published: the public repository makescape/termorcharness-compat (decided
 /// on 08/11/2026, termorcharness's own repository being private).
 pub const PUBLISHED_URL: &str =
-    "https://raw.githubusercontent.com/makescape/escape-compat/main/manifest.json";
+    "https://raw.githubusercontent.com/makescape/termorcharness-compat/main/manifest.json";
 /// The address read online: the published one, never in the tests of this crate, which
 /// reach no network.
 pub const COMPAT_URL: Option<&str> = if cfg!(test) {
