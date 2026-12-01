@@ -325,29 +325,85 @@ pub fn config() -> Value {
     })
 }
 
-/// The machine's local ports its configuration names (`xdg/config/opencode/opencode.json`
-/// in `work_dir`): each provider whose `settings.baseURL` is on the loopback, a model
-/// server of the user's (Ollama, LM Studio). Under the engine sandbox on Linux OpenCode
-/// has a network namespace of its own: only these ports of the machine reach it there.
-/// A configuration that cannot be read names none.
+/// The machine's local ports its configuration names (`opencode.json` and `opencode.jsonc`
+/// in `xdg/config/opencode` of `work_dir`, both read as OpenCode reads them): each
+/// provider whose `settings.baseURL` is on `127.0.0.1` or `localhost`, a model server of
+/// the user's (Ollama, LM Studio). Under the engine sandbox on Linux OpenCode has a
+/// network namespace of its own: only these ports of the machine reach it there. A file
+/// that cannot be read names none.
 pub fn local_ports(work_dir: &Path) -> Vec<u16> {
-    let Ok(text) = std::fs::read_to_string(work_dir.join("xdg/config/opencode/opencode.json"))
-    else {
-        return Vec::new();
-    };
-    let Ok(document) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    let mut ports: Vec<u16> = document["providers"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(_, provider)| provider["settings"]["baseURL"].as_str())
-        .filter_map(loopback_port)
+    let folder = work_dir.join("xdg/config/opencode");
+    let mut ports: Vec<u16> = ["opencode.json", "opencode.jsonc"]
+        .iter()
+        .filter_map(|name| std::fs::read_to_string(folder.join(name)).ok())
+        .filter_map(|text| serde_json::from_str::<Value>(&without_jsonc(&text)).ok())
+        .flat_map(|document| {
+            document["providers"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, provider)| provider["settings"]["baseURL"].as_str())
+                .filter_map(loopback_port)
+                .collect::<Vec<_>>()
+        })
         .collect();
     ports.sort_unstable();
     ports.dedup();
     ports
+}
+
+/// `text` without what JSONC adds to JSON: `//` and `/* */` comments outside strings, and a
+/// comma before a closing `}` or `]`. Plain JSON comes back as it was.
+fn without_jsonc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('"', _) => {
+                in_string = true;
+                out.push(c);
+            }
+            ('/', Some('/')) => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut last = '\0';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                out.push(' ');
+            }
+            (c @ ('}' | ']'), _) => {
+                // A trailing comma: the last character kept before this one, spaces aside.
+                let kept = out.trim_end().len();
+                if out[..kept].ends_with(',') {
+                    out.truncate(kept - 1);
+                }
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The port of `url` when its host is `127.0.0.1` or `localhost`, the scheme's own when it
@@ -693,8 +749,32 @@ mod tests {
         } });
         std::fs::write(folder.join("opencode.json"), document.to_string()).unwrap();
         assert_eq!(local_ports(dir.path()), [80, 1234, 11434]);
-        std::fs::write(folder.join("opencode.json"), "{ // jsonc").unwrap();
+        std::fs::write(folder.join("opencode.json"), "{ \"providers\": ").unwrap();
         assert!(local_ports(dir.path()).is_empty());
+        // `opencode.jsonc` too, comments and trailing commas included.
+        std::fs::write(
+            folder.join("opencode.jsonc"),
+            r#"{
+              // A local model server.
+              "providers": {
+                "ollama": { "settings": { "baseURL": "http://localhost:11434/v1", }, },
+                /* "lm": { "settings": { "baseURL": "http://127.0.0.1:1234" } }, */
+                "note": { "name": "a // not a comment, nor /* this */", "settings": {
+                  "baseURL": "http://127.0.0.1:5000" } },
+              },
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(local_ports(dir.path()), [5000, 11434]);
+    }
+
+    #[test]
+    fn jsonc_comes_back_as_json_and_json_as_it_was() {
+        let plain = r#"{"a": ["x // y", "\"/*\""], "b": {}}"#;
+        assert_eq!(without_jsonc(plain), plain);
+        let jsonc = "{\n  // c\n  \"a\": [1, 2, ], /* d */ \"b\": {\"c\": 3,\n},\n}";
+        let value: Value = serde_json::from_str(&without_jsonc(jsonc)).unwrap();
+        assert_eq!(value, json!({ "a": [1, 2], "b": { "c": 3 } }));
     }
 
     #[test]
