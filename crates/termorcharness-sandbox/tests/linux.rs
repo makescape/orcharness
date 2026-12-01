@@ -156,6 +156,7 @@ fn no_profile_reaches_a_unix_socket_through_a_datagram_pair() {
         profile(&[&account], Services::None),
         termorcharness_sandbox::EngineSandbox::default()
             .profile(&python, std::slice::from_ref(&account)),
+        profile(&[&account], Services::Network),
     ];
     if termorcharness_sandbox::loopback_status().is_ok() {
         let mut loopback = profiles[1].clone();
