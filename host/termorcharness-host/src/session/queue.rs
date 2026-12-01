@@ -228,15 +228,20 @@ impl Queue {
                 .as_str()
                 .ok_or("admission sans identifiant")?;
             if consumed.contains(id) {
+                // Started or failed before a crash, its journal entry committed: what it
+                // staged is never read again.
+                release(&self.dir, task, id);
                 continue;
             }
             let (ceiling, newer_model) = later_choices[&event.seq];
             let mut turn = match self.restore_turn(task, p, newer_model) {
                 Ok(turn) => turn,
                 Err(reason) => {
+                    // Its failure committed first; only then its staged bytes go.
                     self.harness
                         .fail_queued_turn(task, id, &reason)
                         .map_err(|e| e.to_string())?;
+                    release(&self.dir, task, id);
                     continue;
                 }
             };

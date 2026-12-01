@@ -712,16 +712,22 @@ fn a_keyed_request_with_images_survives_a_crash_and_the_journal_keeps_no_base64(
     let (turn, id) = queue.recover("c").unwrap().remove(0);
     assert!(turn.attachments.is_empty());
     assert_eq!(turn.images.len(), 1);
-    // Once its turn is journaled, the admission's staged bytes are gone.
+    // Recoverable: its staged bytes stay.
     let staged = f
         ._dir
         .path()
         .join("data/runtime-context/c/queued-turns")
         .join(&id);
     assert!(staged.join("image-0").is_file());
-    queue::release(&f._dir.path().join("data"), "c", &id);
+    // The daemon then crashed during that turn: the next recovery finds it consumed
+    // (`turn.started` committed) and deletes what it staged.
+    queue
+        .harness
+        .journal()
+        .append("c", Some(1), "turn.started", json!({"admissionId": id}))
+        .unwrap();
+    assert!(queue.recover("c").unwrap().is_empty());
     assert!(!staged.exists());
-    queue::release(&f._dir.path().join("data"), "c", "../../outside");
     assert_eq!(
         (
             turn.images[0].sha256.as_str(),
@@ -729,6 +735,57 @@ fn a_keyed_request_with_images_survives_a_crash_and_the_journal_keeps_no_base64(
         ),
         (sha256.as_str(), "capture.png")
     );
+}
+
+/// An admission recovery cannot restore (its staged file altered) is declared failed in
+/// the journal first, and only then are its staged bytes deleted.
+#[test]
+fn recovery_deletes_the_staged_bytes_of_an_admission_it_declares_failed() {
+    let f = Fixture::new();
+    let mut turn = Turn::mail();
+    turn.consigne = "Regarde".into();
+    turn.images = crate::attachments::decode_images(vec![crate::attachments::ImageInput {
+        name: Some("capture.png".into()),
+        content: crate::attachments::tests::png_url(64, 48),
+    }])
+    .unwrap();
+    f.machine
+        .sessions
+        .lock()
+        .unwrap()
+        .get("c")
+        .unwrap()
+        .send_keyed(turn, &identity())
+        .unwrap();
+    f.machine.sessions.lock().unwrap().remove("c");
+    let data = f._dir.path().join("data");
+    let queue = queue::Queue {
+        harness: reopened_harness(&data),
+        dir: data.clone(),
+    };
+    let id = queue
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "turn.queued_by_user")
+        .unwrap()
+        .payload["admissionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let staged = data.join("runtime-context/c/queued-turns").join(&id);
+    std::fs::write(staged.join("image-0"), b"altered").unwrap();
+    assert!(queue.recover("c").unwrap().is_empty());
+    assert!(queue
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "turn.admission_failed" && e.payload["admissionId"] == id.as_str()));
+    assert!(!staged.exists());
 }
 
 #[test]
