@@ -166,10 +166,12 @@ nested: the flag still applies only to termorcharness mode.
     shared allowlist in `termorcharness-engine-acp` includes the login shell's PATH, locale and terminal settings,
     platform startup variables, proxies, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE` and safe `NODE_OPTIONS`
     as checked by `engine_env::passes`. Commands add the agent's profile or private probe folders explicitly.
-    Login scripts read allowlisted variables, including `TERM`, `COLORTERM`, `LANG`, proxies and CA settings, from the
-    environment of the terminal that runs them. They omit `NODE_OPTIONS`, whose value check runs in the Rust launchers.
-    The private script remains available for manual login. It stores the names of inherited variables and passes their
-    values through an anonymous pipe to a clean shell, which exports them before executing the login program.
+    Before login, the host writes only those allowlisted values to a separate one-shot file in the agent's private
+    folder, created with `O_EXCL` and mode `0600` on Unix. The script reads it with shell builtins and removes it before
+    starting the agent, with an exit trap for failures. The host's values take precedence, including over an SSH
+    terminal. Missing names fall back to the terminal environment, except `NODE_OPTIONS`, which only the host
+    supplies after the Rust value check. Inherited values stay out of the script and process arguments. The script
+    passes them through an anonymous pipe to a clean shell and remains available for manual login.
   - Journal: `turn.started.engineEnvWithheld` reports names of withheld launcher variables, never values
     (`Engine::withheld_env`). ACP records which tracked host values the prepared session command withheld, including
     `NODE_OPTIONS` when the command excludes it. The field is absent when no tracked variable is excluded.

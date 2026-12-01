@@ -65,8 +65,8 @@ impl HarnessHost {
         self.engine_login_terminal_with(engine, termorcharness_platform::terminal::open_script)
     }
 
-    /// Writes the login script of an ACP agent without opening anything: on an SSH machine,
-    /// whose terminal is the PC's, the window runs `script` through `ssh -t`.
+    /// Prepares the ACP login on the host without opening a terminal. The window runs
+    /// `script` through `ssh -t`; the host's allowlisted environment is in its one-shot file.
     pub fn engine_login_script(&self, engine: EngineChoice) -> Result<TerminalLogin, String> {
         self.engine_login_terminal_with(engine, |_| Ok(None))
     }
