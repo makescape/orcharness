@@ -202,6 +202,7 @@ impl Harness {
         engine: &mut dyn Engine,
         admission_id: Option<&str>,
     ) -> Result<TurnSummary, HarnessError> {
+        task.message_sent = None;
         super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;
         // Deleted while the task stayed open: no turn starts in what is not there.
         folders_present(task)?;

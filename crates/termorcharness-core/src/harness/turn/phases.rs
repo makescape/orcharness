@@ -33,7 +33,9 @@ impl Harness {
         self.check_runtime_room(task, &prompt)?;
         engine.reserve_runtime_session()?;
         self.save_runtime(task, engine, false)?;
-        engine.start_turn(&prompt)?;
+        let started = engine.start_turn(&prompt);
+        task.message_sent = Some(started.is_ok());
+        started?;
         task.note = None;
         task.spend.start_turn();
         Ok(())

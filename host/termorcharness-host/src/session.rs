@@ -410,8 +410,6 @@ impl Session {
         let Some(first) = first else {
             return Self::launch_prepared(harness, shared, spec, queue, system_id, prepared);
         };
-        // The caller's own model and effort, which its turn sets over the journaled ones.
-        let chosen = first.model.is_some();
         let initial = match (&queue, spec.origin) {
             (Some(queue), Origin::Reopen) if identity.is_some() => queue
                 .reopen_keyed(&spec.task_id, first, identity.expect("checked"), &response)?
@@ -437,9 +435,7 @@ impl Session {
         let thread = std::thread::Builder::new()
             .name(format!("termorcharness-task-{}", spec.task_id))
             .spawn(move || {
-                guarded(&worker, || {
-                    run(&harness, &worker, spec, inbox, None, chosen)
-                });
+                guarded(&worker, || run(&harness, &worker, spec, inbox, None));
                 if worker.view().state == TaskState::Failed {
                     if let Err(error) = harness.journal().append(
                         &task_id,
@@ -493,9 +489,7 @@ impl Session {
         let thread = std::thread::Builder::new()
             .name(format!("termorcharness-task-{}", spec.task_id))
             .spawn(move || {
-                guarded(&worker, || {
-                    run(&harness, &worker, spec, inbox, Some(warm), false)
-                });
+                guarded(&worker, || run(&harness, &worker, spec, inbox, Some(warm)));
                 if worker.view().state == TaskState::Failed {
                     if let Err(error) = harness.journal().append(
                         &task_id,
@@ -839,7 +833,6 @@ fn run(
     mut spec: Spec,
     inbox: Receiver<Command>,
     warm: Option<Warm>,
-    chosen: bool,
 ) {
     if spec.origin == Origin::New && spec.placement == Placement::Folder {
         if let Err(error) = workspace::check_size(&spec.repo) {
@@ -974,7 +967,7 @@ fn run(
     // engine connects. `runtime.context` sets the engine up in its first turn.
     let ahead = warm.is_some()
         && !termorcharness_core::harness::RuntimeOptions::from_flags(&spec.flags).context;
-    let mut engine = match LiveEngine::start(harness, &mut task, launch, recap, ahead, chosen) {
+    let mut engine = match LiveEngine::start(harness, &mut task, launch, recap, ahead) {
         Ok(engine) => engine,
         Err(error) => {
             let _ = harness.close_task(task);
@@ -999,7 +992,7 @@ fn run(
     // engine up in its first turn: nothing is started before it there.
     let unused_after = warm.map(|warm| {
         if let Some(choice) = &warm.model {
-            if let Err(error) = engine.set_model(choice) {
+            if let Err(error) = engine.prepare_model(choice) {
                 eprintln!(
                     "[termorcharness] modèle de {} non appliqué d’avance : {error}",
                     task.id
@@ -1150,27 +1143,8 @@ fn run(
         let chosen = settled
             .and_then(|()| review::configure(harness, &task, &mut turn))
             .and_then(|()| engine.ready(harness, &mut task).map(drop))
-            .and_then(|()| match turn.model.take() {
-                // Kept by the task too: its workers and sub-agents on this engine
-                // run on the same model and effort unless they name another.
-                // Journaled for this engine: a reopened session goes on with it.
-                Some(choice) => {
-                    engine.set_model(&choice)?;
-                    task.set_model(&choice);
-                    harness
-                        .journal()
-                        .append(
-                            &task.id,
-                            None,
-                            "task.model_selected",
-                            serde_json::json!({"engine": spec.engine.id(), "model": choice.model,
-                                "effort": choice.effort, "fast": choice.fast}),
-                        )
-                        .map(drop)
-                        .map_err(|e| e.to_string())
-                }
-                None => Ok(()),
-            });
+            // Journaled when the turn names one: a reopened session goes on with it.
+            .and_then(|()| engine.choose_model(harness, &mut task, turn.model.take()));
         // `/goal …` (`runtime.goal`): the goal's first turn replaces this one; a control
         // runs none.
         let run = chosen.and_then(|()| goal_message(harness, &mut task, &mut turn));
@@ -1193,15 +1167,10 @@ fn run(
         });
         let error = match prompt {
             Ok(None) => None,
-            Ok(Some(prompt)) => {
-                let ran = engine.ready(harness, &mut task).and_then(|ready| {
-                    harness
-                        .run_admitted_turn(&mut task, &prompt, ready, admission_id.as_deref())
-                        .map_err(|e| e.to_string())
-                });
-                ran.err()
-                    .map(|error| engine.failed_turn(harness, &task, error))
-            }
+            Ok(Some(prompt)) => engine
+                .run_turn(harness, &mut task, &prompt, admission_id.as_deref())
+                .err()
+                .map(|error| engine.failed_turn(harness, &task, error)),
             Err(error) => Some(error),
         };
         // The turn is over: a stop from now on finds none, and the goal loop below is not cut.

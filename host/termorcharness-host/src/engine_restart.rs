@@ -172,42 +172,79 @@ pub(crate) fn journaled_model(
     }))
 }
 
-/// The model and effort a reopened session goes on with: the last ones journaled for
-/// this engine. `chosen`: the caller's first turn names its own, which that turn sets
-/// instead, so the journaled one is not tried. One the engine refuses (a model gone
-/// from its catalog, an effort it does not expose) never blocks the reopening: it is
-/// journaled (`engine.<id>.model_not_restored`) and the engine stays on its default.
-fn restore_model(
-    harness: &Harness,
-    task: &mut Task,
-    engine: &mut dyn Engine,
-    id: &str,
-    chosen: bool,
-) -> Result<Option<ModelChoice>, String> {
-    if chosen {
-        return Ok(None);
+/// The model a session's turns run on, decided here alone ([`LiveEngine::choose_model`],
+/// [`LiveEngine::run_turn`], a restart).
+struct Models {
+    /// What a turn that names no model runs on: the last one journaled for this engine
+    /// (`task.model_selected`), or named since; `None`: the engine's defaults.
+    session: Option<ModelChoice>,
+    /// `session` is the journaled choice and no message ran on it yet: a refusal of it
+    /// falls back once to the engine's defaults ([`Models::fall_back`]).
+    unproven: bool,
+    /// What the running engine was last set to.
+    applied: Option<ModelChoice>,
+}
+
+impl Models {
+    /// Sets `engine` to `choice`; what it runs on is unknown until that succeeds.
+    fn apply(&mut self, engine: &mut dyn Engine, choice: &ModelChoice) -> Result<(), String> {
+        self.applied = None;
+        engine.set_model(choice).map_err(|e| e.to_string())?;
+        self.applied = Some(choice.clone());
+        Ok(())
     }
-    let events = harness
-        .journal()
-        .task_events(&task.id)
-        .map_err(|e| e.to_string())?;
-    let Some(choice) = journaled_model(&events, id)? else {
-        return Ok(None);
-    };
-    if let Err(error) = engine.set_model(&choice) {
+
+    /// Puts `engine` on the session's model, for a turn that names none. A refusal of the
+    /// journaled one never blocks the session: it falls back.
+    fn apply_session(
+        &mut self,
+        harness: &Harness,
+        task: &mut Task,
+        engine: &mut dyn Engine,
+    ) -> Result<(), String> {
+        let Some(choice) = self.session.clone() else {
+            return Ok(());
+        };
+        if self.applied.as_ref() != Some(&choice) {
+            if let Err(error) = self.apply(engine, &choice) {
+                if !self.unproven {
+                    return Err(error);
+                }
+                return self.fall_back(harness, task, engine, &error);
+            }
+        }
+        task.set_model(&choice);
+        Ok(())
+    }
+
+    /// The journaled model or effort refused (a model gone from the engine's catalog, an
+    /// effort it does not expose), at its setting or before the message was sent: the
+    /// engine goes back to its defaults for both, even after accepting one of them, and
+    /// `engine.<id>.model_not_restored` says what was refused and what is kept.
+    fn fall_back(
+        &mut self,
+        harness: &Harness,
+        task: &mut Task,
+        engine: &mut dyn Engine,
+        error: &str,
+    ) -> Result<(), String> {
+        let refused = self.session.take().unwrap_or_default();
+        self.unproven = false;
+        let kept = ModelChoice::default();
+        self.apply(engine, &kept)?;
+        task.set_model(&kept);
         harness
             .record_engine_fact(
                 &task.id,
-                id,
+                engine.id(),
                 "model_not_restored",
-                serde_json::json!({"model": choice.model, "effort": choice.effort,
-                    "fast": choice.fast, "error": error.to_string()}),
+                serde_json::json!({"model": refused.model, "effort": refused.effort,
+                    "fast": refused.fast, "error": error,
+                    "kept": {"model": kept.model, "effort": kept.effort, "fast": kept.fast}}),
             )
-            .map_err(|e| e.to_string())?;
-        return Ok(None);
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
-    task.set_model(&choice);
-    Ok(Some(choice))
 }
 
 /// The engine of one session, and the restarts it had.
@@ -218,8 +255,7 @@ pub(crate) struct LiveEngine {
     /// failure of its restart, which counts as a crash.
     ended: Option<EngineExit>,
     budget: RestartBudget,
-    /// The model of the last turn that named one, for an engine started again.
-    model: Option<ModelChoice>,
+    models: Models,
 }
 
 impl LiveEngine {
@@ -232,16 +268,25 @@ impl LiveEngine {
         launch: Launch,
         recap: Option<String>,
         ahead: bool,
-        chosen: bool,
     ) -> Result<Self, String> {
-        let mut engine = launch.connect(harness, task, recap, ahead)?;
-        let model = restore_model(harness, task, engine.as_mut(), launch.engine.id(), chosen)?;
+        let engine = launch.connect(harness, task, recap, ahead)?;
+        // A reopened session goes on with the model and effort last chosen on this
+        // engine, set with its first turn that names none.
+        let events = harness
+            .journal()
+            .task_events(&task.id)
+            .map_err(|e| e.to_string())?;
+        let session = journaled_model(&events, launch.engine.id())?;
         Ok(Self {
             launch,
             engine: Some(engine),
             ended: None,
             budget: RestartBudget::default(),
-            model,
+            models: Models {
+                unproven: session.is_some(),
+                session,
+                applied: None,
+            },
         })
     }
 
@@ -274,14 +319,91 @@ impl LiveEngine {
             .expect("an engine runs or the restart failed"))
     }
 
-    /// For this turn and the next ones, and for an engine started again.
-    pub fn set_model(&mut self, choice: &ModelChoice) -> Result<(), String> {
-        // Kept even when the running engine refuses it: an engine started again takes it.
-        self.model = Some(choice.clone());
-        if let Some(engine) = self.engine.as_mut() {
-            engine.set_model(choice).map_err(|e| e.to_string())?;
+    /// The model of the next turn, after [`Self::ready`]: `named`, the one the turn names,
+    /// for it and the next ones, journaled; otherwise the session's own. Kept even when
+    /// the running engine refuses it: an engine started again takes it.
+    pub fn choose_model(
+        &mut self,
+        harness: &Harness,
+        task: &mut Task,
+        named: Option<ModelChoice>,
+    ) -> Result<(), String> {
+        let Some(engine) = self.engine.as_deref_mut() else {
+            return Err("aucun moteur ne tourne".into());
+        };
+        let Some(choice) = named else {
+            return self.models.apply_session(harness, task, engine);
+        };
+        self.models.session = Some(choice.clone());
+        self.models.unproven = false;
+        self.models.apply(engine, &choice)?;
+        // Kept by the task too: its workers and sub-agents on this engine run on the
+        // same model and effort unless they name another.
+        task.set_model(&choice);
+        harness
+            .journal()
+            .append(
+                &task.id,
+                None,
+                "task.model_selected",
+                serde_json::json!({"engine": self.launch.engine.id(), "model": choice.model,
+                    "effort": choice.effort, "fast": choice.fast}),
+            )
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The model the composer shows, for a session prepared ahead of its first message:
+    /// the engine starts on it, and the turns that name none go on with it.
+    pub fn prepare_model(&mut self, choice: &ModelChoice) -> Result<(), String> {
+        self.models.session = Some(choice.clone());
+        self.models.unproven = false;
+        match self.engine.as_deref_mut() {
+            Some(engine) => self.models.apply(engine, choice),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Runs `prompt` as the next turn. When the engine refused the journaled model before
+    /// the message was sent ([`Task::message_sent`]), it falls back to its defaults and
+    /// the same turn runs again, once.
+    pub fn run_turn(
+        &mut self,
+        harness: &Harness,
+        task: &mut Task,
+        prompt: &str,
+        admission: Option<&str>,
+    ) -> Result<(), String> {
+        let ran = self.run_once(harness, task, prompt, admission);
+        let unproven = std::mem::replace(&mut self.models.unproven, false);
+        match ran {
+            Err(error) if unproven && task.message_sent() == Some(false) => {
+                let Some(engine) = self.engine.as_deref_mut() else {
+                    return Err(error);
+                };
+                self.models.fall_back(harness, task, engine, &error)?;
+                self.run_once(harness, task, prompt, admission)
+            }
+            // Not sent: the journaled model is still to be tried.
+            ran => {
+                self.models.unproven = unproven && task.message_sent().is_none();
+                ran
+            }
+        }
+    }
+
+    fn run_once(
+        &mut self,
+        harness: &Harness,
+        task: &mut Task,
+        prompt: &str,
+        admission: Option<&str>,
+    ) -> Result<(), String> {
+        let engine = self.ready(harness, task)?;
+        harness
+            .run_admitted_turn(task, prompt, engine, admission)
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// After a failed turn: when the engine's process ended during it, the turn's error
@@ -339,15 +461,14 @@ impl LiveEngine {
         let recap = harness
             .engine_restart_recap(&task.id)
             .map_err(|e| e.to_string())?;
+        self.models.applied = None;
         let started = self
             .launch
             .connect(harness, task, Some(recap.clone()), false)
-            .and_then(|mut engine| match &self.model {
-                Some(choice) => engine
-                    .set_model(choice)
+            .and_then(|mut engine| {
+                self.models
+                    .apply_session(harness, task, engine.as_mut())
                     .map(|()| engine)
-                    .map_err(|e| e.to_string()),
-                None => Ok(engine),
             });
         match started {
             Ok(engine) => {

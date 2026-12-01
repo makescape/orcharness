@@ -175,11 +175,14 @@ a context change. A reopened task names what removed features left behind (coord
 id and sender only; Python data saved with `rlm.state_save`): in its recap, or with `runtime.context` in the engine notes
 that replace it.
 
-A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier). A session reopened
-on the same engine sets its new engine to the last one before its first turn, so workers that inherit it get it too; a
-resume that names its own model sets that one instead, and the journaled one is not tried. One the engine refuses (a
-model gone from its catalog, an effort it does not expose) never blocks the reopening: it is journaled
-(`engine.<id>.model_not_restored`) and the engine starts on its defaults. Another engine starts on its defaults.
+A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier). In a session
+reopened on the same engine, the last one journaled is the model of every turn that names none, messages recovered from
+the durable queue included, so workers that inherit it get it too; a turn that names its own runs on it and journals it.
+`LiveEngine` in `engine_restart.rs` decides this alone. A refusal of the journaled choice (a model gone from its catalog,
+an effort it does not expose), when it is set or when the turn starts before its message is sent (`Task::message_sent`),
+never blocks the session: the engine goes back to its defaults for model and effort, even after accepting one of them,
+`engine.<id>.model_not_restored` journals what was refused and what is kept (`kept`), and the same turn runs again once.
+Another engine starts on its defaults.
 
 Claude SDK can resume its persisted session, with its exact ID and provider root recorded. The native cache is marked
 incomplete before actions, then complete after checkpoint. Deleting the task removes its transcripts and subfolders with

@@ -484,10 +484,133 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
     bench.close();
 }
 
+/// A session reopened on a model its ACP agent took at `set_model` and refused when the
+/// turn starts, before the message is sent: the turn runs on the agent's defaults, once,
+/// and the refusal is journaled with what was kept.
+#[test]
+fn a_journaled_model_refused_when_the_turn_starts_falls_back_to_the_defaults() {
+    let Some(bench) = Bench::start_with("desk-model-gone", "text", &["FAKE_MODELS=1"]) else {
+        return;
+    };
+    let mut chosen = turn("Sur m2");
+    chosen.model = Some(termorcharness_core::engine::ModelChoice {
+        model: Some("m2".into()),
+        effort: Some("high".into()),
+        fast: None,
+    });
+    bench.host.send(bench.task, chosen).unwrap();
+    assert_eq!(bench.idle(), None);
+    bench.close();
+    std::fs::remove_file(bench.log()).unwrap();
+    bench
+        .host
+        .resume(
+            bench.task.into(),
+            engines::scripted_with(
+                "text",
+                &bench.log(),
+                &["FAKE_MODELS=1", "FAKE_REFUSE_MODEL=m2"],
+            ),
+            None,
+            None,
+            turn("Encore"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(bench.idle(), None);
+    let notice = bench.event("engine.scripted.model_not_restored").payload;
+    assert_eq!(notice["model"], "m2");
+    assert_eq!(notice["effort"], "high");
+    assert_eq!(
+        notice["kept"],
+        serde_json::json!({"model": null, "effort": null, "fast": null})
+    );
+    let log = std::fs::read_to_string(bench.log()).unwrap();
+    let prompts = log
+        .lines()
+        .filter(|line| line.contains("session/prompt") && line.contains("Encore"))
+        .count();
+    assert_eq!(prompts, 1, "{log}");
+    let kinds = bench.kinds();
+    assert_eq!(kinds.last().map(String::as_str), Some("turn.finished"));
+    bench.close();
+}
+
+/// A message queued without a model and recovered when the session is reopened runs on
+/// the model journaled for the engine (`m2`), before the resume message, which runs on
+/// the one it names (`m1`, the agent's default): through the durable queue.
+#[test]
+fn a_recovered_message_runs_on_the_journaled_model_before_the_resume_names_another() {
+    let Some(bench) = Bench::start_with("desk-model-queue", "text", &["FAKE_MODELS=1"]) else {
+        return;
+    };
+    let m = |model: &str| {
+        Some(termorcharness_core::engine::ModelChoice {
+            model: Some(model.into()),
+            effort: None,
+            fast: None,
+        })
+    };
+    let mut chosen = turn("Sur m2");
+    chosen.model = m("m2");
+    bench.host.send(bench.task, chosen).unwrap();
+    assert_eq!(bench.idle(), None);
+    bench.close();
+    // Accepted, then the host stopped before running it.
+    bench
+        .host
+        .ready_ref()
+        .unwrap()
+        .harness
+        .journal()
+        .append(
+            bench.task,
+            None,
+            "turn.queued_by_user",
+            serde_json::json!({"admissionId": "perdu", "consigne": "Perdu", "attachments": [],
+                "runtime": null, "review": null, "requestReview": false,
+                "permissionMode": null, "model": null}),
+        )
+        .unwrap();
+    std::fs::remove_file(bench.log()).unwrap();
+    let mut resume = turn("Encore");
+    resume.model = m("m1");
+    bench
+        .host
+        .resume(
+            bench.task.into(),
+            engines::scripted_with("text", &bench.log(), &["FAKE_MODELS=1"]),
+            None,
+            None,
+            resume,
+            false,
+        )
+        .unwrap();
+    wait_for("les deux tours", || bench.count("turn.finished") == 4);
+    assert_eq!(bench.idle(), None);
+    let log = std::fs::read_to_string(bench.log()).unwrap();
+    let at = |what: &[&str]| {
+        log.lines()
+            .position(|line| what.iter().all(|w| line.contains(w)))
+            .unwrap_or_else(|| panic!("{what:?} absent : {log}"))
+    };
+    let set = |model: &str| format!("\"value\": \"{model}\"");
+    let (set_m2, set_m1) = (
+        at(&["session/set_config_option", &set("m2")]),
+        at(&["session/set_config_option", &set("m1")]),
+    );
+    let (lost, resumed) = (
+        at(&["session/prompt", "Perdu"]),
+        at(&["session/prompt", "Encore"]),
+    );
+    assert!(set_m2 < lost && lost < set_m1 && set_m1 < resumed, "{log}");
+    bench.close();
+}
+
 /// An engine with a catalog: it refuses any other model, and keeps the effort it is given.
+/// Its defaults (no model) are always there.
 struct Picky {
     catalog: &'static [&'static str],
-    asked: Vec<termorcharness_core::engine::ModelChoice>,
     set: Option<termorcharness_core::engine::ModelChoice>,
 }
 
@@ -499,11 +622,10 @@ impl termorcharness_core::engine::Engine for Picky {
         &mut self,
         choice: &termorcharness_core::engine::ModelChoice,
     ) -> Result<(), termorcharness_core::engine::EngineError> {
-        self.asked.push(choice.clone());
-        if !choice
+        if choice
             .model
             .as_deref()
-            .is_some_and(|model| self.catalog.contains(&model))
+            .is_some_and(|model| !self.catalog.contains(&model))
         {
             return Err(termorcharness_core::engine::EngineError(
                 "modèle absent du catalogue".into(),
@@ -527,62 +649,60 @@ impl termorcharness_core::engine::Engine for Picky {
     }
 }
 
-/// A reopened session restores the journaled model and effort when its engine accepts
-/// them; one gone from the engine's catalog is journaled as not restored and the session
-/// goes on with the engine's default; a model the caller sends replaces it untried.
+fn picky_harness(dir: &Path) -> (termorcharness_core::Harness, PathBuf) {
+    use termorcharness_core::permissions::{Decision, StaticApprover};
+    use termorcharness_core::{HarnessConfig, NullSink};
+    let repo = repository(dir);
+    let harness = termorcharness_core::Harness::open(
+        HarnessConfig::new(dir.join("data")),
+        std::sync::Arc::new(StaticApprover(Decision::Allow)),
+        std::sync::Arc::new(NullSink),
+    )
+    .unwrap();
+    (harness, repo)
+}
+
+/// The journaled model and effort are restored when the engine accepts them; one gone
+/// from its catalog is journaled as not restored and the session goes on with the
+/// engine's defaults; a refusal of a model named since is the turn's error.
 #[test]
 fn a_journaled_model_the_engine_refuses_never_blocks_a_reopening() {
     use termorcharness_core::engine::ModelChoice;
-    use termorcharness_core::permissions::{Decision, StaticApprover};
-    use termorcharness_core::{HarnessConfig, NullSink};
     if termorcharness_sandbox::testing::backend_or_skip().is_none()
         || termorcharness_kernel::find_python().is_none()
     {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let repo = repository(dir.path());
-    let harness = termorcharness_core::Harness::open(
-        HarnessConfig::new(dir.path().join("data")),
-        std::sync::Arc::new(StaticApprover(Decision::Allow)),
-        std::sync::Arc::new(NullSink),
-    )
-    .unwrap();
+    let (harness, repo) = picky_harness(dir.path());
     let mut task = harness.create_task(&repo, "picky", "HEAD").unwrap();
-    let select = |model: &str| {
-        harness
-            .journal()
-            .append(
-                "picky",
-                None,
-                "task.model_selected",
-                serde_json::json!({"engine": "picky", "model": model, "effort": "high",
-                    "fast": null}),
-            )
-            .unwrap();
-    };
-    let picky = || Picky {
-        catalog: &["m2"],
-        asked: Vec::new(),
-        set: None,
-    };
-    let kept = ModelChoice {
-        model: Some("m2".into()),
+    let choice = |model: &str| ModelChoice {
+        model: Some(model.into()),
         effort: Some("high".into()),
         fast: None,
     };
+    let journaled = |model: &str| super::Models {
+        session: Some(choice(model)),
+        unproven: true,
+        applied: None,
+    };
+    let mut engine = Picky {
+        catalog: &["m2"],
+        set: None,
+    };
 
-    select("m2");
-    let mut engine = picky();
-    let restored = super::restore_model(&harness, &mut task, &mut engine, "picky", false);
-    assert_eq!(restored.unwrap(), Some(kept.clone()));
-    assert_eq!(engine.set, Some(kept));
+    let mut models = journaled("m2");
+    models
+        .apply_session(&harness, &mut task, &mut engine)
+        .unwrap();
+    assert_eq!(engine.set, Some(choice("m2")));
 
-    select("gone");
-    let mut engine = picky();
-    let restored = super::restore_model(&harness, &mut task, &mut engine, "picky", false);
-    assert_eq!(restored.unwrap(), None);
-    assert_eq!(engine.set, None);
+    let mut models = journaled("gone");
+    models
+        .apply_session(&harness, &mut task, &mut engine)
+        .unwrap();
+    assert_eq!(engine.set, Some(ModelChoice::default()));
+    assert_eq!(models.session, None);
     let events = harness.journal().task_events("picky").unwrap();
     let notice = events
         .iter()
@@ -591,9 +711,95 @@ fn a_journaled_model_the_engine_refuses_never_blocks_a_reopening() {
     assert_eq!(notice.payload["model"], "gone");
     assert_eq!(notice.payload["effort"], "high");
 
-    let mut engine = picky();
-    let restored = super::restore_model(&harness, &mut task, &mut engine, "picky", true);
-    assert_eq!(restored.unwrap(), None);
-    assert!(engine.asked.is_empty(), "{:?}", engine.asked);
+    let mut models = journaled("gone");
+    models.unproven = false;
+    assert!(models
+        .apply_session(&harness, &mut task, &mut engine)
+        .is_err());
+    harness.close_task(task).unwrap();
+}
+
+/// A Claude Code that accepts the journaled model then refuses its effort keeps neither:
+/// it is set back to its default model, and the notice says both are the defaults.
+#[test]
+fn claude_refusing_the_journaled_effort_after_its_model_keeps_neither() {
+    use termorcharness_core::engine::{Engine, ModelChoice};
+    use termorcharness_engine_claude::engine::ClaudeEngine;
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(python) = termorcharness_kernel::find_python() else {
+        termorcharness_sandbox::testing::skip(
+            "le faux CLI est un script Python 3, introuvable ici",
+        );
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, repo) = picky_harness(dir.path());
+    let mut task = harness.create_task(&repo, "claude-effort", "HEAD").unwrap();
+    let log = dir.path().join("fake.log");
+    let mut config = termorcharness_engine_claude::ClaudeConfig::isolated(dir.path());
+    // Its settings through `env`: other tests of this process run other fakes.
+    config.program = vec![
+        "/usr/bin/env".into(),
+        format!("FAKE_LOG={}", log.display()).into(),
+        "FAKE_SIGNED_IN=1".into(),
+        "FAKE_REFUSE_EFFORT=1".into(),
+        format!(
+            "FAKE_CLAUDE_VERSION={}",
+            termorcharness_engine_claude::CLAUDE_VERSION
+        )
+        .into(),
+        python.into(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/termorcharness-engine-claude/tests/fake_claude.py"
+        )
+        .into(),
+    ];
+    config.request_timeout = Duration::from_secs(10);
+    let mut engine = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    engine.warm().unwrap();
+    let mut models = super::Models {
+        session: Some(ModelChoice {
+            model: Some("claude-opus-5-5".into()),
+            effort: Some("max".into()),
+            fast: None,
+        }),
+        unproven: true,
+        applied: None,
+    };
+    models
+        .apply_session(&harness, &mut task, &mut engine)
+        .unwrap();
+    assert_eq!(models.applied, Some(ModelChoice::default()));
+    let events = harness.journal().task_events("claude-effort").unwrap();
+    let notice = &events
+        .iter()
+        .find(|e| e.kind == "engine.claude.model_not_restored")
+        .expect("refusal journaled")
+        .payload;
+    assert_eq!(notice["model"], "claude-opus-5-5");
+    assert_eq!(notice["effort"], "max");
+    assert_eq!(
+        notice["kept"],
+        serde_json::json!({"model": null, "effort": null, "fast": null})
+    );
+    // The process was set to the model, refused the effort, then set back to its default.
+    let asked: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|entry| entry["received"]["request"]["subtype"] == "set_model")
+        .map(|entry| {
+            entry["received"]["request"]["model"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(asked, ["claude-opus-5-5", "default"]);
+    drop(engine);
     harness.close_task(task).unwrap();
 }
