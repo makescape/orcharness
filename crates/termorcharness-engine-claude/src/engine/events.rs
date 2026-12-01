@@ -442,11 +442,20 @@ impl ClaudeEngine {
                     }),
                 });
                 // Before a failure too: what a failed turn used counts.
-                let usage = turn_tokens(
+                let mut usage = turn_tokens(
                     &self.announced_usage(),
                     &message["usage"],
                     self.model.as_deref(),
                 );
+                // A second result in the same turn (a steered message answered on its own):
+                // the report is the turn's total so far, both results.
+                if let Some(before) = &self.turn_tokens {
+                    let mut total = before.clone();
+                    for part in &usage {
+                        termorcharness_core::usage::add_to(&mut total, part);
+                    }
+                    usage = total;
+                }
                 self.request_usage.clear();
                 self.steps.push_back(EngineStep::Usage(usage.clone()));
                 self.turn_tokens = Some(usage);

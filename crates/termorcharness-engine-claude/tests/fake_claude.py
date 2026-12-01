@@ -53,7 +53,9 @@ FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, 
 FAKE_TURN=steer    the model starts (thinking), waits (10 s at most) for a second `user` frame read
                    while the turn runs, as Claude Code queues it into the running turn, then answers
                    both, and its result lists both prompts (`user_message_uuids`).
-                   FAKE_STEER=die: the process dies (code 3) on reading that second frame
+                   FAKE_STEER=die: the process dies (code 3) on reading that second frame.
+                   FAKE_STEER=separate: the first prompt gets its result, then the steered one its
+                   own (`user_message_uuid`), each with the same usage and no request announced
 FAKE_MODE_FAIL=1   the first `set_permission_mode` is answered with an error
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
@@ -228,6 +230,19 @@ def start_turn(prompt, user_uuid):
 def run_turn(prompt):
     mode = os.environ.get("FAKE_TURN", "tool")
     web = mode == "web_search"
+    if mode == "steer" and os.environ.get("FAKE_STEER") == "separate":
+        assistant([{"type": "thinking", "thinking": "j'écoute"}])
+        steered.wait(10)
+        assistant([{"type": "text", "text": f"Consigne « {prompt} »."}])
+        result()
+        for text, steer_id in steers:
+            assistant([{"type": "text", "text": f"Puis « {text} »."}])
+            send({"type": "result", "subtype": "success", "is_error": False, "result": "done",
+                  "session_id": "S1", "user_message_uuid": steer_id, "permission_denials": [],
+                  "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0],
+                  "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100,
+                            "cache_read_input_tokens": 1000, "output_tokens": 5}})
+        return
     if mode == "steer":
         assistant([{"type": "thinking", "thinking": "j'écoute"}], api=request(0, 500))
         steered.wait(10)

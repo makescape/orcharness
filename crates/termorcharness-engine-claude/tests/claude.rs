@@ -2681,3 +2681,62 @@ fn an_unacknowledged_steered_message_runs_next_when_claude_code_dies() {
         .iter()
         .any(|e| e.kind == "engine.steered"));
 }
+
+/// Claude Code may answer a steered message in a result of its own: the turn's usage then
+/// covers both results (each report is the turn's total so far), never the last alone.
+#[test]
+fn the_usage_of_a_turn_answered_in_two_results_is_their_sum() {
+    use termorcharness_core::engine::UserMessage;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "steer"),
+        ("FAKE_STEER", "separate"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let control = termorcharness_core::harness::TurnControl::default();
+    let _admitted = control.admit();
+    engine.watch_stop(control.stop_probe());
+    let sender = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            let mut message = UserMessage {
+                text: "Et le README".into(),
+                images: Vec::new(),
+            };
+            for _ in 0..200 {
+                match control.steer(message) {
+                    Ok(()) => return,
+                    Err(back) => message = back,
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("the turn never took the message");
+        })
+    };
+    engine.start_turn("Relis le code").unwrap();
+    let mut usages = Vec::new();
+    let mut said = Vec::new();
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Usage(usage) => usages.push(usage),
+            EngineStep::Say { text } => said.push(text),
+            EngineStep::Done => break,
+            _ => {}
+        }
+    }
+    sender.join().unwrap();
+    assert_eq!(said.last().unwrap(), "Puis « Et le README ».");
+    let total = |usage: &Vec<termorcharness_core::engine::TokenUsage>| -> u64 {
+        usage.iter().map(|u| u.total()).sum()
+    };
+    assert_eq!(usages.len(), 2, "{usages:?}");
+    assert_eq!(total(&usages[1]), 2 * total(&usages[0]), "{usages:?}");
+}
