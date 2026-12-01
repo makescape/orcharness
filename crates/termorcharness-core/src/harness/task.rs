@@ -1089,7 +1089,11 @@ impl Harness {
             }
             return;
         }
-        if let Some(saved) = task.kernel.save_state(task.turn) {
+        // A secret read without naming its file (`load_dotenv()`) taints nothing: its
+        // known values are looked for in the snapshot itself, in every form.
+        let values = task.secrets.values();
+        let holds_secret = |bytes: &[u8]| !values.find_bytes(bytes).is_empty();
+        if let Some(saved) = task.kernel.save_state(task.turn, &holds_secret) {
             let _ = self.record(
                 &task.id,
                 Some(task.turn),
