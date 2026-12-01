@@ -260,6 +260,13 @@ fallback on, and Unharnessed's published Terminal-Bench run shows "Claude Opus 5
 refused (21/11/2026); a score measured with it on must say so. Test:
 `the_refusal_fallback_flag_leaves_claude_code_its_fallback`.
 
+The host also sets the lifetime of Claude Code's prompt-cache writes (since 01/12/2026) from
+`TERMORCHARNESS_CLAUDE_CACHE_TTL` (`5m` or `1h`, read at each connection, `engines.rs`), as the CLI does from
+`--claude-cache-ttl`. Unset, Claude Code keeps its own choice (one hour on a subscription), as before; another value
+refuses the connection in French. It reaches Claude Code as `CLAUDE_CODE_PROMPT_CACHE_TTL` (test
+`the_claude_cache_ttl_of_the_machine_reaches_claude_code`). One hour pays each write 2 times the input price instead of
+1.25, and keeps the cache across a pause of up to an hour. No cache warming is done: nothing measured asks for it.
+
 The turn loop (`harness/turn/mod.rs`) then journals `runtime.turn_continued` (`error`, `attempt`, `max`, `cause`) and
 starts a continuation in the same session. `cause` is `output_cut` when `Engine::output_cut_before_answer` selects
 the short prompt above and `failure` when the loop uses `CONTINUE_AFTER_FAILURE` (`harness/messages.rs`). A reasoning
