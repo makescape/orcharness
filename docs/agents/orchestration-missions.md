@@ -14,9 +14,5 @@ the original card and machine association, and the worker remains the
 owner of the pending approval. The dock is in the thread and remains
 available when the right column is hidden.
 
-The budget card reads coordinator-owned usage from the host and refreshes
-when the host publishes a committed pool change. The change notification
-uses a separate cursor from the transcript, which can arrive out of order. It uses the same editor as the thread actions
-menu. A worker counts as waiting when it has a permission card or a
-`review.blocked` notice. No separate dashboard or permission path is
-introduced.
+A worker counts as waiting when it has a permission card. No separate
+dashboard or permission path is introduced.

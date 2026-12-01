@@ -1,8 +1,9 @@
 # Orchestration design for termorcharness
 
-Status — working design. Fixed-plan advancement and additive revision are
-implemented as separate experimental flags, both off by default. The policy
-model below is a simulation, and the paired live comparison remains incomplete.
+Status: working design. The harness implements coordinator-driven plans only
+(`plan_tasks`, advanced by `wait`): automatic advancement, additive revisions,
+combining nodes and plan assembly were removed on 01/12/2026. The policy model
+below is a simulation, and the paired live comparison remains incomplete.
 
 ## What termorcharness should orchestrate
 
@@ -41,7 +42,7 @@ Coordinator session -- proposes --> Plan in the harness journal
                          |                           |
                          +-------------+-------------+
                                        v
-                          Combine and check candidate
+               Coordinator combines and checks candidate
                             |                     |
                          conflict               verified
                             v                     v
@@ -86,76 +87,17 @@ Ready -> admitted -> running -> accepted checkpoint -> dependents ready
 
 Pause holds new admissions and lets active work settle. Stop also requests
 interruption. Reject new admissions after a permission or trust revocation and
-use the existing revocation path for active work. A worker question can wake
-the coordinator under its session policy. Human approvals remain with the
-human. Show the reason for a block and its available recovery action.
+use the existing revocation path for active work. Human approvals remain with
+the human. Show the reason for a block and its available recovery action.
 
-Combine only accepted inputs. Preserve the source worktrees on a conflict and
-show the conflicting paths. Check the exact candidate offered to the user.
-Before apply, recheck the project state and require review or revalidation if
-the candidate or target has changed. For an automatic plan, the coordinator's
-own apply and publish actions also require every plan node to have an accepted checkpoint
-and the latest native verification to match the exact candidate tree. This
-requirement survives disabling the flag after the plan was declared. Use the existing journal, Git integration,
-sandbox, permission cards and task budget as the implementation boundaries.
-If the binary is built without the `orchestration` feature, it cannot replay
-automatic-plan acceptance; applying or publishing such a historical coordinator or worker
-candidate is therefore held until a build with that feature is available.
-For an accepted automatic worker, `result` reads only through the accepted turn,
-including when plan revision is disabled. If that turn or its checkpoint evidence
-is missing, it refuses instead of substituting a newer worker result.
-Before acceptance, `result` holds the worker's patch and directs the coordinator
-to wait or inspect the worker session; a finished but unaccepted attempt is not
-presented as an input to the plan.
-Replay validates the complete automatic graph before admitting work or checking
-a candidate. Missing or malformed declarations, duplicate plan identifiers,
-unknown dependencies and cycles stop the operation instead of being skipped.
-`prepare_plan_assembly` prepares the latest completed automatic plan and every
-earlier automatic plan in declaration order in Git's object store. Its manifest
-records each plan's declaration, base and ordered accepted inputs, and the
-resulting commit is pinned. An earlier non-automatic plan holds the assembly
-because it has no accepted-checkpoint evidence.
-It leaves every worktree untouched and records conflict paths when assembly
-fails. This preparation alone neither materializes an integration worktree nor
-attests a tested final candidate. Apply and publish require a materialization
-receipt matching the accepted inputs, a final checkpoint descended from that
-assembly, and a later successful turn that verified that exact checkpoint tree.
-Verification of a tree alone is insufficient; restore or rebase requires a new
-assembly before delivery.
-`propose_plan_assembly` freezes the coordinator's current tree strictly, merges
-its changes onto the prepared assembly, pins both images, and records the
-candidate and its changed paths. Conflicts leave the worktree untouched. It
-propagates worker taint before exposing the candidate and requires the caller
-to hold the task. A changed or missing plan or accepted input invalidates the
-whole manifest; a proposal alone does not authorize a write.
-Before implementing materialization, protect files omitted from Git snapshots:
-on Git 2.54 both `read-tree --reset -u` and `read-tree -m -u` overwrote an ignored
-file that became tracked in a disposable reproduction. A safe implementation
-must detect such collisions, including parent directories, links and case aliases,
-or use a fresh staging worktree without replacing the existing one. It must also
-persist preimages and an intent before mutation, reconcile interruption, and
-propagate the accepted workers' taint before exposing their content.
-The Git layer provides `apply_assembly_delta`: it checks strict pre/postimages
-using private indexes and uses `git apply --check` before the write. The core
-materialization API requires the caller to hold the task, checks path permissions,
-pins the images and journals an intent before writing. A failed or interrupted
-write must be reconciled before another attempt.
-The recovery classifier compares both pinned images against the complete strict
-worktree snapshot and the affected paths, including ignored files. It checks the
-postimage first and reports a partial or otherwise changed tree as uncertain.
-An unresolved journaled assembly intent holds new turns, plan admissions,
-restore, rebase, deletion, application and publication. Core reconciliation
-records a clean preimage as not started, completes a matching postimage and
-holds a partial image. `harness_plan_assembly` exposes `propose`, `materialize`
-and `reconcile` through the session's owning thread, under a task-scoped hold;
-closed tasks are reopened between turns. A proposal response includes a bounded
-diff for review and the exact opaque proposal to submit for materialization.
-The changes view exposes an optional
-`assemblyRecovery` when the journal has an unresolved or inconsistent intent.
-The desktop sources expose proposal and materialization controls in the mission
-view and an assembly-recovery action in the changes view. Those controls require
-a desktop build using this harness contract; the pinned published dependency
-does not yet include the uncommitted changes in this working tree.
+Combine only accepted inputs, in the coordinator's own worktree. Preserve the
+source worktrees on a conflict and show the conflicting paths. Check the exact
+candidate offered to the user. Before apply, recheck the project state and
+require review or revalidation if the candidate or target has changed. Use the
+existing journal, Git integration, sandbox, permission cards and task budget as
+the implementation boundaries. `harness_apply_changes` still refuses a journal
+that declared an automatic plan before the removal: such a candidate was never
+accepted under the current rules.
 The host holds the publishing task until the push completes or fails, preventing
 a new turn or another task mutation from racing the checked checkpoint; unrelated
 tasks do not wait for the Git operation.
@@ -171,8 +113,8 @@ expected integration work.
 | Local fix or tightly coupled edits | One short path to the change, or several edits that depend on the same in-progress files | Coordinator works solo | Focused checks pass on the candidate |
 | Independent investigation or review | A specific question can be answered while the coordinator advances | Read-only delegate | Finding names a file, reproduction, test or other checkable evidence |
 | Separate changes that need to come together | Each change has a bounded write area, a usable starting state and an integration check | Workers in separate worktrees with a join | Each checkpoint is accepted, then the combined candidate passes its checks |
-| Known dependencies and an idle coordinator | The next step is already specified, authorized and ready as soon as its inputs arrive | Fixed plan with harness-driven admission | The right checkpoints release the next step once, including after reopen |
-| New evidence changes the plan | A result identifies missing work or invalidates a pending step | Coordinator proposes an additive revision | Record the evidence, plan change and affected steps. Recheck scope and budget before admission |
+| Known dependencies | The next step is already specified, authorized and ready as soon as its inputs arrive | Plan declared with `plan_tasks`, advanced by `wait` | The right checkpoints release the next step once, including after reopen |
+| New evidence changes the plan | A result identifies missing work or invalidates a pending step | Coordinator declares a new plan once the current one is over | Record the evidence and the affected steps. Recheck scope and budget before admission |
 | Conflict, uncertain attempt or permission boundary | Git reports a conflict, worker state cannot be confirmed, or the action needs human authority | Hold the affected step | Resolve the conflict, reconcile the old attempt or obtain the required approval before proceeding |
 
 For a worker launch, write down what can progress independently, the files or
@@ -182,10 +124,11 @@ still follows the existing harness policy.
 
 ## Simulated variants
 
-All three policies below share the proposed attempt and approval checks. The
-coordinator variant models the current dependency on `wait` for advancement
-and gives the coordinator a way to propose more work. Its simulated attempt
-semantics are a control shared with the other variants.
+All three policies below share the proposed attempt and approval checks. Only
+the coordinator variant is implemented: it models the current dependency on
+`wait` for advancement. The fixed and revisable variants were built behind
+experimental flags and removed on 01/12/2026; they remain here as simulated
+alternatives.
 
 | Variant | Who moves an approved plan | How it handles a discovery |
 |---|---|---|
@@ -213,16 +156,12 @@ It round-trips events through JSON and uses simulated checkpoints.
 
 ## Remaining measurement
 
-Native advancement, additive revisions and recovery have scripted tests; their
-live effectiveness remains unmeasured. An additive revision currently always
-requires an exact human approval card because the harness cannot infer whether
-free-text scope or objective changes remain within the original authority.
-Replacement or removal of running work is not implemented. Compare solo
-execution, current worker delegation and the two experimental policies on
-paired tasks with the same model and whole-run budgets. Include simple tasks
-and tasks with independent writes or a late discovery. Score the exact final
-tree, retry spend, interventions and elapsed time. Extend the work only when
-the observed gain survives those comparisons. See the [comparison
+The live effectiveness of worker delegation remains unmeasured. Compare solo
+execution and current worker delegation on paired tasks with the same model and
+whole-run budgets. Include simple tasks and tasks with independent writes or a
+late discovery. Score the exact final tree, retry spend, interventions and
+elapsed time. Extend the work only when the observed gain survives those
+comparisons. See the [comparison
 protocol](../../tools/bench/decisive/orchestration-comparison.md).
 
 ## Reproduce the first iteration
@@ -231,7 +170,6 @@ protocol](../../tools/bench/decisive/orchestration-comparison.md).
 python3 -I -B tools/bench/decisive/test_orchestration_variants.py
 TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end plan
 TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end 'workers::'
-TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --bin termorcharness a_cli_plan_combines_disjoint_changes_and_blocks_a_conflicting_join
 ```
 
 The policy model passed five scenarios across three variants. On 16 November

@@ -137,13 +137,12 @@ in `harness/secrets.rs`.
   then every match that overlaps them without lying inside one: two values that share bytes are both masked whole and
   both named. `sanitize` reports `redacted` when the original text holds a known format (what `holds_secret` says) and
   the values found (`hits`). It is used by the cell's output for the engine (`engine_output`), `Harness::record` (every
-  journaled event; the journal then redacts again and finds nothing left), the budget pool, the idempotent mail and a
-  plan's claim, the web reply, its error and its answer excerpt, the card of a permission, a sub-agent's cells and report,
-  a worker's output, the native memory block, explicit messages, mail and `rlm.job_tail`. Where two registries meet, all
-  are found in one pass before any is masked: a worker's result with the worker's values and the coordinator's, a mail or
-  a question with the sender's and the recipient's, a worker's finished mail with both. `mask` and the output stream are
+  journaled event; the journal then redacts again and finds nothing left), the idempotent queued turn and a plan's
+  claim, the web reply, its error and its answer excerpt, the card of a permission, a sub-agent's cells and report, a
+  worker's output, explicit messages and `rlm.job_tail`. Where two registries meet, all are found in one pass before
+  any is masked: a worker's result with the worker's values and the coordinator's. `mask` and the output stream are
   the masking as it was before (values alone, leftmost and longest), and a place that hands its text to no redaction
-  keeps it (the secret broker's response to the cell). In a journaled event and an idempotent mail, images leave
+  keeps it (the secret broker's response to the cell). In a journaled event and an idempotent queued turn, images leave
   first (`strip_images`), as in the journal: the base64 of one may look like a known format, and redacting it would
   keep it from being recognised as an image. The redaction itself examines every occurrence
   of every prefix in the original text: `sk-ant-…Bearer Bearer <token>` redacts both tokens, a `ghp_` token glued to a

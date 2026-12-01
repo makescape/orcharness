@@ -3,22 +3,22 @@
 ## Dev mode
 
 A feature under test lives behind dev mode (**Réglages → Développement** (Settings → Development), `#/dev`, `G D`), off by
-default. `apps/desktop/src/dev-mode.ts` keeps the state (`escape-dev-mode-v1`, synchronized between windows): a general switch
+default. `dev-mode.ts` keeps the state (`escape-dev-mode-v1`, synchronized between windows): a general switch
 and one per feature, which applies only when dev mode is active. To add one: its id in `DEV_FEATURES`, its labels
 `dev.feature.<id>` and `dev.feature.<id>.description` in `i18n.ts`, then `useDevFeature('<id>')` where the behavior changes.
 The old behavior remains the default until the feature is validated; once validated, remove the entry and old path. Console
-side only: no Tauri command.
+side only: no host command.
 
 Features being tried: `acp`, ACP agents (OpenCode, section "Agents ACP"), `workers`, workers (section "Travailleurs"),
 `engine-updates`, actions on an engine program (`docs/agents/engine-programs.md`), `app-updates`, termorcharness and termorcharness-server
 updates (`docs/agents/release.md`, DEV-ESC-90), and `toasts`, the toast redesign. All code calls `toast()` from
-`apps/desktop/src/toasts.ts` (text, tone, then `lead`, `action`, `duration`); do not put toast state back in `App`. `Toaster`
+`toasts.ts` (text, tone, then `lead`, `action`, `duration`); do not put toast state back in `App`. `Toaster`
 chooses the presentation: the original single toast (`Toast`), or the redesigned stack, whose dust exit lives in
-`apps/desktop/src/toast-dust.ts`: dust is used only when a toast leaves, never when it appears (request from 05/11/2026). Details
+`toast-dust.ts`: dust is used only when a toast leaves, never when it appears (request from 05/11/2026). Details
 in `DESIGN.md` ("Mode dev").
 
 Several threads on screen (request from 06/11/2026, based on `devhub-design`) are active by default, outside dev mode, with
-their buttons next to search. `apps/desktop/src/session-panes.ts` keeps the layout (`shell:session-panes`), a tree of splits whose
+their buttons next to search. `session-panes.ts` keeps the layout (`shell:session-panes`), a tree of splits whose
 leaves are panes, as pure functions; `screens/SessionPanes.tsx` mounts one `ThreadPane` per pane and a single changes column,
 for the active pane. Panes render flat, absolutely positioned from `paneBoxes`, in a fixed DOM order: do not render them
 recursively, as a move would unmount the thread and text in an empty pane. Each pane has its own header, even alone
@@ -61,7 +61,7 @@ The title bar holds the window and screen header: `PanelHeader` mounts its actio
 (request from 06/11/2026), without visible breadcrumbs (request from 07/11/2026, `crumbs` remains for screen readers). A
 session pane no longer mounts there (07/11/2026, reverting the 06/11 thread behavior): it keeps its own header, with its
 actions and without a visible title (request from 08/11/2026), even alone on screen; Réglages, Approbations, Journal and other
-screens still mount there. `apps/desktop/src/session-recents.ts` keeps recent sessions (`shell:recent-sessions`): `Ctrl Tab` and
+screens still mount there. `session-recents.ts` keeps recent sessions (`shell:recent-sessions`): `Ctrl Tab` and
 `Ctrl Maj Tab` cycle through them, in a fixed order while Ctrl is held; the palette puts them first without a search
 (`kind: 'recent'`), and a deleted session gives way to the last opened one.
 

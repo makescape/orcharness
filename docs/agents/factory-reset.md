@@ -32,7 +32,7 @@ configured external server, the host records the session and a fingerprint of
 its endpoint. It removes the record after a confirmed stop or terminal event.
 Reset retries and startup recovery consult those records before closing the
 journal or entering cleanup. If the prompt response was lost, the host also
-checks that the server has no pending input for the session. The schedules runner, model
+checks that the server has no pending input for the session. The model
 catalog runner, compatibility refresh, local API, Python preparation and engine
 updates are tracked and joined too. Shutdown shares a 30-second deadline. A
 timeout reports unfinished sessions/jobs, leaves data in place and reopens

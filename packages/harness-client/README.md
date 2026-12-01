@@ -1,7 +1,7 @@
 # @termorcharness/harness-client
 
-The TypeScript contract between a client (the desktop app, a future mobile app) and the termorcharness: the
-request and response envelopes, the method names (`HarnessMethod`, `LegacyHarnessMethod`, `ConnectionMethod`),
+The TypeScript contract between a client (Codescape, a future mobile app) and the termorcharness: the
+request and response envelopes, the method names (`HarnessMethod`, `ConnectionMethod`),
 `PROTOCOL_VERSION` and the plain data types that cross the boundary.
 
 `src/contract.ts` is generated from the Rust types of `host/termorcharness-rpc` (`ts-rs`); never edit it by hand.
@@ -11,7 +11,6 @@ request and response envelopes, the method names (`HarnessMethod`, `LegacyHarnes
 
 ```sh
 TERMORCHARNESS_WRITE_CONTRACT=1 cargo test -p termorcharness-rpc typescript
-cd apps/desktop && bun x tsc -b    # see what the window must change
 ```
 
 Without `TERMORCHARNESS_WRITE_CONTRACT`, the test `typescript::the_typescript_contract_is_current` fails, naming the first
