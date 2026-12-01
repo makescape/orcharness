@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use termorcharness_kernel::python_env::PreparationStop;
 
 pub(crate) const CLOSED: &str =
     "réinitialisation en cours : attends sa fin puis redémarre termorcharness";
@@ -18,10 +19,16 @@ struct State {
     reset_active: bool,
     calls: usize,
     stop: bool,
-    jobs: Vec<(String, JoinHandle<()>)>,
+    jobs: Vec<Job>,
     harnesses: Vec<Weak<termorcharness_core::Harness>>,
     approvers: Vec<Weak<crate::approver::UiApprover>>,
     clients: usize,
+}
+
+struct Job {
+    name: String,
+    thread: JoinHandle<()>,
+    python_stop: Option<PreparationStop>,
 }
 
 #[derive(Default)]
@@ -155,10 +162,17 @@ impl Machine {
             .is_some()
     }
     pub(crate) fn register(
-        &self,
+        self: &Arc<Self>,
         harness: &Arc<termorcharness_core::Harness>,
         approver: &Arc<crate::approver::UiApprover>,
     ) {
+        let machine = Arc::downgrade(self);
+        harness.schedule_python_env_rebuilds(move |rebuild| {
+            machine
+                .upgrade()
+                .ok_or(CLOSED)?
+                .spawn("python-env", move |_| rebuild())
+        });
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.harnesses.push(Arc::downgrade(harness));
         state.approvers.push(Arc::downgrade(approver));
@@ -176,7 +190,11 @@ impl Machine {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .jobs
-            .push((name, thread));
+            .push(Job {
+                name,
+                thread,
+                python_stop: None,
+            });
     }
 
     pub(crate) fn close_journals(&self) -> Result<(), String> {
@@ -235,7 +253,7 @@ impl Machine {
             && state
                 .jobs
                 .iter()
-                .any(|(name, job)| name == "python-env" && !job.is_finished())
+                .any(|job| job.python_stop.is_some() && !job.thread.is_finished())
         {
             return Err("l’environnement Python se prépare : la mise à jour attend sa fin".into());
         }
@@ -309,12 +327,48 @@ impl Machine {
             return Err(CLOSED.into());
         }
         let machine = Arc::clone(self);
+        let python_stop = (name == "python-env").then(PreparationStop::default);
+        let stop = python_stop.clone();
         let thread = std::thread::Builder::new()
             .name(name.into())
-            .spawn(move || run(machine))
+            .spawn(move || match stop {
+                Some(stop) => stop.run(|| run(machine)),
+                None => run(machine),
+            })
             .map_err(|e| format!("{name} non démarré : {e}"))?;
-        state.jobs.push((name.into(), thread));
+        state.jobs.push(Job {
+            name: name.into(),
+            thread,
+            python_stop,
+        });
         Ok(())
+    }
+
+    /// Called with shutdown reserved, so no new preparation can be admitted.
+    pub(crate) fn stop_python(&self, deadline: Instant) -> Result<(), String> {
+        {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            for stop in state.jobs.iter().filter_map(|job| job.python_stop.as_ref()) {
+                stop.cancel();
+            }
+        }
+        loop {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !state
+                .jobs
+                .iter()
+                .any(|job| job.python_stop.is_some() && !job.thread.is_finished())
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    "arrêt du serveur abandonné : préparation Python encore en cours".into(),
+                );
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Interruptible sleep, also used by the catalog runner.
@@ -338,8 +392,8 @@ impl Machine {
             let mut panicked = Vec::new();
             let mut index = 0;
             while index < state.jobs.len() {
-                if state.jobs[index].1.is_finished() {
-                    let (name, thread) = state.jobs.swap_remove(index);
+                if state.jobs[index].thread.is_finished() {
+                    let Job { name, thread, .. } = state.jobs.swap_remove(index);
                     if thread.join().is_err() {
                         panicked.push(name);
                     }
@@ -359,7 +413,7 @@ impl Machine {
                     state
                         .jobs
                         .iter()
-                        .map(|(name, _)| name.as_str())
+                        .map(|job| job.name.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
@@ -423,6 +477,59 @@ mod update_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(unix)]
+    #[test]
+    fn a_session_rebuild_blocks_update_after_session_admission_ends() {
+        use termorcharness_core::harness::PythonSource;
+        use termorcharness_kernel::{locate_python, python_env, Located};
+
+        let Some(Located::Machine(base)) = locate_python() else {
+            eprintln!("test skipped: no machine Python");
+            return;
+        };
+        let probe = python_env::probe(&base).unwrap();
+        if probe.implementation != "cpython"
+            || probe.in_venv
+            || probe
+                .minor
+                .split_once('.')
+                .and_then(|(major, minor)| {
+                    Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+                })
+                .is_none_or(|version| version < python_env::MIN_MINOR)
+        {
+            eprintln!("test skipped: machine Python cannot prepare a managed environment");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let broken =
+            python_env::root(&data).join(python_env::fingerprint(&probe, python_env::LOCK));
+        std::fs::create_dir_all(&broken).unwrap();
+        let lock = std::fs::File::create(broken.parent().unwrap().join(".install.lock")).unwrap();
+        lock.lock().unwrap();
+
+        let host = crate::HarnessHost::open(data);
+        let ready = host.ready_ref().unwrap();
+        let session_open = ready.reset.enter().unwrap();
+        assert_eq!(
+            ready.harness.kernel_python().unwrap().source,
+            PythonSource::Machine
+        );
+        drop(session_open);
+        let error = ready.reset.reserve_update().err().unwrap();
+        assert!(error.contains("Python"), "{error}");
+
+        // Keep the lock held so the regression test never downloads wheels.
+        let shutdown = ready.reset.reserve_stop(false).unwrap();
+        ready
+            .reset
+            .stop_python(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        drop(shutdown);
+        assert!(ready.reset.reserve_update().is_ok());
+    }
+
     #[test]
     fn disabled_python_preparation_registers_no_background_job() {
         use termorcharness_core::flags::{write_file, Flag};
@@ -438,7 +545,7 @@ mod update_tests {
         host.prepare_python_env_in_background();
 
         let state = ready.reset.state.lock().unwrap();
-        assert!(!state.jobs.iter().any(|(name, _)| name == "python-env"));
+        assert!(!state.jobs.iter().any(|job| job.name == "python-env"));
     }
 
     #[test]

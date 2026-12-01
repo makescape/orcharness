@@ -23,7 +23,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use termorcharness_rpc::methods::{
     SERVER_METHODS, SERVER_SHUTDOWN, SERVER_SHUTDOWN_FOR_UPDATE, SERVER_VERSION, SUBSCRIBE,
 };
@@ -39,6 +39,8 @@ const QUEUE: usize = 1024;
 const STDIO_QUEUE: usize = 16 * 1024;
 /// How long a shutdown waits for a start already in flight.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
+/// Enough for a killed installer to be reaped and its preparation to unwind.
+const PYTHON_STOP_WAIT: Duration = Duration::from_secs(2);
 /// As long as a write may take, so a slow answer is not taken for a lost one.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(35);
 const UNANSWERED: &str = "arrêt abandonné : la réponse n’a pas pu être envoyée";
@@ -269,7 +271,7 @@ impl Daemon {
 
     /// Never while agents work: refused, and the daemon goes on.
     fn shutdown(&self, out: &Outbox, id: u64, for_update: bool) -> Result<Value, String> {
-        let _reservations = self.reserve_shutdown(for_update)?;
+        let _reservations = self.prepare_shutdown(for_update)?;
         // The client must receive the reply before the daemon exits.
         if !out.send(&Response::of(id, Ok(Value::Null))) || !out.flush(FLUSH_TIMEOUT) {
             return Err(UNANSWERED.into());
@@ -278,6 +280,20 @@ impl Daemon {
         // Exit without joining background threads. Kernels see their pipe close
         // and end their process group; engines see the end of their stdin.
         std::process::exit(0);
+    }
+
+    fn prepare_shutdown(
+        &self,
+        for_update: bool,
+    ) -> Result<(Reservation<'_>, UpdateReservation), String> {
+        let reservations = self.reserve_shutdown(for_update)?;
+        if !for_update {
+            self.host
+                .ready_ref()?
+                .reset
+                .stop_python(Instant::now() + PYTHON_STOP_WAIT)?;
+        }
+        Ok(reservations)
     }
 
     fn reserve_shutdown(
@@ -299,6 +315,108 @@ impl Daemon {
 mod shutdown_tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_shutdown_reaps_the_installer_and_the_next_preparation_succeeds() {
+        use std::fs;
+        use std::process::Command;
+        use termorcharness_kernel::python_env::{prepare, Index, Recipe};
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("python3");
+        fs::write(&base, r#"#!/bin/sh
+set -eu
+case "$3" in
+    -c) printf '%s\n' '{"implementation":"cpython","version":"3.11.0","minor":"3.11","machine":"test","inVenv":false}' ;;
+    venv) mkdir -p "$4/bin"; ln -s "$0" "$4/bin/python3" ;;
+    pip)
+        control=$(dirname "$(readlink "$0")")
+        printf '%s\n' "$PWD" > "$control/work"
+        if [ -f "$control/slow" ]; then
+            sleep 10 &
+            printf '%s\n' "$$" "$!" > "$control/pids.tmp"
+            mv "$control/pids.tmp" "$control/pids"
+            wait
+        fi
+        ;;
+    *) printf '[]\n' ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.path().join("slow"), "").unwrap();
+        let recipe = Recipe {
+            lock: "",
+            packages: &[],
+            index: Index::Wheels(root.path().into()),
+            timeout: Duration::from_secs(10),
+        };
+        let data = root.path().join("data");
+        let daemon = Daemon::without_socket(HarnessHost::open(data.clone()), "test".into());
+        let machine = &daemon.host.ready_ref().unwrap().reset;
+        let (send, outcome) = channel();
+        let (job_data, job_base, job_recipe) = (data.clone(), base.clone(), recipe.clone());
+        machine
+            .spawn("python-env", move |_| {
+                send.send(prepare(&job_data, &job_base, &job_recipe))
+                    .unwrap();
+            })
+            .unwrap();
+
+        let began = Instant::now();
+        let pids = loop {
+            if let Ok(pids) = fs::read_to_string(root.path().join("pids")) {
+                break pids;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "fake installer did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let old_work = fs::read_to_string(root.path().join("work")).unwrap();
+        let _shutdown = daemon.prepare_shutdown(false).unwrap();
+        assert!(outcome
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("interrompue"));
+        let (installer, descendant) = pids.trim().split_once('\n').unwrap();
+        let pid = installer.parse::<libc::pid_t>().unwrap();
+        // SAFETY: signal zero checks whether the fake installer's PID exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // The orphan may remain as a zombie until PID 1 reaps it.
+            let status = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", descendant])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&status.stdout);
+            if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "installer descendant still running: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_file(root.path().join("slow")).unwrap();
+        let prepared = prepare(&data, &base, &recipe).unwrap();
+        assert!(prepared.installed);
+        assert!(prepared.env.python.is_file());
+        assert_ne!(
+            fs::read_to_string(root.path().join("work")).unwrap(),
+            old_work
+        );
+        termorcharness_kernel::python_env::remove(&prepared.env.dir).unwrap();
+    }
 
     #[test]
     fn plain_shutdown_is_admitted_while_python_preparation_is_running() {

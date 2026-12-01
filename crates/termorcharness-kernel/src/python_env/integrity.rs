@@ -73,9 +73,51 @@ pub(super) fn unlock(dir: &Path) -> std::io::Result<()> {
     set_writable(dir, true)
 }
 
-/// The directory itself only, not what it holds: to add or remove one entry.
-pub(super) fn set_dir_writable(dir: &Path, writable: bool) -> std::io::Result<()> {
-    set_mode(dir, &fs::symlink_metadata(dir)?, writable)
+/// Checks the root separately from the contents digest. Windows directory
+/// attributes do not enforce write protection.
+pub(super) fn root_is_sealed(dir: &Path) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(dir)?;
+    Ok(meta.is_dir() && (!cfg!(unix) || meta.permissions().readonly()))
+}
+
+/// Temporarily opens just the root to replace the font cache.
+pub(super) struct WritableRoot<'a> {
+    dir: &'a Path,
+    #[cfg(unix)]
+    previous: Option<fs::Permissions>,
+}
+
+impl<'a> WritableRoot<'a> {
+    pub(super) fn open(dir: &'a Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let meta = fs::symlink_metadata(dir)?;
+            set_mode(dir, &meta, true)?;
+            Ok(Self {
+                dir,
+                previous: Some(meta.permissions()),
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self { dir })
+    }
+
+    pub(super) fn restore(&mut self) -> std::io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = self.dir;
+        #[cfg(unix)]
+        if let Some(previous) = &self.previous {
+            fs::set_permissions(self.dir, previous.clone())?;
+            self.previous = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WritableRoot<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
 }
 
 /// Removes an environment, protected or not, or what is left of one.

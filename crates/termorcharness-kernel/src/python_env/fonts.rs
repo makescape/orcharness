@@ -12,8 +12,9 @@
 //! older than one of them is not copied (matplotlib makes its own, as before),
 //! and the next preparation makes it again ([`keep_fresh`]).
 
+use super::install::Staging;
 use super::integrity;
-use super::process::{clean_command, run};
+use super::process::{check_stop, clean_command, run};
 use super::{interpreter, ManagedEnv, Recipe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -157,22 +158,21 @@ pub(super) fn add(part: &Path, work: &Path, recipe: &Recipe, timeout: Duration) 
 /// A complete environment whose cache is missing or older than a font directory:
 /// made again, under the installation lock, in place of the old one. `work` is
 /// removed on the way out.
-pub(super) fn keep_fresh(env: &ManagedEnv, recipe: &Recipe, work: &Path) -> Fonts {
+pub(super) fn keep_fresh(env: &ManagedEnv, recipe: &Recipe, root: &Path) -> Fonts {
     if !wanted(recipe) || fresh_cache(&env.dir).is_some() {
         return Fonts::Unchanged;
     }
-    let _ = integrity::remove(work);
-    let refreshed = std::fs::create_dir_all(work)
-        .map_err(|e| e.to_string())
-        .and_then(|()| {
-            make(
-                &env.python,
-                work,
-                recipe.timeout.min(Duration::from_secs(120)),
-            )
-        })
-        .and_then(|staged| replace(&env.dir, &staged).map_err(|e| e.to_string()));
-    let _ = integrity::remove(work);
+    let refreshed = (|| {
+        let work = Staging::new(root, "work").map_err(|e| e.to_string())?;
+        let staged = make(
+            &env.python,
+            &work.dir,
+            recipe.timeout.min(Duration::from_secs(120)),
+        )?;
+        check_stop()
+            .and_then(|()| replace(&env.dir, &staged))
+            .map_err(|e| e.to_string())
+    })();
     match refreshed {
         Ok(()) => Fonts::Refreshed,
         Err(error) => Fonts::Failed(error),
@@ -181,13 +181,12 @@ pub(super) fn keep_fresh(env: &ManagedEnv, recipe: &Recipe, work: &Path) -> Font
 
 /// `termorcharness-fonts` of a protected environment, replaced whole, then protected again.
 fn replace(env: &Path, staged: &Path) -> std::io::Result<()> {
-    integrity::set_dir_writable(env, true)?;
+    let mut root = integrity::WritableRoot::open(env)?;
     let target = env.join(DIR);
     let replaced = integrity::remove(&target)
         .and_then(|()| std::fs::rename(staged, &target))
         .and_then(|()| integrity::lock_down(&target));
-    let locked = integrity::set_dir_writable(env, false);
-    replaced.and(locked)
+    replaced.and(root.restore())
 }
 
 /// The cache of `env` when it still holds: no font directory changed since. A
@@ -208,6 +207,33 @@ pub fn fresh_cache(env: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_replacement_restores_the_root_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        std::fs::create_dir(&env).unwrap();
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o550)).unwrap();
+        let unwound = std::panic::catch_unwind(|| {
+            let _root = integrity::WritableRoot::open(&env).unwrap();
+            assert!(!integrity::root_is_sealed(&env).unwrap());
+            panic!("interrupted cache replacement");
+        });
+        assert!(unwound.is_err());
+        let staged = dir.path().join("staged");
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("fontlist-v1.json"), "{}").unwrap();
+        replace(&env, &staged).unwrap();
+        assert_eq!(
+            std::fs::metadata(&env).unwrap().permissions().mode() & 0o777,
+            0o550
+        );
+        assert!(integrity::root_is_sealed(&env.join(DIR)).unwrap());
+        integrity::remove(&env).unwrap();
+    }
 
     fn write_state(env: &Path, fonts: &Path, time: Option<u128>) {
         let dir = env.join(DIR);
