@@ -63,8 +63,8 @@ pub struct AcpEngine {
     init: Value,
     cwd: Option<PathBuf>,
     session: Option<Session>,
-    /// The agent's session to load instead of opening a new one ([`Engine::restore_session`]).
-    resume: Option<String>,
+    /// What opening or loading the session said, journaled when the next turn starts.
+    opened: Vec<EngineStep>,
     /// A session was loaded: its first prompt says the kernel may be new.
     resumed: bool,
     turn_timeout: Duration,
@@ -141,7 +141,7 @@ impl AcpEngine {
             init,
             cwd: None,
             session: None,
-            resume: None,
+            opened: Vec::new(),
             resumed: false,
             turn_timeout,
             deadline: None,
@@ -214,51 +214,55 @@ impl AcpEngine {
         if self.session.is_some() {
             return Ok(());
         }
+        let params = self.session_params()?;
+        let timeout = self.config.request_timeout;
+        let (id, answer) = self.new_session(params, timeout)?;
+        self.adopt(&id, &answer, false);
+        Ok(())
+    }
+
+    /// `cwd` and termorcharness's MCP server, what both `session/new` and `session/load` take.
+    fn session_params(&self) -> Result<Value, EngineError> {
         let cwd = self
             .cwd
             .clone()
             .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
-        let params = json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] });
+        Ok(json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] }))
+    }
+
+    /// `session/load` of `id`, now: its history replays as updates before the answer,
+    /// drained, never journaled again; the instructions are in that history already. Gone
+    /// or refused, the journal says so and the next turn opens a new session with the
+    /// instructions (the recap they hold), its cost counted from nothing.
+    fn load_session(&mut self, id: &str) -> Result<(), EngineError> {
+        let mut params = self.session_params()?;
+        params["sessionId"] = json!(id);
         let timeout = self.config.request_timeout;
-        let loaded = match self.resume.take() {
-            Some(id) => {
-                let mut load = params.clone();
-                load["sessionId"] = json!(id);
-                let answer = self.process()?.request("session/load", load, timeout);
-                // Its history replays as updates before the answer: drained, never
-                // journaled again. The instructions are in that history already.
-                self.process()?.drain_updates(&id);
-                match answer {
-                    Ok(answer) => Some((id, answer)),
-                    // Gone, or refused: a new session, the recap in its instructions, its
-                    // cost counted from nothing.
-                    Err(error) => {
-                        self.steps.push_back(EngineStep::Event {
-                            kind: self.kind("resume"),
-                            payload: json!({
-                                "sessionId": id, "loaded": false, "error": error.to_string(),
-                            }),
-                        });
-                        self.session_cost = None;
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
-        let (id, answer, loaded) = match loaded {
-            Some((id, answer)) => {
+        let answer = self.process()?.request("session/load", params, timeout);
+        self.process()?.drain_updates(id);
+        match answer {
+            Ok(answer) => {
                 self.instructions_sent = true;
                 self.resumed = true;
-                (id, answer, true)
+                self.adopt(id, &answer, true);
+                Ok(())
             }
-            None => {
-                let (id, answer) = self.new_session(params, timeout)?;
-                (id, answer, false)
+            Err(error) => {
+                self.opened.push(EngineStep::Event {
+                    kind: self.kind("resume"),
+                    payload: json!({ "sessionId": id, "loaded": false, "error": error.to_string() }),
+                });
+                self.session_cost = None;
+                Err(err(error))
             }
-        };
-        let id = id.as_str();
-        let (models, _) = catalog::session_models(&answer);
+        }
+    }
+
+    /// The session `answer` opened (or loaded): its models and modes, and its `init`, kept
+    /// for the journal until the next turn starts, so that a session opened ahead
+    /// ([`Engine::warm`]) or loaded before any turn is journaled once, with its id.
+    fn adopt(&mut self, id: &str, answer: &Value, loaded: bool) {
+        let (models, _) = catalog::session_models(answer);
         let modes: Vec<&str> = answer["modes"]["availableModes"]
             .as_array()
             .into_iter()
@@ -274,7 +278,7 @@ impl AcpEngine {
             mode: first_mode.clone(),
             first_mode,
         });
-        self.steps.push_back(EngineStep::Event {
+        self.opened.push(EngineStep::Event {
             kind: self.kind("init"),
             payload: json!({
                 "agentInfo": self.init["agentInfo"],
@@ -284,7 +288,6 @@ impl AcpEngine {
                 "loaded": loaded,
             }),
         });
-        Ok(())
     }
 
     /// `session/new` in the task folder, termorcharness's instructions in its system prompt
@@ -487,7 +490,8 @@ impl Engine for AcpEngine {
         self.session.as_ref().map(|s| s.id.clone())
     }
 
-    /// Loaded with the first turn, in the task folder; until then nothing is asked of it.
+    /// Loaded now, in the task folder: a refusal comes back here, so that the caller
+    /// rebuilds what the session would have held (a recap, the runtime context).
     fn restore_session(&mut self, session: &str) -> Result<(), EngineError> {
         if self.session.is_some() {
             return Err(EngineError(format!(
@@ -495,8 +499,7 @@ impl Engine for AcpEngine {
                 self.config.agent.name
             )));
         }
-        self.resume = Some(session.to_owned());
-        Ok(())
+        self.load_session(session)
     }
 
     /// The next turn opens a new session, the history coming with its message.
@@ -505,7 +508,7 @@ impl Engine for AcpEngine {
             return Err(EngineError("appel d'outil encore en attente".into()));
         }
         self.session = None;
-        self.resume = None;
+        self.resumed = false;
         self.session_cost = None;
         self.instructions_sent = false;
         Ok(())
@@ -524,6 +527,7 @@ impl Engine for AcpEngine {
         }
         self.steps.clear();
         self.open_session()?;
+        self.steps.extend(std::mem::take(&mut self.opened));
         if let Err(error) = self.apply_model() {
             self.model_refused = true;
             return Err(error);

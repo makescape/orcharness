@@ -29,7 +29,8 @@ FAKE_TURN=noise          for FAKE_FOR seconds, every 0.05 s, updates that are no
                          notification), then nothing more
 FAKE_COST               the cost of each turn: `usage_update` of FAKE_TURN=tool then gives the session's
                         whole cost so far, in FAKE_CURRENCY (default USD)
-FAKE_TOTALS             instead, the session's whole cost after each turn in turn (`10,8,11`), in USD
+FAKE_TOTALS             instead, the session's whole cost after each turn in turn (`10,8,11`), in USD;
+                        several reports in one turn are split by `/` (`10,11/10`)
 FAKE_LOAD=1             declares loadSession; `session/load` replays the session (a message of each
                         side, its usage without a cost, as OpenCode 2.2.6 replays) then answers; the
                         session's cost so far is then FAKE_LOAD_COST (default 0.5 USD); the
@@ -143,9 +144,11 @@ def turn(rid, params):
         text(session, "Résultat : " + result["result"]["content"][0]["text"].split("\n")[0])
         used = {"sessionUpdate": "usage_update", "used": 1200, "size": 200000}
         if os.environ.get("FAKE_TOTALS"):
-            totals = [float(t) for t in os.environ["FAKE_TOTALS"].split(",")]
+            turns = [[float(t) for t in turn.split("/")] for turn in os.environ["FAKE_TOTALS"].split(",")]
             state["turns"] = state.get("turns", 0) + 1
-            used["cost"] = {"amount": totals[state["turns"] - 1], "currency": "USD"}
+            for total in turns[state["turns"] - 1][:-1]:
+                update(session, dict(used, cost={"amount": total, "currency": "USD"}))
+            used["cost"] = {"amount": turns[state["turns"] - 1][-1], "currency": "USD"}
         elif os.environ.get("FAKE_COST"):
             state["cost"] = state.get("cost", 0.0) + float(os.environ["FAKE_COST"])
             used["cost"] = {"amount": state["cost"],

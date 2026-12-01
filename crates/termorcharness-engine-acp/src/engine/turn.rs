@@ -187,10 +187,12 @@ impl AcpEngine {
                     "cost": update["cost"],
                 }));
                 if let Some(usd) = usd_cost(&update["cost"]).filter(|_| provider) {
-                    // A total that went down (the agent's own accounting) charges nothing
-                    // and never lowers what the next turn counts from.
-                    self.session_cost = Some(self.session_cost.map_or(usd, |s| s.max(usd)));
-                    self.turn_cost = Some((usd - self.turn_cost_from).max(0.0));
+                    // The session's cost only rises: a total that went down (the agent's own
+                    // accounting) lowers nothing. The turn costs what it rose by since the
+                    // turn started, whatever the order of its reports (10, 11, 10: 1).
+                    let session = self.session_cost.map_or(usd, |s| s.max(usd));
+                    self.session_cost = Some(session);
+                    self.turn_cost = Some((session - self.turn_cost_from).max(0.0));
                 }
             }
             "current_mode_update" => {

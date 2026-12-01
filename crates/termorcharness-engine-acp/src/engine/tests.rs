@@ -39,7 +39,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
         init,
         cwd: None,
         session: None,
-        resume: None,
+        opened: Vec::new(),
         resumed: false,
         turn_timeout,
         deadline: None,

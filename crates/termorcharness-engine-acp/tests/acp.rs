@@ -378,7 +378,9 @@ fn a_session_the_agent_no_longer_has_starts_a_new_one_with_the_instructions() {
     let mut task = harness.create_task(&repo, "acp-gone", "HEAD").unwrap();
     let mut engine = fake.engine(&task.worktree.path);
     engine.set_session_cost(5.0);
-    engine.restore_session("gone").unwrap();
+    // Refused now, so that the caller keeps or rebuilds what the session would have held.
+    let refused = engine.restore_session("gone").unwrap_err().0;
+    assert!(refused.contains("Session not found"), "{refused}");
     harness.run_turn(&mut task, "Calcule", &mut engine).unwrap();
     assert_eq!(fake.received("session/new").len(), 1);
     assert_eq!(engine.runtime_session().as_deref(), Some("S1"));
@@ -420,6 +422,51 @@ fn a_session_cost_that_goes_down_never_lowers_its_baseline() {
         .map(|u| u["sessionUsd"].clone())
         .collect();
     assert_eq!(journaled, [json!(10.0), json!(10.0), json!(11.0)]);
+}
+
+/// A session opened ahead of the first message ([`Engine::warm`], `harness_prepare`) is
+/// journaled once with its id, so that a reopened task finds it.
+#[test]
+fn a_session_opened_ahead_is_journaled_once_with_its_id() {
+    let Some(fake) = Fake::new(&[("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _) = fake.harness(Decision::Allow);
+    let mut task = harness.create_task(&repo, "acp-warm", "HEAD").unwrap();
+    let mut engine = fake.engine(&task.worktree.path);
+    engine.warm().unwrap();
+    for consigne in ["Un", "Deux"] {
+        harness.run_turn(&mut task, consigne, &mut engine).unwrap();
+    }
+    let inits = events(&harness, "acp-warm", "engine.fake.init");
+    assert_eq!(inits.len(), 1, "{inits:?}");
+    assert_eq!(inits[0]["sessionId"], "S1");
+}
+
+/// Several reports in one turn: the turn costs what the session's cost rose by, from the
+/// most it reported, not from its last report (10, then 11 and 10 in one turn: 1).
+#[test]
+fn a_turn_costs_what_its_reports_raised_the_session_cost_by() {
+    let Some(fake) = Fake::new(&[("FAKE_TURN", "tool"), ("FAKE_TOTALS", "10,11/10")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _) = fake.harness(Decision::Allow);
+    let mut task = harness.create_task(&repo, "acp-within", "HEAD").unwrap();
+    let mut engine = fake.engine(&task.worktree.path);
+    for consigne in ["Un", "Deux"] {
+        harness.run_turn(&mut task, consigne, &mut engine).unwrap();
+    }
+    let added: Vec<Value> = events(&harness, "acp-within", "budget.usage")
+        .iter()
+        .map(|u| u["added"]["usd"].clone())
+        .collect();
+    assert_eq!(added, [json!(10.0), json!(1.0)]);
+    assert_eq!(
+        events(&harness, "acp-within", "engine.fake.usage")[1]["sessionUsd"],
+        11.0
+    );
 }
 
 #[test]
