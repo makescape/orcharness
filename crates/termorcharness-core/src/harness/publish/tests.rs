@@ -573,26 +573,16 @@ fn an_invalid_branch_name_is_refused_before_any_git() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_push_the_remote_refuses_leaves_no_local_branch() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new(true);
     f.change("new.txt", "x\n");
-    let hook = f.bare.join("hooks/pre-receive");
-    std::fs::write(
-        &hook,
-        "#!/bin/sh\necho 'policy: no termorcharness branches' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Hooks are disabled, so make receive-pack reject any incoming pack.
+    git(&f.bare, &["config", "receive.maxInputSize", "1"]);
     let before = f.user_state();
     let said = reason(f.publish(&PublishRequest::default()));
     assert!(said.contains("git push refusé"), "{said}");
-    assert!(
-        said.contains("policy: no termorcharness branches"),
-        "{said}"
-    );
+    assert!(said.contains("pack exceeds maximum allowed size"), "{said}");
     assert!(said.contains("a été retirée"), "{said}");
     assert!(git_fails(
         &f.repo,
@@ -600,7 +590,7 @@ fn a_push_the_remote_refuses_leaves_no_local_branch() {
     ));
     assert_eq!(f.user_state(), before);
     // A retry once the remote accepts publishes cleanly.
-    std::fs::remove_file(&hook).unwrap();
+    git(&f.bare, &["config", "--unset", "receive.maxInputSize"]);
     let published = f.publish(&PublishRequest::default()).unwrap();
     assert_eq!(published.branch, "termorcharness/desk-42");
 }
