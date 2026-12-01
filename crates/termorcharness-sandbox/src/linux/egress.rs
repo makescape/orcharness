@@ -230,6 +230,13 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
             });
         }
         while let Some((id, bytes, stream)) = outbox.front_mut() {
+            // Cancelled since its worker connected: no socket travels for nobody.
+            let cancelled = held.get(id).is_some_and(|c| c.load(Ordering::Relaxed));
+            if stream.is_some() && cancelled {
+                held.remove(id);
+                outbox.pop_front();
+                continue;
+            }
             let fd = stream.as_ref().map(AsRawFd::as_raw_fd);
             match send(socket, bytes, fd, libc::MSG_DONTWAIT) {
                 Ok(()) => {
@@ -2031,5 +2038,39 @@ mod tests {
         let mut link = Link::new(client, false, Instant::now() + Duration::from_millis(50));
         link.upstream = Some(upstream);
         assert!(link.settle(Instant::now() + Duration::from_secs(1)));
+    }
+
+    /// A connection that completes after its request was cancelled is not sent: the
+    /// socket is dropped in the helper, and the helper goes on.
+    #[test]
+    fn a_socket_connected_after_its_cancel_is_not_sent() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            serve(
+                &theirs,
+                Arc::new(move |job: &Job| {
+                    // Its connect finishes once the cancel came.
+                    while job.text == "late.example" && !job.over() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()))
+                }),
+            )
+        });
+        ask(&ours, ASK_HOST, 1, "late.example");
+        std::thread::sleep(Duration::from_millis(100));
+        send(&ours, &message(CANCEL, 1, b""), None, 0).unwrap();
+        assert!(
+            wait_message(&ours, Duration::from_millis(500)).is_none(),
+            "a socket was sent for a cancelled request"
+        );
+        ask(&ours, ASK_HOST, 2, "next.example");
+        let (answer, fd) = wait_message(&ours, Duration::from_secs(2)).expect("helper gone");
+        assert_eq!(
+            (answered(&answer), fd.is_some()),
+            (Some((CONNECTED, 2)), true)
+        );
     }
 }
