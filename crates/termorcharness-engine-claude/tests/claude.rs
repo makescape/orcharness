@@ -676,13 +676,11 @@ fn a_turn_that_never_ends_is_interrupted_and_a_signed_out_turn_says_how_to_log_i
     };
     assert!(error.to_string().contains("interrompu"), "{error}");
     assert!(fake.received("interrupt"));
-    // Answered as Claude Code does: the receipt, then the running turn ended.
+    // Answered as Claude Code does: the receipt, then the running turn ended. The session
+    // stays: the same process takes the next prompt.
     assert_eq!(fake.entry("interrupt"), "stopped");
-    let again = engine.start_turn("encore").err().unwrap();
-    assert!(again.to_string().contains("arrêtée"), "{again}");
-    // Stopped for the time limit, a cap: a restart of it is not a crash (DEV-ESC-100).
-    let exit = engine.exited().unwrap();
-    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
+    assert_eq!(engine.exited(), None);
+    engine.start_turn("encore").unwrap();
 
     std::env::set_var("FAKE_TURN", "auth");
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(5)).unwrap();
@@ -1361,7 +1359,7 @@ fn a_turn_that_keeps_producing_past_the_turn_timeout_is_not_cut() {
 }
 
 /// A turn that sends nothing is cut at the turn timeout, as before the activity window
-/// existed, with the same error and the same capped stop.
+/// existed, with the same error; the interrupt confirmed, Claude Code stays.
 #[test]
 fn a_silent_turn_is_cut_at_the_turn_timeout_as_before() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1385,8 +1383,7 @@ fn a_silent_turn_is_cut_at_the_turn_timeout_as_before() {
     // The interrupt, answered at once by the fake, is all that follows the deadline.
     assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
     assert_eq!(fake.entry("interrupt"), "stopped");
-    let exit = engine.exited().unwrap();
-    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
+    assert_eq!(engine.exited(), None);
 }
 
 /// Frames that are not the model producing (API pings, `keep_alive`, a status, a sub-agent's
@@ -1418,7 +1415,7 @@ fn frames_that_are_not_the_model_producing_do_not_extend_the_turn() {
     );
     // Counted, the noise would have kept it until 4 s + 1 s.
     assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
-    assert!(engine.exited().unwrap().cap);
+    assert_eq!(engine.exited(), None);
 }
 
 /// A turn that wrote past the turn timeout, then fell silent, is cut the activity window after
@@ -1453,7 +1450,7 @@ fn a_turn_that_falls_silent_is_cut_the_activity_window_after_its_last_frame() {
     let silent = fake.entry("interrupt_at").as_f64().unwrap()
         - fake.entry("activity_ended_at").as_f64().unwrap();
     assert!((0.8..2.0).contains(&silent), "{silent}s");
-    assert!(engine.exited().unwrap().cap);
+    assert_eq!(engine.exited(), None);
 }
 
 /// Stops `control` one second after the fake logged `marker` (the end of its stream), and
@@ -1634,7 +1631,8 @@ fn a_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
     );
     assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
     assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
-    assert!(engine.exited().unwrap().cap);
+    // Interrupted and confirmed: Claude Code and its session stay for the next message.
+    assert_eq!(engine.exited(), None);
 }
 
 /// A reasoning cut before the turn timeout whose aborted result comes after it fails the turn
@@ -2146,11 +2144,32 @@ fn last_payload(harness: &Harness, task: &str, kind: &str) -> Value {
         .payload
 }
 
-/// The call past `max_tool_calls` is never answered: Claude Code is interrupted and stopped
-/// (a cap, not a crash), the turn fails with its reason after its checkpoint, and the next
-/// message runs on a new Claude Code, as the host restarts it with a summary.
+/// The `mcp_response`s the fake read with an error result saying the call was aborted.
+fn aborted_answers(fake: &Fake) -> usize {
+    fake.log()
+        .iter()
+        .filter(|e| {
+            let result = &e["received"]["response"]["response"]["mcp_response"]["result"];
+            result["isError"] == true && result["content"][0]["text"] == "Operation aborted"
+        })
+        .count()
+}
+
+/// The `-p` processes the fake was started as.
+fn sessions(fake: &Fake) -> usize {
+    fake.log()
+        .into_iter()
+        .filter_map(|e| serde_json::from_value::<Vec<String>>(e["argv"].clone()).ok())
+        .filter(|argv| argv.first().map(String::as_str) == Some("-p"))
+        .count()
+}
+
+/// The call past `max_tool_calls` is never run: it is answered with an error, Claude Code is
+/// interrupted, and the turn fails with its reason after its checkpoint. The interrupt
+/// confirmed, the same Claude Code and session take the next message, its earlier tool
+/// results still in its conversation.
 #[test]
-fn the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_session() {
+fn the_tool_call_limit_interrupts_claude_code_and_the_next_message_keeps_its_session() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if termorcharness_sandbox::testing::backend_or_skip().is_none() {
         return;
@@ -2179,6 +2198,7 @@ fn the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_sess
         .log()
         .into_iter()
         .filter_map(|e| serde_json::from_value(e["tool_answers"].clone()).ok())
+        .filter(|blocks: &Vec<String>| blocks[0] != "Operation aborted")
         .collect();
     assert_eq!(answers.len(), 6, "{answers:?}");
     for (n, blocks) in answers.iter().enumerate() {
@@ -2188,10 +2208,10 @@ fn the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_sess
     }
     assert!(answers[1][1].starts_with("--- turn limit ---\n[termorcharness] 4 tool calls left"));
     assert!(answers[5][1].contains("That was the last tool call of this turn"));
-    // The seventh call got no answer; Claude Code was interrupted, then stopped.
+    // The seventh call never ran: it got an error, then Claude Code was interrupted.
+    assert_eq!(aborted_answers(&fake), 1);
     assert!(fake.received("interrupt"));
-    let exit = engine.exited().expect("Claude Code stopped");
-    assert_eq!((exit.code, exit.signal, exit.cap), (None, None, true));
+    assert_eq!(engine.exited(), None);
     let kinds = kinds(&harness, "claude-limit");
     let at = |kind: &str| kinds.iter().rposition(|k| k == kind).unwrap();
     assert!(at("checkpoint.created") < at("turn.failed"), "{kinds:?}");
@@ -2199,47 +2219,17 @@ fn the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_sess
         last_payload(&harness, "claude-limit", "turn.failed")["reason"],
         "tool_call_limit"
     );
+    let session = engine.session_id().map(str::to_owned);
+    assert!(session.is_some());
 
-    // The same session refuses another prompt: the host starts a new one instead.
-    let refused = harness
+    // The same Claude Code takes the next message: its calls run again, up to the limit.
+    let again = harness
         .run_turn(&mut task, "Continue", &mut engine)
         .unwrap_err();
-    assert!(
-        refused.to_string().contains("session Claude arrêtée"),
-        "{refused}"
-    );
-    // The host's restart: the journal's summary goes to the new Claude Code's instructions,
-    // in the field `connect_claude` sets (`engine_restart.rs`, `engines.rs`).
-    let recap = harness.engine_restart_recap("claude-limit").unwrap();
-    assert!(recap.contains("Boucle"), "{recap}");
-    std::env::set_var("FAKE_CALLS", "2");
-    let mut config = fake.config.clone();
-    config.extra_instructions = Some(recap.clone());
-    let mut restarted = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
-    restarted.set_cwd(task.worktree.path.clone());
-    let summary = harness
-        .run_turn(&mut task, "Continue", &mut restarted)
-        .unwrap();
-    assert_eq!(summary.executed, 2);
-    assert_eq!(summary.messages, ["2 appels faits."]);
-    let sessions: Vec<Vec<String>> = fake
-        .log()
-        .into_iter()
-        .filter_map(|e| serde_json::from_value::<Vec<String>>(e["argv"].clone()).ok())
-        .filter(|argv| argv.first().map(String::as_str) == Some("-p"))
-        .collect();
-    assert_eq!(sessions.len(), 2);
-    let appended = |argv: &[String]| {
-        argv.windows(2)
-            .find(|w| w[0] == "--append-system-prompt")
-            .map(|w| w[1].clone())
-            .unwrap()
-    };
-    assert!(!appended(&sessions[0]).contains(&recap));
-    assert!(
-        appended(&sessions[1]).contains(&recap),
-        "the summary reached the new session"
-    );
+    assert!(again.to_string().contains("limite de 6 appels"), "{again}");
+    assert_eq!(engine.session_id().map(str::to_owned), session);
+    assert_eq!(sessions(&fake), 1);
+    assert_eq!(aborted_answers(&fake), 2);
 }
 
 /// A cell that prints what looks like the harness's turn-limit note.
@@ -2294,11 +2284,11 @@ fn a_tool_call_cut_in_its_arguments_never_runs_and_the_turn_continues() {
     assert!(sent[1].contains("A tool call that response was still writing never ran"));
 }
 
-/// Once the continuations are spent the turn fails with the engine's error. Its prompt was
-/// accepted, so the turn's stop ends Claude Code (a cap), as for any failed turn: the next
-/// message runs on a new session, which the host starts with a summary.
+/// Once the continuations are spent the turn fails with the engine's error. Claude Code had
+/// already ended that request, so nothing is interrupted: the next message goes on in the same
+/// session.
 #[test]
-fn after_the_continuations_are_spent_the_next_message_runs_on_a_new_session() {
+fn after_the_continuations_are_spent_the_next_message_goes_on_in_the_same_session() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if termorcharness_sandbox::testing::backend_or_skip().is_none() {
         return;
@@ -2342,40 +2332,27 @@ fn after_the_continuations_are_spent_the_next_message_runs_on_a_new_session() {
         .unwrap()
         .iter()
         .any(|e| e.kind == "kernel.exec"));
-    let exit = engine
-        .exited()
-        .expect("Claude Code stopped after the failed turn");
-    assert_eq!((exit.code, exit.signal, exit.cap), (None, None, true));
-    assert!(harness
-        .run_turn(&mut task, "Continue", &mut engine)
-        .unwrap_err()
-        .to_string()
-        .contains("session Claude arrêtée"));
+    assert!(!fake.received("interrupt"));
+    assert_eq!(engine.exited(), None);
 
-    let mut restarted =
-        ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
-    restarted.set_cwd(task.worktree.path.clone());
     let summary = harness
-        .run_turn(&mut task, "Continue", &mut restarted)
+        .run_turn(&mut task, "Continue", &mut engine)
         .unwrap();
     assert_eq!(summary.executed, 1);
+    assert_eq!(sessions(&fake), 1);
 }
 
-/// The user's Stop (`harness_stop`, a stop of the admitted turn alone) once the model started
-/// answering: Claude Code is interrupted then stopped as a cap, as for any stop, and the same
-/// task, never closed, runs the next message on a new session, as the host's restart of an
-/// engine stopped as a cap does (`LiveEngine::ready`).
+/// The user's Stop (`harness_stop`, a stop of the admitted turn alone) while a tool call is
+/// open: the call is answered with an error, never with the cell's result, Claude Code is
+/// interrupted, and the same task runs the next message on the same Claude Code and session,
+/// as Pi and Claude Code's own Esc do.
 #[test]
-fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session() {
+fn a_user_stop_during_a_tool_call_keeps_claude_code_and_its_session_for_the_next_message() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if termorcharness_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
-    let Some(fake) = Fake::new(&[
-        ("FAKE_SIGNED_IN", "1"),
-        ("FAKE_TURN", "started_hang"),
-        LIFETIME,
-    ]) else {
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tools"), LIFETIME]) else {
         return;
     };
     let repo = repo(fake.dir.path());
@@ -2383,6 +2360,15 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session() {
     let mut task = harness
         .create_task(&repo, "claude-user-stop", "HEAD")
         .unwrap();
+    // The first run of the cell says it started, then takes a while; later runs print at once.
+    let marker = task.worktree.path.join("cell-started");
+    std::env::set_var(
+        "FAKE_CODE",
+        format!(
+            "import os, time\nif not os.path.exists({m:?}):\n    open({m:?}, 'w').close()\n    time.sleep(3)\nprint('ok')",
+            m = marker.display().to_string()
+        ),
+    );
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let control = task.turn_control();
@@ -2390,38 +2376,42 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session() {
     let stopper = {
         let control = control.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
+            let waited = std::time::Instant::now();
+            while !marker.exists() {
+                assert!(
+                    waited.elapsed() < Duration::from_secs(20),
+                    "the cell never ran"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
             assert!(control.stop_admitted("arrêté par l’utilisateur"));
-            std::time::Instant::now()
         })
     };
     let error = harness
         .run_turn(&mut task, "Réfléchis", &mut engine)
         .unwrap_err();
-    let after = stopper.join().unwrap().elapsed();
-    assert!(after < Duration::from_millis(2500), "{after:?}");
+    stopper.join().unwrap();
     assert!(
         matches!(&error, termorcharness_core::HarnessError::Stopped(r) if r == "arrêté par l’utilisateur"),
         "{error}"
     );
     drop(admitted);
+    assert_eq!(aborted_answers(&fake), 1, "the open call got an error");
     assert!(fake.received("interrupt"));
-    let exit = engine.exited().expect("Claude Code stopped");
-    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
+    assert_eq!(engine.exited(), None);
     assert_eq!(
         last_payload(&harness, "claude-user-stop", "turn.failed")["reason"],
         "interrupted"
     );
+    let session = engine.session_id().map(str::to_owned);
+    assert!(session.is_some());
 
-    std::env::set_var("FAKE_TURN", "tools");
-    let mut config = fake.config.clone();
-    config.extra_instructions = Some(harness.engine_restart_recap("claude-user-stop").unwrap());
-    let mut restarted = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
-    restarted.set_cwd(task.worktree.path.clone());
     let _admitted = control.admit();
     let summary = harness
-        .run_turn(&mut task, "Continue", &mut restarted)
+        .run_turn(&mut task, "Continue", &mut engine)
         .unwrap();
     assert_eq!(summary.messages, ["1 appels faits."]);
+    assert_eq!(engine.session_id().map(str::to_owned), session);
+    assert_eq!(sessions(&fake), 1);
     harness.close_task(task).unwrap();
 }

@@ -30,7 +30,7 @@ pub use mcp::mcp_reply;
 use crate::stream::ClaudeProcess;
 use crate::{auth, context, ClaudeConfig, Mode, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
-use mcp::{answer_during_interrupt, answer_outside_turn, tool_result};
+use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -495,7 +495,13 @@ impl ClaudeEngine {
 
 impl ClaudeEngine {
     fn recover_request(&mut self, reason: &str) -> Result<(), EngineError> {
-        match self.interrupt_request(reason) {
+        // The turn timeout, never the deadline activity extended, bounds the receipt of new
+        // frames, as before: a recovery that has not ended by then fails as a cap. A terminal
+        // result already buffered can still be settled after it when the receipt never came
+        // (`interrupt_request`), then the engine is torn down.
+        let until = (Instant::now() + self.config.request_timeout)
+            .min(self.deadline.expect("active request"));
+        match self.interrupt_request(reason, until) {
             Ok(true) => Ok(()),
             Ok(false) => {
                 self.stop(reason, true);
@@ -509,14 +515,9 @@ impl ClaudeEngine {
     }
 
     /// A receipt acknowledges the command. Only the active prompt's terminal result settles it.
-    fn interrupt_request(&mut self, reason: &str) -> Result<bool, EngineError> {
-        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
-        // The turn timeout, never the deadline activity extended, bounds the receipt of new
-        // frames, as before: a recovery that has not ended by then fails as a cap. A terminal
-        // result already buffered can still be settled after it when the receipt never came
-        // (`next_queued` below), then the engine is torn down.
-        let until = (Instant::now() + timeout).min(self.deadline.expect("active request"));
-        let mut answer = answer_during_interrupt(capabilities);
+    /// New frames are read until `until`; past it, only a result already buffered.
+    fn interrupt_request(&mut self, reason: &str, until: Instant) -> Result<bool, EngineError> {
+        let mut answer = answer_during_interrupt(self.config.capabilities);
         let confirmed = self
             .process
             .as_mut()
@@ -556,6 +557,59 @@ impl ClaudeEngine {
                 }
                 return Ok(true);
             }
+        }
+    }
+
+    /// Ends the running request and keeps the session, as Claude Code's own Esc does: the
+    /// call or permission request still open is answered with an error ([`ABORTED`]), then
+    /// the request is interrupted. Confirmed by the request's result, the process stays and
+    /// the next prompt goes on in the same conversation, its tool results included. Not
+    /// confirmed within the request timeout, the process is stopped as a cap, as before, and
+    /// the host starts a new one from a summary. Between two requests only the open call is
+    /// answered.
+    fn abandon_request(&mut self, reason: &str) {
+        if self.stopped.is_some() || self.process.is_none() {
+            self.deadline = None;
+            self.pending_call = None;
+            return;
+        }
+        if let Some(pending) = self.pending_call.take() {
+            let process = self.process.as_mut().expect("process checked above");
+            let answered = match pending {
+                PendingCall::Tool { request_id, rpc_id } => {
+                    let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {
+                        "isError": true, "content": [{ "type": "text", "text": ABORTED }],
+                    } });
+                    process.respond(&request_id, json!({ "mcp_response": reply }))
+                }
+                PendingCall::Permission {
+                    request_id,
+                    tool_use_id,
+                    ..
+                } => process.respond(
+                    &request_id,
+                    json!({ "behavior": "deny", "message": ABORTED, "toolUseID": tool_use_id }),
+                ),
+            };
+            if let Err(error) = answered {
+                self.stop(&error.to_string(), false);
+                return;
+            }
+        }
+        if self.deadline.is_none() {
+            return;
+        }
+        let until = Instant::now() + self.config.request_timeout;
+        match self.interrupt_request(reason, until) {
+            Ok(true) => {
+                // The turn ends here: what the interrupted result says is not a failure to
+                // continue from.
+                self.deadline = None;
+                self.failed = None;
+                self.continuable = false;
+            }
+            Ok(false) => self.stop(reason, true),
+            Err(error) => self.stop(&error.0, false),
         }
     }
 
@@ -741,10 +795,10 @@ impl Engine for ClaudeEngine {
         termorcharness_core::engine_env::withheld()
     }
 
-    /// Claude Code cannot be told to drop a turn and go on: its process stops, and
-    /// the session must be reopened.
+    /// A user's Stop, the per-turn tool-call limit, a spent budget: the request is
+    /// interrupted and the session kept when Claude Code confirms it (`abandon_request`).
     fn abandon_turn(&mut self, reason: &str) {
-        self.stop(reason, true);
+        self.abandon_request(reason);
     }
 
     /// A stopped turn may never send a result. Report at least what its requests announced.
@@ -994,7 +1048,7 @@ impl Engine for ClaudeEngine {
                     "tour Claude de plus de {} s : interrompu",
                     self.turn_timeout.as_secs()
                 );
-                self.stop(&reason, true);
+                self.abandon_request(&reason);
                 return Err(EngineError(reason));
             }
             // Only before the turn timeout, where it may act: past it, a turn its activity extended

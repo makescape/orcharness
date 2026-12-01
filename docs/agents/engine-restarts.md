@@ -12,7 +12,10 @@ by `termorcharness_store::redact` before the journal, which redacts them again),
 reason for a stop by termorcharness) and `cap` (termorcharness stopped it for a cap). Codex (`AppServer::exit`), Claude Code
 (`ClaudeProcess::exit`) and ACP agents (`AgentProcess::exit`) read it through `try_wait` on their child; a process whose
 output has closed has 2 s to finish, then is killed (nothing can talk to it anymore). Claude Code and an ACP agent stopped
-by termorcharness retain the cause: an exhausted budget (`abandon_turn`), the turn timeout and a stopped turn are caps; a refused session (unknown tool, violated rule) is not a cap. Claude Code that dies during its `initialize` (at first turn, it starts on demand) also
+by termorcharness retain the cause: an exhausted budget (`abandon_turn`), the turn timeout and a stopped turn are caps; a refused session (unknown tool, violated rule) is not a cap.
+Since 01/12/2026 Claude Code is stopped for an exhausted budget, the tool-call limit, the turn timeout or a stopped turn
+only when its interrupt is not confirmed within the request timeout: confirmed, its process and session stay, `exited`
+stays `None`, and the host restarts nothing (`abandon_request` in `termorcharness-engine-claude`). Claude Code that dies during its `initialize` (at first turn, it starts on demand) also
 reports it.
 
 **When.** The host (`engine_restart.rs` in `termorcharness-host`, `LiveEngine`) checks `exited` before each turn, after trust and
@@ -67,7 +70,7 @@ dies at `initialize` while `<log>.broken` exists, and `FAKE_TURN=crash` dies dur
 turns, then next turn succeeds on a restarted agent that read the summary; agent that dies on every startup, three failed
 restarts then refusal; death during a turn, error with the cause and without the stderr secret, then next turn succeeds
 without replaying the first. Engines: `FAKE_TURN=crash` in `fake_app_server.py` and `fake_claude.py` (code 3, stderr
-redacted), Claude timeout cap. `termorcharness-core`: budget, window and cap, stderr redaction, child status.
+redacted), Claude timeout interrupted with its session kept. `termorcharness-core`: budget, window and cap, stderr redaction, child status.
 
 **Not verified**: in the real app (no turn with a model), a real Codex or Claude Code killed, Windows (signal does not exist
 there: only exit code), a real SSH machine.
@@ -81,7 +84,7 @@ stall watchdog went from 6 minutes to 300 s ([below](#a-turn-timeout-that-activi
 
 | Timeout | Value, where | Measures, from | At expiry | Origin |
 | --- | --- | --- | --- | --- |
-| Turn timeout | 900 s, `TURN_TIMEOUT` (`termorcharness-host/src/engines.rs`); `--turn-timeout` in the CLI, same default | the engine's own time, from the prompt or a continuation, and again from each tool result sent back; once spent and the prompt accepted, Claude Code, Codex and ACP agents are cut only when the model of the current request also wrote nothing new for `ACTIVITY_WINDOW` (300 s, `termorcharness-core/src/engine.rs`), and at the latest at `ACTIVITY_CEILING` (4) turn timeouts | Claude Code interrupted then stopped as a cap; an ACP agent cancelled then stopped as a cap; Codex `turn/interrupt`, its thread kept. The turn fails; the host starts a stopped engine again at the next message | 900 s: no reason written here; already in the snapshot imported at the extraction (commit 9e2372e, 11/11/2026). 300 s: pi 1.7.0's idle timeout ([below](#a-turn-timeout-that-activity-extends)) |
+| Turn timeout | 900 s, `TURN_TIMEOUT` (`termorcharness-host/src/engines.rs`); `--turn-timeout` in the CLI, same default | the engine's own time, from the prompt or a continuation, and again from each tool result sent back; once spent and the prompt accepted, Claude Code, Codex and ACP agents are cut only when the model of the current request also wrote nothing new for `ACTIVITY_WINDOW` (300 s, `termorcharness-core/src/engine.rs`), and at the latest at `ACTIVITY_CEILING` (4) turn timeouts | Claude Code interrupted, its session kept once the interrupt is confirmed (stopped as a cap otherwise); an ACP agent cancelled then stopped as a cap; Codex `turn/interrupt`, its thread kept. The turn fails; the host starts a stopped engine again at the next message | 900 s: no reason written here; already in the snapshot imported at the extraction (commit 9e2372e, 11/11/2026). 300 s: pi 1.7.0's idle timeout ([below](#a-turn-timeout-that-activity-extends)) |
 | Claude stall watchdog | 300 s, `ClaudeConfig::stall_timeout` (termorcharness mode only) | silence of foreground frames (text, thinking, tool use; never a ping) while termorcharness waits for the model | the request is interrupted; once confirmed the turn continues (`requête Claude figée`, one of four continuations); unconfirmed, the turn fails | commit 94728aa (22/11/2026) brought it from 45 to 6 min after Terminal-Bench stalls of 7 to 20 min that produced almost nothing ([below](#continuing-after-a-turn-error-the-session-survives)); 300 s since 29/11/2026, pi 1.7.0's idle timeout; not a bound on genuine reasoning |
 | Engine restarts | 3 in 5 min, `MAX_RESTARTS`, `RESTART_WINDOW` (`engine_exit.rs`) | restarts of one session's engine after an exit that is not a cap | `task.engine_restart_refused`; the window opens again when the oldest restart leaves it | DEV-ESC-100, "like 3 kernel crashes in 5 minutes"; no measurement written |
 | Cell | 60 s, `HarnessConfig::exec_timeout`; `--cell-timeout` in the CLI | a cell's wall time from its dispatch, paused while a host call blocks | SIGINT: a cell that stops returns `interrupted`; one that goes on 2 s more (`interrupt_grace`) has its kernel killed, and the model reads `timed_out` | no reason written here; already in the imported snapshot (commit 9e2372e) |
