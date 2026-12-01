@@ -813,7 +813,8 @@ fn a_prepared_connection_starts_claude_code_while_its_sign_in_is_checked() {
     assert_eq!(launches(&fake), 1, "the turn runs on that process");
     assert_eq!(prompts(&fake).len(), 1);
 
-    let Some(signed_out) = Fake::new(&[]) else {
+    // Named: the first fake left `FAKE_SIGNED_IN=1` in this process's environment.
+    let Some(signed_out) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
         return;
     };
     let plain = ClaudeEngine::connect(signed_out.config.clone(), Duration::from_secs(20))
