@@ -128,6 +128,50 @@ fn the_kernel_reaches_no_network_nor_any_socket_of_the_session() {
     assert!(listener.accept().is_err(), "a connection reached the port");
 }
 
+/// A datagram Unix pair could `sendto` a socket named by a path (the journal's, a
+/// daemon's) whatever the network namespace: refused under every profile, while a
+/// connected stream pair, which reaches only its twin, stays.
+#[test]
+fn no_profile_reaches_a_unix_socket_through_a_datagram_pair() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    // A host daemon's datagram socket, even inside the writable folder.
+    let journal = account.join("journal.sock");
+    let host = std::os::unix::net::UnixDatagram::bind(&journal).unwrap();
+    host.set_nonblocking(true).unwrap();
+    let code = format!(
+        "{TRY}def dgram(kind):\n    a, b = socket.socketpair(socket.AF_UNIX, kind)\n    \
+         a.sendto(b'x', {journal:?})\n\
+         def stream():\n    a, b = socket.socketpair()\n    a.sendall(b'x')\n    assert b.recv(1) == b'x'\n\
+         print(attempt(lambda: dgram(socket.SOCK_DGRAM)), attempt(lambda: dgram(socket.SOCK_RAW)), \
+         attempt(stream))",
+        journal = journal.display().to_string(),
+    );
+    let python = python().unwrap();
+    let mut profiles = vec![
+        profile(&[&account], Services::None),
+        termorcharness_sandbox::EngineSandbox::default()
+            .profile(&python, std::slice::from_ref(&account)),
+    ];
+    if termorcharness_sandbox::loopback_status().is_ok() {
+        let mut loopback = profiles[1].clone();
+        loopback.services = Services::EngineLoopback;
+        profiles.push(loopback);
+    }
+    for profile in &profiles {
+        let answer = run_python(&code, profile, &account);
+        assert_eq!(answer, "EPERM EPERM ok", "{:?}", profile.services);
+    }
+    assert!(
+        host.recv(&mut [0u8; 8]).is_err(),
+        "a datagram reached the host"
+    );
+}
+
 #[test]
 fn an_engine_reaches_tcp_443_and_53_only_and_its_own_files() {
     if !landlock_or_skip() || python().is_none() {
