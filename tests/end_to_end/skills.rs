@@ -416,3 +416,97 @@ fn a_skill_command_reaches_the_engine_with_the_skill_md() {
     assert_eq!(started.payload["consigne"], "/skill:notes x");
     harness.close_task(task).unwrap();
 }
+
+/// Sub-agents whose engine runs one cell, whatever it is asked.
+struct Cells(String);
+
+impl termorcharness::harness::AgentSource for Cells {
+    fn connect(
+        &self,
+        _engine: &str,
+        _worktree: &Path,
+        _notes: &str,
+        _rules: Option<&str>,
+    ) -> Result<Box<dyn Engine>, String> {
+        Ok(Box::new(ScriptedEngine::from_cells(&[self.0.as_str()])))
+    }
+
+    fn home_engine(&self) -> &str {
+        "claude"
+    }
+}
+
+/// A Codex sub-agent of a Claude session reads Codex's own user skills in its sandboxed
+/// kernel and loads them, and can neither read nor load Claude's.
+#[test]
+fn a_cross_engine_sub_agent_reads_its_own_engine_s_skills_only() {
+    if python().is_none() || termorcharness::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let homes = dir.path().join("homes");
+    let mut scripts = Vec::new();
+    for (home, name) in [("claude", "cx"), ("codex", "dx")] {
+        let skill = homes.join(home).join("skills").join(name);
+        write(&skill, "SKILL.md", &skill_md(name, "Runs."));
+        write(
+            &skill,
+            "scripts/hello.py",
+            &format!("print('{name}-script')\n"),
+        );
+        let script = termorcharness_platform::canonicalize(skill.join("scripts/hello.py")).unwrap();
+        scripts.push(script.display().to_string());
+    }
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.native_user_skills = ["claude", "codex"]
+        .into_iter()
+        .map(|engine| termorcharness::harness::NativeUserSkills {
+            engine: termorcharness::harness::RulesFor::of(engine),
+            dir: homes.join(engine).join("skills"),
+        })
+        .collect();
+    let harness = Harness::open(
+        config,
+        Scripted::new(Vec::new()),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let identity = termorcharness::harness::Identity {
+        engine: Some("claude".into()),
+        ..Default::default()
+    };
+    let mut task = harness
+        .create_task_as(&repo, "cross-1", "HEAD", PermissionMode::Auto, identity)
+        .unwrap();
+    let cell = format!(
+        "for path in {scripts:?}:\n    try:\n        print(open(path).read().strip())\n    \
+         except Exception as error:\n        print('refused', type(error).__name__)\n\
+         for name in ['cx', 'dx']:\n    try:\n        termorcharness.skill(name)\n        \
+         print('loaded', name)\n    except Exception:\n        print('no skill', name)\n"
+    );
+    task.set_agents(Arc::new(Cells(cell)));
+    let delegate = json!({ "agents": [{ "engine": "codex", "title": "A", "prompt": "Lis" }] });
+    let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
+        id: "d1".into(),
+        name: "delegate".into(),
+        input: delegate,
+    }]);
+    harness.run_turn(&mut task, "Un", &mut engine).unwrap();
+    let events = harness.journal().task_events("cross-1").unwrap();
+    let output: String = events
+        .iter()
+        .filter(|e| e.kind == "agent.output")
+        .map(|e| e.payload["text"].as_str().unwrap_or("").to_owned())
+        .collect();
+    assert!(
+        output.contains("dx-script") && !output.contains("cx-script"),
+        "{output}"
+    );
+    assert!(output.contains("refused"), "{output}");
+    assert!(
+        output.contains("loaded dx") && output.contains("no skill cx"),
+        "{output}"
+    );
+    harness.close_task(task).unwrap();
+}

@@ -130,6 +130,37 @@ impl Harness {
             .collect()
     }
 
+    /// The kernel of a sub-agent or a reviewer on `engine` (a registry id; empty: the
+    /// session's, `home`), from a copy of the session's `config`: it reads the user's
+    /// skills folders of its own engine only, never another engine's.
+    pub(super) fn skills_kernel(
+        &self,
+        config: &mut termorcharness_kernel::KernelConfig,
+        home: RulesFor,
+        engine: &str,
+    ) {
+        let engine = match engine {
+            "" => home,
+            engine => RulesFor::of(engine),
+        };
+        // Every user skills folder any engine may have had, whatever the session's
+        // engine was when its kernel was set up: then only `engine`'s.
+        let any: Vec<PathBuf> = self
+            .config
+            .native_user_skills
+            .iter()
+            .map(|native| native.dir.as_path())
+            .chain(self.config.user_skills.as_deref())
+            .filter_map(|dir| termorcharness_platform::canonicalize(dir).ok())
+            .collect();
+        config.readable_roots.retain(|root| !any.contains(root));
+        config.write_denied.retain(|root| !any.contains(root));
+        for user in self.user_skills_dirs(engine) {
+            config.readable_roots.push(user.clone());
+            config.write_denied.push(user);
+        }
+    }
+
     /// The kernel's side of the skills: it reads them, and writes none of their folders.
     /// Before its first cell, which starts it.
     pub(super) fn guard_skills(&self, task: &mut Task) {

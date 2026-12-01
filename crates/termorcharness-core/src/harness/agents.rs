@@ -165,6 +165,8 @@ struct Run<'a> {
     turn: u32,
     tool_id: &'a str,
     kernel: &'a KernelConfig,
+    /// The session's engine, whose user skills folders `kernel` reads.
+    home: super::RulesFor,
     scratch: &'a Path,
     search: Option<&'a WorktreeSearch>,
     /// The parent's interruption (`agents_stop`), reset when a `delegate` call starts.
@@ -235,6 +237,7 @@ impl Harness {
             turn,
             tool_id,
             kernel: &task.kernel.config,
+            home: task.engine,
             scratch: &task.scratch,
             search: task.search.as_ref(),
             stop: &task.agents_stop,
@@ -514,7 +517,10 @@ impl Run<'_> {
             started["agent"] = profile.clone();
         }
         self.record("agent.started", started)?;
-        let mut kernel = KernelSupervisor::new(self.kernel_config(&id));
+        let mut config = self.kernel_config(&id);
+        self.harness
+            .skills_kernel(&mut config, self.home, &launch.engine);
+        let mut kernel = KernelSupervisor::new(config);
         let mut usage = None;
         let outcome = self.drive(&id, spec, launch, &mut kernel, &mut usage);
         // Stopped: its kernel is killed, not asked to finish what it runs.
