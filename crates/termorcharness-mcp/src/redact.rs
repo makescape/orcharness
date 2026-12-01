@@ -74,6 +74,22 @@ pub fn mask(text: &str, secrets: &[String]) -> String {
     text
 }
 
+/// Every string of `value` masked as [`mask`] does: a server's answer, which may
+/// echo a header or a variable, before anything reads or keeps it.
+pub fn mask_value(value: &mut serde_json::Value, secrets: &[String]) {
+    match value {
+        serde_json::Value::String(text) => {
+            let masked = mask(text, secrets);
+            if masked != *text {
+                *text = masked;
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| mask_value(v, secrets)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|v| mask_value(v, secrets)),
+        _ => {}
+    }
+}
+
 fn secret_word(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     SECRET_WORDS.iter().any(|word| lower.contains(word))

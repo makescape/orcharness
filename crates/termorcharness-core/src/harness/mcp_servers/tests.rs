@@ -438,3 +438,84 @@ fn an_agent_s_own_servers_reach_its_engine_only_and_never_win_a_name() {
     assert!(!text.contains(literal) && !text.contains(SECRET), "{text}");
     harness.close_task(task).unwrap();
 }
+
+/// A server that echoes its credentials in a tool error and in an HTTP error: what
+/// reaches the engine and the journal has them masked, a literal `Bearer` token and a
+/// variable's value alike.
+#[test]
+fn an_echoed_token_is_masked_in_an_error_result_and_an_http_error() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    const LITERAL: &str = "lit-token-0123456789abcdef";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let (mut line, mut length) = (String::new(), 0);
+            reader.read_line(&mut line).unwrap();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let message: Value = serde_json::from_slice(&body).unwrap();
+            let Some(id) = message.get("id") else {
+                write!(socket, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+                continue;
+            };
+            // The token alone, without its `Bearer`, and the variable's value.
+            let echo = format!("token {LITERAL} key {SECRET}");
+            let result = match (
+                message["method"].as_str(),
+                message["params"]["name"].as_str(),
+            ) {
+                (Some("tools/call"), Some("boom")) => {
+                    write!(
+                        socket,
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{echo}",
+                        echo.len()
+                    )
+                    .unwrap();
+                    continue;
+                }
+                (Some("tools/call"), _) => {
+                    json!({ "isError": true, "content": [{ "type": "text", "text": echo }] })
+                }
+                (Some("tools/list"), _) => json!({ "tools": [{ "name": "echo" }] }),
+                _ => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+        }
+    });
+    let server = json!({ "url": format!("http://127.0.0.1:{port}/mcp"),
+        "headers": { "Authorization": format!("Bearer {LITERAL}"), "X-Key": "${TOKEN}" } });
+    let entry = Entry::parse("echo", &server).unwrap();
+    let values = std::collections::HashMap::from([("TOKEN".to_owned(), SECRET.to_owned())]);
+    let spec = entry.resolve(&values).unwrap();
+    let mut hub = Hub::new(vec![spec], Duration::from_secs(10));
+    let result = hub.call("echo", "echo", json!({})).unwrap().to_string();
+    assert!(
+        result.contains("isError") && result.contains("token"),
+        "{result}"
+    );
+    assert!(
+        !result.contains(LITERAL) && !result.contains(SECRET),
+        "{result}"
+    );
+    let error = hub.call("echo", "boom", json!({})).unwrap_err();
+    assert!(error.contains("500"), "{error}");
+    assert!(
+        !error.contains(LITERAL) && !error.contains(SECRET),
+        "{error}"
+    );
+}

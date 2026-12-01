@@ -381,19 +381,7 @@ impl Harness {
         let mut servers: Vec<Found> = Vec::new();
         for (source, entry) in entries {
             match entry.resolve(&values) {
-                Ok(mut spec) => {
-                    // An agent's file writes its tokens as they are: each header and
-                    // variable value is a secret, masked wherever the server is named.
-                    if source == native_source(RulesFor::Claude)
-                        || source == native_source(RulesFor::Codex)
-                    {
-                        let literal = spec.headers.iter().chain(&spec.env).map(|(_, v)| v);
-                        let literal: Vec<String> =
-                            literal.filter(|v| !v.is_empty()).cloned().collect();
-                        spec.secrets.extend(literal);
-                    }
-                    servers.push(Found { source, spec })
-                }
+                Ok(spec) => servers.push(Found { source, spec }),
                 Err(reason) => skip(&entry.name, &source, reason),
             }
         }

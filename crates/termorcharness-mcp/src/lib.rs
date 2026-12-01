@@ -523,7 +523,7 @@ impl Hub {
         let mut listing = serde_json::Map::new();
         for name in names {
             let entry = match self.with_client(&name, Client::list_tools) {
-                Ok(tools) => Value::Array(tools),
+                Ok(tools) => self.masked(&name, Value::Array(tools)),
                 Err(error) if server.is_some() => return Err(error),
                 Err(error) => json!({ "error": error }),
             };
@@ -532,10 +532,19 @@ impl Hub {
         Ok(Value::Object(listing))
     }
 
-    /// The MCP `tools/call` result as the server sent it (`content`, `isError`…).
+    /// The MCP `tools/call` result as the server sent it (`content`, `isError`…), the
+    /// server's secrets masked in it: a result with `isError` may echo a header.
     pub fn call(&mut self, server: &str, tool: &str, arguments: Value) -> Result<Value, String> {
         let params = json!({ "name": tool, "arguments": arguments });
         self.with_client(server, |client| client.request("tools/call", params))
+            .map(|result| self.masked(server, result))
+    }
+
+    fn masked(&self, name: &str, mut value: Value) -> Value {
+        if let Some(spec) = self.servers.iter().find(|s| s.name == name) {
+            redact::mask_value(&mut value, &spec.secrets);
+        }
+        value
     }
 }
 

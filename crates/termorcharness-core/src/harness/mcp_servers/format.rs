@@ -195,6 +195,21 @@ impl Entry {
                     .with_headers(headers)?
             }
         };
+        // A header or a variable given to the server is a secret whatever its source,
+        // written as it is or from a variable; so is the token of a `Bearer <token>`,
+        // which a server may echo alone.
+        let given = spec.headers.iter().chain(&spec.env).map(|(_, value)| value);
+        for value in given {
+            let token = value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "));
+            for secret in std::iter::once(value.as_str()).chain(token) {
+                let secret = secret.trim();
+                if !secret.is_empty() && !secrets.iter().any(|s| s == secret) {
+                    secrets.push(secret.to_owned());
+                }
+            }
+        }
         spec.secrets = secrets;
         Ok(spec)
     }
