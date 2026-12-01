@@ -52,6 +52,11 @@ impl Engine for Runtime {
     fn supports_runtime(&self) -> bool {
         true
     }
+    /// Its sessions are journaled, as Claude Code's and an ACP agent's are: only the one
+    /// `native_session` chooses is restored.
+    fn loads_sessions(&self) -> bool {
+        true
+    }
     fn runtime_session(&self) -> Option<String> {
         self.session.clone()
     }
@@ -665,6 +670,121 @@ fn an_engine_on_another_session_than_the_indexed_one_rebuilds_the_context() {
         prompt.contains("Conversation checkpoint") && prompt.contains("Remember CEDAR"),
         "{prompt}"
     );
+    h.close_task(t).unwrap();
+}
+
+/// A task whose message held a masked value never gets its session back, under
+/// `runtime.context` either: the index still names it, but `native_session` does not, so
+/// the context is rebuilt. The same after a rebase.
+#[test]
+fn a_barred_or_rebased_task_is_rebuilt_never_restored() {
+    if python().is_none() {
+        return;
+    }
+    for (id, first, between) in [
+        (
+            "runtime-barred",
+            "Remember CEDAR, token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            None,
+        ),
+        ("runtime-rebased", "Remember CEDAR", Some("task.rebased")),
+    ] {
+        let dir = tempdir();
+        let repo = repo(dir.path());
+        let h = harness(
+            dir.path(),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(Collect::default()),
+        );
+        let mut t = h.create_task(&repo, id, "HEAD").unwrap();
+        h.configure_runtime(
+            &mut t,
+            RuntimeOptions {
+                context: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut one = Runtime::new("", &[]);
+        h.run_turn(&mut t, first, &mut one).unwrap();
+        if let Some(kind) = between {
+            h.journal()
+                .append(&t.id, None, kind, serde_json::json!({}))
+                .unwrap();
+        }
+        let mut two = Runtime::new("", &[]);
+        h.run_turn(&mut t, "Continue", &mut two).unwrap();
+        let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
+        assert!(!events.iter().any(|e| e.kind == "runtime.resumed"), "{id}");
+        assert!(
+            events.iter().any(|e| e.kind == "runtime.reconstructed"),
+            "{id}"
+        );
+        let prompt = two.calls.lock().unwrap()[0].clone();
+        assert!(prompt.contains("Conversation checkpoint"), "{id}: {prompt}");
+        h.close_task(t).unwrap();
+    }
+}
+
+/// An engine whose session opens before its first prompt (`warm`: an ACP agent's
+/// `session/new`; Claude Code's id, chosen before its process starts) has it journaled before
+/// that prompt is sent: a crash right after the send still leaves the id to resume or delete.
+#[test]
+fn the_session_is_journaled_before_the_first_prompt_is_sent() {
+    struct Opening {
+        harness: Arc<termorcharness::Harness>,
+        task: String,
+        session: Option<String>,
+        seen: Arc<Mutex<Option<bool>>>,
+        actor: ScriptedEngine,
+    }
+    impl Engine for Opening {
+        fn name(&self) -> &str {
+            "opening"
+        }
+        fn loads_sessions(&self) -> bool {
+            true
+        }
+        fn runtime_session(&self) -> Option<String> {
+            self.session.clone()
+        }
+        fn warm(&mut self) -> Result<(), EngineError> {
+            self.session = Some("W1".into());
+            Ok(())
+        }
+        fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+            let events = self.harness.journal().task_events(&self.task).unwrap();
+            let journaled = events
+                .iter()
+                .any(|e| e.kind == "engine.opening.session" && e.payload["sessionId"] == "W1");
+            *self.seen.lock().unwrap() = Some(journaled);
+            self.actor.start_turn(prompt)
+        }
+        fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+            self.actor.next(last)
+        }
+    }
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = Arc::new(harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    ));
+    let mut t = h.create_task(&repo, "session-first", "HEAD").unwrap();
+    let seen = Arc::default();
+    let mut engine = Opening {
+        harness: Arc::clone(&h),
+        task: t.id.clone(),
+        session: None,
+        seen: Arc::clone(&seen),
+        actor: ScriptedEngine::from_cells(&[] as &[&str]),
+    };
+    h.run_turn(&mut t, "Bonjour", &mut engine).unwrap();
+    assert_eq!(*seen.lock().unwrap(), Some(true));
     h.close_task(t).unwrap();
 }
 

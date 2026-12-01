@@ -164,13 +164,17 @@ impl Harness {
         });
         let mut coherent = coherent;
         if engine.supports_native_resume() && engine.runtime_session().is_none() {
+            // Only the session `native_session` chooses is ever loaded again, here as by the
+            // host: none after a restore, a rebase, a mode or engine change, nor for a task
+            // that saw a secret. Another one indexed here is rebuilt below instead.
+            let journaled = self.journal.task_events(&task.id)?;
+            let chosen = super::native_session(&journaled, engine.id());
+            if coherent.is_some_and(|state| chosen.as_ref().is_none_or(|c| c.id != state.session)) {
+                coherent = None;
+            }
             if let Some(state) = coherent {
                 // Its journaled cost is where the loaded session counts from.
-                let journaled = self.journal.task_events(&task.id)?;
-                if let Some(usd) = super::native_session(&journaled, engine.id())
-                    .filter(|found| found.id == state.session)
-                    .and_then(|found| found.cost)
-                {
+                if let Some(usd) = chosen.and_then(|found| found.cost) {
                     engine.set_session_cost(usd);
                 }
                 match engine.restore_session(&state.session) {
