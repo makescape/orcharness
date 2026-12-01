@@ -243,9 +243,11 @@ impl Rules {
                 }
             }
             let has = |wanted: &str| found.iter().any(|(name, _, _)| *name == wanted);
+            // Claude Code reads no AGENTS.md beside a CLAUDE.md or a CLAUDE.local.md
+            // (its default `claude-md-or-agents-md`).
             let (agents, claude, codex) = (
                 has("AGENTS.md"),
-                has("CLAUDE.md"),
+                has("CLAUDE.md") || has("CLAUDE.local.md"),
                 has("AGENTS.override.md"),
             );
             for (name, path, data) in found {
@@ -551,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn an_override_wins_for_codex_and_claude_local_md_adds_for_claude() {
+    fn an_override_wins_for_codex_and_claude_local_md_replaces_agents_md_for_claude() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write(root, "AGENTS.md", "Agents rule.");
@@ -569,8 +571,8 @@ mod tests {
         assert!(codex.contains("Override rule.") && codex.contains("App override."));
         assert!(!codex.contains("Agents rule.") && !codex.contains("Local rule."));
         assert!(!codex.contains("App Claude rule."));
-        // Claude Code: AGENTS.md alone at the root, then CLAUDE.local.md after it.
-        assert!(claude.find("Agents rule.").unwrap() < claude.find("Local rule.").unwrap());
+        // Claude Code reads no AGENTS.md beside a CLAUDE.local.md, as natively.
+        assert!(claude.contains("Local rule.") && !claude.contains("Agents rule."));
         assert!(claude.contains("App Claude rule.") && !claude.contains("override"));
         assert!(other.contains("Agents rule.") && other.contains("App Claude rule."));
         assert!(!other.contains("Override") && !other.contains("Local rule."));
@@ -581,10 +583,7 @@ mod tests {
             .iter()
             .map(|f| f["for"].as_str().unwrap_or("all"))
             .collect();
-        assert_eq!(
-            audience,
-            ["not_codex", "codex", "claude", "codex", "not_codex"]
-        );
+        assert_eq!(audience, ["other", "codex", "claude", "codex", "not_codex"]);
     }
 
     #[test]
