@@ -1003,8 +1003,9 @@ fn an_interrupt_to_the_launchers_group_leaves_the_egress_helper_running() {
     server.join().unwrap();
 }
 
-/// A launch whose setup fails after the egress helper started (a protected path
-/// that cannot be bound) still reaps it: nothing is left for its parent's reaper.
+/// A launch whose setup fails after its egress helpers started (a protected path
+/// that cannot be bound) still reaps both, the CONNECT lane's and the forwarded
+/// ports' (one port forwarded): nothing is left for its parent's reaper.
 #[test]
 fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
     if !landlock_or_skip() || python().is_none() {
@@ -1021,6 +1022,8 @@ fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
     let mut engine = termorcharness_sandbox::EngineSandbox::default()
         .profile(&python, std::slice::from_ref(&account));
     engine.services = Services::EngineLoopback;
+    // Both lanes, so both helpers are forked before the failing mount.
+    engine.loopback_ports = vec![9];
     let launch = sandboxed(&python, &["-I", "-c", "pass"], &engine, &account);
     let mut args: Vec<String> = launch
         .get_args()
