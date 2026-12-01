@@ -7,20 +7,31 @@
 //! form (hex, base64, escaped, other case) is refused. Every other destination is
 //! refused, except `--allow-host` hosts, reachable without any secret (CONNECT
 //! tunnels included). Clients must present the per-run proxy credential.
-//! Each decision is reported on `events` for the journal; request paths are
-//! never logged.
+//! Each decision is reported on `events` for the journal before the request
+//! leaves; request paths are never logged. Once the caller takes the sender
+//! out of `events` (end of run), nothing more is forwarded.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_HEAD: usize = 64 << 10;
 const MAX_BODY: u64 = 256 << 20;
+/// Bodies held in memory by all connections together.
+const MAX_BUFFERED: u64 = 512 << 20;
+/// Connections handled at once (each takes a thread, tunnels two).
+const MAX_CONNS: usize = 64;
+/// Shortest secret value accepted: under it, the encoded forms checked in
+/// replies would match ordinary text.
+pub const MIN_SECRET_LEN: usize = 8;
+/// Journal channel, emptied (`take`) when the run ends.
+pub type Events = Arc<Mutex<Option<Sender<Value>>>>;
 /// Longest wait for each read of a request head or body from the sandbox.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// User name of the proxy credential (`http://lh:<credential>@127.0.0.1:<port>`).
@@ -113,7 +124,7 @@ pub fn agent(loopback: bool) -> ureq::Agent {
 /// Listen on `socket` until the process exits. Returns the random credential
 /// clients must send: the relay port on the host (`--sandbox none`) is open
 /// to every local user.
-pub fn start(socket: &Path, policy: Arc<Policy>, events: Sender<Value>) -> std::io::Result<String> {
+pub fn start(socket: &Path, policy: Arc<Policy>, events: Events) -> std::io::Result<String> {
     let mut random = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
     let credential: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -122,15 +133,63 @@ pub fn start(socket: &Path, policy: Arc<Policy>, events: Sender<Value>) -> std::
         base64(format!("{USER}:{credential}").as_bytes())
     );
     let listener = UnixListener::bind(socket)?;
-    let agents = [agent(false), agent(true)];
+    let shared = Arc::new(Shared {
+        policy,
+        agents: [agent(false), agent(true)],
+        events,
+        auth,
+        buffered: AtomicU64::new(0),
+        active: AtomicUsize::new(0),
+    });
     std::thread::spawn(move || {
-        for conn in listener.incoming().flatten() {
-            let (policy, agents, events) = (Arc::clone(&policy), agents.clone(), events.clone());
-            let auth = auth.clone();
-            std::thread::spawn(move || handle(conn, &policy, &agents, &events, &auth));
+        for mut conn in listener.incoming().flatten() {
+            if shared.active.fetch_add(1, SeqCst) >= MAX_CONNS {
+                shared.active.fetch_sub(1, SeqCst);
+                reply(
+                    &mut conn,
+                    "503 Service Unavailable",
+                    "too many open connections",
+                );
+                continue;
+            }
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                handle(conn, &shared);
+                shared.active.fetch_sub(1, SeqCst);
+            });
         }
     });
     Ok(credential)
+}
+
+struct Shared {
+    policy: Arc<Policy>,
+    agents: [ureq::Agent; 2],
+    events: Events,
+    auth: String,
+    /// Body bytes held by all connections, at most `MAX_BUFFERED`.
+    buffered: AtomicU64,
+    active: AtomicUsize,
+}
+
+/// One connection's share of `Shared::buffered`, given back on drop.
+struct Held<'a>(&'a AtomicU64, u64);
+
+impl Held<'_> {
+    fn take(&mut self, n: u64) -> bool {
+        if self.0.fetch_add(n, SeqCst) + n > MAX_BUFFERED {
+            self.0.fetch_sub(n, SeqCst);
+            return false;
+        }
+        self.1 += n;
+        true
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, SeqCst);
+    }
 }
 
 /// Copy bytes both ways until each side closes.
@@ -240,9 +299,9 @@ fn replace_bytes(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 /// back: other letter case, reversed, hex, base64 (each alignment, standard
 /// and URL alphabets), percent and JSON escapes (`\/`, `\u` for `<>&` as Go
 /// does, or for non-ASCII as Python does). Matched
-/// without regard to case. Shorter than 8 bytes, a form would match ordinary
-/// text: not checked. A partial copy (a few characters of the value) is not
-/// detected.
+/// without regard to case. Values are at least `MIN_SECRET_LEN` bytes, so
+/// every form is long enough not to match ordinary text. A partial copy (a
+/// few characters of the value) or any other transformation is not detected.
 fn encoded_forms(value: &[u8]) -> Vec<Vec<u8>> {
     let mut forms = vec![
         value.to_vec(),
@@ -290,7 +349,7 @@ fn encoded_forms(value: &[u8]) -> Vec<Vec<u8>> {
         forms.push(text.into_bytes());
     }
     forms.push(value.iter().rev().copied().collect());
-    forms.retain(|f| f.len() >= 8);
+    forms.retain(|f| f.len() >= MIN_SECRET_LEN);
     forms
 }
 
@@ -299,13 +358,8 @@ fn contains_ci(data: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn handle(
-    mut client: UnixStream,
-    policy: &Policy,
-    agents: &[ureq::Agent; 2],
-    events: &Sender<Value>,
-    auth: &str,
-) {
+fn handle(mut client: UnixStream, shared: &Shared) {
+    let (policy, auth) = (&*shared.policy, shared.auth.as_str());
     let Ok(read_half) = client.try_clone() else {
         return;
     };
@@ -341,16 +395,30 @@ fn handle(
     // Requests to a remote secret host go out over HTTPS: log that port.
     let tls = !connect && policy.secret_host(&host) && !is_loopback(&host);
     let port = port.unwrap_or(if connect || tls { 443 } else { 80 });
-    let decide = |client: &mut UnixStream, allowed: bool, reason: &str, secrets: &[&str]| {
-        let _ = events.send(json!({
+    // Sent under the lock: either the event is in the channel before the
+    // run's last drain, or the run is over and the request goes nowhere.
+    let log = |decision: &str, reason: &str, secrets: &[&str]| {
+        let events = shared.events.lock().unwrap();
+        let Some(tx) = events.as_ref() else {
+            return false;
+        };
+        let _ = tx.send(json!({
             "role": "proxy",
             "method": req.method,
             "host": host,
             "port": port,
-            "decision": if allowed { "allowed" } else { "denied" },
+            "decision": decision,
             "reason": reason,
             "secrets": secrets,
         }));
+        true
+    };
+    // Logged before anything leaves; `false` when nothing may be forwarded.
+    let decide = |client: &mut UnixStream, allowed: bool, reason: &str, secrets: &[&str]| {
+        if !log(if allowed { "allowed" } else { "denied" }, reason, secrets) {
+            reply(client, "503 Service Unavailable", "the run is over");
+            return false;
+        }
         if !allowed {
             reply(client, "403 Forbidden", reason);
         }
@@ -367,7 +435,9 @@ fn handle(
             decide(&mut client, false, reason, &[]);
             return;
         }
-        decide(&mut client, true, "allow-host tunnel", &[]);
+        if !decide(&mut client, true, "allow-host tunnel", &[]) {
+            return;
+        }
         let _ = client.set_read_timeout(None);
         match TcpStream::connect((host.as_str(), port)) {
             Ok(upstream) => {
@@ -389,14 +459,8 @@ fn handle(
     let len: u64 = header("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let mut body = Vec::new();
     if len > MAX_BODY {
         return reply(&mut client, "413 Content Too Large", "request body");
-    }
-    // A body cut short (client closed or stalled) is never forwarded.
-    let read = (&mut reader).take(len).read_to_end(&mut body);
-    if read.is_err() || body.len() as u64 != len {
-        return reply(&mut client, "400 Bad Request", "incomplete request body");
     }
 
     // Tokens count in credential headers only; elsewhere they travel unchanged.
@@ -427,6 +491,24 @@ fn handle(
         return;
     }
 
+    let mut held = Held(&shared.buffered, 0);
+    if !held.take(len) {
+        let msg = "proxy memory budget used by other requests, retry later";
+        return reply(&mut client, "503 Service Unavailable", msg);
+    }
+    // The headers passed: a client waiting for this sends its body now.
+    if header("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+        && client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
+    {
+        return;
+    }
+    // A body cut short (client closed or stalled) is never forwarded.
+    let mut body = Vec::new();
+    let read = (&mut reader).take(len).read_to_end(&mut body);
+    if read.is_err() || body.len() as u64 != len {
+        return reply(&mut client, "400 Bad Request", "incomplete request body");
+    }
+
     // Swap tokens for real values only now, and send them over TLS.
     let swap = |text: &[u8]| {
         used.iter().fold(text.to_vec(), |acc, s| {
@@ -451,6 +533,7 @@ fn handle(
             "upgrade",
             "content-length",
             "accept-encoding",
+            "expect",
         ];
         if hop.iter().any(|h| k.eq_ignore_ascii_case(h)) {
             continue;
@@ -462,16 +545,22 @@ fn handle(
         };
         builder = builder.header(k.as_str(), v);
     }
-    let sent = builder.body(body).map_err(|e| e.to_string()).and_then(|r| {
-        let agent = &agents[usize::from(is_loopback(&host))];
-        agent.run(r).map_err(|e| e.to_string())
-    });
-    let mut resp = match sent {
+    let request = match builder.body(body) {
+        Ok(r) => r,
+        Err(e) => return reply(&mut client, "400 Bad Request", &e.to_string()),
+    };
+    if !decide(&mut client, true, "forwarded", &names) {
+        return;
+    }
+    // What happens to the reply is logged apart; its errors may name the path.
+    let refuse = |client: &mut UnixStream, outcome: &str, logged: &str, shown: &str| {
+        log(outcome, logged, &names);
+        reply(client, "502 Bad Gateway", shown);
+    };
+    let agent = &shared.agents[usize::from(is_loopback(&host))];
+    let mut resp = match agent.run(request) {
         Ok(resp) => resp,
-        Err(e) => {
-            decide(&mut client, true, "forwarded", &names);
-            return reply(&mut client, "502 Bad Gateway", &e);
-        }
+        Err(e) => return refuse(&mut client, "failed", "upstream error", &e.to_string()),
     };
 
     // Never hand a real value back to the sandbox.
@@ -487,21 +576,29 @@ fn handle(
         .get("content-encoding")
         .is_some_and(|v| v != "identity")
     {
-        decide(&mut client, true, "forwarded", &names);
-        return reply(
-            &mut client,
-            "502 Bad Gateway",
-            "unsupported content-encoding",
-        );
+        let reason = "reply withheld: unsupported content-encoding";
+        return refuse(&mut client, "withheld", reason, reason);
     }
-    let data = match resp.body_mut().with_config().limit(MAX_BODY).read_to_vec() {
-        Ok(data) => unswap(&data),
-        Err(e) => {
-            decide(&mut client, true, "forwarded", &names);
-            return reply(&mut client, "502 Bad Gateway", &e.to_string());
+    // Read in chunks, each counted against the budget shared by all connections.
+    let mut data = Vec::new();
+    let mut body = resp.body_mut().with_config().limit(MAX_BODY).reader();
+    let mut chunk = vec![0u8; 64 << 10];
+    let read = loop {
+        match body.read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(n) if held.take(n as u64) => data.extend_from_slice(&chunk[..n]),
+            Ok(_) => break Err("reply larger than the proxy memory budget left".to_string()),
+            Err(e) => break Err(e.to_string()),
         }
     };
+    drop(body);
+    if let Err(e) = read {
+        return refuse(&mut client, "failed", "reply unreadable", &e);
+    }
+    let data = unswap(&data);
     let status = resp.status();
+    // HEAD and 304 announce the length of a body they do not carry: keep it.
+    let bodiless = req.method.eq_ignore_ascii_case("HEAD") || status.as_u16() == 304;
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
         status.as_u16(),
@@ -509,21 +606,22 @@ fn handle(
     )
     .into_bytes();
     for (k, v) in resp.headers() {
-        let skip = ["content-length", "transfer-encoding", "connection"];
-        if skip.contains(&k.as_str()) {
+        let skip = ["transfer-encoding", "connection"].contains(&k.as_str())
+            || (k.as_str() == "content-length" && !bodiless);
+        if skip {
             continue;
         }
         head.extend_from_slice(format!("{k}: ").as_bytes());
         head.extend_from_slice(&unswap(v.as_bytes()));
         head.extend_from_slice(b"\r\n");
     }
-    head.extend_from_slice(
-        format!(
-            "Content-Length: {}\r\nConnection: close\r\n\r\n",
-            data.len()
-        )
-        .as_bytes(),
-    );
+    // 1xx and 204 never carry a length.
+    let relayed = !bodiless && !status.is_informational() && status.as_u16() != 204;
+    if relayed {
+        head.extend_from_slice(format!("Content-Length: {}\r\n", data.len()).as_bytes());
+    }
+    head.extend_from_slice(b"Connection: close\r\n\r\n");
+    let data = if relayed { data } else { Vec::new() };
     // A value the upstream sent back transformed would escape `unswap`.
     let leaked = policy.secrets.iter().any(|s| {
         encoded_forms(s.value.as_bytes())
@@ -531,12 +629,9 @@ fn handle(
             .any(|f| contains_ci(&head, f) || contains_ci(&data, f))
     });
     if leaked {
-        // The request did reach upstream: log it as such, withhold the reply.
-        let reason = "forwarded, reply withheld: it holds a secret value in another form";
-        decide(&mut client, true, reason, &names);
-        return reply(&mut client, "502 Bad Gateway", reason);
+        let reason = "reply withheld: it holds a secret value in another form";
+        return refuse(&mut client, "withheld", reason, reason);
     }
-    decide(&mut client, true, "forwarded", &names);
     let _ = client
         .write_all(&head)
         .and_then(|_| client.write_all(&data));
@@ -546,6 +641,7 @@ fn handle(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::path::PathBuf;
     use std::sync::mpsc;
 
     #[test]
@@ -566,26 +662,45 @@ mod tests {
         assert!(forms.iter().any(|f| f == python));
     }
 
-    /// Upstream that reports "<target> <authorization>" and echoes the header.
-    fn upstream() -> (u16, mpsc::Receiver<String>) {
+    /// Upstream that reports "<target> <authorization>|<user-agent>", then
+    /// "|<method> <body>" when a body came, and echoes the header. `/hold`
+    /// answers once released; HEAD and `/204` answer without a body.
+    fn upstream() -> (u16, mpsc::Receiver<String>, mpsc::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let req = read_head(&mut BufReader::new(stream.try_clone().unwrap())).unwrap();
-                let auth = req
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                    .map_or(String::new(), |(_, v)| v.clone());
-                let ua = req
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-                    .map_or(String::new(), |(_, v)| v.clone());
-                tx.send(format!("{} {auth}|{ua}", req.target)).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let req = read_head(&mut reader).unwrap();
+                let get = |name: &str| {
+                    req.headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map_or(String::new(), |(_, v)| v.clone())
+                };
+                let (auth, ua) = (get("authorization"), get("user-agent"));
+                let mut body = String::new();
+                let len = get("content-length").parse().unwrap_or(0);
+                (&mut reader).take(len).read_to_string(&mut body).unwrap();
+                if !body.is_empty() {
+                    body = format!("|{} {body}", req.method);
+                }
+                tx.send(format!("{} {auth}|{ua}{body}", req.target))
+                    .unwrap();
+                if req.target == "/hold" {
+                    hold.recv().unwrap();
+                }
+                if req.method == "HEAD" {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\n\r\n").unwrap();
+                    continue;
+                }
+                if req.target == "/204" {
+                    write!(stream, "HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+                    continue;
+                }
                 // Echo the credential back as sent, or transformed.
                 let echoed = match req.target.as_str() {
                     "/b64" => base64(auth.as_bytes()),
@@ -612,7 +727,20 @@ mod tests {
                 .unwrap();
             }
         });
-        (port, rx)
+        (port, rx, release)
+    }
+
+    /// Proxy on a fresh socket: (socket, credential header, events, sender slot).
+    fn start_proxy(name: &str, policy: Policy) -> (PathBuf, String, mpsc::Receiver<Value>, Events) {
+        let dir = std::env::temp_dir().join(format!("lh-proxy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("p.sock");
+        let (tx, rx) = mpsc::channel();
+        let events: Events = Arc::new(Mutex::new(Some(tx)));
+        let credential = start(&socket, Arc::new(policy), Arc::clone(&events)).unwrap();
+        let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
+        (socket, auth, rx, events)
     }
 
     /// Send `head` (request line and headers, no blank line) with `auth`.
@@ -626,10 +754,6 @@ mod tests {
 
     #[test]
     fn swaps_token_only_on_declared_host_and_denies_the_rest() {
-        let dir = std::env::temp_dir().join(format!("lh-proxy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("p.sock");
         let value = "real/value&for-unit-test";
         let policy = Policy {
             secrets: vec![
@@ -646,10 +770,8 @@ mod tests {
             ],
             allow_hosts: vec!["localhost".into()],
         };
-        let (tx, events) = mpsc::channel();
-        let credential = start(&socket, Arc::new(policy), tx).unwrap();
-        let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
-        let (port, seen) = upstream();
+        let (socket, auth, events, _slot) = start_proxy("swap", policy);
+        let (port, seen, _) = upstream();
 
         let head = format!(
             "GET http://127.0.0.1:{port}/x HTTP/1.1\r\nAuthorization: Bearer LEAN_SECRET_TOK\r\nUser-Agent: LEAN_SECRET_TOK"
@@ -680,7 +802,8 @@ mod tests {
         let head = format!("GET http://127.0.0.1:{port}/br HTTP/1.1");
         assert!(send(&socket, &head, &auth).starts_with("HTTP/1.1 502"));
         seen.recv().unwrap();
-        events.recv().unwrap();
+        assert_eq!(events.recv().unwrap()["decision"], "allowed");
+        assert_eq!(events.recv().unwrap()["decision"], "withheld");
         // A value echoed back in another form is refused, never relayed.
         for path in ["/b64", "/hex", "/upper", "/json", "/rev", "/go"] {
             let head = format!(
@@ -693,9 +816,11 @@ mod tests {
             );
             assert!(!out.contains(value) && !out.contains("for-unit"), "{out}");
             assert!(seen.recv().unwrap().starts_with(path));
+            // Logged as sent, then the withheld reply apart.
+            assert_eq!(events.recv().unwrap()["decision"], "allowed");
             let ev = events.recv().unwrap();
-            assert_eq!(ev["decision"], "allowed");
-            assert!(ev["reason"].as_str().unwrap().contains("withheld"));
+            assert_eq!(ev["decision"], "withheld");
+            assert!(ev["reason"].as_str().unwrap().contains("another form"));
         }
         // A body shorter than its Content-Length never reaches upstream.
         let mut s = UnixStream::connect(&socket).unwrap();
@@ -735,6 +860,125 @@ mod tests {
             seen.try_recv().is_err(),
             "a denied request reached upstream"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn relays_valid_exchanges_and_logs_before_sending() {
+        let policy = Policy {
+            secrets: Vec::new(),
+            allow_hosts: vec!["127.0.0.1".into()],
+        };
+        let (socket, auth, events, slot) = start_proxy("exchanges", policy);
+        let (port, seen, release) = upstream();
+        let allowed = || assert_eq!(events.recv().unwrap()["decision"], "allowed");
+
+        // A body on GET (a search API) reaches upstream whole.
+        let mut s = UnixStream::connect(&socket).unwrap();
+        let head = format!("GET http://127.0.0.1:{port}/search HTTP/1.1\r\nContent-Length: 7");
+        write!(
+            s,
+            "{head}\r\nProxy-Authorization: {auth}\r\n\r\n{{\"q\":1}}"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert!(seen.recv().unwrap().ends_with("|GET {\"q\":1}"));
+        allowed();
+
+        // Expect: 100-continue gets its interim reply before the body is sent.
+        let mut s = UnixStream::connect(&socket).unwrap();
+        let head = format!(
+            "POST http://127.0.0.1:{port}/up HTTP/1.1\r\nContent-Length: 5\r\nExpect: 100-continue"
+        );
+        write!(s, "{head}\r\nProxy-Authorization: {auth}\r\n\r\n").unwrap();
+        let mut interim = [0u8; 25];
+        s.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        s.write_all(b"hello").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert!(seen.recv().unwrap().ends_with("|POST hello"));
+        allowed();
+
+        // HEAD keeps the announced length; 204 gets none.
+        let head = format!("HEAD http://127.0.0.1:{port}/f HTTP/1.1");
+        let out = send(&socket, &head, &auth);
+        assert!(
+            out.to_ascii_lowercase()
+                .contains("content-length: 1234\r\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("\r\n\r\n"), "{out}");
+        seen.recv().unwrap();
+        allowed();
+        let out = send(
+            &socket,
+            &format!("GET http://127.0.0.1:{port}/204 HTTP/1.1"),
+            &auth,
+        );
+        assert!(out.starts_with("HTTP/1.1 204"), "{out}");
+        assert!(
+            !out.to_ascii_lowercase().contains("content-length"),
+            "{out}"
+        );
+        seen.recv().unwrap();
+        allowed();
+
+        // Logged while upstream still holds its reply.
+        let (sock, a) = (socket.clone(), auth.clone());
+        let head = format!("GET http://127.0.0.1:{port}/hold HTTP/1.1");
+        let client = std::thread::spawn(move || send(&sock, &head, &a));
+        let ev = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(ev["decision"], "allowed");
+        assert!(seen.recv().unwrap().starts_with("/hold |"));
+        release.send(()).unwrap();
+        assert!(client.join().unwrap().starts_with("HTTP/1.1 200"));
+
+        // Run over (journal closed): nothing leaves any more.
+        slot.lock().unwrap().take();
+        let out = send(
+            &socket,
+            &format!("GET http://127.0.0.1:{port}/late HTTP/1.1"),
+            &auth,
+        );
+        assert!(out.starts_with("HTTP/1.1 503"), "{out}");
+        assert!(seen.try_recv().is_err(), "a request left after the run");
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn bounds_connections_and_buffered_bytes() {
+        let total = AtomicU64::new(0);
+        let mut a = Held(&total, 0);
+        assert!(a.take(MAX_BUFFERED - 1));
+        let mut b = Held(&total, 0);
+        assert!(!b.take(2) && b.take(1));
+        drop((a, b));
+        assert_eq!(total.load(SeqCst), 0);
+
+        let (socket, auth, _events, _slot) = start_proxy("limits", Policy::default());
+        let idle: Vec<UnixStream> = (0..MAX_CONNS)
+            .map(|_| UnixStream::connect(&socket).unwrap())
+            .collect();
+        // Refused at once, before any byte is read: the client sends nothing.
+        let mut out = String::new();
+        let mut s = UnixStream::connect(&socket).unwrap();
+        s.read_to_string(&mut out).unwrap();
+        let probe = "GET http://denied.example/ HTTP/1.1";
+        assert!(
+            out.starts_with("HTTP/1.1 503") && out.contains("too many"),
+            "{out}"
+        );
+        // Slots come back once their connections close.
+        drop(idle);
+        let freed = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            send(&socket, probe, &auth).starts_with("HTTP/1.1 403")
+        });
+        assert!(freed, "connection slots never released");
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
     }
 }

@@ -555,6 +555,23 @@ fn sandbox_writes_only_the_workdir() {
 }
 
 #[test]
+fn secret_too_short_to_scan_for_is_refused() {
+    let dir = workdir("shortsecret");
+    let (url, cap) = mock(vec![end_turn()]);
+    let (out, _) = run_env(
+        &url,
+        &dir,
+        &["--secret", "LH_SHORT=a.b"],
+        &[("LH_SHORT", "s3cr3t")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("LH_SHORT is shorter than 8 bytes") && !stderr.contains("s3cr3t"));
+    assert!(cap.lock().unwrap().bodies.is_empty());
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn secrets_larger_than_a_pipe_buffer_do_not_block_start() {
     let dir = workdir("bigsecret");
     let (url, cap) = mock(vec![end_turn()]);
@@ -657,5 +674,47 @@ fn stuck_sandbox_is_killed_and_replaced() {
         result(1, 2)
     );
     assert!(result(2, 4).starts_with("again"), "{}", result(2, 4));
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn host_sockets_in_the_workdir_are_hidden_even_when_bound_later() {
+    use std::os::unix::net::UnixListener;
+    let dir = workdir("wsock");
+    let _early = UnixListener::bind(dir.join("early.sock")).unwrap();
+    // A host service binding in the workdir once the session runs.
+    let w = dir.clone();
+    let binder = std::thread::spawn(move || {
+        while !w.join("ready").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        UnixListener::bind(w.join("late.sock")).unwrap()
+    });
+    let probe = |out: &str| {
+        format!(
+            "for f in early late mine; do [ -S $f.sock ] && echo $f=open || echo $f=hidden; done > {out}; \
+             kill -0 $(cat py.pid) 2>/dev/null && echo alive >> {out}"
+        )
+    };
+    // The sandbox's own socket stays usable and does not restart the session.
+    let own = "python3 -c 'import socket,time; s=socket.socket(socket.AF_UNIX); \
+               s.bind(\"mine.sock\"); time.sleep(60)' >/dev/null 2>&1 & echo $! > py.pid; sleep 1";
+    let (url, _cap) = mock(vec![
+        tool_use("tu_1", own),
+        tool_use("tu_2", &format!("{}; touch ready; sleep 1", probe("r2"))),
+        tool_use("tu_3", &probe("r3")),
+        end_turn(),
+    ]);
+    let (out, _) = run(&url, &dir, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _late = binder.join().unwrap();
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    assert_eq!(read("r2"), "early=hidden\nlate=hidden\nmine=open\nalive\n");
+    // The late socket restarted the session (the background process is gone).
+    assert_eq!(read("r3"), "early=hidden\nlate=hidden\nmine=open\n");
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }

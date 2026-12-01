@@ -8,9 +8,15 @@
 //! bound in at `/run/lh/proxy.sock`. `None`: bash runs on the host, with the
 //! same relay and tokens (for a harness already inside a task container), but
 //! no isolation: bash can read the environment of any process of this user.
-//! Host Unix sockets found under the read-only mounts when the sandbox is
-//! created are covered with `/dev/null`: bash cannot reach a host service by
-//! its socket path. A socket created there later is not covered.
+//! Host Unix sockets are covered with `/dev/null`, so bash cannot reach a host
+//! service by its path: every socket under the mounts (workdir included) when
+//! the sandbox is created, then those bound later in the host network
+//! namespace under the workdir or skills dir (`/proc/self/net/unix`, absolute
+//! paths only). Before each command, such a socket not yet covered restarts
+//! the session, which covers it; its background processes are lost. A socket
+//! the sandbox binds lives in its own namespace and stays usable. A host
+//! socket bound later in another namespace (a container), or under a system
+//! directory, is not covered.
 
 use crate::{bash, proxy};
 use serde_json::{Value, json};
@@ -56,6 +62,8 @@ pub struct Sandbox {
 
 struct Session {
     child: Arc<Mutex<Child>>,
+    /// Host sockets covered in this session.
+    masked: Vec<PathBuf>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
@@ -101,6 +109,19 @@ fn find_sockets(dir: &Path, out: &mut Vec<PathBuf>) {
             _ => {}
         }
     }
+}
+
+/// Absolute paths of the Unix sockets bound in this process's network
+/// namespace. Sockets bound in the sandbox, in its own namespace, are absent.
+fn host_bound_sockets() -> Vec<PathBuf> {
+    let table = std::fs::read_to_string("/proc/self/net/unix").unwrap_or_default();
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(7))
+        .filter(|p| p.starts_with('/'))
+        .map(PathBuf::from)
+        .collect()
 }
 
 fn still_socket(path: &Path) -> bool {
@@ -167,6 +188,9 @@ impl Sandbox {
             if !skills_dir.starts_with(workdir) {
                 find_sockets(skills_dir, &mut sockets);
             }
+            // No session ran yet: a socket in the workdir is the host's, or a
+            // leftover of an earlier run (then covered too, so not rebindable).
+            find_sockets(workdir, &mut sockets);
         }
         Ok(Sandbox {
             backend,
@@ -179,6 +203,13 @@ impl Sandbox {
             sockets,
             session: None,
         })
+    }
+
+    /// Host-namespace sockets under the workdir or the skills dir.
+    fn host_bound_inside(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        host_bound_sockets()
+            .into_iter()
+            .filter(|p| p.starts_with(&self.workdir) || p.starts_with(&self.skills_dir))
     }
 
     fn spawn(&self) -> std::io::Result<Session> {
@@ -214,8 +245,16 @@ impl Sandbox {
         if !s.starts_with(w) {
             cmd.arg("--ro-bind-try").args([s, s]);
         }
+        // Plus host sockets bound there since; a socket a previous session
+        // bound stays usable (it is not in the host namespace).
+        let mut masked = self.sockets.clone();
+        masked.extend(
+            self.host_bound_inside()
+                .filter(|p| !self.sockets.contains(p)),
+        );
         // A socket gone or replaced since the scan would make bwrap fail: skip it.
-        for socket in self.sockets.iter().filter(|p| still_socket(p)) {
+        masked.retain(|p| still_socket(p));
+        for socket in &masked {
             cmd.args(["--ro-bind", "/dev/null"]).arg(socket);
         }
         cmd.arg("--ro-bind").arg(&exe).arg(&inner_exe);
@@ -241,6 +280,7 @@ impl Sandbox {
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         Ok(Session {
             child: Arc::new(Mutex::new(child)),
+            masked,
             stdin,
             stdout,
         })
@@ -250,11 +290,16 @@ impl Sandbox {
         if self.backend == Backend::None {
             return bash::run(command, &self.workdir, timeout, &self.env);
         }
-        // A command may have killed init: start a fresh session.
+        // A command may have killed init, or a host service bound a socket
+        // the session does not cover: start a fresh session.
+        let exposed = |s: &Session| {
+            self.host_bound_inside()
+                .any(|p| !s.masked.contains(&p) && still_socket(&p))
+        };
         if self
             .session
-            .as_mut()
-            .is_none_or(|s| !matches!(s.child.lock().unwrap().try_wait(), Ok(None)))
+            .as_ref()
+            .is_none_or(|s| !matches!(s.child.lock().unwrap().try_wait(), Ok(None)) || exposed(s))
         {
             self.session = Some(self.spawn()?);
         }

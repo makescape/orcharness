@@ -36,8 +36,12 @@ Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`
 - Sandbox (PRD 02, `--sandbox bwrap`, défaut) : une session bubblewrap par exécution, avec de nouveaux
   namespaces user, mount, pid, net, ipc et uts. La racine est un tmpfs vide : seuls `/usr /bin /sbin /lib*
   /etc /opt` viennent de l'hôte, en lecture seule (pas de `/home`, `/srv`, `/var` ni `/mnt`). Les sockets Unix de
-  l'hôte trouvés sous ces montages (et sous le dossier des skills) à la création du sandbox sont recouverts par
-  `/dev/null` ; un socket créé ensuite n'est pas masqué ;
+  l'hôte trouvés sous ces montages, sous le workdir et sous le dossier des skills à la création du sandbox sont
+  recouverts par `/dev/null`. Avant chaque commande, un socket lié ensuite par l'hôte (son namespace réseau, lu
+  dans `/proc/self/net/unix`) sous le workdir ou les skills relance la session, qui le recouvre (les processus en
+  arrière-plan sont perdus) ; un socket créé par le sandbox reste utilisable. Non couvert : un socket lié ensuite
+  sous un dossier système, depuis un autre namespace réseau (un conteneur), par un chemin relatif, contenant une
+  espace ou passant par un lien symbolique ; et entre son apparition et la commande suivante, il reste joignable ;
   `/tmp` et `$HOME` sont des tmpfs vides (`TMPDIR=/tmp`) ; seul le workdir est monté en écriture (et le dossier
   des skills en lecture, s'il est ailleurs). Un workdir égal à `$HOME` est refusé en mode bwrap. **Limite** : un
   outil installé hors de ces dossiers (`~/.cargo/bin`, `/snap/bin`, `/nix/store`) est introuvable dans le sandbox ;
@@ -59,8 +63,13 @@ Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`
   adresse de boucle locale), puis remet le jeton à la place de la valeur dans la réponse ; une réponse compressée
   autrement qu'en gzip est refusée (502), de même qu'une réponse qui contient une valeur sous une autre forme
   (casse, inversée, hex, base64, échappements URL ou JSON : `\/`, `\u` pour `<>&` ou pour le non-ASCII) : la requête est partie, le journal la note `allowed`
-  avec le motif `reply withheld`, mais le sandbox ne reçoit qu'un 502. Une copie partielle de la valeur (quelques
-  caractères) n'est pas détectée. Un corps plus court que son `Content-Length` est refusé (400) sans être transmis.
+  puis `withheld`, et le sandbox ne reçoit qu'un 502. Une valeur de secret doit faire au moins 8 octets (sinon
+  arrêt au démarrage, code 2) : plus courte, ses formes encodées se confondraient avec du texte ordinaire. Une copie
+  partielle de la valeur (quelques caractères) ou une autre transformation n'est pas détectée. Un corps plus court
+  que son `Content-Length` est refusé (400) sans être transmis ; `Expect: 100-continue` reçoit `100 Continue` une
+  fois les en-têtes acceptés. Le proxy traite au plus 64 connexions à la fois (503 au-delà, tunnels ouverts
+  compris) et compte au plus 512 Mio de corps reçus pour toutes les connexions (503 ou 502 au-delà) ; les copies
+  faites pour remettre les jetons peuvent doubler ou tripler ce pic.
   Vers une adresse de boucle locale, le proxy et le client API ignorent `HTTP_PROXY`, `ALL_PROXY`, etc. : ce
   trafic en clair ne passe jamais par un proxy externe. Deux noms de secrets dont l'un préfixe l'autre sont refusés. Le modèle appelle donc
   `http://api.github.com/...` ; le prompt système le lui indique. Un tunnel HTTPS (`CONNECT`) ne peut pas porter de
@@ -70,7 +79,10 @@ Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`
 - Journal JSONL : une ligne `assistant` par tour (tokens entrée, sortie, cache lu et écrit, durée, raison d'arrêt),
   une ligne `tool` par commande (commande, code de sortie, timeout, durée ; `is_error` vrai si timeout ou code
   différent de 0), une ligne `proxy` par décision du proxy (méthode, hôte, port, `allowed` ou `denied`, motif, noms
-  des secrets substitués ; jamais le chemin ni une valeur), une ligne `summary` finale (avec `proxy_denied`),
+  des secrets substitués ; jamais le chemin ni une valeur), écrite avant l'envoi de la requête, puis une seconde
+  ligne `withheld` ou `failed` si la réponse est refusée ou en erreur (absente si l'exécution s'est terminée
+  entre-temps) ; après la fin de l'exécution, le proxy n'accepte plus aucune requête (503), seuls les tunnels déjà
+  ouverts vers un hôte `--allow-host` continuent jusqu'à l'arrêt du processus. Une ligne `summary` finale (avec `proxy_denied`),
   aussi imprimée sur stdout.
 - Codes de sortie : 0 fin normale, 3 limite de tours atteinte, 2 usage invalide, 1 autre arrêt (erreur API, `max_tokens`, erreur d'E/S).
 

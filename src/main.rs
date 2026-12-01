@@ -62,7 +62,13 @@ fn read_secrets(names: &[String]) -> Result<Vec<String>, String> {
     let mut values = Vec::new();
     for name in &all {
         let value = std::env::var(name).ok().filter(|v| !v.is_empty());
-        values.push(value.ok_or(format!("{name} is not set"))?);
+        let value = value.ok_or(format!("{name} is not set"))?;
+        // The proxy cannot tell a shorter value echoed back from ordinary text.
+        if *name != KEY_VAR && value.len() < proxy::MIN_SECRET_LEN {
+            let min = proxy::MIN_SECRET_LEN;
+            return Err(format!("{name} is shorter than {min} bytes"));
+        }
+        values.push(value);
     }
     // A relay process reads the whole array, then writes it to the pipe the
     // re-executed harness reads: no write waits on a reader that has not

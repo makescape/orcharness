@@ -221,7 +221,8 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         .map_err(|e| format!("cannot create {}: {e}", run_dir.0.display()))?;
     let socket = run_dir.0.join("proxy.sock");
     let (events_tx, events) = std::sync::mpsc::channel();
-    let credential = proxy::start(&socket, Arc::clone(&cfg.policy), events_tx)
+    let events_tx: proxy::Events = Arc::new(std::sync::Mutex::new(Some(events_tx)));
+    let credential = proxy::start(&socket, Arc::clone(&cfg.policy), Arc::clone(&events_tx))
         .map_err(|e| format!("proxy: {e}"))?;
     let names = cfg.policy.secrets.iter().map(|s| s.name.clone()).collect();
     let (w, s) = (&cfg.workdir, &cfg.skills_dir);
@@ -346,6 +347,8 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
     }
 
     drop(sandbox);
+    // From here the proxy forwards nothing: every request it let out is drained below.
+    events_tx.lock().unwrap().take();
     let turn = totals.turns;
     drain(&mut journal, &mut totals, turn).map_err(io_err)?;
     let summary = json!({
