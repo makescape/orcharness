@@ -52,8 +52,9 @@ const NOT_ALLOWED: &str = "405 Method Not Allowed";
 const BAD_GATEWAY: &str = "502 Bad Gateway";
 
 /// Forks the egress helper, which serves until the launcher dies or the forwarder
-/// closes its end; returns that end (close-on-exec). Before the namespaces.
-pub(crate) fn start_helper(plan: &Plan) -> Result<OwnedFd, String> {
+/// closes its end; returns that end (close-on-exec) and its pid, for the launcher
+/// to reap. Before the namespaces.
+pub(crate) fn start_helper(plan: &Plan) -> Result<(OwnedFd, libc::pid_t), String> {
     let (ours, theirs) = socket_pair()?;
     // SAFETY: plain syscall.
     let launcher = unsafe { libc::getpid() };
@@ -67,6 +68,11 @@ pub(crate) fn start_helper(plan: &Plan) -> Result<OwnedFd, String> {
             if unsafe { libc::getppid() } != launcher {
                 std::process::exit(SETUP_FAILED);
             }
+            // Out of the caller's process group: a ^C sent to it reaches the launcher,
+            // which passes it on to the program, never this helper, which the engine
+            // still needs if it carries on. It still dies with the launcher.
+            // SAFETY: plain syscall.
+            unsafe { libc::setpgid(0, 0) };
             quiet(&open_fds(), &[theirs.as_raw_fd()]);
             let own = Plan {
                 denied: plan.denied.clone(),
@@ -81,7 +87,7 @@ pub(crate) fn start_helper(plan: &Plan) -> Result<OwnedFd, String> {
             serve(&theirs, &plan.loopback_ports);
             std::process::exit(0)
         }
-        _ => Ok(ours),
+        helper => Ok((ours, helper)),
     }
 }
 

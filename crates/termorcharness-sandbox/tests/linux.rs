@@ -840,6 +840,58 @@ fn an_engine_with_a_loopback_server_reaches_only_its_own_namespace() {
     );
 }
 
+/// A ^C sent to the caller's process group reaches the program, which may carry on:
+/// its egress helper, out of that group, still serves it afterwards.
+#[test]
+fn an_interrupt_to_the_launchers_group_leaves_the_egress_helper_running() {
+    use std::io::{BufRead, Write};
+    use std::os::unix::process::CommandExt;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        termorcharness_sandbox::testing::skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let forwarded = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = forwarded.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = forwarded.accept().unwrap();
+        stream.write_all(b"pong").unwrap();
+    });
+    let python = python().unwrap();
+    let mut engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    engine.services = Services::EngineLoopback;
+    engine.loopback_ports = vec![port];
+    let code = format!(
+        "import signal, socket, time\ngot = []\nsignal.signal(signal.SIGINT, lambda *a: got.append(1))\n\
+         print('ready', flush=True)\nwhile not got:\n    time.sleep(0.05)\ntime.sleep(0.3)\n\
+         try:\n    s = socket.create_connection(('127.0.0.1', {port}), 5)\n    \
+         print(s.recv(4).decode() or 'closed', flush=True)\n\
+         except OSError as e:\n    print(e, flush=True)"
+    );
+    let mut child = sandboxed(&python, &["-I", "-c", &code], &engine, &account)
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+    // SAFETY: plain syscall on the group our own child leads.
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGINT) };
+    line.clear();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "pong");
+    assert!(child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
 /// A program cannot signal what runs outside its sandbox, the harness included.
 #[test]
 fn a_child_cannot_signal_the_harness() {

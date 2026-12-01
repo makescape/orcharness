@@ -139,9 +139,12 @@ fn run(plan: &Plan) -> Result<i32, String> {
     let filter = filter::program(plan.services)?;
     let loopback = plan.services == Services::EngineLoopback;
     // In the user's network namespace, before the launcher leaves it.
-    let egress = match loopback {
-        true => Some(egress::start_helper(plan)?),
-        false => None,
+    let (egress, helper) = match loopback {
+        true => {
+            let (egress, helper) = egress::start_helper(plan)?;
+            (Some(egress), Some(helper))
+        }
+        false => (None, None),
     };
     // Experimental `sandbox.linux_absent_guard`: no registry, nothing made (the flag off).
     // Made before the namespaces, on the real file system; removed when dropped, on any
@@ -194,7 +197,7 @@ fn run(plan: &Plan) -> Result<i32, String> {
             let mut keep = vec![status_r.as_raw_fd(), alive_w.as_raw_fd()];
             keep.extend(placeholders.iter().flat_map(Placeholders::fds));
             quiet(&open, &keep);
-            Ok(supervise(pid, status_r, alive_w, placeholders))
+            Ok(supervise(pid, helper, status_r, alive_w, placeholders))
         }
     }
 }
@@ -312,24 +315,36 @@ fn reap(program: libc::pid_t, mut status: PipeWriter) -> i32 {
     }
 }
 
-/// The launcher, once the init is started: passes signals on, waits, then
-/// ends the way the program ended.
+/// The launcher, once the init is started: passes signals on, waits, reaping the
+/// egress `helper` if it ends first, then ends the way the program ended.
 fn supervise(
     init: libc::pid_t,
+    mut helper: Option<libc::pid_t>,
     mut status: PipeReader,
     _alive: PipeWriter,
     placeholders: Option<Placeholders>,
 ) -> i32 {
     forward_signals(init);
-    let mut own = 0;
-    loop {
-        // SAFETY: plain syscall.
-        let pid = unsafe { libc::waitpid(init, &mut own, 0) };
+    let own = loop {
+        let mut raw = 0;
+        // SAFETY: plain syscall; the init and the helper are its only children.
+        let pid = unsafe { libc::waitpid(-1, &mut raw, 0) };
         if pid == init {
-            break;
+            break raw;
         }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        if pid > 0 && Some(pid) == helper {
+            helper = None;
+            continue;
+        }
+        if pid < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
             return SETUP_FAILED;
+        }
+    };
+    if let Some(helper) = helper {
+        // SAFETY: plain syscalls on our own child, not reaped yet.
+        unsafe {
+            libc::kill(helper, libc::SIGKILL);
+            libc::waitpid(helper, std::ptr::null_mut(), 0);
         }
     }
     let mut bytes = [0u8; 4];
