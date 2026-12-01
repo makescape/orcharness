@@ -136,8 +136,32 @@ pub(super) fn replayed(events: &[Event]) -> Vec<ReplayedPlan> {
                 });
             }
             "plan.revised" => {
-                if let Some(plan) = plans.iter_mut().find(|plan| p["plan"] == plan.view.id) {
-                    plan.retired = true;
+                let Some(plan) = plans.iter_mut().find(|plan| p["plan"] == plan.view.id) else {
+                    continue;
+                };
+                plan.retired = true;
+                // The step the human approved joined the plan: read back with it, so its
+                // events and its worker keep their node.
+                let proposed = events.iter().find(|e| {
+                    e.seq < event.seq
+                        && e.kind == "plan.revision_proposed"
+                        && e.payload["proposalId"] == p["proposalId"]
+                });
+                let revision = proposed.map(|e| &e.payload["proposal"]["revision"]);
+                let node = revision
+                    .filter(|revision| revision["plan"] == plan.view.id)
+                    .and_then(|revision| {
+                        serde_json::from_value::<PlanNode>(revision["task"].clone()).ok()
+                    });
+                if let Some(node) = node {
+                    let known = |id: &str| plan.view.nodes.iter().any(|n| n.node.id == id);
+                    if !known(&node.id) && node.after.iter().all(|after| known(after)) {
+                        plan.view.nodes.push(NodeView {
+                            node,
+                            task: None,
+                            state: NodeState::Pending,
+                        });
+                    }
                 }
             }
             "plan.attempt_intent" | "worker.spawned" | "plan.node" => {
@@ -584,5 +608,48 @@ mod tests {
             .unwrap()
             .contains("no longer advances"));
         assert!(!recap_line(&events).unwrap().contains("no longer advances"));
+    }
+
+    /// The step an approved revision added is read back with its plan: its worker
+    /// keeps its node, so `wait` and `result` still find it by name.
+    #[test]
+    fn an_approved_revision_step_is_read_back_with_its_worker() {
+        let revision = json!({ "plan": "p1", "task": node("fix", &["a"]) });
+        let events = [
+            event(
+                1,
+                "co",
+                "plan.declared",
+                json!({ "plan": "p1", "nodes": [node("a", &[])] }),
+            ),
+            event(
+                2,
+                "co",
+                "plan.revision_proposed",
+                json!({ "proposalId": "r1", "proposal": { "revision": revision } }),
+            ),
+            event(
+                3,
+                "co",
+                "plan.revised",
+                json!({ "plan": "p1", "proposalId": "r1", "cardId": "card-1" }),
+            ),
+            event(
+                4,
+                "co",
+                "worker.spawned",
+                json!({ "plan": "p1", "node": "fix", "task": "w-fix" }),
+            ),
+        ];
+        let plans = replayed(&events);
+        assert!(plans[0].retired);
+        let fix = plans[0]
+            .view
+            .nodes
+            .iter()
+            .find(|n| n.node.id == "fix")
+            .expect("approved step lost");
+        assert_eq!(fix.task.as_deref(), Some("w-fix"));
+        assert_eq!(fix.state, NodeState::Working);
     }
 }
