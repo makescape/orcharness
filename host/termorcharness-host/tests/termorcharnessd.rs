@@ -771,15 +771,19 @@ fn a_resumed_session_with_runtime_context_names_what_removed_features_left_pendi
     let agent = agent(dir.path(), &python, "plain", &[("FAKE_LOG", &log)]);
     let folder = folder(dir.path());
     let task = "desk-context-left";
-    {
-        let _daemon = spawn(&data, &agent);
-        let (window, _updates) = window(&data);
-        window.call("subscribe", Value::Null).unwrap();
-        start(&window, task, &folder);
-        until("le premier tour ne s’est pas terminé", || {
-            turn_ends(&data, task).len() == 1
-        });
-    }
+    let _daemon = spawn(&data, &agent);
+    let (window, _updates) = window(&data);
+    window.call("subscribe", Value::Null).unwrap();
+    start(&window, task, &folder);
+    until("le premier tour ne s’est pas terminé", || {
+        turn_ends(&data, task).len() == 1 && state(&window, task).as_deref() == Some("idle")
+    });
+    window
+        .call("harness_close", json!({ "taskId": task }))
+        .unwrap();
+    until("la session n’est pas fermée", || {
+        state(&window, task).as_deref() == Some("closed")
+    });
     // What an earlier version left: a question never read, Python data saved.
     let journal =
         termorcharness_store::journal::Journal::open(data.join("journal.sqlite3")).unwrap();
@@ -796,9 +800,6 @@ fn a_resumed_session_with_runtime_context_names_what_removed_features_left_pendi
         )
         .unwrap();
     drop(journal);
-    let _daemon = spawn(&data, &agent);
-    let (window, _updates) = window(&data);
-    window.call("subscribe", Value::Null).unwrap();
     window
         .call(
             "harness_resume",
@@ -813,7 +814,14 @@ fn a_resumed_session_with_runtime_context_names_what_removed_features_left_pendi
         .into_iter()
         .filter(|m| m["method"] == "thread/start")
         .collect();
-    let notes = starts.last().unwrap()["params"]["developerInstructions"]
+    assert_eq!(
+        turn_ends(&data, task)[1].0,
+        "turn.finished",
+        "{:?}",
+        turn_ends(&data, task)
+    );
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    let notes = starts[1]["params"]["developerInstructions"]
         .as_str()
         .unwrap()
         .to_owned();
