@@ -1234,14 +1234,18 @@ fn run(
             Ok(None) => None,
             Ok(Some(prompt)) => {
                 let ran = engine.ready(harness, &mut task).and_then(|ready| {
-                    ready.attach_images(images).map_err(|e| e.to_string())?;
                     *shared
                         .running_mode
                         .lock()
                         .unwrap_or_else(|p| p.into_inner()) = Some(task.mode());
-                    harness
-                        .run_admitted_turn(&mut task, &prompt, ready, admission_id.as_deref())
-                        .map_err(|e| e.to_string())
+                    run_with_images(
+                        harness,
+                        &mut task,
+                        ready,
+                        &prompt,
+                        images,
+                        admission_id.as_deref(),
+                    )
                 });
                 ran.err()
                     .map(|error| engine.failed_turn(harness, &task, error))
@@ -1299,6 +1303,30 @@ fn run(
         return;
     }
     shared.set(TaskState::Closed, error);
+}
+
+/// The turn of `prompt` with the images the user joined to it ([`Engine::attach_images`]):
+/// given to the engine first, none too, and taken back when the turn fails, whether it failed
+/// before its engine sent them (a stop, a budget, a folder gone) or after.
+///
+/// [`Engine::attach_images`]: termorcharness_core::engine::Engine::attach_images
+fn run_with_images(
+    harness: &Harness,
+    task: &mut Task,
+    engine: &mut dyn termorcharness_core::engine::Engine,
+    prompt: &str,
+    images: Vec<termorcharness_core::image::ToolImage>,
+    admission_id: Option<&str>,
+) -> Result<(), String> {
+    engine.attach_images(images).map_err(|e| e.to_string())?;
+    let ran = harness
+        .run_admitted_turn(task, prompt, engine, admission_id)
+        .map(drop)
+        .map_err(|e| e.to_string());
+    if ran.is_err() {
+        let _ = engine.attach_images(Vec::new());
+    }
+    ran
 }
 
 /// A message `/goal …` with `runtime.goal` on: `Ok(true)` runs the turn, whose consigne is
@@ -1444,6 +1472,86 @@ mod tests {
             .collect();
         assert_eq!(left, ["Puis ceci"]);
         session.close();
+    }
+
+    /// The images of a turn that failed before its engine sent them are taken back: the
+    /// engine never keeps them for a later turn, whoever calls it next.
+    #[test]
+    fn images_of_a_turn_that_failed_before_its_engine_are_released() {
+        use termorcharness_core::engine::{Engine, EngineError, EngineStep, ToolResult};
+        use termorcharness_core::image::ToolImage;
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        struct Recording(Arc<Mutex<Vec<usize>>>);
+        impl Engine for Recording {
+            fn name(&self) -> &str {
+                "recording"
+            }
+            fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+                self.0.lock().unwrap().push(images.len());
+                Ok(())
+            }
+            fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
+                panic!("a stopped turn reached its engine")
+            }
+            fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+                Ok(EngineStep::Done)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let harness = Harness::open(
+            termorcharness_core::HarnessConfig::new(dir.path().join("data")),
+            Arc::new(termorcharness_core::permissions::StaticApprover(
+                termorcharness_core::permissions::Decision::Allow,
+            )),
+            Arc::new(termorcharness_core::NullSink),
+        )
+        .unwrap();
+        let mut task = harness.create_task(&repo, "desk-img", "HEAD").unwrap();
+        // Stopped before it began: the turn fails before its engine is given the message.
+        task.turn_control().stop("arrêté");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Recording(Arc::clone(&calls));
+        let image =
+            ToolImage::from_data_url(&crate::attachments::tests::png_url(64, 48), "capture.png")
+                .unwrap();
+        assert!(run_with_images(
+            &harness,
+            &mut task,
+            &mut engine,
+            "Regarde",
+            vec![image],
+            None
+        )
+        .is_err());
+        assert_eq!(*calls.lock().unwrap(), [1, 0]);
+        harness.close_task(task).unwrap();
     }
 
     #[test]

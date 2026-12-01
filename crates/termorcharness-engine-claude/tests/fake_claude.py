@@ -53,6 +53,7 @@ FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, 
 FAKE_TURN=steer    the model starts (thinking), waits (10 s at most) for a second `user` frame read
                    while the turn runs, as Claude Code queues it into the running turn, then answers
                    both, and its result lists both prompts (`user_message_uuids`)
+FAKE_MODE_FAIL=1   the first `set_permission_mode` is answered with an error
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
@@ -77,6 +78,7 @@ cut_done = False
 stall_done = False
 reasoning_cut_done = False
 prompt_id = None
+mode_failed = [False]
 # FAKE_TURN=steer: (text, uuid) of each user frame read while the turn ran.
 steers = []
 steered = threading.Event()
@@ -537,6 +539,11 @@ def stream():
                             "_meta": {"claudecode/toolUseId": "obsolete"}}})})
                     reply, stopped = interrupt()
                 if request["subtype"] == "set_permission_mode":
+                    if os.environ.get("FAKE_MODE_FAIL") == "1" and not mode_failed[0]:
+                        mode_failed[0] = True
+                        send({"type": "control_response", "response": {"subtype": "error",
+                              "request_id": request_id, "error": "mode refused"}})
+                        return
                     permission_mode = request["mode"]
                 if request["subtype"] == "get_context_usage":
                     maximum = 200000 if os.environ.get("FAKE_TURN", "").startswith("reasoning_") else 100

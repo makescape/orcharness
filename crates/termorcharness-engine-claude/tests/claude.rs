@@ -45,6 +45,8 @@ impl Fake {
         std::env::remove_var("FAKE_FOR");
         std::env::remove_var("FAKE_ABORT_DELAY");
         std::env::remove_var("FAKE_LIFETIME");
+        std::env::remove_var("FAKE_MODE_FAIL");
+        std::env::remove_var("FAKE_STEER");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
             termorcharness_engine_claude::CLAUDE_VERSION,
@@ -2566,4 +2568,51 @@ fn a_message_sent_during_a_claude_turn_is_steered_into_it() {
     assert!(
         at("turn.started") < at("engine.steered") && at("engine.steered") < at("turn.finished")
     );
+}
+
+/// The images of a prompt are taken by the call that sends it, before anything that can
+/// fail: a turn that failed before sending its frame never hands them to the next one.
+#[test]
+fn images_of_a_prompt_that_failed_before_its_frame_are_not_sent_by_the_next_one() {
+    use termorcharness_core::image::{encode_base64, ToolImage};
+    use termorcharness_core::permissions::PermissionMode;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "hang"),
+        ("FAKE_MODE_FAIL", "1"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let data = encode_base64(&png_of(64, 48));
+    let image =
+        ToolImage::from_data_url(&format!("data:image/png;base64,{data}"), "capture.png").unwrap();
+    engine.attach_images(vec![image]).unwrap();
+    engine.set_mode(PermissionMode::Plan).unwrap();
+    assert!(engine.start_turn("Avec l’image").is_err());
+    engine.set_mode(PermissionMode::Plan).unwrap();
+    engine.start_turn("Sans image").unwrap();
+    // The fake logs a frame once it reads it.
+    let frames = (0..100)
+        .map(|_| {
+            let frames: Vec<Value> = fake
+                .log()
+                .into_iter()
+                .filter_map(|e| e.get("received").filter(|m| m["type"] == "user").cloned())
+                .collect();
+            if frames.is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            frames
+        })
+        .find(|frames| !frames.is_empty())
+        .unwrap_or_default();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["message"]["content"], "Sans image");
 }

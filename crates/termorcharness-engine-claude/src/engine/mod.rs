@@ -884,6 +884,8 @@ impl Engine for ClaudeEngine {
     }
 
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        // Taken before anything can fail: a prompt that never left keeps none for the next.
+        let images = std::mem::take(&mut self.input.images);
         self.prompt_accepted = false;
         self.continuable = false;
         self.rejected_window = None;
@@ -912,7 +914,6 @@ impl Engine for ClaudeEngine {
             self.applied_permission_mode = Some(mode);
         }
         let prompt_id = client_uuid();
-        let images = std::mem::take(&mut self.input.images);
         let process = self.ensure_process()?;
         process
             .send(&json!({

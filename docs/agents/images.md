@@ -19,7 +19,9 @@ their bytes beside its files (`queued-turns/<id>/image-<n>`, reference marked `i
 and recovers them as images.
 
 The host gives them to the engine before each turn (`Engine::attach_images`, an empty list too, so that images a turn
-never sent are not sent by the next one); its next `start_turn` or `continue_turn` sends them and forgets them. The
+never sent are not sent by the next one), and takes them back when the turn fails, whether before reaching the engine
+or after (`run_with_images` in `session.rs`). The next `start_turn` or `continue_turn` takes them before anything that
+can fail, sends them and forgets them. The
 signatures of `start_turn` and `continue_turn` are unchanged: every engine and every caller of the harness turn stays
 as it was. Codex gets an `image` `UserInput` item with a `url` data URL after the text in `turn/start` (app-server schema
 0.171; not checked against 0.164 by a real turn). Claude Code gets the images first, as base64 `image` blocks, then the
