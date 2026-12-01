@@ -17,9 +17,13 @@ pub(crate) const PROC_HELP: &str = "/proc du sandbox refusé : un /proc partiell
 /// New user, mount and PID namespaces (the latter for the children), with the
 /// same uid and gid inside. The mount namespace is private.
 pub(crate) fn enter() -> Result<(), String> {
-    // Named from the machine's files, read only once a step has failed.
+    // Named from the machine's files, read only once a step has failed: after
+    // `unshare`, inside the new PID namespace, no thread can start, so read in place.
     let refused = |step: Step, e: std::io::Error| {
-        let machine = Machine::read();
+        let machine = match step {
+            Step::Unshare => Machine::read(),
+            _ => Machine::read_here(),
+        };
         userns_refusal(step, &e, &machine, machine.launcher())
     };
     // SAFETY: plain syscalls.

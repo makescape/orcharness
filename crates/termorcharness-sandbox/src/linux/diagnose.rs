@@ -11,8 +11,9 @@
 //! a stalled filesystem (FUSE, network) can still make `open` or `read` wait,
 //! so the whole reading runs on a thread of its own and is given
 //! [`READ_TIMEOUT`]: past it the refusal goes out with what failed and the
-//! mention that nothing could be read (where no thread can start, as in the
-//! launcher's PID namespace, it reads in place). What that does not cover: the thread
+//! mention that nothing could be read (the launcher after `unshare`, inside its
+//! PID namespace where no thread can start, reads in place: [`Machine::read_here`]).
+//! What that does not cover: the thread
 //! left behind stays until its read returns (in the host, one at most, the
 //! status being cached), and a thread held in I/O the kernel cannot interrupt
 //! delays the exit of the launcher, whose normal path reads and writes
@@ -121,10 +122,18 @@ impl Machine {
         Self::read_within(READ_TIMEOUT, Self::read_now)
     }
 
-    /// Where no thread can be started, read here: the launcher that has entered its PID
-    /// namespace (`unshare(CLONE_NEWPID)`) cannot create one (`EINVAL`), and a refusal at
-    /// `setgroups` or `uid_map` comes from there, the AppArmor restriction's included.
-    fn read_within(timeout: std::time::Duration, read: fn() -> Self) -> Self {
+    /// [`Self::read_now`] in this thread, unbounded: only for the launcher once it has
+    /// entered its PID namespace (`unshare(CLONE_NEWPID)`), where no thread can start
+    /// (`EINVAL`) and where the refusals at `setgroups` and `uid_map` (the AppArmor
+    /// restriction's included) come from. Its normal path reads `/proc/self` unbounded too.
+    pub(crate) fn read_here() -> Self {
+        Self::read_now()
+    }
+
+    fn read_within(
+        timeout: std::time::Duration,
+        read: impl FnOnce() -> Self + Send + 'static,
+    ) -> Self {
         let unread = Self {
             timed_out: true,
             ..Self::default()
@@ -137,7 +146,7 @@ impl Machine {
             });
         match spawned {
             Ok(_) => wait.recv_timeout(timeout).unwrap_or(unread),
-            Err(_) => read(),
+            Err(_) => unread,
         }
     }
 
@@ -444,6 +453,11 @@ impl Step {
     }
 }
 
+/// Ends a refusal that the AppArmor user namespace restriction explains on its own:
+/// a stable marker for a client (termorcli's `doctor`) that names the AppArmor remedy,
+/// never inferred from the rest of the text.
+pub(crate) const APPARMOR_USERNS_MARKER: &str = "[apparmor-userns]";
+
 /// The refusal of a user namespace. A remedy is listed only when the failed
 /// step is one it can explain. `launcher` is the executable an AppArmor
 /// profile would have to name.
@@ -491,7 +505,17 @@ pub(crate) fn userns_refusal(
     if matches!(step, Step::Unshare | Step::PrivateMounts) {
         seccomp_remedies(machine, NAMESPACE_CALLS, &mut remedies);
     }
-    render(format!("{} : {error}", step.what()), machine, remedies)
+    let mut text = render(format!("{} : {error}", step.what()), machine, remedies);
+    // Under the restriction, an unconfined program gets a namespace without rights:
+    // writing its maps is refused (EPERM), which no seccomp filter does.
+    if Machine::sysctl(&machine.apparmor_restrict) == Some("1")
+        && matches!(step, Step::Setgroups | Step::UidMap | Step::GidMap)
+        && matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+    {
+        text.push(' ');
+        text.push_str(APPARMOR_USERNS_MARKER);
+    }
+    text
 }
 
 /// The AppArmor remedy for `launcher`: a command only where it can work as shown.
@@ -500,8 +524,8 @@ fn apparmor_profile(machine: &Machine, launcher: &str) -> String {
     if machine.container.is_some() || !machine.apparmor_fs {
         return format!(
             "{OPENING}AppArmor n'est pas visible ici (conteneur ou securityfs absent) : aucun \
-             profil ne peut être chargé depuis cette machine. Il se charge sur l'hôte, qui lance \
-             le conteneur sous ce profil (docs/agents/linux.md de termorcharness, conteneurs)"
+             profil ne peut être chargé depuis cette machine. Ce remède vaut pour un harness \
+             lancé sur l'hôte seulement (docs/agents/linux.md de termorcharness)"
         );
     }
     match &machine.apparmor_script {
@@ -634,8 +658,9 @@ mod tests {
         assert!(!Machine::read().timed_out);
     }
 
-    /// The launcher's case: after `unshare(CLONE_NEWPID)` no thread can start, and the
-    /// machine is still read (it was "nothing read in 2 s", hiding the AppArmor remedy).
+    /// The launcher's case: after `unshare(CLONE_NEWPID)` no thread can start (the
+    /// bounded reading gives nothing there), and `read_here`, which `ns::enter` uses
+    /// after that step, still reads the machine.
     #[test]
     fn a_launcher_inside_its_pid_namespace_still_reads_the_machine() {
         // SAFETY: the child only calls unshare, reads files and exits with _exit.
@@ -644,7 +669,8 @@ mod tests {
         if pid == 0 {
             let code = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWPID) };
             let code = match code {
-                0 if Machine::read().timed_out => 1,
+                0 if !Machine::read().timed_out => 2,
+                0 if Machine::read_here().timed_out => 1,
                 0 => 0,
                 _ => 77,
             };
@@ -652,10 +678,16 @@ mod tests {
         }
         let mut status = 0;
         // SAFETY: waits for the child forked above.
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid, "waitpid: {}", io::Error::last_os_error());
+        assert!(
+            libc::WIFEXITED(status),
+            "the child did not exit normally (status {status:#x})"
+        );
         match libc::WEXITSTATUS(status) {
             77 => crate::testing::skip("unshare(CLONE_NEWUSER | CLONE_NEWPID) refusé ici"),
-            code => assert_eq!(code, 0, "the reading timed out inside the PID namespace"),
+            2 => panic!("a thread started inside the PID namespace: read_here is not needed"),
+            code => assert_eq!(code, 0, "read_here read nothing inside the PID namespace"),
         }
     }
 
@@ -917,25 +949,35 @@ mod tests {
         assert_remedies(
             &text,
             &[
-                "kernel.apparmor_restrict_unprivileged_userns = 1 : AppArmor n'est pas visible ici (conteneur ou securityfs absent) : aucun profil ne peut être chargé depuis cette machine. Il se charge sur l'hôte",
+                "kernel.apparmor_restrict_unprivileged_userns = 1 : AppArmor n'est pas visible ici (conteneur ou securityfs absent) : aucun profil ne peut être chargé depuis cette machine. Ce remède vaut pour un harness lancé sur l'hôte seulement",
                 "un filtre seccomp est actif (Seccomp: 2) : s'il refuse unshare (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID) et mount",
                 "un filtre seccomp est actif dans ce conteneur : en dernier recours seulement",
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours, ce sysctl à 0",
             ],
         );
+        // A refused unshare may come from the seccomp filter: no marker for a client.
+        assert!(!text.contains(APPARMOR_USERNS_MARKER), "{text}");
         // Ubuntu 24.04 outside a container, failing at uid_map: AppArmor only.
         let mut noble = both.clone();
         noble.container = None;
         noble.apparmor_fs = true;
         noble.status = machine("", 0).status;
-        let noble = userns(Step::UidMap, libc::EPERM, &noble);
+        let text = userns(Step::UidMap, libc::EPERM, &noble);
         assert_remedies(
-            &noble,
+            &text,
             &[
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : un profil",
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours",
             ],
         );
+        // Refused at the maps under the restriction: the AppArmor case, marked for a client.
+        assert!(text.ends_with(APPARMOR_USERNS_MARKER), "{text}");
+        assert!(userns(Step::Setgroups, libc::EPERM, &noble).ends_with(APPARMOR_USERNS_MARKER));
+        // Neither another error at that step nor the same refusal without the restriction.
+        assert!(!userns(Step::UidMap, libc::EINVAL, &noble).contains(APPARMOR_USERNS_MARKER));
+        let mut open = noble.clone();
+        open.apparmor_restrict = Some("0\n".into());
+        assert!(!userns(Step::UidMap, libc::EPERM, &open).contains(APPARMOR_USERNS_MARKER));
     }
 
     /// The AppArmor command names the script by an absolute path, quoted for any path,
