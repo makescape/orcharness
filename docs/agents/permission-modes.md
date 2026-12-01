@@ -50,13 +50,13 @@ until the next launch. Windows applies none of it (`windows.md`). Not covered on
 `a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch` and
 `the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`. **Codex and Claude Code remain confined in every mode while `engine.sandbox` is on under a confining backend**: it only acts through the
 kernel, so a sandbox is still required to start it. T3 Code and Synara do not isolate anything and pass the mode to the
-engine. Console side: `apps/desktop/src/permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
+engine. Console side: `permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
 (DEV-ESC-89, decision of 08/11/2026, replacing Full access, chosen on 05/11/2026: the kernel stays sandboxed, and a
 model without Auto falls back to Ask), and the thread composer lets the user change it. Modes follow the model:
 `ModelInfo.modes` comes from the catalog (Auto only if Claude declares `supportsAutoMode`, all Codex models),
 `fitMode` falls back to Ask, and `modeName` gives each engine its own name ("Bypass permissions" for Claude). The choice
 is sent with every message, like the model (`Turn.permission_mode`, `setSessionMode`), and covers resuming a closed task:
-no dedicated Tauri command. `Harness::set_mode` applies between turns and forgets authorizations already given. A kernel
+no dedicated host command. `Harness::set_mode` applies between turns and forgets authorizations already given. A kernel
 whose rights change (Full access, Plan) restarts, and its Python state is lost. The engine learns this through a note placed
 before the next message, kept in `task.mode_changed` and absent from `turn.started` (`PermissionMode::change_note`: the
 mode, then its kernel, "This replaces what you were told of the kernel before."). When a session starts in a mode other

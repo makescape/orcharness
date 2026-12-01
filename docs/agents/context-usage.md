@@ -2,7 +2,7 @@
 
 ## Session context
 
-`apps/desktop/src/context-usage.ts` reads the size of the last prompt from the journal, never the cumulative total. Claude: at the
+`context-usage.ts` reads the size of the last prompt from the journal, never the cumulative total. Claude: at the
 end of every turn, including failures (07/11/2026), the engine requests `get_context_usage` (control protocol, no inference,
 the CLI's `/context`) and journals `engine.claude.context`, without `gridRows`; during a turn, `engine.claude.request`
 without `parent` gives the total, and the portions remain those of the last reading. This verb depends on `CLAUDE_VERSION`:

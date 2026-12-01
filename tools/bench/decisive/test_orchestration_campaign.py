@@ -15,13 +15,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from orchestration_campaign import (
-    PROTOCOL_PATH, ROOT, budget_gate, close_tasks, git, make_repo, report_campaign, verify_applied_checkout,
+    PROTOCOL_PATH, ROOT, start_gate, close_tasks, git, make_repo, report_campaign, verify_applied_checkout,
     wait_snapshot, approval_fingerprint, decision_path, write_operator_decision,
-    native_review, phase_finished, materialize_submission, verify_submission, carried_expense, campaign, preflight, start_campaign,
+    native_review, phase_finished, verify_submission, carried_expense, campaign, preflight, start_campaign,
     handle_operator_approval, OperatorApprovalError, assignment,
 )
-from orchestration_corpus import CONTINUE, GATE, SUBMIT, Case, compare_tree, expected_entries, schedule, tree_entries
-from orchestration_host import (Rpc, ShutdownUncertain, arm_flags, check_host, daemon, events, safe_bootstrap_card,
+from orchestration_corpus import GATE, SUBMIT, Case, compare_tree, expected_entries, schedule, tree_entries
+from orchestration_host import (Rpc, ShutdownUncertain, check_host, daemon, events, launch_flags, safe_bootstrap_card,
                                 select, shutdown_daemon, write_json)
 from orchestration_metrics import accounting, workflow_issues
 
@@ -46,7 +46,7 @@ class CampaignTests(unittest.TestCase):
         replacements = {
             "make_repo": lambda path, case: (path, "base"), "daemon": uncertain_daemon,
             "check_host": lambda rpc: {}, "check_profile": lambda rpc, profile: {},
-            "budget_gate": lambda *args: {}, "phase_finished": lambda *args: {},
+            "start_gate": lambda *args: True, "phase_finished": lambda *args: {},
             "workflow_issues": lambda *args: [], "verify_submission": lambda *args: {},
             "close_tasks": lambda rpc: True, "events": lambda data: [],
             "accounting": lambda *args: measurements.copy() | {"incomplete": []},
@@ -164,11 +164,13 @@ class CampaignTests(unittest.TestCase):
         protocol = json.loads(PROTOCOL_PATH.read_text())
         order = schedule(protocol)
         self.assertEqual(order, schedule(protocol))
-        self.assertEqual(len(order), 48)
+        arms = protocol["arms"]
+        self.assertEqual(len(order), len(protocol["families"]) * len(protocol["seeds"]) * len(arms))
         for family in protocol["families"]:
             group = [arm for case, arm in order if case.family == family]
-            for position in range(4):
-                self.assertEqual(sorted(group[position::4]), sorted(protocol["arms"]))
+            for position in range(len(arms)):
+                self.assertEqual(sorted(group[position::len(arms)]),
+                                 sorted(arms * (len(protocol["seeds"]) // len(arms))))
         case = Case("late", 47)
         for arm in protocol["arms"]:
             self.assertNotIn("compat.txt", case.first_prompt(arm))
@@ -202,17 +204,15 @@ class CampaignTests(unittest.TestCase):
             event(1, "task.created", {"worker": None}),
             event(2, "turn.started", {}, turn=1),
             event(3, "budget.usage", {"source": "engine", "added": {"tokens": 12, "usd": 0.01}, "models": [{"model": "exact-id", "cacheRead": 4}]}, turn=1),
-            event(4, "budget.pool_usage", {"delta": {"tokens": 12, "knownUsd": 0.01, "usd": 0.01}}),
             event(5, "turn.failed", {"reason": "budget"}, turn=1),
         ]
-        receipt = {"knownTokens": 12, "knownUsd": 0.01, "tokensComplete": True, "usdComplete": True}
-        complete = accounting(rows, "desk-campaign", "exact-id", receipt)
+        complete = accounting(rows, "desk-campaign", "exact-id")
         self.assertEqual(complete["costUsd"], 0.01)
         self.assertEqual(complete["cacheReadTokens"], 4)
         self.assertEqual(complete["turns"][0]["state"], "turn.failed")
         rows.append(event(6, "plan.attempt_intent", {"node": "needs-work"}))
         rows.append(event(7, "task.created", {"worker": {"coordinator": "desk-campaign"}}, task="desk-campaign-w1"))
-        missing = accounting(rows, "desk-campaign", "exact-id", receipt)
+        missing = accounting(rows, "desk-campaign", "exact-id")
         self.assertIsNone(missing["costUsd"])
         self.assertEqual(missing["knownUsd"], 0.01)
         self.assertEqual(len(missing["registeredTasks"]), 2)
@@ -225,9 +225,6 @@ class CampaignTests(unittest.TestCase):
                 "source": "engine", "added": {"tokens": tokens, "usd": tokens / 1000},
                 "models": [{"model": "exact-id"}],
             }, turn=1))
-            rows.append(event(seq + 1, "budget.pool_usage", {"delta": {
-                "tokens": tokens, "usd": tokens / 1000, "knownUsd": tokens / 1000,
-            }}))
         charge(3, 10)
         rows.append(event(5, "runtime.auxiliary_started", {"role": "review"}, turn=1))
         charge(6, 20)
@@ -235,8 +232,7 @@ class CampaignTests(unittest.TestCase):
         rows.append(event(9, "runtime.continued", {}, turn=1))
         charge(10, 30)
         rows.append(event(12, "turn.finished", {}, turn=1))
-        pool = {"knownTokens": 60, "knownUsd": 0.06, "tokensComplete": True, "usdComplete": True}
-        observed = accounting(rows, "desk-campaign", "exact-id", pool)
+        observed = accounting(rows, "desk-campaign", "exact-id")
         self.assertAlmostEqual(observed["costUsd"], 0.06)
         self.assertEqual([(item["kind"], item["tokens"]) for item in observed["inferenceAttempts"]],
                          [("main", 10), ("review", 20), ("main", 30)])
@@ -248,31 +244,28 @@ class CampaignTests(unittest.TestCase):
                 "source": "engine", "added": {"tokens": tokens, "usd": tokens / 1000},
                 "models": [{"model": "exact-id"}],
             }, turn=1))
-            rows.append(event(seq + 1, "budget.pool_usage", {"delta": {
-                "tokens": tokens, "usd": tokens / 1000, "knownUsd": tokens / 1000,
-            }}))
             if seq == 3:
                 rows.append(event(5, "runtime.turn_continued", {"attempt": 1, "max": 2}, turn=1))
         rows.append(event(8, "turn.finished", {}, turn=1))
-        pool = {"knownTokens": 350, "knownUsd": 0.35, "tokensComplete": True, "usdComplete": True}
-        observed = accounting(rows, "desk-campaign", "exact-id", pool)
+        observed = accounting(rows, "desk-campaign", "exact-id")
         self.assertEqual([(a["kind"], a["tokens"], a["outcome"]) for a in observed["inferenceAttempts"]],
                          [("main", 100, "api_error"), ("main", 250, "turn.finished")])
         self.assertAlmostEqual(observed["costUsd"], 0.35)
 
-    def test_shared_pool_and_task_costs_must_agree_even_when_tokens_match(self):
+    def test_unpriced_task_usage_withholds_cost(self):
         rows = [
             event(1, "task.created", {}), event(2, "turn.started", {}, turn=1),
             event(3, "budget.usage", {"source": "engine", "added": {"tokens": 12, "usd": 0.02},
                                       "models": [{"model": "exact-id"}]}, turn=1),
-            event(4, "budget.pool_usage", {"delta": {"tokens": 12, "knownUsd": 0.01, "usd": 0.01}}),
+            event(4, "budget.usage", {"source": "engine", "added": {"tokens": 5, "usd": None},
+                                      "models": [{"model": "exact-id"}]}, turn=1),
             event(5, "turn.finished", {}, turn=1),
         ]
-        receipt = {"knownTokens": 12, "knownUsd": 0.01, "tokensComplete": True, "usdComplete": True}
-        observed = accounting(rows, "desk-campaign", "exact-id", receipt)
-        self.assertEqual(observed["knownUsd"], 0.01)
+        observed = accounting(rows, "desk-campaign", "exact-id")
+        self.assertEqual(observed["knownTokens"], 17)
+        self.assertEqual(observed["knownUsd"], 0.02)
         self.assertIsNone(observed["costUsd"])
-        self.assertIn("task usage and shared pool cost disagree or are incomplete", observed["incomplete"])
+        self.assertIn("some task usage is unpriced", observed["incomplete"])
 
     def test_balanced_duplicate_and_unattributed_usage_withholds_cost(self):
         def charge(seq, source):
@@ -290,38 +283,26 @@ class CampaignTests(unittest.TestCase):
             event(7, "runtime.auxiliary_finished", {"role": "review", "ok": True}, turn=1),
             charge(8, "unknown"),
             event(9, "turn.finished", {}, turn=1),
-            event(10, "budget.pool_usage", {"delta": {"tokens": 30, "knownUsd": 0.03, "usd": 0.03}}),
         ]
-        pool = {"knownTokens": 30, "knownUsd": 0.03, "tokensComplete": True, "usdComplete": True}
-        observed = accounting(rows, "desk-campaign", "exact-id", pool)
+        observed = accounting(rows, "desk-campaign", "exact-id")
         self.assertEqual(sum(item["tokens"] for item in observed["inferenceAttempts"]), 30)
         self.assertIsNone(observed["costUsd"])
         self.assertTrue(any("seq 6 attributed to 2" in reason for reason in observed["incomplete"]))
         self.assertTrue(any("seq 8 attributed to 0" in reason for reason in observed["incomplete"]))
 
-    def test_automatic_arm_requires_native_join_delivery_and_no_fake_solo(self):
+    def test_neither_arm_may_use_a_plan(self):
         owner = "desk-campaign"
         case = Case("simple", 31)
-        rows = [
-            event(1, "plan.declared", {"automatic": {}, "nodes": [
-                {"id": "produce"}, {"id": "join", "combine": True, "after": ["produce"]},
-            ]}),
-            event(2, "worker.spawned", {"node": "join", "toolId": "wait",
-                                       "combine": {"merged": [{"node": "produce", "to": "input-commit"}]}}),
-            event(3, "plan.node", {"node": "produce", "accepted": {"commit": "input-commit"}}),
-            event(4, "plan.node", {"node": "join", "accepted": {"commit": "abc"}}),
-        ]
+        rows = [event(1, "plan.declared", {"nodes": [{"id": "produce"}]})]
         self.assertTrue(workflow_issues(rows, owner, "solo", case, lambda *_: True))
-        self.assertIn("native scheduler", workflow_issues(rows, owner, "fixed", case, lambda *_: True)[0])
-        rows[1]["payload"]["toolId"] = "plan.auto-advance"
-        self.assertEqual(workflow_issues(rows, owner, "fixed", case, lambda *_: True), [])
-        self.assertTrue(workflow_issues(rows, owner, "fixed", case, lambda *_: False))
-        self.assertTrue(workflow_issues(rows, owner, "revision", case, lambda *_: True))
+        self.assertEqual(workflow_issues(rows, owner, "delegation", case, lambda *_: True), ["delegation used a plan"])
+        self.assertEqual(workflow_issues([], owner, "delegation", case, lambda *_: True),
+                         ["no delegated worker produced alpha.txt"])
 
     def test_no_paired_result_when_an_arm_is_missing_or_unknown(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            protocol = {"arms": ["solo", "delegation", "fixed", "revision"]}
+            protocol = {"arms": ["solo", "delegation"]}
             write_json(directory / "campaign.json", {"protocol": protocol, "jobs": [
                 {"case": "simple-31", "arm": arm, "folder": arm} for arm in protocol["arms"]
             ]})
@@ -334,15 +315,13 @@ class CampaignTests(unittest.TestCase):
             report = report_campaign(directory)
             self.assertEqual(report["status"], "incomplete")
             self.assertFalse(report["pairedMeanDifferences"])
-            self.assertEqual(report["missing"], [{"case": "simple-31", "arm": "revision", "reason": "not run"}])
+            self.assertEqual(report["missing"], [{"case": "simple-31", "arm": "delegation", "reason": "not run"}])
 
     def test_known_prior_expense_is_carried_and_an_unknown_receipt_refused(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "prior.json"
             prior = {
                 "terminationConfirmed": True,
-                "nativePool": {"tokens": 120000, "knownTokens": 128000, "tokensComplete": True,
-                               "usdComplete": True, "knownUsd": 0.08},
                 "accounting": {"knownTokens": 128000, "costUsd": 0.08},
             }
             write_json(path, prior)
@@ -351,7 +330,6 @@ class CampaignTests(unittest.TestCase):
             write_json(other, prior)
             with self.assertRaisesRegex(Exception, "supplied twice"):
                 carried_expense([path, other])
-            prior["finalPool"] = prior.pop("nativePool") | {"knownUsd": 0.12}
             prior["accounting"]["costUsd"] = 0.12
             write_json(other, prior)
             self.assertEqual([row["costUsd"] for row in carried_expense([path, other])], [0.08, 0.12])
@@ -488,7 +466,7 @@ class NativeGateTest(unittest.TestCase):
         program.chmod(0o700)
         return {"codex": str(program), "codexHome": str(root / "codex-home")}
 
-    def test_native_budget_trust_gate_precedes_any_engine_turn(self):
+    def test_native_trust_gate_precedes_any_engine_turn(self):
         binary = Path(os.environ["TERMORCHARNESS_CAMPAIGN_NATIVE_TEST"]).resolve()
         with tempfile.TemporaryDirectory(prefix="esc-smoke-", dir="/tmp") as temporary:
             root = Path(temporary)
@@ -497,14 +475,14 @@ class NativeGateTest(unittest.TestCase):
             run = root / "run"
             run.mkdir()
             owner = "desk-campaign"
-            with daemon(binary, run, arm_flags("solo"), profile, time.monotonic() + 30) as (rpc, data):
+            with daemon(binary, run, launch_flags(), profile, time.monotonic() + 30) as (rpc, data):
                 check_host(rpc)
                 rpc.call("harness_start", {"taskId": owner, "repo": str(repo), "engine": "codex",
                          "placement": "worktree", "workers": False, "permissionMode": "auto",
                          "consigne": "Scripted smoke test.", "attachments": []})
                 recording = []
-                receipt = budget_gate(rpc, data, repo, owner, {"tokens": 100000, "usd": 2}, recording)
-                self.assertEqual(receipt["tokens"], 100000)
+                self.assertTrue(start_gate(rpc, data, repo, owner, recording))
+                gate = max(row["seq"] for row in events(data))
                 def turn_observed(snapshot):
                     rows = events(data)
                     started = select(rows, "turn.started", owner)
@@ -517,8 +495,7 @@ class NativeGateTest(unittest.TestCase):
                     return None
                 started = wait_snapshot(rpc, turn_observed)
                 self.assertTrue(close_tasks(rpc))
-                budget = select(events(data), "budget.pool_set", owner)[0]["seq"]
-                self.assertTrue(all(row["seq"] > budget for row in started))
+                self.assertTrue(all(row["seq"] > gate for row in started))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "fixture uses the Linux system Python")
     def test_a_real_long_python_preparation_keeps_the_daemon_and_data_after_timeout(self):
@@ -539,7 +516,7 @@ class NativeGateTest(unittest.TestCase):
             run = root / "run"
             run.mkdir()
             with patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}"}, clear=False):
-                with daemon(binary, run, arm_flags("solo"), None, time.monotonic() + 45) as (rpc, data):
+                with daemon(binary, run, launch_flags(), None, time.monotonic() + 45) as (rpc, data):
                     try:
                         deadline = time.monotonic() + 15
                         while not entered.exists() and time.monotonic() < deadline:
@@ -560,24 +537,10 @@ class NativeGateTest(unittest.TestCase):
                         release.touch()
 
     def test_native_verified_checkpoint_is_actually_applied_and_graded(self):
-        for arm in ("solo", "fixed"):
-            with self.subTest(arm=arm):
-                self.check_native_delivery(arm)
-
-    def test_native_revision_returns_before_approval_and_delivers_both_corpora(self):
-        for family in ("independent", "late"):
-            with self.subTest(family=family):
-                self.check_native_delivery("revision", family)
-
-    def check_native_delivery(self, arm, family="simple"):
         binary = Path(os.environ["TERMORCHARNESS_CAMPAIGN_NATIVE_TEST"]).resolve()
-        case = Case(family, 31)
+        case = Case("simple", 31)
         codes = {f"campaign-write-{name}": f"termorcharness.write_file({name!r}, {content!r})"
                  for name, content in (case.parts() | case.discovery()).items()}
-        nodes = [{"id": Path(name).stem, "title": f"Produce {name}", "prompt": f"campaign-write-{name}"}
-                 for name in case.parts()]
-        nodes.append({"id": "check", "title": "Check combined tree", "prompt": "campaign-check-fixture",
-                      "after": [node["id"] for node in nodes], "combine": True})
         scenario = f"""
 def run_turn(thread, turn, prompt):
     global tools_sent
@@ -586,16 +549,6 @@ def run_turn(thread, turn, prompt):
         send({{"method":"rawResponseItem/completed","params":{{"threadId":thread,"turnId":turn,"item":tool_list()}}}})
     if prompt.startswith("Review the completed work independently"):
         text = '{{"status":"ready","summary":"Scripted mechanical reviewer."}}'
-    elif 'campaign-declare-fixture' in prompt:
-        ask("test-plan", "item/tool/call", {{"threadId":thread,"turnId":turn,"callId":"plan",
-             "tool":"plan_tasks","arguments":{{"tasks":{nodes!r}}}}})
-        text = {CONTINUE!r}
-    elif prompt.startswith("campaign-revision-fixture:"):
-        ask("test-revision", "item/tool/call", {{"threadId":thread,"turnId":turn,"callId":"revision",
-             "tool":"plan_tasks","arguments":json.loads(prompt.split(":", 1)[1])}})
-        text = {CONTINUE!r}
-    elif 'campaign-check-fixture' in prompt or 'campaign-submit-fixture' in prompt:
-        text = {SUBMIT!r}
     else:
         codes = {codes!r}
         code = next((code for name, code in codes.items() if name in prompt), codes["campaign-write-alpha.txt"])
@@ -616,58 +569,17 @@ def run_turn(thread, turn, prompt):
             run = root / "run"
             run.mkdir()
             owner = "desk-campaign"
-            with daemon(binary, run, arm_flags(arm), profile, time.monotonic() + 90) as (rpc, data):
+            with daemon(binary, run, launch_flags(), profile, time.monotonic() + 90) as (rpc, data):
                 start = {
                     "taskId": owner, "repo": str(repo), "engine": "codex", "placement": "worktree",
-                    "workers": arm != "solo", "permissionMode": "auto",
-                    "consigne": "campaign-declare-fixture" if arm != "solo" else "Scripted mechanical verification.",
-                    "model": "gpt-6.1-sol",
-                    "attachments": [], "runtime": {"context": False, "verify": True},
+                    "workers": False, "permissionMode": "auto", "consigne": "Scripted mechanical verification.",
+                    "model": "gpt-6.1-sol", "attachments": [], "runtime": {"context": False, "verify": True},
+                    "review": native_review(case), "requestReview": True,
                 }
-                if arm == "solo":
-                    start.update(review=native_review(case), requestReview=True)
                 rpc.call("harness_start", start)
                 recording = []
-                budget_gate(rpc, data, repo, owner, {"tokens": 100000, "usd": 2}, recording)
-                final_turn = 1
-                if arm != "solo":
-                    phase_finished(rpc, data, owner, arm, 1, CONTINUE, recording, run, True)
-                    with self.assertRaises(FileNotFoundError):
-                        (repo / "alpha.txt").read_bytes()
-                    if arm == "revision":
-                        proof = next(row["payload"]["accepted"] for row in select(events(data), "plan.node", owner)
-                                     if row["payload"]["node"] == "check" and row["payload"].get("accepted"))
-                        node = {"id": "discovery", "title": "Check the discovery",
-                                "prompt": "campaign-write-compat.txt" if case.discovery() else "campaign-check-fixture",
-                                "after": ["check"], "combine": True}
-                        revision = {"revision": {"plan": "p1", "evidence": {"node": "check", "checkpoint": proof["commit"],
-                                    "intentSeq": proof["intentSeq"]}, "task": node, "reason": "Stage 2 requirement",
-                                    "scope": "Create compat.txt" if case.discovery() else "Read-only check",
-                                    "expectedEvidence": "Verified stage 2 fixture tree"}}
-                        rpc.call("harness_send", {"taskId": owner, "consigne": "campaign-revision-fixture:" +
-                                                  json.dumps(revision), "attachments": []})
-
-                        def card_after_turn(snapshot):
-                            if any(t["taskId"] == owner and t["state"] == "idle" for t in snapshot["tasks"]):
-                                return next((card for card in snapshot["cards"] if card["name"] == "plan_tasks"), None)
-                            return None
-
-                        card = wait_snapshot(rpc, card_after_turn)
-                        self.assertTrue(card["id"].startswith("plan-revision:"))
-                        self.assertFalse(select(events(data), "plan.revised", owner))
-                        approval = {"cardId": card["id"], "decision": "allow", "scope": "once"}
-                        rpc.call("harness_answer", approval)
-                        rpc.call("harness_answer", approval)
-                        phase_finished(rpc, data, owner, arm, 2, CONTINUE, recording, run, True)
-                        self.assertEqual(len(select(events(data), "plan.revised", owner)), 1)
-                        self.assertEqual(len([e for e in select(events(data), "permission.decided", owner)
-                                              if e["payload"].get("cardId") == card["id"]]), 1)
-                    assembly = materialize_submission(rpc, data, repo, owner, case, run)
-                    self.assertEqual(assembly["proposal"]["candidate"], assembly["materialized"]["commit"])
-                    rpc.call("harness_send", {"taskId": owner, "consigne": "campaign-submit-fixture",
-                                              "attachments": [], "review": native_review(case), "requestReview": True})
-                    final_turn = 3 if arm == "revision" else 2
-                finished = phase_finished(rpc, data, owner, arm, final_turn, SUBMIT, recording, run, True)
+                start_gate(rpc, data, repo, owner, recording)
+                finished = phase_finished(rpc, data, owner, 1, SUBMIT, recording, run, True)
                 submitted = verify_submission(rpc, data, repo, owner, case, finished, run, base)
                 self.assertEqual(submitted["applied"]["commit"], submitted["commit"])
                 for name, content in (case.parts() | case.discovery()).items():

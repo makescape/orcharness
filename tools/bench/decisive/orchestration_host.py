@@ -182,23 +182,13 @@ def safe_bootstrap_card(card, repo, owner):
     )
 
 
-def arm_flags(arm):
+def launch_flags():
+    """Every arm runs under the same machine flags; only `workers` of `harness_start` differs."""
     return {
         "engine.sandbox": True,
-        "orchestration.pool": True,
-        "plan.combine": arm in ("fixed", "revision"),
-        "plan.auto-advance": arm in ("fixed", "revision"),
-        "plan.revision": arm == "revision",
-        "orchestration.mail": False,
-        "orchestration.wake": False,
-        "orchestration.schedule-proposals": False,
         "orchestration.systems": False,
-        "orchestration.cross-project": False,
-        "schedules": False,
-        "kernel.rlm": False,
         "runtime.verify": False,
         "runtime.context": False,
-        "quota.fallback": False,
     }
 
 
@@ -208,8 +198,8 @@ def check_host(rpc):
         raise RunError(f"termorcharness unavailable: {status.get('reason')}")
     if status.get("sandbox") in (None, "host", "container") or status.get("engineSandbox") is not True:
         raise RunError("Native sandbox with engine isolation is required")
-    if any((status.get(key) or 0) < 1 for key in ("poolProtocol", "planControlProtocol", "reviewProtocol")):
-        raise RunError("termorcharnessd does not report native plan control, shared budget and review protocols")
+    if any((status.get(key) or 0) < 1 for key in ("planControlProtocol", "reviewProtocol")):
+        raise RunError("termorcharnessd does not report native plan control and review protocols")
     return status
 
 

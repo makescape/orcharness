@@ -10,16 +10,15 @@ This repository owns execution independently of its consumers. No app checkout o
 - `src/`: the CLI facade. `tests/`: end-to-end verification.
 
 Dependencies flow from platform/protocol/MCP through kernel/storage/Git to core, engines and host. Core has no concrete
-engine dependency. Tauri never enters this workspace. Only the host uses reqwest.
+engine dependency. No desktop UI code enters this workspace. Only the host uses reqwest.
 
 The Cargo feature `orchestration` of `termorcharness-core` (on by default, forwarded by `termorcharness-host` and the CLI) gates writing
 workers (`spawn_task`, `wait`, `result`), orchestration plans (`plan_tasks`) and the auxiliary engines of the experimental
 task loop (review, compaction summary). This layer remains experimental; general activation awaits the decisive benchmark. Without the feature the
 worker tools are never announced, `runtime.context` and `runtime.verify` are refused, `reviewProtocol` is 0, and past
 journal events stay readable; declared agents and `delegate` stay. Core alone: `cargo test -p termorcharness-core --no-default-features`.
-Coordinator/worker messaging is separately gated:
-`orchestration.mail` gates `send_task` and ordinary delivery; `orchestration.wake` gates completion
-mail and idle coordinator wakes, with a separate per-session opt-in. Both default off; see [workers.md](workers.md#messaging).
+Workers exchange no messages with their coordinator; the wakes of `kernel.jobs` keep a per-session opt-out
+([workers.md](workers.md#wakes-and-queued-turns)).
 
 The security model (trust boundaries, what each mode and platform sandbox prevents, known bypasses, secrets) is
 summarized in [SECURITY.md](../../SECURITY.md), which links each guarantee to its topic page.

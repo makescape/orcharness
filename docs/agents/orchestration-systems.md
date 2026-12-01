@@ -7,11 +7,10 @@ desktop also gates package controls behind its `systems` development feature.
 
 A schema version 1 directory has `system.json`, `orchestrator.md`, and may
 contain `agents/<name>.md`, `skills/<name>/SKILL.md` and its resources,
-`rules.md`, `mcp.json`, and `schedules.json`. The manifest lists agents and
+`rules.md` and `mcp.json`; a `schedules.json` in an older package is accepted and ignored. The manifest lists agents and
 skills by name. A delegation allowlist names agents listed in the manifest.
 `maxMode` accepts `plan`, `ask` or `auto`. `requires` names flags checked
-when binding a session. Schedule declarations are inert in this milestone
-until the human approval flow exists.
+when binding a session.
 
 Import reads one bounded snapshot of the selected directory without following
 links. It validates the captured bytes and hashes the sorted list of relative

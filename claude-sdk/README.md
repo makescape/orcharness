@@ -23,17 +23,12 @@ The harness owns construction: `bun run build` produces the native executable an
 version, SDK version, bridge protocol, target triple, executable name and SHA-256. Deliver the executable with its
 manifest; never mix files from different builds.
 
-The desktop script `apps/desktop/scripts/build-claude-sdk.ts` only validates and stages these artifacts. It neither
-installs SDK dependencies nor compiles bridge sources. From `apps/desktop`, run `bun run build:sdk` for the native
-payload, or `bun scripts/build-claude-sdk.ts --server` for server payloads. The default artifact root is
-`claude-sdk/dist`; set `TERMORCHARNESS_CLAUDE_SDK_ARTIFACTS` to consume an extracted delivery without bridge sources.
-That root contains the native payload and server target subdirectories. Version, platform, protocol or checksum
-mismatches fail before staging. Rust additionally checks the exact SDK version during the runtime handshake.
-
-Local `desktop:dev` and release orchestration build harness artifacts explicitly unless an artifact root is supplied.
-Direct `tauri build` and `build:server` consume existing artifacts: build native/server harness payloads first.
-Tauri continues to sign and bundle the native sidecar. End users need neither Bun nor `node_modules`: dependencies
-are bundled in the executable.
+A client application only validates and stages these artifacts: it neither installs SDK dependencies nor compiles
+bridge sources. The default artifact root is `claude-sdk/dist`; set `TERMORCHARNESS_CLAUDE_SDK_ARTIFACTS` to consume an
+extracted delivery without bridge sources. That root contains the native payload and server target subdirectories.
+Version, platform, protocol or checksum mismatches fail before staging. Rust additionally checks the exact SDK version
+during the runtime handshake. End users need neither Bun nor `node_modules`: dependencies are bundled in the
+executable.
 `dist/`, `node_modules/`, and Bun's temporary compilation files are generated artifacts.
 
 The Linux musl server payload is dynamically linked: it requires the architecture's musl ELF loader and a

@@ -221,7 +221,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   instance, and disabled instance. Sign-in remains account reading.
 - `InstanceSpec` on each `ENGINES` entry: Claude (`claude-home`, borrowed CLI), Codex (`codex-home`, borrowed CLI) and
   every ACP agent (`acp/<id>`, `agent-providers`).
-- Read: `harness_provider_instances` (Tauri, RPC), and `loadProviderInstances(host)` in the console, which returns
+- Read: `harness_provider_instances` (RPC), and `loadProviderInstances(host)` in the console, which returns
   `null` for an older `termorcharness-server`. The command is not in `STARTS_WORK`: it is a read, and the import write is only
   a side effect. No screen changes.
 - Tests: `providers::tests` (11), one branch in `rpc::tests`, `tests/provider-instances.test.ts`.
@@ -328,12 +328,12 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
     "Se déconnecter" (Sign out) for the default account, which cannot be removed.
 - The API key is sent once in `harness_provider_instance_add`, neither kept nor redisplayed by the console. It is
   behind the `api-keys` dev feature.
-- Not verified on screen: mcp-app-desktop does not attach to the current `tauri dev`.
+- Not verified on screen.
 - Still per provider, not per instance: analytics.
 - `AddConnectionMenu` and `AddAccountDialog` were no longer used by any screen: removed on 09/11/2026, with their test.
 
 **Step 6 on the host, completed on 08/11/2026: sessions start on an instance, and the window manages instances.**
-- `harness_provider_instance_add`, `_update` and `_remove` (Tauri and RPC, in `STARTS_WORK`) go through
+- `harness_provider_instance_add`, `_update` and `_remove` (RPC, in `STARTS_WORK`) go through
   `providers/manage.rs`.
 - A subscription instance remains an account of its engine: it is created, renamed and removed through account calls.
 - An "API key" instance:
@@ -452,7 +452,7 @@ Sources: [OpenRouter streaming](https://openrouter.ai/docs/api-reference/streami
 `termorcharness-host/src/model_catalog/` keeps two embedded public snapshots: `models-dev.json` (community-wide reference,
 `https://models.dev/api.json?type=all`, MIT license retained alongside it) and `openrouter.json` (official catalog,
 `https://openrouter.ai/api/v1/models`). `snapshot.json` keeps download date, URLs and SHA-256 values; tests check
-fingerprints and schemas. `cd apps/desktop && bun run models:update` refreshes snapshots for the next build, without a key
+fingerprints and schemas. The client app's `bun run models:update` refreshes snapshots for the next build, without a key
 or additional dependency.
 
 When each host starts, the service copies snapshots to `<data>/model-catalog/` if they are not already there. Each
@@ -473,7 +473,7 @@ prove account access or replace Codex or Claude Code catalogs. Direct connection
 current engine until integration of the shared API engine.
 
 `harness_model_catalog` (`engine`, `provider`) exposes a preview of this local data, without an instance or key, over
-Tauri and RPC. It refuses an endpoint not declared by the engine and returns `source`, `fetchedAtMs`, `error`, `models`
+RPC. It refuses an endpoint not declared by the engine and returns `source`, `fetchedAtMs`, `error`, `models`
 (`id`, `name`, `context`, `compatible`). `compatible: null` means the public catalog does not prove compatibility;
 only the standalone OpenRouter driver determines it using its text/tools filter. This read does not start an engine
 process or trigger a download.
