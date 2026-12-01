@@ -2384,6 +2384,10 @@ mod tests {
                 "CAP_SYS_RESOURCE ou CAP_SYS_ADMIN en vigueur : RLIMIT_NPROC non appliqué",
             );
         }
+        // SAFETY: plain syscall.
+        if unsafe { libc::getuid() } == 0 {
+            return crate::testing::skip("uid réel 0 : RLIMIT_NPROC non appliqué");
+        }
         let (ours, theirs) = socket_pair().unwrap();
         let child = super::super::run::fork_for_test();
         if child == 0 {
