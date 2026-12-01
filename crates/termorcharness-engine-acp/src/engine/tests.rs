@@ -43,6 +43,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
         activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
         last_activity: None,
         prompt_accepted: false,
+        model_refused: false,
         prompt: None,
         steps: VecDeque::new(),
         waiting: None,

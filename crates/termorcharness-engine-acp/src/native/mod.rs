@@ -184,6 +184,8 @@ pub struct NativeAcpEngine {
     activity_window: Duration,
     last_activity: Option<Instant>,
     prompt_accepted: bool,
+    /// The last `start_turn` failed on the model set ([`Engine::model_refused`]).
+    model_refused: bool,
     /// Id of the running `session/prompt`.
     prompt: Option<Value>,
     steps: VecDeque<EngineStep>,
@@ -229,6 +231,7 @@ impl NativeAcpEngine {
             activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
             last_activity: None,
             prompt_accepted: false,
+            model_refused: false,
             prompt: None,
             steps: VecDeque::new(),
             waiting: None,
@@ -467,6 +470,7 @@ impl Engine for NativeAcpEngine {
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.prompt_accepted = false;
+        self.model_refused = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("agent ACP arrêté : {reason}")));
         }
@@ -475,7 +479,10 @@ impl Engine for NativeAcpEngine {
         }
         self.steps.clear();
         self.open_session()?;
-        self.apply_model()?;
+        if let Err(error) = self.apply_model() {
+            self.model_refused = true;
+            return Err(error);
+        }
         let mut prompt = Vec::new();
         if let Some(notes) = self.notes.take() {
             prompt.push(json!({ "type": "text", "text": notes }));
@@ -507,6 +514,10 @@ impl Engine for NativeAcpEngine {
 
     fn prompt_accepted(&self) -> bool {
         self.prompt_accepted
+    }
+
+    fn model_refused(&self) -> bool {
+        self.model_refused
     }
 
     fn watch_stop(&mut self, stop: termorcharness_core::engine::StopProbe) {
