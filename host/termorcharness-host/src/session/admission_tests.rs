@@ -709,9 +709,19 @@ fn a_keyed_request_with_images_survives_a_crash_and_the_journal_keeps_no_base64(
         harness: reopened_harness(&f._dir.path().join("data")),
         dir: f._dir.path().join("data"),
     };
-    let (turn, _) = queue.recover("c").unwrap().remove(0);
+    let (turn, id) = queue.recover("c").unwrap().remove(0);
     assert!(turn.attachments.is_empty());
     assert_eq!(turn.images.len(), 1);
+    // Once its turn is journaled, the admission's staged bytes are gone.
+    let staged = f
+        ._dir
+        .path()
+        .join("data/runtime-context/c/queued-turns")
+        .join(&id);
+    assert!(staged.join("image-0").is_file());
+    queue::release(&f._dir.path().join("data"), "c", &id);
+    assert!(!staged.exists());
+    queue::release(&f._dir.path().join("data"), "c", "../../outside");
     assert_eq!(
         (
             turn.images[0].sha256.as_str(),

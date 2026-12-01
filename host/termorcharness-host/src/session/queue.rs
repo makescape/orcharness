@@ -5,6 +5,27 @@ use crate::attachments::RequestIdentity;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+/// The staged files and images of an admission whose turn is journaled (`turn.started`, or
+/// its failure): recovery never reads them again, and they leave the disk now rather than
+/// with the task. An id that is not an admission's (hex) names nothing.
+pub(crate) fn release(data_dir: &std::path::Path, task: &str, id: &str) {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let staged = data_dir
+        .join("runtime-context")
+        .join(task)
+        .join("queued-turns")
+        .join(id);
+    if let Err(error) = std::fs::remove_dir_all(&staged) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "[termorcharness] pièces jointes d’une admission jouée non retirées : {error}"
+            );
+        }
+    }
+}
+
 pub(crate) struct Queue {
     pub harness: Arc<Harness>,
     pub dir: PathBuf,
