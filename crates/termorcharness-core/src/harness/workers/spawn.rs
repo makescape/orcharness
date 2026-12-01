@@ -194,6 +194,7 @@ the user resumes them.",
         let launch = launch(task, source.as_ref(), spawn).map_err(Refusal::Model)?;
         let identity = worker_identity(source.as_ref(), &launch.engine)
             .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?;
+        // RETIRED(wp6): automatic plans are deleted.
         if let Some(expected) = slot.and_then(|slot| slot.route) {
             if !source.isolated_worker_engine(&launch.engine)
                 || launch_digest(&launch, &identity) != expected
@@ -215,7 +216,8 @@ the user resumes them.",
                 )
                 .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?,
         };
-        // A combining node: its files start from `base` with its dependencies' changes.
+        // RETIRED(wp6): plan combine is deleted. A combining node: its files start from
+        // `base` with its dependencies' changes.
         let combined = match slot.and_then(|s| s.combine) {
             Some(combine) => Some(
                 combine
@@ -273,7 +275,8 @@ the user resumes them.",
             };
             self.taint_from_start(&mut worker_task, coordinator)?;
         }
-        // The changes it starts with may carry what their workers saw.
+        // RETIRED(wp6): plan combine is deleted. The changes it starts with may carry
+        // what their workers saw.
         for tainted in slot.and_then(|s| s.combine).map_or(&[][..], |c| &c.tainted) {
             let source = TaintSource::Worker {
                 task: tainted.clone(),
