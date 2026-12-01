@@ -243,7 +243,7 @@ impl Harness {
             let mut text: Vec<String> = statuses.iter().map(WorkerStatus::line).collect();
             text.extend(plans.iter().map(crate::harness::PlanView::lines));
             if let Some(note) = self.paused_plan_note(&task.id)? {
-                text.push(note.into());
+                text.push(note);
             }
             text.push(INTERRUPTED.to_owned());
             return Ok(WorkerReply::from((text.join("\n"), Vec::new())));
@@ -266,7 +266,7 @@ impl Harness {
         let mut text: Vec<String> = statuses.iter().map(WorkerStatus::line).collect();
         text.extend(plans.iter().map(crate::harness::PlanView::lines));
         if let Some(note) = self.paused_plan_note(&task.id)? {
-            text.push(note.into());
+            text.push(note);
         }
         if !reply.text.is_empty() {
             text.push(reply.text);

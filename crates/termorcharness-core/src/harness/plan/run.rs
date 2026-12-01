@@ -118,21 +118,41 @@ impl Harness {
     }
 
     /// What `wait` tells the model of paused plan admissions: to resume the plan, unless
-    /// only retired plans are open, whose resume [`Self::set_plan_paused`] refuses.
+    /// only retired plans are open, whose resume [`Self::set_plan_paused`] refuses. With
+    /// both kinds open, it names the plans a resume advances and those it never will.
     pub(in crate::harness) fn paused_plan_note(
         &self,
         task_id: &str,
-    ) -> Result<Option<&'static str>, HarnessError> {
+    ) -> Result<Option<String>, HarnessError> {
         let events = self.events_of(task_id)?;
         if !plan_paused(&events) {
             return Ok(None);
         }
-        Ok(Some(if only_retired_open(&replayed(&events)) {
-            "Plan admissions are paused by the user, and the plans still open use a removed \
-             orchestration feature: they never advance again and cannot be resumed. Declare a \
-             new plan for their remaining steps."
-        } else {
-            "Plan admissions are paused by the user; resume the plan to continue."
+        let plans = replayed(&events);
+        let open = |retired: bool| -> Vec<&str> {
+            plans
+                .iter()
+                .filter(|plan| plan.retired == retired && !plan.view.finished())
+                .map(|plan| plan.view.id.as_str())
+                .collect()
+        };
+        let named = |ids: &[&str]| match ids {
+            [id] => format!("plan {id}"),
+            ids => format!("plans {}", ids.join(", ")),
+        };
+        let (ordinary, retired) = (open(false), open(true));
+        Ok(Some(match (ordinary.is_empty(), retired.is_empty()) {
+            (true, false) => "Plan admissions are paused by the user, and the plans still open \
+                 use a removed orchestration feature: they never advance again and cannot be \
+                 resumed. Declare a new plan for their remaining steps."
+                .into(),
+            (false, false) => format!(
+                "Plan admissions are paused by the user. Resuming advances {} only; {} uses a \
+                 removed orchestration feature, never advances again and cannot be resumed.",
+                named(&ordinary),
+                named(&retired)
+            ),
+            _ => "Plan admissions are paused by the user; resume the plan to continue.".into(),
         }))
     }
 
