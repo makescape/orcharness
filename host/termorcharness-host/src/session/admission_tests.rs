@@ -738,7 +738,8 @@ fn a_keyed_request_with_images_survives_a_crash_and_the_journal_keeps_no_base64(
 }
 
 /// An admission recovery cannot restore (its staged file altered) is declared failed in
-/// the journal first, and only then are its staged bytes deleted.
+/// the journal first, and only then are its staged bytes deleted: when that journal write
+/// fails, the bytes stay for the next recovery, which deletes them once it succeeds.
 #[test]
 fn recovery_deletes_the_staged_bytes_of_an_admission_it_declares_failed() {
     let f = Fixture::new();
@@ -777,6 +778,26 @@ fn recovery_deletes_the_staged_bytes_of_an_admission_it_declares_failed() {
         .to_owned();
     let staged = data.join("runtime-context/c/queued-turns").join(&id);
     std::fs::write(staged.join("image-0"), b"altered").unwrap();
+    // The journal refuses the failure's entry: nothing is deleted.
+    let sqlite = rusqlite::Connection::open(data.join("journal.sqlite3")).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TRIGGER refuse_admission_failed BEFORE INSERT ON events \
+             WHEN NEW.kind = 'turn.admission_failed' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+    assert!(queue.recover("c").is_err());
+    assert!(staged.join("image-0").is_file());
+    assert!(!queue
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "turn.admission_failed"));
+    sqlite
+        .execute_batch("DROP TRIGGER refuse_admission_failed;")
+        .unwrap();
     assert!(queue.recover("c").unwrap().is_empty());
     assert!(queue
         .harness
