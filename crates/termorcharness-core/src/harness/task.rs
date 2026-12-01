@@ -303,8 +303,6 @@ pub struct Task {
     /// The model and effort of the session's own engine, as its host last set them
     /// ([`Task::set_model`]); empty while the engine runs on its defaults.
     pub(super) model: crate::engine::ModelChoice,
-    /// Whether the last turn's message reached its engine ([`Task::message_sent`]).
-    pub(super) message_sent: Option<bool>,
     /// Where workers run (`spawn_task`); `None` leaves the task without the worker tools.
     #[cfg(feature = "orchestration")]
     pub(super) workers: Option<Arc<dyn WorkerSource>>,
@@ -487,13 +485,6 @@ impl Task {
     /// workers and sub-agents on the same engine inherit ([`Task::inherited_model`]).
     pub fn set_model(&mut self, choice: &crate::engine::ModelChoice) {
         self.model = choice.clone();
-    }
-
-    /// Whether the last turn's message reached its engine: `Some(false)` when the engine
-    /// refused to start it ([`crate::engine::Engine::start_turn`] failed, so nothing was
-    /// sent), `None` when the turn ended before asking it.
-    pub fn message_sent(&self) -> Option<bool> {
-        self.message_sent
     }
 
     /// What a worker or a sub-agent on `engine` runs on when neither its call nor its
@@ -1020,7 +1011,6 @@ impl Harness {
             agents_stop: Arc::default(),
             turn_control: TurnControl::default(),
             model: Default::default(),
-            message_sent: None,
             #[cfg(feature = "orchestration")]
             workers: None,
             coordinator: None,

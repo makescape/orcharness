@@ -485,10 +485,10 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
 }
 
 /// A session reopened on a model its ACP agent took at `set_model` and refused when the
-/// turn starts, before the message is sent: the turn runs on the agent's defaults, once,
-/// and the refusal is journaled with what was kept.
+/// turn starts: that turn fails once, saying to choose another model, its message never
+/// sent again; the next message without a model runs on the agent's defaults.
 #[test]
-fn a_journaled_model_refused_when_the_turn_starts_falls_back_to_the_defaults() {
+fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run() {
     let Some(bench) = Bench::start_with("desk-model-gone", "text", &["FAKE_MODELS=1"]) else {
         return;
     };
@@ -517,7 +517,11 @@ fn a_journaled_model_refused_when_the_turn_starts_falls_back_to_the_defaults() {
             false,
         )
         .unwrap();
-    assert_eq!(bench.idle(), None);
+    let error = bench.idle().expect("the turn on the refused model fails");
+    assert!(
+        error.contains("a refusé le modèle") && error.contains("Choisis-en un autre"),
+        "{error}"
+    );
     let notice = bench.event("engine.scripted.model_not_restored").payload;
     assert_eq!(notice["model"], "m2");
     assert_eq!(notice["effort"], "high");
@@ -525,14 +529,25 @@ fn a_journaled_model_refused_when_the_turn_starts_falls_back_to_the_defaults() {
         notice["kept"],
         serde_json::json!({"model": null, "effort": null, "fast": null})
     );
+    assert_eq!(bench.send("Ensuite"), None);
     let log = std::fs::read_to_string(bench.log()).unwrap();
-    let prompts = log
-        .lines()
-        .filter(|line| line.contains("session/prompt") && line.contains("Encore"))
-        .count();
-    assert_eq!(prompts, 1, "{log}");
-    let kinds = bench.kinds();
-    assert_eq!(kinds.last().map(String::as_str), Some("turn.finished"));
+    let lines = |what: &[&str]| {
+        log.lines()
+            .filter(|line| what.iter().all(|w| line.contains(w)))
+            .count()
+    };
+    // Sent once each: the refused turn's message never, the next one on the defaults.
+    assert_eq!(lines(&["session/prompt", "Encore"]), 0, "{log}");
+    assert_eq!(lines(&["session/prompt", "Ensuite"]), 1, "{log}");
+    assert_eq!(
+        lines(&["session/set_config_option", "\"value\": \"m2\""]),
+        1,
+        "{log}"
+    );
+    let events = bench.events();
+    let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+    // Bonjour, Sur m2, Encore (failed), Ensuite.
+    assert_eq!((count("turn.started"), count("turn.failed")), (4, 1));
     bench.close();
 }
 
@@ -663,10 +678,11 @@ fn picky_harness(dir: &Path) -> (termorcharness_core::Harness, PathBuf) {
 }
 
 /// The journaled model and effort are restored when the engine accepts them; one gone
-/// from its catalog is journaled as not restored and the session goes on with the
-/// engine's defaults; a refusal of a model named since is the turn's error.
+/// from its catalog is journaled as not restored and the turn runs on the engine's
+/// defaults. A named model the engine refuses fails its turn and never stays the
+/// session's: the next turn without a model runs on the defaults.
 #[test]
-fn a_journaled_model_the_engine_refuses_never_blocks_a_reopening() {
+fn a_model_the_engine_refuses_never_blocks_the_next_message() {
     use termorcharness_core::engine::ModelChoice;
     if termorcharness_sandbox::testing::backend_or_skip().is_none()
         || termorcharness_kernel::find_python().is_none()
@@ -682,40 +698,53 @@ fn a_journaled_model_the_engine_refuses_never_blocks_a_reopening() {
         fast: None,
     };
     let journaled = |model: &str| super::Models {
+        id: "picky",
         session: Some(choice(model)),
-        unproven: true,
         applied: None,
     };
     let mut engine = Picky {
         catalog: &["m2"],
         set: None,
     };
+    let notices = |harness: &termorcharness_core::Harness| {
+        harness
+            .journal()
+            .task_events("picky")
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "engine.picky.model_not_restored")
+            .map(|e| e.payload)
+            .collect::<Vec<_>>()
+    };
 
     let mut models = journaled("m2");
     models
-        .apply_session(&harness, &mut task, &mut engine)
+        .choose(&harness, &mut task, &mut engine, None)
         .unwrap();
     assert_eq!(engine.set, Some(choice("m2")));
 
     let mut models = journaled("gone");
     models
-        .apply_session(&harness, &mut task, &mut engine)
+        .choose(&harness, &mut task, &mut engine, None)
         .unwrap();
     assert_eq!(engine.set, Some(ModelChoice::default()));
     assert_eq!(models.session, None);
-    let events = harness.journal().task_events("picky").unwrap();
-    let notice = events
-        .iter()
-        .find(|e| e.kind == "engine.picky.model_not_restored")
-        .expect("refusal journaled");
-    assert_eq!(notice.payload["model"], "gone");
-    assert_eq!(notice.payload["effort"], "high");
+    assert_eq!(notices(&harness)[0]["model"], "gone");
 
-    let mut models = journaled("gone");
-    models.unproven = false;
-    assert!(models
-        .apply_session(&harness, &mut task, &mut engine)
-        .is_err());
+    let mut models = journaled("m2");
+    models
+        .choose(&harness, &mut task, &mut engine, None)
+        .unwrap();
+    let named = models.choose(&harness, &mut task, &mut engine, Some(choice("other")));
+    assert!(named.is_err());
+    assert_eq!(notices(&harness)[1]["model"], "other");
+    models
+        .choose(&harness, &mut task, &mut engine, None)
+        .unwrap();
+    assert_eq!(engine.set, Some(ModelChoice::default()));
+    // Never journaled as the session's: a reopened session goes on with the defaults.
+    let events = harness.journal().task_events("picky").unwrap();
+    assert_eq!(super::journaled_model(&events, "picky").unwrap(), None);
     harness.close_task(task).unwrap();
 }
 
@@ -762,12 +791,12 @@ fn claude_refusing_the_journaled_effort_after_its_model_keeps_neither() {
     engine.set_cwd(task.worktree.path.clone());
     engine.warm().unwrap();
     let mut models = super::Models {
+        id: "claude",
         session: Some(ModelChoice {
             model: Some("claude-opus-5-5".into()),
             effort: Some("max".into()),
             fast: None,
         }),
-        unproven: true,
         applied: None,
     };
     models
