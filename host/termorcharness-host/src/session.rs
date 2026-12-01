@@ -410,6 +410,8 @@ impl Session {
         let Some(first) = first else {
             return Self::launch_prepared(harness, shared, spec, queue, system_id, prepared);
         };
+        // The caller's own model and effort, which its turn sets over the journaled ones.
+        let chosen = first.model.is_some();
         let initial = match (&queue, spec.origin) {
             (Some(queue), Origin::Reopen) if identity.is_some() => queue
                 .reopen_keyed(&spec.task_id, first, identity.expect("checked"), &response)?
@@ -435,7 +437,9 @@ impl Session {
         let thread = std::thread::Builder::new()
             .name(format!("termorcharness-task-{}", spec.task_id))
             .spawn(move || {
-                guarded(&worker, || run(&harness, &worker, spec, inbox, None));
+                guarded(&worker, || {
+                    run(&harness, &worker, spec, inbox, None, chosen)
+                });
                 if worker.view().state == TaskState::Failed {
                     if let Err(error) = harness.journal().append(
                         &task_id,
@@ -489,7 +493,9 @@ impl Session {
         let thread = std::thread::Builder::new()
             .name(format!("termorcharness-task-{}", spec.task_id))
             .spawn(move || {
-                guarded(&worker, || run(&harness, &worker, spec, inbox, Some(warm)));
+                guarded(&worker, || {
+                    run(&harness, &worker, spec, inbox, Some(warm), false)
+                });
                 if worker.view().state == TaskState::Failed {
                     if let Err(error) = harness.journal().append(
                         &task_id,
@@ -833,6 +839,7 @@ fn run(
     mut spec: Spec,
     inbox: Receiver<Command>,
     warm: Option<Warm>,
+    chosen: bool,
 ) {
     if spec.origin == Origin::New && spec.placement == Placement::Folder {
         if let Err(error) = workspace::check_size(&spec.repo) {
@@ -967,7 +974,7 @@ fn run(
     // engine connects. `runtime.context` sets the engine up in its first turn.
     let ahead = warm.is_some()
         && !termorcharness_core::harness::RuntimeOptions::from_flags(&spec.flags).context;
-    let mut engine = match LiveEngine::start(harness, &mut task, launch, recap, ahead) {
+    let mut engine = match LiveEngine::start(harness, &mut task, launch, recap, ahead, chosen) {
         Ok(engine) => engine,
         Err(error) => {
             let _ = harness.close_task(task);

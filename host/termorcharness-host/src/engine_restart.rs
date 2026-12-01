@@ -161,6 +161,44 @@ pub(crate) fn journaled_model(
     }))
 }
 
+/// The model and effort a reopened session goes on with: the last ones journaled for
+/// this engine. `chosen`: the caller's first turn names its own, which that turn sets
+/// instead, so the journaled one is not tried. One the engine refuses (a model gone
+/// from its catalog, an effort it does not expose) never blocks the reopening: it is
+/// journaled (`engine.<id>.model_not_restored`) and the engine stays on its default.
+fn restore_model(
+    harness: &Harness,
+    task: &mut Task,
+    engine: &mut dyn Engine,
+    id: &str,
+    chosen: bool,
+) -> Result<Option<ModelChoice>, String> {
+    if chosen {
+        return Ok(None);
+    }
+    let events = harness
+        .journal()
+        .task_events(&task.id)
+        .map_err(|e| e.to_string())?;
+    let Some(choice) = journaled_model(&events, id)? else {
+        return Ok(None);
+    };
+    if let Err(error) = engine.set_model(&choice) {
+        harness
+            .record_engine_fact(
+                &task.id,
+                id,
+                "model_not_restored",
+                serde_json::json!({"model": choice.model, "effort": choice.effort,
+                    "fast": choice.fast, "error": error.to_string()}),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
+    task.set_model(&choice);
+    Ok(Some(choice))
+}
+
 /// The engine of one session, and the restarts it had.
 pub(crate) struct LiveEngine {
     launch: Launch,
@@ -183,19 +221,10 @@ impl LiveEngine {
         launch: Launch,
         recap: Option<String>,
         ahead: bool,
+        chosen: bool,
     ) -> Result<Self, String> {
         let mut engine = launch.connect(harness, task, recap, ahead)?;
-        // A reopened session goes on with the model and effort last chosen on this engine;
-        // a turn that names its own sets it over this one.
-        let events = harness
-            .journal()
-            .task_events(&task.id)
-            .map_err(|e| e.to_string())?;
-        let model = journaled_model(&events, launch.engine.id())?;
-        if let Some(choice) = &model {
-            engine.set_model(choice).map_err(|e| e.to_string())?;
-            task.set_model(choice);
-        }
+        let model = restore_model(harness, task, engine.as_mut(), launch.engine.id(), chosen)?;
         Ok(Self {
             launch,
             engine: Some(engine),

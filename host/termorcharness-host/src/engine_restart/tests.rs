@@ -483,3 +483,117 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
     );
     bench.close();
 }
+
+/// An engine with a catalog: it refuses any other model, and keeps the effort it is given.
+struct Picky {
+    catalog: &'static [&'static str],
+    asked: Vec<termorcharness_core::engine::ModelChoice>,
+    set: Option<termorcharness_core::engine::ModelChoice>,
+}
+
+impl termorcharness_core::engine::Engine for Picky {
+    fn name(&self) -> &str {
+        "picky"
+    }
+    fn set_model(
+        &mut self,
+        choice: &termorcharness_core::engine::ModelChoice,
+    ) -> Result<(), termorcharness_core::engine::EngineError> {
+        self.asked.push(choice.clone());
+        if !choice
+            .model
+            .as_deref()
+            .is_some_and(|model| self.catalog.contains(&model))
+        {
+            return Err(termorcharness_core::engine::EngineError(
+                "modèle absent du catalogue".into(),
+            ));
+        }
+        self.set = Some(choice.clone());
+        Ok(())
+    }
+    fn start_turn(
+        &mut self,
+        _consigne: &str,
+    ) -> Result<(), termorcharness_core::engine::EngineError> {
+        Ok(())
+    }
+    fn next(
+        &mut self,
+        _last: Option<termorcharness_core::engine::ToolResult>,
+    ) -> Result<termorcharness_core::engine::EngineStep, termorcharness_core::engine::EngineError>
+    {
+        Ok(termorcharness_core::engine::EngineStep::Done)
+    }
+}
+
+/// A reopened session restores the journaled model and effort when its engine accepts
+/// them; one gone from the engine's catalog is journaled as not restored and the session
+/// goes on with the engine's default; a model the caller sends replaces it untried.
+#[test]
+fn a_journaled_model_the_engine_refuses_never_blocks_a_reopening() {
+    use termorcharness_core::engine::ModelChoice;
+    use termorcharness_core::permissions::{Decision, StaticApprover};
+    use termorcharness_core::{HarnessConfig, NullSink};
+    if termorcharness_sandbox::testing::backend_or_skip().is_none()
+        || termorcharness_kernel::find_python().is_none()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repository(dir.path());
+    let harness = termorcharness_core::Harness::open(
+        HarnessConfig::new(dir.path().join("data")),
+        std::sync::Arc::new(StaticApprover(Decision::Allow)),
+        std::sync::Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "picky", "HEAD").unwrap();
+    let select = |model: &str| {
+        harness
+            .journal()
+            .append(
+                "picky",
+                None,
+                "task.model_selected",
+                serde_json::json!({"engine": "picky", "model": model, "effort": "high",
+                    "fast": null}),
+            )
+            .unwrap();
+    };
+    let picky = || Picky {
+        catalog: &["m2"],
+        asked: Vec::new(),
+        set: None,
+    };
+    let kept = ModelChoice {
+        model: Some("m2".into()),
+        effort: Some("high".into()),
+        fast: None,
+    };
+
+    select("m2");
+    let mut engine = picky();
+    let restored = super::restore_model(&harness, &mut task, &mut engine, "picky", false);
+    assert_eq!(restored.unwrap(), Some(kept.clone()));
+    assert_eq!(engine.set, Some(kept));
+
+    select("gone");
+    let mut engine = picky();
+    let restored = super::restore_model(&harness, &mut task, &mut engine, "picky", false);
+    assert_eq!(restored.unwrap(), None);
+    assert_eq!(engine.set, None);
+    let events = harness.journal().task_events("picky").unwrap();
+    let notice = events
+        .iter()
+        .find(|e| e.kind == "engine.picky.model_not_restored")
+        .expect("refusal journaled");
+    assert_eq!(notice.payload["model"], "gone");
+    assert_eq!(notice.payload["effort"], "high");
+
+    let mut engine = picky();
+    let restored = super::restore_model(&harness, &mut task, &mut engine, "picky", true);
+    assert_eq!(restored.unwrap(), None);
+    assert!(engine.asked.is_empty(), "{:?}", engine.asked);
+    harness.close_task(task).unwrap();
+}

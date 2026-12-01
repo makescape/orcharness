@@ -175,7 +175,9 @@ a context change.
 
 A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier). A session reopened
 on the same engine sets its new engine to the last one before its first turn, so workers that inherit it get it too; a
-turn that names its own model replaces it. Another engine starts on its defaults.
+resume that names its own model sets that one instead, and the journaled one is not tried. One the engine refuses (a
+model gone from its catalog, an effort it does not expose) never blocks the reopening: it is journaled
+(`engine.<id>.model_not_restored`) and the engine starts on its defaults. Another engine starts on its defaults.
 
 Claude SDK can resume its persisted session, with its exact ID and provider root recorded. The native cache is marked
 incomplete before actions, then complete after checkpoint. Deleting the task removes its transcripts and subfolders with
