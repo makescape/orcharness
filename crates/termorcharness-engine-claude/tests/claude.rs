@@ -2826,3 +2826,60 @@ fn a_stop_during_a_cold_start_ends_the_turn_before_its_prompt() {
     assert_eq!(summary.executed, 1);
     harness.close_task(task).unwrap();
 }
+
+/// A Stop that comes while Claude Code's start waits for its `initialize` answer (after the
+/// MCP handshake, so no other frame wakes the wait), which then arrives within the same
+/// `STOP_POLL` slice: the stop is looked at again before the prompt, which is never sent.
+#[test]
+fn a_stop_answered_by_a_late_initialize_still_sends_no_prompt() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "tool"),
+        ("FAKE_INIT_DELAY", "0.8"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-init-race", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        let log = fake.dir.path().join("fake.log");
+        std::thread::spawn(move || {
+            let waited = std::time::Instant::now();
+            while !std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("mcp_initialize")
+            {
+                assert!(
+                    waited.elapsed() < Duration::from_secs(20),
+                    "no MCP handshake"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+        })
+    };
+    let error = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    assert!(prompts(&fake).is_empty(), "{:?}", prompts(&fake));
+    drop(admitted);
+    harness.close_task(task).unwrap();
+}

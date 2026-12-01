@@ -947,6 +947,9 @@ impl Engine for ClaudeEngine {
                 .map_err(err)?;
             self.applied_permission_mode = Some(mode);
         }
+        // A stop raised while a control wait above got its answer in the same `STOP_POLL`
+        // slice: looked at once more, so the prompt is never sent after it.
+        self.stop_probe.check()?;
         let prompt_id = client_uuid();
         let process = self.ensure_process()?;
         process

@@ -53,7 +53,7 @@ FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, 
                    output limit before any answer; the retry hangs until interrupted
 FAKE_TURN=api_retry  for FAKE_FOR seconds (default 2.5), an `api_retry` every 0.3 s (529, overloaded) and
                    nothing else, then the turn goes on as `tool`
-FAKE_INIT_DELAY=s  `initialize` is answered s seconds late (a cold start)
+FAKE_INIT_DELAY=s  `initialize` is answered s seconds late (a cold start), after its MCP handshake
 FAKE_LATE=s        the interrupted turn's last answer (no prompt echo) and its aborted result come s
                    seconds after the interrupt's receipt
 FAKE_RESUMED=1     prompts after the first get no system/init and start with an answer without echo, as a
@@ -528,11 +528,11 @@ def stream():
 
             def answer(request_id=message["request_id"], request=request):
                 global permission_mode
-                if request["subtype"] == "initialize" and os.environ.get("FAKE_INIT_DELAY"):
-                    time.sleep(float(os.environ["FAKE_INIT_DELAY"]))
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
                     log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                                                 "params": {"protocolVersion": "2025-11-25"}})})
+                if request["subtype"] == "initialize" and os.environ.get("FAKE_INIT_DELAY"):
+                    time.sleep(float(os.environ["FAKE_INIT_DELAY"]))
                 reply, stopped = {}, False
                 if request["subtype"] == "interrupt":
                     mode = os.environ.get("FAKE_TURN")

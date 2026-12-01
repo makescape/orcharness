@@ -363,6 +363,8 @@ its `set_permission_mode` and its request before any frame of the model (a slow 
 it mute for minutes. Seen during the start (`ClaudeProcess::control_watched`, every `STOP_POLL`), the prompt is never
 sent and the turn ends as one stopped before it began (`reason: interrupted`; a process whose `initialize` was cut is
 dropped and started again at the next message; test `a_stop_during_a_cold_start_ends_the_turn_before_its_prompt`).
+The stop is looked at once more right before the prompt is written, so an answer that arrives in the same slice as
+the stop never lets the prompt go (`a_stop_answered_by_a_late_initialize_still_sends_no_prompt`).
 Seen once the prompt is sent, the engine interrupts the request itself, since the harness settles nothing for a turn
 whose prompt was not taken, and keeps its session as above. Every other engine is unchanged: no probe, guard
 or early exit before acceptance, the frame that says the prompt was taken is always read, and an engine mute before
