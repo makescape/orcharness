@@ -278,7 +278,7 @@ pub(crate) fn connect_target(header: &[u8]) -> Result<String, &'static str> {
     let [method, target, version] = words[..] else {
         return Err(BAD_REQUEST);
     };
-    if !version.starts_with("HTTP/1.") {
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return Err(BAD_REQUEST);
     }
     if method != "CONNECT" {
@@ -299,6 +299,18 @@ pub(crate) fn connect_target(header: &[u8]) -> Result<String, &'static str> {
         return Err(FORBIDDEN);
     }
     Ok(host.to_owned())
+}
+
+/// Where the CONNECT request in `buffer` ends (after its empty line), `Ok(None)` while
+/// it may still come, `Err` once it cannot end within [`HEADER_LIMIT`] bytes, whatever
+/// the buffer already holds.
+fn header_end(buffer: &[u8]) -> Result<Option<usize>, ()> {
+    let within = &buffer[..buffer.len().min(HEADER_LIMIT)];
+    match within.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(end) => Ok(Some(end + 4)),
+        None if buffer.len() >= HEADER_LIMIT => Err(()),
+        None => Ok(None),
+    }
 }
 
 fn status_answer(status: &str, reason: &str) -> Vec<u8> {
@@ -624,13 +636,16 @@ impl Forwarder {
                 return;
             }
         }
-        let Some(end) = header.windows(4).position(|w| w == b"\r\n\r\n") else {
-            if header.len() > HEADER_LIMIT {
-                link.broken = true;
+        let end = match header_end(header) {
+            Ok(Some(end)) => end,
+            Ok(None) => return,
+            Err(()) => {
+                link.header = None;
+                link.refuse(BAD_REQUEST, "requête CONNECT trop longue");
+                return;
             }
-            return;
         };
-        let rest = header.split_off(end + 4);
+        let rest = header.split_off(end);
         let target = connect_target(header);
         link.header = None;
         link.up = rest;
@@ -718,9 +733,27 @@ mod tests {
             "CONNECT ::1:443 HTTP/1.1\r\n\r\n",
             "CONNECT example.com:443 SPDY\r\n\r\n",
             "CONNECT  example.com:443 HTTP/1.1\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.x\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.1junk\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.\r\n\r\n",
         ] {
             assert_eq!(target(bad), Err(BAD_REQUEST), "{bad}");
         }
+    }
+
+    /// The limit holds on the whole request, even when its end already sits in the
+    /// buffer past it.
+    #[test]
+    fn a_connect_request_longer_than_the_limit_is_refused() {
+        let start = b"CONNECT example.com:443 HTTP/1.1\r\nHost: x\r\n\r\n";
+        assert_eq!(header_end(start), Ok(Some(start.len())));
+        assert_eq!(header_end(&start[..20]), Ok(None));
+        let mut long = b"CONNECT example.com:443 HTTP/1.1\r\nX: ".to_vec();
+        long.resize(HEADER_LIMIT + 100, b'a');
+        long.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(header_end(&long), Err(()));
+        assert_eq!(header_end(&long[..HEADER_LIMIT]), Err(()));
+        assert_eq!(header_end(&long[..HEADER_LIMIT - 1]), Ok(None));
     }
 
     #[test]
