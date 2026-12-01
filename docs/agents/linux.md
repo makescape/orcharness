@@ -39,7 +39,9 @@ things, in this order:
 The readings never hold the refusal: each file is opened without blocking, read only if it is a regular file and for
 at most 16 KiB (a FIFO or a device bound over a path is `illisible`), and the whole reading runs on a thread of its own
 with 2 s to answer (a file on a stalled FUSE or network mount, `/proc/self/exe` included); past that the refusal says
-what failed and that nothing could be read. Not covered: the thread left behind stays until its read returns (one at
+what failed and that nothing could be read.
+Where no thread can start (the launcher after `unshare(CLONE_NEWPID)`, where
+the AppArmor restriction's refusals at `setgroups` and `uid_map` come from), it reads in place, unbounded. Not covered: the thread left behind stays until its read returns (one at
 most in the host, whose status is cached), and a thread held in I/O the kernel cannot interrupt delays the launcher's
 exit; the launcher's normal path reads and writes `/proc/self` without a bound anyway (`ns::enter`), so a machine
 whose `/proc` stalls could not start a sandbox before this change either.

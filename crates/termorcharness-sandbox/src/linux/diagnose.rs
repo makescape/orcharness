@@ -11,7 +11,8 @@
 //! a stalled filesystem (FUSE, network) can still make `open` or `read` wait,
 //! so the whole reading runs on a thread of its own and is given
 //! [`READ_TIMEOUT`]: past it the refusal goes out with what failed and the
-//! mention that nothing could be read. What that does not cover: the thread
+//! mention that nothing could be read (where no thread can start, as in the
+//! launcher's PID namespace, it reads in place). What that does not cover: the thread
 //! left behind stays until its read returns (in the host, one at most, the
 //! status being cached), and a thread held in I/O the kernel cannot interrupt
 //! delays the exit of the launcher, whose normal path reads and writes
@@ -76,10 +77,10 @@ impl Machine {
         Self::read_within(READ_TIMEOUT, Self::read_now)
     }
 
-    fn read_within(
-        timeout: std::time::Duration,
-        read: impl FnOnce() -> Self + Send + 'static,
-    ) -> Self {
+    /// Where no thread can be started, read here: the launcher that has entered its PID
+    /// namespace (`unshare(CLONE_NEWPID)`) cannot create one (`EINVAL`), and a refusal at
+    /// `setgroups` or `uid_map` comes from there, the AppArmor restriction's included.
+    fn read_within(timeout: std::time::Duration, read: fn() -> Self) -> Self {
         let unread = Self {
             timed_out: true,
             ..Self::default()
@@ -92,7 +93,7 @@ impl Machine {
             });
         match spawned {
             Ok(_) => wait.recv_timeout(timeout).unwrap_or(unread),
-            Err(_) => unread,
+            Err(_) => read(),
         }
     }
 
@@ -558,6 +559,31 @@ mod tests {
         assert!(!read.timed_out);
         assert_eq!(read.release(), Some("6.8.0"));
         assert!(!Machine::read().timed_out);
+    }
+
+    /// The launcher's case: after `unshare(CLONE_NEWPID)` no thread can start, and the
+    /// machine is still read (it was "nothing read in 2 s", hiding the AppArmor remedy).
+    #[test]
+    fn a_launcher_inside_its_pid_namespace_still_reads_the_machine() {
+        // SAFETY: the child only calls unshare, reads files and exits with _exit.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            let code = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWPID) };
+            let code = match code {
+                0 if Machine::read().timed_out => 1,
+                0 => 0,
+                _ => 77,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above.
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        match libc::WEXITSTATUS(status) {
+            77 => crate::testing::skip("unshare(CLONE_NEWUSER | CLONE_NEWPID) refusé ici"),
+            code => assert_eq!(code, 0, "the reading timed out inside the PID namespace"),
+        }
     }
 
     /// A FIFO, a directory or a device where a kernel file is expected is left
