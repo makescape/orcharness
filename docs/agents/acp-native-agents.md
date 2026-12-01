@@ -3,6 +3,8 @@
 # Native ACP agents
 
 Status: **accepted** 01/12/2026, with the isolation exception granted by the user that day; milestone 1 in progress.
+**On standby** since 01/12/2026: agy waits behind the flag `engines.agy` (off by default, experimental) until its owner
+has an account to run the real-binary contract on.
 This driver stands on its own: it neither builds on nor changes the existing OpenCode integrations (OpenCode is
 another third-party harness, out of scope here).
 
@@ -38,6 +40,11 @@ these conditions:
 - The entry is `trial: true`: the window offers it under dev mode only, and says before launch that its tools act
   outside the isolated kernel (`isolation: native`).
 - A kernel session never starts it (`EngineChoice::agent_engines` already guarantees this).
+- The entry has a `gate` (`Entry::gate`, agy: `engines.agy`), and every entry on trial must have one (unit test in
+  `engines/acp_native.rs`). While the flag is off on the machine, `harness_engines` does not list it, and
+  `EngineChoice::require_open` refuses it, naming the flag, in `HarnessHost::engine_named` (every RPC call that names an
+  engine: `harness_start`, `harness_prepare`, catalogs) and in `engines::connect_ahead` (start, resume, restart,
+  sub-agents). No session delegates to a gated entry, flag on or off (`engines/isolation.rs`).
 - Like the other native engines, it runs outside the engine sandbox, on its user's own profile and login: its OS
   keyring login could not be reached from an engine sandbox profile anyway. Whether it can run under the sandbox
   is measured later (below).
@@ -142,7 +149,7 @@ Re-read the terms when adding another agent; each agent records its terms check 
 
 ## Milestones
 
-1. **agy, Ask only.** Dev mode (`trial`), new sessions, no MCP, no client capabilities, Plan, Auto and Full refused.
+1. **agy, Ask only.** Dev mode (`trial`) behind `engines.agy`, new sessions, no MCP, no client capabilities, Plan, Auto and Full refused.
    Windows, macOS, Linux.
 2. **Auto and Plan** once the kind mapping and the agent's plan mode are measured; in-app login.
 3. **Full, resume, MCP servers** (our `kernel` server over stdio would also open the kernel route for agy).

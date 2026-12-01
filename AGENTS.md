@@ -5,7 +5,8 @@ Read `docs/agents/architecture.md` and the relevant topic documentation before c
 Use Bun for TypeScript. Keep code, comments and documentation in English; user-visible messages are French.
 Use isolated kernels for agent execution. Preserve permission, journal and platform guarantees.
 Native ACP agents (`agy` first) are an explicit exception granted 01/12/2026: `native`, dev mode only, their own
-tools behind harness cards. See `docs/agents/acp-native-agents.md`.
+tools behind harness cards. agy is on standby behind the flag `engines.agy` (off by default) until its owner has an
+account to test it. See `docs/agents/acp-native-agents.md`.
 An orchestration package is declarative, bound by digest and trusted per project. It can only narrow
 permissions, and revocation stops bound execution. See `docs/agents/orchestration-systems.md`.
 Never modify a consumer application to make this workspace compile or pass its tests.
