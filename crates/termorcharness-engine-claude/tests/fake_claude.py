@@ -59,6 +59,9 @@ FAKE_LATE=s        the interrupted turn's last answer (no prompt echo) and its a
                    seconds after the interrupt's receipt
 FAKE_RESUMED=1     prompts after the first get no system/init and start with an answer without echo, as a
                    resumed session's may
+FAKE_INTERRUPT_ERROR=s  `interrupt` answered with an error (as the bridge when `session.interrupt()` fails),
+                   then the running turn ends naturally s seconds later
+FAKE_INTERRUPT_IGNORE=1  `interrupt` never answered, and the running turn never ends
 FAKE_ABORT_OUTPUT=n  output tokens the aborted result of an interrupt reports (default 0)
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
@@ -535,6 +538,20 @@ def stream():
                 if request["subtype"] == "initialize" and os.environ.get("FAKE_INIT_DELAY"):
                     time.sleep(float(os.environ["FAKE_INIT_DELAY"]))
                 reply, stopped = {}, False
+                if request["subtype"] == "interrupt" and os.environ.get("FAKE_INTERRUPT_IGNORE") == "1":
+                    log({"interrupt": "ignored", "interrupt_at": time.monotonic()})
+                    return
+                if request["subtype"] == "interrupt" and os.environ.get("FAKE_INTERRUPT_ERROR") \
+                        and running.is_set():
+                    # As the bridge when `session.interrupt()` throws: an error, and the turn
+                    # still ends on its own a little later.
+                    send({"type": "control_response", "response": {
+                        "subtype": "error", "request_id": request_id, "error": "interrupt failed"}})
+                    log({"interrupt": "error"})
+                    time.sleep(float(os.environ["FAKE_INTERRUPT_ERROR"]))
+                    assistant([{"type": "text", "text": "Natural answer after a failed interrupt."}])
+                    result()
+                    return
                 if request["subtype"] == "interrupt":
                     mode = os.environ.get("FAKE_TURN")
                     if running.is_set() and mode == "stall_success":

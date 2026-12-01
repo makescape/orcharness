@@ -49,6 +49,8 @@ impl Fake {
         std::env::remove_var("FAKE_RESUMED");
         std::env::remove_var("FAKE_INIT_DELAY");
         std::env::remove_var("FAKE_MODE_DELAY");
+        std::env::remove_var("FAKE_INTERRUPT_ERROR");
+        std::env::remove_var("FAKE_INTERRUPT_IGNORE");
         std::env::remove_var("FAKE_LIFETIME");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
@@ -2953,4 +2955,46 @@ fn a_stop_during_set_permission_mode_makes_the_next_turn_send_its_mode_again() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(prompts(&fake), ["Écris"]);
+}
+
+/// An interrupt answered with an error (the bridge when `session.interrupt()` throws) does
+/// not end the drain: the stopped turn's result, which comes shortly after, is still read
+/// before the deadline, and Claude Code keeps its session.
+#[test]
+fn a_failed_interrupt_still_drains_the_stopped_turn_until_its_result() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "started_hang"),
+        ("FAKE_INTERRUPT_ERROR", "0.5"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-interrupt-error", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        control.stop("arrêté par l’utilisateur");
+    });
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    assert_eq!(fake.entry("interrupt"), "error");
+    assert_eq!(engine.exited(), None);
+    assert_eq!(sessions(&fake), 1);
 }

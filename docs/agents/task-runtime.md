@@ -347,7 +347,9 @@ aborted") and is interrupted, its process and session kept once the interrupted 
 as a cap otherwise); its usage is settled after that interrupt, from the interrupted request's own result when it
 came (test `a_stopped_turn_is_charged_what_its_final_result_counts`: a budget it crosses refuses the next message),
 else from what its requests announced. The rule is sequential: after the interrupt the engine reads Claude Code's
-frames until the interrupted request's own `result` (Claude Code ends every interrupted request with one), answering
+frames until the interrupted request's own `result` (Claude Code ends every interrupted request with one), even when
+the interrupt itself is answered with an error (the bridge's `session.interrupt()` can throw while the request ends on
+its own: `a_failed_interrupt_still_drains_the_stopped_turn_until_its_result`), answering
 any request among them as during an interrupt, and only then can the next prompt be sent; every frame after that
 result is the next prompt's, even without `system/init` or the prompt's echo (a resumed session's first answer). That
 result's usage is charged once. When it does not come within the request timeout (30 s), Claude Code is stopped as a

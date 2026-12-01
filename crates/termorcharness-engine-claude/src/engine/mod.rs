@@ -536,10 +536,12 @@ impl ClaudeEngine {
         loop {
             let process = self.process.as_mut().expect("active process");
             let wait = until.saturating_duration_since(Instant::now());
-            let message = if confirmed && !wait.is_zero() {
+            // Read until the deadline even when the interrupt was refused (the bridge's
+            // `session.interrupt()` can throw while the request still ends on its own); past
+            // it, a result already buffered is still settled.
+            let message = if !wait.is_zero() {
                 process.next(wait).ok().flatten()
             } else {
-                // Preserve a natural result buffered before a late or failed receipt.
                 process.next_queued()
             };
             let Some(message) = message else {
