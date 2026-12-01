@@ -35,7 +35,9 @@ Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`
   survivent à l'appel (un serveur reste disponible pour la suite de la tâche).
 - Sandbox (PRD 02, `--sandbox bwrap`, défaut) : une session bubblewrap par exécution, avec de nouveaux
   namespaces user, mount, pid, net, ipc et uts. La racine est un tmpfs vide : seuls `/usr /bin /sbin /lib*
-  /etc /opt` viennent de l'hôte, en lecture seule (pas de `/home`, `/srv`, `/var`, `/mnt` ni de socket de l'hôte) ;
+  /etc /opt` viennent de l'hôte, en lecture seule (pas de `/home`, `/srv`, `/var` ni `/mnt`). Les sockets Unix de
+  l'hôte trouvés sous ces montages (et sous le dossier des skills) à la création du sandbox sont recouverts par
+  `/dev/null` ; un socket créé ensuite n'est pas masqué ;
   `/tmp` et `$HOME` sont des tmpfs vides (`TMPDIR=/tmp`) ; seul le workdir est monté en écriture (et le dossier
   des skills en lecture, s'il est ailleurs). Un workdir égal à `$HOME` est refusé en mode bwrap. **Limite** : un
   outil installé hors de ces dossiers (`~/.cargo/bin`, `/snap/bin`, `/nix/store`) est introuvable dans le sandbox ;
@@ -43,17 +45,24 @@ Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`
   une à une et relaie le port `127.0.0.1` du sandbox vers le socket Unix du proxy (`http_proxy`, `https_proxy`,
   avec un identifiant aléatoire par exécution que le proxy exige). Aucune autre sortie réseau. `bwrap` doit être
   installé et les user namespaces autorisés : le harness le vérifie avant le premier appel à l'API et s'arrête
-  sinon (code 1). `--sandbox none` exécute bash sur l'hôte, avec le même proxy et les mêmes jetons, mais **sans
+  sinon (code 1). Si une commande ne reçoit pas de réponse dans son timeout plus 30 s, la session est tuée et la
+  suivante en démarre une nouvelle (les processus en arrière-plan sont perdus). `--sandbox none` exécute bash sur l'hôte, avec le même proxy et les mêmes jetons, mais **sans
   isolation** (pour un harness déjà dans le conteneur de la tâche) : bash tourne sous le même utilisateur et peut
   lire l'environnement du processus qui a lancé le harness, il ne faut donc pas y exporter de secret.
 - Secrets (PRD 02) : `--secret GH_TOKEN=api.github.com` lit la valeur dans `$GH_TOKEN`. Au démarrage, le harness se
-  relance sans la clé API ni les secrets dans son environnement (valeurs passées par un pipe). Dans le sandbox,
+  relance sans la clé API ni les secrets dans son environnement (valeurs passées par un pipe, via un court
+  processus relais qui évite tout blocage quelle que soit leur taille). Dans le sandbox,
   `GH_TOKEN=LEAN_SECRET_GH_TOKEN`. Le proxy de sortie (côté hôte) remplace ce jeton par la vraie valeur uniquement
   dans les en-têtes d'identification (`Authorization` et ceux dont le nom contient `key`, `token` ou `secret` ;
   jamais l'URL, le corps ni les autres en-têtes, qu'une API pourrait stocker puis renvoyer sous un autre encodage)
   d'une requête `http://` vers un hôte déclaré pour ce secret. Il l'envoie en HTTPS (HTTP seulement vers une
   adresse de boucle locale), puis remet le jeton à la place de la valeur dans la réponse ; une réponse compressée
-  autrement qu'en gzip est refusée (502). Deux noms de secrets dont l'un préfixe l'autre sont refusés. Le modèle appelle donc
+  autrement qu'en gzip est refusée (502), de même qu'une réponse qui contient une valeur sous une autre forme
+  (casse, inversée, hex, base64, échappements URL ou JSON : `\/`, `\u` pour `<>&` ou pour le non-ASCII) : la requête est partie, le journal la note `allowed`
+  avec le motif `reply withheld`, mais le sandbox ne reçoit qu'un 502. Une copie partielle de la valeur (quelques
+  caractères) n'est pas détectée. Un corps plus court que son `Content-Length` est refusé (400) sans être transmis.
+  Vers une adresse de boucle locale, le proxy et le client API ignorent `HTTP_PROXY`, `ALL_PROXY`, etc. : ce
+  trafic en clair ne passe jamais par un proxy externe. Deux noms de secrets dont l'un préfixe l'autre sont refusés. Le modèle appelle donc
   `http://api.github.com/...` ; le prompt système le lui indique. Un tunnel HTTPS (`CONNECT`) ne peut pas porter de
   secret : il n'est permis que vers un hôte `--allow-host`. Tout le reste est refusé (403), comme un jeton envoyé
   vers un hôte non déclaré pour lui. La clé API reste côté hôte : la boucle appelle l'API, jamais le sandbox. Les

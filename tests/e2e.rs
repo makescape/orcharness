@@ -134,6 +134,8 @@ fn run_env(
         .env("ANTHROPIC_API_KEY", FAKE_KEY)
         .envs(env.iter().copied())
         .env_remove("ANTHROPIC_BASE_URL")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .output()
         .unwrap();
     let text = std::fs::read_to_string(&journal).unwrap_or_default();
@@ -431,7 +433,11 @@ fn secrets_stay_out_of_sandbox_journal_and_model() {
             "--max-output-bytes",
             "50000000",
         ],
-        &[("LH_TEST_TOKEN", SECRET)],
+        // A host proxy must not see loopback traffic (API key, swapped secret).
+        &[
+            ("LH_TEST_TOKEN", SECRET),
+            ("ALL_PROXY", "http://127.0.0.2:1"),
+        ],
     );
     assert!(
         out.status.success(),
@@ -545,5 +551,111 @@ fn sandbox_writes_only_the_workdir() {
         .as_str()
         .unwrap();
     assert!(second.starts_with("1\n"), "{second}");
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn secrets_larger_than_a_pipe_buffer_do_not_block_start() {
+    let dir = workdir("bigsecret");
+    let (url, cap) = mock(vec![end_turn()]);
+    // Past a 64 KiB pipe buffer, under the 128 KiB limit of one variable.
+    let big = "x".repeat(100_000);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+        .args([
+            "run",
+            "--task",
+            "x",
+            "--base-url",
+            &url,
+            "--secret",
+            "LH_BIG=a.b",
+        ])
+        .arg("--workdir")
+        .arg(&dir)
+        .arg("--journal")
+        .arg(dir.parent().unwrap().join("journal.jsonl"))
+        .env("ANTHROPIC_API_KEY", FAKE_KEY)
+        .env("LH_BIG", &big)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(status.is_some_and(|s| s.success()), "{status:?}");
+    assert_eq!(cap.lock().unwrap().api_keys, [FAKE_KEY]);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn host_sockets_are_hidden_in_the_sandbox() {
+    let dir = workdir("sock");
+    // A host service listening under a read-only mount (skills outside the workdir).
+    let skills = dir.parent().unwrap().join("skills");
+    std::fs::create_dir_all(skills.join("svc")).unwrap();
+    let path = skills.join("svc/host.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let cmd = format!(
+        "test -S {0}; echo \"socket=$?\"; test -e {0}; echo \"exists=$?\"",
+        path.display()
+    );
+    let (url, cap) = mock(vec![tool_use("tu_1", &cmd), end_turn()]);
+    let (out, _) = run(&url, &dir, &["--skills-dir", skills.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cap = cap.lock().unwrap();
+    let text = cap.bodies[1]["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("socket=1") && text.contains("exists=0"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn stuck_sandbox_is_killed_and_replaced() {
+    let dir = workdir("stuck");
+    // Stop sandbox-init (the parent of bash): it never answers.
+    let (url, cap) = mock(vec![
+        tool_use("tu_1", "kill -STOP $PPID"),
+        tool_use("tu_2", "echo again"),
+        end_turn(),
+    ]);
+    let started = std::time::Instant::now();
+    let (out, _) = run(&url, &dir, &["--timeout", "1"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // 1 s command timeout + 30 s grace, not forever.
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    let cap = cap.lock().unwrap();
+    let result = |body: usize, msg: usize| {
+        cap.bodies[body]["messages"][msg]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        result(1, 2).contains("did not answer within 31 s"),
+        "{}",
+        result(1, 2)
+    );
+    assert!(result(2, 4).starts_with("again"), "{}", result(2, 4));
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }

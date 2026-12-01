@@ -16,12 +16,13 @@ impl Client {
     pub fn new(base_url: &str, api_key: String) -> Self {
         // No redirects: ureq would resend `x-api-key` to whatever host the
         // Location header names. A 3xx is returned and reported as an error.
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(600)))
-            .build()
-            .into();
+        // A loopback base URL never goes through an environment proxy.
+        let loopback = base_url.parse::<ureq::http::Uri>().is_ok_and(|u| {
+            u.host().is_some_and(|h| {
+                crate::proxy::is_loopback(&h.trim_matches(['[', ']']).to_ascii_lowercase())
+            })
+        });
+        let agent = crate::proxy::agent(loopback);
         Client {
             agent,
             url: format!("{}/v1/messages", base_url.trim_end_matches('/')),

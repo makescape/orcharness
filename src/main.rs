@@ -8,7 +8,7 @@ mod sandbox;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -64,15 +64,24 @@ fn read_secrets(names: &[String]) -> Result<Vec<String>, String> {
         let value = std::env::var(name).ok().filter(|v| !v.is_empty());
         values.push(value.ok_or(format!("{name} is not set"))?);
     }
-    let (reader, mut writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-    writer
-        .write_all(
-            serde_json::to_string(&values)
-                .unwrap_or_default()
-                .as_bytes(),
-        )
-        .map_err(|e| format!("pipe: {e}"))?;
-    drop(writer);
+    // A relay process reads the whole array, then writes it to the pipe the
+    // re-executed harness reads: no write waits on a reader that has not
+    // started yet, whatever the pipe capacity.
+    let (reader, writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+    let mut relay = Command::new("/proc/self/exe")
+        .arg("secrets-relay")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .spawn()
+        .map_err(|e| format!("secrets relay: {e}"))?;
+    let json = serde_json::to_string(&values).unwrap_or_default();
+    relay
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(json.as_bytes())
+        .map_err(|e| format!("secrets relay: {e}"))?;
     let mut args = std::env::args_os();
     let mut cmd = Command::new("/proc/self/exe");
     cmd.arg0(args.next().unwrap_or_default()).args(args);
@@ -257,6 +266,17 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("secrets-relay") {
+        let mut data = Vec::new();
+        let relayed = std::io::stdin()
+            .read_to_end(&mut data)
+            .and_then(|_| std::io::stdout().write_all(&data));
+        return if relayed.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if args.first().map(String::as_str) == Some("sandbox-init") {
         return match sandbox::init(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,

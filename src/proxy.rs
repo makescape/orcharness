@@ -3,7 +3,8 @@
 //! for a secret, the proxy swaps the token for the real value in credential
 //! headers only (never the URL, body or other headers, which an API could store and serve
 //! back in another encoding), sends the request over HTTPS and turns the
-//! value back into the token in the reply. Every other destination is
+//! value back into the token in the reply; a reply holding a value in another
+//! form (hex, base64, escaped, other case) is refused. Every other destination is
 //! refused, except `--allow-host` hosts, reachable without any secret (CONNECT
 //! tunnels included). Clients must present the per-run proxy credential.
 //! Each decision is reported on `events` for the journal; request paths are
@@ -20,6 +21,8 @@ use std::time::Duration;
 
 const MAX_HEAD: usize = 64 << 10;
 const MAX_BODY: u64 = 256 << 20;
+/// Longest wait for each read of a request head or body from the sandbox.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// User name of the proxy credential (`http://lh:<credential>@127.0.0.1:<port>`).
 pub const USER: &str = "lh";
 
@@ -95,6 +98,18 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+/// HTTP client without redirects. Loopback destinations bypass any
+/// environment proxy (`HTTP_PROXY`...): those requests are plain HTTP and
+/// may carry a key, which an outside proxy would then see in clear.
+pub fn agent(loopback: bool) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(600)));
+    let config = if loopback { config.proxy(None) } else { config };
+    config.build().into()
+}
+
 /// Listen on `socket` until the process exits. Returns the random credential
 /// clients must send: the relay port on the host (`--sandbox none`) is open
 /// to every local user.
@@ -107,17 +122,12 @@ pub fn start(socket: &Path, policy: Arc<Policy>, events: Sender<Value>) -> std::
         base64(format!("{USER}:{credential}").as_bytes())
     );
     let listener = UnixListener::bind(socket)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(600)))
-        .build()
-        .into();
+    let agents = [agent(false), agent(true)];
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let (policy, agent, events) = (Arc::clone(&policy), agent.clone(), events.clone());
+            let (policy, agents, events) = (Arc::clone(&policy), agents.clone(), events.clone());
             let auth = auth.clone();
-            std::thread::spawn(move || handle(conn, &policy, &agent, &events, &auth));
+            std::thread::spawn(move || handle(conn, &policy, &agents, &events, &auth));
         }
     });
     Ok(credential)
@@ -157,9 +167,11 @@ fn read_head(reader: &mut impl BufRead) -> Option<Request> {
     let mut lines = Vec::new();
     let mut size = 0;
     loop {
+        // The budget bounds each read, not only the total after it.
         let mut line = String::new();
-        size += reader.read_line(&mut line).ok()?;
-        if size > MAX_HEAD || line.is_empty() {
+        let budget = (MAX_HEAD - size) as u64 + 1;
+        size += (&mut *reader).take(budget).read_line(&mut line).ok()?;
+        if size > MAX_HEAD || !line.ends_with('\n') {
             return None;
         }
         let line = line.trim_end().to_string();
@@ -183,13 +195,13 @@ fn read_head(reader: &mut impl BufRead) -> Option<Request> {
 }
 
 /// Split `host[:port]` (IPv6 in brackets); no user info.
-fn host_port(authority: &str, default: u16) -> Option<(String, u16)> {
+fn host_port(authority: &str) -> Option<(String, Option<u16>)> {
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !p.contains(']') => (h, p.parse().ok()?),
-        _ => (authority, default),
+        Some((h, p)) if !p.contains(']') => (h, Some(p.parse().ok()?)),
+        _ => (authority, None),
     };
     Some((host.trim_matches(['[', ']']).to_ascii_lowercase(), port))
 }
@@ -202,7 +214,7 @@ fn credential_header(name: &str) -> bool {
     n == "authorization" || ["key", "token", "secret"].iter().any(|k| n.contains(k))
 }
 
-fn is_loopback(host: &str) -> bool {
+pub fn is_loopback(host: &str) -> bool {
     host == "localhost"
         || host
             .parse::<std::net::IpAddr>()
@@ -224,16 +236,81 @@ fn replace_bytes(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Forms a reply could carry a secret value in once exact copies are swapped
+/// back: other letter case, reversed, hex, base64 (each alignment, standard
+/// and URL alphabets), percent and JSON escapes (`\/`, `\u` for `<>&` as Go
+/// does, or for non-ASCII as Python does). Matched
+/// without regard to case. Shorter than 8 bytes, a form would match ordinary
+/// text: not checked. A partial copy (a few characters of the value) is not
+/// detected.
+fn encoded_forms(value: &[u8]) -> Vec<Vec<u8>> {
+    let mut forms = vec![
+        value.to_vec(),
+        value
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            .into_bytes(),
+    ];
+    for k in 0..3 {
+        let mut padded = vec![0u8; k];
+        padded.extend_from_slice(value);
+        let enc = base64(&padded);
+        let core = &enc[(8 * k).div_ceil(6)..8 * (k + value.len()) / 6];
+        forms.push(core.as_bytes().to_vec());
+        forms.push(core.replace('+', "-").replace('/', "_").into_bytes());
+    }
+    let percent: String = value
+        .iter()
+        .map(|&b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    forms.push(percent.into_bytes());
+    let json = serde_json::to_string(&String::from_utf8_lossy(value)).unwrap_or_default();
+    let json = json.trim_matches('"');
+    forms.push(json.as_bytes().to_vec());
+    forms.push(json.replace('/', "\\/").into_bytes());
+    for escaped in [|c: char| "<>&".contains(c), |c: char| !c.is_ascii()] {
+        let text: String = json
+            .chars()
+            .map(|c| match c {
+                // UTF-16 units: a pair of surrogates past U+FFFF.
+                c if escaped(c) => c
+                    .encode_utf16(&mut [0; 2])
+                    .iter()
+                    .map(|u| format!("\\u{u:04x}"))
+                    .collect(),
+                c => c.to_string(),
+            })
+            .collect();
+        forms.push(text.into_bytes());
+    }
+    forms.push(value.iter().rev().copied().collect());
+    forms.retain(|f| f.len() >= 8);
+    forms
+}
+
+fn contains_ci(data: &[u8], needle: &[u8]) -> bool {
+    data.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 fn handle(
     mut client: UnixStream,
     policy: &Policy,
-    agent: &ureq::Agent,
+    agents: &[ureq::Agent; 2],
     events: &Sender<Value>,
     auth: &str,
 ) {
     let Ok(read_half) = client.try_clone() else {
         return;
     };
+    // A client that stalls must not hold this thread forever.
+    let _ = client.set_read_timeout(Some(READ_TIMEOUT));
     let mut reader = BufReader::new(read_half);
     let Some(req) = read_head(&mut reader) else {
         return reply(&mut client, "400 Bad Request", "malformed request");
@@ -257,11 +334,13 @@ fn handle(
             .strip_prefix("http://")
             .map(|t| t.split(['/', '?']).next().unwrap_or(t))
     };
-    let Some((host, port)) = authority.and_then(|a| host_port(a, if connect { 443 } else { 80 }))
-    else {
+    let Some((host, port)) = authority.and_then(host_port) else {
         let msg = "only absolute http:// URLs and CONNECT are supported";
         return reply(&mut client, "400 Bad Request", msg);
     };
+    // Requests to a remote secret host go out over HTTPS: log that port.
+    let tls = !connect && policy.secret_host(&host) && !is_loopback(&host);
+    let port = port.unwrap_or(if connect || tls { 443 } else { 80 });
     let decide = |client: &mut UnixStream, allowed: bool, reason: &str, secrets: &[&str]| {
         let _ = events.send(json!({
             "role": "proxy",
@@ -289,6 +368,7 @@ fn handle(
             return;
         }
         decide(&mut client, true, "allow-host tunnel", &[]);
+        let _ = client.set_read_timeout(None);
         match TcpStream::connect((host.as_str(), port)) {
             Ok(upstream) => {
                 let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -310,8 +390,13 @@ fn handle(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let mut body = Vec::new();
-    if len > MAX_BODY || (&mut reader).take(len).read_to_end(&mut body).is_err() {
+    if len > MAX_BODY {
         return reply(&mut client, "413 Content Too Large", "request body");
+    }
+    // A body cut short (client closed or stalled) is never forwarded.
+    let read = (&mut reader).take(len).read_to_end(&mut body);
+    if read.is_err() || body.len() as u64 != len {
+        return reply(&mut client, "400 Bad Request", "incomplete request body");
     }
 
     // Tokens count in credential headers only; elsewhere they travel unchanged.
@@ -348,11 +433,7 @@ fn handle(
             replace_bytes(&acc, token(&s.name).as_bytes(), s.value.as_bytes())
         })
     };
-    let scheme = if secret_host && !is_loopback(&host) {
-        "https"
-    } else {
-        "http"
-    };
+    let scheme = if tls { "https" } else { "http" };
     let uri = format!("{scheme}://{}", &req.target["http://".len()..]);
     let mut builder = ureq::http::Request::builder()
         .method(req.method.as_str())
@@ -381,10 +462,10 @@ fn handle(
         };
         builder = builder.header(k.as_str(), v);
     }
-    let sent = builder
-        .body(body)
-        .map_err(|e| e.to_string())
-        .and_then(|r| agent.run(r).map_err(|e| e.to_string()));
+    let sent = builder.body(body).map_err(|e| e.to_string()).and_then(|r| {
+        let agent = &agents[usize::from(is_loopback(&host))];
+        agent.run(r).map_err(|e| e.to_string())
+    });
     let mut resp = match sent {
         Ok(resp) => resp,
         Err(e) => {
@@ -392,7 +473,6 @@ fn handle(
             return reply(&mut client, "502 Bad Gateway", &e);
         }
     };
-    decide(&mut client, true, "forwarded", &names);
 
     // Never hand a real value back to the sandbox.
     let unswap = |data: &[u8]| {
@@ -407,6 +487,7 @@ fn handle(
         .get("content-encoding")
         .is_some_and(|v| v != "identity")
     {
+        decide(&mut client, true, "forwarded", &names);
         return reply(
             &mut client,
             "502 Bad Gateway",
@@ -415,7 +496,10 @@ fn handle(
     }
     let data = match resp.body_mut().with_config().limit(MAX_BODY).read_to_vec() {
         Ok(data) => unswap(&data),
-        Err(e) => return reply(&mut client, "502 Bad Gateway", &e.to_string()),
+        Err(e) => {
+            decide(&mut client, true, "forwarded", &names);
+            return reply(&mut client, "502 Bad Gateway", &e.to_string());
+        }
     };
     let status = resp.status();
     let mut head = format!(
@@ -440,6 +524,19 @@ fn handle(
         )
         .as_bytes(),
     );
+    // A value the upstream sent back transformed would escape `unswap`.
+    let leaked = policy.secrets.iter().any(|s| {
+        encoded_forms(s.value.as_bytes())
+            .iter()
+            .any(|f| contains_ci(&head, f) || contains_ci(&data, f))
+    });
+    if leaked {
+        // The request did reach upstream: log it as such, withhold the reply.
+        let reason = "forwarded, reply withheld: it holds a secret value in another form";
+        decide(&mut client, true, reason, &names);
+        return reply(&mut client, "502 Bad Gateway", reason);
+    }
+    decide(&mut client, true, "forwarded", &names);
     let _ = client
         .write_all(&head)
         .and_then(|_| client.write_all(&data));
@@ -453,16 +550,20 @@ mod tests {
 
     #[test]
     fn host_port_parsing() {
-        assert_eq!(host_port("Api.X.com", 80), Some(("api.x.com".into(), 80)));
-        assert_eq!(host_port("a.b:8080", 80), Some(("a.b".into(), 8080)));
-        assert_eq!(host_port("[::1]:9", 80), Some(("::1".into(), 9)));
-        assert_eq!(host_port("[::1]", 80), Some(("::1".into(), 80)));
-        assert_eq!(host_port("u:p@evil", 80), None);
+        assert_eq!(host_port("Api.X.com"), Some(("api.x.com".into(), None)));
+        assert_eq!(host_port("a.b:8080"), Some(("a.b".into(), Some(8080))));
+        assert_eq!(host_port("[::1]:9"), Some(("::1".into(), Some(9))));
+        assert_eq!(host_port("[::1]"), Some(("::1".into(), None)));
+        assert_eq!(host_port("u:p@evil"), None);
         assert!(is_loopback("127.0.0.1") && is_loopback("localhost") && !is_loopback("a.b"));
         assert_eq!(replace_bytes(b"xTOKyTOK", b"TOK", b"v"), b"xvyv");
         assert_eq!(base64(b"lh:ab"), "bGg6YWI=");
         assert_eq!(base64(b"Man"), "TWFu");
         assert_eq!(base64(b"M"), "TQ==");
+        // Python's ensure_ascii: one \u per UTF-16 unit, surrogate pairs included.
+        let forms = encoded_forms("clé-secrète-😀".as_bytes());
+        let python = br"cl\u00e9-secr\u00e8te-\ud83d\ude00";
+        assert!(forms.iter().any(|f| f == python));
     }
 
     /// Upstream that reports "<target> <authorization>" and echoes the header.
@@ -485,7 +586,19 @@ mod tests {
                     .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
                     .map_or(String::new(), |(_, v)| v.clone());
                 tx.send(format!("{} {auth}|{ua}", req.target)).unwrap();
-                let body = format!("you sent {auth}");
+                // Echo the credential back as sent, or transformed.
+                let echoed = match req.target.as_str() {
+                    "/b64" => base64(auth.as_bytes()),
+                    "/hex" => auth.bytes().map(|b| format!("{b:02x}")).collect(),
+                    "/upper" => auth.to_uppercase(),
+                    "/json" => serde_json::to_string(&auth).unwrap().replace('/', "\\/"),
+                    "/rev" => auth.chars().rev().collect(),
+                    "/go" => serde_json::to_string(&auth)
+                        .unwrap()
+                        .replace('&', "\\u0026"),
+                    _ => auth.clone(),
+                };
+                let body = format!("you sent {echoed}");
                 let enc = if req.target == "/br" {
                     "Content-Encoding: br\r\n"
                 } else {
@@ -493,7 +606,7 @@ mod tests {
                 };
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nX-Echo: {auth}\r\n{enc}Content-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nX-Echo: {echoed}\r\n{enc}Content-Length: {}\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
@@ -517,13 +630,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("p.sock");
-        let value = "real-value-for-unit-test";
+        let value = "real/value&for-unit-test";
         let policy = Policy {
-            secrets: vec![Secret {
-                name: "TOK".into(),
-                value: value.into(),
-                hosts: vec!["127.0.0.1".into()],
-            }],
+            secrets: vec![
+                Secret {
+                    name: "TOK".into(),
+                    value: value.into(),
+                    hosts: vec!["127.0.0.1".into()],
+                },
+                Secret {
+                    name: "OTHER".into(),
+                    value: "other-value-for-unit-test".into(),
+                    hosts: vec!["api.example".into()],
+                },
+            ],
             allow_hosts: vec!["localhost".into()],
         };
         let (tx, events) = mpsc::channel();
@@ -561,6 +681,39 @@ mod tests {
         assert!(send(&socket, &head, &auth).starts_with("HTTP/1.1 502"));
         seen.recv().unwrap();
         events.recv().unwrap();
+        // A value echoed back in another form is refused, never relayed.
+        for path in ["/b64", "/hex", "/upper", "/json", "/rev", "/go"] {
+            let head = format!(
+                "GET http://127.0.0.1:{port}{path} HTTP/1.1\r\nAuthorization: Bearer LEAN_SECRET_TOK"
+            );
+            let out = send(&socket, &head, &auth);
+            assert!(
+                out.starts_with("HTTP/1.1 502") && out.contains("another form"),
+                "{path}: {out}"
+            );
+            assert!(!out.contains(value) && !out.contains("for-unit"), "{out}");
+            assert!(seen.recv().unwrap().starts_with(path));
+            let ev = events.recv().unwrap();
+            assert_eq!(ev["decision"], "allowed");
+            assert!(ev["reason"].as_str().unwrap().contains("withheld"));
+        }
+        // A body shorter than its Content-Length never reaches upstream.
+        let mut s = UnixStream::connect(&socket).unwrap();
+        let head = format!("POST http://127.0.0.1:{port}/cut HTTP/1.1\r\nContent-Length: 10");
+        write!(s, "{head}\r\nProxy-Authorization: {auth}\r\n\r\nabc").unwrap();
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(
+            out.starts_with("HTTP/1.1 400") && out.contains("incomplete"),
+            "{out}"
+        );
+        // A head line past the size budget is refused without waiting for its end.
+        let mut s = UnixStream::connect(&socket).unwrap();
+        s.write_all(&vec![b'a'; MAX_HEAD + 2]).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 400"), "{out}");
 
         // Allowed host, but not declared for this secret.
         let head = format!("GET http://localhost:{port}/ HTTP/1.1\r\nX-Api-Key: LEAN_SECRET_TOK");
@@ -571,8 +724,12 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 403") && out.contains("host not allowed"));
         let out = send(&socket, "CONNECT 127.0.0.1:443 HTTP/1.1", &auth);
         assert!(out.starts_with("HTTP/1.1 403") && out.contains("http://"));
+        // Remote secret host without a port: logged on 443, where it would go.
+        let head = "GET http://api.example/ HTTP/1.1\r\nX-Api-Key: LEAN_SECRET_TOK";
+        assert!(send(&socket, head, &auth).starts_with("HTTP/1.1 403"));
         let denied: Vec<Value> = events.try_iter().collect();
-        assert_eq!(denied.len(), 3);
+        assert_eq!(denied.len(), 4);
+        assert_eq!(denied[3]["port"], 443);
         assert!(denied.iter().all(|e| e["decision"] == "denied"));
         assert!(
             seen.try_recv().is_err(),
