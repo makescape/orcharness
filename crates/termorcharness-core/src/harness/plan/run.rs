@@ -99,20 +99,6 @@ struct Declare {
 }
 
 impl Harness {
-    /// Coordinate authority changes with every admission of this plan.
-    /// RETIRED(wp6): only the removed automatic plans needed it.
-    pub(in crate::harness) fn with_plan_lock<T>(
-        &self,
-        task_id: &str,
-        operation: impl FnOnce() -> Result<T, HarnessError>,
-    ) -> Result<T, HarnessError> {
-        let lock = coordinator_lock(task_id);
-        let _coordinator = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _file =
-            coordinator_file_lock(&self.config.data_dir, task_id).map_err(HarnessError::Plan)?;
-        operation()
-    }
-
     pub fn plan_is_paused(&self, task_id: &str) -> Result<bool, HarnessError> {
         Ok(plan_paused(&self.events_of(task_id)?))
     }
@@ -246,21 +232,11 @@ tasks that wait for them.\n{}",
         for view in plans.iter_mut().flat_map(|plan| plan.view.nodes.iter_mut()) {
             if let Some(worker) = &view.task {
                 let events = self.events_of(worker)?;
-                let state = self.worker_state_now(&events, source.state(worker));
+                let state = source.state(worker);
                 view.state = worker_node_state(&events, &state);
             }
         }
         Ok(plan_views(plans))
-    }
-
-    /// RETIRED(wp6): automatic plans are removed; nothing advances between turns.
-    pub fn advance_automatic_plans(&self, _task: &Task) -> Result<(), HarnessError> {
-        Ok(())
-    }
-
-    /// RETIRED(wp6): automatic plans are removed; nothing advances between turns.
-    pub fn resume_automatic_plans(&self, _task: &Task) -> Result<(), HarnessError> {
-        Ok(())
     }
 
     /// Carries the plans of `task` on: journals (`plan.node`) each started node whose
@@ -308,7 +284,7 @@ tasks that wait for them.\n{}",
                     continue;
                 };
                 let events = self.events_of(&worker)?;
-                let state = self.worker_state_now(&events, source.state(&worker));
+                let state = source.state(&worker);
                 let now = worker_node_state(&events, &state);
                 if now != view.state {
                     let payload = now.payload(&plan.view.id, &view.node.id, Some(&worker));
@@ -384,15 +360,12 @@ inspect and reconcile that attempt before starting a replacement"
                     plan: &plan,
                     node: &node,
                     recover_only: !claimed,
-                    route: None,
-                    intent_seq: None,
-                    combine: None,
                 };
                 let (worker, state) =
                     match self.start_worker(task, turn, tool_id, &spawn, Some(slot)) {
                         Ok(started) if started.recovered || started.stopped => {
                             let events = self.events_of(&started.id)?;
-                            let live = self.worker_state_now(&events, source.state(&started.id));
+                            let live = source.state(&started.id);
                             let state = worker_node_state(&events, &live);
                             (Some(started.id), state)
                         }
@@ -485,7 +458,6 @@ pub(super) fn spawn_of(node: &PlanNode, after: String) -> Spawn {
         prompt,
         model: node.model.clone(),
         base: None,
-        project: None,
     }
 }
 

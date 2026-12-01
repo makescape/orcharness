@@ -14,19 +14,7 @@ pub const WAIT_TOOL: &str = "wait";
 pub const RESULT_TOOL: &str = "result";
 /// Declares a plan: workers and their dependencies (DEV-ESC-72).
 pub const PLAN_TOOL: &str = "plan_tasks";
-pub const SEND_TASK_TOOL: &str = "send_task";
-pub const ANSWER_TOOL: &str = "answer";
-pub const ASK_COORDINATOR_TOOL: &str = "ask_coordinator";
-pub const LIST_WORKER_PROJECTS_TOOL: &str = "list_worker_projects";
-pub const PROPOSE_SCHEDULE_TOOL: &str = "propose_schedule";
-pub const WORKER_TOOLS: [&str; 6] = [
-    SPAWN_TASK_TOOL,
-    PLAN_TOOL,
-    WAIT_TOOL,
-    RESULT_TOOL,
-    SEND_TASK_TOOL,
-    ANSWER_TOOL,
-];
+pub const WORKER_TOOLS: [&str; 4] = [SPAWN_TASK_TOOL, PLAN_TOOL, WAIT_TOOL, RESULT_TOOL];
 
 /// Workers of one coordinator working at once, and over its whole life: each one
 /// keeps a worktree until the user deletes it.
@@ -36,7 +24,7 @@ pub const MAX_WORKERS: usize = 8;
 pub const MAX_WAIT_SECS: u64 = 600;
 
 /// Decision guidance applies to both read-only delegation and writing workers.
-pub(crate) const ORCHESTRATION_MATRIX: &str = "Choose the smallest justified orchestration: work solo while the diagnosis is open or edits overlap, and provide a reproducible diagnosis or tested fix. Delegate a precise independent question read-only and require a finding with a file, reproduction or test. Use isolated workers only for distinct write scopes, then integrate accepted checkpoints and test their combined candidate. Let the harness advance an authorized fixed plan after its dependencies are accepted. When a discovery changes the work, propose a revision with its evidence, scope and expected proof. A conflict, uncertain attempt or insufficient authority must remain on hold until resolved. State the observable signal, scope and expected evidence for each choice; do not claim independent scopes or successful checks without evidence.";
+pub(crate) const ORCHESTRATION_MATRIX: &str = "Choose the smallest justified orchestration: work solo while the diagnosis is open or edits overlap, and provide a reproducible diagnosis or tested fix. Delegate a precise independent question read-only and require a finding with a file, reproduction or test. Use isolated workers only for distinct write scopes, then integrate accepted checkpoints and test their combined candidate. A conflict, uncertain attempt or insufficient authority must remain on hold until resolved. State the observable signal, scope and expected evidence for each choice; do not claim independent scopes or successful checks without evidence.";
 
 /// One tool of the engine: what `tools/list` (MCP) or `dynamicTools` (Codex) give it.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,64 +46,15 @@ impl Capabilities {
             });
         }
         if self.workers {
-            let mut spawn_schema = spawn_task_input_schema(self.agent_engines);
-            let mut spawn_description = SPAWN_TASK_DESCRIPTION.to_owned();
-            if self.cross_project {
-                spawn_schema["properties"]["project"] = json!({"type":"string","description":"An authorized project ID from list_worker_projects. Omit base for another project."});
-                spawn_description.push_str(" With project, ask the human to launch in an explicitly authorized repository.");
-                tools.push(ToolSpec {
-                    name: LIST_WORKER_PROJECTS_TOOL,
-                    description: "Lists the local projects the human has explicitly allowed you to request for a worker.".into(),
-                    input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
-                });
-            }
             tools.push(ToolSpec {
                 name: SPAWN_TASK_TOOL,
-                description: spawn_description,
-                input_schema: spawn_schema,
+                description: SPAWN_TASK_DESCRIPTION.to_owned(),
+                input_schema: spawn_task_input_schema(self.agent_engines),
             });
-            let mut description = PLAN_DESCRIPTION.replace("{max}", &MAX_WORKERS.to_string());
-            let mut input_schema = plan_input_schema(self.agent_engines);
-            // Flag `plan.combine`: off, nothing of it reaches the engine.
-            if self.combine {
-                description = format!("{description} {PLAN_COMBINE_DESCRIPTION}");
-                input_schema["properties"]["tasks"]["items"]["properties"]["combine"] =
-                    plan_combine_schema();
-            }
-            if self.plan_revision {
-                let task = input_schema["properties"]["tasks"]["items"].clone();
-                input_schema["properties"]["revision"] = json!({
-                    "type":"object", "additionalProperties":false,
-                    "required":["plan","evidence","task","reason","scope","expectedEvidence"],
-                    "properties":{
-                        "plan":{"type":"string"},
-                        "reason":{"type":"string", "maxLength":500},
-                        "scope":{"type":"string", "maxLength":500},
-                        "expectedEvidence":{"type":"string", "maxLength":500},
-                        "evidence":{
-                            "type":"object", "additionalProperties":false,
-                            "required":["node","checkpoint","intentSeq"],
-                            "properties":{
-                                "node":{"type":"string"},
-                                "checkpoint":{"type":"string"},
-                                "intentSeq":{"type":"integer", "minimum":1}
-                            }
-                        },
-                        "task":task
-                    }
-                });
-                input_schema
-                    .as_object_mut()
-                    .expect("plan schema")
-                    .remove("required");
-                // The Claude SDK bridge expects a root object and consumes its shape.
-                // The harness checks that the two optional branches are exclusive.
-                description.push_str(" To propose one additional task, give revision instead of tasks. Copy the accepted evidence from result, include its node in the new task's after list, and explain why the task is needed. The human must approve the proposal.");
-            }
             tools.push(ToolSpec {
                 name: PLAN_TOOL,
-                description,
-                input_schema,
+                description: PLAN_DESCRIPTION.replace("{max}", &MAX_WORKERS.to_string()),
+                input_schema: plan_input_schema(self.agent_engines),
             });
             tools.push(ToolSpec {
                 name: WAIT_TOOL,
@@ -127,69 +66,6 @@ impl Capabilities {
                 description: RESULT_DESCRIPTION.to_owned(),
                 input_schema: result_input_schema(),
             });
-            if self.schedule_proposals {
-                tools.push(ToolSpec {
-                    name: PROPOSE_SCHEDULE_TOOL,
-                    description: "Asks the human to schedule a fresh session in this project. The machine's local time zone applies. Use draft to propose one of the bound system's schedule drafts.".into(),
-                    input_schema: json!({
-                        "type":"object","additionalProperties":false,
-                        "oneOf":[{"required":["rule","instruction","mode"]},{"required":["draft"]}],
-                        "properties":{
-                            "rule":{"type":"object","additionalProperties":false,
-                                "properties":{"times":{"type":"array","items":{"type":"string","pattern":"^[0-9]{2}:[0-9]{2}$"}},"everyMinutes":{"type":"integer","minimum":15,"maximum":720},"days":{"type":"array","items":{"type":"string","enum":["mon","tue","wed","thu","fri","sat","sun"]}}}},
-                            "instruction":{"type":"string","minLength":1},
-                            "mode":{"type":"string","enum":["plan","ask","auto"]},
-                            "draft":{"type":"string","minLength":1}
-                        }
-                    }),
-                });
-            }
-        }
-        if self.workers && self.mail {
-            tools.push(ToolSpec {
-                name: ANSWER_TOOL,
-                description: "Answers the oldest open content question of your worker (task id or plan node id). Refuses expired or cancelled questions and card ids. Permission cards belong to the user.".into(),
-                input_schema: json!({
-                    "type": "object", "additionalProperties": false,
-                    "required": ["task", "text"],
-                    "properties": {"task": {"type": "string"}, "text": {"type": "string", "minLength": 1}}
-                }),
-            });
-            let mut send = ToolSpec {
-                name: SEND_TASK_TOOL,
-                description: "Sends a message to one of your workers (task id or plan node id), delivered whole at its next turn. A closed worker must be resumed by the user first; a card can only be answered by the user.".into(),
-                input_schema: json!({
-                    "type": "object", "additionalProperties": false,
-                    "required": ["task", "message"],
-                    "properties": {
-                        "task": {"type": "string"},
-                        "message": {"type": "string", "minLength": 1}
-                    }
-                }),
-            };
-            if self.review_loop {
-                send.input_schema["properties"]["remarks"] = json!({
-                    "type": "array", "maxItems": 24, "uniqueItems": true,
-                    "items": { "type": "string" },
-                    "description": "Pending human remark IDs from result, for a revision request."
-                });
-                send.description.push_str(" For a revision, synthesize the feedback in message and include the human remark IDs from result.");
-            }
-            tools.push(send);
-        }
-        if self.mail && self.ask && !self.workers {
-            tools.push(ToolSpec {
-                name: ASK_COORDINATOR_TOOL,
-                description: "Asks your coordinator a content question and waits for its answer, lending your engine place. Default 120 s, at most 600 s. At most three questions per turn; then end your turn with the question for the user. Never use this for permission cards.".into(),
-                input_schema: json!({
-                    "type": "object", "additionalProperties": false,
-                    "required": ["question"],
-                    "properties": {
-                        "question": {"type": "string", "minLength": 1},
-                        "timeoutSecs": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS}
-                    }
-                }),
-            });
         }
         tools
     }
@@ -199,12 +75,7 @@ impl Capabilities {
     pub fn offers(self, name: &str) -> bool {
         name == "run_code"
             || (self.agents && name == DELEGATE_TOOL)
-            || (self.workers
-                && WORKER_TOOLS.contains(&name)
-                && (!matches!(name, SEND_TASK_TOOL | ANSWER_TOOL) || self.mail))
-            || (self.mail && self.ask && !self.workers && name == ASK_COORDINATOR_TOOL)
-            || (self.workers && self.cross_project && name == LIST_WORKER_PROJECTS_TOOL)
-            || (self.workers && self.schedule_proposals && name == PROPOSE_SCHEDULE_TOOL)
+            || (self.workers && WORKER_TOOLS.contains(&name))
     }
 }
 
@@ -219,17 +90,6 @@ once every task it comes after is done; tasks without `after` start at once, at 
 workers in all. The plan is kept, and carries on after a restart. Then call `wait`: the next tasks start while you \
 wait. A task starts once, never twice: one that failed or was stopped waits until the user resumes its session, and \
 the tasks after it wait too. One plan at a time.";
-
-/// Added to [`PLAN_DESCRIPTION`] when nodes may combine (flag `plan.combine`).
-const PLAN_COMBINE_DESCRIPTION: &str = "A task with `after` may set `combine`: its worker then starts from your \
-working directory with the changes of the tasks it comes after already applied, in the order of the plan, to bring \
-them together, run the tests, fix what does not fit and leave one change to apply. If those changes conflict, the \
-task fails and names the files, and the tasks after it do not start.";
-
-/// The `combine` property of a node of `plan_tasks`, when nodes may combine.
-fn plan_combine_schema() -> Value {
-    json!({ "type": "boolean", "description": "Start from the changes of every task in `after`, already applied. Needs `after`." })
-}
 
 const WAIT_DESCRIPTION: &str = "Waits until the named workers (all of yours by default) stop working: their turn is \
 done or failed, they were stopped, or they wait for an approval that only the user gives, in the worker's session. \
@@ -331,8 +191,6 @@ pub(crate) fn texts_for_the_model() -> Vec<String> {
     let all = Capabilities {
         agents: true,
         workers: true,
-        combine: true,
-        mail: true,
         agent_engines: &["codex", "claude"],
         ..Capabilities::default()
     };
@@ -375,38 +233,6 @@ mod tests {
         assert!(!Capabilities::default()
             .instructions()
             .contains(ORCHESTRATION_MATRIX));
-    }
-
-    #[test]
-    fn plan_revision_changes_only_the_opted_in_plan_tool_schema() {
-        let flags = |env| crate::flags::Flags::load(std::path::Path::new("."), env, &[]).unwrap();
-        let plans = |flags: crate::flags::Flags| {
-            Capabilities {
-                workers: true,
-                ..Capabilities::from_flags(&flags)
-            }
-            .tools()
-            .into_iter()
-            .find(|tool| tool.name == PLAN_TOOL)
-            .unwrap()
-        };
-        let baseline = plans(flags(None));
-        assert_eq!(plans(flags(Some("plan.revision"))), baseline);
-        assert_eq!(plans(flags(Some("plan.auto-advance"))), baseline);
-        let revised = plans(flags(Some("plan.revision,plan.auto-advance")));
-        assert_eq!(revised.input_schema["type"], "object");
-        assert!(revised.input_schema.get("oneOf").is_none());
-        assert_eq!(
-            revised.input_schema["properties"]["revision"]["required"],
-            json!([
-                "plan",
-                "evidence",
-                "task",
-                "reason",
-                "scope",
-                "expectedEvidence"
-            ])
-        );
     }
 
     #[test]

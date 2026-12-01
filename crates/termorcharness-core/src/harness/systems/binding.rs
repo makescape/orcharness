@@ -40,11 +40,6 @@ impl BoundSystem {
         self.snapshot.text("rules.md").ok()
     }
 
-    /// RETIRED(wp6): schedules are gone; kept while the task still reads it.
-    pub(crate) fn schedule_drafts(&self) -> Option<&str> {
-        self.snapshot.text("schedules.json").ok()
-    }
-
     pub(crate) fn allows_agent(&self, name: Option<&str>) -> bool {
         self.manifest
             .delegation

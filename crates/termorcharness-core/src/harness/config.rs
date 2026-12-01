@@ -60,8 +60,6 @@ pub enum HarnessError {
     Mail(String),
     #[error("objectif : {0}")]
     Goal(String),
-    #[error("mail_place_timeout : aucune place du moteur {0} reprise avant le délai ; le tour est arrêté")]
-    MailPlaceTimeout(String),
     #[error("publication refusée : {0}")]
     Publish(String),
     #[error("le tour {0} de cette tâche n'est pas fini (ou termorcharness s'est arrêté pendant ce tour : rouvre la session d'abord) : rien n'est fait pendant un tour")]
@@ -82,8 +80,6 @@ pub enum HarnessError {
     Mcp(String),
     #[error("système d’orchestration : {0}")]
     System(String),
-    #[error("remarque de revue : {0}")]
-    ReviewRemark(String),
     #[error("environnement Python du kernel : {0}")]
     PythonEnv(String),
     #[error(transparent)]
@@ -151,8 +147,6 @@ pub struct HarnessConfig {
     /// The user's files Claude Code and Codex read natively, each given to its own engine
     /// only ([`super::native_user_rules`]); empty, as for the CLI and the bench, reads none.
     pub native_user_rules: Vec<super::NativeUserRules>,
-    /// RETIRED(wp6): set by the host only; no turn reads Claude Code's memory any more.
-    pub native_memory: Option<super::NativeMemorySource>,
     /// The user's skills folder, for every task besides the project's trusted skills
     /// (`user_skills_path`); `None` loads only the project's, as the CLI and the bench do.
     pub user_skills: Option<PathBuf>,
@@ -295,7 +289,6 @@ impl HarnessConfig {
             mcp_variables: super::McpVariables::default(),
             user_rules: None,
             native_user_rules: Vec::new(),
-            native_memory: None,
             user_skills: None,
             user_agents: None,
             budget: super::Budget::default(),

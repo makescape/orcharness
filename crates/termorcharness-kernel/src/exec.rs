@@ -243,7 +243,6 @@ impl Kernel {
                     error,
                     duration_ms,
                     kept_output,
-                    variables: _, // RETIRED(wp6): field of termorcharness-protocol, no longer sent
                 })) if exec_id == id => {
                     let status = match status {
                         ExecStatus::Ok => Outcome::Ok,

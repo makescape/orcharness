@@ -29,7 +29,7 @@ mod status;
 mod tests;
 
 #[cfg(feature = "orchestration")]
-pub(in crate::harness) use spawn::{check_coordinator, launch, route_digest, PlanSlot, Spawn};
+pub(in crate::harness) use spawn::{check_coordinator, launch, PlanSlot, Spawn};
 #[cfg(feature = "orchestration")]
 pub(in crate::harness) use status::pending_card;
 #[cfg(feature = "orchestration")]
@@ -67,11 +67,6 @@ pub trait WorkerSource: Send + Sync {
         Ok(None)
     }
 
-    /// RETIRED(wp6): the quota relay is gone; kept while other packages still name it.
-    fn relays(&self, _engine: &str) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
-    }
-
     /// Runs the session of the worker on `task`, which the harness created: connects
     /// its engine and sends `start.prompt` as its first message, in the background.
     /// A failure after this returns is the session's: [`Self::state`] says it.
@@ -83,23 +78,6 @@ pub trait WorkerSource: Send + Sync {
     /// Stops the worker: its cards refused, its cell interrupted, its session closed
     /// at the end of its turn. Its worktree, checkpoints and journal stay.
     fn stop(&self, task_id: &str);
-
-    /// RETIRED(wp6): coordination mail is gone; kept while other packages still name it.
-    fn deliver(&self, _task_id: &str) {}
-
-    /// RETIRED(wp6): schedules are gone; kept while other packages still name them.
-    fn schedule_proposal(&self, _task: &Task, _id: &str, _input: &Value) -> Result<Value, String> {
-        Err("Schedule proposals are unavailable on this host.".into())
-    }
-
-    /// RETIRED(wp6): schedules are gone; kept while other packages still name them.
-    fn publish_schedule(&self, _proposal: &Value) -> Result<(), String> {
-        Err("Schedule proposals are unavailable on this host.".into())
-    }
-
-    fn isolated_worker_engine(&self, _engine: &str) -> bool {
-        true
-    }
 }
 
 /// What a worker's session is told before its first message.

@@ -79,7 +79,6 @@ impl Harness {
             job_config,
             engine,
             spend: &mut task.spend,
-            coordinator: task.coordinator.as_deref(),
             turn_control: &task.turn_control,
             messages: messages.as_deref_mut(),
             cell_final: None,
@@ -123,7 +122,7 @@ impl Harness {
         // The whole output, and the value of the last line, which no chunk carried,
         // with the values read during the cell too: the file may be gone since.
         let values = task.secrets.values_with(&seen);
-        let (mut output, held) = engine_output(&outcome, &output, state_lost, 0, &values);
+        let (mut output, held) = engine_output(&outcome, &output, state_lost, &values);
         if let Some(kept) = outcome.kept_output {
             let withheld = withheld || held.redacted || !held.masked.is_empty();
             output["keptOutput"] = settle_kept_output(&mut task.kernel, kept, withheld);
@@ -272,7 +271,6 @@ pub(super) fn engine_output(
     outcome: &ExecOutcome,
     output: &str,
     state_lost: bool,
-    _restored: usize, // RETIRED(wp6): always 0, drop with `runtime/auxiliary.rs`
     values: &SecretValues,
 ) -> (Value, Held) {
     let mut value = serde_json::to_value(outcome).unwrap_or(Value::Null);

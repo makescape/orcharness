@@ -11,8 +11,7 @@ pub use crate::engine_exit::EngineExit;
 pub use crate::usage::TokenUsage;
 
 pub use crate::engine_tools::{
-    ToolSpec, ANSWER_TOOL, ASK_COORDINATOR_TOOL, PLAN_TOOL, RESULT_TOOL, SEND_TASK_TOOL,
-    SPAWN_TASK_TOOL, WAIT_TOOL, WORKER_NOTE, WORKER_TOOLS,
+    ToolSpec, PLAN_TOOL, RESULT_TOOL, SPAWN_TASK_TOOL, WAIT_TOOL, WORKER_NOTE, WORKER_TOOLS,
 };
 
 const MODEL_OUTPUT_LIMIT: usize = 24 * 1024;
@@ -223,18 +222,6 @@ pub struct Capabilities {
     /// The engine also gets `spawn_task`, `plan_tasks`, `wait` and `result`: workers
     /// that write, each a task of its own ([`crate::engine_tools`]).
     pub workers: bool,
-    /// With `workers`, a node of `plan_tasks` may ask for `combine` (flag `plan.combine`):
-    /// off, the tool's schema and description are those without it, byte for byte.
-    pub combine: bool,
-    /// The coordinator can propose an additive plan revision for human approval.
-    pub plan_revision: bool,
-    /// Coordinator messages, enabled only by `orchestration.mail`.
-    pub mail: bool,
-    pub review_loop: bool,
-    pub cross_project: bool,
-    pub schedule_proposals: bool,
-    /// A worker may ask its coordinator a content question (never a permission).
-    pub ask: bool,
     /// The engines a sub-agent may run on, as the driver's registry names them
     /// (`codex`, `claude`): termorcharness-core knows none.
     pub agent_engines: &'static [&'static str],
@@ -262,13 +249,6 @@ impl Capabilities {
             mcp: false,
             agents: false,
             workers: false,
-            combine: flags.on(Flag::PlanCombine),
-            plan_revision: flags.on(Flag::PlanAutoAdvance) && flags.on(Flag::PlanRevision),
-            mail: flags.on(Flag::OrchestrationMail),
-            review_loop: flags.on(Flag::ReviewLoop),
-            cross_project: flags.on(Flag::CrossProjectWorkers),
-            schedule_proposals: flags.on(Flag::Schedules) && flags.on(Flag::ScheduleProposals),
-            ask: false,
             agent_engines: &[],
             service: flags.on(Flag::SecretsBroker),
         }
@@ -308,15 +288,8 @@ impl Capabilities {
             ),
             false => base,
         };
-        let base = if self.agents || self.workers {
+        if self.agents || self.workers {
             format!("{base} {}", crate::engine_tools::ORCHESTRATION_MATRIX)
-        } else {
-            base
-        };
-        if self.mail && self.ask && !self.workers {
-            format!("{base} You may use `ask_coordinator` for a content question, at most three per turn. Only the user can answer permission cards.")
-        } else if self.mail && self.workers {
-            format!("{base} Workers may ask content questions: `wait` returns them immediately. Use `answer(task, text)` for the oldest open question; only the user can answer permission cards.")
         } else {
             base
         }
@@ -1132,13 +1105,6 @@ mod tests {
                 agents: bits & 4 != 0,
                 container: (bits & 8 != 0).then_some(60),
                 workers: bits & 4 != 0,
-                combine: bits & 4 != 0,
-                plan_revision: bits & 4 != 0,
-                mail: bits & 4 != 0,
-                review_loop: bits & 4 != 0,
-                cross_project: bits & 4 != 0,
-                schedule_proposals: bits & 4 != 0,
-                ask: bits & 4 != 0,
                 agent_engines: &["codex", "claude"],
                 service: bits & 2 != 0,
             };
@@ -1280,13 +1246,6 @@ mod tests {
             mcp: false,
             agents: false,
             workers: false,
-            combine: false,
-            plan_revision: false,
-            mail: false,
-            review_loop: false,
-            cross_project: false,
-            schedule_proposals: false,
-            ask: false,
             agent_engines: &[],
             service: false,
         };

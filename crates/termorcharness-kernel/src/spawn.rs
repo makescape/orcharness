@@ -184,7 +184,6 @@ impl Kernel {
                 .keep_outputs
                 .then(|| config.scratch_dir.join(OUTPUTS_DIR))
                 .and_then(|dir| dir.to_str().map(str::to_owned)),
-            variables: Default::default(), // RETIRED(wp6): field of termorcharness-protocol
         };
         // Encoded here, written by a thread: a kernel that does not read its init cannot
         // block the start past its deadline. Killed then, the kernel closes the pipe and the

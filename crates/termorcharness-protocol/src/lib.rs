@@ -34,11 +34,6 @@ pub enum ToKernel {
         /// scratch directory): the kernel creates and writes it, never the harness.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outputs: Option<String>,
-        /// JSON variables the harness saved from an earlier kernel of the task, set in the
-        /// namespace before the first cell (helper `rlm_variables`). Data only: the kernel
-        /// reads them with its JSON parser. Left out when empty.
-        #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-        variables: serde_json::Map<String, Value>,
     },
     Exec {
         id: u64,
@@ -110,12 +105,6 @@ pub enum FromKernel {
         /// Any other status than those listed fails the frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kept_output: Option<KeptOutput>,
-        /// The namespace's top-level JSON variables as the cell left them (helper
-        /// `rlm_variables`): one snapshot per cell, carried by its final result. The cell
-        /// runs in the same process and can forge it: the harness checks and bounds it as
-        /// untrusted input.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        variables: Option<Value>,
     },
 }
 
@@ -221,7 +210,6 @@ mod tests {
             worktree: "/w".into(),
             helpers,
             outputs: None,
-            variables: Default::default(),
         };
         assert_eq!(
             serde_json::to_string(&init(Vec::new())).unwrap(),
@@ -235,37 +223,6 @@ mod tests {
             serde_json::from_str(r#"{"type":"init","protocol":1,"task_id":"t","worktree":"/w"}"#)
                 .unwrap();
         assert_eq!(old, init(Vec::new()));
-        let mut restored = init(Vec::new());
-        if let ToKernel::Init { variables, .. } = &mut restored {
-            variables.insert("rows".into(), serde_json::json!([1]));
-        }
-        assert_eq!(
-            serde_json::to_string(&restored).unwrap(),
-            r#"{"type":"init","protocol":1,"task_id":"t","worktree":"/w","variables":{"rows":[1]}}"#
-        );
-    }
-
-    #[test]
-    fn a_result_carries_variables_of_any_shape_for_the_harness_to_check() {
-        let old = r#"{"type":"result","exec_id":3,"status":"ok","duration_ms":1}"#;
-        let read: FromKernel = serde_json::from_str(old).unwrap();
-        assert!(matches!(
-            read,
-            FromKernel::Result {
-                variables: None,
-                ..
-            }
-        ));
-        for values in [r#"{"rows":[1]}"#, "[1]"] {
-            let frame = format!(
-                r#"{{"type":"result","exec_id":3,"status":"ok","duration_ms":1,"variables":{values}}}"#
-            );
-            let read: FromKernel = serde_json::from_str(&frame).unwrap();
-            let FromKernel::Result { variables, .. } = read else {
-                panic!("{read:?}")
-            };
-            assert_eq!(variables, Some(serde_json::from_str(values).unwrap()));
-        }
     }
 
     #[test]
@@ -307,7 +264,6 @@ mod tests {
                 error: Some("stop".into()),
                 duration_ms: 12,
                 kept_output: None,
-                variables: None,
             }
         );
         let raw = br#"{"type":"result","exec_id":4,"status":"ok","value":null,"error":null,"duration_ms":1,"kept_output":{"number":3,"bytes":40000,"removed":1,"status":"pending"}}"#;

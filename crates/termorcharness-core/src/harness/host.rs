@@ -63,7 +63,6 @@ pub(super) struct TurnHandler<'a> {
     pub job_config: Option<termorcharness_kernel::KernelConfig>,
     pub engine: Option<&'a dyn crate::engine::Engine>,
     pub spend: &'a mut super::budget::Spend,
-    pub coordinator: Option<&'a str>,
     pub turn_control: &'a super::TurnControl,
     pub messages: Option<&'a mut super::messages::ExplicitMessages>,
     pub cell_final: Option<String>,
@@ -571,10 +570,7 @@ impl TurnHandler<'_> {
             );
             return Err(error.into());
         }
-        if (method.starts_with("rlm.job_") && self.job_config.is_none())
-            // RETIRED(wp6): `rlm.state_*` stay in `permissions::HOST_METHODS` until WP6.
-            || method.starts_with("rlm.state_")
-        {
+        if method.starts_with("rlm.job_") && self.job_config.is_none() {
             let error = "this kernel capability is unavailable in the current session";
             self.record(
                 "host.result",

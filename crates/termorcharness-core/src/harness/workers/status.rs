@@ -341,15 +341,3 @@ impl Harness {
         })
     }
 }
-
-impl crate::harness::Harness {
-    /// RETIRED(wp6): the quota relay is gone, so a worker's state is its session's.
-    /// Kept only for callers outside this package until the sweep removes them.
-    pub(in crate::harness) fn worker_state_now(
-        &self,
-        _events: &[Event],
-        state: super::WorkerState,
-    ) -> super::WorkerState {
-        state
-    }
-}

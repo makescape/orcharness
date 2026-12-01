@@ -1,15 +1,13 @@
 //! Admission of automatic turns, keyed human turns and the readers of historical mail.
 //! Coordination mail is retired: only old journals still hold `mail.sent` events,
 //! and the wake path admits a task's own finished background commands (`kernel.jobs`).
-use super::{Harness, HarnessError, Task};
+use super::{Harness, HarnessError};
 use serde_json::json;
 use std::collections::HashSet;
 use termorcharness_store::journal::Event;
 
 const WAKE_WINDOW_MS: i64 = 30 * 60 * 1000;
 const MAX_WAKES: usize = 10;
-
-pub(super) type Notify = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Inclusion is not processing: failed turns count only after prompt acceptance.
 fn processed(events: &[Event]) -> HashSet<String> {
@@ -96,49 +94,6 @@ impl Harness {
             self.sink.publish(&event);
         }
         Ok((event, created))
-    }
-
-    /// RETIRED(wp6): nothing calls the notifier since coordination mail is gone; kept
-    /// while the harness still holds its slot.
-    pub fn set_mail_notifier(&self, notify: impl Fn(&str) + Send + Sync + 'static) {
-        *self.mail_notify.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(std::sync::Arc::new(notify));
-    }
-
-    /// RETIRED(wp6): no turn carries mail any more; kept while the turn still calls it.
-    pub(in crate::harness) fn deliver_mail(
-        &self,
-        _task: &mut Task,
-        consigne: &str,
-    ) -> Result<(String, Vec<String>), HarnessError> {
-        Ok((consigne.to_owned(), Vec::new()))
-    }
-
-    /// RETIRED(wp6): no mail narrows a worker any more; kept while the turn still calls it.
-    pub(in crate::harness) fn enforce_mail_ceiling(
-        &self,
-        _task: &mut Task,
-    ) -> Result<(), HarnessError> {
-        Ok(())
-    }
-
-    /// RETIRED(wp6): no turn carries mail any more; kept while the turn still calls it.
-    pub(super) fn finish_mail_turn(
-        &self,
-        _task: &Task,
-        _ids: &[String],
-    ) -> Result<(), HarnessError> {
-        Ok(())
-    }
-
-    /// RETIRED(wp6): coordination mail is gone; always off until callers are swept.
-    pub fn mail_enabled(&self) -> bool {
-        false
-    }
-
-    /// RETIRED(wp6): coordinator wakes are gone; always off until callers are swept.
-    pub fn wake_enabled(&self) -> bool {
-        false
     }
 
     /// The opt-out for job wakes (`harness_wake_set`): `on: false` keeps the task's

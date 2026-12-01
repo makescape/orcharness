@@ -210,14 +210,10 @@ pub fn last_applied(events: &[Event]) -> Option<&str> {
 impl Harness {
     /// Automatic plans are removed: a candidate of an automatic plan, from one of its
     /// workers or its coordinator, never leaves its worktree again, whatever the flags.
-    /// RETIRED(wp6): `task_id`, `repo` and `commit` are no longer read.
     pub(super) fn validate_automatic_candidate(
         &self,
         events: &[Event],
         p: &serde_json::Value,
-        _task_id: &str,
-        _repo: &Path,
-        _commit: &str,
     ) -> Result<(), String> {
         let automatic_worker = !p["worker"]["intentSeq"].is_null();
         let automatic_coordinator = events
@@ -342,7 +338,7 @@ impl Harness {
         if commit.is_empty() {
             return Err(refused("aucun changement pour l’instant"));
         }
-        self.validate_automatic_candidate(&events, p, task_id, repo, &commit)
+        self.validate_automatic_candidate(&events, p)
             .map_err(|reason| refused(&reason))?;
         let from = last_applied(&events).unwrap_or(base);
         if from == commit {

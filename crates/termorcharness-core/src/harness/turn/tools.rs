@@ -29,34 +29,6 @@ impl Harness {
         if task.system.is_some() {
             self.set_mode(task, task.mode())?;
         }
-        // RETIRED(wp6): plan revisions are deleted; this guard keeps the ordinary grant
-        // from approving one until the plan tool stops accepting `revision`.
-        #[cfg(feature = "orchestration")]
-        if name == crate::engine_tools::PLAN_TOOL && input.get("revision").is_some() {
-            if task.workers.is_none() {
-                return Ok((
-                    ToolResult::Denied {
-                        id,
-                        reason: "Only a coordinator may propose a plan revision.".into(),
-                    },
-                    None,
-                ));
-            }
-            // A revision asks for a card bound to the durable proposal, after
-            // validating its evidence. The ordinary grant cannot approve it.
-            let (output, sources) = self.worker_tool(task, turn, &id, &name, &input)?;
-            for source in sources {
-                self.taint(&task.id, turn, &mut task.taint, source, &id)?;
-            }
-            return Ok((
-                ToolResult::Completed {
-                    id,
-                    output,
-                    images: Vec::new(),
-                },
-                None,
-            ));
-        }
         let authorized_mode = task.mode();
         let decision = self.authorize(
             &task.id,
@@ -89,22 +61,11 @@ impl Harness {
                     json!({"task":input["title"],"assignment":input["prompt"]}),
                     "accepted checkpoint and checks on the delivered candidate",
                 )),
-                crate::engine::PLAN_TOOL if has_workers && input.get("revision").is_none() => {
-                    Some((
-                        "workers",
-                        "coordinator declared a worker plan",
-                        json!({"tasks":input["tasks"]}),
-                        "accepted checkpoints and checks on the combined candidate",
-                    ))
-                }
-                // RETIRED(wp6): plan revisions are deleted.
                 crate::engine::PLAN_TOOL if has_workers => Some((
-                    "revise",
-                    "coordinator proposed an additional step",
-                    json!({"plan":input["revision"]["plan"],"scope":input["revision"]["scope"],"evidence":input["revision"]["evidence"]}),
-                    input["revision"]["expectedEvidence"]
-                        .as_str()
-                        .unwrap_or("accepted evidence and a validated revision"),
+                    "workers",
+                    "coordinator declared a worker plan",
+                    json!({"tasks":input["tasks"]}),
+                    "accepted checkpoints and checks on the delivered candidates",
                 )),
                 _ => None,
             };

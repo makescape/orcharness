@@ -308,9 +308,6 @@ pub struct Task {
     pub(super) workers: Option<Arc<dyn WorkerSource>>,
     /// The task that started this one as a worker, from its `task.created`.
     pub(super) coordinator: Option<String>,
-    /// RETIRED(wp6): never set (workers in another project are refused); read by
-    /// `turn/tools.rs` and `worker_projects.rs` until they go.
-    pub(super) worker_project: Option<String>,
     pub(super) system: Option<BoundSystem>,
     pub(super) system_ready: bool,
     /// The project rules as the engine last got them.
@@ -361,21 +358,8 @@ impl Task {
         self.system.as_ref().map(|system| &system.binding)
     }
 
-    /// RETIRED(wp6): schedules are gone; kept for the host's schedule proposals only.
-    pub fn system_schedule_drafts(&self) -> Option<&str> {
-        if !self.system_ready {
-            return None;
-        }
-        self.system.as_ref()?.schedule_drafts()
-    }
-
     pub fn mode(&self) -> PermissionMode {
         self.mode
-    }
-
-    /// RETIRED(wp6): always false now; kept for `engine_restart.rs` only.
-    pub fn is_cross_project_worker(&self) -> bool {
-        self.worker_project.is_some()
     }
 
     /// The project rules, for the instructions of an engine in termorcharness mode: each
@@ -383,10 +367,6 @@ impl Task {
     pub fn rules(&self) -> &Rules {
         &self.rules
     }
-
-    /// RETIRED(wp6): did nothing once Claude Code's notes were no longer relayed; kept
-    /// for `engine_restart.rs` only.
-    pub fn engine_session_changed(&mut self) {}
 
     /// The skills of the task: the user's, and the project's the user trusted.
     pub fn skills(&self) -> &Skills {
@@ -443,31 +423,6 @@ impl Task {
             self.skills.block(),
             agents,
         ])
-    }
-
-    /// RETIRED(wp6): schedules are gone; kept for `engine_restart.rs` only.
-    pub fn schedule_draft_context(&self) -> Option<String> {
-        let drafts: serde_json::Value =
-            serde_json::from_str(self.system_schedule_drafts()?).ok()?;
-        let drafts = drafts["schedules"].as_object()?;
-        let ids: Vec<_> = drafts
-            .keys()
-            .filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 40
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            })
-            .take(32)
-            .map(String::as_str)
-            .collect();
-        (!ids.is_empty()).then(|| {
-            format!(
-                "Trusted system schedule draft IDs for propose_schedule: {}.",
-                ids.join(", ")
-            )
-        })
     }
 
     /// The same for a sub-agent, which cannot delegate and runs the same Python in a
@@ -1059,7 +1014,6 @@ impl Harness {
             #[cfg(feature = "orchestration")]
             workers: None,
             coordinator: None,
-            worker_project: None,
             system: None,
             system_ready: false,
             rules: Rules::default(),

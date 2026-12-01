@@ -167,11 +167,7 @@ impl Harness {
                         "vérification interrompue".into(),
                     )));
                 }
-                let step = match self.next_budgeted(
-                    task.coordinator().unwrap_or(&task.id),
-                    engine.as_mut(),
-                    last.take(),
-                ) {
+                let step = match engine.next(last.take()).map_err(HarnessError::from) {
                     // A cut or overloaded answer leaves the session usable: the review goes on
                     // instead of ending the turn without a verdict, at most as often as a turn.
                     Err(HarnessError::Engine(error)) if engine.continuable_failure() => {
@@ -301,13 +297,8 @@ impl Harness {
                             output: String::new(),
                         };
                         let result = kernel.exec(code, &mut reader)?;
-                        let (output, held) = engine_output(
-                            &result,
-                            &reader.output,
-                            false,
-                            0,
-                            &task.secrets.values(),
-                        );
+                        let (output, held) =
+                            engine_output(&result, &reader.output, false, &task.secrets.values());
                         for source in held.sources("verification") {
                             self.taint(&task.id, task.turn, &mut task.taint, source, &id)?;
                         }

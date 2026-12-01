@@ -52,27 +52,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mail_is_listed_only_when_offered() {
-        for mail in [false, true] {
-            let caps = Capabilities {
-                workers: true,
-                mail,
-                ..Default::default()
-            };
-            let list = tools(caps);
-            assert_eq!(list.iter().any(|t| t["name"] == "send_task"), mail);
-            assert_eq!(caps.offers("send_task"), mail);
-            assert_eq!(list.iter().any(|t| t["name"] == "answer"), mail);
-            let worker = Capabilities {
-                workers: false,
-                ask: true,
-                ..caps
-            };
-            assert_eq!(
-                tools(worker).iter().any(|t| t["name"] == "ask_coordinator"),
-                mail
-            );
-            assert!(!worker.offers("answer"));
+    fn a_coordinator_lists_the_four_worker_tools_only() {
+        let caps = Capabilities {
+            workers: true,
+            ..Default::default()
+        };
+        let names: Vec<_> = tools(caps)
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["run_code", "spawn_task", "plan_tasks", "wait", "result"]
+        );
+        for removed in ["send_task", "answer", "ask_coordinator"] {
+            assert!(!caps.offers(removed), "{removed}");
         }
     }
 

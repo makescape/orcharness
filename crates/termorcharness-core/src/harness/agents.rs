@@ -296,13 +296,7 @@ impl Harness {
         )?;
         let sources = run.taint.into_inner().unwrap_or_else(|p| p.into_inner());
         let usage = run.usage.into_inner().unwrap_or_else(|p| p.into_inner());
-        let stopped = self.count_agents(
-            (&task.id, task.coordinator.as_deref().unwrap_or(&task.id)),
-            &mut task.spend,
-            turn,
-            tool_id,
-            &usage,
-        )?;
+        let stopped = self.count_agents(&task.id, &mut task.spend, turn, tool_id, &usage)?;
         Ok((output, sources, stopped))
     }
 }
@@ -717,7 +711,7 @@ impl Run<'_> {
         let outcome = kernel
             .exec(code, &mut handler)
             .map_err(|e| Failure::Engine(e.to_string()))?;
-        let (output, held) = engine_output(&outcome, &handler.output, state_lost, 0, self.values);
+        let (output, held) = engine_output(&outcome, &handler.output, state_lost, self.values);
         for source in held.sources("agent") {
             self.tainted(source);
         }

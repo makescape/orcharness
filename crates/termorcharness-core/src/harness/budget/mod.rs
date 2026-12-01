@@ -21,72 +21,14 @@ pub use prices::{cost, price, Cost, Price, Rates, Tier, PRICES_AS_OF};
 pub use spend::{Budget, Crossing, Limit, Spend, WARNING_RATIO};
 
 use super::{Harness, HarnessError, Task};
-use crate::engine::{Engine, EngineStep, ToolResult};
 use crate::usage::TokenUsage;
-use serde::Serialize;
 use serde_json::{json, Value};
-
-/// RETIRED(wp6): the shared budget of a coordinator is removed; kept for its re-export
-/// and the RPC reply until the surface sweep.
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PoolView {
-    pub budget: Budget,
-    pub known_tokens: u64,
-    pub known_usd: f64,
-    pub tokens_complete: bool,
-    pub usd_complete: bool,
-}
 
 /// What one sub-agent of a `delegate` call used: its id, its engine (`launch.engine`, as
 /// in `agent.started`), and its usage, `None` when its engine reported nothing.
 pub(super) type AgentUsage = (String, String, Option<Vec<TokenUsage>>);
 
 impl Harness {
-    /// RETIRED(wp6): without the shared budget this is `engine.next`; the surface
-    /// sweep replaces its callers.
-    pub(super) fn next_budgeted(
-        &self,
-        _owner: &str,
-        engine: &mut dyn Engine,
-        last: Option<ToolResult>,
-    ) -> Result<EngineStep, HarnessError> {
-        Ok(engine.next(last)?)
-    }
-
-    /// RETIRED(wp6): the shared budget is removed; always off.
-    pub fn pool_enabled(&self) -> bool {
-        false
-    }
-
-    /// RETIRED(wp6): the shared budget is removed; nothing is ever held by it.
-    pub(in crate::harness) fn pool_left(&self, _coordinator: &str) -> Result<(), HarnessError> {
-        Ok(())
-    }
-
-    /// RETIRED(wp6): the shared budget is removed; nothing to recover on reopen.
-    pub(in crate::harness) fn recover_pool_measurement(
-        &self,
-        _task: &Task,
-        _events: &[termorcharness_store::journal::Event],
-    ) -> Result<(), HarnessError> {
-        Ok(())
-    }
-
-    /// RETIRED(wp6): the shared budget is removed; its RPC method is refused.
-    pub fn coordinator_pool(&self, _task: &str) -> Result<PoolView, HarnessError> {
-        Err(pool_removed())
-    }
-
-    /// RETIRED(wp6): the shared budget is removed; its RPC method is refused.
-    pub fn set_coordinator_pool(
-        &self,
-        _task: &str,
-        _budget: Budget,
-    ) -> Result<PoolView, HarnessError> {
-        Err(pool_removed())
-    }
-
     /// Sets the budget of `task` from its next report on, journaled (`budget.set`) and
     /// read again when the task is reopened. What it spent stays; an empty budget
     /// lifts the limits.
@@ -169,11 +111,9 @@ impl Harness {
         Ok(())
     }
 
-    /// `ids`: the task, then its coordinator. RETIRED(wp6): the coordinator was the
-    /// owner of the removed shared budget and is no longer read.
     pub(super) fn count_agents(
         &self,
-        (task, _owner): (&str, &str),
+        task: &str,
         spend: &mut Spend,
         turn: u32,
         tool_id: &str,
@@ -266,10 +206,6 @@ impl Harness {
     }
 }
 
-fn pool_removed() -> HarnessError {
-    HarnessError::InvalidBudget("Le budget partagé du coordinateur a été retiré".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,7 +244,6 @@ mod tests {
         .unwrap();
         let mut spend = Spend::default();
         spend.start_turn();
-        let ids = ("u", "u");
         let source = json!({ "source": "engine", "engine": "termorcharness-claude" });
         let long = [usage("gpt-6.2-sol", 300_000, 0)];
         harness
@@ -319,7 +254,7 @@ mod tests {
         let agent = vec![usage("claude-opus-5-5", 0, 1_000_000)];
         let agents = [("d1-1".to_owned(), "codex".to_owned(), Some(agent))];
         harness
-            .count_agents(ids, &mut spend, 1, "d1", &agents)
+            .count_agents("u", &mut spend, 1, "d1", &agents)
             .unwrap();
 
         let written = usages(&harness, "u");

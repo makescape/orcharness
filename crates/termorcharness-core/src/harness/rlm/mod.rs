@@ -12,33 +12,9 @@ use termorcharness_store::journal::Event;
 pub(super) struct Runtime {
     pub(super) jobs: jobs::Jobs,
     pub(super) job_wait_noticed: bool,
-    pub(super) variables: RetiredVariables, // RETIRED(wp6): read by `rebase/mod.rs` only
-}
-
-/// RETIRED(wp6): the kernel keeps no variables for a restart any more; this holds
-/// nothing and stays only while `rebase/mod.rs` still discards it.
-#[derive(Default)]
-pub(super) struct RetiredVariables;
-
-impl RetiredVariables {
-    pub(super) fn discard(&mut self) {} // RETIRED(wp6)
 }
 
 impl Harness {
-    /// RETIRED(wp6): `kernel.rlm` is gone; always false, for the host and mail callers left.
-    pub fn rlm_enabled(&self) -> bool {
-        false
-    }
-
-    /// RETIRED(wp6): the RLM saved state is gone; kept for `rebase/mod.rs` only.
-    pub(super) fn invalidate_rlm_state(
-        &self,
-        _task: &mut Task,
-        _epoch: i64,
-    ) -> Result<(), HarnessError> {
-        Ok(())
-    }
-
     fn jobs_flag(&self) -> bool {
         self.config.flags.on(Flag::KernelJobs)
     }

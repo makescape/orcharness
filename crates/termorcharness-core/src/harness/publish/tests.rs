@@ -197,13 +197,13 @@ fn reason(result: Result<Published, HarnessError>) -> String {
     }
 }
 
-#[cfg(feature = "orchestration")]
+/// Automatic plans are removed: a coordinator whose journal declared one never publishes,
+/// even with the accepted step and the verified tree that once let it.
 #[test]
-fn automatic_plan_publication_requires_accepted_steps_and_the_verified_tree() {
+fn an_automatic_plan_coordinator_never_publishes() {
     let f = Fixture::new(true);
     let checkpoint = f.change("data.csv", "new data\n");
-    let declaration = f
-        .harness
+    f.harness
         .record(
             TASK,
             None,
@@ -213,161 +213,40 @@ fn automatic_plan_publication_requires_accepted_steps_and_the_verified_tree() {
                 "nodes":[{"id":"a","title":"a","prompt":"do a"}]
             }),
         )
-        .unwrap()
-        .seq;
-    assert!(reason(f.publish(&PublishRequest::default())).contains("checkpoint accepté"));
-    assert!(git_fails(
-        &f.bare,
-        &["rev-parse", "--verify", "refs/heads/termorcharness/desk-42"]
-    ));
-
-    let intent = f
-        .harness
-        .record(
-            TASK,
-            None,
-            "plan.attempt_intent",
-            json!({
-                "plan":"p1", "node":"a", "attempt":1
-            }),
-        )
-        .unwrap()
-        .seq;
-    f.harness
-        .record(
-            TASK,
-            None,
-            "worker.spawned",
-            json!({
-                "plan":"p1", "node":"a", "task":"worker", "attempt":1, "intentSeq":intent
-            }),
-        )
         .unwrap();
+    let refused = reason(f.publish(&PublishRequest::default()));
+    assert!(
+        refused.contains("plans automatiques ont été retirés"),
+        "{refused}"
+    );
     f.harness.record(TASK, None, "plan.node", json!({
         "plan":"p1", "node":"a", "task":"worker", "state":"done",
-        "accepted":{"attempt":1,"intentSeq":intent,"turn":1,"base":f.worktree.base,"commit":checkpoint}
+        "accepted":{"attempt":1,"intentSeq":1,"turn":1,"base":f.worktree.base,"commit":checkpoint}
     })).unwrap();
-    assert!(reason(f.publish(&PublishRequest::default())).contains("arbre exact"));
-    assert!(git_fails(
-        &f.bare,
-        &["rev-parse", "--verify", "refs/heads/termorcharness/desk-42"]
-    ));
-
     let tree = git(&f.repo, &["rev-parse", &format!("{checkpoint}^{{tree}}")]);
     f.harness
         .record(
             TASK,
             Some(1),
             "verification.finished",
-            json!({
-                "status":"verified", "treeUnchanged":true, "tree":tree
-            }),
+            json!({"status":"verified", "treeUnchanged":true, "tree":tree}),
         )
         .unwrap();
-    // The right bytes and a verified tree do not alone establish that the
-    // accepted worker checkpoint was assembled.
-    assert!(reason(f.publish(&PublishRequest::default())).contains("filiation"));
-    assert!(git_fails(
-        &f.bare,
-        &["rev-parse", "--verify", "refs/heads/termorcharness/desk-42"]
-    ));
-    let assembly = json!({
-        "plan":"p1", "declarationSeq":declaration, "base":f.worktree.base,
-        "commit":checkpoint, "tree":tree,
-        "inputs":[{"node":"a","task":"worker","intentSeq":intent,"base":f.worktree.base,"commit":checkpoint}],
-        "merged":[], "taintedWorkers":[]
-    });
-    let proposal = json!({"assembly":assembly,"before":f.worktree.base,"candidate":checkpoint,"paths":["data.csv"]});
-    f.harness
-        .record(TASK, None, "plan.assembly_prepared", assembly)
-        .unwrap();
-    f.harness
-        .record(TASK, None, "plan.assembly_proposed", proposal.clone())
-        .unwrap();
-    let assembly_intent = f
-        .harness
-        .record(
-            TASK,
-            None,
-            "plan.assembly_intent",
-            json!({"proposal":proposal,"expectedRef":""}),
-        )
-        .unwrap()
-        .seq;
-    f.harness
-        .record(
-            TASK,
-            None,
-            "checkpoint.created",
-            json!({"commit":checkpoint}),
-        )
-        .unwrap();
-    f.harness
-        .record(
-            TASK,
-            None,
-            "plan.assembly_materialized",
-            json!({"intentSeq":assembly_intent,"proposal":proposal,"checkpoint":checkpoint}),
-        )
-        .unwrap();
-    f.harness
-        .record(TASK, Some(2), "turn.started", json!({}))
-        .unwrap();
-    f.harness
-        .record(
-            TASK,
-            Some(2),
-            "verification.finished",
-            json!({"status":"verified","treeUnchanged":true,"tree":tree}),
-        )
-        .unwrap();
-    f.harness
-        .record(
-            TASK,
-            Some(2),
-            "checkpoint.created",
-            json!({"commit":checkpoint}),
-        )
-        .unwrap();
-    f.harness
-        .record(
-            TASK,
-            Some(2),
-            "turn.finished",
-            json!({"checkpoint":checkpoint,"completion":"verified"}),
-        )
-        .unwrap();
-    assert_eq!(
-        f.publish(&PublishRequest::default()).unwrap().checkpoint,
-        checkpoint
+    let refused = reason(f.publish(&PublishRequest::default()));
+    assert!(
+        refused.contains("plans automatiques ont été retirés"),
+        "{refused}"
     );
-}
-
-#[cfg(not(feature = "orchestration"))]
-#[test]
-fn automatic_plan_publication_is_held_without_orchestration() {
-    let f = Fixture::new(true);
-    f.change("data.csv", "new data\n");
-    f.harness
-        .record(
-            TASK,
-            None,
-            "plan.declared",
-            json!({
-                "plan":"p1", "automatic":{}, "nodes":[{"id":"a","title":"a","prompt":"do a"}]
-            }),
-        )
-        .unwrap();
-    assert!(reason(f.publish(&PublishRequest::default())).contains("orchestration"));
     assert!(git_fails(
         &f.bare,
         &["rev-parse", "--verify", "refs/heads/termorcharness/desk-42"]
     ));
 }
 
-#[cfg(feature = "orchestration")]
+/// A worker of an automatic plan, from a journal written before the removal, never
+/// publishes.
 #[test]
-fn unaccepted_automatic_worker_cannot_publish() {
+fn an_automatic_plan_worker_never_publishes() {
     let f = Fixture::new(true);
     f.change("data.csv", "new data\n");
     f.harness
@@ -385,7 +264,11 @@ fn unaccepted_automatic_worker_cannot_publish() {
     let result = f
         .harness
         .publish_changes_with("worker", &PublishRequest::default(), &f.tools());
-    assert!(reason(result).contains("accepté"));
+    let refused = reason(result);
+    assert!(
+        refused.contains("plans automatiques ont été retirés"),
+        "{refused}"
+    );
     assert!(git_fails(
         &f.bare,
         &["rev-parse", "--verify", "refs/heads/termorcharness/worker"]

@@ -56,7 +56,6 @@ mod images;
 pub mod mail;
 mod mcp_servers;
 mod messages;
-mod native_memory;
 pub mod placement;
 mod places;
 #[cfg(feature = "orchestration")]
@@ -65,7 +64,6 @@ mod publish;
 mod python;
 mod rebase;
 mod resume;
-pub mod review_loop;
 mod rlm;
 mod rules;
 mod runtime;
@@ -84,13 +82,12 @@ mod task;
 mod trust;
 mod turn;
 pub mod usage_summary;
-pub mod worker_projects;
 mod workers;
 
 pub use agents::{AgentDeadline, AgentSource};
 pub use apply::{last_applied, pending_apply, Applied};
 pub use budget::{
-    cost, price, Budget, Cost, Crossing, Limit, PoolView, Price, Rates, Spend, Tier, PRICES_AS_OF,
+    cost, price, Budget, Cost, Crossing, Limit, Price, Rates, Spend, Tier, PRICES_AS_OF,
     WARNING_RATIO,
 };
 pub use catalog::{CatalogAgent, CatalogSkill, FolderCatalog};
@@ -109,15 +106,10 @@ pub use mcp_servers::{
     McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
     ProjectMcpServers,
 };
-pub use native_memory::{
-    native_memory_source, project_key, NativeMemory, NativeMemorySource,
-    State as NativeMemoryState, MEMORY_LIMIT, MEMORY_LINES,
-};
 pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]
 pub use plan::{
-    recap_line, replay as replay_plans, worker_node_state, AssemblyProposal, AssemblyRecovery,
-    NodeState, NodeView, PlanAssembly, PlanNode, PlanView, PriorPlan,
+    recap_line, replay as replay_plans, worker_node_state, NodeState, NodeView, PlanNode, PlanView,
 };
 pub use publish::{GhProgram, PublishRequest, PublishTools, Published, PullRequest, SecretScan};
 pub use python::{KernelPython, PythonEnvOutcome, PythonSource};
@@ -175,16 +167,11 @@ pub struct Harness {
     /// Set once an altered Python environment is being made again: once per
     /// process, never in a loop ([`python`]).
     python_env_rebuild: AtomicBool,
-    /// Serializes mailbox ids, deduplication and read acknowledgements.
+    /// Serializes wake decisions and their ceiling (`mail.wake`).
     mail: Mutex<()>,
-    mail_notify: Mutex<Option<mail::Notify>>,
 }
 
 impl Harness {
-    pub fn plan_auto_advance_enabled(&self) -> bool {
-        cfg!(feature = "orchestration") && self.config.flags.on(crate::flags::Flag::PlanAutoAdvance)
-    }
-
     pub fn open(
         mut config: HarnessConfig,
         approver: Arc<dyn Approver>,
@@ -217,7 +204,6 @@ impl Harness {
             secrets: Mutex::default(),
             python_env_rebuild: AtomicBool::new(false),
             mail: Mutex::default(),
-            mail_notify: Mutex::default(),
         })
     }
 
@@ -259,43 +245,13 @@ impl Harness {
         kind: &str,
         mut payload: Value,
     ) -> Result<Event, HarnessError> {
-        let report = kind == "engine.message" && self.wake_enabled();
-        let remark = kind == "review.remark";
-        if remark && crate::taint::value_holds_secret(&payload) {
-            payload["tainted"] = Value::Bool(true);
-        }
-        let mut provenance = Vec::new();
-        if report && crate::taint::value_holds_secret(&payload) {
-            provenance.push(crate::taint::TaintSource::redacted("worker", None));
-        }
         // Images leave first, as the journal does it: the base64 of one may look like a
         // known token format, and redacting it would keep it from being seen as an image.
         termorcharness_store::redact::strip_images(&mut payload);
         // The redaction with the masking, in one pass over the payload as it is: the
         // journal redacts again what it writes, and finds nothing left.
         if let Some(values) = self.secret_values(task_id) {
-            let hits = values.sanitize_value(&mut payload).hits;
-            if report {
-                provenance.extend(
-                    hits.iter()
-                        .map(|hit| crate::taint::TaintSource::masked("worker", None, hit)),
-                );
-            }
-            if remark && !hits.is_empty() {
-                payload["tainted"] = Value::Bool(true);
-            }
-            if kind == "mail.sent" && !hits.is_empty() {
-                payload["tainted"] = Value::Bool(true);
-                let sources = payload["sources"].as_array_mut().expect("mail sources");
-                sources.extend(hits.iter().map(|hit| {
-                    serde_json::to_value(crate::taint::TaintSource::masked("mail", None, hit))
-                        .expect("taint source serializes")
-                }));
-            }
-        }
-        if !provenance.is_empty() {
-            payload["mailSources"] =
-                serde_json::to_value(provenance).expect("taint sources serialize");
+            values.sanitize_value(&mut payload);
         }
         let event = self.journal.append(task_id, turn, kind, payload)?;
         self.transcripts.append(&self.journal, &event);

@@ -19,7 +19,6 @@
 //!
 //! A plan an earlier version declared as automatic, with a combining node, or revised
 //! after its declaration is still read back, and never advanced again.
-pub(in crate::harness) mod combine;
 #[cfg(test)]
 mod golden;
 mod graph;
@@ -29,36 +28,7 @@ mod run;
 pub use graph::PlanNode;
 pub use replay::{recap_line, replay, worker_node_state, NodeState, NodeView, PlanView};
 
-use super::{Harness, HarnessError, Task};
-use crate::harness::workers::Refusal;
-use crate::permissions::{Answer, Card};
-use crate::taint::TaintSource;
-use serde_json::Value;
-
-// RETIRED(wp6): the removed automatic plans were the only callers of `route_digest`
-// (`workers/spawn.rs`); this reference keeps it until the surface sweep removes it.
-type RouteDigest = fn(
-    &Task,
-    &dyn crate::harness::workers::WorkerSource,
-    &crate::harness::workers::Spawn,
-) -> Result<String, String>;
-const _: RouteDigest = crate::harness::workers::route_digest;
-
-/// RETIRED(wp6): the automatic-plan assembly is removed; kept for its re-export only.
-#[derive(Debug, Clone)]
-pub struct PlanAssembly;
-
-/// RETIRED(wp6): the automatic-plan assembly is removed; kept for its re-export only.
-#[derive(Debug, Clone)]
-pub struct PriorPlan;
-
-/// RETIRED(wp6): the automatic-plan assembly is removed; kept for its re-export only.
-#[derive(Debug, Clone)]
-pub struct AssemblyProposal;
-
-/// RETIRED(wp6): the automatic-plan assembly is removed; kept for its re-export only.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssemblyRecovery {}
+use super::{Harness, HarnessError};
 
 impl Harness {
     fn events_of(
@@ -71,39 +41,5 @@ impl Harness {
     /// The plans of a coordinator as its journal says, for a reader of the journal.
     pub fn plans_of(&self, coordinator: &str) -> Result<Vec<PlanView>, HarnessError> {
         Ok(replay(&self.events_of(coordinator)?))
-    }
-
-    /// RETIRED(wp6): plan revision is removed; the tool is refused.
-    pub(in crate::harness) fn propose_plan_revision(
-        &self,
-        _task: &Task,
-        _turn: u32,
-        _tool_id: &str,
-        _input: &Value,
-    ) -> Result<(String, Vec<TaintSource>), Refusal> {
-        Err(Refusal::Model("Plan revision was removed.".into()))
-    }
-
-    /// RETIRED(wp6): plan revision is removed; no card is ever pending.
-    pub fn pending_plan_revision_cards(&self) -> Result<Vec<Card>, HarnessError> {
-        Ok(Vec::new())
-    }
-
-    /// RETIRED(wp6): plan revision is removed; no card is a revision card.
-    pub fn answer_plan_revision_card(
-        &self,
-        _card_id: &str,
-        _answer: &Answer,
-    ) -> Result<Option<String>, HarnessError> {
-        Ok(None)
-    }
-
-    /// RETIRED(wp6): automatic plans are removed; no worker has accepted evidence.
-    pub(in crate::harness) fn accepted_worker_evidence(
-        &self,
-        _coordinator: &str,
-        _worker: &str,
-    ) -> Result<Option<(u32, Value)>, HarnessError> {
-        Ok(None)
     }
 }
