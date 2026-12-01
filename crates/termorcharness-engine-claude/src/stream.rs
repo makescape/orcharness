@@ -68,6 +68,8 @@ pub struct ClaudeProcess {
     reaped: bool,
     closed: Option<String>,
     next_id: u64,
+    /// How long a bridge gets to exit after `shutdown` when this is dropped.
+    shutdown_grace: Duration,
 }
 
 impl ClaudeProcess {
@@ -161,6 +163,7 @@ impl ClaudeProcess {
             reaped: false,
             closed: None,
             next_id: 0,
+            shutdown_grace: SHUTDOWN_GRACE,
         })
     }
 
@@ -343,6 +346,12 @@ impl ClaudeProcess {
     pub fn next_queued(&mut self) -> Option<Value> {
         self.queued.pop_front()
     }
+
+    /// Ends the process as dropping it does, giving a bridge at most `limit` to exit after
+    /// its `shutdown`: what is left of a deadline that also bounded what came before.
+    pub fn close_within(mut self, limit: Duration) {
+        self.shutdown_grace = limit.min(SHUTDOWN_GRACE);
+    }
 }
 
 impl Drop for ClaudeProcess {
@@ -353,7 +362,7 @@ impl Drop for ClaudeProcess {
             if self.closed.is_none()
                 && send_without_blocking(&mut self.stdin, &json!({"type":"shutdown"}))
             {
-                wait_unreaped(&mut self.child, SHUTDOWN_GRACE);
+                wait_unreaped(&mut self.child, self.shutdown_grace);
             }
             #[cfg(unix)]
             // Always, even once the bridge is gone: its Claude Code, in the same group, can

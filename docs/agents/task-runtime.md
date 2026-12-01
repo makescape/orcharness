@@ -397,8 +397,11 @@ Nothing else is measured.
 
 **What the cleanup can take after detection** (the existing stop path's bounds, read in the code, not measured; they
 add up):
-- Claude Code: the error answer to its open call, then its interrupt's receipt and result, up to the request timeout
-  (30 s), then the kill when they did not come.
+- Claude Code: one deadline, the request timeout (30 s), for everything: the error answer to its open call, its
+  interrupt's receipt and its result; when the result did not come, a second interrupt and a bridge's close get only
+  what is left of it, then the kill (`stop_until`; test
+  `the_wait_after_a_stop_is_bounded_by_the_request_timeout_when_claude_never_answers`, a Claude Code that answers
+  nothing, 2 s of request timeout, the turn ended less than 4 s after the Stop).
 - Codex: `turn/interrupt` (2 s) and a drain to 3 s in all.
 - ACP: `session/cancel`, then the kill.
 - A `delegate`: each sub-agent's engine cleanup, then the parent's own.
@@ -412,7 +415,7 @@ add up):
 | Close (`harness_close`) | cards refused, the interruption; `Close` queued behind the turn | as an interruption | | | | reopened (`harness_resume`), a new engine from a summary |
 | Delete (`harness_delete`) | the close, workers stopped, then the interruption and a look at the session's state every 100 ms, up to 20 s (`STOP_TIMEOUT`) counted after the close and the workers' stop | as a close | | | | none: the task is removed once its session's state is terminal; past 20 s without it the delete refuses with "la session finit son tour : réessaie dans un instant". Unchanged by this work: see the known defects |
 | Revoke a system (`harness_system_revoke`) | the stop, the interruption, cards refused, the close of every bound session | as a stop | as a stop | as a stop | as a stop | the task cannot run under the revoked system |
-| A message sent during a turn | queued in the console (`message-queue.md`), or behind the running turn (`Command::Turn`); never injected into it | | | | | runs after the turn, as its own turn |
+| A message sent during a turn | refused by the host (`harness_send`: `la tâche travaille déjà`) until the turn has ended, its post-Stop cleanup above included; the console keeps it in its own queue (`message-queue.md`) and sends it then; never injected into it | | | | | runs after the turn, as its own turn |
 
 **The user's Stop (`harness_stop`).** `{ "taskId": string }`, answered `true` when a turn was admitted (and is now
 asked to stop) or the interruption reached something (a cell, an OpenCode turn), `false` otherwise, as
@@ -512,7 +515,9 @@ that restart or the setting of the model itself fails (a timeout of Claude Code'
 failure, not as interrupted, and the stop goes with its admission: what follows a failed turn follows (an active goal loop, behind its flag, may ask again), as after
 `harness_interrupt` there.
 What was queued behind it:
-- a message the host holds (`Command::Turn`, the durable queue) runs after it, as its own turn: the user sent it;
+- a message the host already holds (`Command::Turn`: a recovered turn of the durable queue, a mail wake) runs after
+  it, as its own turn; a user's message sent meanwhile was refused (`la tâche travaille déjà`) and the console sends it
+  again once the turn has ended;
 - the goal loop pauses on a turn failed as `interrupted` (`tour interrompu`), as after any stopped turn;
 - background commands, of this turn or an earlier one, keep running: they read the stop for good only; with job wakes
   on, their end can start a turn by itself (known limit below).

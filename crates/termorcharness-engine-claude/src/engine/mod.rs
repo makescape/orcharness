@@ -64,6 +64,8 @@ pub fn allowed_tools(capabilities: termorcharness_core::engine::Capabilities) ->
 }
 
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stop waits for the receipt of its interrupt, when no deadline bounds it.
+const STOP_INTERRUPT: Duration = Duration::from_secs(10);
 
 fn client_uuid() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -462,15 +464,28 @@ impl ClaudeEngine {
     /// cannot go on cleanly, later turns fail with `reason`. `cap`: stopped for a cap
     /// (budget, time limit), which is not a crash.
     fn stop(&mut self, reason: &str, cap: bool) {
+        self.stop_until(reason, cap, None);
+    }
+
+    /// [`Self::stop`] within `until`, when one is given: its interrupt and a bridge's close
+    /// get only what is left of it, never their own 10 s and 2 s.
+    fn stop_until(&mut self, reason: &str, cap: bool, until: Option<Instant>) {
         if let Some(mut process) = self.process.take() {
             // Ended on its own: that is the cause. Otherwise termorcharness stops it now.
             self.exit = process.exit();
+            let left = |until: Instant| until.saturating_duration_since(Instant::now());
             if self.exit.is_none() {
-                let _ = process.control(
-                    json!({ "subtype": "interrupt" }),
-                    Duration::from_secs(10),
-                    &mut answer_during_interrupt(self.config.capabilities),
-                );
+                let wait = until.map_or(STOP_INTERRUPT, |until| left(until).min(STOP_INTERRUPT));
+                if !wait.is_zero() {
+                    let _ = process.control(
+                        json!({ "subtype": "interrupt" }),
+                        wait,
+                        &mut answer_during_interrupt(self.config.capabilities),
+                    );
+                }
+            }
+            if let Some(until) = until {
+                process.close_within(left(until));
             }
         }
         if self.exit.is_none() {
@@ -628,8 +643,10 @@ impl ClaudeEngine {
                     self.prompt_accepted = true;
                 }
             }
-            Ok(false) => self.stop(reason, true),
-            Err(error) => self.stop(&error.0, false),
+            // Everything after the Stop comes out of the one deadline: the drain above, then
+            // the second interrupt and the close.
+            Ok(false) => self.stop_until(reason, true, Some(until)),
+            Err(error) => self.stop_until(&error.0, false, Some(until)),
         }
     }
 

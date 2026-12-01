@@ -3031,3 +3031,46 @@ fn a_turn_cut_before_its_first_frame_is_charged_what_its_result_counts() {
     assert_eq!(engine.exited(), None);
     assert_eq!(task.spend().tokens(), 100_000);
 }
+
+/// A Claude Code that answers neither the interrupt nor ends its turn: everything after the
+/// Stop (the drain, the second interrupt, the close) comes out of one deadline, the request
+/// timeout, then Claude Code is stopped as a cap.
+#[test]
+fn the_wait_after_a_stop_is_bounded_by_the_request_timeout_when_claude_never_answers() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "started_hang"),
+        ("FAKE_INTERRUPT_IGNORE", "1"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    fake.config.request_timeout = Duration::from_secs(2);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-mute", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        control.stop("arrêté par l’utilisateur");
+        std::time::Instant::now()
+    });
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    // `STOP_POLL`, then the 2 s deadline for everything, then the checkpoint.
+    assert!(after < Duration::from_millis(4000), "{after:?}");
+    let exit = engine.exited().expect("Claude Code stopped");
+    assert!(exit.cap, "{exit:?}");
+}
