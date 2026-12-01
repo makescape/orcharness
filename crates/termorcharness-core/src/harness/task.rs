@@ -95,6 +95,9 @@ pub(super) static FOLDER_HISTORY: std::sync::Mutex<()> = std::sync::Mutex::new((
 /// check before the other leaves its trace. Taken before [`FOLDER_HISTORY`].
 pub(super) static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Under the data directory: one folder per task kernel whose variables are kept (gap 14).
+const KERNEL_STATE_DIR: &str = "kernel-state";
+
 /// What `task.created` says of a new task beyond its folder.
 /// Longest wait for one MCP request (connection, answer).
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -900,6 +903,8 @@ impl Harness {
         )?;
         if restarted {
             task.kernel.shutdown();
+            // Never loaded across modes: a value read in full access stays out of a confined kernel.
+            task.kernel.discard_state();
             task.kernel.config.sandboxed = mode.sandboxed();
             task.kernel.config.read_only = mode.read_only();
         }
@@ -966,7 +971,7 @@ impl Harness {
                     .join("scratch")
                     .join(".sandbox-placeholders")
             });
-        let kernel = KernelSupervisor::new(KernelConfig {
+        let mut kernel = KernelSupervisor::new(KernelConfig {
             python: python.path,
             python_env,
             task_id: task_id.into(),
@@ -992,6 +997,7 @@ impl Harness {
             // Off by default: review left the kept file's guarantees open (kernel-python.md).
             keep_outputs: self.config.flags.on(Flag::KernelKeepOutputs),
         });
+        kernel.keep_state(self.kernel_state_dir(task_id));
         let search = self.search_for(&worktree, common_dir, task_id);
         let mut task = Task {
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
@@ -1062,8 +1068,40 @@ impl Harness {
             .then(|| WorktreeSearch::new(&worktree.path))
     }
 
+    /// Where a task kernel's variables are kept between two openings: out of the
+    /// scratch folders and the worktree, so out of every sandbox's writable roots.
+    pub(super) fn kernel_state_dir(&self, task_id: &str) -> PathBuf {
+        self.config.data_dir.join(KERNEL_STATE_DIR).join(task_id)
+    }
+
+    /// The kernel's variables kept for a reopening, at an idle point (end of a turn,
+    /// closing). A task that may hold secrets keeps none on disk: they could be
+    /// replayed after their file changed, past the masking of its known values.
+    pub(super) fn save_kernel_state(&self, task: &mut Task) {
+        if !task.taint.sources().is_empty() {
+            if task.kernel.discard_state() {
+                let _ = self.record(
+                    &task.id,
+                    None,
+                    "kernel.snapshot",
+                    json!({ "withheld": "secrets" }),
+                );
+            }
+            return;
+        }
+        if let Some(saved) = task.kernel.save_state(task.turn) {
+            let _ = self.record(
+                &task.id,
+                Some(task.turn),
+                "kernel.snapshot",
+                serde_json::to_value(saved).unwrap_or(Value::Null),
+            );
+        }
+    }
+
     pub fn close_task(&self, mut task: Task) -> Result<(), HarnessError> {
         let jobs = self.stop_rlm_jobs(&mut task);
+        self.save_kernel_state(&mut task);
         task.kernel.shutdown();
         self.grants().forget(&task.id);
         let closed = self.record(

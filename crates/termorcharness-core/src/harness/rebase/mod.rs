@@ -253,6 +253,7 @@ impl Harness {
         self.follow_base(task);
         let changes = task.worktree.diff(&head, &laid.commit)?;
         task.kernel.shutdown();
+        task.kernel.discard_state();
         task.last_tree = None;
         let rebased = Rebased {
             old_base: old,

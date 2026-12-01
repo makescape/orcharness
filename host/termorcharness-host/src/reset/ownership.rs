@@ -22,6 +22,8 @@ const ENTRIES: &[&str] = &[
     "index",
     "runtime",
     "runtime-context",
+    // Variables of task kernels kept for a reopening (`termorcharness-kernel` `state.rs`).
+    "kernel-state",
     "systems",
     "worked-folders",
     "programs",

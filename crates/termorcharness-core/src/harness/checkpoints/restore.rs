@@ -98,8 +98,10 @@ impl Harness {
         if task.worktree.base != before {
             self.follow_base(task);
         }
-        // Variables of earlier cells describe files that went back: a new kernel.
+        // Variables of earlier cells describe files that went back: a new kernel, and
+        // none of them comes back at a reopening.
         task.kernel.shutdown();
+        task.kernel.discard_state();
         // The next cell compares with the folder as it is now, not as the last cell left it.
         task.last_tree = None;
         let note = format!(

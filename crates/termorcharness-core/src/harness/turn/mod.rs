@@ -262,6 +262,8 @@ impl Harness {
             }
             self.drive(task, turn, &prompt, engine, &mut accepted)
         });
+        // The kernel is idle until the next turn: its variables are kept for a reopening.
+        self.save_kernel_state(task);
         match ran {
             Ok(summary) => {
                 self.record(
