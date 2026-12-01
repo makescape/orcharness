@@ -228,7 +228,7 @@ fn inits(daemon: &Daemon) -> Vec<(String, bool)> {
 /// A data folder where the scripted agent stands for OpenCode 2.2.6 (`opencode acp` and its
 /// `--version`), logging to `agent.log`. The first turn costs 0.50; after a load OpenCode's
 /// total is 0.50, then 1.00. `None` once skipped.
-fn scripted(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+fn scripted(dir: &Path, extra: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
     backend_or_skip()?;
     let Some(python) = termorcharness_kernel::find_python() else {
         skip("l’agent scripté est un script Python 3, introuvable ici");
@@ -246,7 +246,7 @@ fn scripted(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
         format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'opencode v2.2.6'; exit 0; }}\n\
              exec {python:?} {script:?} FAKE_NAME=OpenCode FAKE_VERSION=2.2.6 FAKE_TURN=tool \
-             FAKE_LOAD=1 FAKE_COST=0.5 FAKE_LOAD_COST=0.5 FAKE_LOG={log:?} \"$@\"\n",
+             FAKE_LOAD=1 FAKE_COST=0.5 FAKE_LOAD_COST=0.5 FAKE_LOG={log:?} {extra} \"$@\"\n",
             script = concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../crates/termorcharness-engine-acp/tests/fake_acp.py"
@@ -274,7 +274,7 @@ fn received(log: &Path, method: &str) -> Vec<Value> {
 #[test]
 fn a_closed_task_resumes_in_its_scripted_agent_session_through_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
-    let Some((data, program, log)) = scripted(dir.path()) else {
+    let Some((data, program, log)) = scripted(dir.path(), "") else {
         return;
     };
     let flow = Flow {
@@ -317,7 +317,7 @@ fn a_closed_task_resumes_in_its_scripted_agent_session_through_the_daemon() {
 #[test]
 fn a_task_restored_to_a_checkpoint_resumes_from_its_recap() {
     let dir = tempfile::tempdir().unwrap();
-    let Some((data, program, log)) = scripted(dir.path()) else {
+    let Some((data, program, log)) = scripted(dir.path(), "") else {
         return;
     };
     let flow = Flow {
@@ -337,6 +337,71 @@ fn a_task_restored_to_a_checkpoint_resumes_from_its_recap() {
         !second.contains("the conversation above is restored"),
         "{second}"
     );
+}
+
+/// Until `count` turns of the task ended, finished or failed.
+fn ended(daemon: &Daemon, count: usize) {
+    let deadline = Instant::now() + WAIT;
+    while daemon
+        .events()
+        .iter()
+        .filter(|e| e["kind"] == "turn.finished" || e["kind"] == "turn.failed")
+        .count()
+        < count
+    {
+        assert!(Instant::now() < deadline, "tour {count} jamais fini");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A session opened ahead whose first turn fails (its model refused) is still the task's:
+/// journaled when it was opened, not by a turn that succeeds, so the next turn and the
+/// reopened task go on in it.
+#[test]
+fn a_prepared_session_whose_first_turn_fails_is_loaded_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "FAKE_MODELS=1 FAKE_REFUSE_MODEL=m2")
+    else {
+        return;
+    };
+    let repo = repository(dir.path());
+    let first = Daemon::start(&data, &program);
+    let placed = json!({ "taskId": TASK, "repo": repo, "engine": "opencode",
+                         "placement": "worktree", "permissionMode": "full" });
+    first.call("harness_prepare", placed.clone());
+    let mut start = turn("Écris hello.txt");
+    for (key, value) in placed.as_object().unwrap() {
+        start[key] = value.clone();
+    }
+    start["model"] = json!("m2");
+    start["system"] = Value::Null;
+    start["systemDigest"] = Value::Null;
+    first.call("harness_start", start);
+    ended(&first, 1);
+    assert_eq!(
+        first.kinds("turn.failed").len(),
+        1,
+        "{:?}",
+        first.kinds("turn.failed")
+    );
+    first.call(
+        "harness_send",
+        json!({ "taskId": TASK, "consigne": "Encore", "attachments": [],
+                "model": "m1", "effort": null, "fast": null }),
+    );
+    ended(&first, 2);
+    assert_eq!(first.kinds("turn.finished").len(), 1);
+    let sessions = first.kinds("engine.opencode.session");
+    assert_eq!(sessions, [json!({ "sessionId": "S1" })]);
+    first.call("harness_close", json!({ "taskId": TASK }));
+    first.end();
+    let second = Daemon::start(&data, &program);
+    second.call("harness_resume", turn("MARQUEUR-SUITE"));
+    ended(&second, 3);
+    let loaded = received(&log, "session/load");
+    assert_eq!(loaded.len(), 1, "{loaded:?}");
+    assert_eq!(loaded[0]["sessionId"], "S1");
+    assert_eq!(received(&log, "session/new").len(), 1);
 }
 
 /// A fake provider of the OpenAI chat API on 127.0.0.1: with `kernel_run_code` offered, the

@@ -7,7 +7,7 @@
 //! starts Codex threads `ephemeral`, Claude Code with `--no-session-persistence`, and
 //! an ACP agent in a new session. The kernel stays: only the engine is new. A reopened task
 //! is different: an engine that keeps its sessions ([`Engine::loads_sessions`], an ACP
-//! agent declaring `loadSession`) loads its own back ([`native_session`]).
+//! agent declaring `loadSession`) loads its own back (`termorcharness_core::harness::native_session`).
 //! At most [`MAX_RESTARTS`] in [`RESTART_WINDOW`]; a stop for a cap does not count. The
 //! same code runs in the app, `termorcharnessd` and `termorcharness-server`, and for workers.
 use crate::engines::{self, EngineChoice};
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use termorcharness_core::engine::{Engine, ModelChoice};
 use termorcharness_core::engine_exit::{EngineExit, RestartBudget, MAX_RESTARTS, RESTART_WINDOW};
 use termorcharness_core::flags::Flags;
+use termorcharness_core::harness::native_session;
 use termorcharness_core::{Harness, Task};
 
 /// Longest wait for an update of the engine's program before starting it again: an
@@ -28,7 +29,7 @@ use termorcharness_core::{Harness, Task};
 const UPDATE_WAIT: Duration = crate::maintenance::UPDATE_TIMEOUT;
 
 /// A reopened task on an engine that keeps its sessions goes on in its own: the one it
-/// last opened ([`native_session`]), its journaled cost as where the next one counts from.
+/// last opened (`native_session`), its journaled cost as where the next one counts from.
 /// None, or one refused, leaves the recap the engine was connected with.
 fn resume_natively(harness: &Harness, task: &Task, engine_id: &str, engine: &mut dyn Engine) {
     let events = match harness.journal().task_events(&task.id) {
@@ -41,51 +42,21 @@ fn resume_natively(harness: &Harness, task: &Task, engine_id: &str, engine: &mut
     let Some((session, cost)) = native_session(&events, engine_id) else {
         return;
     };
+    // Given before the load, whichever component loads: the only one it gets.
+    if let Some(usd) = cost {
+        engine.set_session_cost(usd);
+    }
     if let Err(error) = engine.restore_session(&session) {
         eprintln!("[termorcharness] reprise native refusée : {error}");
         return;
     }
-    if let Some(usd) = cost {
-        engine.set_session_cost(usd);
+    if let Err(error) = harness.record_engine_session(&task.id, engine) {
+        eprintln!("[termorcharness] session non journalisée : {error}");
     }
     let fact = serde_json::json!({ "sessionId": session, "sessionUsd": cost });
     if let Err(error) = harness.record_engine_fact(&task.id, engine_id, "resume", fact) {
         eprintln!("[termorcharness] reprise native non journalisée : {error}");
     }
-}
-
-/// The session of `engine` the journal says the task last ran in (the `sessionId` of its
-/// last `engine.<id>.init`), with the most its usage said that session cost
-/// (`sessionUsd`). None once the task changed engine after it (the turns run elsewhere
-/// are not in that session, the recap has them), or once a checkpoint was restored (the
-/// session holds turns whose files are gone, the recap says the folder went back).
-pub(crate) fn native_session(
-    events: &[termorcharness_store::journal::Event],
-    engine: &str,
-) -> Option<(String, Option<f64>)> {
-    let (init, usage) = (
-        format!("engine.{engine}.init"),
-        format!("engine.{engine}.usage"),
-    );
-    let mut found: Option<(String, Option<f64>)> = None;
-    for event in events {
-        if event.kind == "task.engine_changed" || event.kind == "checkpoint.restored" {
-            found = None;
-        } else if event.kind == init {
-            if let Some(id) = event.payload["sessionId"].as_str() {
-                if found.as_ref().is_none_or(|(known, _)| known != id) {
-                    found = Some((id.to_owned(), None));
-                }
-            }
-        } else if event.kind == usage {
-            if let (Some((_, cost)), Some(usd)) =
-                (found.as_mut(), event.payload["sessionUsd"].as_f64())
-            {
-                *cost = Some(cost.map_or(usd, |known| known.max(usd)));
-            }
-        }
-    }
-    found
 }
 
 /// What starting the engine of a session takes, kept to start it again.
@@ -385,13 +356,17 @@ impl LiveEngine {
     /// For a session prepared ahead of its first message (`harness_prepare`): the engine
     /// starts what it can without a prompt ([`Engine::warm`]). A failure is only logged:
     /// the first turn starts the engine as it always did, and says why if it cannot.
-    pub fn warm(&mut self) {
+    /// The session it opened is journaled now, whatever its first turn does.
+    pub fn warm(&mut self, harness: &Harness, task: &Task) {
         if let Some(engine) = self.engine.as_mut() {
             if let Err(error) = engine.warm() {
                 eprintln!(
                     "[termorcharness] {} non démarré d’avance : {error}",
                     self.launch.engine.name()
                 );
+            }
+            if let Err(error) = harness.record_engine_session(&task.id, engine.as_ref()) {
+                eprintln!("[termorcharness] session non journalisée : {error}");
             }
         }
     }

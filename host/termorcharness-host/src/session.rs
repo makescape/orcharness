@@ -1000,7 +1000,7 @@ fn run(
             }
         }
         if ahead {
-            engine.warm();
+            engine.warm(harness, &task);
         }
         if let Err(error) =
             harness

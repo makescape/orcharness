@@ -2,9 +2,11 @@
 //! checkpoints, a new kernel, and a recap of the earlier turns taken from the
 //! journal, for an engine that starts a new conversation.
 
+mod native;
 mod recap;
 mod reopen;
 
+pub use native::native_session;
 pub(super) use recap::fork_recap;
 pub use recap::{left_behind, recap, restart_recap};
 pub(super) use reopen::{journaled_account, journaled_instance, journaled_mode};

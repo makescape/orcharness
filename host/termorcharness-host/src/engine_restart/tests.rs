@@ -445,66 +445,6 @@ fn the_key_of_an_instance_is_masked_at_every_start_of_its_engine() {
     harness.close_task(task).unwrap();
 }
 
-/// The session a reopened task loads back: the last one its engine opened, with the most
-/// its usage said it cost; none once the task ran on another engine after it.
-#[test]
-fn a_reopened_task_loads_the_last_session_of_its_engine_until_another_engine_ran() {
-    let event = |kind: &str, payload: serde_json::Value| Event {
-        seq: 0,
-        ts_ms: 0,
-        task_id: "t".into(),
-        turn: None,
-        kind: kind.into(),
-        payload,
-    };
-    let init = |id: &str| {
-        event(
-            "engine.opencode.init",
-            serde_json::json!({ "sessionId": id }),
-        )
-    };
-    let usage = |usd: f64| {
-        event(
-            "engine.opencode.usage",
-            serde_json::json!({ "sessionUsd": usd }),
-        )
-    };
-    let session = |events: &[Event]| crate::engine_restart::native_session(events, "opencode");
-    assert_eq!(session(&[]), None);
-    assert_eq!(session(&[init("A")]), Some(("A".into(), None)));
-    // Its cost: the most it reached, in that session only; the same session opened again
-    // (a load) keeps it.
-    assert_eq!(
-        session(&[init("A"), usage(0.5), usage(0.25), init("A"), usage(0.4)]),
-        Some(("A".into(), Some(0.5)))
-    );
-    assert_eq!(
-        session(&[init("A"), usage(3.0), init("B"), usage(0.5)]),
-        Some(("B".into(), Some(0.5)))
-    );
-    // Another engine ran since: the recap holds those turns, not the session.
-    let changed = event("task.engine_changed", serde_json::json!({}));
-    assert_eq!(session(&[init("A"), changed.clone()]), None);
-    assert_eq!(
-        session(&[init("A"), changed, init("C")]),
-        Some(("C".into(), None))
-    );
-    // A checkpoint restored since: the session holds turns whose files are gone.
-    let restored = event("checkpoint.restored", serde_json::json!({ "turn": 1 }));
-    assert_eq!(session(&[init("A"), usage(1.0), restored.clone()]), None);
-    assert_eq!(
-        session(&[init("A"), restored, init("D")]),
-        Some(("D".into(), None))
-    );
-    // Another engine's sessions are not its own.
-    assert_eq!(
-        crate::engine_restart::native_session(&[init("A")], "codex"),
-        None
-    );
-}
-
-/// A session reopened without a model goes on with the model journaled for its engine:
-/// the new agent is set to it before its first turn.
 #[test]
 fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
     let Some(bench) = Bench::start_with("desk-model", "text", &["FAKE_MODELS=1"]) else {
