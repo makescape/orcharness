@@ -23,8 +23,9 @@ un résumé des tours précédents." (Codex stopped during the turn (code 3 · e
 with a summary of previous turns.) The failed turn is never replayed: the next user message restarts it. If stopped by
 termorcharness (cap, refusal), the turn's error remains its own.
 
-**Resume.** Native resume is not possible: termorcharness opens Codex threads as `ephemeral`, launches Claude Code with
-`--no-session-persistence`, and an ACP agent on `session/new` (termorcharness does not use `session/load`). The closest resume is
+**Resume.** Native resume is not used for a restart: termorcharness opens Codex threads as `ephemeral`, launches Claude Code with
+`--no-session-persistence`, and an ACP agent on `session/new` (a reopened task loads an ACP agent's session with `session/load`
+since 01/12/2026, [acp-agents.md](acp-agents.md); a restart does not). The closest resume is
 therefore an engine switch: a new engine, its program chosen again (`engine.<id>.program` journaled again), receiving in its
 notes `restart_recap` (`termorcharness-core`, `resume/recap.rs`): turns from the journal as on reopen, prefaced with "Your engine
 process stopped and termorcharness started a new one… The Python kernel was not restarted with the engine". The task's kernel,

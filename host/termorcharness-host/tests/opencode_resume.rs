@@ -1,0 +1,428 @@
+//! A closed OpenCode task reopened through the daemon (`harness_close`, then
+//! `harness_resume` on a new `termorcharnessd`) goes on in its own session: `session/load`,
+//! whatever the runtime options, never a recap in a new session. Once with the scripted
+//! ACP agent of `termorcharness-engine-acp` standing for OpenCode, once with the real
+//! OpenCode the contract validates (`TERMORCHARNESS_OPENCODE`, skipped unless it is that
+//! version, failed then under `TERMORCHARNESS_CONTRACT_REQUIRED=1`).
+#![cfg(unix)]
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use termorcharness_core::flags::{write_file, Flag};
+use termorcharness_host::daemon::client::{Client, CALL_LIMIT};
+use termorcharness_host::daemon::local;
+use termorcharness_sandbox::testing::{backend_or_skip, skip};
+
+const TERMORCHARNESSD: &str = env!("CARGO_BIN_EXE_termorcharnessd");
+const TASK: &str = "desk-opencode-resume";
+const WAIT: Duration = Duration::from_secs(180);
+
+/// The daemon's stdin, closed to end it as a window that goes away does.
+#[derive(Clone)]
+struct Input(Arc<Mutex<Option<ChildStdin>>>);
+
+impl Write for Input {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self.0.lock().unwrap().as_mut() {
+            Some(input) => input.write(bytes),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.0.lock().unwrap().as_mut() {
+            Some(input) => input.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `termorcharnessd --stdio` with `TERMORCHARNESS_OPENCODE` set for it alone.
+struct Daemon {
+    child: Child,
+    input: Input,
+    client: Arc<Client>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn start(data: &Path, opencode: &Path) -> Self {
+        let mut child = Command::new(TERMORCHARNESSD)
+            .arg(local::STDIO_ARG)
+            .arg("--data")
+            .arg(data)
+            .env("TERMORCHARNESS_OPENCODE", opencode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = Input(Arc::new(Mutex::new(child.stdin.take())));
+        let client = Arc::new(Client::new(input.clone(), local::PEER));
+        let output = child.stdout.take().unwrap();
+        let reader = Arc::clone(&client);
+        std::thread::spawn(move || reader.read(output, |_| {}));
+        Self {
+            child,
+            input,
+            client,
+        }
+    }
+
+    fn call(&self, method: &str, params: Value) -> Value {
+        self.client
+            .call(method, params, CALL_LIMIT)
+            .unwrap_or_else(|error| panic!("{method} : {error}"))
+    }
+
+    fn events(&self) -> Vec<Value> {
+        let mut events = self.call("harness_journal", json!({ "limit": 500, "taskId": TASK }));
+        let mut events = std::mem::take(events.as_array_mut().unwrap());
+        events.sort_by_key(|e| e["seq"].as_i64());
+        events
+    }
+
+    fn kinds(&self, kind: &str) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter(|e| e["kind"] == kind)
+            .map(|e| e["payload"].clone())
+            .collect()
+    }
+
+    /// Until `count` turns of the task finished; a failed one fails the test.
+    fn finished(&self, count: usize) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let events = self.events();
+            if let Some(failed) = events.iter().find(|e| e["kind"] == "turn.failed") {
+                panic!("tour en échec : {failed}");
+            }
+            if events
+                .iter()
+                .filter(|e| e["kind"] == "turn.finished")
+                .count()
+                >= count
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "tour {count} jamais fini");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Ends by its standard input, as when its window goes away.
+    fn end(mut self) {
+        self.input.0.lock().unwrap().take();
+        let deadline = Instant::now() + WAIT;
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "termorcharnessd ne s’arrête pas");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn repository(dir: &Path) -> PathBuf {
+    let repo = dir.join("projet");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    repo
+}
+
+fn turn(consigne: &str) -> Value {
+    json!({ "taskId": TASK, "engine": "opencode", "consigne": consigne, "attachments": [],
+            "model": null, "effort": null, "fast": null })
+}
+
+/// A first turn, the task closed and its daemon gone, then `harness_resume` on a new daemon
+/// and its turn. Returns the second daemon, the task's journal still readable there.
+fn start_close_and_resume(data: &Path, repo: &Path, opencode: &Path) -> Daemon {
+    let first = Daemon::start(data, opencode);
+    let mut start = turn("Écris hello.txt");
+    start["repo"] = json!(repo);
+    start["placement"] = json!("worktree");
+    start["permissionMode"] = json!("full");
+    start["system"] = Value::Null;
+    start["systemDigest"] = Value::Null;
+    first.call("harness_start", start);
+    first.finished(1);
+    first.call("harness_close", json!({ "taskId": TASK }));
+    first.end();
+    let second = Daemon::start(data, opencode);
+    second.call("harness_resume", turn("MARQUEUR-SUITE"));
+    second.finished(2);
+    second
+}
+
+/// The session of each `engine.opencode.init`, in order, and whether it was loaded.
+fn inits(daemon: &Daemon) -> Vec<(String, bool)> {
+    daemon
+        .kinds("engine.opencode.init")
+        .iter()
+        .map(|p| {
+            (
+                p["sessionId"].as_str().unwrap().to_owned(),
+                p["loaded"] == true,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_closed_task_resumes_in_its_scripted_agent_session_through_the_daemon() {
+    if backend_or_skip().is_none() {
+        return;
+    }
+    let Some(python) = termorcharness_kernel::find_python() else {
+        skip("l’agent scripté est un script Python 3, introuvable ici");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+    // The script lives in this repository, which the engine profile does not read.
+    write_file(&data, Flag::EngineSandbox, Some(false)).unwrap();
+    let log = dir.path().join("agent.log");
+    // OpenCode 2.2.6 as the registry starts it (`opencode acp`), and its `--version`. The
+    // first turn costs 0.50; after the load OpenCode's total is 0.50, then 1.00.
+    let program = dir.path().join("opencode");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'opencode v2.2.6'; exit 0; }}\n\
+             exec {python:?} {script:?} FAKE_NAME=OpenCode FAKE_VERSION=2.2.6 FAKE_TURN=tool \
+             FAKE_LOAD=1 FAKE_COST=0.5 FAKE_LOAD_COST=0.5 FAKE_LOG={log:?} \"$@\"\n",
+            script = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../crates/termorcharness-engine-acp/tests/fake_acp.py"
+            ),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let daemon = start_close_and_resume(&data, &repository(dir.path()), &program);
+
+    // The first session, loaded back by the second process: never a new one.
+    let log = std::fs::read_to_string(&log).unwrap();
+    let received = |method: &str| {
+        log.lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|e| e["received"] == method)
+            .map(|e| e["params"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(received("session/new").len(), 1);
+    let loaded = received("session/load");
+    assert_eq!(loaded.len(), 1, "{log}");
+    assert_eq!(loaded[0]["sessionId"], "S1");
+    assert_eq!(
+        inits(&daemon),
+        [("S1".to_owned(), false), ("S1".to_owned(), true)]
+    );
+    let resume = &daemon.kinds("engine.opencode.resume")[0];
+    assert_eq!(resume["sessionId"], "S1");
+    assert_eq!(resume["sessionUsd"], 0.5);
+    // No recap with the message: the history is the agent's own.
+    let prompts = received("session/prompt");
+    let second = prompts[1]["prompt"].to_string();
+    assert!(second.contains("MARQUEUR-SUITE"), "{second}");
+    assert!(second.contains("This task was reopened"), "{second}");
+    assert!(!second.contains("Turn 1 request"), "{second}");
+    // The journaled 0.50 is where the loaded session counts from: 1.00 charges 0.50.
+    let added: Vec<Value> = daemon
+        .kinds("budget.usage")
+        .iter()
+        .map(|u| u["added"]["usd"].clone())
+        .collect();
+    assert_eq!(added, [json!(0.5), json!(0.5)]);
+}
+
+/// A fake provider of the OpenAI chat API on 127.0.0.1: with `kernel_run_code` offered, the
+/// model calls it once, then repeats its result; it keeps every request.
+fn provider() -> (u16, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let kept = Arc::clone(&kept);
+            std::thread::spawn(move || serve(stream, &kept));
+        }
+    });
+    (port, requests)
+}
+
+fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Value>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let (mut start, mut length) = (String::new(), 0);
+    if reader.read_line(&mut start).is_err() {
+        return;
+    }
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    let _ = reader.read_exact(&mut body);
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if !start.contains(" /v1/chat/completions ") {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+        );
+        return;
+    }
+    requests.lock().unwrap().push(request.clone());
+    let tools: Vec<&str> = request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    let last = request["messages"].as_array().and_then(|m| m.last());
+    let usage = json!({ "choices": [], "usage": { "prompt_tokens": 120, "completion_tokens": 8, "total_tokens": 128 } });
+    let chunks = if last.is_some_and(|m| m["role"] == "tool") {
+        vec![
+            json!({ "choices": [{ "delta": { "role": "assistant", "content": "Fini" }, "finish_reason": null }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+            usage,
+        ]
+    } else if tools.contains(&"kernel_run_code") {
+        let code = json!({ "code": "print(6 * 7)" }).to_string();
+        vec![
+            json!({ "choices": [{ "delta": { "role": "assistant", "tool_calls": [
+                { "index": 0, "id": "call_1", "type": "function",
+                  "function": { "name": "kernel_run_code", "arguments": code } },
+            ] }, "finish_reason": null }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+            usage,
+        ]
+    } else {
+        vec![
+            json!({ "choices": [{ "delta": { "role": "assistant", "content": "Titre" }, "finish_reason": null }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+            usage,
+        ]
+    };
+    let mut reply: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    reply.push_str("data: [DONE]\n\n");
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+}
+
+/// The real OpenCode, under the engine sandbox (on by default), its provider the fake one
+/// declared in its own configuration: the second daemon loads its session, and the model
+/// gets the first turn with the new message.
+#[test]
+fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
+    if backend_or_skip().is_none() {
+        return;
+    }
+    let validated = termorcharness_engine_acp::opencode::OPENCODE_VERSION;
+    let Some(program) = std::env::var_os("TERMORCHARNESS_OPENCODE").map(PathBuf::from) else {
+        skip(format_args!(
+            "OpenCode {validated} non donné : TERMORCHARNESS_OPENCODE"
+        ));
+        return;
+    };
+    let version = Command::new(&program)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    if version
+        .trim_start_matches("opencode ")
+        .trim_start_matches('v')
+        != validated
+    {
+        skip(format_args!(
+            "OpenCode {version:?} trouvé ({program:?}), contrat demandé pour {validated}"
+        ));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+    let (port, requests) = provider();
+    let folder = data.join("acp/opencode/xdg/config/opencode");
+    std::fs::create_dir_all(&folder).unwrap();
+    let configuration = json!({
+        "model": "t/m",
+        "providers": { "t": {
+            "name": "Test", "package": "aisdk:@ai-sdk/openai-compatible",
+            "settings": { "apiKey": "test", "baseURL": format!("http://127.0.0.1:{port}/v1") },
+            "models": { "m": {
+                "name": "M", "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+                "cost": { "input": 0, "output": 0 }, "limit": { "context": 100000, "output": 10000 },
+            } },
+        } },
+    });
+    std::fs::write(folder.join("opencode.json"), configuration.to_string()).unwrap();
+    let daemon = start_close_and_resume(&data, &repository(dir.path()), &program);
+
+    let inits = inits(&daemon);
+    assert_eq!(inits.len(), 2, "{inits:?}");
+    assert_eq!(inits[1], (inits[0].0.clone(), true));
+    assert_eq!(
+        daemon.kinds("engine.opencode.resume")[0]["sessionId"],
+        json!(inits[0].0)
+    );
+    assert!(daemon
+        .kinds("engine.opencode.isolation")
+        .iter()
+        .all(|p| p["isolation"] == "kernel"));
+    let requests = requests.lock().unwrap();
+    let last = requests
+        .iter()
+        .rev()
+        .find(|r| r.to_string().contains("MARQUEUR-SUITE"))
+        .expect("the resumed turn reaches the model");
+    let last = last.to_string();
+    assert!(last.contains("Écris hello.txt"), "{last}");
+    assert!(!last.contains("Turn 1 request"), "{last}");
+}

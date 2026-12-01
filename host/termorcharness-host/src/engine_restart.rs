@@ -3,9 +3,11 @@
 //! An engine's process may quit between two turns or during one: a crash, a kill, an
 //! update of its program, the machine asleep, out of memory. The turn it was in fails
 //! with the cause; the next one starts a new engine, its program chosen again, from a
-//! recap of the journal. No engine can take its conversation back natively: termorcharness
+//! recap of the journal. No engine takes its conversation back natively then: termorcharness
 //! starts Codex threads `ephemeral`, Claude Code with `--no-session-persistence`, and
-//! an ACP agent in a new session. The kernel stays: only the engine is new.
+//! an ACP agent in a new session. The kernel stays: only the engine is new. A reopened task
+//! is different: an engine that keeps its sessions ([`Engine::loads_sessions`], an ACP
+//! agent declaring `loadSession`) loads its own back ([`native_session`]).
 //! At most [`MAX_RESTARTS`] in [`RESTART_WINDOW`]; a stop for a cap does not count. The
 //! same code runs in the app, `termorcharnessd` and `termorcharness-server`, and for workers.
 use crate::engines::{self, EngineChoice};
@@ -24,6 +26,66 @@ use termorcharness_core::{Harness, Task};
 /// update is refused during a turn and a turn during an update, so this only covers
 /// one begun between the two checks.
 const UPDATE_WAIT: Duration = crate::maintenance::UPDATE_TIMEOUT;
+
+/// A reopened task on an engine that keeps its sessions goes on in its own: the one it
+/// last opened ([`native_session`]), its journaled cost as where the next one counts from.
+/// None, or one refused, leaves the recap the engine was connected with.
+fn resume_natively(harness: &Harness, task: &Task, engine_id: &str, engine: &mut dyn Engine) {
+    let events = match harness.journal().task_events(&task.id) {
+        Ok(events) => events,
+        Err(error) => {
+            eprintln!("[termorcharness] reprise native non lue : {error}");
+            return;
+        }
+    };
+    let Some((session, cost)) = native_session(&events, engine_id) else {
+        return;
+    };
+    if let Err(error) = engine.restore_session(&session) {
+        eprintln!("[termorcharness] reprise native refusée : {error}");
+        return;
+    }
+    if let Some(usd) = cost {
+        engine.set_session_cost(usd);
+    }
+    let fact = serde_json::json!({ "sessionId": session, "sessionUsd": cost });
+    if let Err(error) = harness.record_engine_fact(&task.id, engine_id, "resume", fact) {
+        eprintln!("[termorcharness] reprise native non journalisée : {error}");
+    }
+}
+
+/// The session of `engine` the journal says the task last ran in (the `sessionId` of its
+/// last `engine.<id>.init`), with the most its usage said that session cost
+/// (`sessionUsd`). None once the task changed engine after it: the turns run elsewhere
+/// are not in that session, the recap has them.
+pub(crate) fn native_session(
+    events: &[termorcharness_store::journal::Event],
+    engine: &str,
+) -> Option<(String, Option<f64>)> {
+    let (init, usage) = (
+        format!("engine.{engine}.init"),
+        format!("engine.{engine}.usage"),
+    );
+    let mut found: Option<(String, Option<f64>)> = None;
+    for event in events {
+        if event.kind == "task.engine_changed" {
+            found = None;
+        } else if event.kind == init {
+            if let Some(id) = event.payload["sessionId"].as_str() {
+                if found.as_ref().is_none_or(|(known, _)| known != id) {
+                    found = Some((id.to_owned(), None));
+                }
+            }
+        } else if event.kind == usage {
+            if let (Some((_, cost)), Some(usd)) =
+                (found.as_mut(), event.payload["sessionUsd"].as_f64())
+            {
+                *cost = Some(cost.map_or(usd, |known| known.max(usd)));
+            }
+        }
+    }
+    found
+}
 
 /// What starting the engine of a session takes, kept to start it again.
 pub(crate) struct Launch {
@@ -151,7 +213,11 @@ impl LiveEngine {
         recap: Option<String>,
         ahead: bool,
     ) -> Result<Self, String> {
-        let engine = launch.connect(harness, task, recap, ahead)?;
+        let reopened = recap.is_some();
+        let mut engine = launch.connect(harness, task, recap, ahead)?;
+        if reopened && engine.loads_sessions() {
+            resume_natively(harness, task, launch.engine.id(), engine.as_mut());
+        }
         Ok(Self {
             launch,
             engine: Some(engine),
