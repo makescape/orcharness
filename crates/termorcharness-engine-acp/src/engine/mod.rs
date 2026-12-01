@@ -50,6 +50,7 @@ enum Waiting {
 
 pub struct AcpEngine {
     config: AcpConfig,
+    withheld_env: Vec<String>,
     name: String,
     process: Option<AgentProcess>,
     bridge: Bridge,
@@ -103,6 +104,7 @@ impl AcpEngine {
     pub fn connect(config: AcpConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
         termorcharness_sandbox::require().map_err(err)?;
         let command = config.command().map_err(err)?;
+        let withheld_env = crate::withheld_env(&command);
         let (sender, receiver) = rpc::channel();
         let bridge =
             Bridge::start(&config.work_dir, config.capabilities, sender.clone()).map_err(err)?;
@@ -115,6 +117,7 @@ impl AcpEngine {
         Ok(Self {
             name: format!("termorcharness-{}", config.agent.id),
             config,
+            withheld_env,
             process: Some(process),
             bridge,
             init,
@@ -348,7 +351,7 @@ impl Engine for AcpEngine {
     }
 
     fn withheld_env(&self) -> Vec<String> {
-        termorcharness_core::engine_env::withheld()
+        self.withheld_env.clone()
     }
 
     fn id(&self) -> &str {
