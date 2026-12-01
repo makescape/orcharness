@@ -229,15 +229,6 @@ pub struct CodexEngine {
     queued: Option<EngineStep>,
     /// Joined by the user to the next prompt ([`Engine::attach_images`]).
     images: Vec<ToolImage>,
-    /// Steps to give before reading the server again, after `queued` (steered messages
-    /// Codex confirmed).
-    later: std::collections::VecDeque<EngineStep>,
-    /// `turn/steer` requests whose answer never came (a timeout, a closed server): Codex may
-    /// have taken them. By their `clientUserMessageId`, until the turn's `userMessage` item
-    /// confirms one or its end says it never came ([`CodexEngine::steer`]).
-    uncertain: Vec<(String, termorcharness_core::engine::UserMessage)>,
-    /// Numbers the `clientUserMessageId` of each `turn/steer`.
-    steer_serial: u64,
     pub account: auth::Account,
     /// Announced by app-server in `initialize`.
     pub version: Option<String>,
@@ -350,9 +341,6 @@ impl CodexEngine {
             last_request_tokens: None,
             queued: None,
             images: Vec::new(),
-            later: Default::default(),
-            uncertain: Vec::new(),
-            steer_serial: 0,
             cwd: None,
             web_search,
             turn_timeout,
@@ -684,13 +672,8 @@ impl CodexEngine {
                             kind: "codex.compacted".into(),
                             payload: json!({ "id": item["id"], "turnId": params["turnId"] }),
                         }),
-                        // The echo of a user message confirms a steer whose answer never came.
-                        Some("userMessage") => {
-                            self.confirm_steer(&item);
-                            None
-                        }
-                        // Our own tool is journaled elsewhere.
-                        Some("dynamicToolCall") | None => None,
+                        // Our own tool and the echo of the user message are journaled elsewhere.
+                        Some("dynamicToolCall") | Some("userMessage") | None => None,
                         Some(other) => Some(EngineStep::Event {
                             kind: "codex.item".into(),
                             payload: json!({ "type": other, "item": item }),
@@ -726,7 +709,6 @@ impl CodexEngine {
                     }
                     self.turn_id = None;
                     self.deadline = None;
-                    self.release_uncertain();
                     match turn.get("status").and_then(Value::as_str) {
                         Some("completed") => {
                             self.turn_completed = true;
@@ -1030,9 +1012,6 @@ impl Engine for CodexEngine {
         self.deadline = None;
         self.pending_call = None;
         self.queued = None;
-        // Unconfirmed, and no turn end to tell: at most once, never sent again.
-        self.uncertain.clear();
-        self.later.clear();
     }
 
     fn stop_with_usage(&mut self, _reason: &str) -> StoppedUsage {
@@ -1063,11 +1042,6 @@ impl Engine for CodexEngine {
                     "thread/tokenUsage/updated" if self.usage_for_turn(&params) => {
                         self.account_token_usage(&params);
                     }
-                    "item/completed"
-                        if params.pointer("/item/type") == Some(&json!("userMessage")) =>
-                    {
-                        self.confirm_steer(&params["item"]);
-                    }
                     "turn/completed"
                         if params.pointer("/turn/id").and_then(Value::as_str)
                             == Some(turn.as_str()) =>
@@ -1075,7 +1049,6 @@ impl Engine for CodexEngine {
                         self.turn_completed =
                             params.pointer("/turn/status").and_then(Value::as_str)
                                 == Some("completed");
-                        self.release_uncertain();
                         // The turn is over: a call it left waiting can no longer let the
                         // model go on, and an answer keeps the thread free of a dangling
                         // call (the same text Claude gets, `engine/mcp.rs`).
@@ -1092,9 +1065,6 @@ impl Engine for CodexEngine {
             report.clone_from(&self.turn_tokens);
         }
         let complete = self.turn_completed && !self.turn_tokens.is_empty();
-        // Unconfirmed without a turn end: at most once, never sent again.
-        self.uncertain.clear();
-        self.later.clear();
         self.turn_id = None;
         self.deadline = None;
         self.pending_call = None;
@@ -1196,8 +1166,6 @@ impl Engine for CodexEngine {
         self.last_request_tokens = None;
         self.queued =
             (!images.is_empty()).then(|| termorcharness_core::engine::user_images(&images));
-        self.later.clear();
-        self.uncertain.clear();
         Ok(())
     }
 
@@ -1247,12 +1215,6 @@ impl Engine for CodexEngine {
             guard()?;
             self.stopped_turn()?;
             if let Some(step) = self.queued.take() {
-                return Ok(step);
-            }
-            if let Some(step) = self.later.pop_front() {
-                return Ok(step);
-            }
-            if let Some(step) = self.steer() {
                 return Ok(step);
             }
             let Some(deadline) = self.turn_deadline() else {
@@ -1320,61 +1282,6 @@ impl CodexEngine {
                 self.activity_window,
             )
         })
-    }
-
-    /// A message the user sent while this turn runs, injected into it (`turn/steer`, which
-    /// names the turn it expects) and journaled; `None` when there is none, or between turns.
-    /// Refused by Codex (its turn was ending, or a version without the method), the message
-    /// goes back to the host, which runs it as the next turn.
-    fn steer(&mut self) -> Option<EngineStep> {
-        if self.web_search.is_some() || self.deadline.is_none() {
-            return None;
-        }
-        let (thread, turn) = (self.thread_id.clone()?, self.turn_id.clone()?);
-        let message = self.stop_probe.take_message()?;
-        self.steer_serial += 1;
-        let id = format!("termorcharness-steer-{}", self.steer_serial);
-        let params = json!({
-            "threadId": thread, "expectedTurnId": turn, "clientUserMessageId": id,
-            "input": user_input(&message.text, &message.images),
-        });
-        match self
-            .server
-            .request("turn/steer", params, self.config.request_timeout)
-        {
-            Ok(_) => Some(termorcharness_core::engine::steered(&message)),
-            // Refused, or never written: Codex does not have it. The next turn runs it.
-            Err(super::client::ClientError::Rpc { .. } | super::client::ClientError::Write(_)) => {
-                self.stop_probe.give_back(message);
-                None
-            }
-            // No answer: Codex may have taken it. Never sent again; the turn says.
-            Err(_) => {
-                self.uncertain.push((id, message));
-                None
-            }
-        }
-    }
-
-    /// A `userMessage` item of the running turn: the steered message it names by its
-    /// `clientId`, if it was uncertain, is confirmed and journaled.
-    fn confirm_steer(&mut self, item: &Value) {
-        let Some(id) = item["clientId"].as_str() else {
-            return;
-        };
-        if let Some(at) = self.uncertain.iter().position(|(sent, _)| sent == id) {
-            let (_, message) = self.uncertain.remove(at);
-            self.later
-                .push_back(termorcharness_core::engine::steered(&message));
-        }
-    }
-
-    /// The turn ended (Codex said so) without the item of these uncertain messages: Codex
-    /// never took them, and the next turn runs them, in order.
-    fn release_uncertain(&mut self) {
-        for (_, message) in self.uncertain.drain(..).rev() {
-            self.stop_probe.give_back(message);
-        }
     }
 
     /// The stop of a started turn, as an error with its reason; `Ok` before the turn

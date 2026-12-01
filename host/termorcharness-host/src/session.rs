@@ -125,9 +125,6 @@ struct Shared {
     agents_stop: Mutex<Option<Arc<AtomicBool>>>,
     /// Tells the running turn that the user interrupted, or ends it.
     turn_control: Mutex<Option<termorcharness_core::harness::TurnControl>>,
-    /// The permission mode of the turn that runs, while it runs: a message steered into it
-    /// must not ask for another ([`Session::steer`]).
-    running_mode: Mutex<Option<PermissionMode>>,
     hub: Arc<Hub>,
     admission: Mutex<Admission>,
 }
@@ -153,7 +150,6 @@ impl Shared {
             interrupter: Mutex::default(),
             agents_stop: Mutex::new(worker.map(Task::agents_stop)),
             turn_control: Mutex::new(worker.map(Task::turn_control)),
-            running_mode: Mutex::default(),
             hub,
             admission: Mutex::default(),
         }
@@ -622,10 +618,6 @@ impl Session {
                 return Ok(false);
             }
         } else if view.state != TaskState::Idle {
-            // Unkeyed only: a keyed message is admitted durably, which a steered one is not.
-            if identity.is_none() && self.steer(&turn) {
-                return Ok(true);
-            }
             return Err("la tâche travaille déjà".into());
         }
         let id = match identity.filter(|_| !mail) {
@@ -647,37 +639,6 @@ impl Session {
         view.state = TaskState::Running;
         view.error = None;
         Ok(true)
-    }
-
-    /// A human message while a turn runs goes into that turn (steering) when its engine takes
-    /// messages ([`TurnControl::steer`]): its text and images only. One that asks for more
-    /// waits for the turn's end as before: files, another permission mode than the running
-    /// one, runtime or review options, a `/goal` command. Its model choice is not applied: the
-    /// running turn keeps its own.
-    ///
-    /// [`TurnControl::steer`]: termorcharness_core::harness::TurnControl::steer
-    fn steer(&self, turn: &Turn) -> bool {
-        let running = *self
-            .shared
-            .running_mode
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let plain = turn.attachments.is_empty()
-            && turn.runtime.is_none()
-            && turn.review.is_none()
-            && !turn.request_review
-            && termorcharness_core::harness::GoalMessage::parse(&turn.consigne).is_none()
-            && running.is_some_and(|mode| turn.permission_mode.is_none_or(|asked| asked == mode));
-        if !plain {
-            return false;
-        }
-        let message = termorcharness_core::engine::UserMessage {
-            text: turn.consigne.clone(),
-            images: turn.images.clone(),
-        };
-        self.turn_control()
-            .as_ref()
-            .is_some_and(|control| control.steer(message).is_ok())
     }
 
     /// A goal was set or resumed: the thread asks the goal loop between two turns.
@@ -1057,8 +1018,6 @@ fn run(
     // wait before asking again (`Some(None)`: until no background command runs).
     let mut goal_prompt: Option<String> = None;
     let mut goal_wait: Option<Option<std::time::Instant>> = None;
-    // Messages sent during the last turn that its engine never took: each runs next, in order.
-    let mut unsteered = std::collections::VecDeque::<Turn>::new();
     if spec.origin == Origin::Reopen {
         // Never spends by itself when a session is opened again: the user resumes it.
         if let Err(error) = harness.goal_reopened(&task.id) {
@@ -1078,9 +1037,7 @@ fn run(
                 break;
             }
         }
-        let command = if let Some(turn) = unsteered.pop_front() {
-            Ok(Command::Turn(turn, false, None))
-        } else if let Some(prompt) = goal_prompt.take() {
+        let command = if let Some(prompt) = goal_prompt.take() {
             match inbox.try_recv() {
                 Ok(command) => {
                     // What the user sent goes first; the goal loop is asked again after it.
@@ -1234,10 +1191,6 @@ fn run(
             Ok(None) => None,
             Ok(Some(prompt)) => {
                 let ran = engine.ready(harness, &mut task).and_then(|ready| {
-                    *shared
-                        .running_mode
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(task.mode());
                     run_with_images(
                         harness,
                         &mut task,
@@ -1254,24 +1207,6 @@ fn run(
         };
         // The turn is over: a stop from now on finds none, and the goal loop below is not cut.
         drop(admitted);
-        *shared
-            .running_mode
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-        // Sent during the turn, never taken by its engine: queued before the turn ends, so
-        // the task stays at work for them.
-        for message in task.turn_control().take_unsteered() {
-            shared
-                .admission
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .queued += 1;
-            unsteered.push_back(Turn {
-                consigne: message.text,
-                images: message.images,
-                ..Turn::mail()
-            });
-        }
         let error = match (admission_id.as_deref(), error) {
             (Some(id), Some(error)) => match harness.fail_queued_turn(&task.id, id, &error) {
                 Ok(()) => Some(error),
@@ -1428,56 +1363,6 @@ mod tests {
 
     use super::*;
 
-    /// A message sent while a turn runs goes into it once its engine takes messages, and only
-    /// a plain one (its text and images, the running mode); otherwise, and with no turn, the
-    /// send is refused as before and the client keeps it.
-    #[cfg(not(windows))]
-    #[test]
-    fn a_message_sent_during_a_turn_is_steered_into_it_once_its_engine_takes_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let session = Session::reset_fixture(dir.path().into(), "steer", None);
-        let control = termorcharness_core::harness::TurnControl::default();
-        *session.shared.turn_control.lock().unwrap() = Some(control.clone());
-        let message = |text: &str| {
-            let mut turn = Turn::mail();
-            turn.consigne = text.into();
-            turn.permission_mode = Some(PermissionMode::Auto);
-            turn
-        };
-        let busy = Err("la tâche travaille déjà".to_owned());
-        let admitted = control.admit();
-        *session.shared.running_mode.lock().unwrap() = Some(PermissionMode::Auto);
-        // The engine did not ask yet (its turn not accepted): refused.
-        assert_eq!(session.send(message("trop tôt")), busy);
-        let probe = control.stop_probe();
-        assert_eq!(probe.take_message(), None);
-        assert_eq!(session.send(message("Et aussi")), Ok(()));
-        assert_eq!(probe.take_message().unwrap().text, "Et aussi");
-        // More than a text and images: it waits for the turn's end.
-        let mut other_mode = message("En lecture seule");
-        other_mode.permission_mode = Some(PermissionMode::Ask);
-        assert_eq!(session.send(other_mode), busy);
-        let mut files = message("Avec un fichier");
-        files.attachments = crate::attachments::decode(vec![crate::attachments::AttachmentInput {
-            name: "a.txt".into(),
-            content: "data:text/plain;base64,aGk=".into(),
-        }])
-        .unwrap();
-        assert_eq!(session.send(files), busy);
-        assert_eq!(session.send(message("/goal finir")), busy);
-        // Not taken before the turn ended: the host runs it next.
-        assert_eq!(session.send(message("Puis ceci")), Ok(()));
-        drop(admitted);
-        assert_eq!(session.send(message("Après")), busy);
-        let left: Vec<String> = control
-            .take_unsteered()
-            .into_iter()
-            .map(|m| m.text)
-            .collect();
-        assert_eq!(left, ["Puis ceci"]);
-        session.close();
-    }
-
     /// The images of a turn that failed before its engine sent them are taken back: the
     /// engine never keeps them for a later turn, whoever calls it next.
     #[test]
@@ -1590,7 +1475,6 @@ mod tests {
             interrupter: Mutex::default(),
             agents_stop: Mutex::default(),
             turn_control: Mutex::default(),
-            running_mode: Mutex::default(),
             hub: Arc::new(Hub::default()),
             admission: Mutex::default(),
         };

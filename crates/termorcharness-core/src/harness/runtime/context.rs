@@ -215,8 +215,6 @@ pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String
                 json!({"seq":event.seq,"role":"user","text":if p["mail"].is_array() { json!(crate::harness::mail::historical_request(events, event)) } else { p["consigne"].clone() }}),
             ),
             "engine.message" => Some(json!({"seq":event.seq,"role":"assistant","text":p["text"]})),
-            // A message the user sent during the turn, steered into it: theirs, in its place.
-            "engine.steered" => Some(json!({"seq":event.seq,"role":"user","text":p["text"]})),
             "tool.requested" => {
                 let matches = |r: &&Event| {
                     r.seq > event.seq && r.turn == event.turn && r.payload["toolId"] == p["toolId"]
@@ -302,25 +300,6 @@ mod tests {
             kind: kind.into(),
             payload,
         }
-    }
-    /// A message steered into a turn is the user's in the rebuilt context, in its place.
-    #[test]
-    fn a_steered_message_is_the_user_s_in_the_rebuilt_context() {
-        let events = vec![
-            e(1, "turn.started", json!({"consigne":"Relis le code"})),
-            e(2, "engine.message", json!({"text":"Je lis."})),
-            e(
-                3,
-                "engine.steered",
-                json!({"text":"Et le README","images":[]}),
-            ),
-            e(4, "engine.message", json!({"text":"Fait."})),
-        ];
-        let text = project(&events, 0);
-        let steered = text.find("Et le README").expect(&text);
-        assert!(text.find("Je lis.").unwrap() < steered, "{text}");
-        assert!(steered < text.find("Fait.").unwrap(), "{text}");
-        assert!(text.contains(r#""role":"user","seq":3"#), "{text}");
     }
     #[test]
     fn tool_pair_stays_whole_and_ambiguous_actions_are_not_replayable() {

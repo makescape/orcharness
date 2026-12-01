@@ -158,12 +158,6 @@ pub struct TurnControl {
     admitted: Arc<std::sync::Mutex<Admitted>>,
 }
 
-/// The images that may wait together for a running turn ([`TurnControl::steer`]): as many
-/// as one message may carry at their largest (10 of 2 MiB), so that messages sent while a
-/// tool holds the engine never pile up without bound.
-pub const STEERED_IMAGE_BYTES: usize =
-    crate::image::MAX_IMAGES_PER_TURN * crate::image::MAX_IMAGE_BYTES;
-
 /// The turn a host admitted and runs now ([`TurnControl::admit`]), and a stop raised for it.
 #[derive(Default)]
 struct Admitted {
@@ -171,14 +165,6 @@ struct Admitted {
     id: u64,
     open: bool,
     stop: Option<String>,
-    /// Its engine asked for the messages sent during the turn ([`TurnControl::steer`]).
-    taking: bool,
-    /// Its engine gave a message back ([`crate::engine::TurnInbox::give_back`]): the turn
-    /// takes no more, and what waits runs after it.
-    closed: bool,
-    /// Sent during the turn and not taken by its engine yet; what is left once the turn
-    /// ended is the host's to run next ([`TurnControl::take_unsteered`]).
-    messages: std::collections::VecDeque<crate::engine::UserMessage>,
 }
 
 /// Held by the host for as long as the turn it admitted runs: dropped, the turn's own
@@ -194,7 +180,6 @@ impl Drop for AdmittedTurn {
         if admitted.id == self.id {
             admitted.open = false;
             admitted.stop = None;
-            admitted.taking = false;
         }
     }
 }
@@ -207,8 +192,6 @@ impl TurnControl {
         admitted.id += 1;
         admitted.open = true;
         admitted.stop = None;
-        admitted.taking = false;
-        admitted.closed = false;
         AdmittedTurn {
             control: self.clone(),
             id: admitted.id,
@@ -227,35 +210,6 @@ impl TurnControl {
             admitted.stop = Some(reason.to_owned());
         }
         true
-    }
-
-    /// A message the user sent while the admitted turn runs, for its engine to inject into
-    /// that turn (steering). Given back when no turn is admitted, its engine does not take
-    /// messages (it never asked, or its turn is not accepted yet), or the images waiting would
-    /// pass [`STEERED_IMAGE_BYTES`]: the host then refuses it as before. A message taken is journaled by the engine (`engine.steered`).
-    pub fn steer(
-        &self,
-        message: crate::engine::UserMessage,
-    ) -> Result<(), crate::engine::UserMessage> {
-        let mut admitted = self.admitted();
-        if !(admitted.open && admitted.taking && !admitted.closed) {
-            return Err(message);
-        }
-        let bytes = |message: &crate::engine::UserMessage| -> usize {
-            message.images.iter().map(|image| image.bytes).sum()
-        };
-        let waiting: usize = admitted.messages.iter().map(bytes).sum();
-        if waiting + bytes(&message) > STEERED_IMAGE_BYTES {
-            return Err(message);
-        }
-        admitted.messages.push_back(message);
-        Ok(())
-    }
-
-    /// The messages sent during the turn that just ended that its engine never took, oldest
-    /// first: the host runs each as a turn of its own, as if sent after it.
-    pub fn take_unsteered(&self) -> Vec<crate::engine::UserMessage> {
-        self.admitted().messages.drain(..).collect()
     }
 
     fn admitted(&self) -> std::sync::MutexGuard<'_, Admitted> {
@@ -314,31 +268,12 @@ impl TurnControl {
     pub fn stop_probe(&self) -> crate::engine::StopProbe {
         let control = self.clone();
         crate::engine::StopProbe::new(move || control.turn_stopped())
-            .with_inbox(std::sync::Arc::new(self.clone()))
     }
 
     /// A new turn starts: an interruption of the last one does not count. A stop does.
     pub(super) fn reset(&self) {
         self.interrupted
             .store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-impl crate::engine::TurnInbox for TurnControl {
-    fn take(&self) -> Option<crate::engine::UserMessage> {
-        let mut admitted = self.admitted();
-        if !admitted.open || admitted.closed {
-            return None;
-        }
-        admitted.taking = true;
-        admitted.messages.pop_front()
-    }
-
-    fn give_back(&self, message: crate::engine::UserMessage) {
-        let mut admitted = self.admitted();
-        admitted.taking = false;
-        admitted.closed = true;
-        admitted.messages.push_front(message);
     }
 }
 
@@ -1145,76 +1080,6 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The messages waiting for a turn hold at most [`STEERED_IMAGE_BYTES`] of images
-    /// together: past it a message is refused, and the host says the task is at work.
-    #[test]
-    fn the_images_waiting_for_a_turn_are_capped_together() {
-        // A PNG of about 1.9 MiB: structure only, its IDAT padded.
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut chunk = |kind: &[u8], body: &[u8]| {
-            png.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            png.extend_from_slice(kind);
-            png.extend_from_slice(body);
-            png.extend_from_slice(&[0; 4]);
-        };
-        let mut header = 64u32.to_be_bytes().to_vec();
-        header.extend_from_slice(&48u32.to_be_bytes());
-        header.extend_from_slice(&[8, 6, 0, 0, 0]);
-        chunk(b"IHDR", &header);
-        chunk(b"IDAT", &vec![0; 1900 * 1024]);
-        chunk(b"IEND", &[]);
-        let image = crate::image::ToolImage::check(png, "capture.png").unwrap();
-        let control = TurnControl::default();
-        let _admitted = control.admit();
-        assert_eq!(control.stop_probe().take_message(), None);
-        let message = || crate::engine::UserMessage {
-            text: "regarde".into(),
-            images: vec![image.clone()],
-        };
-        let fits = STEERED_IMAGE_BYTES / image.bytes;
-        for _ in 0..fits {
-            assert!(control.steer(message()).is_ok());
-        }
-        assert!(control.steer(message()).is_err());
-        // Text alone still goes in.
-        assert!(control
-            .steer(crate::engine::UserMessage {
-                text: "et sans image".into(),
-                images: Vec::new(),
-            })
-            .is_ok());
-    }
-
-    /// A message sent during a turn reaches its engine only once that engine asked for them
-    /// in this admitted turn; one given back, or left at the turn's end, is the host's.
-    #[test]
-    fn a_message_is_steered_only_into_an_admitted_turn_whose_engine_takes_them() {
-        let message = |text: &str| crate::engine::UserMessage {
-            text: text.into(),
-            images: Vec::new(),
-        };
-        let control = TurnControl::default();
-        let probe = control.stop_probe();
-        assert!(control.steer(message("sans tour")).is_err());
-        let admitted = control.admit();
-        assert_eq!(probe.take_message(), None);
-        // Asked once: from now on what is sent waits for it.
-        assert!(control.steer(message("un")).is_ok());
-        assert!(control.steer(message("deux")).is_ok());
-        assert_eq!(probe.take_message(), Some(message("un")));
-        probe.give_back(message("un"));
-        assert!(control.steer(message("trois")).is_err());
-        // Given back: never taken again in this turn, it runs after it.
-        assert_eq!(probe.take_message(), None);
-        drop(admitted);
-        assert!(control.steer(message("après")).is_err());
-        assert_eq!(probe.take_message(), None);
-        assert_eq!(control.take_unsteered(), [message("un"), message("deux")]);
-        // The next turn starts with nothing taken.
-        let _admitted = control.admit();
-        assert!(control.steer(message("quatre")).is_err());
-    }
 
     #[test]
     fn a_folder_a_task_could_write_is_known_whatever_it_holds() {

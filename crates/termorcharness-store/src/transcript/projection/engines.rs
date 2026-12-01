@@ -137,23 +137,6 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
                 str_of(info, "status")
             ))]
         }
-        // A message the user sent during the turn, injected into it: the user's, in place.
-        "engine.steered" => {
-            let mut entries = vec![emit.text(Role::User, str_of(p, "text"))];
-            if p["images"]
-                .as_array()
-                .is_some_and(|images| !images.is_empty())
-            {
-                let labels: Vec<&str> = p["images"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|image| str_of(image, "label"))
-                    .collect();
-                entries.push(emit.notice(format!("Images jointes : {}.", labels.join(", "))));
-            }
-            entries
-        }
         // The images the user joined to the turn's message, by their labels.
         "engine.user_images" => {
             let labels: Vec<&str> = p["images"]
@@ -336,7 +319,7 @@ fn codex_item(emit: &Emit) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use crate::journal::Journal;
-    use crate::transcript::model::{Block, Executor, Role};
+    use crate::transcript::model::{Block, Executor};
     use crate::transcript::project;
     use serde_json::json;
     use std::path::Path;
@@ -438,29 +421,6 @@ mod tests {
             Block::Notice {
                 kind: "engine.user_images".into(),
                 text: "Images jointes : capture.png, image 2.".into()
-            }
-        );
-    }
-
-    #[test]
-    fn a_message_steered_into_a_turn_is_the_user_s_in_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = journal(dir.path());
-        journal
-            .append(
-                "t",
-                Some(1),
-                "engine.steered",
-                json!({ "text": "Et vérifie le README", "images": [] }),
-            )
-            .unwrap();
-        let entries = project(&journal.task_events("t").unwrap());
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].role, Role::User);
-        assert_eq!(
-            entries[0].content[0],
-            Block::Text {
-                text: "Et vérifie le README".into()
             }
         );
     }

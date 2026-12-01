@@ -580,10 +580,6 @@ impl ClaudeEngine {
                 return false;
             }
         }
-        // A message steered into the turn: Claude Code may answer it in a result of its own.
-        if self.input.echoes(message) {
-            return true;
-        }
         if let Some(id) = self.prompt_id.as_deref() {
             if let Some(ids) = message["user_message_uuids"]
                 .as_array()
@@ -603,45 +599,6 @@ impl ClaudeEngine {
                     .as_deref()
                     .zip(message["session_id"].as_str())
                     .is_none_or(|(active, reported)| active == reported))
-    }
-
-    /// A message the user sent while this turn runs, written to Claude Code as a second
-    /// `user` frame (it queues it into the running turn), and kept until Claude Code
-    /// acknowledges it. Once the prompt was accepted only, never while a tool call waits.
-    fn steer(&mut self) -> Result<Option<EngineStep>, EngineError> {
-        if self.web_search.is_some() || self.pending_call.is_some() || self.deadline.is_none() {
-            return Ok(None);
-        }
-        let Some(message) = self.stop_probe.take_message() else {
-            return Ok(None);
-        };
-        let id = client_uuid();
-        let frame = json!({
-            "type": "user",
-            "message": { "role": "user", "content": input::content(&message.text, &message.images) },
-            "parent_tool_use_id": null,
-            "session_id": self.session_id.clone().unwrap_or_default(),
-            "uuid": id,
-        });
-        let Some(process) = self.process.as_mut() else {
-            self.stop_probe.give_back(message);
-            return Ok(None);
-        };
-        if let Err(error) = process.send(&frame) {
-            self.stop_probe.give_back(message);
-            return Err(err(error));
-        }
-        // Journaled once Claude Code acknowledges it (`UserInput::acknowledged`).
-        self.input.steered.push((id, message));
-        Ok(None)
-    }
-
-    /// Steered messages Claude Code never acknowledged, the turn over without them: the host
-    /// runs them as the next turn, in order.
-    fn release_steered(&mut self) {
-        for (_, message) in std::mem::take(&mut self.input.steered).into_iter().rev() {
-            self.stop_probe.give_back(message);
-        }
     }
 
     /// Between two turns Claude Code is idle, so this costs a few milliseconds.
@@ -791,7 +748,6 @@ impl Engine for ClaudeEngine {
     /// Claude Code cannot be told to drop a turn and go on: its process stops, and
     /// the session must be reopened.
     fn abandon_turn(&mut self, reason: &str) {
-        self.release_steered();
         self.stop(reason, true);
     }
 
@@ -908,7 +864,6 @@ impl Engine for ClaudeEngine {
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("session Claude arrêtée : {reason}")));
         }
-        self.release_steered();
         let session = self.session_id.clone().unwrap_or_default();
         let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
         let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
@@ -1028,13 +983,6 @@ impl Engine for ClaudeEngine {
         }
         loop {
             if let Some(step) = self.steps.pop_front() {
-                if matches!(step, EngineStep::Done) && !self.input.steered.is_empty() {
-                    // Claude Code answers a steered message in a result of its own: the turn
-                    // waits for it too, with a fresh turn timeout.
-                    self.last_progress = Instant::now();
-                    self.deadline = Some(self.last_progress + self.turn_timeout);
-                    continue;
-                }
                 if matches!(step, EngineStep::Done) {
                     if let Some(context) = self.read_context() {
                         self.steps.push_front(step);
@@ -1057,9 +1005,6 @@ impl Engine for ClaudeEngine {
             };
             if self.prompt_accepted {
                 self.stop_probe.check()?;
-                if let Some(step) = self.steer()? {
-                    return Ok(step);
-                }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1096,10 +1041,6 @@ impl Engine for ClaudeEngine {
                 .next(wait)
                 .map_err(err)?;
             if let Some(message) = message.filter(|message| self.matches_active_turn(message)) {
-                for steered in self.input.acknowledged(&message) {
-                    self.steps
-                        .push_back(termorcharness_core::engine::steered(&steered));
-                }
                 if events::foreground_progress(&message) {
                     self.last_progress = Instant::now();
                 }
