@@ -139,7 +139,7 @@ pub fn native_mcp_files() -> Vec<NativeMcp> {
 /// ([`Entry::parse`]) or why not; an absent file has none. One that does not read is
 /// an error. A reason names the file, the server, the field or the position, never
 /// any text of a value.
-pub fn native_servers(native: &NativeMcp) -> Result<Vec<(String, Result<Entry, String>)>, String> {
+pub fn native_servers(native: &NativeMcp) -> Result<Vec<super::codex::Named>, String> {
     let file = &native.file;
     let shown = |e: &dyn std::fmt::Display| format!("{} : {e}", file.display());
     let data = match std::fs::metadata(file) {

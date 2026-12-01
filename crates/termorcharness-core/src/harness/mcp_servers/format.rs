@@ -69,9 +69,7 @@ impl Entry {
     /// `server`, one value of `mcpServers`, checked; nothing resolved, nothing run.
     pub fn parse(name: &str, server: &Value) -> Result<Self, String> {
         if !termorcharness_mcp::valid_name(name) {
-            return Err(format!(
-                "nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)"
-            ));
+            return Err("nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)".into());
         }
         let object = server
             .as_object()

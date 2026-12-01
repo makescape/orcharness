@@ -26,6 +26,9 @@ enum Toml {
     Table(Vec<(String, String)>),
 }
 
+/// A server by its name, checked or why not.
+pub(super) type Named = (String, Result<Entry, String>);
+
 /// A key of a server, its value and its line.
 type Key = (Vec<String>, Toml, usize);
 /// A server as read so far: its keys, or why it is left out.
@@ -33,7 +36,7 @@ type Found = (String, Result<Vec<Key>, String>);
 
 /// Each server of Codex's `config.toml` `text` in its order, checked as any declared
 /// server is ([`Entry::parse`]), or why not, in French.
-pub(super) fn entries(text: &str) -> Vec<(String, Result<Entry, String>)> {
+pub(super) fn entries(text: &str) -> Vec<Named> {
     servers(text)
         .into_iter()
         .map(|(name, server)| {
