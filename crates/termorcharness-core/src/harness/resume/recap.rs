@@ -209,7 +209,27 @@ fn recap_after(head: &str, events: &[Event]) -> String {
             capped(recap, FORKED_MAX_CHARS)
         )
     });
-    let recap = compose(head, before.as_deref(), events);
+    let mut recap = compose(head, before.as_deref(), events);
+    // What removed features left behind and will never come: said, so the model does not
+    // wait for it or rely on it.
+    let mail = crate::harness::mail::undelivered_mail(events);
+    if !mail.is_empty() {
+        let list: Vec<String> = mail
+            .iter()
+            .map(|(kind, id, from)| format!("{kind} {id} from {from}"))
+            .collect();
+        recap.push_str(&format!(
+            "\n\nMessages sent to you through coordination mail, a removed feature, were never \
+             delivered and never will be: {}. Their text is not shown; tell the user.",
+            list.join(", ")
+        ));
+    }
+    if events.iter().any(|e| e.kind == "kernel.state_saved") {
+        recap.push_str(
+            "\n\nPython data saved by earlier cells (`rlm.state_save`, a removed feature) is \
+             unavailable too: compute it again, or tell the user if it cannot be.",
+        );
+    }
     // A plan of workers it declared and that is not finished: carried on, not declared
     // again. Without the `orchestration` feature there is no `wait` to carry it on.
     #[cfg(feature = "orchestration")]
@@ -367,6 +387,35 @@ mod tests {
     use super::*;
     use crate::harness::resume::tests::event;
     use serde_json::json;
+
+    /// Mail an earlier version left pending, and Python data it saved, will never come
+    /// back: the recap says so, without the text of the messages.
+    #[test]
+    fn a_reopened_recap_names_what_removed_features_left_pending() {
+        let mail = |seq: i64, id: &str, kind: &str, text: &str| {
+            event(
+                seq,
+                None,
+                "mail.sent",
+                json!({"id": id, "from": "w", "to": "t", "kind": kind, "text": text}),
+            )
+        };
+        let events = [
+            event(1, Some(1), "turn.started", json!({"consigne": "Go"})),
+            event(2, Some(1), "kernel.state_saved", json!({"name": "rows"})),
+            event(3, Some(1), "turn.finished", json!({})),
+            mail(4, "q-1", "question", "secret question text"),
+            mail(5, "m-2", "message", "read already"),
+            event(6, None, "mail.read", json!({"ids": ["m-2"]})),
+        ];
+        let text = recap(&events);
+        assert!(text.contains("question q-1 from w"), "{text}");
+        assert!(!text.contains("m-2"), "{text}");
+        assert!(!text.contains("secret question text"), "{text}");
+        assert!(text.contains("`rlm.state_save`"), "{text}");
+        let plain = recap(&events[..1]);
+        assert!(!plain.contains("coordination mail") && !plain.contains("rlm.state_save"));
+    }
 
     #[test]
     fn recaps_without_messaging_preserve_legacy_unicode_selection() {
