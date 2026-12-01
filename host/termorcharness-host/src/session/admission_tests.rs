@@ -1,6 +1,9 @@
-//! Exercise the production admission and Postman with journal-backed scripted turns.
+//! Exercise the production admission and Postman with journal-backed scripted turns:
+//! keyed human requests, their durable recovery and the wakes of finished commands.
 use super::*;
+use crate::attachments::RequestIdentity;
 use serde_json::json;
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 use termorcharness_core::flags::Flags;
 
@@ -14,78 +17,78 @@ struct Fixture {
     turns: u32,
 }
 
-#[test]
-fn update_reservation_defers_and_replays_a_question_wakeup() {
-    let mut f = Fixture::new(true);
-    f.harness.set_wake("c", false).unwrap();
-    f.harness
-        .journal()
-        .append(
-            "w",
-            None,
-            "task.created",
-            json!({"worker":{"coordinator":"c"}}),
+/// A keyed request of its own, as a client's retry-safe send brings it.
+fn identity() -> RequestIdentity {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    RequestIdentity {
+        key_digest: format!("{n:064x}"),
+        request_digest: "f".repeat(64),
+    }
+}
+
+/// Durably admitted under a fresh key; its admission id.
+fn accept(queue: &queue::Queue, task: &str, turn: &Turn) -> String {
+    queue.accept_keyed(task, turn, &identity(), None).unwrap().0
+}
+
+/// The admission of a resumed task: its new request first, then what was pending.
+fn reopen(queue: &queue::Queue, task: &str, turn: Turn) -> Vec<(Turn, String)> {
+    queue
+        .reopen_keyed(task, turn, &identity(), &json!({}))
+        .unwrap()
+}
+
+fn reopened_harness(data: &std::path::Path) -> Arc<Harness> {
+    let mut config = termorcharness_core::HarnessConfig::new(data);
+    config.flags = Flags::load(data, None, &[]).unwrap();
+    Arc::new(
+        Harness::open(
+            config,
+            Arc::new(termorcharness_core::permissions::StaticApprover(
+                termorcharness_core::permissions::Decision::Allow,
+            )),
+            Arc::new(termorcharness_core::NullSink),
         )
-        .unwrap();
-    f.harness
-        .journal()
-        .append("w", Some(1), "turn.started", json!({}))
-        .unwrap();
+        .unwrap(),
+    )
+}
+
+fn job_finished(f: &Fixture, id: &str) {
     f.harness
         .journal()
         .append(
             "c",
-            None,
-            "mail.sent",
-            json!({
-                "id":"q-w-update", "from":"w", "to":"c", "kind":"question", "text":"JSON?",
-                "tainted":false, "sources":[], "expiresAt":i64::MAX, "turn":1
-            }),
+            Some(1),
+            "kernel.job_finished",
+            json!({"id": id, "status": "succeeded", "exitCode": 0, "durationMs": 9}),
         )
         .unwrap();
+}
+
+#[test]
+fn update_reservation_defers_and_replays_a_job_wake() {
+    let mut f = Fixture::new();
+    if !f.harness.jobs_enabled() {
+        return; // A backend without background commands.
+    }
+    f.shared.admission.lock().unwrap().job_wakes = true;
+    job_finished(&f, "1-1");
     let reservation = f.machine.reserve_update().unwrap();
     f.postman.notify("c");
     assert!(f.inbox.recv_timeout(Duration::from_millis(50)).is_err());
     drop(reservation);
-    let (_, ids) = f
-        .consume(Duration::from_millis(500))
-        .expect("deferred wake was lost");
-    assert_eq!(ids, ["q-w-update"]);
-}
-
-#[test]
-fn update_reservation_replays_plan_advancement() {
-    let f = Fixture::with_flags(Some("plan.auto-advance"));
-    let reservation = f.machine.reserve_update().unwrap();
-    assert!(f.postman.defer_plan("c", false));
-    assert!(f.inbox.recv_timeout(Duration::from_millis(50)).is_err());
-    drop(reservation);
-    assert!(matches!(
-        f.inbox.recv_timeout(Duration::from_millis(500)).unwrap(),
-        Command::AdvancePlan
-    ));
+    assert!(
+        f.consume(Duration::from_secs(4)).is_some(),
+        "deferred wake was lost"
+    );
 }
 
 impl Fixture {
-    fn new(enabled: bool) -> Self {
-        Self::with_flags(enabled.then_some("orchestration.mail,orchestration.wake"))
-    }
-
-    fn with_flags(flags: Option<&str>) -> Self {
+    fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = termorcharness_core::HarnessConfig::new(dir.path().join("data"));
-        config.flags = Flags::load(&config.data_dir, flags, &[]).unwrap();
-        let machine = crate::reset::gate::machine(&config.data_dir);
-        let harness = Arc::new(
-            Harness::open(
-                config,
-                Arc::new(termorcharness_core::permissions::StaticApprover(
-                    termorcharness_core::permissions::Decision::Allow,
-                )),
-                Arc::new(termorcharness_core::NullSink),
-            )
-            .unwrap(),
-        );
+        let harness = reopened_harness(&dir.path().join("data"));
+        let machine = crate::reset::gate::machine(&dir.path().join("data"));
         let postman =
             crate::mail::Postman::new(&harness, &machine.sessions, &machine, Arc::default());
         let view = TaskView {
@@ -99,11 +102,6 @@ impl Fixture {
             error: None,
         };
         let shared = Arc::new(Shared::new(view, Arc::default(), None));
-        {
-            let mut admission = shared.admission.lock().unwrap();
-            admission.enabled = harness.mail_enabled() || harness.wake_enabled();
-            admission.plans_enabled = harness.plan_auto_advance_enabled();
-        }
         let (commands, inbox) = mpsc::channel();
         machine.sessions.lock().unwrap().insert(
             "c".into(),
@@ -124,9 +122,6 @@ impl Fixture {
             .journal()
             .append("c", None, "task.created", json!({}))
             .unwrap();
-        if harness.wake_enabled() {
-            harness.set_wake("c", true).unwrap();
-        }
         Self {
             _dir: dir,
             harness,
@@ -150,39 +145,9 @@ impl Fixture {
             .send(turn)
     }
 
-    fn wake(&self) {
-        self.machine
-            .sessions
-            .lock()
-            .unwrap()
-            .get("c")
-            .unwrap()
-            .deliver()
-            .unwrap();
-    }
-
-    fn finished(&self, worker: &str) {
-        let journal = self.harness.journal();
-        journal
-            .append(
-                worker,
-                None,
-                "task.created",
-                json!({"worker":{"coordinator":"c", "title":worker}}),
-            )
-            .unwrap();
-        journal
-            .append("c", None, "worker.spawned", json!({"task":worker}))
-            .unwrap();
-        journal
-            .append(worker, Some(1), "turn.finished", json!({}))
-            .unwrap();
-        self.postman.notify("c");
-    }
-
-    /// Only the engine is scripted: admission, pending reads and wake decisions
-    /// below are the same methods used by the real session run loop.
-    fn consume(&mut self, timeout: Duration) -> Option<(String, Vec<String>)> {
+    /// Only the engine is scripted: admission and wake decisions below are the same
+    /// methods used by the real session run loop. The consigne of the turn taken.
+    fn consume(&mut self, timeout: Duration) -> Option<String> {
         let Command::Turn(turn, mail, admission_id) = self.inbox.recv_timeout(timeout).ok()? else {
             panic!("not a turn");
         };
@@ -190,39 +155,27 @@ impl Fixture {
             return None;
         }
         self.turns += 1;
-        let ids: Vec<_> = self
-            .harness
-            .pending_mail("c")
-            .unwrap()
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
         self.harness
             .journal()
             .append(
                 "c",
                 Some(self.turns),
                 "turn.started",
-                json!({"mail":ids,"consigne":turn.consigne,"admissionId":admission_id}),
+                json!({"consigne":turn.consigne,"admissionId":admission_id}),
             )
             .unwrap();
         self.harness
             .journal()
             .append("c", Some(self.turns), "turn.finished", json!({}))
             .unwrap();
-        self.harness
-            .journal()
-            .append("c", Some(self.turns), "mail.done", json!({"ids":ids}))
-            .unwrap();
         self.shared.end_turn(None);
-        Some((turn.consigne, ids))
+        Some(turn.consigne)
     }
 }
 
 #[test]
-fn keyed_send_is_admitted_once_even_with_mail_disabled() {
-    use crate::attachments::RequestIdentity;
-    let mut f = Fixture::new(false);
+fn keyed_send_is_admitted_once() {
+    let mut f = Fixture::new();
     let identity = RequestIdentity {
         key_digest: "a".repeat(64),
         request_digest: "b".repeat(64),
@@ -250,7 +203,7 @@ fn keyed_send_is_admitted_once_even_with_mail_disabled() {
     assert!(send(turn(), &conflicting)
         .unwrap_err()
         .contains("idempotence"));
-    assert_eq!(f.consume(Duration::from_secs(1)).unwrap().0, "hello");
+    assert_eq!(f.consume(Duration::from_secs(1)).unwrap(), "hello");
     assert!(f.consume(Duration::from_millis(50)).is_none());
     let queued: Vec<_> = f
         .harness
@@ -265,7 +218,7 @@ fn keyed_send_is_admitted_once_even_with_mail_disabled() {
 
 #[test]
 fn keyed_rpc_send_retries_return_the_original_result_and_reject_conflicts() {
-    let f = Fixture::new(false);
+    let f = Fixture::new();
     {
         let mut sessions = f.machine.sessions.lock().unwrap();
         let session = sessions.remove("c").unwrap();
@@ -335,7 +288,7 @@ fn keyed_rpc_send_retries_return_the_original_result_and_reject_conflicts() {
 #[test]
 fn keyed_rpc_concurrent_requests_preserve_only_the_admitted_attachments() {
     for identical in [false, true] {
-        let f = Fixture::new(false);
+        let f = Fixture::new();
         let data = f._dir.path().join("data");
         let root = data.join("runtime-context/c");
         termorcharness_platform::private_dir(&root).unwrap();
@@ -374,7 +327,7 @@ fn keyed_rpc_concurrent_requests_preserve_only_the_admitted_attachments() {
                     content: "data:text/plain;base64,aGk=".into(),
                 }])
                 .unwrap();
-            let admitted = queue.accept_keyed("c", &turn, Some(&losing_identity), None);
+            let admitted = queue.accept_keyed("c", &turn, &losing_identity, None);
             let _ = finished.send(admitted);
         });
         let staged = data.join("runtime-context/c/queued-turns");
@@ -430,7 +383,7 @@ fn keyed_rpc_concurrent_requests_preserve_only_the_admitted_attachments() {
 
 #[test]
 fn keyed_rpc_admission_storage_failure_preserves_staged_attachments() {
-    let f = Fixture::new(false);
+    let f = Fixture::new();
     let data = f._dir.path().join("data");
     let connection = rusqlite::Connection::open(data.join("journal.sqlite3")).unwrap();
     connection.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -451,7 +404,7 @@ fn keyed_rpc_admission_storage_failure_preserves_staged_attachments() {
             key_digest: "d".repeat(64),
             request_digest: "e".repeat(64),
         };
-        let admitted = queue.accept_keyed("c", &turn, Some(&identity), None);
+        let admitted = queue.accept_keyed("c", &turn, &identity, None);
         let _ = finished.send(admitted);
     });
     let error = result
@@ -480,7 +433,7 @@ fn keyed_rpc_admission_storage_failure_preserves_staged_attachments() {
 
 #[test]
 fn keyed_rpc_resume_returns_the_saved_response_after_a_lost_ack_and_restart() {
-    let f = Fixture::new(false);
+    let f = Fixture::new();
     {
         let mut sessions = f.machine.sessions.lock().unwrap();
         let session = sessions.remove("c").unwrap();
@@ -509,7 +462,7 @@ fn keyed_rpc_resume_returns_the_saved_response_after_a_lost_ack_and_restart() {
     turn.consigne = "hello".into();
     let response = json!({"taskId":"desk-test", "state":"starting"});
     let (id, created) = queue
-        .accept_keyed("desk-test", &turn, Some(&identity), Some(&response))
+        .accept_keyed("desk-test", &turn, &identity, Some(&response))
         .unwrap();
     assert!(created);
     assert_eq!(
@@ -547,74 +500,15 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn mail_two_workers_finishing_close_together_give_one_debounced_turn() {
-    let mut f = Fixture::new(true);
-    f.finished("w1");
-    f.finished("w2");
-    assert!(matches!(
-        f.inbox.recv_timeout(Duration::from_millis(100)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
-    let (prompt, ids) = f.consume(Duration::from_secs(5)).unwrap();
-    assert!(prompt.is_empty());
-    assert_eq!(ids, ["f-w1-1", "f-w2-1"]);
-    assert!(f.consume(Duration::from_millis(100)).is_none());
-    assert_eq!(f.turns, 1);
-    assert_eq!(
-        f.harness
-            .journal()
-            .task_events("c")
-            .unwrap()
-            .iter()
-            .filter(|e| e.kind == "mail.wake")
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn mail_wake_and_human_send_are_accepted_in_both_orders_without_an_empty_turn() {
-    let timeout = Duration::from_secs(1);
-    // Wake wins admission, human follows while it is queued.
-    let mut f = Fixture::new(true);
-    f.finished("w1");
-    f.wake();
-    f.human("Human after wake").unwrap();
-    assert_eq!(f.consume(timeout).unwrap().1, ["f-w1-1"]);
-    assert_eq!(f.consume(timeout).unwrap().0, "Human after wake");
-    assert_eq!(f.turns, 2, "one mail turn and the human's turn");
-    assert!(f.consume(Duration::from_millis(50)).is_none());
-    // Human wins: delivery in that turn consumes everything; a late wake is a no-op.
-    let mut f = Fixture::new(true);
-    f.finished("w2");
-    f.human("Human before wake").unwrap();
-    f.wake(); // While the human is queued, no automatic turn is admitted.
-    let (prompt, ids) = f.consume(timeout).unwrap();
-    assert_eq!(prompt, "Human before wake");
-    assert_eq!(ids, ["f-w2-1"]);
-    f.wake(); // Queued before checking mail: consumption must drop this stale wake.
-    assert!(f.consume(timeout).is_none());
-    assert_eq!(f.turns, 1);
-}
-
-#[test]
-fn finished_commands_wake_an_idle_session_without_the_mail_queue() {
-    // Mail and wake flags off; `kernel.jobs` on by default, as the session sets it up.
-    let mut f = Fixture::new(false);
+fn finished_commands_wake_an_idle_session() {
+    // `kernel.jobs` on by default, as the session sets it up.
+    let mut f = Fixture::new();
     if !f.harness.jobs_enabled() {
         return; // A backend without background commands.
     }
     f.shared.admission.lock().unwrap().job_wakes = true;
     let finished = |f: &Fixture, id: &str| {
-        f.harness
-            .journal()
-            .append(
-                "c",
-                Some(1),
-                "kernel.job_finished",
-                json!({"id": id, "status": "succeeded", "exitCode": 0, "durationMs": 9}),
-            )
-            .unwrap();
+        job_finished(f, id);
         f.postman.notify("c");
     };
     finished(&f, "1-1");
@@ -625,7 +519,7 @@ fn finished_commands_wake_an_idle_session_without_the_mail_queue() {
     assert!(events
         .iter()
         .any(|e| e.kind == "mail.wake" && e.payload["rlmJobs"] == json!(["1-1"])));
-    // Human turns keep the old busy refusal: no durable queue came with the wakes.
+    // An unkeyed human turn is refused while the task runs.
     f.shared.end_turn(None);
     f.human("First").unwrap();
     assert_eq!(f.human("Second").unwrap_err(), "la tâche travaille déjà");
@@ -638,109 +532,17 @@ fn finished_commands_wake_an_idle_session_without_the_mail_queue() {
 }
 
 #[test]
-fn mail_human_turns_queue_while_running_and_close_seals_admission() {
-    let f = Fixture::new(true);
-    f.human("First").unwrap();
-    f.human("Second").unwrap();
-    f.shared.end_turn(None);
-    assert_eq!(
-        f.shared.view().state,
-        TaskState::Running,
-        "queued work cannot appear idle"
-    );
-    let sessions = f.machine.sessions.lock().unwrap();
-    sessions.get("c").unwrap().close();
-    assert!(sessions.get("c").unwrap().send(Turn::mail()).is_err());
-}
-
-#[test]
-fn mail_flags_off_preserve_the_old_busy_refusal() {
-    let f = Fixture::new(false);
+fn an_unkeyed_human_turn_is_refused_while_the_task_runs() {
+    let f = Fixture::new();
     f.human("First").unwrap();
     assert_eq!(f.human("Second").unwrap_err(), "la tâche travaille déjà");
 }
 
 #[test]
-fn mail_a_failed_preparation_does_not_retry_the_same_inbox_forever() {
-    let f = Fixture::new(true);
-    // Give this session the journal of a worker, whose mail turns have no debounce.
-    f.harness.journal().delete_task("c").unwrap();
-    f.harness
-        .journal()
-        .append(
-            "c",
-            None,
-            "task.created",
-            json!({"worker":{"coordinator":"parent"}}),
-        )
-        .unwrap();
-    // A direct recipient message keeps the test independent of the engine and kernel.
-    f.harness.journal().append("c", None, "mail.sent", json!({"id":"m-parent-1","from":"parent","to":"c", "kind":"message","text":"Work", "tainted":false,"sources":[]})).unwrap();
-    assert_eq!(f.harness.pending_mail("c").unwrap().len(), 1);
-    f.postman.turn_ended("c", None, true);
-    assert!(matches!(
-        f.inbox.recv_timeout(Duration::from_millis(50)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
-    assert_eq!(f.harness.pending_mail("c").unwrap().len(), 1);
-    f.human("Retry now").unwrap();
-}
-
-#[test]
-fn mail_question_wakes_immediately_without_session_opt_in_and_uses_normal_admission() {
-    let mut f = Fixture::new(true);
-    f.harness.set_wake("c", false).unwrap();
-    let journal = f.harness.journal();
-    journal
-        .append(
-            "w",
-            None,
-            "task.created",
-            json!({"worker":{"coordinator":"c"}}),
-        )
-        .unwrap();
-    journal
-        .append("w", Some(1), "turn.started", json!({}))
-        .unwrap();
-    journal
-        .append(
-            "c",
-            None,
-            "mail.sent",
-            json!({
-                "id":"q-w-1", "from":"w", "to":"c", "kind":"question", "text":"JSON?",
-                "tainted":false, "sources":[], "expiresAt":i64::MAX, "turn":1
-            }),
-        )
-        .unwrap();
-    f.postman.notify("c");
-    let (text, ids) = f
-        .consume(Duration::from_millis(500))
-        .expect("question was debounced or held");
-    assert!(text.is_empty());
-    assert_eq!(ids, ["q-w-1"]);
-    assert!(f
-        .harness
-        .journal()
-        .task_events("c")
-        .unwrap()
-        .iter()
-        .any(|e| e.kind == "mail.wake"));
-    f.postman.turn_ended("c", None, false);
-    f.postman.notify("c");
-    assert!(
-        f.consume(Duration::from_millis(100)).is_none(),
-        "same question woke again"
-    );
-}
-
-#[test]
-fn mail_queued_human_request_survives_a_crash_with_attachments_and_stable_admission() {
-    let f = Fixture::new(true);
-    f.finished("w");
-    f.wake();
+fn a_keyed_request_survives_a_crash_with_attachments_and_stable_admission() {
+    let f = Fixture::new();
     let mut turn = Turn::mail();
-    turn.consigne = "Human accepted behind wake".into();
+    turn.consigne = "Human accepted durably".into();
     turn.attachments = crate::attachments::decode(vec![crate::attachments::AttachmentInput {
         name: "input.txt".into(),
         content: "data:text/plain;base64,aGk=".into(),
@@ -758,7 +560,7 @@ fn mail_queued_human_request_survives_a_crash_with_attachments_and_stable_admiss
         .unwrap()
         .get("c")
         .unwrap()
-        .send(turn)
+        .send_keyed(turn, &identity())
         .unwrap();
     let events = f.harness.journal().task_events("c").unwrap();
     let accepted = events
@@ -769,32 +571,15 @@ fn mail_queued_human_request_survives_a_crash_with_attachments_and_stable_admiss
     assert!(accepted.payload["attachments"][0]["path"].is_string());
     // Lose the in-memory session and its commands; reopen the same durable journal.
     f.machine.sessions.lock().unwrap().remove("c");
-    let mut config = termorcharness_core::HarnessConfig::new(f._dir.path().join("data"));
-    config.flags = Flags::load(
-        &config.data_dir,
-        Some("orchestration.mail,orchestration.wake"),
-        &[],
-    )
-    .unwrap();
-    let reopened = Arc::new(
-        Harness::open(
-            config,
-            Arc::new(termorcharness_core::permissions::StaticApprover(
-                termorcharness_core::permissions::Decision::Allow,
-            )),
-            Arc::new(termorcharness_core::NullSink),
-        )
-        .unwrap(),
-    );
     let queue = queue::Queue {
-        harness: reopened,
+        harness: reopened_harness(&f._dir.path().join("data")),
         dir: f._dir.path().join("data"),
     };
     let mut recovered = queue.recover("c").unwrap();
     assert_eq!(recovered.len(), 1);
     let (turn, recovered_id) = recovered.remove(0);
     assert_eq!(recovered_id, id);
-    assert_eq!(turn.consigne, "Human accepted behind wake");
+    assert_eq!(turn.consigne, "Human accepted durably");
     assert_eq!(turn.permission_mode, Some(PermissionMode::Plan));
     assert_eq!(turn.model.unwrap().effort.as_deref(), Some("high"));
     let folder = f._dir.path().join("attachments-proof");
@@ -816,8 +601,8 @@ fn mail_queued_human_request_survives_a_crash_with_attachments_and_stable_admiss
 }
 
 #[test]
-fn mail_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_once() {
-    let f = Fixture::new(true);
+fn a_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_once() {
+    let f = Fixture::new();
     let data = f._dir.path().join("data");
     let queue = queue::Queue {
         harness: Arc::clone(&f.harness),
@@ -825,7 +610,7 @@ fn mail_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_on
     };
     let mut older = Turn::mail();
     older.consigne = "Previously queued human request".into();
-    let older_id = queue.accept("c", &older).unwrap();
+    let older_id = accept(&queue, "c", &older);
     let mut resume = Turn::mail();
     resume.consigne = "New resume instruction".into();
     resume.attachments = crate::attachments::decode(vec![crate::attachments::AttachmentInput {
@@ -834,7 +619,7 @@ fn mail_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_on
     }])
     .unwrap();
     // This is the reopen path Session::spawn runs before starting its session thread.
-    let initial = queue.reopen("c", resume).unwrap();
+    let initial = reopen(&queue, "c", resume);
     assert_eq!(initial.len(), 2);
     assert_eq!(initial[0].1, older_id);
     let resume_id = initial[1].1.clone();
@@ -866,20 +651,8 @@ fn mail_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_on
     drop(initial);
     drop(queue);
     drop(f.machine.sessions.lock().unwrap().remove("c"));
-    let mut config = termorcharness_core::HarnessConfig::new(&data);
-    config.flags = Flags::load(&data, Some("orchestration.mail,orchestration.wake"), &[]).unwrap();
-    let reopened = Arc::new(
-        Harness::open(
-            config,
-            Arc::new(termorcharness_core::permissions::StaticApprover(
-                termorcharness_core::permissions::Decision::Allow,
-            )),
-            Arc::new(termorcharness_core::NullSink),
-        )
-        .unwrap(),
-    );
     let queue = queue::Queue {
-        harness: reopened,
+        harness: reopened_harness(&data),
         dir: data,
     };
     let mut recovered = queue.recover("c").unwrap();
@@ -907,8 +680,8 @@ fn mail_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_on
 }
 
 #[test]
-fn mail_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
-    let f = Fixture::new(true);
+fn a_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
+    let f = Fixture::new();
     let queue = queue::Queue {
         harness: Arc::clone(&f.harness),
         dir: f._dir.path().join("data"),
@@ -920,7 +693,7 @@ fn mail_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
         model: Some("invalid".into()),
         ..Default::default()
     });
-    let a_id = queue.accept("c", &a).unwrap();
+    let a_id = accept(&queue, "c", &a);
     // The run loop changes mode before model preparation can fail.
     let journal = f.harness.journal();
     journal
@@ -935,7 +708,7 @@ fn mail_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
     let mut b = Turn::mail();
     b.consigne = "B: completes in Plan".into();
     b.permission_mode = Some(PermissionMode::Plan);
-    let b_id = queue.accept("c", &b).unwrap();
+    let b_id = accept(&queue, "c", &b);
     journal
         .append("c", None, "task.mode_changed", json!({"to":"plan"}))
         .unwrap();
@@ -948,28 +721,11 @@ fn mail_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
     // Reopening uses the current journaled mode; absent resume mode is not Ask/Full.
     let mut resume = Turn::mail();
     resume.consigne = "Resume without changing mode".into();
-    let mut config = termorcharness_core::HarnessConfig::new(f._dir.path().join("data"));
-    config.flags = Flags::load(
-        &config.data_dir,
-        Some("orchestration.mail,orchestration.wake"),
-        &[],
-    )
-    .unwrap();
-    let reopened = Arc::new(
-        Harness::open(
-            config,
-            Arc::new(termorcharness_core::permissions::StaticApprover(
-                termorcharness_core::permissions::Decision::Allow,
-            )),
-            Arc::new(termorcharness_core::NullSink),
-        )
-        .unwrap(),
-    );
     let queue = queue::Queue {
-        harness: reopened,
+        harness: reopened_harness(&f._dir.path().join("data")),
         dir: f._dir.path().join("data"),
     };
-    let recovered = queue.reopen("c", resume).unwrap();
+    let recovered = reopen(&queue, "c", resume);
     assert_eq!(recovered.len(), 1, "failed A must never run again");
     assert_eq!(recovered[0].0.permission_mode, None);
     assert_eq!(recovered[0].0.consigne, "Resume without changing mode");
@@ -993,9 +749,9 @@ fn mail_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
 }
 
 #[test]
-fn mail_recovered_options_never_override_a_later_choice_including_resume() {
+fn recovered_options_never_override_a_later_choice_including_resume() {
     for later_completed in [false, true] {
-        let f = Fixture::new(true);
+        let f = Fixture::new();
         let queue = queue::Queue {
             harness: Arc::clone(&f.harness),
             dir: f._dir.path().join("data"),
@@ -1011,7 +767,7 @@ fn mail_recovered_options_never_override_a_later_choice_including_resume() {
             model: Some("old".into()),
             ..Default::default()
         });
-        queue.accept("c", &a).unwrap();
+        accept(&queue, "c", &a);
         let mut b = Turn::mail();
         b.consigne = "Newer choice".into();
         b.permission_mode = Some(PermissionMode::Plan);
@@ -1020,7 +776,7 @@ fn mail_recovered_options_never_override_a_later_choice_including_resume() {
             ..Default::default()
         });
         if later_completed {
-            let b_id = queue.accept("c", &b).unwrap();
+            let b_id = accept(&queue, "c", &b);
             f.harness
                 .journal()
                 .append("c", None, "task.mode_changed", json!({"to":"plan"}))
@@ -1035,7 +791,7 @@ fn mail_recovered_options_never_override_a_later_choice_including_resume() {
                 .unwrap();
             b = Turn::mail();
         }
-        let recovered = queue.reopen("c", b).unwrap();
+        let recovered = reopen(&queue, "c", b);
         assert_eq!(recovered.len(), 2);
         assert_eq!(recovered[0].0.consigne, "Older pending text");
         assert_eq!(recovered[0].0.permission_mode, Some(PermissionMode::Plan));
@@ -1051,8 +807,8 @@ fn mail_recovered_options_never_override_a_later_choice_including_resume() {
 }
 
 #[test]
-fn mail_recovery_rejects_corrupted_staged_attachment_without_running_it() {
-    let f = Fixture::new(true);
+fn recovery_rejects_corrupted_staged_attachment_without_running_it() {
+    let f = Fixture::new();
     let queue = queue::Queue {
         harness: Arc::clone(&f.harness),
         dir: f._dir.path().join("data"),
@@ -1064,7 +820,7 @@ fn mail_recovery_rejects_corrupted_staged_attachment_without_running_it() {
         content: "data:text/plain;base64,aGk=".into(),
     }])
     .unwrap();
-    let id = queue.accept("c", &turn).unwrap();
+    let id = accept(&queue, "c", &turn);
     std::fs::write(
         queue
             .dir
@@ -1086,8 +842,8 @@ fn mail_recovery_rejects_corrupted_staged_attachment_without_running_it() {
 }
 
 #[test]
-fn mail_recovery_does_not_borrow_a_later_grant_or_block_on_a_missing_attachment() {
-    let f = Fixture::new(true);
+fn recovery_does_not_borrow_a_later_grant_or_block_on_a_missing_attachment() {
+    let f = Fixture::new();
     let queue = queue::Queue {
         harness: Arc::clone(&f.harness),
         dir: f._dir.path().join("data"),
@@ -1099,7 +855,7 @@ fn mail_recovery_does_not_borrow_a_later_grant_or_block_on_a_missing_attachment(
         content: "data:text/plain;base64,aGk=".into(),
     }])
     .unwrap();
-    let broken_id = queue.accept("c", &broken).unwrap();
+    let broken_id = accept(&queue, "c", &broken);
     std::fs::remove_file(
         queue
             .dir
@@ -1111,11 +867,11 @@ fn mail_recovery_does_not_borrow_a_later_grant_or_block_on_a_missing_attachment(
     let mut plan = Turn::mail();
     plan.consigne = "Inspect only".into();
     plan.permission_mode = Some(PermissionMode::Plan);
-    let plan_id = queue.accept("c", &plan).unwrap();
+    let plan_id = accept(&queue, "c", &plan);
     let mut resume = Turn::mail();
     resume.consigne = "New instruction".into();
     resume.permission_mode = Some(PermissionMode::Full);
-    let recovered = queue.reopen("c", resume).unwrap();
+    let recovered = reopen(&queue, "c", resume);
     assert_eq!(recovered.len(), 2);
     assert_eq!(recovered[0].1, plan_id);
     assert_eq!(recovered[0].0.permission_mode, Some(PermissionMode::Plan));
@@ -1130,28 +886,4 @@ fn mail_recovery_does_not_borrow_a_later_grant_or_block_on_a_missing_attachment(
             event.kind == "turn.admission_failed" && event.payload["admissionId"] == broken_id
         }));
     assert_eq!(queue.recover("c").unwrap().len(), 2);
-}
-
-#[test]
-fn completion_enqueues_plan_admission_without_a_coordinator_turn() {
-    let disabled = Fixture::new(false);
-    disabled.postman.turn_ended("worker", Some("c"), false);
-    assert!(matches!(
-        disabled.inbox.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
-
-    let enabled = Fixture::with_flags(Some("plan.auto-advance"));
-    enabled.postman.turn_ended("worker", Some("c"), false);
-    enabled
-        .postman
-        .turn_ended("another-worker", Some("c"), false);
-    assert!(matches!(enabled.inbox.try_recv(), Ok(Command::AdvancePlan)));
-    assert!(matches!(
-        enabled.inbox.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
-    assert_eq!(enabled.shared.view().state, TaskState::Idle);
-    assert_eq!(enabled.shared.admission.lock().unwrap().queued, 0);
-    assert_eq!(enabled.harness.journal().task_events("c").unwrap().len(), 1);
 }

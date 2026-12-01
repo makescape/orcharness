@@ -40,6 +40,7 @@ impl BoundSystem {
         self.snapshot.text("rules.md").ok()
     }
 
+    /// RETIRED(wp6): schedules are gone; kept while the task still reads it.
     pub(crate) fn schedule_drafts(&self) -> Option<&str> {
         self.snapshot.text("schedules.json").ok()
     }
@@ -65,16 +66,15 @@ impl Harness {
     ) -> Result<BoundSystem, HarnessError> {
         let snapshot = self.system_snapshot(&binding)?;
         let manifest = snapshot.manifest().map_err(HarnessError::System)?;
+        // The review loop is retired: a package that requires it never binds (fail closed).
         if manifest
             .delegation
             .review
             .as_ref()
             .is_some_and(|review| review.required)
-            && !self.review_loop_enabled()
         {
             return Err(HarnessError::System(
-                "Ce système exige la revue des missions. Active review.loop et orchestration.mail."
-                    .into(),
+                "Ce système exige la revue des missions, que ce harnais ne fournit plus.".into(),
             ));
         }
         for name in &manifest.requires {

@@ -3,7 +3,6 @@
 use super::{Refusal, WorkerRecord, WorkerReply, WorkerState};
 use crate::engine_tools::MAX_WAIT_SECS;
 use crate::harness::{Harness, Task};
-use crate::taint::TaintSource;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -192,8 +191,7 @@ impl Harness {
             .iter()
             .map(|record| {
                 let events = self.journal.task_events(&record.task)?;
-                let state = self.worker_state_now(&events, source.state(&record.task));
-                Ok(worker_status(record, &events, &state))
+                Ok(worker_status(record, &events, &source.state(&record.task)))
             })
             .collect()
     }
@@ -250,13 +248,7 @@ impl Harness {
                 );
             }
             text.push(INTERRUPTED.to_owned());
-            let (sources, read) = self.read_worker_ends(task, &statuses)?;
-            return Ok(WorkerReply {
-                text: text.join("\n"),
-                sources,
-                read,
-                ..WorkerReply::default()
-            });
+            return Ok(WorkerReply::from((text.join("\n"), Vec::new())));
         }
         let limit = Duration::from_secs(
             wait.timeout
@@ -271,25 +263,8 @@ impl Harness {
         let waited = self.wait_loop(
             task, turn, tool_id, &chosen, planned, &mut plans, limit, started,
         );
-        if self.mail_enabled()
-            && !task.turn_control.interrupted()
-            && !task.agents_stop.load(Ordering::SeqCst)
-        {
-            match self.take_back_mail_place(task, lent.clone(), started + limit) {
-                Err(crate::harness::HarnessError::Stopped(_))
-                    if task.turn_control.stopped().is_none() =>
-                {
-                    self.take_back_place(task, lent)
-                }
-                result => result?,
-            }
-        } else {
-            self.take_back_place(task, lent);
-        }
+        self.take_back_place(task, lent);
         let (statuses, mut reply) = waited?;
-        let (sources, read) = self.read_worker_ends(task, &statuses)?;
-        reply.sources.extend(sources);
-        reply.read.extend(read);
         let mut text: Vec<String> = statuses.iter().map(WorkerStatus::line).collect();
         text.extend(plans.iter().map(crate::harness::PlanView::lines));
         if self.plan_is_paused(&task.id)? {
@@ -302,23 +277,6 @@ impl Harness {
         }
         reply.text = text.join("\n");
         Ok(reply)
-    }
-
-    fn read_worker_ends(
-        &self,
-        task: &Task,
-        statuses: &[WorkerStatus],
-    ) -> Result<(Vec<TaintSource>, Vec<String>), Refusal> {
-        let mut sources = Vec::new();
-        let mut ids = Vec::new();
-        for status in statuses {
-            if !status.working() && !matches!(status.step, WorkerStep::WaitingForUser { .. }) {
-                let (taint, read) = self.read_finished_mail(&task.id, &status.task, status.turn)?;
-                sources.extend(taint);
-                ids.extend(read);
-            }
-        }
-        Ok((sources, ids))
     }
 
     /// Looks at the workers until none works, the time is up or the user interrupts.
@@ -357,10 +315,6 @@ impl Harness {
                     WorkerReply::from((format!("The turn was stopped ({reason})."), Vec::new())),
                 );
             }
-            let questions = self.question_lines(&task.id)?;
-            if !questions.text.is_empty() {
-                break (statuses, questions);
-            }
             if !statuses.iter().any(WorkerStatus::working) {
                 // A task of the plan may have become ready since it was last looked at.
                 if planned {
@@ -388,51 +342,14 @@ impl Harness {
     }
 }
 
-/// A worker whose last turn its provider refused for a used-up quota, the quota relay on
-/// and the relay not blocked: it is not failed, it goes on on a relay or once the quota
-/// reopens (the host's `fallback::relay`). Read from its journal alone, so no plan marks
-/// it failed in the moment before the relay decides.
-pub(in crate::harness) fn awaiting_relay(events: &[Event], relay_on: bool) -> bool {
-    if !relay_on {
-        return false;
-    }
-    // The first end of the last turn started: a late second end of the same turn (an old
-    // attempt's) never replaces the refusal.
-    let Some(start) = events.iter().rposition(|e| e.kind == "turn.started") else {
-        return false;
-    };
-    let Some(last) = events[start + 1..].iter().find(|e| {
-        matches!(e.kind.as_str(), "turn.finished" | "turn.failed") && e.turn == events[start].turn
-    }) else {
-        return false;
-    };
-    // A turn ended by a stop or an interruption is never relayed (the host's
-    // `fallback::relay::refused_turn`), whatever refusal an earlier attempt left on it:
-    // it is failed, not awaiting.
-    last.kind == "turn.failed"
-        && last.payload["reason"] != "interrupted"
-        && last.payload["refusal"]["kind"] == "quota"
-        && !events.iter().any(|e| {
-            e.kind.ends_with(".quota_fallback")
-                && e.payload["decision"] == "blocked"
-                && e.payload["cause"]["failedSeq"] == last.seq
-        })
-}
-
 impl crate::harness::Harness {
-    /// `state` as a plan and a coordinator read it: a worker awaiting its quota relay works.
+    /// RETIRED(wp6): the quota relay is gone, so a worker's state is its session's.
+    /// Kept only for callers outside this package until the sweep removes them.
     pub(in crate::harness) fn worker_state_now(
         &self,
-        events: &[Event],
+        _events: &[Event],
         state: super::WorkerState,
     ) -> super::WorkerState {
-        if awaiting_relay(
-            events,
-            self.config.flags.on(crate::flags::Flag::QuotaFallback),
-        ) {
-            super::WorkerState::Working
-        } else {
-            state
-        }
+        state
     }
 }

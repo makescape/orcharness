@@ -101,29 +101,9 @@ impl Launch {
             (Some(notes), Some(recap)) => Some(format!("{notes}\n\n{recap}")),
             (notes, recap) => recap.or_else(|| notes.clone()),
         };
-        if task.is_cross_project_worker()
-            && (self.engine.is_native()
-                || !termorcharness_core::engine::engine_sandboxed(&self.flags))
-        {
-            return Err("Une mission interprojet exige un moteur isolé.".into());
-        }
         // Each engine with the rules it reads natively (its user file, its project file).
         let rules_for = termorcharness_core::harness::RulesFor::of(self.engine.id());
-        let mut context = task.project_context(rules_for);
-        if self.workers
-            && self.flags.on(termorcharness_core::flags::Flag::Schedules)
-            && self
-                .flags
-                .on(termorcharness_core::flags::Flag::ScheduleProposals)
-        {
-            if let Some(drafts) = task.schedule_draft_context() {
-                let text = context.get_or_insert_with(String::new);
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                text.push_str(&drafts);
-            }
-        }
+        let context = task.project_context(rules_for);
         let mut engine = engines::connect_with_ask(
             self.engine,
             &identity,
@@ -184,45 +164,13 @@ impl LiveEngine {
         recap: Option<String>,
         ahead: bool,
     ) -> Result<Self, String> {
-        let mut engine = launch.connect(harness, task, recap, ahead)?;
-        let model = if harness.mail_enabled()
-            || harness.wake_enabled()
-            || harness.plan_auto_advance_enabled()
-        {
-            let events = harness
-                .journal()
-                .task_events(&task.id)
-                .map_err(|e| e.to_string())?;
-            events
-                .iter()
-                .rev()
-                .find(|e| {
-                    e.kind == "task.model_selected" && e.payload["engine"] == launch.engine.id()
-                })
-                .map(|e| {
-                    (|| -> Result<ModelChoice, serde_json::Error> {
-                        Ok(ModelChoice {
-                            model: serde_json::from_value(e.payload["model"].clone())?,
-                            effort: serde_json::from_value(e.payload["effort"].clone())?,
-                            fast: serde_json::from_value(e.payload["fast"].clone())?,
-                        })
-                    })()
-                    .map_err(|e| format!("modèle journalisé illisible : {e}"))
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        if let Some(choice) = &model {
-            engine.set_model(choice).map_err(|e| e.to_string())?;
-            task.set_model(choice);
-        }
+        let engine = launch.connect(harness, task, recap, ahead)?;
         Ok(Self {
             launch,
             engine: Some(engine),
             ended: None,
             budget: RestartBudget::default(),
-            model,
+            model: None,
         })
     }
 
@@ -257,22 +205,11 @@ impl LiveEngine {
 
     /// For this turn and the next ones, and for an engine started again.
     pub fn set_model(&mut self, choice: &ModelChoice) -> Result<(), String> {
-        if !self
-            .launch
-            .flags
-            .on(termorcharness_core::flags::Flag::OrchestrationMail)
-            && !self
-                .launch
-                .flags
-                .on(termorcharness_core::flags::Flag::OrchestrationWake)
-        {
-            // Keep the legacy failure behavior with both messaging flags off.
-            self.model = Some(choice.clone());
-        }
+        // Kept even when the running engine refuses it: an engine started again takes it.
+        self.model = Some(choice.clone());
         if let Some(engine) = self.engine.as_mut() {
             engine.set_model(choice).map_err(|e| e.to_string())?;
         }
-        self.model = Some(choice.clone());
         Ok(())
     }
 

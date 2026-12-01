@@ -13,11 +13,6 @@ pub(crate) struct Queue {
 impl Queue {
     /// Admit the resume request before any recovered turn can run. A crash during
     /// those turns must not lose the new instruction or its attachment bytes.
-    pub fn reopen(&self, task: &str, first: Turn) -> Result<Vec<(Turn, String)>, String> {
-        self.accept(task, &first)?;
-        self.recover(task)
-    }
-
     pub fn reopen_keyed(
         &self,
         task: &str,
@@ -25,12 +20,8 @@ impl Queue {
         identity: &RequestIdentity,
         response: &Value,
     ) -> Result<Vec<(Turn, String)>, String> {
-        self.accept_keyed(task, &first, Some(identity), Some(response))?;
+        self.accept_keyed(task, &first, identity, Some(response))?;
         self.recover(task)
-    }
-
-    pub fn accept(&self, task: &str, turn: &Turn) -> Result<String, String> {
-        self.accept_keyed(task, turn, None, None).map(|(id, _)| id)
     }
 
     /// Look up a caller's request without re-enqueueing its turn.
@@ -72,14 +63,10 @@ impl Queue {
         &self,
         task: &str,
         turn: &Turn,
-        identity: Option<&RequestIdentity>,
+        identity: &RequestIdentity,
         response: Option<&Value>,
     ) -> Result<(String, bool), String> {
-        if let Some(existing) = identity
-            .map(|key| self.lookup(task, key))
-            .transpose()?
-            .flatten()
-        {
+        if let Some(existing) = self.lookup(task, identity)? {
             return Ok((existing, false));
         }
         let mut random = [0u8; 16];
@@ -102,41 +89,35 @@ impl Queue {
         if let Some(response) = response {
             request["idempotentResponse"] = response.clone();
         }
-        if let Some(identity) = identity {
-            let admitted = self.harness.queue_user_turn_idempotent(
-                task,
-                &identity.key_digest,
-                &identity.request_digest,
-                request,
+        let admitted = self.harness.queue_user_turn_idempotent(
+            task,
+            &identity.key_digest,
+            &identity.request_digest,
+            request,
+        );
+        // Only a duplicate or a confirmed conflict proves that this new
+        // attachment directory was not admitted. Other failures can be
+        // ambiguous after a commit and must leave the bytes in place.
+        let discarded = matches!(&admitted, Ok((_, false)))
+            || matches!(
+                &admitted,
+                Err(termorcharness_core::HarnessError::Journal(
+                    termorcharness_store::journal::JournalError::IdempotencyConflict
+                ))
             );
-            // Only a duplicate or a confirmed conflict proves that this new
-            // attachment directory was not admitted. Other failures can be
-            // ambiguous after a commit and must leave the bytes in place.
-            let discarded = matches!(&admitted, Ok((_, false)))
-                || matches!(
-                    &admitted,
-                    Err(termorcharness_core::HarnessError::Journal(
-                        termorcharness_store::journal::JournalError::IdempotencyConflict
-                    ))
+        if discarded && !turn.attachments.is_empty() {
+            let discarded = root.join("queued-turns").join(&id);
+            if let Err(error) = std::fs::remove_dir_all(&discarded) {
+                eprintln!(
+                    "[termorcharness] pièces jointes d’une admission répétée non retirées : {error}"
                 );
-            if discarded && !turn.attachments.is_empty() {
-                let discarded = root.join("queued-turns").join(&id);
-                if let Err(error) = std::fs::remove_dir_all(&discarded) {
-                    eprintln!(
-                        "[termorcharness] pièces jointes d’une admission répétée non retirées : {error}"
-                    );
-                }
             }
-            let (event, created) = admitted.map_err(|error| error.to_string())?;
-            let admitted = event.payload["admissionId"]
-                .as_str()
-                .ok_or("admission sans identifiant")?;
-            return Ok((admitted.into(), created));
         }
-        self.harness
-            .queue_user_turn(task, request)
-            .map_err(|error| error.to_string())?;
-        Ok((id, true))
+        let (event, created) = admitted.map_err(|error| error.to_string())?;
+        let admitted = event.payload["admissionId"]
+            .as_str()
+            .ok_or("admission sans identifiant")?;
+        Ok((admitted.into(), created))
     }
 
     pub fn recover(&self, task: &str) -> Result<Vec<(Turn, String)>, String> {

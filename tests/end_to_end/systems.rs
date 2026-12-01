@@ -66,7 +66,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     let Some(at) = setup_with(|config| {
         config.flags = termorcharness::flags::Flags::load(
             &config.data_dir,
-            Some("orchestration.systems,orchestration.mail"),
+            Some("orchestration.systems"),
             &[],
         )
         .unwrap();
@@ -283,7 +283,7 @@ fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() 
     let Some(at) = setup_with(|config| {
         config.flags = termorcharness::flags::Flags::load(
             &config.data_dir,
-            Some("orchestration.systems,orchestration.mail"),
+            Some("orchestration.systems"),
             &[],
         )
         .unwrap();
