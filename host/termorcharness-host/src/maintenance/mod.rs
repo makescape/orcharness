@@ -177,6 +177,7 @@ impl HarnessHost {
         program: Option<&Path>,
         installed: Option<&str>,
     ) -> Result<UpdateView, String> {
+        self.admit(engine)?;
         self.read_engine_update(engine, program, installed, latest::LATEST_TIMEOUT)
     }
 
@@ -238,6 +239,7 @@ impl HarnessHost {
         engine: EngineChoice,
         confirmed: bool,
     ) -> Result<crate::programs::EngineMaintenance, String> {
+        self.admit(engine)?;
         let engine = engine.runtime();
         let program = self.update_target(engine)?;
         self.start_update_at(engine, &program, confirmed, UPDATE_TIMEOUT)?;
@@ -284,6 +286,7 @@ impl HarnessHost {
         program: &Path,
         confirmed: bool,
     ) -> Result<UpdateOutcome, String> {
+        self.admit(engine)?;
         Ok(self
             .prepare_update(engine, program, confirmed)?
             .run(UPDATE_TIMEOUT))
@@ -468,7 +471,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
     }
     let call: Call =
         serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))?;
-    let engine = host.engine(&call.engine)?;
+    let engine = host.admitted(&call.engine)?;
     match method {
         "harness_engine_update" => {
             serde_json::to_value(host.start_engine_update(engine, call.confirmed)?)

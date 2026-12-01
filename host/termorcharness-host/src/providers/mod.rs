@@ -244,6 +244,15 @@ fn views(data_dir: &Path, flags: &Flags, book: &Book, engine_sandbox: bool) -> V
             continue;
         };
         let instance = store::decode(value);
+        // An engine behind a gate this host keeps closed (agy): kept in the file, not listed.
+        let closed = |driver: &str| {
+            crate::engines::GATED
+                .iter()
+                .any(|entry| entry.id == driver && !entry.is_open(flags))
+        };
+        if instance.as_ref().is_ok_and(|i| closed(&i.driver)) {
+            continue;
+        }
         let driver = instance
             .as_ref()
             .map_or_else(|_| String::new(), |i| i.driver.clone());

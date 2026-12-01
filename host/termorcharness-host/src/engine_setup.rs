@@ -24,6 +24,7 @@ impl HarnessHost {
         engine: EngineChoice,
         on_progress: impl Fn(u64, Option<u64>),
     ) -> Result<(), String> {
+        self.admit(engine)?;
         let engine = engine.runtime();
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -62,12 +63,14 @@ impl HarnessHost {
 
     /// Writes the login script of an ACP agent and opens it in a terminal.
     pub fn engine_login_terminal(&self, engine: EngineChoice) -> Result<TerminalLogin, String> {
+        self.admit(engine)?;
         self.engine_login_terminal_with(engine, termorcharness_platform::terminal::open_script)
     }
 
     /// Writes the login script of an ACP agent without opening anything: on an SSH machine,
     /// whose terminal is the PC's, the window runs `script` through `ssh -t`.
     pub fn engine_login_script(&self, engine: EngineChoice) -> Result<TerminalLogin, String> {
+        self.admit(engine)?;
         self.engine_login_terminal_with(engine, |_| Ok(None))
     }
 
@@ -107,6 +110,7 @@ impl HarnessHost {
         provider: &str,
         credential: &str,
     ) -> Result<(), String> {
+        self.admit(engine)?;
         let ready = self.ready_ref()?;
         let agent = engine.agent_setup()?;
         AcpConfig::new(agent, &ready.data_dir).sign_out(provider, credential)

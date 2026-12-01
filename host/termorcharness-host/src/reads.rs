@@ -176,6 +176,9 @@ impl HarnessHost {
         folder: &Path,
         engine: Option<EngineChoice>,
     ) -> Result<FolderCatalog, String> {
+        if let Some(engine) = engine {
+            self.admit(engine)?;
+        }
         let ready = self.ready_ref()?;
         let source = Listing(engine);
         // As a session: a sub-agent's kernel is read-only, which a host left without
@@ -233,6 +236,7 @@ impl HarnessHost {
         engine: EngineChoice,
         account: &crate::engines::AccountId,
     ) -> Result<Vec<ModelInfo>, String> {
+        self.admit(engine)?;
         let identity = engines::EngineIdentity::account(account.clone());
         engines::models(engine, &identity, &self.ready_ref()?.data_dir)
     }
@@ -249,7 +253,15 @@ impl HarnessHost {
             .journal()
             .kinds_since(since_ms, &activity::kinds())
             .map_err(|e| e.to_string())?;
-        Ok(activity::summarize(&events, utc_offset_minutes))
+        // An engine behind a gate this host keeps closed (agy): no row, even for old turns.
+        let flags = &self.ready_ref()?.flags;
+        let mut rows = activity::summarize(&events, utc_offset_minutes);
+        rows.retain(|row| {
+            crate::engines::GATED
+                .iter()
+                .all(|entry| entry.provider != row.provider || entry.is_open(flags))
+        });
+        Ok(rows)
     }
 
     /// Tokens and cost of `[since_ms, until_ms)` per quarter hour, provider and model,

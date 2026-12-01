@@ -558,66 +558,54 @@ pub fn descriptors() -> &'static [Entry] {
     &ENGINES
 }
 
-/// The refusal of a name that is no engine of `registry`, with the ones it has.
-fn unknown<'a>(name: &str, registry: impl Iterator<Item = &'a Entry>) -> String {
-    let ids: Vec<&str> = registry.map(|entry| entry.id).collect();
-    format!(
-        "moteur {name} non branché au harness ({})",
-        ids.join(" ou ")
-    )
-}
-
-/// The flags of the machine as it says them now (`flags.json`, `TERMORCHARNESS_FLAGS`); a
-/// file that does not read keeps every gate closed.
-fn flags_now(data_dir: &Path) -> Flags {
-    let env = std::env::var(FLAGS_ENV).ok();
-    Flags::load(data_dir, env.as_deref(), &[]).unwrap_or_default()
-}
-
 /// An engine of the registry.
 #[derive(Clone, Copy)]
 pub struct EngineChoice(&'static Entry);
 
-impl EngineChoice {
-    /// An engine of [`ENGINES`]. An entry behind a gate is refused, saying how to open it:
-    /// only a host whose flags opened it resolves it ([`Self::parse_open`]).
-    pub fn parse(name: &str) -> Result<Self, String> {
-        if let Some(entry) = GATED.iter().find(|entry| entry.id == name) {
-            let flag = entry.gate.map_or("", Flag::name);
-            return Err(format!(
-                "moteur {name} en attente : {} n’a encore été essayé sur aucun compte, il reste \
-                 coupé sur cette machine. Pour l’essayer, mets {flag} à true dans flags.json \
-                 (dossier de données, ou termorcharness flags set {flag} on) ou {flag}=on dans \
+impl crate::HarnessHost {
+    /// The one check of a gate: refuses an engine whose gate stays closed under the flags
+    /// this host read when it opened, wherever the choice came from (another host, an
+    /// embedded client's [`EngineChoice::parse`]). Every host method and RPC handler that
+    /// receives or resolves an engine calls it first, before it probes, spawns, journals or
+    /// lists anything. Said in French with how to open it: the window cannot.
+    pub(crate) fn admit(&self, engine: EngineChoice) -> Result<(), String> {
+        let flags = &self.ready_ref()?.flags;
+        match engine.0.gate {
+            Some(flag) if !flags.on(flag) => Err(format!(
+                "moteur {} en attente : {} n’a encore été essayé sur aucun compte, il reste \
+                 coupé sur cette machine. Pour l’essayer, mets {name} à true dans flags.json \
+                 (dossier de données, ou termorcharness flags set {name} on) ou {name}=on dans \
                  {FLAGS_ENV}, puis relance termorcharness",
-                entry.name
-            ));
+                engine.0.id,
+                engine.0.name,
+                name = flag.name(),
+            )),
+            _ => Ok(()),
         }
+    }
+}
+
+impl EngineChoice {
+    /// Any engine compiled in, a gated one too: whether a host runs it is
+    /// [`crate::HarnessHost::admit`]'s answer. An unknown name is told the engines of
+    /// [`ENGINES`], never one behind a gate.
+    pub fn parse(name: &str) -> Result<Self, String> {
         ENGINES
             .iter()
+            .chain(GATED.iter())
             .find(|entry| entry.id == name)
             .map(Self)
-            .ok_or_else(|| unknown(name, ENGINES.iter()))
-    }
-
-    /// [`Self::parse`] in the registry `flags` open ([`registry`]): a gated entry
-    /// resolves while its flag is on, and an unknown name is told the engines it has.
-    pub(crate) fn parse_open(name: &str, flags: &Flags) -> Result<Self, String> {
-        match GATED.iter().find(|entry| entry.id == name) {
-            Some(entry) if entry.is_open(flags) => Ok(Self(entry)),
-            Some(_) => Self::parse(name),
-            None => Self::parse(name).map_err(|_| unknown(name, registry(flags))),
-        }
+            .ok_or_else(|| {
+                format!(
+                    "moteur {name} non branché au harness ({})",
+                    ENGINE_IDS.join(" ou ")
+                )
+            })
     }
 
     /// Every engine of the registry `flags` open, in its order.
     pub(crate) fn open(flags: &Flags) -> impl Iterator<Item = Self> + '_ {
         registry(flags).map(Self)
-    }
-
-    /// Every engine compiled in, gated ones too: for the checks over the whole registry.
-    #[cfg(test)]
-    pub(crate) fn every() -> impl Iterator<Item = Self> {
-        ENGINES.iter().chain(GATED.iter()).map(Self)
     }
 
     pub fn id(self) -> &'static str {
@@ -724,33 +712,26 @@ impl EngineChoice {
     pub fn of_provider(provider: &str) -> Option<Self> {
         ENGINES
             .iter()
+            .chain(GATED.iter())
             .find(|entry| entry.provider == provider)
             .map(Self)
     }
 
     /// [`Self::parse`], plus the declarative driver while `providers.declarative` is on
-    /// on this machine, and a gated entry while its flag is on (both read now): off, the
-    /// name is refused exactly as before it existed.
+    /// on this machine (read now): off, the name is refused exactly as before it existed.
     pub(crate) fn parse_on(name: &str, data_dir: &Path) -> Result<Self, String> {
         if name == DECLARATIVE.id && crate::providers::declarative::flag_on(data_dir).is_ok() {
             return Ok(Self(&DECLARATIVE));
         }
-        match GATED.iter().any(|entry| entry.id == name) {
-            true => Self::parse_open(name, &flags_now(data_dir)),
-            false => Self::parse(name),
-        }
+        Self::parse(name)
     }
 
-    /// [`Self::of_provider`], plus the declarative driver and a gated entry while their
-    /// flag is on (read now).
+    /// [`Self::of_provider`], plus the declarative driver while its flag is on.
     pub(crate) fn of_provider_on(provider: &str, data_dir: &Path) -> Option<Self> {
         if provider == DECLARATIVE.provider
             && crate::providers::declarative::flag_on(data_dir).is_ok()
         {
             return Some(Self(&DECLARATIVE));
-        }
-        if let Some(entry) = GATED.iter().find(|entry| entry.provider == provider) {
-            return entry.is_open(&flags_now(data_dir)).then_some(Self(entry));
         }
         Self::of_provider(provider)
     }
@@ -798,7 +779,7 @@ impl EngineChoice {
 
     /// Every engine of the registry, in its order.
     pub fn all() -> impl Iterator<Item = Self> {
-        ENGINES.iter().map(Self)
+        ENGINES.iter().chain(GATED.iter()).map(Self)
     }
 
     /// How it keeps its accounts; refused for an engine that runs on a single one.
@@ -1313,19 +1294,9 @@ mod tests {
             "moteur api non branché au harness (codex ou claude ou openrouter ou opencode)"
         );
         assert!(EngineChoice::parse("").is_err());
-        // Behind its gate: refused saying how to open it on the machine, which the window
-        // cannot (`harness_flag_set` refuses `engines.agy`).
-        let standby = EngineChoice::parse("agy").unwrap_err();
-        for said in [
-            "en attente",
-            "engines.agy",
-            "flags.json",
-            FLAGS_ENV,
-            "relance",
-        ] {
-            assert!(standby.contains(said), "{said}: {standby}");
-        }
-        assert!(!standby.contains("Réglages"), "{standby}");
+        // Behind its gate, it still parses (validate-engine, local validations): whether a
+        // host runs it is `HarnessHost::admit`'s answer (`tests/agy_standby.rs`).
+        assert_eq!(EngineChoice::parse("agy").unwrap().id(), "agy");
     }
 
     #[test]

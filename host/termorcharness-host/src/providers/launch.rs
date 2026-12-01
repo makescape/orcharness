@@ -214,6 +214,7 @@ impl HarnessHost {
         instance: Option<&InstanceId>,
         account: &AccountId,
     ) -> Result<Bound, String> {
+        self.admit(engine)?;
         let data_dir = self.ready_ref()?.data_dir.clone();
         let id = instance
             .cloned()
@@ -230,6 +231,7 @@ impl HarnessHost {
         engine: EngineChoice,
         instance: &InstanceId,
     ) -> Result<Vec<termorcharness_core::engine::ModelInfo>, String> {
+        self.admit(engine)?;
         let data_dir = self.ready_ref()?.data_dir.clone();
         let bound = self.bind_instance(engine, Some(instance), &AccountId::default())?;
         let (identity, _resolved) = bound.identity(&data_dir)?;
@@ -258,6 +260,7 @@ impl HarnessHost {
                 EngineChoice::of_provider_on(provider, &ready.data_dir)
             })
             .ok_or_else(|| format!("fournisseur inconnu : {provider}"))?;
+        self.admit(engine)?;
         let data_dir = self.ready_ref()?.data_dir.clone();
         let entry = {
             let (_held, book) = self.book()?;

@@ -105,6 +105,7 @@ impl HarnessHost {
         termorcharness_sandbox::require().map_err(|e| e.to_string())?;
         // An ACP agent is its own provider: its program and its providers' connections.
         if let Some(engine) = EngineChoice::of_provider(provider) {
+            self.admit(engine)?;
             if engine.is_native() {
                 return crate::opencode_native::account(&ready.data_dir);
             }
@@ -339,6 +340,7 @@ impl HarnessHost {
         &self,
         engine: EngineChoice,
     ) -> Result<Vec<crate::providers::ListedAccount>, String> {
+        self.admit(engine)?;
         let book = engine.accounts()?;
         let ready = self.ready_ref()?;
         let signing_in =
@@ -360,6 +362,7 @@ impl HarnessHost {
         engine: EngineChoice,
         name: &str,
     ) -> Result<EngineAccount, String> {
+        self.admit(engine)?;
         engine.accounts()?.create(&self.ready_ref()?.data_dir, name)
     }
 
@@ -369,6 +372,7 @@ impl HarnessHost {
         account: &AccountId,
         name: &str,
     ) -> Result<EngineAccount, String> {
+        self.admit(engine)?;
         engine
             .accounts()?
             .rename(&self.ready_ref()?.data_dir, account, name)
@@ -385,6 +389,7 @@ impl HarnessHost {
         engine: EngineChoice,
         account: &AccountId,
     ) -> Result<(), String> {
+        self.admit(engine)?;
         let book = engine.accounts()?;
         refuse_borrowed(account)?;
         self.remove_engine_account_with(engine, account, SIGN_IN_STOP, |data_dir| {

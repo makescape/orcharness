@@ -777,7 +777,7 @@ fn engine_accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Va
         engine: String,
     }
     let Engine { engine } = args(params.clone())?;
-    let engine = host.engine(&engine)?;
+    let engine = host.admitted(&engine)?;
     match method {
         "harness_engine_accounts" => json(host.engine_accounts(engine)?),
         "harness_engine_account_add" => {
@@ -819,7 +819,7 @@ fn engine_setup(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         engine: String,
     }
     let Engine { engine } = args(params.clone())?;
-    let engine = host.engine(&engine)?;
+    let engine = host.admitted(&engine)?;
     match method {
         // The program this machine runs for the engine, its compatibility and termorcharness's
         // copy (DEV-ESC-82): read here, on the machine of the session.

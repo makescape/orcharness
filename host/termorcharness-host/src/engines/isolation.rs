@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn only_the_native_drivers_act_outside_the_kernel() {
-        for engine in EngineChoice::every() {
+        for engine in EngineChoice::all() {
             let id = engine.id();
             let expected = if ["opencode", "agy"].contains(&id) {
                 Isolation::Native

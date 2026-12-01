@@ -117,7 +117,7 @@ mod tests {
     /// installs and updates by its own official installer, which termorcharness does not drive.
     #[test]
     fn every_engine_of_the_registry_is_described() {
-        for engine in crate::engines::EngineChoice::every() {
+        for engine in crate::engines::EngineChoice::all() {
             let (id, runtime) = (engine.id(), engine.runtime());
             if runtime.is_api() {
                 continue;

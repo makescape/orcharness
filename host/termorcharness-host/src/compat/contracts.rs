@@ -32,7 +32,7 @@ mod tests {
 
     #[test]
     fn each_registered_cli_declares_its_suite_and_all_its_adapter_modules() {
-        for driver in EngineChoice::every() {
+        for driver in EngineChoice::all() {
             let entry = descriptors()
                 .iter()
                 .chain(crate::engines::GATED.iter())

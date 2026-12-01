@@ -151,7 +151,7 @@ impl HarnessHost {
     /// afterwards by `harness_login` with its `legacyAccount`. With an API key: its own
     /// home and its key in the vault, ready at once.
     pub fn add_provider_instance(&self, add: InstanceAdd) -> Result<InstanceView, String> {
-        let engine = self.engine(&add.driver)?;
+        let engine = self.admitted(&add.driver)?;
         let name = label(&add.label)?;
         if !engine.instances().auth.contains(&add.auth) {
             return Err(format!(
@@ -323,6 +323,7 @@ impl HarnessHost {
         let (engine, entry) = {
             let (_held, book) = self.book()?;
             let engine = driver_of(&data_dir, &self.ready_ref()?.flags, &book, &id)?;
+            self.admit(engine)?;
             (engine, entry_of(&book, engine, &id)?)
         };
         let implicit = implicit(engine).iter().any(|(i, _)| *i == id);
@@ -374,6 +375,7 @@ impl HarnessHost {
         let (engine, entry) = {
             let (_held, book) = self.book()?;
             let engine = driver_of(&data_dir, &self.ready_ref()?.flags, &book, &id)?;
+            self.admit(engine)?;
             (engine, entry_of(&book, engine, &id)?)
         };
         if implicit(engine).iter().any(|(i, _)| *i == id) {

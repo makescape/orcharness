@@ -196,6 +196,7 @@ impl HarnessHost {
         engine: EngineChoice,
         limit: Option<usize>,
     ) -> Result<PlacesView, String> {
+        self.admit(engine)?;
         self.apply_engine_limit(engine.id(), limit)
     }
 
@@ -242,7 +243,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
                 limit: Option<usize>,
             }
             let call: Call = serde_json::from_value(params).map_err(|e| e.to_string())?;
-            host.set_engine_limit(host.engine(&call.engine)?, call.limit)?
+            host.set_engine_limit(host.admitted(&call.engine)?, call.limit)?
         }
         other => return Err(format!("méthode inconnue : {other}")),
     };

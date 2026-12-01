@@ -424,6 +424,7 @@ impl HarnessHost {
         turn: Turn,
         workers: bool,
     ) -> Result<TaskView, String> {
+        self.admit(engine)?;
         self.start_with_system(
             task_id,
             repo,
@@ -454,6 +455,7 @@ impl HarnessHost {
         system: Option<&str>,
         system_digest: Option<&str>,
     ) -> Result<TaskView, String> {
+        self.admit(engine)?;
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let wanted = New {
@@ -618,6 +620,7 @@ impl HarnessHost {
         runtime: Option<termorcharness_core::harness::RuntimeOptions>,
         model: Option<termorcharness_core::engine::ModelChoice>,
     ) -> Result<TaskView, String> {
+        self.admit(engine)?;
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let wanted = New {
@@ -730,6 +733,7 @@ impl HarnessHost {
         turn: Turn,
         workers: bool,
     ) -> Result<TaskView, String> {
+        self.admit(engine)?;
         self.resume_keyed(task_id, engine, account, instance, turn, workers, None)
     }
 
@@ -744,6 +748,7 @@ impl HarnessHost {
         workers: bool,
         identity: Option<&crate::attachments::RequestIdentity>,
     ) -> Result<TaskView, String> {
+        self.admit(engine)?;
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let mut sessions = self.sessions()?;

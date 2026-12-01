@@ -100,6 +100,7 @@ impl HarnessHost {
     /// The program of `engine` on this machine, after reading the manifest online if an
     /// address is set and an hour went by (4 s at most).
     pub fn engine_maintenance(&self, engine: EngineChoice) -> Result<EngineMaintenance, String> {
+        self.admit(engine)?;
         let engine = engine.runtime();
         let ready = self.ready_ref()?;
         let manifest = compat::refresh(&ready.data_dir);
@@ -128,6 +129,7 @@ impl HarnessHost {
         engine: EngineChoice,
         reload_path: bool,
     ) -> Result<EngineMaintenance, String> {
+        self.admit(engine)?;
         let ready = self.ready_ref()?;
         let data_dir = &ready.data_dir;
         if reload_path {
@@ -205,6 +207,7 @@ impl HarnessHost {
     /// during an installation, while a session of this engine is open or any session
     /// works (its sub-agents may start any engine), and during a sign-in to its provider.
     pub fn remove_engine_runtime(&self, engine: EngineChoice) -> Result<EngineMaintenance, String> {
+        self.admit(engine)?;
         self.remove_runtime(engine)?;
         self.engine_maintenance(engine)
     }

@@ -101,13 +101,8 @@ pub(super) mod tests {
     use super::*;
     use crate::engines::Isolation;
 
-    /// agy with its flag on, whatever this machine's `flags.json` and `TERMORCHARNESS_FLAGS`.
     pub(crate) fn agy() -> EngineChoice {
-        let dir = tempfile::tempdir().unwrap();
-        let flags =
-            termorcharness_core::flags::Flags::load(dir.path(), Some("engines.agy=on"), &[])
-                .unwrap();
-        EngineChoice::parse_open("agy", &flags).unwrap()
+        EngineChoice::parse("agy").unwrap()
     }
 
     #[test]

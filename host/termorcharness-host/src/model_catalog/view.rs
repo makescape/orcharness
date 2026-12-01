@@ -11,6 +11,7 @@ impl HarnessHost {
         engine: EngineChoice,
         provider: &str,
     ) -> Result<ModelCatalogView, String> {
+        self.admit(engine)?;
         if !engine.instances().endpoints.iter().any(|api| {
             serde_json::to_value(api.endpoint)
                 .ok()
