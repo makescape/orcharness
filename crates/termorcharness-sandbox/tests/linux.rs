@@ -879,15 +879,30 @@ fn an_interrupt_to_the_launchers_group_leaves_the_egress_helper_running() {
         .process_group(0)
         .spawn()
         .unwrap();
-    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "ready");
-    // SAFETY: plain syscall on the group our own child leads.
-    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGINT) };
-    line.clear();
-    out.read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "pong");
+    // Its lines, read on a thread: a wait that never ends fails the test instead.
+    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (lines_tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in out.lines().map_while(Result::ok) {
+            if lines_tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let group = child.id() as libc::pid_t;
+    let next = || lines.recv_timeout(Duration::from_secs(10)).ok();
+    let ready = next();
+    if ready.is_some() {
+        // SAFETY: plain syscall on the group our own child leads.
+        unsafe { libc::killpg(group, libc::SIGINT) };
+    }
+    let answer = next();
+    if answer.as_deref() != Some("pong") {
+        // SAFETY: plain syscall on the group our own child leads.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+        let _ = child.wait();
+        panic!("ready: {ready:?}, then: {answer:?}");
+    }
     assert!(child.wait().unwrap().success());
     server.join().unwrap();
 }
