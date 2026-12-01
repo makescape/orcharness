@@ -55,7 +55,43 @@ pub enum ToKernel {
         number: u64,
         keep: bool,
     },
+    /// Between cells: pickle the namespace into `path` (a file of the kernel's own
+    /// scratch directory), at most `limit` bytes of values. Answered by [`FromKernel::Saved`].
+    Snapshot {
+        id: u64,
+        path: String,
+        limit: u64,
+    },
+    /// Right after `ready`: load the snapshot the harness copied to `path`, only if its
+    /// bytes hash to `sha256`. Answered by [`FromKernel::Restored`].
+    Restore {
+        id: u64,
+        path: String,
+        sha256: String,
+        limit: u64,
+    },
     Shutdown,
+}
+
+/// A name the snapshot left out or could not load. A closed reason only: the
+/// harness composes the sentence itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateSkip {
+    pub name: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// A function or class defined in a cell: pickle saves those by reference only.
+    DefinedInCell,
+    /// `pickle` refused it (an open file, a socket, a lock, a generator…).
+    Unpicklable,
+    /// Over what was left of the snapshot's cap.
+    TooLarge,
+    /// Saved, but loading it failed (a library changed, a device is gone).
+    LoadFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +141,31 @@ pub enum FromKernel {
         /// Any other status than those listed fails the frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kept_output: Option<KeptOutput>,
+    },
+    /// The answer to [`ToKernel::Snapshot`]. `failed`: nothing was written.
+    Saved {
+        id: u64,
+        #[serde(default)]
+        saved: Vec<String>,
+        #[serde(default)]
+        skipped: Vec<StateSkip>,
+        #[serde(default)]
+        bytes: u64,
+        #[serde(default)]
+        sha256: String,
+        #[serde(default)]
+        failed: bool,
+    },
+    /// The answer to [`ToKernel::Restore`]. `refused`: the file did not match its
+    /// hash, or was larger than the limit; nothing was loaded.
+    Restored {
+        id: u64,
+        #[serde(default)]
+        restored: Vec<String>,
+        #[serde(default)]
+        failed: Vec<StateSkip>,
+        #[serde(default)]
+        refused: bool,
     },
 }
 

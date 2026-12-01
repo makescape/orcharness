@@ -13,12 +13,15 @@ import _thread
 import ast
 import base64
 import codecs
+import hashlib
+import importlib
 import importlib.machinery
 import io
 import json
 import json as _json_module
 import math
 import os
+import pickle
 import queue
 import signal
 import struct
@@ -27,6 +30,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 import unicodedata
 
 PROTOCOL = 1
@@ -1508,6 +1512,149 @@ def _run(message, namespace):
     return result
 
 
+# The namespace kept across a restart of the harness (`src/state.rs`). The kernel pickles
+# and loads; the harness keeps the file out of every sandbox, checks its hash and composes
+# every sentence. Names the kernel itself provides are never saved.
+STATE_KEEP_OUT = frozenset(("termorcharness", "HostError"))
+# Names listed in an answer; what a frame carries stays far under MAX_FRAME.
+STATE_NAMES = 500
+_NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+
+
+class _TooLarge(Exception):
+    pass
+
+
+class _CappedBuffer:
+    """What `pickle.dump` writes, refused past `limit` bytes: a huge value costs
+    at most the cap in memory and time before it is skipped."""
+
+    def __init__(self, limit):
+        self.data = bytearray()
+        self.limit = limit
+
+    def write(self, chunk):
+        if len(self.data) + len(chunk) > self.limit:
+            raise _TooLarge
+        self.data += chunk
+        return len(chunk)
+
+
+class _OuterUnpickler(pickle.Unpickler):
+    """The snapshot's outer layer holds dicts, strings and bytes only: no global."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"global {module}.{name} refused")
+
+
+def _state_name(name):
+    return (isinstance(name, str) and name.isidentifier() and not name.startswith("_")
+            and name not in STATE_KEEP_OUT)
+
+
+def _defined_in_cell(value):
+    # pickle saves a function or a class by reference: one a cell defined is not
+    # found again in the kernel's module. The kernel's own classes are.
+    return (isinstance(value, (types.FunctionType, type))
+            and getattr(value, "__module__", None) == "__main__"
+            and globals().get(getattr(value, "__qualname__", "")) is not value)
+
+
+def _snapshot(message, namespace):
+    limit = int(message["limit"])
+    values, modules, skipped, used = {}, {}, [], 0
+    for name, value in list(namespace.items()):
+        if not _state_name(name):
+            continue
+        if isinstance(value, types.ModuleType):
+            modules[name] = value.__name__
+            continue
+        if _defined_in_cell(value):
+            skipped.append({"name": name, "reason": "defined_in_cell"})
+            continue
+        buffer = _CappedBuffer(limit - used)
+        try:
+            pickle.dump(value, buffer, protocol=pickle.HIGHEST_PROTOCOL)
+        except _TooLarge:
+            skipped.append({"name": name, "reason": "too_large"})
+            continue
+        except Exception:
+            skipped.append({"name": name, "reason": "unpicklable"})
+            continue
+        values[name] = bytes(buffer.data)
+        used += len(buffer.data)
+    payload = pickle.dumps({"modules": modules, "values": values},
+                           protocol=pickle.HIGHEST_PROTOCOL)
+    path = message["path"]
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_FOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as file:
+        file.write(payload)
+    return {"saved": sorted([*values, *modules])[:STATE_NAMES], "skipped": skipped[:STATE_NAMES],
+            "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+
+
+def _restore(message, namespace):
+    limit = int(message["limit"])
+    path = message["path"]
+    # Read once, then hashed and loaded from memory: what is checked is what is loaded.
+    fd = os.open(path, os.O_RDONLY | _NO_FOLLOW)
+    with os.fdopen(fd, "rb") as file:
+        data = file.read(limit + 1)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    if len(data) > limit or hashlib.sha256(data).hexdigest() != message["sha256"]:
+        return {"refused": True}
+    state = _OuterUnpickler(io.BytesIO(data)).load()
+    modules, values = state["modules"], state["values"]
+    if not isinstance(modules, dict) or not isinstance(values, dict):
+        return {"refused": True}
+    restored, failed = [], []
+    for name, module in modules.items():
+        if not _state_name(name) or not isinstance(module, str):
+            continue
+        try:
+            namespace[name] = importlib.import_module(module)
+            restored.append(name)
+        except Exception:
+            failed.append({"name": name, "reason": "load_failed"})
+    for name, blob in values.items():
+        if not _state_name(name) or not isinstance(blob, bytes):
+            continue
+        try:
+            namespace[name] = pickle.loads(blob)
+            restored.append(name)
+        except Exception:
+            failed.append({"name": name, "reason": "load_failed"})
+    return {"restored": sorted(restored)[:STATE_NAMES], "failed": failed[:STATE_NAMES]}
+
+
+def _state_operation(message, namespace):
+    """A snapshot or a restore, between cells; interruptible as a cell is, silent."""
+    snapshot = message["type"] == "snapshot"
+    reply = {"type": "saved" if snapshot else "restored", "id": message["id"]}
+    try:
+        with _state_lock:
+            # `truncated`: what a `__reduce__` prints goes nowhere.
+            _state.update(exec_id=message["id"], interrupt=None, output_bytes=0, truncated=True)
+        try:
+            reply.update((_snapshot if snapshot else _restore)(message, namespace))
+        finally:
+            with _state_lock:
+                _state["interrupt"] = "closed"
+    except BaseException:  # an interrupt included: nothing the harness would keep
+        reply.update({"failed": True} if snapshot else {"refused": True})
+    finally:
+        with _state_lock:
+            _state.update(exec_id=None, interrupt=None, truncated=False)
+    send(reply)
+
+
 # An interrupt is a real SIGINT: `_thread.interrupt_main` only sets a flag, which a cell blocked
 # in `time.sleep` or `subprocess` reads when that call returns, however long it takes. One
 # signal is not enough either: CPython checks for signals before a blocking call releases the
@@ -1631,7 +1778,7 @@ def main():
                 if message is None:
                     break
                 kind = message.get("type")
-                if kind == "exec":
+                if kind in ("exec", "snapshot", "restore"):
                     execs.put(message)
                 elif kind == "interrupt":
                     _request_interrupt(message.get("id"))
@@ -1663,7 +1810,10 @@ def main():
             message = execs.get()
         except KeyboardInterrupt:
             continue
-        _send_result(_run(message, namespace))
+        if message.get("type") == "exec":
+            _send_result(_run(message, namespace))
+        else:
+            _state_operation(message, namespace)
 
 
 if __name__ == "__main__":

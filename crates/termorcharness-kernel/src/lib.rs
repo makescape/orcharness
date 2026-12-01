@@ -7,11 +7,13 @@ mod limits;
 mod python;
 pub mod python_env;
 mod spawn;
+mod state;
 mod supervisor;
 
 pub use limits::{default_memory, Breach, Cap, KernelLimits, LimitsReport};
 pub use python::{find_python, locate_python, python_prefix, Located};
 pub use spawn::is_engine_variable;
+pub use state::{Refusal, Restored, Saved, STATE_LIMIT};
 pub use supervisor::{Interrupter, KernelStart, KernelSupervisor};
 
 use crate::supervisor::MAX_RESTARTS;
@@ -25,7 +27,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use termorcharness_protocol::{FrameError, FromKernel, Stream};
-pub use termorcharness_protocol::{KeptOutput, KeptStatus};
+pub use termorcharness_protocol::{KeptOutput, KeptStatus, SkipReason, StateSkip};
 use termorcharness_sandbox::{SandboxError, SandboxProfile};
 
 /// Roots the kernel may never read; shared with the engine profiles.
@@ -417,6 +419,78 @@ assert not os.path.exists(outside)
 # No cache named, or no folder: nothing happens.
 os.environ.pop('MPLCONFIGDIR')
 _seed_font_cache()
+"#,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/kernel"),
+                &dir.path().to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The kernel's own half of a snapshot: values pickled one by one, skipped with a
+    /// closed reason, loaded back; a file whose bytes do not hash to what the harness
+    /// said is refused before anything in it is unpickled, and deleted.
+    #[cfg(unix)]
+    #[test]
+    fn the_kernel_loads_a_snapshot_only_when_its_hash_matches() {
+        let python = super::find_python().expect("Python 3 required for kernel regressions");
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(python)
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import hashlib, os, pickle, sys, threading
+
+sys.path.insert(0, sys.argv[1])
+from termorcharness_kernel import _restore, _snapshot
+
+root = sys.argv[2]
+path = os.path.join(root, 'exchange')
+
+def cell_function():
+    pass
+
+ns = {'__name__': '__main__', 'termorcharness': object(), '_': 1, 'x': 41, 'lock': threading.Lock(),
+      'cell_function': cell_function, 'big': b'0' * 2000, 'os': os}
+cell_function.__module__ = '__main__'
+saved = _snapshot({'path': path, 'limit': 1000}, ns)
+assert saved['saved'] == ['os', 'x'], saved
+assert saved['skipped'] == [{'name': 'lock', 'reason': 'unpicklable'},
+                            {'name': 'cell_function', 'reason': 'defined_in_cell'},
+                            {'name': 'big', 'reason': 'too_large'}], saved
+data = open(path, 'rb').read()
+assert saved['sha256'] == hashlib.sha256(data).hexdigest() and saved['bytes'] == len(data)
+
+fresh = {}
+assert _restore({'path': path, 'sha256': saved['sha256'], 'limit': len(data)}, fresh) == \
+    {'restored': ['os', 'x'], 'failed': []}
+assert fresh == {'os': os, 'x': 41} and not os.path.exists(path)
+
+# A value that writes a file when unpickled, behind a hash that is not its own.
+marker = os.path.join(root, 'ran')
+class Planted:
+    def __reduce__(self):
+        return (open, (marker, 'w'))
+open(path, 'wb').write(pickle.dumps({'modules': {}, 'values': {'x': pickle.dumps(Planted())}}))
+assert _restore({'path': path, 'sha256': saved['sha256'], 'limit': 1 << 20}, fresh) == {'refused': True}
+assert not os.path.exists(marker) and not os.path.exists(path)
+# Its outer layer names no global: one that does is refused before it runs.
+open(path, 'wb').write(pickle.dumps(Planted()))
+digest = hashlib.sha256(open(path, 'rb').read()).hexdigest()
+try:
+    _restore({'path': path, 'sha256': digest, 'limit': 1 << 20}, fresh)
+except pickle.UnpicklingError:
+    pass
+else:
+    raise AssertionError('a global in the outer layer was loaded')
+assert not os.path.exists(marker)
 "#,
                 concat!(env!("CARGO_MANIFEST_DIR"), "/kernel"),
                 &dir.path().to_string_lossy(),
