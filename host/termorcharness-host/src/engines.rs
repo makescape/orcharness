@@ -447,28 +447,12 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         },
     ];
     engines.push(openrouter::entry());
-    let mut native = acp::entry(&termorcharness_engine_acp::opencode::OPENCODE);
-    native.native = true;
-    native.trial = false;
-    native.driver = Driver::Native {
-        connect: crate::opencode_native::connect,
-        models: crate::opencode_native::models,
-        install: Some(|data, cancel, progress| {
-            crate::install::agent(
-                &termorcharness_engine_acp::opencode::OPENCODE,
-                data,
-                cancel,
-                progress,
-            )
-        }),
-    };
-    engines.push(native);
-    engines.extend(
-        termorcharness_engine_acp::AGENTS
-            .iter()
-            .filter(|agent| agent.id != "opencode")
-            .map(acp::entry),
-    );
+    // Every ACP agent is a kernel engine. OpenCode, validated by its contract test
+    // (`tests/opencode.rs`), is offered without dev mode; another one stays on trial.
+    engines.extend(termorcharness_engine_acp::AGENTS.iter().map(|agent| Entry {
+        trial: agent.id != termorcharness_engine_acp::opencode::OPENCODE.id,
+        ..acp::entry(agent)
+    }));
     engines.extend(acp_native::entries());
     engines
 });
@@ -492,7 +476,7 @@ impl Serialize for Entry {
                 serializer.collect_map(self.0.iter().map(|(mode, name)| (mode, name)))
             }
         }
-        let mut view = serializer.serialize_struct("EngineDescriptor", 9)?;
+        let mut view = serializer.serialize_struct("EngineDescriptor", 10)?;
         view.serialize_field("id", self.id)?;
         view.serialize_field("name", self.name)?;
         view.serialize_field("logo", self.logo)?;
@@ -512,6 +496,10 @@ impl Serialize for Entry {
         if matches!(self.driver, Driver::Api { .. }) {
             view.serialize_field("api", &true)?;
         }
+        // Its providers are connected in its own terminal (`harness_engine_login_terminal`).
+        if matches!(self.driver, Driver::Acp(agent) if agent.setup.is_some()) {
+            view.serialize_field("terminalLogin", &true)?;
+        }
         view.end()
     }
 }
@@ -521,27 +509,57 @@ pub fn descriptors() -> &'static [Entry] {
     &ENGINES
 }
 
-/// The refusal of a confined loopback that no setting lifts on this machine: an
-/// AppContainer's (Windows), whose loopback exemption needs an administrator and opens
-/// every local service. Elsewhere a failed probe refuses an agent with a local server
-/// only under `engine.sandbox`, when it starts (`loopback_unsandboxable`).
-pub(crate) fn lasting_loopback_refusal() -> Result<(), &'static str> {
-    if cfg!(windows) {
-        termorcharness_sandbox::loopback_status()
+impl crate::HarnessHost {
+    /// The registry as `harness_engines` gives it: each entry with its settings on this
+    /// machine (declarative instances, API drivers), then the refusal of a confined
+    /// loopback this machine makes.
+    pub fn engine_descriptors(&self) -> Result<serde_json::Value, String> {
+        let mut result = serde_json::to_value(descriptors()).map_err(|e| e.to_string())?;
+        let ready = self.ready_ref()?;
+        crate::providers::declarative::describe(&ready.data_dir, &mut result)?;
+        crate::providers::drivers::describe(&ready.data_dir, &mut result)?;
+        // Last: no setting above lifts it.
+        let refusal = loopback_refusal(
+            cfg!(windows),
+            ready
+                .flags
+                .on(termorcharness_core::flags::Flag::EngineSandbox),
+            termorcharness_sandbox::loopback_status,
+        );
+        mark_loopback_refusal(&mut result, refusal)?;
+        Ok(result)
+    }
+}
+
+/// Why an agent with a local server cannot start on this machine, read from `status`
+/// (`loopback_status`), and whether turning `engine.sandbox` off would lift it. On
+/// Windows nothing lifts it: an AppContainer's loopback exemption needs an administrator
+/// and opens every local service. Elsewhere a failed probe (a Linux kernel whose
+/// launcher cannot give a network namespace) refuses it only under `engine.sandbox`,
+/// as its start does (`loopback_unsandboxable`).
+pub(crate) fn loopback_refusal(
+    windows: bool,
+    engine_sandbox: bool,
+    status: impl FnOnce() -> Result<(), &'static str>,
+) -> Option<(&'static str, bool)> {
+    if windows {
+        status().err().map(|missing| (missing, false))
+    } else if engine_sandbox {
+        status().err().map(|missing| (missing, true))
     } else {
-        Ok(())
+        None
     }
 }
 
 /// Marks, in the registry the window reads (`harness_engines`), each engine whose agent
-/// talks to a server of its own on the loopback (`AcpAgent::loopback`, OpenCode's ACP
-/// or native entry alike, found by id) `enabled: false` with its `unavailable` reason
-/// when `loopback` is refused, whatever its own settings said before.
+/// talks to a server of its own on the loopback (`AcpAgent::loopback`, OpenCode, found
+/// by id) `enabled: false` with its `unavailable` reason when [`loopback_refusal`] gives
+/// one, whatever its own settings said before, and what to do when a flag lifts it.
 pub(crate) fn mark_loopback_refusal(
     engines: &mut serde_json::Value,
-    loopback: Result<(), &str>,
+    refusal: Option<(&str, bool)>,
 ) -> Result<(), String> {
-    let Err(missing) = loopback else {
+    let Some((missing, lifted_by_flag)) = refusal else {
         return Ok(());
     };
     for entry in engines
@@ -554,10 +572,17 @@ pub(crate) fn mark_loopback_refusal(
         if needs_loopback {
             let name = entry["name"].as_str().unwrap_or("cet agent").to_owned();
             entry["enabled"] = serde_json::Value::Bool(false);
-            entry["unavailable"] = serde_json::Value::String(format!(
+            let mut reason = format!(
                 "{name} indisponible sur cette machine : son serveur local demande une boucle \
                  locale confinée, refusée ici ({missing})"
-            ));
+            );
+            if lifted_by_flag {
+                reason.push_str(
+                    ". Pour l’utiliser ici, coupe le flag engine.sandbox (Réglages → Sandbox \
+                     dit comment) : le kernel reste isolé",
+                );
+            }
+            entry["unavailable"] = serde_json::Value::String(reason);
         }
     }
     Ok(())
@@ -1275,30 +1300,57 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Where the sandbox cannot confine a loopback for good (an AppContainer), OpenCode,
-    /// native or ACP, is listed off with its reason whatever its settings say; the
-    /// other engines are left as they are, and nothing changes where it can.
+    /// Where the sandbox cannot confine a loopback, OpenCode is listed off with its reason
+    /// whatever its settings say: on Windows for good, on Linux (a probe that failed) while
+    /// `engine.sandbox` is on, with what lifts it. The other engines are left as they are,
+    /// and nothing changes where the loopback is confined or the flag is off.
     #[test]
     fn an_agent_with_a_local_server_is_unavailable_where_its_loopback_is_refused() {
         let listed = || {
             json!([
-                { "id": "opencode", "name": "OpenCode", "native": true, "enabled": true },
+                { "id": "opencode", "name": "OpenCode", "enabled": true },
                 { "id": "codex", "name": "Codex", "enabled": true },
             ])
         };
-        let mut refused = listed();
-        mark_loopback_refusal(&mut refused, Err("Windows : boucle locale refusée")).unwrap();
-        assert_eq!(refused[0]["enabled"], false);
-        let reason = refused[0]["unavailable"].as_str().unwrap();
+        let refused = |reason: &'static str| move || -> Result<(), &'static str> { Err(reason) };
+        let never = || -> Result<(), &'static str> { panic!("not probed") };
+        let marked = |refusal| {
+            let mut engines = listed();
+            mark_loopback_refusal(&mut engines, refusal).unwrap();
+            assert_eq!(engines[1], listed()[1]);
+            engines[0].clone()
+        };
+        // Windows: nothing lifts it, whatever the flag.
+        for sandbox in [true, false] {
+            let windows = marked(loopback_refusal(
+                true,
+                sandbox,
+                refused("Windows : refusée"),
+            ));
+            assert_eq!(windows["enabled"], false);
+            let reason = windows["unavailable"].as_str().unwrap();
+            assert!(reason.starts_with("OpenCode indisponible") && reason.contains("Windows"));
+            assert!(!reason.contains("engine.sandbox"), "{reason}");
+        }
+        // Linux, the probe forced to fail: off under the sandbox, saying what lifts it.
+        let linux = marked(loopback_refusal(
+            false,
+            true,
+            refused("espace réseau refusé"),
+        ));
+        assert_eq!(linux["enabled"], false);
+        let reason = linux["unavailable"].as_str().unwrap();
         assert!(
-            reason.starts_with("OpenCode indisponible") && reason.contains("Windows"),
+            reason.contains("espace réseau refusé")
+                && reason.contains("coupe le flag engine.sandbox"),
             "{reason}"
         );
-        assert_eq!(refused[1], listed()[1]);
-        let mut confined = listed();
-        mark_loopback_refusal(&mut confined, Ok(())).unwrap();
-        assert_eq!(confined, listed());
-        assert_eq!(lasting_loopback_refusal().is_ok(), !cfg!(windows));
+        // Without the sandbox it starts unconfined: not probed, left as it was.
+        assert_eq!(loopback_refusal(false, false, never), None);
+        assert_eq!(
+            marked(loopback_refusal(false, true, || Ok(()))),
+            listed()[0]
+        );
     }
 
     #[test]
@@ -1438,9 +1490,8 @@ mod tests {
                   "apiEndpoints": [{ "id": "openrouter", "name": "OpenRouter", "variable": "OPENROUTER_API_KEY" }],
                   "api": true },
                 { "id": "opencode", "name": "OpenCode", "logo": "opencode", "provider": "opencode",
-                  "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false, "native": true,
-                  "isolation": "native",
-                  "apiEndpoints": [] },
+                  "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false,
+                  "isolation": "kernel", "apiEndpoints": [], "terminalLogin": true },
                 { "id": "agy", "name": "Antigravity", "logo": "antigravity", "provider": "agy",
                   "providerName": "Antigravity", "accounts": false, "modeNames": {}, "trial": true, "native": true,
                   "isolation": "native",
@@ -1507,30 +1558,24 @@ mod tests {
         );
     }
 
-    /// A kernel-isolated session offers every kernel engine of the registry, never the
-    /// native one, which it refuses by name; a native session keeps them all.
+    /// A kernel-isolated session offers every kernel engine of the registry, OpenCode
+    /// included, never the native one, which it refuses by name; a native session keeps
+    /// every engine but the native ACP agents on trial.
     #[test]
     fn delegate_offers_the_engines_its_session_isolation_allows() {
         assert_eq!(
             ENGINE_IDS.as_slice(),
             ["codex", "claude", "openrouter", "opencode", "agy"]
         );
-        for id in ["codex", "claude", "openrouter"] {
+        let kernel = ["codex", "claude", "openrouter", "opencode"];
+        for id in kernel {
             let engine = EngineChoice::parse(id).unwrap();
-            assert_eq!(
-                engine.agent_engines(),
-                ["codex", "claude", "openrouter"],
-                "{id}"
-            );
-            assert_eq!(engine.withheld_engines(), ["opencode", "agy"], "{id}");
+            assert_eq!(engine.agent_engines(), kernel, "{id}");
+            assert_eq!(engine.withheld_engines(), ["agy"], "{id}");
         }
-        // A native session keeps every engine but the native ACP agents on trial.
-        let everyone = ["codex", "claude", "openrouter", "opencode"];
-        for id in ["opencode", "agy"] {
-            let native = EngineChoice::parse(id).unwrap();
-            assert_eq!(native.agent_engines(), everyone, "{id}");
-            assert_eq!(native.withheld_engines(), ["agy"], "{id}");
-        }
+        let agy = EngineChoice::parse("agy").unwrap();
+        assert_eq!(agy.agent_engines(), kernel);
+        assert_eq!(agy.withheld_engines(), ["agy"]);
         let agents = |id: &str| {
             Agents::new(
                 PathBuf::from("/nowhere"),
@@ -1539,15 +1584,35 @@ mod tests {
                 EngineChoice::parse(id).unwrap(),
             )
         };
-        assert_eq!(agents("codex").engines(), ["codex", "claude", "openrouter"]);
-        assert_eq!(agents("codex").withheld(), ["opencode", "agy"]);
-        assert_eq!(agents("opencode").engines(), everyone);
-        assert_eq!(agents("opencode").withheld(), ["agy"]);
+        assert_eq!(agents("codex").engines(), kernel);
+        assert_eq!(agents("codex").withheld(), ["agy"]);
+        assert_eq!(agents("opencode").engines(), kernel);
         // Never connected from a kernel session, whatever reaches it.
         let refused = agents("codex")
-            .connect("opencode", Path::new("/nowhere"), "", None)
+            .connect("agy", Path::new("/nowhere"), "", None)
             .err()
             .unwrap();
         assert!(refused.contains("hors du noyau isolé"), "{refused}");
+    }
+
+    /// OpenCode is a kernel engine of the registry, driven over ACP: offered without dev
+    /// mode, signed in from its own terminal, its sessions acting through `run_code` only.
+    #[test]
+    fn opencode_is_a_kernel_engine_driven_over_acp() {
+        let opencode = EngineChoice::parse("opencode").unwrap();
+        assert_eq!(opencode.isolation(), Isolation::Kernel);
+        assert!(!opencode.is_native() && !opencode.0.trial);
+        assert!(matches!(opencode.0.driver, Driver::Acp(agent) if agent.id == "opencode"));
+        assert_eq!(opencode.agent_setup().unwrap().id, "opencode");
+        assert_eq!(opencode.confirm_isolation(false), Ok(Isolation::Kernel));
+        assert!(opencode.confirm_isolation(true).is_err());
+        let view = serde_json::to_value(opencode.0).unwrap();
+        assert_eq!(view["terminalLogin"], true);
+        assert!(view.get("native").is_none(), "{view}");
+        // Neither an engine without a setup of termorcharness's nor a native one says so.
+        for id in ["codex", "claude", "openrouter", "agy"] {
+            let view = serde_json::to_value(EngineChoice::parse(id).unwrap().0).unwrap();
+            assert!(view.get("terminalLogin").is_none(), "{id}");
+        }
     }
 }

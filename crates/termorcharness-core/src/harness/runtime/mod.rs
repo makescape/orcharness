@@ -147,16 +147,39 @@ impl Harness {
                     .filter(|e| e.kind == "turn.started")
                     .all(|e| e.seq <= s.through)
         });
+        let mut coherent = coherent;
         if engine.supports_native_resume() && engine.runtime_session().is_none() {
             if let Some(state) = coherent {
-                engine.restore_session(&state.session)?;
-                self.record(
-                    &task.id,
-                    Some(task.turn),
-                    "runtime.resumed",
-                    json!({"through":state.through,"engine":engine.id()}),
-                )?;
-                return Ok(None);
+                // Its journaled cost is where the loaded session counts from.
+                let journaled = self.journal.task_events(&task.id)?;
+                if let Some((_, Some(usd))) = super::native_session(&journaled, engine.id())
+                    .filter(|(session, _)| *session == state.session)
+                {
+                    engine.set_session_cost(usd);
+                }
+                match engine.restore_session(&state.session) {
+                    Ok(()) => {
+                        self.record(
+                            &task.id,
+                            Some(task.turn),
+                            "runtime.resumed",
+                            json!({"through":state.through,"engine":engine.id()}),
+                        )?;
+                        return Ok(None);
+                    }
+                    // The engine no longer has that session (an ACP agent refusing
+                    // `session/load`), or already tried it for the host: the context is
+                    // rebuilt below, as when it diverged.
+                    Err(error) => {
+                        self.record(
+                            &task.id,
+                            Some(task.turn),
+                            "runtime.resume_refused",
+                            json!({"engine":engine.id(),"error":error.0}),
+                        )?;
+                        coherent = None;
+                    }
+                }
             }
         }
         let context = context::checkpoint(&previous);

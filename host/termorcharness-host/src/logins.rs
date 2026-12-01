@@ -105,9 +105,6 @@ impl HarnessHost {
         termorcharness_sandbox::require().map_err(|e| e.to_string())?;
         // An ACP agent is its own provider: its program and its providers' connections.
         if let Some(engine) = EngineChoice::of_provider(provider) {
-            if engine.is_native() {
-                return crate::opencode_native::account(&ready.data_dir);
-            }
             if let Ok(agent) = engine.agent_setup() {
                 let program = engine.program_rechecked(&ready.data_dir);
                 return Ok(accounts::agent(agent, &ready.data_dir, program.as_ref()));

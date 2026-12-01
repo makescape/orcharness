@@ -27,12 +27,8 @@ not replace the machine sandbox with the remote-host backend.
 The manifest is durable before cancellation or persistent cleanup. Installations
 and logins are asked to cancel. Existing RPC calls drain, all cards are denied,
 all sessions are interrupted and closed, and their actual threads are joined.
-Native OpenCode interruption must be confirmed. Before sending a turn to a
-configured external server, the host records the session and a fingerprint of
-its endpoint. It removes the record after a confirmed stop or terminal event.
-Reset retries and startup recovery consult those records before closing the
-journal or entering cleanup. If the prompt response was lost, the host also
-checks that the server has no pending input for the session. The model
+The `native-opencode/` folder and `opencode-native.json` that OpenCode's
+removed native driver (01/12/2026) left are still owned and cleared. The model
 catalog runner, compatibility refresh, local API, Python preparation and engine
 updates are tracked and joined too. Shutdown shares a 30-second deadline. A
 timeout reports unfinished sessions/jobs, leaves data in place and reopens

@@ -325,6 +325,119 @@ pub fn config() -> Value {
     })
 }
 
+/// The machine's local ports its configuration names (`opencode.json` and `opencode.jsonc`
+/// in `xdg/config/opencode` of `work_dir`, both read as OpenCode reads them): each
+/// provider whose `settings.baseURL` is on `127.0.0.1` or `localhost`, a model server of
+/// the user's (Ollama, LM Studio). Under the engine sandbox on Linux OpenCode has a
+/// network namespace of its own: only these ports of the machine reach it there. A file
+/// that cannot be read names none.
+pub fn local_ports(work_dir: &Path) -> Vec<u16> {
+    let folder = work_dir.join("xdg/config/opencode");
+    let mut ports: Vec<u16> = ["opencode.json", "opencode.jsonc"]
+        .iter()
+        .filter_map(|name| std::fs::read_to_string(folder.join(name)).ok())
+        .filter_map(|text| serde_json::from_str::<Value>(&without_jsonc(&text)?).ok())
+        .flat_map(|document| {
+            document["providers"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, provider)| provider["settings"]["baseURL"].as_str())
+                .filter_map(loopback_port)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// `text` without what JSONC adds to JSON: `//` comments (to the end of the line, `\n` or a
+/// lone `\r`) and `/* */` ones outside strings, and a comma before a closing `}` or `]`.
+/// Plain JSON comes back as it was; a `/*` never closed is no document (`None`).
+fn without_jsonc(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('"', _) => {
+                in_string = true;
+                out.push(c);
+            }
+            ('/', Some('/')) => {
+                for c in chars.by_ref() {
+                    if c == '\n' || c == '\r' {
+                        out.push(c);
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let (mut last, mut closed) = ('\0', false);
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        closed = true;
+                        break;
+                    }
+                    last = c;
+                }
+                if !closed {
+                    return None;
+                }
+                out.push(' ');
+            }
+            (c @ ('}' | ']'), _) => {
+                // A trailing comma: the last character kept before this one, spaces aside.
+                let kept = out.trim_end().len();
+                if out[..kept].ends_with(',') {
+                    out.truncate(kept - 1);
+                }
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// The port of `url` when its host is `127.0.0.1` or `localhost`, the scheme's own when it
+/// names none. The launcher forwards a port to the namespace's `127.0.0.1` alone: a
+/// provider on `[::1]` or another loopback address (`127.0.0.2`) is not forwarded, since
+/// that port of `127.0.0.1` may be another service; it stays unreachable under the Linux
+/// engine sandbox. Port 0, or one that does not read as a port, is no port.
+fn loopback_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let port = match port {
+        Some(port) => port.parse().ok()?,
+        None => match scheme.to_ascii_lowercase().as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        },
+    };
+    (port != 0).then_some(port)
+}
+
 /// Its folders under `work_dir`, the agent's folder of the data directory: `HOME`,
 /// configuration (`xdg/config/opencode/opencode.json`, where its providers may be
 /// declared), login and database (`xdg/data/opencode`), state and cache.
@@ -609,6 +722,74 @@ mod tests {
             (choice.named, &choice.program, &choice.accepted),
             (true, &older, &vec![OPENCODE_VERSION.to_owned()])
         );
+    }
+
+    /// The local model servers of its configuration are the machine's ports it reaches
+    /// under the engine sandbox; a remote one, or a configuration it cannot read, adds none.
+    #[test]
+    fn the_local_providers_of_its_configuration_name_the_ports_it_reaches() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(local_ports(dir.path()).is_empty());
+        let folder = dir.path().join("xdg/config/opencode");
+        std::fs::create_dir_all(&folder).unwrap();
+        let provider = |url: &str| json!({ "settings": { "baseURL": url } });
+        let document = json!({ "providers": {
+            "ollama": provider("http://localhost:11434/v1"),
+            "lmstudio": provider("http://127.0.0.1:1234/v1"),
+            "plain": provider("http://127.0.0.1/v1"),
+            "again": provider("http://127.0.0.1:1234/other"),
+            "remote": provider("https://api.example.com:8443/v1"),
+            "lan": provider("http://192.168.1.2:11434"),
+            "none": { "settings": {} },
+            // Forwarded to the namespace's 127.0.0.1 alone: another loopback form is not.
+            "v6": provider("http://[::1]:8080"),
+            "other-loopback": provider("http://127.0.0.2:8081"),
+            // Never a port the launcher would refuse, which would block the start.
+            "zero": provider("http://127.0.0.1:0/v1"),
+            "garbled": provider("http://localhost:11434x/v1"),
+            "too-big": provider("http://localhost:70000"),
+        } });
+        std::fs::write(folder.join("opencode.json"), document.to_string()).unwrap();
+        assert_eq!(local_ports(dir.path()), [80, 1234, 11434]);
+        std::fs::write(folder.join("opencode.json"), "{ \"providers\": ").unwrap();
+        assert!(local_ports(dir.path()).is_empty());
+        // `opencode.jsonc` too, comments and trailing commas included.
+        std::fs::write(
+            folder.join("opencode.jsonc"),
+            r#"{
+              // A local model server.
+              "providers": {
+                "ollama": { "settings": { "baseURL": "http://localhost:11434/v1", }, },
+                /* "lm": { "settings": { "baseURL": "http://127.0.0.1:1234" } }, */
+                "note": { "name": "a // not a comment, nor /* this */", "settings": {
+                  "baseURL": "http://127.0.0.1:5000" } },
+              },
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(local_ports(dir.path()), [5000, 11434]);
+        // An unclosed comment after a whole object: that file names no port.
+        std::fs::write(
+            folder.join("opencode.jsonc"),
+            r#"{ "providers": { "x": { "settings": { "baseURL": "http://127.0.0.1:7000" } } } } /*"#,
+        )
+        .unwrap();
+        assert!(local_ports(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn jsonc_comes_back_as_json_and_json_as_it_was() {
+        let plain = r#"{"a": ["x // y", "\"/*\""], "b": {}}"#;
+        assert_eq!(without_jsonc(plain).as_deref(), Some(plain));
+        let jsonc = "{\n  // c\n  \"a\": [1, 2, ], /* d */ \"b\": {\"c\": 3,\n},\n}";
+        let value: Value = serde_json::from_str(&without_jsonc(jsonc).unwrap()).unwrap();
+        assert_eq!(value, json!({ "a": [1, 2], "b": { "c": 3 } }));
+        // A lone carriage return ends a line comment: the next line is read.
+        let classic = "{\"a\": 1, // c\r\"b\": 2}";
+        let value: Value = serde_json::from_str(&without_jsonc(classic).unwrap()).unwrap();
+        assert_eq!(value, json!({ "a": 1, "b": 2 }));
+        // A comment never closed is no document, whatever came before it.
+        assert_eq!(without_jsonc("{\"a\": 1} /* never closed"), None);
     }
 
     #[test]

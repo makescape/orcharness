@@ -325,5 +325,3 @@ impl HarnessHost {
         }
     }
 }
-
-pub mod opencode_native;

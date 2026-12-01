@@ -570,35 +570,6 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             let call: Call = args(params)?;
             host.driver_enable(&call.driver, call.enabled)
         }
-        "harness_opencode_questions" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Call {
-                task_id: String,
-            }
-            let call: Call = args(params)?;
-            json(host.opencode_questions(&call.task_id)?)
-        }
-        "harness_opencode_question_reply" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Call {
-                task_id: String,
-                form_id: String,
-                answer: Option<Value>,
-            }
-            let call: Call = args(params)?;
-            json(host.opencode_question_reply(&call.task_id, &call.form_id, call.answer)?)
-        }
-        "harness_opencode_settings" => json(host.opencode_settings()?),
-        "harness_opencode_settings_save" => {
-            #[derive(Deserialize)]
-            struct Call {
-                update: crate::opencode_native::settings::Update,
-            }
-            let call: Call = args(params)?;
-            json(host.opencode_settings_save(call.update)?)
-        }
         "harness_model_catalog" => {
             #[derive(Deserialize)]
             struct Call {
@@ -1074,10 +1045,6 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_kernels"
         | "harness_activity"
         | "harness_usage_summary"
-        | "harness_opencode_questions"
-        | "harness_opencode_question_reply"
-        | "harness_opencode_settings"
-        | "harness_opencode_settings_save"
         | "harness_engines"
         | "harness_driver_enable"
         | "harness_provider_instances"
@@ -1431,10 +1398,7 @@ mod tests {
         let host = HarnessHost::open(dir.path().join("data"));
         let out = json!({ "engine": "opencode", "provider": "--all", "credential": "x" });
         let refused = dispatch(&host, "harness_engine_sign_out", out).unwrap_err();
-        assert_eq!(
-            refused,
-            "OpenCode ne se règle pas ainsi depuis termorcharness"
-        );
+        assert_eq!(refused, "connexion inconnue");
         let claude = dispatch(
             &host,
             "harness_engine_install",
@@ -1764,15 +1728,6 @@ Body.
         assert!(dispatch(&host, "harness_models", named).is_err());
         let named = json!({ "provider": "codex", "account": "../x", "instance": "codex" });
         assert!(dispatch(&host, "harness_account", named).is_err());
-        // OpenCode's questions and settings are served, not unknown.
-        for method in [
-            "harness_opencode_question_reply",
-            "harness_opencode_settings_save",
-        ] {
-            let refused = dispatch(&host, method, json!({})).unwrap_err();
-            assert!(refused.starts_with("paramètres invalides"), "{refused}");
-            assert!(crate::daemon::STARTS_WORK.contains(&method), "{method}");
-        }
     }
 
     #[test]

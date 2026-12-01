@@ -33,7 +33,10 @@ impl Harness {
         self.check_runtime_room(task, &prompt)?;
         engine.reserve_runtime_session()?;
         self.save_runtime(task, engine, false)?;
-        engine.start_turn(&prompt)?;
+        let started = engine.start_turn(&prompt);
+        // The session it opened, journaled even when the turn fails after (a refused model).
+        self.record_engine_session(&task.id, engine)?;
+        started?;
         task.note = None;
         task.spend.start_turn();
         Ok(())

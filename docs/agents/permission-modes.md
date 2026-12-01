@@ -94,13 +94,12 @@ backend there), Windows and Linux.
 
 Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in termorcharness mode,
 codex app-server and Claude Code run under their own profile (`Services::Engine` in `termorcharness-sandbox`, built by
-`EngineSandbox::profile`); the kernel ACP driver of the CLI and bench asks for `Services::EngineLoopback` (Linux: a network
+`EngineSandbox::profile`); OpenCode, a kernel engine driven over ACP in the app, the CLI and the bench (01/12/2026), asks for `Services::EngineLoopback` (Linux: a network
 namespace of its own, see [Linux](linux.md); refused on Windows). In broad terms the engine writes its account folders (with the Claude CLI account on macOS, also its CLI files) and reads the worktrees, the task folder and its own
 program; the exact rights and network limits differ per backend and are the code's: `seatbelt.rs`, `linux/rules.rs` and
-`linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): OpenCode in the app, whose native
-driver (`opencode_native/server.rs`) starts `opencode serve` without any wrapper, with the user's HOME and OpenCode login,
-and native ACP agents (`agy`), which `native()` in `termorcharness-engine-acp/src/native/mod.rs` takes out of the engine
-sandbox. Both run with the rights of the user's account. Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
+`linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): native ACP agents (`agy`), which `native()` in
+`termorcharness-engine-acp/src/native/mod.rs` takes out of the engine sandbox: they run with the rights of the user's
+account. OpenCode's former native driver, which started `opencode serve` without any wrapper, is removed (01/12/2026). Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
 (`--tools ""`, `check_init`, OpenCode configuration); the sandbox is the defense in depth. It changes nothing about the
 kernel, which keeps its own profile, or the modes: Full access takes the kernel out of the sandbox, never the engine.
 
@@ -195,15 +194,15 @@ nested: the flag still applies only to termorcharness mode.
     account signs in as one of termorcharness's own, `provider-instances.md`), and "Réglages → Sandbox" says so. On macOS, the profile opens `~/.claude`, `~/.claude.json` and its
     neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login (`tests/cli_login.rs`, ignored
     by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
-  - OpenCode's kernel ACP driver (CLI and bench) where `loopback_status` fails: Windows (an AppContainer reaches the
+  - OpenCode (a kernel engine over ACP) where `loopback_status` fails: Windows (an AppContainer reaches the
     loopback only through an exemption that needs an administrator and opens every local service), or a Linux kernel
     whose launcher cannot give a network namespace with an ephemeral port (`--probe-loopback`). Its local server requires
     `Services::EngineLoopback`. Decision: refuse at startup through `loopback_unsandboxable` in
     `termorcharness-engine-acp` (before the launcher), which names the missing prerequisite and says to turn off the flag
     to use it, with the kernel remaining isolated; never silently launch outside the sandbox. On Linux it runs in its own
-    network namespace since 01/12/2026 (measured with OpenCode 2.2.6, see [Linux](linux.md)). On Windows, whose refusal
-    no setting lifts, `harness_engines` lists OpenCode (native or ACP) `enabled: false` with its `unavailable` reason,
-    whatever its own settings say (`engines::mark_loopback_refusal`); elsewhere the app's native driver runs outside the
-    sandbox (see above).
+    network namespace since 01/12/2026 (measured with OpenCode 2.2.6, see [Linux](linux.md)). `harness_engines` lists
+    OpenCode `enabled: false` with its `unavailable` reason, whatever its own settings say
+    (`engines::loopback_refusal`): on Windows, whose refusal no setting lifts, and on Linux while
+    `engine.sandbox` is on and the probe fails, saying to turn the flag off.
 - Neither the managed Python environment (DEV-ESC-83, owned by the kernel) nor value masking (DEV-ESC-84, on the
   harness side) uses the engine profile.

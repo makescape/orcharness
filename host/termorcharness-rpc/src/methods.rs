@@ -66,11 +66,6 @@ pub const METHODS: &[Method] = &[
     reads("harness_activity"),
     // Tokens and cost over time, per provider and model (usage page, 30/11/2026).
     reads("harness_usage_summary"),
-    reads("harness_opencode_questions"),
-    // An answer resumes OpenCode's turn; a save writes its settings (10/11/2026).
-    works("harness_opencode_question_reply"),
-    reads("harness_opencode_settings"),
-    works("harness_opencode_settings_save"),
     reads("harness_engines"),
     // Switches an API driver (OpenRouter) on or off on the machine (13/11/2026).
     works("harness_driver_enable"),
@@ -241,16 +236,13 @@ mod tests {
         }
     }
 
-    /// The list `termorcharness-host` kept by hand before the table, name for name, and OpenCode's
-    /// two methods the window alone served until 10/11/2026.
+    /// The list `termorcharness-host` kept by hand before the table, name for name.
     #[test]
     fn starts_work_is_the_list_the_daemon_kept() {
         let former: BTreeSet<&str> = [
             "harness_factory_reset",
             "harness_system_import",
             "harness_system_revoke",
-            "harness_opencode_question_reply",
-            "harness_opencode_settings_save",
             "harness_start",
             // Since 30/11/2026: it creates a worktree and starts an engine's process.
             "harness_prepare",

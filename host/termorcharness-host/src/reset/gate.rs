@@ -171,14 +171,6 @@ impl Machine {
         }
     }
 
-    pub(crate) fn track_stop(&self, name: String, thread: JoinHandle<()>) {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .jobs
-            .push((name, thread));
-    }
-
     pub(crate) fn close_journals(&self) -> Result<(), String> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for harness in state.harnesses.iter().filter_map(Weak::upgrade) {

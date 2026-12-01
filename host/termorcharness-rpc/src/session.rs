@@ -29,7 +29,7 @@ pub enum Isolation {
     /// mode's cards, the journal of each cell and the task's taint apply, and the engine
     /// process runs under `engine.sandbox` when the machine turns it on.
     Kernel,
-    /// Through the engine's own native tools (OpenCode's native driver, authorized by the
+    /// Through the engine's own native tools (a native ACP agent, `agy`, authorized by the
     /// user), in the CLI's usual profile: neither the kernel, its sandbox, the engine
     /// sandbox nor taint confine them. Only the engine's own permission requests become
     /// cards; Full access lets them run without one.

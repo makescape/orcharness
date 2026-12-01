@@ -446,8 +446,6 @@ fn the_key_of_an_instance_is_masked_at_every_start_of_its_engine() {
     harness.close_task(task).unwrap();
 }
 
-/// A session reopened without a model goes on with the model journaled for its engine:
-/// the new agent is set to it before its first turn.
 #[test]
 fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
     let Some(bench) = Bench::start_with("desk-model", "text", &["FAKE_MODELS=1"]) else {

@@ -427,7 +427,7 @@ add up):
 | Command | What it raises | Claude Code | Codex | ACP agent | The tool call in progress | Next message |
 | --- | --- | --- | --- | --- | --- | --- |
 | Interrupt (`harness_interrupt`) | cards refused, the interruption, `agents_stop`, SIGINT to the cell, workers stopped | nothing: the turn goes on | nothing | nothing | the cell's result, `status: interrupted` (the error the kernel gives, no further note); a sub-agent's cell is killed | waits for the turn's end, then runs on the same engine |
-| Stop (`harness_stop`, since 29/11/2026) | the stop of the admitted turn (`arrêté par l’utilisateur`), then everything Interrupt raises, through `harness_interrupt`'s own code; on native OpenCode, the interruption only | interrupted, session kept once confirmed (else stopped as a cap) | `turn/interrupt`, thread kept (with `runtime.context` on, the context is rebuilt in a new thread, as after any failed turn) | `session/cancel`, then stopped as a cap | never its result: Claude Code gets "Operation aborted", the others no answer; the turn ends after its checkpoint | the session stays open: runs as a normal turn, on Codex in the kept thread (or the rebuilt context), on Claude Code in the kept session, on an ACP agent (and a Claude Code whose interrupt was not confirmed) on an engine the host starts again from a summary |
+| Stop (`harness_stop`, since 29/11/2026) | the stop of the admitted turn (`arrêté par l’utilisateur`), then everything Interrupt raises, through `harness_interrupt`'s own code; on a native session (`agy`), the interruption only | interrupted, session kept once confirmed (else stopped as a cap) | `turn/interrupt`, thread kept (with `runtime.context` on, the context is rebuilt in a new thread, as after any failed turn) | `session/cancel`, then stopped as a cap | never its result: Claude Code gets "Operation aborted", the others no answer; the turn ends after its checkpoint | the session stays open: runs as a normal turn, on Codex in the kept thread (or the rebuilt context), on Claude Code in the kept session, on an ACP agent (and a Claude Code whose interrupt was not confirmed) on an engine the host starts again from a summary |
 | Stop the turn (`Session::stop_turn`: a revoked system or trust, a stopped plan, a worker whose coordinator stopped, a reset) | the stop, with an interruption and a close by every caller except a stopped plan | interrupted, session kept once confirmed (else stopped as a cap) | `turn/interrupt`, thread kept | `session/cancel`, then stopped as a cap | no answer: the turn ends after its checkpoint | the session is closed; the task reopened starts its engine again from a summary |
 | Close (`harness_close`) | cards refused, the interruption; `Close` queued behind the turn | as an interruption | | | | reopened (`harness_resume`), a new engine from a summary |
 | Delete (`harness_delete`) | the close, workers stopped, then the interruption and a look at the session's state every 100 ms, up to 20 s (`STOP_TIMEOUT`) counted after the close and the workers' stop | as a close | | | | none: the task is removed once its session's state is terminal; past 20 s without it the delete refuses with "la session finit son tour : réessaie dans un instant". Unchanged by this work: see the known defects |
@@ -454,9 +454,10 @@ kernel and its variables stay for the next turn. **Two readers only** see the ad
 Everything else still reads the stop for good alone (`TurnControl::stopped`, as before): a cell's host calls, the
 kernel's cancellation, sub-agents, `wait`, the line for an engine's place, web, plans, workers and background
 commands behave under a user's Stop exactly as under the interruption that comes with it on `hotfix/QoL`; the turn
-then ends at the loop's next step. On native OpenCode (`Isolation::Native`, the task's view) no stop is
-raised: Stop is the interruption, unchanged, whose remote abort already ends the turn; the stopped path would send a
-second abort of its own, which a delay could let land on the next turn of the same remote session.
+then ends at the loop's next step. On a native session (`Isolation::Native`, the task's view) no stop is
+raised: Stop is the interruption, unchanged. The rule was made for OpenCode's native driver (removed 01/12/2026), whose
+remote abort already ended the turn and whose stopped path would have sent a second abort; it stays as it is for `agy`,
+not examined again for it.
 
 *Promised.*
 - `harness_stop` ends the turn that is admitted in its task when the host handles the call, by the existing stopped
@@ -570,8 +571,8 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
     goal check, the collection of background commands). The stop of a running turn never
     reaches a message queued behind it;
   - a turn stopped while its engine was started again or its model set does not cut that wait;
-  - the direct OpenRouter engine does not watch the stop in its wait: it ends at its next step; on native OpenCode,
-    Stop is the interruption, unchanged (above);
+  - the direct OpenRouter engine does not watch the stop in its wait: it ends at its next step; on a native session
+    (`agy`), Stop is the interruption, unchanged (above);
   - background commands are not cancelled; with job wakes on, their end can start a turn by itself
     after the user pressed Stop, as after an interruption;
   - the reviewer and the compaction summary are cut by it no more than by any stop (below).
@@ -581,8 +582,6 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
   has no complete measurement, the turn is recorded as unmeasured.
 - The reviewer and the compaction summary are not cut by a stop while their engine waits: as before, they only see
   the interruption that comes with it (`agents_stop`), between their steps.
-- Native OpenCode reopened while its previous remote turn could not be settled takes that turn for stopped, and the
-  failure path can checkpoint a worktree that turn may still write.
 - A review stopped while it runs can count the parent's completed inference again: the reviewer reset the shared usage
   watermark.
 - A `delegate` call resets the interruption flag after it checks its input: an interruption landing in between is
@@ -618,8 +617,7 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
 - calls nested in a cell: an MCP server request (`mcp_timeout`: the cell timeout, at most 300 s) and the secret
   broker's service (30 s);
 - Claude Code's web search start (its request timeout);
-- native OpenCode's HTTP calls (its start; its remote abort, 20 s); the direct API engine's stream, which can stay in
-  `next` while frames come that make no step.
+- the direct API engine's stream, which can stay in `next` while frames come that make no step.
 
 Tests (fakes with a lifetime of their own, 20 to 30 s, so a missed stop fails instead of hanging):
 - `tests/end_to_end/stop.rs`: a silent engine, a silent sub-agent, a sub-agent whose parent stopped while it
@@ -651,8 +649,8 @@ Tests (fakes with a lifetime of their own, 20 to 30 s, so a missed stop fails in
   `a_user_stop_during_a_cell_keeps_the_kernel_and_its_state` (a cell that unwinds for a second after its SIGINT: the
   next turn's cell runs in the same process and reads a variable of turn 1; one `kernel.started`; the stopped cell's
   result not given) in `tests/end_to_end/stop.rs`;
-  `session::tests::a_user_stop_raises_no_turn_stop_on_native_opencode` (the decision only; the native OpenCode fakes
-  need the real `opencode` program, and no native turn was stopped through `harness_stop`: read in the code). The
+  `session::tests::a_user_stop_raises_no_turn_stop_on_native_opencode` (the decision only, on
+  `Isolation::Native`; no native turn was stopped through `harness_stop`: read in the code). The
   `termorcharnessd` cell test also checks that no reply ever reached the withheld call, and the `runtime.context` one that
   the next prompt went to a new thread (the fake gives each thread its own id).
 

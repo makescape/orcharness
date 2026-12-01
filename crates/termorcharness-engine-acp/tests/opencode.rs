@@ -428,8 +428,15 @@ fn opencode_answers_initialize_as_the_validated_version_and_lists_its_models() {
 /// OpenCode, comes with no tool at all.
 #[test]
 fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
-    let Some(opencode) = OpenCode::new(json!({})) else {
+    let Some(mut opencode) = OpenCode::new(json!({})) else {
         return;
+    };
+    // As the daemon connects it on a confined host: the task delegates to the kernel
+    // engines, nothing else of the flags' defaults offered.
+    opencode.config.capabilities = Capabilities {
+        agents: true,
+        agent_engines: &["codex", "claude", "openrouter", "opencode"],
+        ..Capabilities::from_flags(&termorcharness_core::flags::Flags::default())
     };
     let repo = repo(opencode.dir.path(), None);
     let (harness, cards) = opencode.harness();
@@ -454,8 +461,9 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
 
     let tool_sets = opencode.provider.tool_sets();
     assert!(!tool_sets.is_empty());
+    // termorcharness's kernel tools only: `run_code`, and `delegate` since the task delegates.
     for tools in &tool_sets {
-        assert_eq!(tools, &names(&["kernel_run_code"]));
+        assert_eq!(tools, &names(&["kernel_delegate", "kernel_run_code"]));
     }
     let requests = opencode.provider.requests();
     let title = requests
@@ -477,6 +485,48 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
     assert_eq!(usage[0]["measured"], true, "{usage:?}");
     let context = events(&harness, "oc-1", "engine.opencode.context");
     assert!(context[0]["size"].as_u64().unwrap() > 0, "{context:?}");
+}
+
+/// A task reopened on a new OpenCode process loads its session (`session/load`, which
+/// 2.2.6 declares): the model gets the first turn's history with the next message, and the
+/// history OpenCode replays is never journaled as the new turn's. Its cost comes in
+/// dollars with its usage: the budget counts it (the fake model costs nothing).
+#[test]
+fn a_reopened_task_loads_its_opencode_session() {
+    use termorcharness_core::engine::Engine;
+    let Some(opencode) = OpenCode::new(json!({})) else {
+        return;
+    };
+    let repo = repo(opencode.dir.path(), None);
+    let (harness, _) = opencode.harness();
+    let mut task = harness.create_task(&repo, "oc-load", "HEAD").unwrap();
+    let mut first = opencode.engine(&task.worktree.path);
+    assert!(first.supports_runtime());
+    let earlier = harness
+        .run_turn(&mut task, "Écris hello.txt", &mut first)
+        .unwrap();
+    let session = first.runtime_session().unwrap();
+    drop(first);
+    let mut second = opencode.engine(&task.worktree.path);
+    second.restore_session(&session).unwrap();
+    let later = harness
+        .run_turn(&mut task, "MARQUEUR-SUITE", &mut second)
+        .unwrap();
+    assert_eq!(second.runtime_session(), Some(session));
+    // The model saw the first turn with the new message, in one conversation.
+    let requests = opencode.provider.requests();
+    let last = requests
+        .iter()
+        .rev()
+        .find(|r| r.to_string().contains("MARQUEUR-SUITE") && !tools(r).is_empty())
+        .expect("the second turn reaches the model");
+    assert!(last.to_string().contains("Écris hello.txt"), "{last}");
+    // The replayed answer is not said again: the turn has its own messages only.
+    assert_eq!(later.messages.len(), earlier.messages.len(), "{later:?}");
+    assert_eq!(later.executed, 1);
+    let context = events(&harness, "oc-load", "engine.opencode.context");
+    let cost = &context.last().unwrap()["cost"];
+    assert!(cost.is_null() || cost["currency"] == "USD", "{context:?}");
 }
 
 /// A project, or the agent's own global configuration, that reopens OpenCode's tools
@@ -564,7 +614,8 @@ fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
 
 /// Under the engine sandbox: its folder in the data directory writable, the task's
 /// folder readable, a loopback for its own server (Seatbelt: the machine's; Linux: its
-/// network namespace's, the fake provider's port forwarded).
+/// network namespace's, the fake provider's port forwarded because its configuration
+/// names it, `opencode::local_ports`).
 #[test]
 fn opencode_runs_a_turn_under_the_engine_sandbox() {
     let Some(mut opencode) = OpenCode::new(json!({})) else {
@@ -575,8 +626,9 @@ fn opencode_runs_a_turn_under_the_engine_sandbox() {
         return;
     }
     let port = opencode.provider.url.split(':').nth(2).unwrap();
-    let port = port.split('/').next().unwrap().parse().unwrap();
-    opencode.config.loopback_ports = vec![port];
+    let port: u16 = port.split('/').next().unwrap().parse().unwrap();
+    assert_eq!(opencode::local_ports(&opencode.config.work_dir), [port]);
+    assert!(opencode.config.loopback_ports.is_empty());
     let repo = repo(opencode.dir.path(), None);
     let (harness, _) = opencode.harness();
     let mut task = harness.create_task(&repo, "oc-3", "HEAD").unwrap();

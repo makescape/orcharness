@@ -246,6 +246,7 @@ fn tokens(model: &Value) -> TokenUsage {
         cache_write: at("cacheWrite"),
         cache_write_long: at("cacheWriteLong"),
         output: at("output"),
+        cost_usd: None,
     }
 }
 
