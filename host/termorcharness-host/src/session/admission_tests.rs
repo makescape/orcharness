@@ -679,6 +679,40 @@ fn a_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_once(
     );
 }
 
+/// An unkeyed resume (termorcli sends none) is not journaled before the recovered
+/// turns: its mode still bounds them, so an older Full request runs read-only.
+#[test]
+fn an_unkeyed_resume_in_plan_mode_bounds_the_turns_recovered_before_it() {
+    let f = Fixture::new();
+    let queue = queue::Queue {
+        harness: Arc::clone(&f.harness),
+        dir: f._dir.path().join("data"),
+    };
+    let mut older = Turn::mail();
+    older.consigne = "Older request with every right".into();
+    older.permission_mode = Some(PermissionMode::Full);
+    let older_id = accept(&queue, "c", &older);
+    let mut unmoded = Turn::mail();
+    unmoded.consigne = "Older request in the task's mode".into();
+    let unmoded_id = accept(&queue, "c", &unmoded);
+    let mut resume = Turn::mail();
+    resume.consigne = "Resume, read only".into();
+    resume.permission_mode = Some(PermissionMode::Plan);
+    let initial = queue.reopen("c", resume).unwrap();
+    let modes: Vec<_> = initial
+        .iter()
+        .map(|(turn, id)| (id.clone(), turn.permission_mode))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            (Some(older_id), Some(PermissionMode::Plan)),
+            (Some(unmoded_id), Some(PermissionMode::Plan)),
+            (None, Some(PermissionMode::Plan)),
+        ]
+    );
+}
+
 #[test]
 fn a_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
     let f = Fixture::new();

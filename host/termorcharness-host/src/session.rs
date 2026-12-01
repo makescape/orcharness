@@ -416,15 +416,7 @@ impl Session {
                 .into_iter()
                 .map(|(turn, id)| (turn, Some(id)))
                 .collect(),
-            (Some(queue), Origin::Reopen) => {
-                let mut pending: Vec<_> = queue
-                    .recover(&spec.task_id)?
-                    .into_iter()
-                    .map(|(turn, id)| (turn, Some(id)))
-                    .collect();
-                pending.push((first, None));
-                pending
-            }
+            (Some(queue), Origin::Reopen) => queue.reopen(&spec.task_id, first)?,
             _ => vec![(first, None)],
         };
         let (commands, inbox) = mpsc::channel();

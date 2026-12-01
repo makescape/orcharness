@@ -24,6 +24,18 @@ impl Queue {
         self.recover(task)
     }
 
+    /// An unkeyed resume request is not journaled before the turns recovered ahead of it,
+    /// so its mode bounds them here: none runs with more rights than the resume chose.
+    pub fn reopen(&self, task: &str, first: Turn) -> Result<Vec<(Turn, Option<String>)>, String> {
+        let mut pending: Vec<_> = self
+            .recover_under(task, first.permission_mode)?
+            .into_iter()
+            .map(|(turn, id)| (turn, Some(id)))
+            .collect();
+        pending.push((first, None));
+        Ok(pending)
+    }
+
     /// Look up a caller's request without re-enqueueing its turn.
     pub fn lookup(&self, task: &str, identity: &RequestIdentity) -> Result<Option<String>, String> {
         self.lookup_event(task, identity)?
@@ -121,6 +133,16 @@ impl Queue {
     }
 
     pub fn recover(&self, task: &str) -> Result<Vec<(Turn, String)>, String> {
+        self.recover_under(task, None)
+    }
+
+    /// `resume`: a mode that bounds every recovered turn, as a later request in the
+    /// journal would ([`Self::reopen`]).
+    fn recover_under(
+        &self,
+        task: &str,
+        resume: Option<PermissionMode>,
+    ) -> Result<Vec<(Turn, String)>, String> {
         let events = self
             .harness
             .journal()
@@ -146,7 +168,7 @@ impl Queue {
             .unwrap_or_default();
         // The reverse scan records restrictions that must already be in force
         // when replay reaches this request. Later pending grants never widen it.
-        let mut ceiling = None;
+        let mut ceiling = resume;
         let mut newer_model = false;
         let mut later_choices = HashMap::new();
         for event in events.iter().rev() {
