@@ -199,7 +199,9 @@ impl Entry {
         // alone. Only those of `redact::SHORTEST_SECRET` bytes or more are masked.
         let given = spec.headers.iter().chain(&spec.env).map(|(_, value)| value);
         for value in given {
+            // Surrounding blanks never hide the scheme: ` BEARER tok` is a Bearer token.
             let token = value
+                .trim()
                 .split_once(char::is_whitespace)
                 .and_then(|(scheme, token)| {
                     ["bearer", "basic", "token"]
@@ -400,6 +402,17 @@ mod tests {
             assert!(Entry::parse("x", &bad).is_err(), "{bad}");
         }
         assert!(Entry::parse("a b", &json!({ "command": "x" })).is_err());
+    }
+
+    #[test]
+    fn a_scheme_after_blanks_still_gives_its_token() {
+        let entry = Entry::parse(
+            "x",
+            &json!({ "url": "https://h/mcp", "headers": { "Authorization": " BEARER tok-0123456789 " } }),
+        )
+        .unwrap();
+        let spec = entry.resolve(&vars(&[])).unwrap();
+        assert_eq!(spec.secrets, ["BEARER tok-0123456789", "tok-0123456789"]);
     }
 
     #[test]
