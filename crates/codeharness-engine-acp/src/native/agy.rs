@@ -1,0 +1,59 @@
+//! Google Antigravity CLI (`agy acp`), the first native ACP agent.
+//!
+//! Terms checked 01/12/2026 (Antigravity Additional Terms, section 6): running the unmodified
+//! `agy` through its supported interfaces, ACP included, is allowed. Forbidden, and never done
+//! here: using its credentials or entitlements outside its runtime (codeharness never reads its
+//! keyring or token files, not even for quotas), modifying or bypassing its runtime, using it
+//! as a raw model proxy, sharing one subscription across users.
+use crate::{no_env, program_on_path, AcpAgent};
+use codeharness_core::compat::validation::Contract;
+use codeharness_core::contract_source;
+
+/// `agentInfo.version` this entry was written for. Not yet validated by a run of the real
+/// binary (`docs/agents/acp-native-agents.md`): the app runs the machine's version, which
+/// `initialize` must then report.
+pub const AGY_VERSION: &str = "1.5.16";
+
+/// The model-free suite that validates the native driver (`tests/acp_native.rs`), over every
+/// module of this crate: a change to any of them invalidates its results.
+pub static CONTRACT: Contract = Contract::new(
+    "codeharness-engine-acp",
+    "acp_native",
+    "CODEHARNESS_AGY_CONTRACT_VERSION",
+    &[
+        contract_source!("src/bridge/fifo.rs"),
+        contract_source!("src/bridge/mod.rs"),
+        contract_source!("src/catalog.rs"),
+        contract_source!("src/check.rs"),
+        contract_source!("src/client.rs"),
+        contract_source!("src/engine/mod.rs"),
+        contract_source!("src/engine/tests.rs"),
+        contract_source!("src/engine/turn.rs"),
+        contract_source!("src/lib.rs"),
+        contract_source!("src/mcp.rs"),
+        contract_source!("src/native/agy.rs"),
+        contract_source!("src/native/mod.rs"),
+        contract_source!("src/native/permission.rs"),
+        contract_source!("src/native/tree.rs"),
+        contract_source!("src/native/turn.rs"),
+        contract_source!("src/opencode.rs"),
+        contract_source!("src/rpc.rs"),
+        contract_source!("src/setup.rs"),
+        contract_source!("tests/acp_native.rs"),
+        contract_source!("tests/fake_native_acp.py"),
+        contract_source!("Cargo.toml"),
+    ],
+);
+
+pub static AGY: AcpAgent = AcpAgent {
+    id: "agy",
+    name: "Antigravity",
+    logo: "antigravity",
+    program: |_| program_on_path("agy"),
+    args: &["acp"],
+    agent_name: "Antigravity ACP Server",
+    version: AGY_VERSION,
+    env: no_env,
+    loopback: false,
+    setup: None,
+};

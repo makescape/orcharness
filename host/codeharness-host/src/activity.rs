@@ -192,6 +192,7 @@ mod tests {
                 "engine.claude.usage",
                 "engine.openrouter.usage",
                 "engine.opencode.usage",
+                "engine.agy.usage",
                 "engine.openai-compatible.usage"
             ]
         );
@@ -217,7 +218,10 @@ mod tests {
         ];
         let before = summarize(&others, 0);
         let providers: Vec<&str> = before.iter().map(|p| p.provider).collect();
-        assert_eq!(providers, ["chatgpt", "claude", "openrouter", "opencode"]);
+        assert_eq!(
+            providers,
+            ["chatgpt", "claude", "openrouter", "opencode", "agy"]
+        );
         let mut events = others.to_vec();
         events.push(event(
             DAY_MS,
@@ -232,8 +236,8 @@ mod tests {
             json!({ "usage": { "totalTokens": 40 } }),
         ));
         let after = summarize(&events, 0);
-        assert_eq!(after[..4], before[..], "the registry's rows unchanged");
-        let declarative = &after[4];
+        assert_eq!(after[..5], before[..], "the registry's rows unchanged");
+        let declarative = &after[5];
         assert_eq!(declarative.provider, "openai-compatible");
         assert_eq!(declarative.tasks, 1);
         assert_eq!(declarative.days[0].turns, 1);
@@ -264,8 +268,8 @@ mod tests {
                 json!({ "engine": "codeharness-opencode" }),
             ),
         ];
-        let [chatgpt, claude, _openrouter, opencode] =
-            <[_; 4]>::try_from(summarize(&events, 120)).unwrap();
+        let [chatgpt, claude, _openrouter, opencode, _agy] =
+            <[_; 5]>::try_from(summarize(&events, 120)).unwrap();
         assert_eq!((claude.days[0].day, claude.days[0].turns), (1, 1));
         assert_eq!(claude.hours[1], 1);
         assert_eq!((chatgpt.days[0].day, chatgpt.tasks), (1, 1));
@@ -298,8 +302,8 @@ mod tests {
                 json!({ "measured": true, "usage": { "totalTokens": 9 } }),
             ),
         ];
-        let [chatgpt, claude, _openrouter, opencode] =
-            <[_; 4]>::try_from(summarize(&events, 0)).unwrap();
+        let [chatgpt, claude, _openrouter, opencode, _agy] =
+            <[_; 5]>::try_from(summarize(&events, 0)).unwrap();
         assert_eq!(chatgpt.days[0].tokens, 30);
         assert_eq!(claude.days[0].tokens, 12);
         assert_eq!(opencode.days[0].tokens, 9);

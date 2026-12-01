@@ -113,12 +113,19 @@ pub(crate) fn usual_places(product: &Product, home: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
-    /// Every engine of the registry is known here, or is generic by design (none yet).
+    /// Every engine of the registry is known here, or is generic by design: Antigravity
+    /// installs and updates by its own official installer, which codeharness does not drive.
     #[test]
     fn every_engine_of_the_registry_is_described() {
         for id in crate::engines::ENGINE_IDS.iter() {
             let runtime = crate::engines::EngineChoice::parse(id).unwrap().runtime();
             if runtime.is_api() {
+                continue;
+            }
+            if runtime.id() == "agy" {
+                let product = of(runtime.id());
+                assert_eq!(product.binary, "agy");
+                assert!(product.native.is_none() && product.packages.is_empty());
                 continue;
             }
             let product = of(runtime.id());

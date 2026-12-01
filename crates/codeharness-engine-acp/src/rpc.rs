@@ -94,6 +94,11 @@ impl AgentProcess {
         })
     }
 
+    /// The agent's process, for what holds its tree (`native::tree`).
+    pub fn child(&self) -> &Child {
+        &self.child
+    }
+
     /// How the process ended, `None` while it runs (DEV-ESC-100).
     pub fn exit(&mut self) -> Option<codeharness_core::engine::EngineExit> {
         let stderr = self.stderr.lock().map(|t| t.clone()).unwrap_or_default();

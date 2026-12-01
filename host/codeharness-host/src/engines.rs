@@ -7,6 +7,7 @@
 //! sub-agents may run on any of them their session's isolation allows, and the rest of the host only asks an
 //! [`EngineChoice`] what it can do, never which engine it is.
 mod acp;
+mod acp_native;
 mod contracts;
 mod isolation;
 mod openrouter;
@@ -140,6 +141,8 @@ pub struct Entry {
     pub(crate) usage: TokenReport,
     driver: Driver,
     pub native: bool,
+    /// On trial: the window offers it under dev mode only (ACP agents, native ACP agents).
+    pub(crate) trial: bool,
     /// How its program is found on a machine (`programs`, DEV-ESC-82); `None`: its
     /// entry finds it alone (a scripted agent of the tests).
     pub(crate) program: Option<ProgramSpec>,
@@ -363,6 +366,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 tokens: "/tokenUsage/total/totalTokens",
             },
             native: false,
+            trial: false,
             driver: Driver::Native {
                 connect: connect_codex,
                 models: codex_models,
@@ -425,6 +429,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 tokens: "/total/totalTokens",
             },
             native: false,
+            trial: false,
             driver: Driver::Native {
                 connect: connect_claude,
                 models: claude_models,
@@ -444,6 +449,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     engines.push(openrouter::entry());
     let mut native = acp::entry(&codeharness_engine_acp::opencode::OPENCODE);
     native.native = true;
+    native.trial = false;
     native.driver = Driver::Native {
         connect: crate::opencode_native::connect,
         models: crate::opencode_native::models,
@@ -463,6 +469,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             .filter(|agent| agent.id != "opencode")
             .map(acp::entry),
     );
+    engines.extend(acp_native::entries());
     engines
 });
 
@@ -497,7 +504,7 @@ impl Serialize for Entry {
         if self.native {
             view.serialize_field("native", &true)?;
         }
-        view.serialize_field("trial", &matches!(self.driver, Driver::Acp(_)))?;
+        view.serialize_field("trial", &self.trial)?;
         // Where a session on it acts, before one is started; an older window ignores it.
         view.serialize_field("isolation", &self.isolation())?;
         // Where its instances billed to the API may send requests, and their key's variable.
@@ -1261,7 +1268,7 @@ mod tests {
         let refused = EngineChoice::parse("api").unwrap_err();
         assert_eq!(
             refused,
-            "moteur api non branché au harness (codex ou claude ou openrouter ou opencode)"
+            "moteur api non branché au harness (codex ou claude ou openrouter ou opencode ou agy)"
         );
         assert!(EngineChoice::parse("").is_err());
     }
@@ -1347,6 +1354,10 @@ mod tests {
                   "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false, "native": true,
                   "isolation": "native",
                   "apiEndpoints": [] },
+                { "id": "agy", "name": "Antigravity", "logo": "antigravity", "provider": "agy",
+                  "providerName": "Antigravity", "accounts": false, "modeNames": {}, "trial": true, "native": true,
+                  "isolation": "native",
+                  "apiEndpoints": [] },
             ])
         );
     }
@@ -1415,7 +1426,7 @@ mod tests {
     fn delegate_offers_the_engines_its_session_isolation_allows() {
         assert_eq!(
             ENGINE_IDS.as_slice(),
-            ["codex", "claude", "openrouter", "opencode"]
+            ["codex", "claude", "openrouter", "opencode", "agy"]
         );
         for id in ["codex", "claude", "openrouter"] {
             let engine = EngineChoice::parse(id).unwrap();
@@ -1424,11 +1435,15 @@ mod tests {
                 ["codex", "claude", "openrouter"],
                 "{id}"
             );
-            assert_eq!(engine.withheld_engines(), ["opencode"], "{id}");
+            assert_eq!(engine.withheld_engines(), ["opencode", "agy"], "{id}");
         }
-        let native = EngineChoice::parse("opencode").unwrap();
-        assert_eq!(native.agent_engines(), ENGINE_IDS.as_slice());
-        assert!(native.withheld_engines().is_empty());
+        // A native session keeps every engine but the native ACP agents on trial.
+        let everyone = ["codex", "claude", "openrouter", "opencode"];
+        for id in ["opencode", "agy"] {
+            let native = EngineChoice::parse(id).unwrap();
+            assert_eq!(native.agent_engines(), everyone, "{id}");
+            assert_eq!(native.withheld_engines(), ["agy"], "{id}");
+        }
         let agents = |id: &str| {
             Agents::new(
                 PathBuf::from("/nowhere"),
@@ -1438,9 +1453,9 @@ mod tests {
             )
         };
         assert_eq!(agents("codex").engines(), ["codex", "claude", "openrouter"]);
-        assert_eq!(agents("codex").withheld(), ["opencode"]);
-        assert_eq!(agents("opencode").engines(), ENGINE_IDS.as_slice());
-        assert!(agents("opencode").withheld().is_empty());
+        assert_eq!(agents("codex").withheld(), ["opencode", "agy"]);
+        assert_eq!(agents("opencode").engines(), everyone);
+        assert_eq!(agents("opencode").withheld(), ["agy"]);
         // Never connected from a kernel session, whatever reaches it.
         let refused = agents("codex")
             .connect("opencode", Path::new("/nowhere"), "", None)

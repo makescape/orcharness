@@ -1,6 +1,8 @@
 > Since 09/11/2026, this document describes the historical ACP driver used by the CLI and benchmarks.
 > In the app, OpenCode uses the native driver explicitly authorized by the user: native tools and
 > permissions, the CLI's usual profile, no isolation by the kernel. See `provider-instances.md`.
+> A separate native ACP driver for agents such as Antigravity's `agy`, independent of OpenCode, is proposed in
+> `acp-native-agents.md` (01/12/2026).
 
 <!-- Moved verbatim from AGENTS.md on 2026-11-08; the short English rule lives in AGENTS.md. -->
 

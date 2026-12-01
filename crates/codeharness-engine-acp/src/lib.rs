@@ -24,6 +24,7 @@ pub mod engine;
 // Answered by the bridge, which only serves on Unix (`bridge::Bridge::start`).
 #[cfg_attr(not(unix), allow(dead_code))]
 mod mcp;
+pub mod native;
 pub mod opencode;
 pub mod rpc;
 pub mod setup;
