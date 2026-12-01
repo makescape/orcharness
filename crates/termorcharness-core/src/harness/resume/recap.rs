@@ -209,27 +209,7 @@ fn recap_after(head: &str, events: &[Event]) -> String {
             capped(recap, FORKED_MAX_CHARS)
         )
     });
-    let mut recap = compose(head, before.as_deref(), events);
-    // What removed features left behind and will never come: said, so the model does not
-    // wait for it or rely on it.
-    let mail = crate::harness::mail::undelivered_mail(events);
-    if !mail.is_empty() {
-        let list: Vec<String> = mail
-            .iter()
-            .map(|(kind, id, from)| format!("{kind} {id} from {from}"))
-            .collect();
-        recap.push_str(&format!(
-            "\n\nMessages sent to you through coordination mail, a removed feature, were never \
-             delivered and never will be: {}. Their text is not shown; tell the user.",
-            list.join(", ")
-        ));
-    }
-    if events.iter().any(|e| e.kind == "kernel.state_saved") {
-        recap.push_str(
-            "\n\nPython data saved by earlier cells (`rlm.state_save`, a removed feature) is \
-             unavailable too: compute it again, or tell the user if it cannot be.",
-        );
-    }
+    let recap = compose(head, before.as_deref(), events, &left_behind(events));
     // A plan of workers it declared and that is not finished: carried on, not declared
     // again. Without the `orchestration` feature there is no `wait` to carry it on.
     #[cfg(feature = "orchestration")]
@@ -237,6 +217,31 @@ fn recap_after(head: &str, events: &[Event]) -> String {
         return format!("{recap}\n\n{plan}");
     }
     recap
+}
+
+/// What removed features left behind and will never come: said, so the model does not
+/// wait for it or rely on it. Counted in the recap's budget, never the messages' text.
+fn left_behind(events: &[Event]) -> String {
+    let mut notes = String::new();
+    let mail = crate::harness::mail::undelivered_mail(events);
+    if !mail.is_empty() {
+        let list: Vec<String> = mail
+            .iter()
+            .map(|(kind, id, from)| format!("{kind} {id} from {from}"))
+            .collect();
+        notes.push_str(&format!(
+            "\n\nMessages sent to you through coordination mail, a removed feature, were never \
+             delivered and never will be: {}. Their text is not shown; tell the user.",
+            capped(&list.join(", "), PART_MAX_CHARS)
+        ));
+    }
+    if events.iter().any(|e| e.kind == "kernel.state_saved") {
+        notes.push_str(
+            "\n\nPython data saved by earlier cells (`rlm.state_save`, a removed feature) is \
+             unavailable too: compute it again, or tell the user if it cannot be.",
+        );
+    }
+    notes
 }
 
 /// The recap a fork starts with: the turns of task `source` up to the
@@ -248,10 +253,11 @@ pub fn fork_recap(events: &[Event], source: &str, at: &str) -> String {
          that checkpoint. The Python kernel is new: variables, imports and files kept in memory \
          by earlier cells are gone."
     );
-    compose(&head, None, events)
+    compose(&head, None, events, "")
 }
 
-fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
+/// `after`: notes that end the recap, within its budget.
+fn compose(head: &str, before: Option<&str>, events: &[Event], after: &str) -> String {
     // Preserve the legacy selection for sessions that never used messaging.
     // Messaging histories use characters for every share of the recap budget.
     let messaging = events
@@ -344,8 +350,8 @@ fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
     // Newest turns first when the budget is short; shown back in order.
     // The slack covers the "left out" line and the blank lines between parts.
     let before_len = before.map_or(0, |b| size(b) + 1);
-    let mut budget =
-        RECAP_MAX_CHARS.saturating_sub(size(head) + before_len + size(&files) + OMITTED_SLACK);
+    let mut budget = RECAP_MAX_CHARS
+        .saturating_sub(size(head) + before_len + size(&files) + size(after) + OMITTED_SLACK);
     let count = past.len();
     let mut kept: Vec<String> = Vec::new();
     for part in past.iter_mut().rev() {
@@ -379,6 +385,7 @@ fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
         out.push('\n');
     }
     out.push_str(&files);
+    out.push_str(after);
     out
 }
 
