@@ -11,10 +11,11 @@ FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (code FAKE_CODE, else a pr
                    first turn and 2 in the next ones (default 1). Each turn has its own id (`U<n>`)
                    and interruption. `turn/interrupt` stops the turn's worker, which records the
                    call still waiting (`pending_at_interrupt`) and leaves it pending; only then is
-                   `turn/completed` (interrupted) sent. An answer that comes for it later is
-                   logged as `late_answer`. That a real app-server drops such a call is an
-                   assumption: its schema (0.172.0) only has a `serverRequest/resolved`
-                   notification, never observed on an interrupt here.
+                   `turn/completed` (interrupted) sent. The engine's answer that comes for it
+                   later ("Operation aborted") is logged as `late_answer`. That a real
+                   app-server accepts such an answer is an assumption: its schema (0.172.0)
+                   only has a `serverRequest/resolved` notification, never observed on an
+                   interrupt here.
 FAKE_TURN=fail_once the first turn fails (`turn/completed` with `status: failed`), later ones as `tool`
 FAKE_TURN=hang_once the first turn never completes until interrupted, later ones as `tool`
 FAKE_TURN=stream   the model writes a text delta every 0.1 s for FAKE_FOR seconds (default 2.5),

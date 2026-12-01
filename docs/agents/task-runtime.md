@@ -256,8 +256,10 @@ the machine host (desktop, SSH) has no setting and keeps 64; Terminal-Bench lift
   (`EngineExit { cap: true }`, which the restart budget does not count); the same session refuses another prompt
   ("session Claude arrêtée"), so the host starts a new Claude Code with the journal's summary in its instructions on
   the next message (`engine-restarts.md`). Codex receives `turn/interrupt` and keeps its thread: the next message is a
-  new turn on it. The call left pending is never answered. What a real app-server does with it is an unverified
-  assumption: the fake keeps it pending and the test checks no late answer is sent; the 0.172.0 schema has a
+  new turn on it. Once Codex confirms the interrupted turn (`turn/completed`, waited up to 3 s), the call left pending
+  is answered with a failed result, "Operation aborted" (the text pi gives such a call), never before: an answer
+  earlier would let the model go on. Without that confirmation it stays unanswered. What a real app-server does with
+  the late answer is unverified: the fake logs it (`late_answer`), and the 0.172.0 schema has a
   `serverRequest/resolved` notification (which the engine ignores), but no observation shows an interrupt emits it.
 - **Next message.** A new turn with its own count.
 
@@ -490,8 +492,8 @@ What was queued behind it:
 the model. A stop does not answer it: running the interrupted cell again is what a stop must prevent. Claude Code and an
 ACP agent are stopped: the call dies with the process, and the next session starts from the journal's summary, in
 which a call without a result stays ambiguous and is never replayed ([History and resume](#history-and-resume)). Codex
-keeps its thread: the dynamic tool call is left pending after `turn/interrupt`, as at the tool-call limit. What a real
-app-server records for it is not verified. pi and Unharnessed own their history, so they close such a call at the next
+keeps its thread: the dynamic tool call is answered "Operation aborted" once `turn/completed` confirms the interrupt,
+as at the tool-call limit. What a real app-server records for it is not verified. pi and Unharnessed own their history, so they close such a call at the next
 request: pi gives every call not yet run an "Operation aborted" result and repairs calls left without one with "No
 result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops the batch and runs the same repair
 (`agent_loop/tools.rs`, `transform_messages.rs`).

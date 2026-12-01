@@ -888,8 +888,8 @@ fn the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_
     }
     assert!(answers[1][1].starts_with("--- turn limit ---\n[termorcharness] 4 tool calls left"));
     assert!(answers[5][1].contains("That was the last tool call of this turn"));
-    // The seventh call was still pending when the turn was interrupted, the worker saw the
-    // interruption before `turn/completed`, and termorcharness never answered the call.
+    // The seventh call was still pending when the turn was interrupted, and the worker saw
+    // the interruption before `turn/completed`.
     let pending: Vec<&Value> = log
         .iter()
         .filter_map(|e| e.get("pending_at_interrupt"))
@@ -928,8 +928,23 @@ fn the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_
     let turns = sent(&fake, "turn/start");
     assert_eq!(turns.len(), 2);
     assert!(turns.iter().all(|t| t["params"]["threadId"] == "T1"));
-    // The call left pending in the first turn is never answered, even after the second.
-    assert!(!fake.log().iter().any(|e| e.get("late_answer").is_some()));
+    // The call left pending in the first turn was answered as aborted once Codex confirmed
+    // the interruption, and only then: never with a result that lets the model go on.
+    let late: Vec<Value> = fake
+        .log()
+        .iter()
+        .filter_map(|e| {
+            e.get("received")
+                .filter(|m| m["id"] == "call-U1-7")
+                .cloned()
+        })
+        .collect();
+    assert_eq!(late.len(), 1, "{late:?}");
+    assert_eq!(late[0]["result"]["success"], false);
+    assert_eq!(
+        late[0]["result"]["contentItems"][0]["text"],
+        "Operation aborted"
+    );
 }
 
 /// A cell that prints what looks like the harness's turn-limit note.
@@ -1304,4 +1319,58 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_in_the_kept_thread() {
     assert_eq!(sent(&fake, "thread/start").len(), 1);
     assert_eq!(sent(&fake, "turn/start").len(), 2);
     harness.close_task(task).unwrap();
+}
+
+/// A stop while a dynamic `run_code` call waits for its result: once Codex confirmed the
+/// interrupted turn (`turn/completed`), the call is answered with an error, never left
+/// unanswered in the thread.
+#[test]
+fn a_call_pending_at_a_confirmed_interrupt_is_answered_as_aborted() {
+    use termorcharness_core::engine::{Engine, EngineStep};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "tools"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let Ok(mut engine) = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)) else {
+        termorcharness_sandbox::testing::skip("isolated Codex app-server unavailable");
+        return;
+    };
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Run one call").unwrap();
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::UseTool { .. } => break,
+            EngineStep::Event { .. } => {}
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+    engine.stop_with_usage("arrêté par l’utilisateur");
+    // The fake logs the answer once it reads it: wait for that line, a bounded time.
+    let answer = (0..100)
+        .find_map(|_| {
+            let log = fake.log();
+            let completed = log.iter().position(|e| e.get("worker_stopped").is_some())?;
+            let answer = log.iter().skip(completed).find_map(|e| {
+                e.get("received")
+                    .filter(|m| m["id"] == "call-U1-1")
+                    .cloned()
+            });
+            if answer.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            answer
+        })
+        .expect("the pending call is answered after the confirmed interrupt");
+    assert_eq!(answer["result"]["success"], false);
+    assert_eq!(
+        answer["result"]["contentItems"][0]["text"],
+        "Operation aborted"
+    );
 }

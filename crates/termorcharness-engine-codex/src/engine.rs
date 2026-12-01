@@ -957,6 +957,14 @@ impl Engine for CodexEngine {
                         self.turn_completed =
                             params.pointer("/turn/status").and_then(Value::as_str)
                                 == Some("completed");
+                        // The turn is over: a call it left waiting can no longer let the
+                        // model go on, and an answer keeps the thread free of a dangling
+                        // call (the same text Claude gets, `engine/mcp.rs`).
+                        if let Some(id) = self.pending_call.take() {
+                            let _ = self
+                                .server
+                                .respond(&id, dynamic_response(false, "Operation aborted"));
+                        }
                         break;
                     }
                     _ => {}
