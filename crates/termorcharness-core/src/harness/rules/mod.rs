@@ -57,23 +57,35 @@ pub fn native_user_rules() -> Vec<NativeUserRules> {
 
 /// The user's rules files: termorcharness's `own`, then each agent's native file. An
 /// agent whose native file is there gets it in place of termorcharness's, as it would
-/// natively; one without gets termorcharness's.
+/// natively; one without gets termorcharness's. Only a file `engine` reads stops the
+/// task when it does not read: another engine's is left out, and its own turns say so.
 fn user_files(
     own: Option<&Path>,
     natives: &[NativeUserRules],
+    engine: RulesFor,
 ) -> Result<Vec<UserRules>, RulesError> {
     let mut found = Vec::new();
     for native in natives {
         for candidate in &native.candidates {
-            if let Some(file) = read_user(Some(candidate))? {
-                found.push(file.for_engines(native.audience));
-                break;
+            match read_user(Some(candidate)) {
+                Ok(Some(file)) => {
+                    found.push(file.for_engines(native.audience));
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) if native.audience.reaches(engine) => return Err(error),
+                Err(_) => break,
             }
         }
     }
     let missing = |audience| !found.iter().any(|f: &UserRules| f.audience() == audience);
     let shared = Audience::others_and(missing(Audience::Claude), missing(Audience::Codex));
-    let mut files: Vec<UserRules> = read_user(own)?
+    let own = match read_user(own) {
+        Ok(file) => file,
+        Err(error) if shared.reaches(engine) => return Err(error),
+        Err(_) => None,
+    };
+    let mut files: Vec<UserRules> = own
         .map(|file| file.for_engines(shared))
         .into_iter()
         .collect();
@@ -119,11 +131,12 @@ pub(super) fn relative_dir(root: &Path, dir: &Path) -> String {
 
 impl Harness {
     /// The user's rules files, read before anything of the task is made ([`user_files`]).
-    /// An unreadable one stops the task there.
-    pub(super) fn user_rules(&self) -> Result<Vec<UserRules>, HarnessError> {
+    /// One that `engine` needs and that does not read stops the task there.
+    pub(super) fn user_rules(&self, engine: RulesFor) -> Result<Vec<UserRules>, HarnessError> {
         Ok(user_files(
             self.config.user_rules.as_deref(),
             &self.config.native_user_rules,
+            engine,
         )?)
     }
 
@@ -142,7 +155,7 @@ impl Harness {
             task.engine = engine;
             self.refresh_mcp(task)?;
         }
-        let user = self.user_rules()?;
+        let user = self.user_rules(engine)?;
         let rules = Rules::read(&task.worktree.path, &task.rules.dir, &user);
         if rules.same_as(&task.rules.journal()) {
             return Ok(());
@@ -169,6 +182,35 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_does_not_read_stops_only_the_engines_that_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // Folders where files are expected: there, and unreadable.
+        let (claude, own) = (
+            dir.path().join("claude/CLAUDE.md"),
+            dir.path().join("own/AGENTS.md"),
+        );
+        std::fs::create_dir_all(&claude).unwrap();
+        let natives = [NativeUserRules {
+            audience: Audience::Claude,
+            candidates: vec![claude.clone()],
+        }];
+        assert!(user_files(None, &natives, RulesFor::Claude).is_err());
+        assert!(user_files(None, &natives, RulesFor::Codex)
+            .unwrap()
+            .is_empty());
+        assert!(user_files(None, &natives, RulesFor::Other)
+            .unwrap()
+            .is_empty());
+        // termorcharness's file broken: no stop for an engine with its own file.
+        std::fs::remove_dir(&claude).unwrap();
+        std::fs::write(&claude, "Claude rule.").unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let read = user_files(Some(&own), &natives, RulesFor::Claude).unwrap();
+        assert_eq!(read.len(), 1);
+        assert!(user_files(Some(&own), &natives, RulesFor::Codex).is_err());
+    }
+
+    #[test]
     fn a_native_user_file_replaces_termorcharness_s_for_its_engine_only() {
         let dir = tempfile::tempdir().unwrap();
         let write = |path: &str, text: &str| {
@@ -190,7 +232,7 @@ mod tests {
         let own = dir.path().join("termorcharness/AGENTS.md");
         write("termorcharness/AGENTS.md", "Own rule.");
         let blocks = || {
-            let users = user_files(Some(&own), &natives).unwrap();
+            let users = user_files(Some(&own), &natives, RulesFor::Other).unwrap();
             let rules = Rules::read(dir.path(), "", &users);
             RulesFor::ALL.map(|engine| rules.block(engine).unwrap_or_default().to_owned())
         };

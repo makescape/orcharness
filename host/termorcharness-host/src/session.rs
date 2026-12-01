@@ -844,6 +844,7 @@ fn run(
     let identity = Identity {
         account: spec.journaled_account(),
         instance: Some(spec.instance().to_string()),
+        engine: Some(spec.engine.id().to_owned()),
     };
     let mut worker_notes = None;
     let opened = match spec.origin {
@@ -868,7 +869,7 @@ fn run(
             .map(|task| (task, None)),
         // The engine starts a new conversation: the recap tells it what came before.
         Origin::Reopen => harness
-            .reopen_task(&spec.task_id)
+            .reopen_task_on(&spec.task_id, Some(spec.engine.id()))
             .map(|reopened| (reopened.task, Some(reopened.recap))),
         // Created for its coordinator: its note goes first, as a recap would, and stays
         // first for an engine started again ([`Launch`]).

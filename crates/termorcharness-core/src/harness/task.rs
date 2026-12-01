@@ -112,6 +112,10 @@ pub(super) fn mcp_timeout(config: &super::HarnessConfig) -> Duration {
 pub struct Identity {
     pub account: Option<String>,
     pub instance: Option<String>,
+    /// The registry id of the engine the task runs on, when the caller knows it: its
+    /// agent's own user files (rules, skills, MCP servers) are read for it from the
+    /// start, the kernel's readable folders included. Not journaled.
+    pub engine: Option<String>,
 }
 
 impl Identity {
@@ -120,6 +124,7 @@ impl Identity {
         Self {
             account: account.map(str::to_owned),
             instance: None,
+            engine: None,
         }
     }
 }
@@ -136,6 +141,11 @@ pub(super) struct Start {
 }
 
 impl Start {
+    /// The engine of the task, as its caller said ([`Identity::engine`]).
+    pub(super) fn engine(&self) -> rules::RulesFor {
+        rules::RulesFor::of(self.identity.engine.as_deref().unwrap_or_default())
+    }
+
     pub fn new(mode: PermissionMode, identity: Identity) -> Self {
         Self {
             mode,
@@ -608,7 +618,7 @@ impl Harness {
         start: Start,
     ) -> Result<Task, HarnessError> {
         let python = self.preflight(task_id)?;
-        let user = self.user_rules()?;
+        let user = self.user_rules(start.engine())?;
         // Resolved once: what is checked here is what git is then run in.
         let repo = &termorcharness_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
@@ -686,7 +696,9 @@ impl Harness {
         system: Option<BoundSystem>,
     ) -> Result<Task, HarnessError> {
         let python = self.preflight(task_id)?;
-        let user = self.user_rules()?;
+        let user = self.user_rules(rules::RulesFor::of(
+            identity.engine.as_deref().unwrap_or_default(),
+        ))?;
         if !self.journal.task_events(task_id)?.is_empty() {
             return Err(HarnessError::TaskExists(task_id.into()));
         }
@@ -765,7 +777,7 @@ impl Harness {
         if sandbox::backend() != Some(sandbox::CONTAINER) {
             return Err(HarnessError::InPlace);
         }
-        let user = self.user_rules()?;
+        let user = self.user_rules(Default::default())?;
         let scratch = self.scratch(task_id)?;
         // termorcharness's repository for the task lives in its data, never in the task directory.
         let git_dir = self.config.data_dir.join("repos").join(task_id);
@@ -810,7 +822,12 @@ impl Harness {
         git_dir: Option<&Path>,
         Start {
             mode,
-            identity: Identity { account, instance },
+            identity:
+                Identity {
+                    account,
+                    instance,
+                    engine,
+                },
             forked_from,
             mut worker,
             system,
@@ -877,6 +894,9 @@ impl Harness {
             .and_then(super::workers::journaled_coordinator_of);
         task.rules = rules;
         task.system = system;
+        if let Some(engine) = engine {
+            task.set_engine(&engine);
+        }
         if !self.config.budget.is_empty() {
             self.set_budget(&mut task, self.config.budget.clone())?;
         }

@@ -258,6 +258,90 @@ mod tests {
         assert_eq!(names(RulesFor::Other), ["own"]);
     }
 
+    /// A task created and reopened on Claude may run the scripts of Claude's own
+    /// user skills in its sandboxed kernel: the engine is known before the kernel's
+    /// readable folders are.
+    #[test]
+    fn a_native_skill_s_scripts_are_readable_by_the_kernel_from_creation_and_reopening() {
+        use crate::engine::ScriptedEngine;
+        use crate::harness::{HarnessConfig, Identity, NullSink};
+        use crate::permissions::{Decision, PermissionMode, StaticApprover};
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("claude-home/skills");
+        let script = native.join("x/scripts/run.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(
+            native.join("x/SKILL.md"),
+            "---\nname: x\ndescription: Does x.\n---\nRun scripts/run.py.\n",
+        )
+        .unwrap();
+        std::fs::write(&script, "print('native-script-ok')\n").unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.native_user_skills = vec![NativeUserSkills {
+            engine: RulesFor::Claude,
+            dir: native.clone(),
+        }];
+        let approver = std::sync::Arc::new(StaticApprover(Decision::Allow));
+        let harness = Harness::open(config, approver, std::sync::Arc::new(NullSink)).unwrap();
+        let read = format!(
+            "print(open({:?}).read())",
+            termorcharness_platform::canonicalize(&script)
+                .unwrap()
+                .display()
+                .to_string()
+        );
+        let printed = |task: &mut Task| {
+            let mut engine = ScriptedEngine::from_cells(&[read.as_str()]);
+            harness.run_turn(task, "Run", &mut engine).unwrap();
+            let events = harness.journal().task_events(&task.id).unwrap();
+            events
+                .iter()
+                .filter(|e| e.kind == "kernel.output" && e.turn == Some(task.turn()))
+                .map(|e| e.payload["text"].as_str().unwrap_or("").to_owned())
+                .collect::<String>()
+        };
+        let identity = Identity {
+            engine: Some("claude".into()),
+            ..Identity::default()
+        };
+        let mut task = harness
+            .create_task_as(&repo, "native-1", "HEAD", PermissionMode::Auto, identity)
+            .unwrap();
+        assert_eq!(task.skills.skills[0].name, "x");
+        assert!(printed(&mut task).contains("native-script-ok"));
+        harness.close_task(task).unwrap();
+        let mut task = harness
+            .reopen_task_on("native-1", Some("claude"))
+            .unwrap()
+            .task;
+        assert!(printed(&mut task).contains("native-script-ok"));
+        harness.close_task(task).unwrap();
+    }
+
     #[test]
     fn the_folders_denied_go_down_to_the_session_folder() {
         let root = Path::new("/w");
