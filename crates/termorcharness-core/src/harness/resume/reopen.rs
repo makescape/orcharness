@@ -1203,7 +1203,13 @@ mod tests {
             .unwrap();
         assert_eq!(output["value"], "42");
         assert_eq!(started(&harness), kernels, "the kernel was started again");
+        // No name bound anew: the closing does not wait on the same slow snapshot again.
         harness.close_task(task).unwrap();
+        let events = harness.journal().task_events("slow-1").unwrap();
+        let again = last(&events, "kernel.snapshot");
+        assert_eq!(again["error"], "timed_out");
+        assert!(again["durationMs"].as_u64().unwrap() < 1000, "{again}");
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
     }
 
     /// A restore that takes longer than a cell may kills that new kernel: a clean one
