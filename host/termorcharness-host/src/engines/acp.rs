@@ -190,7 +190,6 @@ mod tests {
     #[test]
     fn opencode_starts_from_the_registry_as_a_kernel_engine() {
         use crate::programs::{Program, Source};
-        use std::os::unix::fs::PermissionsExt;
         if termorcharness_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
@@ -228,7 +227,7 @@ mod tests {
         }
         // `opencode acp`, as the registry starts it: the scripted agent, named OpenCode.
         let program = dir.path().join("opencode");
-        std::fs::write(
+        crate::executable_fixture::write(
             &program,
             format!(
                 "#!/bin/sh\nexec {:?} {:?} FAKE_NAME=OpenCode FAKE_VERSION=2.2.6 FAKE_TURN=tool \"$@\"\n",
@@ -238,9 +237,8 @@ mod tests {
                     "/../../crates/termorcharness-engine-acp/tests/fake_acp.py"
                 ),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let chosen = Choice {
             engine: "opencode",
             name: "OpenCode",

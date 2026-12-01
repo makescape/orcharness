@@ -11,6 +11,8 @@
 //! (`termorcharness_sandbox::testing::skip`, which names the version found), unless
 //! `TERMORCHARNESS_CONTRACT_REQUIRED=1`: then they fail.
 #![cfg(unix)]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -744,19 +746,17 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
         return;
     };
     // Fail on the presence of the variable before handing off to the real binary.
-    use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.path().join("opencode-check-env");
     let clean_calls = dir.path().join("clean-calls");
     let log = termorcharness_engine_acp::setup::shell_quote(clean_calls.to_str().unwrap());
     let real = termorcharness_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap());
-    std::fs::write(
+    executable_fixture::write(
         &wrapper,
         format!(
             "#!/bin/sh\nif [ \"${{{TOKEN}+x}}\" = x ]; then\n  echo 'Jeton hôte transmis à OpenCode' >&2\n  exit 1\nfi\nprintf '%s\\n' \"$*\" >> {log} || exit 1\nexec {real} \"$@\"\n"
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
     config.program[0] = wrapper.into_os_string();
     let version = config.installed_version();
     let providers = config.providers();

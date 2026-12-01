@@ -11,6 +11,9 @@ mod accounts;
 mod api;
 mod cli;
 mod engines;
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 mod flags;
 mod journal;
 mod programs;

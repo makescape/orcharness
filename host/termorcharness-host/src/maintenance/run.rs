@@ -223,14 +223,12 @@ pub(crate) fn run_update(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     /// An executable script at `path`.
     pub(crate) fn script(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::executable_fixture::write(path, format!("#!/bin/sh\n{body}\n"), 0o755);
     }
 
     fn action(executable: PathBuf, args: &[&str]) -> UpdateAction {

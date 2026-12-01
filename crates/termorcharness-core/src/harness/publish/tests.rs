@@ -705,7 +705,6 @@ fn a_credential_in_the_remote_url_never_reaches_the_journal_or_the_error() {
 /// A `gh` that logs its arguments and answers `auth status` with `auth`.
 #[cfg(unix)]
 fn fake_gh(dir: &Path, auth: i32) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let log = dir.join("gh.log");
     let program = dir.join(format!("gh-{auth}"));
     let script = format!(
@@ -713,8 +712,7 @@ fn fake_gh(dir: &Path, auth: i32) -> (PathBuf, PathBuf) {
         log.display(),
         log.display()
     );
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::executable_fixture::write(&program, script, 0o755);
     (program, log)
 }
 

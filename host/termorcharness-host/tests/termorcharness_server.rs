@@ -10,9 +10,10 @@
 //! with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined` for
 //! Landlock, or without them for the fallback (`docs/agents/remote-hosts.md`).
 #![cfg(target_os = "linux")]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -91,7 +92,7 @@ fn agent(dir: &Path, python: &Path, canary: &Path) -> PathBuf {
     )
     .unwrap();
     let script = dir.join("opencode");
-    std::fs::write(
+    executable_fixture::write(
         &script,
         format!(
             "#!/bin/sh\nexec '{}' '{FAKE}' FAKE_NAME=OpenCode FAKE_VERSION={} FAKE_TURN=code '{}' \"$@\"\n",
@@ -99,9 +100,8 @@ fn agent(dir: &Path, python: &Path, canary: &Path) -> PathBuf {
             termorcharness_engine_acp::opencode::OPENCODE_VERSION,
             format_args!("FAKE_CODE={}", code.display()),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     script
 }
 

@@ -534,7 +534,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_login_script_runs_the_program_with_the_agent_environment_only() {
-        use std::os::unix::fs::PermissionsExt;
         const PROXY: &str =
             "https://fixture:p'ass word@proxy.invalid:8080\nUNRELATED=not-an-assignment\n";
         const CA: &str = "/test/company CA.pem";
@@ -542,7 +541,7 @@ mod tests {
         let folder = dir.path().join("dossier de l'agent");
         std::fs::create_dir_all(&folder).unwrap();
         let program = dir.path().join("faux programme");
-        std::fs::write(
+        crate::executable_fixture::write(
             &program,
             r#"#!/bin/sh
 pwd > "$OUT/pwd"
@@ -556,9 +555,8 @@ if [ -r "/proc/$$/cmdline" ]; then
 fi
 IFS= read -r input && printf '%s' "$input" > "$OUT/input"
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         let env = vec![
@@ -587,15 +585,14 @@ IFS= read -r input && printf '%s' "$input" > "$OUT/input"
         assert!(!text.contains(CA));
         // Record the transient env invocation before the real env replaces its own process.
         let env_wrapper = dir.path().join("record env");
-        std::fs::write(
+        crate::executable_fixture::write(
             &env_wrapper,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexec /usr/bin/env \"$@\"\n",
                 shell_quote(out.join("env-args").to_str().unwrap()),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&env_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let script = dir.path().join("login.sh");
         let instrumented = text.replacen(
             "/usr/bin/env",
