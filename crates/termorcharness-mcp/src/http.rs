@@ -18,10 +18,11 @@ pub struct Url {
 
 impl Url {
     pub fn parse(text: &str) -> Result<Self, String> {
+        // A reason never quotes the URL: any part of it may be a credential.
         let (secure, rest) = match (text.strip_prefix("https://"), text.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
             (None, Some(rest)) => (false, rest),
-            (None, None) => return Err(format!("{text} : URL http:// ou https:// attendue")),
+            (None, None) => return Err("URL refusée : http:// ou https:// attendu".into()),
         };
         let (authority, path) = match rest.find(['/', '?']) {
             Some(i) if rest[i..].starts_with('/') => (&rest[..i], rest[i..].to_string()),
@@ -29,13 +30,13 @@ impl Url {
             None => (rest, "/".to_string()),
         };
         if authority.is_empty() || authority.contains('@') {
-            return Err(format!("{text} : hôte absent ou identifiants dans l'URL"));
+            return Err("URL refusée : hôte absent ou identifiants".to_owned());
         }
         let (host, port) = match authority.strip_prefix('[') {
             Some(bracketed) => {
                 let (host, after) = bracketed
                     .split_once(']')
-                    .ok_or_else(|| format!("{text} : adresse IPv6 non fermée"))?;
+                    .ok_or_else(|| "URL refusée : adresse IPv6 non fermée".to_owned())?;
                 (host, after.strip_prefix(':'))
             }
             None => match authority.rsplit_once(':') {
@@ -46,12 +47,12 @@ impl Url {
         let port = match port {
             Some(port) => port
                 .parse::<u16>()
-                .map_err(|_| format!("{text} : port invalide"))?,
+                .map_err(|_| "URL refusée : port invalide".to_owned())?,
             None if secure => 443,
             None => 80,
         };
         if host.is_empty() {
-            return Err(format!("{text} : hôte absent"));
+            return Err("URL refusée : hôte absent".to_owned());
         }
         Ok(Self {
             secure,
@@ -335,6 +336,25 @@ pub fn next_event(reader: &mut impl BufRead) -> io::Result<Option<Event>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_url_never_shows_its_credentials() {
+        for url in [
+            "https://user:hunter2pass@host/mcp",
+            "https://user:hunter2pass@[::1/mcp",
+            "https://user:hunter2pass@/mcp",
+            "user:hunter2pass@host/mcp",
+            "https://host:port?key=hunter2pass",
+            "https://me:hunter2#pass@host/mcp",
+        ] {
+            let error = Url::parse(url).unwrap_err();
+            assert!(error.starts_with("URL refusée : "), "{url}: {error}");
+            assert!(
+                !error.contains("hunter2") && !error.contains("host"),
+                "{url}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn urls_resolve_like_a_browser_and_refuse_what_the_client_cannot_do() {

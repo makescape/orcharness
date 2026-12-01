@@ -11,9 +11,15 @@ use std::path::Path;
 pub const RULES_LIMIT: usize = 32 * 1024;
 /// Read of one file, for its digest; what the model gets is cut at [`RULES_LIMIT`].
 pub(super) const FILE_LIMIT: u64 = 256 * 1024;
-/// The rule files of a folder. With both, each engine reads the one it reads
-/// natively: Claude Code `CLAUDE.md`, the others `AGENTS.md`; one alone serves all.
-const NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+/// The rule files of a folder. Each engine reads the ones it reads natively: Claude
+/// Code `CLAUDE.md` then `CLAUDE.local.md`, Codex `AGENTS.override.md` in place of
+/// `AGENTS.md`, the others `AGENTS.md`; `AGENTS.md` or `CLAUDE.md` alone serves all.
+const NAMES: [&str; 4] = [
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+];
 /// `@path` inclusions within inclusions.
 pub(super) const MAX_DEPTH: usize = 4;
 
@@ -42,15 +48,16 @@ pub enum Origin {
 
 /// The engine a block of rules is for: through termorcharness, each gets the files it
 /// would read natively ([`Audience`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RulesFor {
     Claude,
     Codex,
+    #[default]
     Other,
 }
 
 impl RulesFor {
-    const ALL: [RulesFor; 3] = [RulesFor::Claude, RulesFor::Codex, RulesFor::Other];
+    pub(super) const ALL: [RulesFor; 3] = [RulesFor::Claude, RulesFor::Codex, RulesFor::Other];
 
     /// From an engine's id in the registry: `claude`, `codex`, an ACP agent's.
     pub fn of(engine: &str) -> Self {
@@ -75,10 +82,16 @@ pub enum Audience {
     /// A file only Claude Code reads natively: the user's `CLAUDE.md`, or a project
     /// `CLAUDE.md` beside an `AGENTS.md`.
     Claude,
-    /// The user's `AGENTS.md` of Codex.
+    /// A file only Codex reads natively: the user's `AGENTS.md` of Codex, or a
+    /// project `AGENTS.override.md`.
     Codex,
     /// A project `AGENTS.md` beside a `CLAUDE.md`.
     NotClaude,
+    /// A project `AGENTS.md` beside an `AGENTS.override.md`, or termorcharness's user
+    /// file when Codex has its own.
+    NotCodex,
+    /// Neither Claude Code nor Codex: each has its own file instead.
+    Other,
 }
 
 impl Audience {
@@ -88,6 +101,18 @@ impl Audience {
             Audience::Claude => engine == RulesFor::Claude,
             Audience::Codex => engine == RulesFor::Codex,
             Audience::NotClaude => engine != RulesFor::Claude,
+            Audience::NotCodex => engine != RulesFor::Codex,
+            Audience::Other => engine == RulesFor::Other,
+        }
+    }
+
+    /// The other engines, and Claude Code and Codex when `claude` and `codex` say so.
+    pub fn others_and(claude: bool, codex: bool) -> Self {
+        match (claude, codex) {
+            (true, true) => Audience::All,
+            (false, true) => Audience::NotClaude,
+            (true, false) => Audience::NotCodex,
+            (false, false) => Audience::Other,
         }
     }
 
@@ -129,6 +154,8 @@ pub struct Rules {
     pub bytes: usize,
     /// Whether a block was cut.
     pub truncated: bool,
+    /// The user's files that do not read, and the engines they are for.
+    unread: Vec<(Audience, String)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -144,6 +171,9 @@ pub struct UserRules {
     path: String,
     data: Vec<u8>,
     audience: Audience,
+    /// Why it does not read, for engines other than the one it was read for: theirs
+    /// say it rather than take another file in its place ([`Rules::check`]).
+    unread: Option<String>,
 }
 
 impl UserRules {
@@ -151,6 +181,20 @@ impl UserRules {
     pub fn for_engines(mut self, audience: Audience) -> Self {
         self.audience = audience;
         self
+    }
+
+    pub(super) fn audience(&self) -> Audience {
+        self.audience
+    }
+
+    /// A file of `audience` that does not read, kept as `error`.
+    pub(super) fn unread(error: &RulesError, audience: Audience) -> Self {
+        Self {
+            path: error.path.clone(),
+            data: Vec::new(),
+            audience,
+            unread: Some(error.to_string()),
+        }
     }
 }
 
@@ -176,6 +220,7 @@ pub fn read_user(path: Option<&Path>) -> Result<Option<UserRules>, RulesError> {
         path: path.display().to_string(),
         data,
         audience: Audience::All,
+        unread: None,
     }))
 }
 
@@ -190,8 +235,13 @@ impl Rules {
     /// user's files (read before, [`read_user`]). A file of the folder that cannot be
     /// read is left out and listed in `skipped`.
     pub fn read(root: &Path, dir: &str, users: &[UserRules]) -> Self {
+        let unread: Vec<(Audience, String)> = users
+            .iter()
+            .filter_map(|user| Some((user.audience, user.unread.clone()?)))
+            .collect();
         let mut reads: Vec<Read> = users
             .iter()
+            .filter(|user| user.unread.is_none())
             .map(|user| {
                 let mut read = read_of(user.path.clone(), Origin::User, &user.data);
                 read.file.audience = user.audience;
@@ -213,18 +263,43 @@ impl Rules {
                     }),
                 }
             }
-            let both = found.len() == NAMES.len();
+            let has = |wanted: &str| found.iter().any(|(name, _, _)| *name == wanted);
+            // Claude Code reads no AGENTS.md beside a CLAUDE.md or a CLAUDE.local.md
+            // (its default `claude-md-or-agents-md`).
+            let (agents, claude, codex) = (
+                has("AGENTS.md"),
+                has("CLAUDE.md") || has("CLAUDE.local.md"),
+                has("AGENTS.override.md"),
+            );
             for (name, path, data) in found {
-                let audience = match (both, name) {
-                    (false, _) => Audience::All,
-                    (true, "CLAUDE.md") => Audience::Claude,
-                    (true, _) => Audience::NotClaude,
+                let audience = match name {
+                    "AGENTS.override.md" => Audience::Codex,
+                    "CLAUDE.local.md" => Audience::Claude,
+                    "CLAUDE.md" if agents => Audience::Claude,
+                    "CLAUDE.md" => Audience::others_and(true, !codex),
+                    _ => Audience::others_and(!claude, !codex),
                 };
                 let at = (root, audience);
                 include(at, path, &data, 0, &mut seen, &mut reads, &mut skipped);
             }
         }
-        Self::assemble(dir, reads, skipped)
+        Self {
+            unread,
+            ..Self::assemble(dir, reads, skipped)
+        }
+    }
+
+    /// Whether `engine` may have its rules: not when a user's file it reads does not
+    /// read, whose error it then gets (a sub-agent on another engine than the turn's).
+    pub fn check(&self, engine: RulesFor) -> Result<(), String> {
+        match self
+            .unread
+            .iter()
+            .find(|(audience, _)| audience.reaches(engine))
+        {
+            Some((_, error)) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 
     fn assemble(dir: &str, reads: Vec<Read>, skipped: Vec<Skipped>) -> Self {
@@ -253,6 +328,7 @@ impl Rules {
             skipped,
             bytes,
             truncated,
+            unread: Vec::new(),
         }
     }
 
@@ -512,6 +588,40 @@ mod tests {
         assert_eq!(rules.journal()["files"][2]["for"], "codex");
         assert_eq!(RulesFor::of("claude"), RulesFor::Claude);
         assert_eq!(RulesFor::of("opencode"), RulesFor::Other);
+    }
+
+    #[test]
+    fn an_override_wins_for_codex_and_claude_local_md_replaces_agents_md_for_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "AGENTS.md", "Agents rule.");
+        write(root, "AGENTS.override.md", "Override rule.");
+        write(root, "CLAUDE.local.md", "Local rule.");
+        write(root, "app/CLAUDE.md", "App Claude rule.");
+        write(root, "app/AGENTS.override.md", "App override.");
+        let rules = Rules::read(root, "app", &[]);
+        let block = |engine| rules.block(engine).unwrap().to_owned();
+        let (claude, codex, other) = (
+            block(RulesFor::Claude),
+            block(RulesFor::Codex),
+            block(RulesFor::Other),
+        );
+        assert!(codex.contains("Override rule.") && codex.contains("App override."));
+        assert!(!codex.contains("Agents rule.") && !codex.contains("Local rule."));
+        assert!(!codex.contains("App Claude rule."));
+        // Claude Code reads no AGENTS.md beside a CLAUDE.local.md, as natively.
+        assert!(claude.contains("Local rule.") && !claude.contains("Agents rule."));
+        assert!(claude.contains("App Claude rule.") && !claude.contains("override"));
+        assert!(other.contains("Agents rule.") && other.contains("App Claude rule."));
+        assert!(!other.contains("Override") && !other.contains("Local rule."));
+        let journal = rules.journal();
+        let audience: Vec<&str> = journal["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["for"].as_str().unwrap_or("all"))
+            .collect();
+        assert_eq!(audience, ["other", "codex", "claude", "codex", "not_codex"]);
     }
 
     #[test]

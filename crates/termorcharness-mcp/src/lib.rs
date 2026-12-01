@@ -355,6 +355,8 @@ impl Client {
 /// The task's MCP servers and their open connections.
 pub struct Hub {
     servers: Vec<ServerSpec>,
+    /// Each server's secrets, sorted once ([`redact::Masks`]).
+    masks: BTreeMap<String, redact::Masks>,
     clients: BTreeMap<String, Client>,
     timeout: Duration,
     tls: Tls,
@@ -365,8 +367,13 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(servers: Vec<ServerSpec>, timeout: Duration) -> Self {
+        let masks = servers
+            .iter()
+            .map(|spec| (spec.name.clone(), redact::Masks::new(&spec.secrets)))
+            .collect();
         Self {
             servers,
+            masks,
             clients: BTreeMap::new(),
             timeout,
             tls: Tls::default(),
@@ -467,8 +474,8 @@ impl Hub {
     }
 
     fn mask(&self, name: &str, text: &str) -> String {
-        match self.servers.iter().find(|s| s.name == name) {
-            Some(spec) => spec.mask(text),
+        match self.masks.get(name) {
+            Some(masks) => masks.text(text).into_owned(),
             None => text.to_owned(),
         }
     }
@@ -523,7 +530,7 @@ impl Hub {
         let mut listing = serde_json::Map::new();
         for name in names {
             let entry = match self.with_client(&name, Client::list_tools) {
-                Ok(tools) => Value::Array(tools),
+                Ok(tools) => self.masked(&name, Value::Array(tools)),
                 Err(error) if server.is_some() => return Err(error),
                 Err(error) => json!({ "error": error }),
             };
@@ -532,10 +539,19 @@ impl Hub {
         Ok(Value::Object(listing))
     }
 
-    /// The MCP `tools/call` result as the server sent it (`content`, `isError`…).
+    /// The MCP `tools/call` result as the server sent it (`content`, `isError`…), the
+    /// server's secrets masked in it: a result with `isError` may echo a header.
     pub fn call(&mut self, server: &str, tool: &str, arguments: Value) -> Result<Value, String> {
         let params = json!({ "name": tool, "arguments": arguments });
         self.with_client(server, |client| client.request("tools/call", params))
+            .map(|result| self.masked(server, result))
+    }
+
+    fn masked(&self, name: &str, mut value: Value) -> Value {
+        if let Some(masks) = self.masks.get(name) {
+            masks.value(&mut value);
+        }
+        value
     }
 }
 

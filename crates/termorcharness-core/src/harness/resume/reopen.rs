@@ -20,8 +20,19 @@ impl Harness {
     /// Opens again a task of the journal whose worktree is still there. Refused
     /// for a task run in place, an unknown task or a worktree that is gone.
     pub fn reopen_task(&self, task_id: &str) -> Result<Reopened, HarnessError> {
+        self.reopen_task_on(task_id, None)
+    }
+
+    /// [`Self::reopen_task`] on `engine` (a registry id): its agent's own user files are
+    /// read for it from the start, the kernel's readable folders included.
+    pub fn reopen_task_on(
+        &self,
+        task_id: &str,
+        engine: Option<&str>,
+    ) -> Result<Reopened, HarnessError> {
         let python = self.preflight(task_id)?;
-        let user = self.user_rules()?;
+        let engine = super::super::RulesFor::of(engine.unwrap_or_default());
+        let user = self.user_rules(engine)?;
         let events = self.journal.task_events(task_id)?;
         let created = events
             .iter()
@@ -114,6 +125,7 @@ impl Harness {
         task.spend = crate::harness::budget::Spend::journaled(&events);
         // A worker stays one, so it never starts workers of its own.
         task.coordinator = super::super::workers::journaled_coordinator(p);
+        task.engine = engine;
         self.guard_skills(&mut task);
         // Resolved again, against what the engine of the session last got.
         self.take_skills(&mut task, journaled_skills(&events), false)?;

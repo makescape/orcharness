@@ -103,8 +103,8 @@ pub use fs::{
 };
 pub use goal::{GoalAction, GoalLimits, GoalMessage, GoalSpec, GoalState, GoalStatus, GoalStep};
 pub use mcp_servers::{
-    McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
-    ProjectMcpServers,
+    native_mcp_files, McpProbe, McpServerView, McpSettings, McpTool, McpVariables, NativeMcp,
+    ProjectMcpServer, ProjectMcpServers,
 };
 pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]
@@ -132,7 +132,8 @@ pub use secret_broker::{
 };
 pub use sink::{EventSink, NullSink};
 pub use skills::{
-    is_skill_path, user_skills_path, Skill, SkillOrigin, SkillWarning, Skills, SKILLS_LIMIT,
+    is_skill_path, native_user_skills, user_skills_path, NativeUserSkills, Skill, SkillOrigin,
+    SkillWarning, Skills, SKILLS_LIMIT,
 };
 pub use task::{
     folder_history, written_by_a_task, AdmittedTurn, Identity, Task, TurnControl, Written,
@@ -172,6 +173,8 @@ pub struct Harness {
     python_env_rebuild: AtomicBool,
     /// Serializes wake decisions and their ceiling (`mail.wake`).
     mail: Mutex<()>,
+    /// The prompt cache of each task's conversations, for `cache.miss`.
+    cache_watch: Mutex<usage_summary::cache::CacheWatch>,
 }
 
 impl Harness {
@@ -207,6 +210,7 @@ impl Harness {
             secrets: Mutex::default(),
             python_env_rebuild: AtomicBool::new(false),
             mail: Mutex::default(),
+            cache_watch: Mutex::default(),
         })
     }
 
@@ -259,6 +263,17 @@ impl Harness {
         let event = self.journal.append(task_id, turn, kind, payload)?;
         self.transcripts.append(&self.journal, &event);
         self.sink.publish(&event);
+        // A request of an engine that missed the prompt cache, as it happens.
+        if usage_summary::cache::CacheWatch::watches(kind) {
+            let miss = self
+                .cache_watch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .observe(&event);
+            if let Some(miss) = miss {
+                self.record(task_id, turn, "cache.miss", miss.payload())?;
+            }
+        }
         Ok(event)
     }
 

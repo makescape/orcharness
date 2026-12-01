@@ -81,6 +81,18 @@ impl EngineKind {
         self.name().replace('@', "-")
     }
 
+    /// The engine's registry id (`Engine::id`): whose user files the task reads.
+    pub fn registry_id(self) -> &'static str {
+        match self {
+            EngineKind::Termorcharness | EngineKind::Codex => "codex",
+            EngineKind::TermorcharnessClaude | EngineKind::Claude | EngineKind::ClaudeBypass => {
+                "claude"
+            }
+            EngineKind::Cursor => "cursor",
+            EngineKind::OpenCode => "opencode",
+        }
+    }
+
     pub fn is_claude(self) -> bool {
         matches!(
             self,
