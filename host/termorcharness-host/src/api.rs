@@ -149,7 +149,11 @@ pub(crate) fn model_choice(
     effort: Option<String>,
     fast: Option<String>,
 ) -> Result<Option<ModelChoice>, String> {
-    let name = |value: &String| {
+    // Named by its field, never by what the client sent.
+    let name = |(field, value): (&str, &Option<String>)| {
+        let Some(value) = value else {
+            return Ok(());
+        };
         let valid = !value.is_empty()
             && value.len() <= 80
             && !value.starts_with('-')
@@ -158,11 +162,15 @@ pub(crate) fn model_choice(
                 .all(|c| c.is_ascii_alphanumeric() || "._:-[]".contains(c));
         match valid {
             true => Ok(()),
-            false => Err(format!("nom de modèle ou d'effort invalide : {value}")),
+            false => Err(format!(
+                "{field} : nom invalide (lettres, chiffres et ._:-[] seulement, 80 caractères au plus)"
+            )),
         }
     };
+    [("model", &model), ("effort", &effort), ("fast", &fast)]
+        .into_iter()
+        .try_for_each(name)?;
     let names = [&model, &effort, &fast];
-    names.into_iter().flatten().try_for_each(name)?;
     let chosen = names.into_iter().any(Option::is_some);
     Ok(chosen.then_some(ModelChoice {
         model,

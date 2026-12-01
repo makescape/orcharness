@@ -283,9 +283,11 @@ pub fn decode(inputs: Vec<AttachmentInput>) -> Result<Vec<Attachment>, String> {
     }
     let mut total = 0;
     let mut attachments = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let bytes = data_url_bytes(&input.content)
-            .ok_or_else(|| format!("pièce jointe illisible : {}", input.name))?;
+    for (index, input) in inputs.into_iter().enumerate() {
+        // Named by its place, never by what the client sent.
+        let bytes = data_url_bytes(&input.content).ok_or_else(|| {
+            format!("attachments[{index}].content : une URL data: en base64 est attendue")
+        })?;
         total += bytes.len();
         if total > MAX_BYTES {
             return Err(format!(

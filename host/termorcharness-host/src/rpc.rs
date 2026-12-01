@@ -1323,6 +1323,13 @@ mod tests {
                 "attachments",
                 json!([{ "name": "a", "content": [payload] }]),
             ),
+            // Swapped: both strings, so only decoding sees it.
+            (
+                "attachments",
+                json!([{ "name": payload, "content": "a.txt" }]),
+            ),
+            ("model", json!(payload)),
+            ("effort", json!(format!("{secret} high"))),
         ] {
             let error = with(field, value);
             assert!(!error.contains("SECRET"), "{field}: {error}");
@@ -1349,6 +1356,17 @@ mod tests {
                 json!([{ "content": "data:image/png;base64,iVBORw0KGgo=" }, { "content": 7 }])
             ),
             "paramètres invalides : images[1].content : une chaîne est attendue"
+        );
+        assert_eq!(
+            with(
+                "attachments",
+                json!([{ "name": payload, "content": "a.txt" }])
+            ),
+            "attachments[0].content : une URL data: en base64 est attendue"
+        );
+        assert_eq!(
+            with("model", json!(payload)),
+            "model : nom invalide (lettres, chiffres et ._:-[] seulement, 80 caractères au plus)"
         );
         assert_eq!(
             with("attachments", json!([{ "content": "data:" }])),
