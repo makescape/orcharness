@@ -36,6 +36,7 @@ impl Fake {
         ];
         config.request_timeout = Duration::from_secs(10);
         std::env::set_var("FAKE_LOG", dir.path().join("fake.log"));
+        std::env::remove_var("FAKE_SIGNED_IN");
         std::env::remove_var("FAKE_TOOLS");
         std::env::remove_var("FAKE_CODE");
         std::env::remove_var("FAKE_CUT_FOLLOWUP");
