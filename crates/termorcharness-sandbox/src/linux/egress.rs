@@ -228,7 +228,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
                 Err((code, reason)) => (id, message(code, id, reason.as_bytes()), None),
             });
         }
-        while let Some((id, bytes, stream)) = outbox.front() {
+        while let Some((id, bytes, stream)) = outbox.front_mut() {
             let fd = stream.as_ref().map(AsRawFd::as_raw_fd);
             match send(socket, bytes, fd, libc::MSG_DONTWAIT) {
                 Ok(()) => {
@@ -236,6 +236,12 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
                     outbox.pop_front();
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                // The socket could not travel (`ETOOMANYREFS`, `ENOBUFS`, `EMFILE`…):
+                // that request fails, the others go on.
+                Err(e) if fd.is_some() && !peer_gone(&e) => {
+                    *bytes = message(FAILED, *id, format!("socket non transmis : {e}").as_bytes());
+                    *stream = None;
+                }
                 Err(_) => return,
             }
         }
@@ -314,6 +320,14 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
             }
         }
     }
+}
+
+/// The forwarder closed its end: nothing more can reach it.
+fn peer_gone(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)
+    )
 }
 
 fn nonblocking(fd: RawFd) -> std::io::Result<()> {
@@ -1046,6 +1060,10 @@ impl Forwarder {
                     }
                     link.upstream = Some(stream);
                 }
+                // Its socket did not fit in this table (`MSG_CTRUNC`): the kernel closed it.
+                (CONNECTED, None) => {
+                    link.refuse(BAD_GATEWAY, "socket de la sortie réseau perdu en route")
+                }
                 (REFUSED, _) => link.refuse(FORBIDDEN, &reason),
                 _ => link.refuse(BAD_GATEWAY, &reason),
             }
@@ -1735,5 +1753,110 @@ mod tests {
         let mut byte = [0u8; 1];
         assert_eq!(client.read(&mut byte).unwrap(), 0);
         assert_eq!(received.join().unwrap(), b"");
+    }
+
+    /// In a forked child: closes every descriptor but `keep` and the standard ones,
+    /// then allows no more than `limit` (descriptors and sockets in flight alike).
+    fn narrow(keep: RawFd, limit: libc::rlim_t) {
+        for fd in open_fds() {
+            if fd > 2 && fd != keep {
+                // SAFETY: the child's own descriptors, nothing uses them any more.
+                unsafe { libc::close(fd) };
+            }
+        }
+        let limit = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: limit,
+        };
+        // SAFETY: plain syscall.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+
+    /// Sockets the forwarder has not taken yet count against the helper's limit: past
+    /// it (`ETOOMANYREFS`), each request fails alone and the helper keeps serving.
+    #[test]
+    fn a_socket_that_cannot_travel_fails_its_request_only() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            for stream in listener.incoming().flatten() {
+                kept.push(stream);
+            }
+        });
+        // SAFETY: the child only narrows its descriptors and runs the helper.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            narrow(theirs.as_raw_fd(), 24);
+            serve(
+                &theirs,
+                Arc::new(move |_: &Job| {
+                    TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()))
+                }),
+            );
+            std::process::exit(0);
+        }
+        drop(theirs);
+        let count = 60u64;
+        for id in 0..count {
+            ask(&ours, ASK_HOST, id, "host.example");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let mut failed = 0;
+        for _ in 0..count {
+            let (answer, _) = wait_message(&ours, Duration::from_secs(5)).expect("helper gone");
+            let (code, _, reason) = parse(&answer).unwrap();
+            // A worker may also find the table full while sockets wait to go.
+            if code == FAILED && String::from_utf8_lossy(reason).contains("socket non transmis") {
+                failed += 1;
+            }
+        }
+        // Once the sockets are taken, the next one travels.
+        ask(&ours, ASK_HOST, 1000, "host.example");
+        let last = wait_message(&ours, Duration::from_secs(5));
+        // SAFETY: plain syscalls on our own child.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert!(failed > 0, "the limit was never reached");
+        let (answer, fd) = last.expect("helper gone");
+        assert_eq!(
+            (answered(&answer), fd.is_some()),
+            (Some((CONNECTED, 1000)), true)
+        );
+    }
+
+    /// A socket that does not fit in the receiver's table arrives without it
+    /// (`MSG_CTRUNC`): the message is read, no descriptor.
+    #[test]
+    fn a_socket_beyond_the_receivers_table_is_dropped_with_its_message_kept() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        send(
+            &theirs,
+            &message(CONNECTED, 3, b""),
+            Some(stream.as_raw_fd()),
+            0,
+        )
+        .unwrap();
+        // SAFETY: the child only fills its table and reads one message.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // SAFETY: plain syscalls.
+            while unsafe { libc::dup(0) } >= 0 {}
+            let mut buffer = [0u8; 64];
+            let code = match receive(ours.as_raw_fd(), &mut buffer, 0) {
+                Ok((read, None)) if answered(&buffer[..read]) == Some((CONNECTED, 3)) => 0,
+                _ => 1,
+            };
+            std::process::exit(code);
+        }
+        let mut status = 0;
+        // SAFETY: plain syscall on our own child.
+        unsafe { libc::waitpid(child, &mut status, 0) };
+        assert_eq!(libc::WEXITSTATUS(status), 0);
     }
 }
