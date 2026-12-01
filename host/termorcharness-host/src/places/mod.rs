@@ -160,8 +160,13 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         let error = lock(&ready.limits).error.clone();
         let mut counted = ready.harness.engine_places();
-        let mut engines: Vec<EnginePlaces> = engines::descriptors()
-            .iter()
+        // A limit kept for an engine this host does not see (agy behind its gate) is no row.
+        counted.retain(|places| {
+            engines::GATED
+                .iter()
+                .all(|entry| entry.id != places.engine || entry.is_open(&ready.flags))
+        });
+        let mut engines: Vec<EnginePlaces> = engines::registry(&ready.flags)
             .map(|entry| {
                 let id = entry.id;
                 match counted.iter().position(|p| p.engine == id) {
@@ -237,7 +242,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
                 limit: Option<usize>,
             }
             let call: Call = serde_json::from_value(params).map_err(|e| e.to_string())?;
-            host.set_engine_limit(EngineChoice::parse(&call.engine)?, call.limit)?
+            host.set_engine_limit(host.engine(&call.engine)?, call.limit)?
         }
         other => return Err(format!("méthode inconnue : {other}")),
     };

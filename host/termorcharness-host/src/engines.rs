@@ -30,7 +30,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use termorcharness_core::engine::{engine_sandbox, Capabilities, Engine, ModelInfo};
 use termorcharness_core::engine_env::SecretEnv;
-use termorcharness_core::flags::{Flag, Flags};
+use termorcharness_core::flags::{Flag, Flags, FLAGS_ENV};
 use termorcharness_core::harness::AgentSource;
 use termorcharness_core::permissions::{Confinement, PermissionMode};
 use termorcharness_engine_claude::accounts as claude_accounts;
@@ -143,8 +143,9 @@ pub struct Entry {
     pub native: bool,
     /// On trial: the window offers it under dev mode only (ACP agents, native ACP agents).
     pub(crate) trial: bool,
-    /// The flag without which it is neither listed, started nor resumed (agy behind
-    /// `engines.agy`); `None`: always open. Every entry on trial has one.
+    /// The flag without which it is out of the registry a host sees (agy behind
+    /// `engines.agy`): in [`GATED`], not [`ENGINES`]. `None`: always there. Every entry on
+    /// trial has one.
     pub(crate) gate: Option<Flag>,
     /// How its program is found on a machine (`programs`, DEV-ESC-82); `None`: its
     /// entry finds it alone (a scripted agent of the tests).
@@ -309,8 +310,32 @@ impl TokenReport {
 }
 
 /// The entries in the order of the model picker: the engines of their own crates, then
-/// one per ACP agent termorcharness knows (`termorcharness_engine_acp::AGENTS`).
+/// one per ACP agent termorcharness knows (`termorcharness_engine_acp::AGENTS`). An entry
+/// behind a gate is not here but in [`GATED`]: nothing that reads the registry without a
+/// host's flags (`parse`, `all`, `descriptors`, [`ENGINE_IDS`]) sees it.
 pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+    let mut engines = every_entry();
+    engines.retain(|entry| entry.gate.is_none());
+    engines
+});
+
+/// The entries behind a gate (agy behind `engines.agy`), after every other: a host adds
+/// those its flags opened at its start ([`registry`]), and nothing else sees them.
+pub(crate) static GATED: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+    let mut gated = every_entry();
+    gated.retain(|entry| entry.gate.is_some());
+    gated
+});
+
+/// The registry a host sees: [`ENGINES`], then each entry of [`GATED`] that `flags` (read
+/// when the host opened, or now by [`EngineChoice::parse_on`]) open.
+pub(crate) fn registry(flags: &Flags) -> impl Iterator<Item = &'static Entry> + '_ {
+    ENGINES
+        .iter()
+        .chain(GATED.iter().filter(|entry| entry.is_open(flags)))
+}
+
+fn every_entry() -> Vec<Entry> {
     let mut engines = vec![
         Entry {
             id: "codex",
@@ -476,7 +501,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     );
     engines.extend(acp_native::entries());
     engines
-});
+}
 
 /// The OpenAI-compatible driver of the declarative instances (`providers::declarative`):
 /// parsed by id like an entry, but out of [`ENGINES`], so that nothing lists, offers or
@@ -522,7 +547,7 @@ impl Serialize for Entry {
 }
 
 impl Entry {
-    /// Open on this machine: no gate, or its flag on.
+    /// Open under `flags`: no gate, or its flag on.
     pub(crate) fn is_open(&self, flags: &Flags) -> bool {
         self.gate.is_none_or(|flag| flags.on(flag))
     }
@@ -533,22 +558,66 @@ pub fn descriptors() -> &'static [Entry] {
     &ENGINES
 }
 
+/// The refusal of a name that is no engine of `registry`, with the ones it has.
+fn unknown<'a>(name: &str, registry: impl Iterator<Item = &'a Entry>) -> String {
+    let ids: Vec<&str> = registry.map(|entry| entry.id).collect();
+    format!(
+        "moteur {name} non branché au harness ({})",
+        ids.join(" ou ")
+    )
+}
+
+/// The flags of the machine as it says them now (`flags.json`, `TERMORCHARNESS_FLAGS`); a
+/// file that does not read keeps every gate closed.
+fn flags_now(data_dir: &Path) -> Flags {
+    let env = std::env::var(FLAGS_ENV).ok();
+    Flags::load(data_dir, env.as_deref(), &[]).unwrap_or_default()
+}
+
 /// An engine of the registry.
 #[derive(Clone, Copy)]
 pub struct EngineChoice(&'static Entry);
 
 impl EngineChoice {
+    /// An engine of [`ENGINES`]. An entry behind a gate is refused, saying how to open it:
+    /// only a host whose flags opened it resolves it ([`Self::parse_open`]).
     pub fn parse(name: &str) -> Result<Self, String> {
+        if let Some(entry) = GATED.iter().find(|entry| entry.id == name) {
+            let flag = entry.gate.map_or("", Flag::name);
+            return Err(format!(
+                "moteur {name} en attente : {} n’a encore été essayé sur aucun compte, il reste \
+                 coupé sur cette machine. Pour l’essayer, mets {flag} à true dans flags.json \
+                 (dossier de données, ou termorcharness flags set {flag} on) ou {flag}=on dans \
+                 {FLAGS_ENV}, puis relance termorcharness",
+                entry.name
+            ));
+        }
         ENGINES
             .iter()
             .find(|entry| entry.id == name)
             .map(Self)
-            .ok_or_else(|| {
-                format!(
-                    "moteur {name} non branché au harness ({})",
-                    ENGINE_IDS.join(" ou ")
-                )
-            })
+            .ok_or_else(|| unknown(name, ENGINES.iter()))
+    }
+
+    /// [`Self::parse`] in the registry `flags` open ([`registry`]): a gated entry
+    /// resolves while its flag is on, and an unknown name is told the engines it has.
+    pub(crate) fn parse_open(name: &str, flags: &Flags) -> Result<Self, String> {
+        match GATED.iter().find(|entry| entry.id == name) {
+            Some(entry) if entry.is_open(flags) => Ok(Self(entry)),
+            Some(_) => Self::parse(name),
+            None => Self::parse(name).map_err(|_| unknown(name, registry(flags))),
+        }
+    }
+
+    /// Every engine of the registry `flags` open, in its order.
+    pub(crate) fn open(flags: &Flags) -> impl Iterator<Item = Self> + '_ {
+        registry(flags).map(Self)
+    }
+
+    /// Every engine compiled in, gated ones too: for the checks over the whole registry.
+    #[cfg(test)]
+    pub(crate) fn every() -> impl Iterator<Item = Self> {
+        ENGINES.iter().chain(GATED.iter()).map(Self)
     }
 
     pub fn id(self) -> &'static str {
@@ -659,29 +728,29 @@ impl EngineChoice {
             .map(Self)
     }
 
-    /// Refused while its gate is off on this machine, saying which flag opens it.
-    pub(crate) fn require_open(self, flags: &Flags) -> Result<(), String> {
-        match self.0.gate {
-            Some(flag) => crate::modules::require(flags, flag, &format!("moteur {}", self.0.name)),
-            None => Ok(()),
-        }
-    }
-
     /// [`Self::parse`], plus the declarative driver while `providers.declarative` is on
-    /// on this machine (read now): off, the name is refused exactly as before it existed.
+    /// on this machine, and a gated entry while its flag is on (both read now): off, the
+    /// name is refused exactly as before it existed.
     pub(crate) fn parse_on(name: &str, data_dir: &Path) -> Result<Self, String> {
         if name == DECLARATIVE.id && crate::providers::declarative::flag_on(data_dir).is_ok() {
             return Ok(Self(&DECLARATIVE));
         }
-        Self::parse(name)
+        match GATED.iter().any(|entry| entry.id == name) {
+            true => Self::parse_open(name, &flags_now(data_dir)),
+            false => Self::parse(name),
+        }
     }
 
-    /// [`Self::of_provider`], plus the declarative driver while its flag is on.
+    /// [`Self::of_provider`], plus the declarative driver and a gated entry while their
+    /// flag is on (read now).
     pub(crate) fn of_provider_on(provider: &str, data_dir: &Path) -> Option<Self> {
         if provider == DECLARATIVE.provider
             && crate::providers::declarative::flag_on(data_dir).is_ok()
         {
             return Some(Self(&DECLARATIVE));
+        }
+        if let Some(entry) = GATED.iter().find(|entry| entry.provider == provider) {
+            return entry.is_open(&flags_now(data_dir)).then_some(Self(entry));
         }
         Self::of_provider(provider)
     }
@@ -800,7 +869,6 @@ pub(crate) fn connect_ahead(
     program: Option<Choice>,
     ahead: bool,
 ) -> Result<Box<dyn Engine>, String> {
-    choice.require_open(flags)?;
     termorcharness_sandbox::require().map_err(|e| e.to_string())?;
     let capabilities = Capabilities {
         agents: delegates,
@@ -1242,9 +1310,22 @@ mod tests {
         let refused = EngineChoice::parse("api").unwrap_err();
         assert_eq!(
             refused,
-            "moteur api non branché au harness (codex ou claude ou openrouter ou opencode ou agy)"
+            "moteur api non branché au harness (codex ou claude ou openrouter ou opencode)"
         );
         assert!(EngineChoice::parse("").is_err());
+        // Behind its gate: refused saying how to open it on the machine, which the window
+        // cannot (`harness_flag_set` refuses `engines.agy`).
+        let standby = EngineChoice::parse("agy").unwrap_err();
+        for said in [
+            "en attente",
+            "engines.agy",
+            "flags.json",
+            FLAGS_ENV,
+            "relance",
+        ] {
+            assert!(standby.contains(said), "{said}: {standby}");
+        }
+        assert!(!standby.contains("Réglages"), "{standby}");
     }
 
     #[test]
@@ -1306,8 +1387,11 @@ mod tests {
     /// The window reads this shape (`isEngineDescriptor` of `platform/harness.ts`).
     #[test]
     fn the_window_reads_each_engine_with_its_logo_account_and_mode_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy_on = Flags::load(dir.path(), Some("engines.agy=on"), &[]).unwrap();
+        let seen: Vec<_> = registry(&agy_on).collect();
         assert_eq!(
-            serde_json::to_value(descriptors()).unwrap(),
+            serde_json::to_value(seen).unwrap(),
             json!([
                 { "id": "codex", "name": "Codex", "logo": "openai", "provider": "chatgpt",
                   "providerName": "ChatGPT", "accounts": true, "modeNames": {}, "trial": false, "isolation": "kernel",
@@ -1400,7 +1484,7 @@ mod tests {
     fn delegate_offers_the_engines_its_session_isolation_allows() {
         assert_eq!(
             ENGINE_IDS.as_slice(),
-            ["codex", "claude", "openrouter", "opencode", "agy"]
+            ["codex", "claude", "openrouter", "opencode"]
         );
         for id in ["codex", "claude", "openrouter"] {
             let engine = EngineChoice::parse(id).unwrap();
@@ -1409,14 +1493,14 @@ mod tests {
                 ["codex", "claude", "openrouter"],
                 "{id}"
             );
-            assert_eq!(engine.withheld_engines(), ["opencode", "agy"], "{id}");
+            assert_eq!(engine.withheld_engines(), ["opencode"], "{id}");
         }
         // A native session keeps every engine but the native ACP agents on trial.
         let everyone = ["codex", "claude", "openrouter", "opencode"];
-        for id in ["opencode", "agy"] {
-            let native = EngineChoice::parse(id).unwrap();
-            assert_eq!(native.agent_engines(), everyone, "{id}");
-            assert_eq!(native.withheld_engines(), ["agy"], "{id}");
+        let agy = super::acp_native::tests::agy();
+        for native in [EngineChoice::parse("opencode").unwrap(), agy] {
+            assert_eq!(native.agent_engines(), everyone, "{native:?}");
+            assert!(native.withheld_engines().is_empty(), "{native:?}");
         }
         let agents = |id: &str| {
             Agents::new(
@@ -1427,9 +1511,9 @@ mod tests {
             )
         };
         assert_eq!(agents("codex").engines(), ["codex", "claude", "openrouter"]);
-        assert_eq!(agents("codex").withheld(), ["opencode", "agy"]);
+        assert_eq!(agents("codex").withheld(), ["opencode"]);
         assert_eq!(agents("opencode").engines(), everyone);
-        assert_eq!(agents("opencode").withheld(), ["agy"]);
+        assert!(agents("opencode").withheld().is_empty());
         // Never connected from a kernel session, whatever reaches it.
         let refused = agents("codex")
             .connect("opencode", Path::new("/nowhere"), "", None)

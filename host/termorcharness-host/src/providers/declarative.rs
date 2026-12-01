@@ -86,18 +86,25 @@ pub(crate) fn describe(data_dir: &Path, engines: &mut Value) -> Result<(), Strin
 }
 
 impl crate::HarnessHost {
-    /// The engine a window's call names: [`EngineChoice::parse`], plus this driver while
-    /// its flag is on. Off, the name is refused with the words it always got.
-    /// An engine whose gate is off on this machine is refused, saying which flag opens it.
+    /// An engine of the registry this host sees: [`EngineChoice::parse`], plus an entry
+    /// behind a gate while the flags read when it opened open it. A client resolves an
+    /// engine on trial (agy) only here.
+    pub fn engine(&self, name: &str) -> Result<EngineChoice, String> {
+        match self.ready_ref() {
+            Ok(ready) => EngineChoice::parse_open(name, &ready.flags),
+            Err(_) => EngineChoice::parse(name),
+        }
+    }
+
+    /// The engine a window's call names: [`Self::engine`], plus this driver while its
+    /// flag is on. Off, the name is refused with the words it always got.
     pub(crate) fn engine_named(&self, name: &str) -> Result<EngineChoice, String> {
-        let engine = EngineChoice::parse(name).or_else(|refused| match self.ready_ref() {
+        self.engine(name).or_else(|refused| match self.ready_ref() {
             Ok(ready) if name == DRIVER => {
                 EngineChoice::parse_on(name, &ready.data_dir).map_err(|_| refused)
             }
             _ => Err(refused),
-        })?;
-        engine.require_open(&self.ready_ref()?.flags)?;
-        Ok(engine)
+        })
     }
 }
 

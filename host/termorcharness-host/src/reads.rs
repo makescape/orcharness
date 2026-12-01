@@ -438,7 +438,16 @@ impl AgentSource for Listing {
         })
     }
 
+    /// Without an engine, the entries behind a gate: no session delegates to them.
     fn withheld(&self) -> Vec<String> {
-        self.0.map_or_else(Vec::new, EngineChoice::withheld_engines)
+        self.0.map_or_else(
+            || {
+                crate::engines::GATED
+                    .iter()
+                    .map(|entry| entry.id.to_owned())
+                    .collect()
+            },
+            EngineChoice::withheld_engines,
+        )
     }
 }

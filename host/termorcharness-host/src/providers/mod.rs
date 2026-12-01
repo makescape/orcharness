@@ -39,6 +39,7 @@ use crate::HarnessHost;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use store::Book;
+use termorcharness_core::flags::Flags;
 
 /// The instance an old journal or session names by engine and account: the default
 /// account is the driver's default instance, `cli` its borrowed one, any other
@@ -67,7 +68,7 @@ impl HarnessHost {
             store::save(&ready.data_dir, &book)?;
         }
         let engine_sandbox = termorcharness_core::engine::engine_sandboxed(&ready.flags);
-        Ok(views(&ready.data_dir, &book, engine_sandbox))
+        Ok(views(&ready.data_dir, &ready.flags, &book, engine_sandbox))
     }
 }
 
@@ -186,7 +187,7 @@ fn implicit(engine: EngineChoice) -> Vec<(InstanceId, Instance)> {
     implicit
 }
 
-fn views(data_dir: &Path, book: &Book, engine_sandbox: bool) -> Vec<InstanceView> {
+fn views(data_dir: &Path, flags: &Flags, book: &Book, engine_sandbox: bool) -> Vec<InstanceView> {
     let mut views = Vec::new();
     let mut listed = std::collections::BTreeSet::new();
     // The declarative driver is out of the registry's list: its instances are listed
@@ -195,7 +196,7 @@ fn views(data_dir: &Path, book: &Book, engine_sandbox: bool) -> Vec<InstanceView
     let declarative = declarative::flag_on(data_dir)
         .is_ok()
         .then(EngineChoice::declarative);
-    for engine in EngineChoice::all().chain(declarative) {
+    for engine in EngineChoice::open(flags).chain(declarative) {
         let defaults = implicit(engine);
         let mut own: Vec<(InstanceId, Result<Instance, String>)> = defaults
             .iter()

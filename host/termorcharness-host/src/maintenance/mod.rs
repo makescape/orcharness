@@ -78,6 +78,7 @@ pub struct UpdateView {
 fn name_of(engine: EngineChoice) -> &'static str {
     descriptors()
         .iter()
+        .chain(crate::engines::GATED.iter())
         .find(|entry| entry.id == engine.id())
         .map_or(engine.id(), |entry| entry.name)
 }
@@ -467,7 +468,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
     }
     let call: Call =
         serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))?;
-    let engine = EngineChoice::parse(&call.engine)?;
+    let engine = host.engine(&call.engine)?;
     match method {
         "harness_engine_update" => {
             serde_json::to_value(host.start_engine_update(engine, call.confirmed)?)

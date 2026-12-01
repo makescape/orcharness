@@ -16,6 +16,7 @@ use crate::hub::TaskState;
 use crate::HarnessHost;
 use std::path::Path;
 use termorcharness_core::engine_env::SecretValue;
+use termorcharness_core::flags::Flags;
 
 /// The folder of the instances' own homes, in the data directory.
 pub const HOMES: &str = "instances";
@@ -117,11 +118,16 @@ fn fresh_id(
 }
 
 /// The driver an instance belongs to, from its entry or its implicit id.
-fn driver_of(data_dir: &Path, book: &Book, id: &InstanceId) -> Result<EngineChoice, String> {
+fn driver_of(
+    data_dir: &Path,
+    flags: &Flags,
+    book: &Book,
+    id: &InstanceId,
+) -> Result<EngineChoice, String> {
     if let Some(entry) = book.get(id) {
         return EngineChoice::parse_on(&entry?.driver, data_dir);
     }
-    EngineChoice::all()
+    EngineChoice::open(flags)
         .find(|engine| implicit(*engine).iter().any(|(i, _)| i == id))
         .ok_or_else(|| match book.removed.contains(id.as_str()) {
             true => format!("l’instance {id} a été retirée"),
@@ -145,7 +151,7 @@ impl HarnessHost {
     /// afterwards by `harness_login` with its `legacyAccount`. With an API key: its own
     /// home and its key in the vault, ready at once.
     pub fn add_provider_instance(&self, add: InstanceAdd) -> Result<InstanceView, String> {
-        let engine = EngineChoice::parse(&add.driver)?;
+        let engine = self.engine(&add.driver)?;
         let name = label(&add.label)?;
         if !engine.instances().auth.contains(&add.auth) {
             return Err(format!(
@@ -316,7 +322,7 @@ impl HarnessHost {
             .transpose()?;
         let (engine, entry) = {
             let (_held, book) = self.book()?;
-            let engine = driver_of(&data_dir, &book, &id)?;
+            let engine = driver_of(&data_dir, &self.ready_ref()?.flags, &book, &id)?;
             (engine, entry_of(&book, engine, &id)?)
         };
         let implicit = implicit(engine).iter().any(|(i, _)| *i == id);
@@ -367,7 +373,7 @@ impl HarnessHost {
         let id = InstanceId::parse(instance)?;
         let (engine, entry) = {
             let (_held, book) = self.book()?;
-            let engine = driver_of(&data_dir, &book, &id)?;
+            let engine = driver_of(&data_dir, &self.ready_ref()?.flags, &book, &id)?;
             (engine, entry_of(&book, engine, &id)?)
         };
         if implicit(engine).iter().any(|(i, _)| *i == id) {

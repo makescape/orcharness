@@ -351,7 +351,7 @@ fn a_declarative_session_offers_its_own_driver_to_its_agents() {
         ["codex", "claude", "openrouter", DRIVER],
         "its own driver, never a native engine"
     );
-    assert_eq!(agents.withheld(), ["opencode", "agy"]);
+    assert_eq!(agents.withheld(), ["opencode"]);
     let models = agents.models(DRIVER).unwrap();
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(

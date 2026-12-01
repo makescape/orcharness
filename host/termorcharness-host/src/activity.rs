@@ -1,7 +1,7 @@
 //! What the journal says about past work, per engine account: turns and tokens
 //! per day, turns per hour of the day. Counts only, never a consigne. Which event
 //! counts the tokens of an engine, and how, is in its entry of the registry.
-use crate::engines::{Entry, TokenReport, DECLARATIVE, ENGINES};
+use crate::engines::{Entry, TokenReport, DECLARATIVE, ENGINES, GATED};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use termorcharness_store::journal::Event;
@@ -13,27 +13,34 @@ pub fn kinds() -> Vec<&'static str> {
     std::iter::once("turn.started")
         .chain(std::iter::once("budget.usage"))
         .chain(ENGINES.iter().map(|entry| entry.usage.kind()))
-        // The declarative instances' driver: none of its events without its flag.
+        // The entries behind a gate and the declarative instances' driver: none of their
+        // events while they never ran.
+        .chain(GATED.iter().map(|entry| entry.usage.kind()))
         .chain(std::iter::once(DECLARATIVE.usage.kind()))
         .collect()
 }
 
-/// The entries counted: the registry's, then the declarative driver when the journal
-/// has work of it (`providers.declarative`, now or once). Without any, the answer is the
-/// registry's alone, as before that driver existed.
+/// The entries counted: the registry's, then each entry behind a gate (agy) and the
+/// declarative driver when the journal has work of it (its flag on, now or once). Without
+/// any, the answer is the registry's alone, as before they existed.
 pub(crate) fn counted(events: &[Event]) -> Vec<&'static Entry> {
-    let mut engines: Vec<&'static Entry> = ENGINES.iter().collect();
-    let declarative: &'static Entry = &DECLARATIVE;
-    let ran = |event: &Event| {
-        event.kind == declarative.usage.kind()
-            || (event.kind == "turn.started"
-                && event.payload["engine"].as_str().is_some_and(|engine| {
-                    owner(&engines, engine).is_none() && engine.contains(declarative.id)
-                }))
+    let registry: Vec<&'static Entry> = ENGINES.iter().collect();
+    let ran = |entry: &Entry| {
+        events.iter().any(|event| {
+            event.kind == entry.usage.kind()
+                || (event.kind == "turn.started"
+                    && event.payload["engine"].as_str().is_some_and(|engine| {
+                        owner(&registry, engine).is_none() && engine.contains(entry.id)
+                    }))
+        })
     };
-    if events.iter().any(ran) {
-        engines.push(declarative);
-    }
+    let others: Vec<&'static Entry> = GATED
+        .iter()
+        .chain(std::iter::once(&*DECLARATIVE))
+        .filter(|entry| ran(entry))
+        .collect();
+    let mut engines = registry;
+    engines.extend(others);
     engines
 }
 
@@ -46,9 +53,9 @@ pub(crate) fn owner<'a>(engines: &[&'a Entry], engine: &str) -> Option<&'a Entry
 }
 
 /// The provider of an engine named in the journal (`termorcharness-codex` of a turn, `codex`
-/// of a sub-agent): the registry's entry, else the declarative driver's.
+/// of a sub-agent): the registry's entry, a gated one, else the declarative driver's.
 pub(crate) fn provider_of(engine: &str) -> Option<&'static str> {
-    let mut engines: Vec<&'static Entry> = ENGINES.iter().collect();
+    let mut engines: Vec<&'static Entry> = ENGINES.iter().chain(GATED.iter()).collect();
     engines.push(&DECLARATIVE);
     owner(&engines, engine).map(|entry| entry.provider)
 }
@@ -199,7 +206,8 @@ mod tests {
     }
 
     /// The declarative driver counts like OpenRouter, on the same path, and only when the
-    /// journal has work of it: otherwise the answer is the registry's alone.
+    /// journal has work of it: otherwise the answer is the registry's alone. agy, behind
+    /// its gate, the same.
     #[test]
     fn declarative_instances_count_only_when_they_worked() {
         let others = [
@@ -218,11 +226,14 @@ mod tests {
         ];
         let before = summarize(&others, 0);
         let providers: Vec<&str> = before.iter().map(|p| p.provider).collect();
-        assert_eq!(
-            providers,
-            ["chatgpt", "claude", "openrouter", "opencode", "agy"]
-        );
+        assert_eq!(providers, ["chatgpt", "claude", "openrouter", "opencode"]);
         let mut events = others.to_vec();
+        events.push(event(
+            DAY_MS,
+            "c",
+            "turn.started",
+            json!({ "engine": "termorcharness-agy" }),
+        ));
         events.push(event(
             DAY_MS,
             "b",
@@ -236,7 +247,8 @@ mod tests {
             json!({ "usage": { "totalTokens": 40 } }),
         ));
         let after = summarize(&events, 0);
-        assert_eq!(after[..5], before[..], "the registry's rows unchanged");
+        assert_eq!(after[..4], before[..], "the registry's rows unchanged");
+        assert_eq!((after[4].provider, after[4].tasks), ("agy", 1));
         let declarative = &after[5];
         assert_eq!(declarative.provider, "openai-compatible");
         assert_eq!(declarative.tasks, 1);
@@ -268,8 +280,8 @@ mod tests {
                 json!({ "engine": "termorcharness-opencode" }),
             ),
         ];
-        let [chatgpt, claude, _openrouter, opencode, _agy] =
-            <[_; 5]>::try_from(summarize(&events, 120)).unwrap();
+        let [chatgpt, claude, _openrouter, opencode] =
+            <[_; 4]>::try_from(summarize(&events, 120)).unwrap();
         assert_eq!((claude.days[0].day, claude.days[0].turns), (1, 1));
         assert_eq!(claude.hours[1], 1);
         assert_eq!((chatgpt.days[0].day, chatgpt.tasks), (1, 1));
@@ -302,8 +314,8 @@ mod tests {
                 json!({ "measured": true, "usage": { "totalTokens": 9 } }),
             ),
         ];
-        let [chatgpt, claude, _openrouter, opencode, _agy] =
-            <[_; 5]>::try_from(summarize(&events, 0)).unwrap();
+        let [chatgpt, claude, _openrouter, opencode] =
+            <[_; 4]>::try_from(summarize(&events, 0)).unwrap();
         assert_eq!(chatgpt.days[0].tokens, 30);
         assert_eq!(claude.days[0].tokens, 12);
         assert_eq!(opencode.days[0].tokens, 9);

@@ -73,7 +73,11 @@ fn config(
     agent: &'static AcpAgent,
     data_dir: &Path,
 ) -> Result<termorcharness_engine_acp::AcpConfig, String> {
-    let program = EngineChoice::parse(agent.id)?.program(data_dir);
+    let entry = super::GATED
+        .iter()
+        .find(|entry| entry.id == agent.id)
+        .ok_or_else(|| format!("moteur {} absent du registre", agent.id))?;
+    let program = EngineChoice(entry).program(data_dir);
     super::acp::config(agent, data_dir, program.as_ref())
 }
 
@@ -93,13 +97,22 @@ fn models(agent: &'static AcpAgent, data_dir: &Path) -> Result<Vec<ModelInfo>, S
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engines::Isolation;
 
+    /// agy with its flag on, whatever this machine's `flags.json` and `TERMORCHARNESS_FLAGS`.
+    pub(crate) fn agy() -> EngineChoice {
+        let dir = tempfile::tempdir().unwrap();
+        let flags =
+            termorcharness_core::flags::Flags::load(dir.path(), Some("engines.agy=on"), &[])
+                .unwrap();
+        EngineChoice::parse_open("agy", &flags).unwrap()
+    }
+
     #[test]
     fn a_native_agent_is_native_on_trial_and_never_offered_to_a_kernel_session() {
-        let agy = EngineChoice::parse("agy").unwrap();
+        let agy = agy();
         assert!(agy.is_native());
         assert_eq!(agy.isolation(), Isolation::Native);
         let codex = EngineChoice::parse("codex").unwrap();
@@ -110,54 +123,12 @@ mod tests {
     /// No engine on trial starts without a switch on the machine it runs on.
     #[test]
     fn every_engine_on_trial_has_a_gate() {
-        for entry in super::super::ENGINES.iter().filter(|entry| entry.trial) {
+        let registry = super::super::ENGINES
+            .iter()
+            .chain(super::super::GATED.iter());
+        for entry in registry.filter(|entry| entry.trial) {
             assert!(entry.gate.is_some(), "{}", entry.id);
         }
-    }
-
-    /// `engines.agy` off: agy is neither listed nor started, and the refusal names the flag.
-    /// On: the same name resolves and the window lists it.
-    #[test]
-    fn agy_waits_behind_its_flag() {
-        let host = |flags: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("flags.json"), flags).unwrap();
-            let host = crate::HarnessHost::open(dir.path().to_path_buf());
-            (dir, host)
-        };
-        let listed = |host: &crate::HarnessHost| {
-            host.engine_descriptors()
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["id"] == "agy")
-        };
-        let (dir, off) = host("{}");
-        let refused = crate::rpc::dispatch(
-            &off,
-            "harness_start",
-            serde_json::json!({
-                "taskId": "desk-agy-1",
-                "repo": dir.path(),
-                "engine": "agy",
-                "placement": "folder",
-                "permissionMode": "ask",
-                "consigne": "bonjour",
-                "attachments": [],
-            }),
-        )
-        .unwrap_err();
-        assert!(
-            refused.contains("moteur Antigravity") && refused.contains("engines.agy"),
-            "{refused}"
-        );
-        assert!(!listed(&off));
-        assert!(off.engine_named("codex").is_ok());
-
-        let (_dir, on) = host(r#"{ "engines.agy": true }"#);
-        assert_eq!(on.engine_named("agy").unwrap().id(), "agy");
-        assert!(listed(&on));
     }
 
     #[test]

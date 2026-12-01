@@ -32,11 +32,15 @@ mod tests {
 
     #[test]
     fn each_registered_cli_declares_its_suite_and_all_its_adapter_modules() {
-        for entry in descriptors() {
+        for driver in EngineChoice::every() {
+            let entry = descriptors()
+                .iter()
+                .chain(crate::engines::GATED.iter())
+                .find(|entry| entry.id == driver.id())
+                .unwrap();
             if entry.program.is_none() {
                 continue;
             }
-            let driver = EngineChoice::parse(entry.id).unwrap();
             let contract = driver
                 .contract()
                 .unwrap_or_else(|| panic!("{} must declare a local contract", entry.id));

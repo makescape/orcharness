@@ -10,22 +10,22 @@ use std::sync::LazyLock;
 pub use termorcharness_rpc::session::Isolation;
 
 /// The ids of the kernel-isolated entries: what a kernel-isolated session may start. An entry
-/// behind a gate is never delegated to, whatever its flag.
+/// behind a gate is out of [`ENGINES`]: never delegated to, whatever its flag.
 static KERNEL_ENGINE_IDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     ENGINES
         .iter()
-        .filter(|entry| entry.isolation() == Isolation::Kernel && entry.gate.is_none())
+        .filter(|entry| entry.isolation() == Isolation::Kernel)
         .map(|entry| entry.id)
         .collect()
 });
 
-/// What a native session may start: every engine but the native ACP agents on trial and the
-/// entries behind a gate, which no session delegates to yet
-/// (`docs/agents/acp-native-agents.md`, milestone 1).
+/// What a native session may start: every engine of [`ENGINES`] but the native ACP agents
+/// on trial, which no session delegates to yet (`docs/agents/acp-native-agents.md`,
+/// milestone 1).
 static NATIVE_SESSION_ENGINE_IDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     ENGINES
         .iter()
-        .filter(|entry| !(entry.native && entry.trial) && entry.gate.is_none())
+        .filter(|entry| !(entry.native && entry.trial))
         .map(|entry| entry.id)
         .collect()
 });
@@ -106,13 +106,12 @@ impl EngineChoice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engines::ENGINE_IDS;
 
     #[test]
     fn only_the_native_drivers_act_outside_the_kernel() {
-        for id in ENGINE_IDS.iter() {
-            let engine = EngineChoice::parse(id).unwrap();
-            let expected = if ["opencode", "agy"].contains(id) {
+        for engine in EngineChoice::every() {
+            let id = engine.id();
+            let expected = if ["opencode", "agy"].contains(&id) {
                 Isolation::Native
             } else {
                 Isolation::Kernel
