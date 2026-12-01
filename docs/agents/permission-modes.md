@@ -93,9 +93,12 @@ backend there), Windows and Linux.
 ## Engine sandbox (`engine.sandbox`)
 
 Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in termorcharness mode,
-codex app-server, Claude Code and ACP agents run under their own profile (`Services::Engine` in `termorcharness-sandbox`: their
-account folder writable, worktrees and task folder readable, outgoing HTTPS and DNS, keychain on macOS; the rest of the
-user's disk unreadable). Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
+codex app-server, Claude Code and the kernel ACP driver (CLI and bench) run under their own profile (`Services::Engine` in
+`termorcharness-sandbox`: their account folder writable, worktrees and task folder readable, outgoing HTTPS and DNS, keychain
+on macOS; the rest of the user's disk unreadable). **Not covered** (checked 01/12/2026): OpenCode in the app, whose native
+driver (`opencode_native/server.rs`) starts `opencode serve` without any wrapper, with the user's HOME and OpenCode login,
+and native ACP agents (`agy`), which `native()` in `termorcharness-engine-acp/src/native/mod.rs` takes out of the engine
+sandbox. Both run with the rights of the user's account. Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
 (`--tools ""`, `check_init`, OpenCode configuration); the sandbox is the defense in depth. It changes nothing about the
 kernel, which keeps its own profile, or the modes: Full access takes the kernel out of the sandbox, never the engine.
 
@@ -182,7 +185,8 @@ nested: the flag still applies only to termorcharness mode.
     account signs in as one of termorcharness's own, `provider-instances.md`), and "Réglages → Sandbox" says so. On macOS, the profile opens `~/.claude`, `~/.claude.json` and its
     neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login (`tests/cli_login.rs`, ignored
     by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
-  - OpenCode on Linux: its local server requires `Services::EngineLoopback`, which Landlock cannot enforce (it filters
+  - OpenCode's kernel ACP driver (CLI and bench) on Linux; the app's native driver is not concerned, it runs outside the
+    sandbox (see above). Its local server requires `Services::EngineLoopback`, which Landlock cannot enforce (it filters
     TCP by port, never by host). Decision: refuse at startup through `loopback_unsandboxable` in `termorcharness-engine-acp`
     (before the launcher), which says to turn off the flag to use it, with the kernel remaining isolated; never silently
     launch outside the sandbox. OpenCode is still experimental (dev feature `acp`); not measured on a Linux machine on

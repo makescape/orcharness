@@ -240,11 +240,12 @@ pub const FLAGS: &[FlagSpec] = &[
         default: true,
         stage: Stage::Beta,
         block: "Autres processus enfants · termorcharness-sandbox",
-        summary: "En mode termorcharness, les moteurs (codex app-server, Claude Code, agents ACP) tournent sous \
+        summary: "En mode termorcharness, les moteurs (codex app-server, Claude Code, pilote ACP noyau) tournent sous \
                   le sandbox de la plateforme (Seatbelt, AppContainer, Landlock) : HTTPS sortant, DNS, \
                   trousseau sur macOS, leur dossier de compte et les worktrees en lecture ; le reste du \
                   disque utilisateur est illisible. Actif par défaut ; sans effet sur une machine SSH \
-                  (termorcharness-server) ni dans un conteneur de banc, qui n'ont pas de sandbox.",
+                  (termorcharness-server) ni dans un conteneur de banc, qui n'ont pas de sandbox. Hors sandbox : \
+                  OpenCode natif et agy, avec les droits de l'utilisateur.",
     },
     // Written on 29/11/2026 from macOS, without a Windows machine: compiled for the Windows
     // target, never executed. Off until the procedure of docs/agents/windows.md has run on a

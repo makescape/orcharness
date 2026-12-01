@@ -127,7 +127,7 @@ one at a time until `initialize`, as in the kernel driver.
 
 ## Sessions and resume
 
-Milestone 1: every engine opens a new ACP session (`supports_native_resume() == false`); reopening a task starts a
+Milestone 1: every engine opens a new ACP session (no `restore_session`); reopening a task starts a
 new one with the recap. Resume (`session/load`) comes later and binds session id, task, folder, agent version and
 profile; a mismatch starts a new session, never another task's.
 
