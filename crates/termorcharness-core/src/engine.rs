@@ -600,10 +600,32 @@ pub fn live_activity(
 /// reason it saw; the harness then reads that kept reason ([`StopProbe::take_seen`]) to end
 /// the turn by its stop path. The decision never compares the error's text with the stop
 /// requested now, which a second stop (a close after a coordinator's stop) can replace.
+///
+/// It also carries the messages the user sends while the turn runs ([`StopProbe::take_message`]),
+/// for an engine that can inject them into its running turn (steering).
 #[derive(Clone, Default)]
 pub struct StopProbe {
     probe: Option<std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     seen: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    inbox: Option<std::sync::Arc<dyn TurnInbox>>,
+}
+
+/// A message the user sent while a turn runs, for its engine to inject into that turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserMessage {
+    pub text: String,
+    /// Checked at the RPC boundary, as a prompt's ([`Engine::attach_images`]).
+    pub images: Vec<ToolImage>,
+}
+
+/// Where the messages sent during the running turn wait (`TurnControl` of the harness).
+pub trait TurnInbox: Send + Sync {
+    /// The next message, if any. Asking says this engine injects them into the turn: from
+    /// then on the host hands it the messages sent, instead of refusing them.
+    fn take(&self) -> Option<UserMessage>;
+    /// A message taken that could not be injected after all: it goes first to the next
+    /// turn, and the turn takes no more.
+    fn give_back(&self, message: UserMessage);
 }
 
 impl StopProbe {
@@ -611,6 +633,29 @@ impl StopProbe {
         Self {
             probe: Some(std::sync::Arc::new(probe)),
             seen: Default::default(),
+            inbox: None,
+        }
+    }
+
+    /// The same probe, with the messages sent during the turn.
+    pub fn with_inbox(mut self, inbox: std::sync::Arc<dyn TurnInbox>) -> Self {
+        self.inbox = Some(inbox);
+        self
+    }
+
+    /// For an engine that injects a message into its running turn (Codex `turn/steer`,
+    /// a second `user` frame to Claude Code): the next one sent, once its turn was accepted
+    /// and can take one. It journals it with [`steered`]. An engine that never asks leaves
+    /// them refused, as before.
+    pub fn take_message(&self) -> Option<UserMessage> {
+        self.inbox.as_ref()?.take()
+    }
+
+    /// For an engine whose injection failed (the turn was ending): the message runs as the
+    /// next turn instead.
+    pub fn give_back(&self, message: UserMessage) {
+        if let Some(inbox) = &self.inbox {
+            inbox.give_back(message);
         }
     }
 
@@ -838,6 +883,16 @@ pub fn user_images(images: &[ToolImage]) -> EngineStep {
     EngineStep::Event {
         kind: "user_images".into(),
         payload: json!({ "images": images }),
+    }
+}
+
+/// What the journal keeps of a message injected into the running turn
+/// ([`StopProbe::take_message`]): `engine.steered`, in that turn, with its text and its
+/// images' references.
+pub fn steered(message: &UserMessage) -> EngineStep {
+    EngineStep::Event {
+        kind: "steered".into(),
+        payload: json!({ "text": message.text, "images": message.images }),
     }
 }
 

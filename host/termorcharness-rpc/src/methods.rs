@@ -97,6 +97,8 @@ pub const METHODS: &[Method] = &[
     // (30/11/2026); an older harness lacks it.
     works("harness_prepare"),
     works("harness_resume"),
+    // A message while a turn runs is steered into it when its engine takes messages
+    // (`message-queue.md`), refused otherwise (`la tâche travaille déjà`).
     works("harness_send"),
     works("harness_wake_set"),
     // The goal loop (`runtime.goal`, 21/11/2026).

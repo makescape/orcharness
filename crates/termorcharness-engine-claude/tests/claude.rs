@@ -2503,3 +2503,67 @@ fn a_user_image_reaches_claude_code_in_the_user_frame_and_the_journal_keeps_only
         .collect();
     assert!(leaked.is_empty(), "{leaked:?}");
 }
+
+/// A message sent while a Claude turn runs is written to Claude Code as a second `user`
+/// frame before the turn's result, journaled in that turn as `engine.steered`, and the
+/// same turn answers it.
+#[test]
+fn a_message_sent_during_a_claude_turn_is_steered_into_it() {
+    use termorcharness_core::engine::UserMessage;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "steer"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-steer", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let _admitted = control.admit();
+    let sender = std::thread::spawn(move || {
+        let mut message = UserMessage {
+            text: "Et vérifie aussi le README".into(),
+            images: Vec::new(),
+        };
+        for _ in 0..200 {
+            match control.steer(message) {
+                Ok(()) => return true,
+                Err(back) => message = back,
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    });
+    let summary = harness
+        .run_turn(&mut task, "Relis le code", &mut engine)
+        .unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert!(sender.join().unwrap(), "the turn never took the message");
+    assert_eq!(
+        summary.messages,
+        ["Consigne « Relis le code », puis « Et vérifie aussi le README »."]
+    );
+    assert_eq!(fake.entry("steered"), "Et vérifie aussi le README");
+    assert_eq!(
+        prompts(&fake),
+        ["Relis le code", "Et vérifie aussi le README"]
+    );
+    let events = harness.journal().events("claude-steer", 0, 1000).unwrap();
+    let steered = events
+        .iter()
+        .find(|e| e.kind == "engine.steered")
+        .expect("engine.steered");
+    assert_eq!(steered.turn, Some(1));
+    assert_eq!(steered.payload["text"], "Et vérifie aussi le README");
+    let at = |kind: &str| events.iter().position(|e| e.kind == kind).unwrap();
+    assert!(
+        at("turn.started") < at("engine.steered") && at("engine.steered") < at("turn.finished")
+    );
+}

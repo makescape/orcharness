@@ -1210,6 +1210,9 @@ impl Engine for CodexEngine {
             if let Some(step) = self.queued.take() {
                 return Ok(step);
             }
+            if let Some(step) = self.steer() {
+                return Ok(step);
+            }
             let Some(deadline) = self.turn_deadline() else {
                 return Ok(EngineStep::Done);
             };
@@ -1275,6 +1278,32 @@ impl CodexEngine {
                 self.activity_window,
             )
         })
+    }
+
+    /// A message the user sent while this turn runs, injected into it (`turn/steer`, which
+    /// names the turn it expects) and journaled; `None` when there is none, or between turns.
+    /// Refused by Codex (its turn was ending, or a version without the method), the message
+    /// goes back to the host, which runs it as the next turn.
+    fn steer(&mut self) -> Option<EngineStep> {
+        if self.web_search.is_some() || self.deadline.is_none() {
+            return None;
+        }
+        let (thread, turn) = (self.thread_id.clone()?, self.turn_id.clone()?);
+        let message = self.stop_probe.take_message()?;
+        let params = json!({
+            "threadId": thread, "expectedTurnId": turn,
+            "input": user_input(&message.text, &message.images),
+        });
+        match self
+            .server
+            .request("turn/steer", params, self.config.request_timeout)
+        {
+            Ok(_) => Some(termorcharness_core::engine::steered(&message)),
+            Err(_) => {
+                self.stop_probe.give_back(message);
+                None
+            }
+        }
     }
 
     /// The stop of a started turn, as an error with its reason; `Ok` before the turn

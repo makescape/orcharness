@@ -8,6 +8,8 @@ FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
 FAKE_TURN=usage-limit  the weekly window is used up: a rate-limit update, then the turn fails
 FAKE_TURN=quota-warning  the weekly window reaches 85 % early in its week (twice the same update,
                    the five-hour one at 40 %), then a reply
+FAKE_TURN=steer    the turn waits (10 s at most) for a `turn/steer` naming it, then answers with both
+                   messages; a `turn/steer` for another turn is refused, as Codex does
 FAKE_TURN=compaction  Codex compacts the thread (item and deprecated notification), then as `tool`
 FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (code FAKE_CODE, else a print), then a reply; FAKE_CALLS=7,2 makes 7 in the
                    first turn and 2 in the next ones (default 1). Each turn has its own id (`U<n>`)
@@ -66,6 +68,9 @@ current_thread = "T1"
 interrupts = {}
 stopped_workers = {}
 abandoned = set()
+# FAKE_TURN=steer: the text of each `turn/steer` the running turn accepted.
+steers = []
+steered = threading.Event()
 web_search = 'web_search="live"' in sys.argv
 
 
@@ -227,6 +232,16 @@ def run_turn(thread_id, turn_id, prompt):
               "willRetry": False, "error": error}})
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "failed", "error": error, "items": []}}})
+        return
+    if mode == "steer":
+        send({"method": "item/agentMessage/delta", "params": {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "m0", "delta": "J'écoute."}})
+        steered.wait(10)
+        answer = f"Consigne « {prompt} », puis « {' / '.join(steers)} »."
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
+              "item": {"type": "agentMessage", "id": "m1", "text": answer}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
     if mode == "quota-warning":
         # A week that started a day ago: its first seventh.
@@ -400,6 +415,14 @@ def main():
             send({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}})
             prompt = params["input"][0]["text"]
             threading.Thread(target=run_turn, args=(current_thread, turn_id, prompt), daemon=True).start()
+        elif method == "turn/steer" and os.environ.get("FAKE_TURN") == "steer":
+            if params.get("expectedTurnId") not in interrupts or steered.is_set():
+                send({"id": request_id, "error": {"code": -32600, "message": "no active turn to steer"}})
+                continue
+            steers.append(params["input"][0]["text"])
+            log({"steer_images": len(params["input"]) - 1})
+            send({"id": request_id, "result": {"turnId": params["expectedTurnId"]}})
+            steered.set()
         elif method == "turn/interrupt" and os.environ.get("FAKE_TURN") == "tools":
             turn_id = params["turnId"]
             send({"id": request_id, "result": {}})

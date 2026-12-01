@@ -1487,3 +1487,72 @@ fn a_user_image_reaches_turn_start_and_the_journal_keeps_only_its_hash() {
     let turns = sent(&fake, "turn/start");
     assert_eq!(turns[1]["params"]["input"].as_array().unwrap().len(), 1);
 }
+
+/// A message sent while a Codex turn runs is injected into it (`turn/steer` naming that
+/// turn), journaled in that turn as `engine.steered`, and answered by the same turn: no
+/// second `turn/start`.
+#[test]
+fn a_message_sent_during_a_codex_turn_is_steered_into_it() {
+    use termorcharness_core::engine::UserMessage;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "steer"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(&fake, 64);
+    let mut task = harness.create_task(&repo, "codex-steer", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let _admitted = control.admit();
+    // As the host does: refused until the engine takes messages, then queued for it.
+    let sender = std::thread::spawn(move || {
+        let mut message = UserMessage {
+            text: "Et vérifie aussi le README".into(),
+            images: Vec::new(),
+        };
+        for _ in 0..200 {
+            match control.steer(message) {
+                Ok(()) => return true,
+                Err(back) => message = back,
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    });
+    let summary = harness
+        .run_turn(&mut task, "Relis le code", &mut engine)
+        .unwrap();
+    assert!(sender.join().unwrap(), "the turn never took the message");
+    assert_eq!(
+        summary.messages,
+        ["Consigne « Relis le code », puis « Et vérifie aussi le README »."]
+    );
+    let steer = &sent(&fake, "turn/steer")[0]["params"];
+    assert_eq!(
+        steer,
+        &serde_json::json!({
+            "threadId": "T1", "expectedTurnId": "U1",
+            "input": [{ "type": "text", "text": "Et vérifie aussi le README" }],
+        })
+    );
+    assert_eq!(sent(&fake, "turn/start").len(), 1);
+    let events = harness.journal().events("codex-steer", 0, 1000).unwrap();
+    let steered = events
+        .iter()
+        .find(|e| e.kind == "engine.steered")
+        .expect("engine.steered");
+    assert_eq!(steered.turn, Some(1));
+    assert_eq!(steered.payload["text"], "Et vérifie aussi le README");
+    let at = |kind: &str| events.iter().position(|e| e.kind == kind).unwrap();
+    assert!(
+        at("turn.started") < at("engine.steered") && at("engine.steered") < at("turn.finished")
+    );
+}
