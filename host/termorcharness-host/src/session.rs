@@ -1146,10 +1146,21 @@ fn run(
             .and_then(|()| match turn.model.take() {
                 // Kept by the task too: its workers and sub-agents on this engine
                 // run on the same model and effort unless they name another.
+                // Journaled for this engine: a reopened session goes on with it.
                 Some(choice) => {
                     engine.set_model(&choice)?;
                     task.set_model(&choice);
-                    Ok(())
+                    harness
+                        .journal()
+                        .append(
+                            &task.id,
+                            None,
+                            "task.model_selected",
+                            serde_json::json!({"engine": spec.engine.id(), "model": choice.model,
+                                "effort": choice.effort, "fast": choice.fast}),
+                        )
+                        .map(drop)
+                        .map_err(|e| e.to_string())
                 }
                 None => Ok(()),
             });
