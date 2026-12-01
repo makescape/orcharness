@@ -569,7 +569,8 @@ fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
 
 /// Under the engine sandbox: its folder in the data directory writable, the task's
 /// folder readable, a loopback for its own server (Seatbelt: the machine's; Linux: its
-/// network namespace's, the fake provider's port forwarded).
+/// network namespace's, the fake provider's port forwarded because its configuration
+/// names it, `opencode::local_ports`).
 #[test]
 fn opencode_runs_a_turn_under_the_engine_sandbox() {
     let Some(mut opencode) = OpenCode::new(json!({})) else {
@@ -580,8 +581,9 @@ fn opencode_runs_a_turn_under_the_engine_sandbox() {
         return;
     }
     let port = opencode.provider.url.split(':').nth(2).unwrap();
-    let port = port.split('/').next().unwrap().parse().unwrap();
-    opencode.config.loopback_ports = vec![port];
+    let port: u16 = port.split('/').next().unwrap().parse().unwrap();
+    assert_eq!(opencode::local_ports(&opencode.config.work_dir), [port]);
+    assert!(opencode.config.loopback_ports.is_empty());
     let repo = repo(opencode.dir.path(), None);
     let (harness, _) = opencode.harness();
     let mut task = harness.create_task(&repo, "oc-3", "HEAD").unwrap();

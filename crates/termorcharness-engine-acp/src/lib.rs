@@ -154,7 +154,8 @@ pub struct AcpConfig {
     /// Flag `engine.sandbox`: the agent runs under the engine profile.
     pub sandbox: Option<EngineSandbox>,
     /// For an agent with a local server under the engine sandbox on Linux: the
-    /// machine's local ports it reaches (a model server of the user's configuration).
+    /// machine's local ports it reaches, beside those of its configuration
+    /// ([`opencode::local_ports`], read when it starts).
     pub loopback_ports: Vec<u16>,
     /// `initialize`, `session/new` and the other requests outside a turn.
     pub request_timeout: Duration,
@@ -233,6 +234,11 @@ impl AcpConfig {
                 if self.agent.loopback {
                     profile.services = termorcharness_sandbox::Services::EngineLoopback;
                     profile.loopback_ports = self.loopback_ports.clone();
+                    if self.agent.id == opencode::OPENCODE.id {
+                        profile
+                            .loopback_ports
+                            .extend(opencode::local_ports(&self.work_dir));
+                    }
                 }
                 let mut command = termorcharness_sandbox::command(&binary, leading, &profile)
                     .map_err(std::io::Error::other)?;

@@ -325,6 +325,64 @@ pub fn config() -> Value {
     })
 }
 
+/// The machine's local ports its configuration names (`xdg/config/opencode/opencode.json`
+/// in `work_dir`): each provider whose `settings.baseURL` is on the loopback, a model
+/// server of the user's (Ollama, LM Studio). Under the engine sandbox on Linux OpenCode
+/// has a network namespace of its own: only these ports of the machine reach it there.
+/// A configuration that cannot be read names none.
+pub fn local_ports(work_dir: &Path) -> Vec<u16> {
+    let Ok(text) = std::fs::read_to_string(work_dir.join("xdg/config/opencode/opencode.json"))
+    else {
+        return Vec::new();
+    };
+    let Ok(document) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let mut ports: Vec<u16> = document["providers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, provider)| provider["settings"]["baseURL"].as_str())
+        .filter_map(loopback_port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// The port of `url` when its host is the loopback (`127.0.0.1`, `localhost`, `[::1]`),
+/// the scheme's own when it names none.
+fn loopback_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, after) = bracketed.split_once(']')?;
+            (host, after.strip_prefix(':'))
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !loopback {
+        return None;
+    }
+    match port {
+        Some(port) => port.parse().ok(),
+        None => match scheme.to_ascii_lowercase().as_str() {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        },
+    }
+}
+
 /// Its folders under `work_dir`, the agent's folder of the data directory: `HOME`,
 /// configuration (`xdg/config/opencode/opencode.json`, where its providers may be
 /// declared), login and database (`xdg/data/opencode`), state and cache.
@@ -612,6 +670,31 @@ mod tests {
             (choice.named, &choice.program, &choice.accepted),
             (true, &older, &vec![OPENCODE_VERSION.to_owned()])
         );
+    }
+
+    /// The local model servers of its configuration are the machine's ports it reaches
+    /// under the engine sandbox; a remote one, or a configuration it cannot read, adds none.
+    #[test]
+    fn the_local_providers_of_its_configuration_name_the_ports_it_reaches() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(local_ports(dir.path()).is_empty());
+        let folder = dir.path().join("xdg/config/opencode");
+        std::fs::create_dir_all(&folder).unwrap();
+        let provider = |url: &str| json!({ "settings": { "baseURL": url } });
+        let document = json!({ "providers": {
+            "ollama": provider("http://localhost:11434/v1"),
+            "lmstudio": provider("http://127.0.0.1:1234/v1"),
+            "v6": provider("http://[::1]:8080"),
+            "plain": provider("http://127.0.0.1/v1"),
+            "again": provider("http://127.0.0.1:1234/other"),
+            "remote": provider("https://api.example.com:8443/v1"),
+            "lan": provider("http://192.168.1.2:11434"),
+            "none": { "settings": {} },
+        } });
+        std::fs::write(folder.join("opencode.json"), document.to_string()).unwrap();
+        assert_eq!(local_ports(dir.path()), [80, 1234, 8080, 11434]);
+        std::fs::write(folder.join("opencode.json"), "{ // jsonc").unwrap();
+        assert!(local_ports(dir.path()).is_empty());
     }
 
     #[test]
