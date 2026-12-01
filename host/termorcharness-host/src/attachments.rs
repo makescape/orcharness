@@ -272,6 +272,7 @@ pub fn decode_images(inputs: Vec<ImageInput>) -> Result<Vec<ToolImage>, String> 
                 .map(safe_name)
                 .unwrap_or_else(|| format!("image {}", index + 1));
             ToolImage::from_data_url(&input.content, &label)
+                .map_err(|error| format!("images[{index}] refusée : {error}"))
         })
         .collect()
 }

@@ -126,54 +126,41 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
     }
 
     /// An image the user joined to a message, from a `data:` URL, checked once at the RPC
-    /// boundary against the same limits; the error is for the user, in French. The type the
+    /// boundary against the same limits; the error is for the user, in French, and repeats
+    /// nothing the client sent (the caller names the image). The type the
     /// URL claims must be one of the four formats, and the bytes decide which.
     pub fn from_data_url(url: &str, label: &str) -> Result<Self, String> {
-        let label: String = label.chars().take(LABEL_LIMIT).collect();
+        const UNREADABLE: &str = "illisible, une URL data: en base64 est attendue";
         let (head, payload) = url
             .strip_prefix("data:")
             .and_then(|rest| rest.split_once(','))
-            .ok_or_else(|| {
-                format!("image {label} illisible : une URL data: en base64 est attendue")
-            })?;
-        let mime = head.strip_suffix(";base64").ok_or_else(|| {
-            format!("image {label} illisible : une URL data: en base64 est attendue")
-        })?;
+            .ok_or(UNREADABLE)?;
+        let mime = head.strip_suffix(";base64").ok_or(UNREADABLE)?;
         const KNOWN: [ImageFormat; 4] = [
             ImageFormat::Png,
             ImageFormat::Jpeg,
             ImageFormat::Gif,
             ImageFormat::Webp,
         ];
+        // The client's type is never repeated.
         if !KNOWN.iter().any(|format| format.mime() == mime) {
-            // Named only when short: a client's long head is never sent back.
-            let claimed = if mime.chars().count() <= 40 {
-                format!("le type {mime:?}")
-            } else {
-                "ce type".to_owned()
-            };
-            return Err(format!(
-                "image {label} refusée : {claimed} n’est pas pris en charge (PNG, JPEG, GIF ou WebP)"
-            ));
+            return Err("type non pris en charge (PNG, JPEG, GIF ou WebP attendu)".into());
         }
         // Its base64 alone, before decoding: an oversized payload is refused unread.
         if payload.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
-            return Err(format!(
-                "image {label} refusée : plus de {MAX_IMAGE_BYTES} octets"
-            ));
+            return Err(format!("plus de {MAX_IMAGE_BYTES} octets"));
         }
-        let data = decode_base64(payload)
-            .map_err(|_| format!("image {label} illisible : base64 invalide"))?;
-        Self::verified(data, &label).map_err(|refused| match refused {
-            Refused::Incomplete => format!(
-                "image {label} refusée : ce n’est pas une image PNG, JPEG, GIF ou WebP complète"
-            ),
+        let data = decode_base64(payload).map_err(|_| "illisible, base64 invalide")?;
+        Self::verified(data, label).map_err(|refused| match refused {
+            Refused::Incomplete => {
+                "ce n’est pas une image PNG, JPEG, GIF ou WebP complète".to_owned()
+            }
             Refused::TooWide(width, height) => format!(
-                "image {label} refusée : {width}x{height} px, au-delà de {MAX_IMAGE_EDGE} px sur son plus grand côté"
+                "{width}x{height} px, au-delà de {MAX_IMAGE_EDGE} px sur son plus grand côté"
             ),
-            Refused::TooHeavy(bytes) => format!(
-                "image {label} refusée : {bytes} octets, au-delà de la limite de {MAX_IMAGE_BYTES} octets"
-            ),
+            Refused::TooHeavy(bytes) => {
+                format!("{bytes} octets, au-delà de la limite de {MAX_IMAGE_BYTES} octets")
+            }
         })
     }
 

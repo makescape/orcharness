@@ -12,8 +12,10 @@ and an optional `name`). `PROTOCOL_VERSION` stays 1: a client that sends none is
 field ignores it. They are checked once, at the RPC boundary (`ToolImage::from_data_url` in `image.rs`, called by
 `attachments::decode_images` in `termorcharness-host`): the claimed type must be one of the four formats, then the bytes
 alone decide, with the same limits as a cell's images (complete structure, 1568 px, 2 MiB) and 10 per message
-(`MAX_IMAGES_PER_TURN`). A message that fails is refused whole, in French, before anything is admitted (« image capture.png
-refusée : 4000x10 px, au-delà de 1568 px sur son plus grand côté »). A message may hold only images: its text is then
+(`MAX_IMAGES_PER_TURN`). A message that fails is refused whole, in French, before anything is admitted, its error naming the element and never
+repeating what the client sent (« images[0] refusée : 4000x10 px, au-delà de 1568 px sur son plus grand côté »; a
+malformed element: « images[1].content : une chaîne est attendue »). Every RPC parameter error follows the same rule
+(`invalid_params` in `rpc.rs`): the kind of error and what was expected, never the value. A message may hold only images: its text is then
 empty. Unlike `attachments`, they are never written to the task folder. A keyed admission (`message-queue.md`) stages
 their bytes beside its files (`queued-turns/<id>/image-<n>`, reference marked `image: true` with its size and sha256)
 and recovers them as images.

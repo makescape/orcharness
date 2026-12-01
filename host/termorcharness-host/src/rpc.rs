@@ -89,62 +89,119 @@ fn args<T: DeserializeOwned>(params: Value) -> Result<T, String> {
     serde_json::from_value(params).map_err(invalid_params)
 }
 
-/// What a client is told of parameters that do not parse, without what it sent: a string
-/// Serde quotes (a value of the wrong type, an unknown variant) is cut to its first
-/// characters, so an error never carries a file or an image back.
+/// What a client is told of parameters that do not parse: the kind of error and what was
+/// expected, never what it sent. Serde quotes the value it could not read (a string, an
+/// unknown variant or field between backticks, a number); none of it is kept.
 pub(crate) fn invalid_params(error: serde_json::Error) -> String {
-    const KEPT: usize = 40;
     let text = error.to_string();
-    let mut out = String::with_capacity(text.len().min(512));
-    let mut quoted: Option<usize> = None;
-    for c in text.chars() {
-        match (c, quoted) {
-            ('"', None) => {
-                quoted = Some(0);
-                out.push(c);
-            }
-            ('"', Some(_)) => {
-                quoted = None;
-                out.push(c);
-            }
-            (_, Some(n)) if n < KEPT => {
-                quoted = Some(n + 1);
-                out.push(c);
-            }
-            (_, Some(n)) => {
-                if n == KEPT {
-                    out.push('…');
-                }
-                quoted = Some(n + 1);
-            }
-            (_, None) => out.push(c),
-        }
-    }
-    format!("paramètres invalides : {out}")
+    // What Serde expected comes last and names our types; the client's value comes before.
+    let expected = || {
+        text.rsplit_once(", expected ")
+            .map(|(_, expected)| expected.replace('`', ""))
+            .unwrap_or_default()
+    };
+    let detail = if let Some(rest) = text.strip_prefix("invalid type: ") {
+        // Serde's own word for what it got (`string`, `map`…), never the value.
+        let got = rest.split([' ', ',']).next().unwrap_or_default();
+        format!("type invalide ({got} au lieu de : {})", expected())
+    } else if text.starts_with("invalid value: ") {
+        format!("valeur invalide (attendu : {})", expected())
+    } else if text.starts_with("unknown variant ") {
+        format!("variante inconnue (attendu : {})", expected())
+    } else if text.starts_with("unknown field ") {
+        format!("champ inconnu (attendu : {})", expected())
+    } else if text.starts_with("invalid length ") {
+        format!("longueur invalide (attendu : {})", expected())
+    } else if let Some(field) = text.strip_prefix("missing field `") {
+        // A field of ours, by its name.
+        format!("champ manquant : {}", field.trim_end_matches('`'))
+    } else if text.contains(['`', '"']) {
+        "illisibles".to_owned()
+    } else {
+        // Our own messages (`image_list`, `attachment_list`), which quote nothing.
+        text
+    };
+    format!("paramètres invalides : {detail}")
 }
 
-/// `attachments` as a list of `{ name, content }`; anything else gets a fixed message,
-/// never the data it holds.
+/// The elements of a list of objects (`images`, `attachments`), each checked by itself so that
+/// an error names the element and the property, and never what the client sent.
+fn objects<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    field: &str,
+) -> Result<Vec<serde_json::Map<String, Value>>, D::Error> {
+    use serde::de::Error;
+    let Value::Array(items) = Value::deserialize(deserializer)? else {
+        return Err(D::Error::custom(format!(
+            "{field} : une liste est attendue"
+        )));
+    };
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Value::Object(object) => Ok(object),
+            _ => Err(D::Error::custom(format!(
+                "{field}[{index}] : un objet {{ name, content }} est attendu"
+            ))),
+        })
+        .collect()
+}
+
+/// A string property of an element of [`objects`]; `None` when absent or null.
+fn text<E: serde::de::Error>(
+    object: &mut serde_json::Map<String, Value>,
+    at: &str,
+    property: &str,
+) -> Result<Option<String>, E> {
+    match object.remove(property) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(E::custom(format!(
+            "{at}.{property} : une chaîne est attendue"
+        ))),
+    }
+}
+
+/// `attachments` as a list of `{ name, content }`, both strings.
 fn attachment_list<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<AttachmentInput>, D::Error> {
-    Vec::<AttachmentInput>::deserialize(deserializer).map_err(|_| {
-        serde::de::Error::custom(
-            "pièces jointes illisibles : une liste d’objets { name, content } est attendue",
-        )
-    })
+    use serde::de::Error;
+    objects(deserializer, "attachments")?
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut object)| {
+            let at = format!("attachments[{index}]");
+            let missing = |property: &str| {
+                D::Error::custom(format!("{at}.{property} : une chaîne est attendue"))
+            };
+            Ok(AttachmentInput {
+                name: text(&mut object, &at, "name")?.ok_or_else(|| missing("name"))?,
+                content: text(&mut object, &at, "content")?.ok_or_else(|| missing("content"))?,
+            })
+        })
+        .collect()
 }
 
-/// `images` as a list of `{ name?, content }`; anything else gets a fixed message, never
-/// the data it holds.
+/// `images` as a list of `{ name?, content }`, strings.
 fn image_list<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ImageInput>, D::Error> {
-    Vec::<ImageInput>::deserialize(deserializer).map_err(|_| {
-        serde::de::Error::custom(
-            "images illisibles : une liste d’objets { name, content } est attendue",
-        )
-    })
+    use serde::de::Error;
+    objects(deserializer, "images")?
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut object)| {
+            let at = format!("images[{index}]");
+            Ok(ImageInput {
+                name: text(&mut object, &at, "name")?,
+                content: text(&mut object, &at, "content")?.ok_or_else(|| {
+                    D::Error::custom(format!("{at}.content : une chaîne est attendue"))
+                })?,
+            })
+        })
+        .collect()
 }
 
 fn json(value: impl Serialize) -> Result<Value, String> {
@@ -1188,12 +1245,12 @@ mod tests {
         let text = refused(json!([{ "content": "data:text/plain;base64,aGk=" }]));
         assert_eq!(
             text,
-            "image image 1 refusée : le type \"text/plain\" n’est pas pris en charge (PNG, JPEG, GIF ou WebP)"
+            "images[0] refusée : type non pris en charge (PNG, JPEG, GIF ou WebP attendu)"
         );
         let text =
             refused(json!([{ "name": "faux.png", "content": "data:image/png;base64,aGk=" }]));
         assert!(
-            text.starts_with("image faux.png refusée : ce n’est pas une image"),
+            text.starts_with("images[0] refusée : ce n’est pas une image"),
             "{text}"
         );
         let wide = crate::attachments::tests::png_url(4000, 10);
@@ -1221,12 +1278,14 @@ mod tests {
         assert!(fields.into_turn().unwrap().images.is_empty());
     }
 
-    /// An RPC error never sends back the bytes of an image or a file: a malformed `images` or
-    /// `attachments` gets a fixed message, a long value of any other field is not echoed, and
-    /// a long claimed type is not repeated.
+    /// An RPC error never sends back what the client sent: whatever the field and however
+    /// Serde would quote it, the error says what was expected and where, never the value.
+    /// `images` and `attachments` name the element and the property; a client's MIME type is
+    /// never repeated.
     #[test]
-    fn an_rpc_error_never_echoes_image_or_file_data() {
-        let payload = format!("data:image/png;base64,{}", "SECRETBYTES".repeat(100));
+    fn an_rpc_error_never_echoes_client_data() {
+        let secret = "SECRETBYTES".repeat(100);
+        let payload = format!("data:image/png;base64,{secret}");
         let send = |params: Value| {
             dispatch(
                 &HarnessHost::unavailable("harness indisponible"),
@@ -1236,33 +1295,71 @@ mod tests {
             .unwrap_err()
         };
         let base = || json!({"taskId":"desk-img", "consigne":"Regarde", "attachments":[]});
+        let with = |field: &str, value: Value| {
+            let mut params = base();
+            params[field] = value;
+            send(params)
+        };
         for (field, value) in [
+            ("permissionMode", json!(payload)),
+            ("permissionMode", json!("x".repeat(5000))),
+            ("model", json!([payload])),
+            ("model", json!({ payload.as_str(): 1 })),
+            ("runtime", json!({ payload.as_str(): 1 })),
+            ("consigne", json!(7)),
             ("images", json!(payload)),
             ("images", json!([payload])),
             ("images", json!([{ "content": 7, "name": payload }])),
+            (
+                "images",
+                json!([{ "content": format!("data:{secret};base64,AAAA") }]),
+            ),
+            (
+                "images",
+                json!([{ "content": "data:text/plain;base64,aGk=" }]),
+            ),
             ("attachments", json!(payload)),
             (
                 "attachments",
                 json!([{ "name": "a", "content": [payload] }]),
             ),
-            ("model", json!([payload])),
         ] {
-            let mut params = base();
-            params[field] = value;
-            let error = send(params);
-            assert!(!error.contains("SECRETBYTES"), "{field}: {error}");
+            let error = with(field, value);
+            assert!(!error.contains("SECRET"), "{field}: {error}");
+            assert!(!error.contains("xxxxx"), "{field}: {error}");
+            assert!(!error.contains("text/plain"), "{field}: {error}");
+            assert!(!error.contains('`'), "{field}: {error}");
             assert!(error.len() < 300, "{field}: {error}");
         }
-        let mut params = base();
-        params["images"] =
-            json!([{ "content": format!("data:{};base64,AAAA", "SECRETBYTES".repeat(100)) }]);
-        let error = send(params);
-        assert!(!error.contains("SECRETBYTES"), "{error}");
-        let mut params = base();
-        params["images"] = json!("x");
         assert_eq!(
-            send(params),
-            "paramètres invalides : images illisibles : une liste d’objets { name, content } est attendue"
+            with("permissionMode", json!(payload)),
+            "paramètres invalides : variante inconnue (attendu : one of plan, ask, auto, full)"
+        );
+        assert_eq!(
+            with("consigne", json!(7)),
+            "paramètres invalides : type invalide (integer au lieu de : a string)"
+        );
+        assert_eq!(
+            with("images", json!("x")),
+            "paramètres invalides : images : une liste est attendue"
+        );
+        assert_eq!(
+            with(
+                "images",
+                json!([{ "content": "data:image/png;base64,iVBORw0KGgo=" }, { "content": 7 }])
+            ),
+            "paramètres invalides : images[1].content : une chaîne est attendue"
+        );
+        assert_eq!(
+            with("attachments", json!([{ "content": "data:" }])),
+            "paramètres invalides : attachments[0].name : une chaîne est attendue"
+        );
+        assert_eq!(
+            with(
+                "images",
+                json!([{ "content": "data:text/plain;base64,aGk=" }])
+            ),
+            "images[0] refusée : type non pris en charge (PNG, JPEG, GIF ou WebP attendu)"
         );
     }
 
