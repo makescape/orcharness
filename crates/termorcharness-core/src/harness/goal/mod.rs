@@ -343,17 +343,6 @@ impl Harness {
         Ok(GoalState::fold(&self.journal.task_events(task_id)?))
     }
 
-    /// Whether the task's goal is active: its turns skip `runtime.self_check`, which the
-    /// continuation already asks.
-    pub(super) fn goal_active(&self, task_id: &str) -> Result<bool, HarnessError> {
-        if !self.goal_enabled() {
-            return Ok(false);
-        }
-        Ok(self
-            .goal(task_id)?
-            .is_some_and(|goal| goal.status == GoalStatus::Active))
-    }
-
     /// A session opened again: its active goal waits for the user rather than spending.
     pub fn goal_reopened(&self, task_id: &str) -> Result<(), HarnessError> {
         if !self.goal_enabled() {
