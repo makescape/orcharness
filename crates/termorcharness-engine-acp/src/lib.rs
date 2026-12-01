@@ -243,21 +243,22 @@ impl AcpConfig {
     /// What every command of the agent gets, a session or not ([`setup`]): its folder as
     /// working directory, the login shell's PATH and an explicit environment.
     fn prepare(&self, command: &mut Command, sandbox_tmp: Option<&Path>) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.work_dir)?;
-        termorcharness_platform::restrict_dir(&self.work_dir)?;
         apply_inherited_env(command);
         command.current_dir(&self.work_dir);
         if let Some(tmp) = sandbox_tmp {
             command.env("TMPDIR", tmp);
             termorcharness_sandbox::set_home(command, &self.work_dir, tmp);
         }
-        for (key, value) in (self.agent.env)(&self.work_dir)? {
-            command.env(key, value);
-        }
-        for (key, value) in &self.env {
-            command.env(key, value);
-        }
+        command.envs(self.setup_agent_env()?);
         Ok(())
+    }
+
+    fn setup_agent_env(&self) -> std::io::Result<AgentEnv> {
+        std::fs::create_dir_all(&self.work_dir)?;
+        termorcharness_platform::restrict_dir(&self.work_dir)?;
+        let mut env = (self.agent.env)(&self.work_dir)?;
+        env.extend_from_slice(&self.env);
+        Ok(env)
     }
 
     fn apply_vault_env(&self, command: &mut Command) -> std::io::Result<()> {
@@ -267,6 +268,50 @@ impl AcpConfig {
     }
 }
 
+const INHERITED_ENV: &[&str] = &[
+    "LANG",
+    "LC_ALL",
+    "LC_ADDRESS",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NAME",
+    "LC_NUMERIC",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+    "LC_TIME",
+    "TZ",
+    "TERM",
+    "COLORTERM",
+    // A network that needs a proxy or its own certificate authority.
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "CURL_CA_BUNDLE",
+    "NODE_OPTIONS",
+    #[cfg(target_os = "macos")]
+    "__CF_USER_TEXT_ENCODING",
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "windir",
+    #[cfg(windows)]
+    "ComSpec",
+    #[cfg(windows)]
+    "PATHEXT",
+];
+
 /// Starts an ACP command from an empty environment and adds only shared launch variables.
 /// Callers add the agent's profile or private probe folders afterwards.
 pub fn apply_inherited_env(command: &mut Command) {
@@ -274,49 +319,7 @@ pub fn apply_inherited_env(command: &mut Command) {
     command
         .env_clear()
         .env("PATH", termorcharness_platform::shell_path::login_path());
-    for name in [
-        "LANG",
-        "LC_ALL",
-        "LC_ADDRESS",
-        "LC_COLLATE",
-        "LC_CTYPE",
-        "LC_IDENTIFICATION",
-        "LC_MEASUREMENT",
-        "LC_MESSAGES",
-        "LC_MONETARY",
-        "LC_NAME",
-        "LC_NUMERIC",
-        "LC_PAPER",
-        "LC_TELEPHONE",
-        "LC_TIME",
-        "TZ",
-        "TERM",
-        "COLORTERM",
-        // A network that needs a proxy or its own certificate authority.
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "NODE_EXTRA_CA_CERTS",
-        "CURL_CA_BUNDLE",
-        "NODE_OPTIONS",
-        #[cfg(target_os = "macos")]
-        "__CF_USER_TEXT_ENCODING",
-        #[cfg(windows)]
-        "SystemRoot",
-        #[cfg(windows)]
-        "windir",
-        #[cfg(windows)]
-        "ComSpec",
-        #[cfg(windows)]
-        "PATHEXT",
-    ] {
+    for &name in INHERITED_ENV {
         if let Some(value) =
             std::env::var_os(name).filter(|value| engine_env::passes(name.as_ref(), value))
         {

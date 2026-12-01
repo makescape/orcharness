@@ -216,7 +216,8 @@ impl OpenCode {
         let version = printed.split_whitespace().last().unwrap_or("?");
         if version.trim_start_matches('v') != expected_version() {
             skip(format_args!(
-                "OpenCode {version} trouvé ({program:?}), contrat demandé pour {} ; donner cette version par TERMORCHARNESS_OPENCODE", expected_version()
+                "OpenCode {version} trouvé ({program:?}), contrat demandé pour {} ; donner cette version par TERMORCHARNESS_OPENCODE",
+                expected_version()
             ));
             return None;
         }
@@ -706,8 +707,12 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
     let configured = config.configured_providers();
     let script = config.login_script().unwrap();
     let text = std::fs::read_to_string(&script.path).unwrap();
-    assert!(text.contains("'auth' 'login' '--standalone'"));
-    assert!(!text.contains("'acp'") && !text.contains("token-sharing"));
+    let login = termorcharness_engine_acp::setup::shell_quote(&format!(
+        "exec {} 'auth' 'login' '--standalone' <&3 3<&-",
+        termorcharness_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap())
+    ));
+    assert!(text.contains(&login));
+    assert!(!text.contains("token-sharing"));
     assert!(!text.contains(TOKEN));
     // The catalog never calls a model, so its declared provider needs no listener.
     OpenCode::configure_provider(&config, json!({}), "http://127.0.0.1:1/v1");
@@ -726,7 +731,10 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
         expected.push("acp");
     }
     assert_eq!(clean_calls.lines().collect::<Vec<_>>(), expected);
-    eprintln!("Jeton factice absent du script et des commandes OpenCode lancées hors du sandbox moteur ({})", expected.join(", "));
+    eprintln!(
+        "Jeton factice absent du script et des commandes OpenCode lancées hors du sandbox moteur ({})",
+        expected.join(", ")
+    );
 
     assert_eq!(
         version.unwrap().as_deref(),

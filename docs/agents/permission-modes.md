@@ -162,12 +162,14 @@ nested: the flag still applies only to termorcharness mode.
     OpenCode, into the Bun CLI); `LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`.
   - The Codex and Claude Code engine launchers retain `BUN_INSTALL`, `PNPM_HOME` and `npm_config_*`. These are
     installer settings; `BUN_INSTALL` only changes Codex's `CODEX_MANAGED_BY_BUN` indication.
-  - ACP sessions, side commands, login scripts and host version and maintenance probes start from an empty environment. The
+  - ACP sessions, side commands, interactive login programs and host version and maintenance probes start from an empty environment. The
     shared allowlist in `termorcharness-engine-acp` includes the login shell's PATH, locale and terminal settings,
     platform startup variables, proxies, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE` and safe `NODE_OPTIONS`
     as checked by `engine_env::passes`. Commands add the agent's profile or private probe folders explicitly.
-    Login scripts take `TERM`, `COLORTERM` and `LANG` from the terminal and retain the allowlisted proxy and CA variables.
-    The script is private from creation because proxy URLs may contain credentials. Vault values stay out of the file.
+    Login scripts read allowlisted variables, including `TERM`, `COLORTERM`, `LANG`, proxies and CA settings, from the
+    environment of the terminal that runs them. They omit `NODE_OPTIONS`, whose value check runs in the Rust launchers.
+    The private script remains available for manual login. It stores the names of inherited variables and passes their
+    values through an anonymous pipe to a clean shell, which exports them before executing the login program.
   - Journal: `turn.started.engineEnvWithheld` reports names of withheld launcher variables, never values
     (`Engine::withheld_env`). ACP records which tracked host values the prepared session command withheld, including
     `NODE_OPTIONS` when the command excludes it. The field is absent when no tracked variable is excluded.
