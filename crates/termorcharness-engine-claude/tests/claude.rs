@@ -2415,3 +2415,58 @@ fn a_user_stop_during_a_tool_call_keeps_claude_code_and_its_session_for_the_next
     assert_eq!(sessions(&fake), 1);
     harness.close_task(task).unwrap();
 }
+
+/// A Stop before Claude Code sent anything of the model (a slow start, the API's own
+/// retries) is seen within `STOP_POLL`, not at the turn timeout: the request is interrupted,
+/// and the same Claude Code takes the next message.
+#[test]
+fn a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stall_once"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-early-stop", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+            std::time::Instant::now()
+        })
+    };
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(after < Duration::from_millis(2500), "{after:?}");
+    assert!(
+        matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    drop(admitted);
+    assert!(fake.received("interrupt"));
+    assert_eq!(engine.exited(), None);
+
+    let _admitted = control.admit();
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!(summary.executed, 1);
+    assert_eq!(sessions(&fake), 1);
+    harness.close_task(task).unwrap();
+}

@@ -613,6 +613,22 @@ impl ClaudeEngine {
         }
     }
 
+    /// The running turn's stop, once a request runs. Before the provider took the prompt,
+    /// the harness settles nothing ([`Engine::stop_with_usage`] is not called), so the
+    /// request is ended here.
+    fn check_stop(&mut self) -> Result<(), EngineError> {
+        if self.deadline.is_none() {
+            return Ok(());
+        }
+        let seen = self.stop_probe.check();
+        if let Err(error) = &seen {
+            if !self.prompt_accepted {
+                self.abandon_request(&error.0);
+            }
+        }
+        seen
+    }
+
     fn matches_active_turn(&self, message: &Value) -> bool {
         if message["type"] == "result" && !message["parent_tool_use_id"].is_null() {
             return false;
@@ -963,17 +979,16 @@ impl Engine for ClaudeEngine {
         self.stop_probe = stop;
     }
 
-    /// Once this prompt's acceptance was read, a stop of the turn is looked at every
-    /// `STOP_POLL` while Claude Code is silent (`StopProbe::check`), and returned as an
-    /// error with its reason: the turn then ends by its usual stop path. Not while a request
-    /// cut by the output limit or the stall watchdog recovers (`recover_request`: its
-    /// interrupt receipt and result, up to the request timeout). Nothing else changes, and
-    /// before the acceptance nothing at all.
+    /// While a request runs, a stop of the turn is looked at every `STOP_POLL` while Claude
+    /// Code is silent (`StopProbe::check`), and returned as an error with its reason: the
+    /// turn then ends by its usual stop path. Before the provider took the prompt too (a
+    /// slow start, the API's own retries): that request is then interrupted here
+    /// (`check_stop`). Not while a request cut by the output limit or the stall watchdog
+    /// recovers (`recover_request`: its interrupt receipt and result, up to the request
+    /// timeout).
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         // As a stop seen between two steps: the last tool's result is not sent.
-        if self.prompt_accepted && self.deadline.is_some() {
-            self.stop_probe.check()?;
-        }
+        self.check_stop()?;
         if let Some(result) = last {
             let pending = self
                 .pending_call
@@ -1039,9 +1054,7 @@ impl Engine for ClaudeEngine {
             let Some(deadline) = self.turn_deadline() else {
                 return Ok(EngineStep::Done);
             };
-            if self.prompt_accepted {
-                self.stop_probe.check()?;
-            }
+            self.check_stop()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let reason = format!(
@@ -1066,7 +1079,7 @@ impl Engine for ClaudeEngine {
                 remaining
             };
             // Sliced only once a stop is watched, so it is seen within `STOP_POLL`.
-            let wait = match self.prompt_accepted && self.stop_probe.armed() {
+            let wait = match self.stop_probe.armed() {
                 true => wait.min(termorcharness_core::engine::STOP_POLL),
                 false => wait,
             };

@@ -346,9 +346,11 @@ aborted") and is interrupted, its process and session kept once the interrupted 
 as a cap otherwise), Codex `turn/interrupt` and its 3 s drain, an ACP agent cancelled then stopped as a cap. For a
 stopped engine `exited()` reports the capped stop, and the session's status says the same.
 
-**Before that acceptance nothing changed** in a turn: no probe, guard or early exit was added to any receive loop.
-The frame that says the prompt was taken is always read. The budget's guard is where it always was: only the stop is new. An engine mute before its first
-frame is not cut by a stop: it ends at its next frame or at its own timeout.
+**Before that acceptance**, Claude Code watches the stop too (since 01/12/2026): a slow start or the API's own retries
+can keep it mute for minutes. Seen there, the engine interrupts the request itself, since the harness settles nothing
+for a turn whose prompt was not taken, and keeps its session as above. Every other engine is unchanged: no probe, guard
+or early exit before acceptance, the frame that says the prompt was taken is always read, and an engine mute before
+its first frame is not cut by a stop: it ends at its next frame or at its own timeout.
 
 Sub-agents (`delegate`) see the parent's stop and interruption in their engine's waits, under the same rule, decided
 the same way on the reason their probe kept. They also
@@ -363,8 +365,8 @@ native failure path. Its worktree is checkpointed only if the engine confirms it
 **What is measured.**
 - With the harness's scripted engines, which accept at once, a silent turn ends less than 1.7 s after its stop,
   checkpoint included (`tests/end_to_end/stop.rs`); `wait` ends less than 2 s after it.
-- With the real Claude Code adapter and its fake process, a stop after acceptance ends the turn less than 2.5 s after
-  the stop.
+- With the real Claude Code adapter and its fake process, a stop after acceptance, or before any frame of the model,
+  ends the turn less than 2.5 s after the stop.
 - With the fake ACP agent and Codex, a stop 300 ms into a silent turn that has started answering ends it within 2.8 s
   of its start.
 Nothing else is measured.
@@ -557,7 +559,7 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
   (`recover_request`: the interrupt's receipt, then the result, up to the request timeout, 30 s, within the turn's
   deadline);
 - any wait before the engine shows the provider took the prompt (above): the start of Claude Code (`initialize`) and of
-  an ACP session, and the first answer of every engine;
+  an ACP session, and the first answer of every engine but Claude Code;
 - a synchronous write to a child that stopped reading its stdin (a tool result to Claude Code or an ACP agent; none);
 - Codex's requests (`thread/start`, `turn/start`: 30 s each) and its login refresh;
 - the engine's start by the host before the first turn, and its restart at a later message (`LiveEngine::start` and
@@ -587,7 +589,8 @@ Tests (fakes with a lifetime of their own, 20 to 30 s, so a missed stop fails in
   `a_stop_for_good_outlives_the_admitted_turn` and `a_user_stop_during_a_cell_ends_the_turn_without_its_result` (and
   an interruption alone giving it); in the engines, with the same task never closed,
   `a_user_stop_during_a_tool_call_keeps_claude_code_and_its_session_for_the_next_message` (fake Claude Code
-  `tools`: the open call answered "Operation aborted", the same process and session take the next message),
+  `tools`: the open call answered "Operation aborted", the same process and session take the next message) and
+  `a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session` (`stall_once`),
   `..._on_a_new_agent` (fake ACP agent) and `..._in_the_kept_thread` (fake Codex `hang_once`); in the host,
   through `termorcharnessd` and the scripted Codex (`tests/termorcharnessd.rs`),
   `harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message` (`server_methods` lists it; ended within
