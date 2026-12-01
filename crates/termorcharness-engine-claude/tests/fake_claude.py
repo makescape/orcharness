@@ -53,6 +53,8 @@ FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, 
                    output limit before any answer; the retry hangs until interrupted
 FAKE_TURN=api_retry  for FAKE_FOR seconds (default 2.5), an `api_retry` every 0.3 s (529, overloaded) and
                    nothing else, then the turn goes on as `tool`
+FAKE_LATE=1        after the aborted result of an interrupt, a late answer and a second result of the
+                   interrupted turn (same session, no prompt echo)
 FAKE_ABORT_OUTPUT=n  output tokens the aborted result of an interrupt reports (default 0)
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
@@ -547,6 +549,15 @@ def stream():
                              "tool_name": "mcp__kernel__run_code", "input": {}, "tool_use_id": "obsolete"},
                              observe_interrupt=False)})
                     interrupted_result()
+                    if os.environ.get("FAKE_LATE") == "1":
+                        time.sleep(0.2)
+                        send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
+                              "message": {"role": "assistant", "model": "claude-fake",
+                                          "content": [{"type": "text", "text": "Late answer of the stopped turn."}]}})
+                        send({"type": "result", "subtype": "success", "is_error": False, "session_id": "S1",
+                              "result": "Late answer of the stopped turn.", "num_turns": 1, "duration_ms": 5,
+                              "total_cost_usd": session_cost[0], "usage": {"input_tokens": 0, "output_tokens": 0}})
+                        log({"late_sent": True})
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
                     mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
                     log({"tools_list": mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})})

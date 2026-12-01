@@ -45,6 +45,7 @@ impl Fake {
         std::env::remove_var("FAKE_FOR");
         std::env::remove_var("FAKE_ABORT_DELAY");
         std::env::remove_var("FAKE_ABORT_OUTPUT");
+        std::env::remove_var("FAKE_LATE");
         std::env::remove_var("FAKE_LIFETIME");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
@@ -2612,6 +2613,66 @@ fn a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session() {
         .run_turn(&mut task, "Additionne", &mut engine)
         .unwrap();
     assert_eq!(summary.executed, 1);
+    assert_eq!(sessions(&fake), 1);
+    harness.close_task(task).unwrap();
+}
+
+/// Frames of a stopped turn that come after its aborted result, without the prompt's echo (a
+/// late answer, a second result), never reach the next turn: after an abandon, frames are
+/// dropped until Claude Code acknowledges the next prompt (its `system/init`, or its echo).
+#[test]
+fn late_frames_of_a_stopped_turn_never_reach_the_next_one() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stall_once"),
+        ("FAKE_LATE", "1"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-late", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+        })
+    };
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    drop(admitted);
+    // The late frames are out before the next prompt is sent.
+    let waited = std::time::Instant::now();
+    while !fake.log().iter().any(|e| e["late_sent"] == true) {
+        assert!(waited.elapsed() < Duration::from_secs(10), "no late frames");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _admitted = control.admit();
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!(summary.executed, 1);
+    assert!(
+        summary.messages.iter().all(|m| !m.contains("Late answer")),
+        "{:?}",
+        summary.messages
+    );
     assert_eq!(sessions(&fake), 1);
     harness.close_task(task).unwrap();
 }

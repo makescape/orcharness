@@ -345,7 +345,10 @@ usage (`settle_stopped_usage`, the engine's own `stop_with_usage`) and makes the
 aborted") and is interrupted, its process and session kept once the interrupted request's result confirms it (stopped
 as a cap otherwise); its usage is settled after that interrupt, from the interrupted request's own result when it
 came (test `a_stopped_turn_is_charged_what_its_final_result_counts`: a budget it crosses refuses the next message),
-else from what its requests announced. Codex `turn/interrupt` and its 3 s drain, an ACP agent cancelled then stopped as a cap. For a
+else from what its requests announced. Frames of that turn that come after its result without the prompt's echo
+(a late answer, a second result) are dropped until Claude Code acknowledges the next prompt, by its `system/init`
+(one per prompt in Claude Code 2.1.333) or a frame echoing its id; a request among them is answered as during an
+interrupt (test `late_frames_of_a_stopped_turn_never_reach_the_next_one`). Codex `turn/interrupt` and its 3 s drain, an ACP agent cancelled then stopped as a cap. For a
 stopped engine `exited()` reports the capped stop, and the session's status says the same.
 
 **Before that acceptance**, Claude Code watches the stop too (since 01/12/2026): a slow start or the API's own retries
