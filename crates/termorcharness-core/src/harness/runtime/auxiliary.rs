@@ -101,7 +101,11 @@ impl Harness {
                         config.instructions
                     )
                 };
-                super::review::connect(task, parent, config, &instructions)?
+                let skills_of = |engine: &str| {
+                    self.skills_for(task, engine)
+                        .map_err(|error| EngineError(error.to_string()))
+                };
+                super::review::connect(task, parent, config, &instructions, &skills_of)?
             }
             None => (
                 parent.auxiliary(instructions)?,

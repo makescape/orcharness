@@ -176,6 +176,7 @@ pub(super) fn connect(
     parent: &dyn crate::engine::Engine,
     config: &ReviewConfig,
     instructions: &str,
+    skills_of: &dyn Fn(&str) -> Result<crate::harness::Skills, EngineError>,
 ) -> Result<(Box<dyn crate::engine::Engine>, serde_json::Value), EngineError> {
     use crate::engine::ModelChoice;
     if matches!(config.reviewer, Reviewer::Inherit) {
@@ -194,10 +195,11 @@ pub(super) fn connect(
                 .declared_agents
                 .find(name)
                 .ok_or_else(|| EngineError(format!("relecteur déclaré introuvable : {name}")))?;
-            let skills = agent
-                .skills
-                .as_ref()
-                .map_or_else(|| task.skills.clone(), |names| task.skills.subset(names));
+            let skills = skills_of(&agent.runs_on.engine)?;
+            let skills = match &agent.skills {
+                Some(names) => skills.subset(names),
+                None => skills,
+            };
             (
                 agent.runs_on.engine.clone(),
                 ModelChoice {
@@ -222,7 +224,7 @@ pub(super) fn connect(
                 fast: None,
             },
             instructions.to_owned(),
-            task.agent_context(&task.skills, engine),
+            task.agent_context(&skills_of(engine)?, engine),
             json!({"kind":"engine","engine":engine}),
         ),
         Reviewer::Inherit => unreachable!(),

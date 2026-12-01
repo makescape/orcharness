@@ -155,6 +155,22 @@ impl Harness {
         }
     }
 
+    /// The skills a sub-agent or a reviewer on `engine` (a registry id) may load: the
+    /// session's when it runs on the session's engine (or names none), else resolved
+    /// for that engine, its agent's own user skills and never the session's agent's.
+    pub(super) fn skills_for(&self, task: &Task, engine: &str) -> Result<Skills, HarnessError> {
+        let engine = match engine {
+            "" => return Ok(task.skills.clone()),
+            engine => RulesFor::of(engine),
+        };
+        if engine == task.engine {
+            return Ok(task.skills.clone());
+        }
+        let trusted = self.trusted_declarations(task)?;
+        let system = task.system.as_ref().filter(|_| task.system_ready);
+        self.skills_in(&task.worktree.path, &trusted, system, engine)
+    }
+
     /// Resolves the skills of `task` again; journaled (`skills.loaded`) when they are not
     /// those of `before`, and told to the engine with the next message when `note`.
     pub(super) fn take_skills(
@@ -262,7 +278,7 @@ mod tests {
     /// user skills in its sandboxed kernel: the engine is known before the kernel's
     /// readable folders are.
     #[test]
-    fn a_native_skill_s_scripts_are_readable_by_the_kernel_from_creation_and_reopening() {
+    fn a_native_skill_is_readable_by_the_kernel_and_never_reaches_another_engine() {
         use crate::engine::ScriptedEngine;
         use crate::harness::{HarnessConfig, Identity, NullSink};
         use crate::permissions::{Decision, PermissionMode, StaticApprover};
@@ -332,6 +348,16 @@ mod tests {
             .create_task_as(&repo, "native-1", "HEAD", PermissionMode::Auto, identity)
             .unwrap();
         assert_eq!(task.skills.skills[0].name, "x");
+        // A sub-agent or a reviewer on Codex resolves its own catalog: never Claude's skills.
+        let names = |engine: &str| -> Vec<String> {
+            let skills = harness.skills_for(&task, engine).unwrap();
+            skills.skills.into_iter().map(|s| s.name).collect()
+        };
+        assert_eq!(names("claude"), ["x"]);
+        assert_eq!(names(""), ["x"], "no engine named: the session's");
+        assert!(names("codex").is_empty());
+        let codex = harness.skills_for(&task, "codex").unwrap();
+        assert!(codex.open("x").is_err() && codex.block().is_none());
         assert!(printed(&mut task).contains("native-script-ok"));
         harness.close_task(task).unwrap();
         let mut task = harness

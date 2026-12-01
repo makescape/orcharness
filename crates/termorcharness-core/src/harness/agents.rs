@@ -222,7 +222,11 @@ impl Harness {
         };
         let started = std::time::Instant::now();
         task.agents_stop.store(false, Ordering::SeqCst);
-        let launches: Vec<Launch> = specs.iter().map(|spec| launch(task, spec)).collect();
+        let skills_of = |engine: &str| self.skills_for(task, engine);
+        let launches: Vec<Launch> = specs
+            .iter()
+            .map(|spec| launch(task, spec, &skills_of))
+            .collect::<Result<_, _>>()?;
         let values = task.secrets.values();
         let run = Run {
             harness: self,
@@ -369,7 +373,13 @@ they differ from the above, they win, except that your kernel stays read-only.";
 /// What the sub-agent of `spec` runs on and with: a declared agent's engine, model,
 /// instructions and skills, or a bare engine with the task's skills. A model the call
 /// names replaces the declared one, on the same engine.
-fn launch(task: &Task, spec: &AgentSpec) -> Launch {
+/// `skills_of`: the skills a sub-agent on an engine may load ([`Harness::skills_for`]),
+/// before its declaration's own list.
+fn launch(
+    task: &Task,
+    spec: &AgentSpec,
+    skills_of: &dyn Fn(&str) -> Result<Skills, HarnessError>,
+) -> Result<Launch, HarnessError> {
     let declared = spec
         .agent
         .as_deref()
@@ -395,19 +405,21 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
             Some(model) => named(model),
             None => inherit(&engine),
         };
-        return Launch {
-            context: task.agent_context(&task.skills, &engine),
+        let skills = skills_of(&engine)?;
+        return Ok(Launch {
+            context: task.agent_context(&skills, &engine),
             engine,
             choice,
             inherited,
             notes: AGENT_NOTE.to_owned(),
-            skills: task.skills.clone(),
+            skills,
             profile: None,
-        };
+        });
     };
+    let skills = skills_of(&agent.runs_on.engine)?;
     let skills = match &agent.skills {
-        Some(names) => task.skills.subset(names),
-        None => task.skills.clone(),
+        Some(names) => skills.subset(names),
+        None => skills,
     };
     let (choice, inherited) = match &spec.model {
         Some(model) => named(model),
@@ -432,7 +444,7 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
     profile["modelFromCall"] = json!(spec.model.is_some());
     // What it runs with here: a sub-agent reads, whatever its declaration allows a worker.
     profile["access"] = json!("read");
-    Launch {
+    Ok(Launch {
         engine: agent.runs_on.engine.clone(),
         choice,
         inherited,
@@ -440,7 +452,7 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
         context: task.agent_context(&skills, &agent.runs_on.engine),
         skills,
         profile: Some(profile),
-    }
+    })
 }
 
 impl Run<'_> {
