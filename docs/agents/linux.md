@@ -39,8 +39,7 @@ things, in this order:
 The readings never hold the refusal: each file is opened without blocking, read only if it is a regular file and for
 at most 16 KiB (a FIFO or a device bound over a path is `illisible`), and the whole reading runs on a thread of its own
 with 2 s to answer (a file on a stalled FUSE or network mount, `/proc/self/exe` included); past that the refusal says
-what failed and that nothing could be read.
-Where no thread can start (the launcher after `unshare(CLONE_NEWPID)`, where
+what failed and that nothing could be read. Where no thread can start (the launcher after `unshare(CLONE_NEWPID)`, where
 the AppArmor restriction's refusals at `setgroups` and `uid_map` come from), it reads in place, unbounded. Not covered: the thread left behind stays until its read returns (one at
 most in the host, whose status is cached), and a thread held in I/O the kernel cannot interrupt delays the launcher's
 exit; the launcher's normal path reads and writes `/proc/self` without a bound anyway (`ns::enter`), so a machine
@@ -51,7 +50,7 @@ In every case the whole Linux backend is refused: no kernel, engine or MCP serve
 
 | Reading (and the failed step it must match) | Remedy it makes relevant | Breadth |
 |---|---|---|
-| `kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and later), any namespace step | An AppArmor profile granting `userns,` to the launcher only, written and loaded by [`scripts/linux-apparmor-profile.sh`](../../scripts/linux-apparmor-profile.sh) (the message gives the exact command for the running executable) | program |
+| `kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and later), any namespace step | An AppArmor profile granting `userns,` to the launcher only, written and loaded by [`scripts/linux-apparmor-profile.sh`](../../scripts/linux-apparmor-profile.sh) (the message gives the command when the script is found near the executable; in a container, says that the profile is loaded on the host) | program |
 | `Seccomp: 2`, Landlock query failed | Allow `landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`: in a container, a profile derived from its own; outside, the systemd unit's `SystemCallFilter=` | program |
 | `Seccomp: 2`, `unshare` or private-mount step | Allow `unshare` (`CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_NEWPID`) and `mount` (the launcher uses no `clone` with namespace flags, no `pivot_root`): container profile, or the unit's `RestrictNamespaces=` and `SystemCallFilter=` | program |
 | `lsm` list read without `landlock`, Landlock query failed | Enable it (`lsm=` on the kernel command line; under WSL2 `kernelCommandLine` in `.wslconfig`) if built in (`CONFIG_SECURITY_LANDLOCK`, `/boot/config-<version>`), otherwise a kernel that has it | machine setting |
@@ -64,18 +63,36 @@ In every case the whole Linux backend is refused: no kernel, engine or MCP serve
 | `kernel.apparmor_restrict_unprivileged_userns = 1`, any namespace step, after the profile above | Last resort: that sysctl at 0, which lifts the restriction for the whole machine | protection off, whole machine |
 | `/proc` of the namespace refused (separate message, `ns::PROC_HELP`) | `--security-opt systempaths=unconfined` | protection off |
 
-The AppArmor remedy is [`scripts/linux-apparmor-profile.sh`](../../scripts/linux-apparmor-profile.sh): it writes
-`/etc/apparmor.d/<name>` with one `profile <name>-<n> "<glob>" flags=(unconfined) { userns, }` per `--path`, loads it
-with `apparmor_parser -r` (through `sudo` when not root), and does nothing when the restriction or AppArmor is absent
-(unless `--force`). Run again, it rewrites the same file. It refuses a relative path, quotes, newlines and braces in a
-path; `--print` only prints the profile. For the binaries a checkout builds (its worktrees under `.claude/worktrees`
-included), once per machine:
+The AppArmor remedy is [`scripts/linux-apparmor-profile.sh`](../../scripts/linux-apparmor-profile.sh). It grants
+`userns,` only to executables the user cannot replace: a profile on a file the user can write would carry the exception
+to any program put in its place. Its modes:
 
-```
-scripts/linux-apparmor-profile.sh --dev "$PWD"
-```
+- `--package <dir> --into <base> --name <prefix> [--pointer <file>]`: copies an installed package (`harness.json`) as root
+  into `<base>/<id>/<package folder>` (root-owned, not writable by group or others), where `<id>` is 8 hex of the
+  SHA-256 of the package's parent folder, so each installation gets its own copy and its own profile `<prefix>-<id>`.
+  The profile names the exact path of `launch.program` (`termorcharnessd` is its own sandbox launcher,
+  `--termorcharness-sandbox-launch`), and the older packages of `<base>/<id>` are removed. `--pointer` receives the
+  copy's path once loaded. termorcli's installer uses it with `--into /usr/local/lib/termorcli --name termorcli-harness`.
+- `--path <exe>`: an exact executable, refused unless it and every folder above it are root-owned and not writable by
+  group or others; named `--name`, else `termorcharness-<8 hex of the path>`.
+- `--dev <repo-root>`: developer machines only. It covers `target/{debug,release}` of the checkout and of its
+  `.claude/worktrees`, folders the user can write, so it weakens the restriction for anything built there, and says so.
+- `--remove --name <name>`: unloads and deletes `/etc/apparmor.d/<name>`.
 
-termorcli's installer runs it for an installed harness (`--name termorcli-harness --path '<home>/harness/*/bin/*'`).
+Paths are written as AppArmor literals (`* ? [ ] { } ^ , " @ \` escaped), control characters are refused, and `--print`
+only prints the profile. The profile is checked with `apparmor_parser -Q -K -T` before anything is written, staged as
+a dot file in `/etc/apparmor.d` (skipped when the folder is loaded at boot), loaded from there with `-r -K`, and renamed
+to `/etc/apparmor.d/<name>` only once loaded: a refusal leaves the previous file and profile as they were and exits
+non-zero. Every command run as root is an absolute, root-owned path (`/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`), never
+one of the user's `PATH`, through `sudo` when not root. Without the restriction it does nothing; with the restriction
+but no `/sys/kernel/security/apparmor` (a container, securityfs hidden) it exits 2: no profile can be loaded there.
+
+In a container, AppArmor is the host's: the profile is loaded on the host (with this script, for the executable's path
+as the host sees it), and the container is started under it (`--security-opt apparmor=<profile>`); not tried on a real
+machine. The refusal message names the script by an absolute path, shell-quoted: the checkout's (`--dev`) when the
+executable was built in one, the one shipped beside the executable or at its package root (`--path`), else no command
+(termorcli's installer, or this repository's script).
+
 The sysctl at 0 stays the last resort: it lifts the restriction for every program of the machine.
 
 Cannot start today, from the kernel each ships by default (not run on those systems): Debian 12 (6.1), RHEL 9 and its
