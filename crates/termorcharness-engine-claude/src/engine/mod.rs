@@ -618,6 +618,15 @@ impl ClaudeEngine {
                 self.refusal = None;
                 self.rejected_window = None;
                 self.assistant_error = None;
+                // Tokens counted for it prove the provider took the prompt, even with no
+                // frame of the model before the cut: the harness then settles them.
+                if self
+                    .turn_tokens
+                    .as_ref()
+                    .is_some_and(|usage| usage.iter().any(|u| u.total() > 0))
+                {
+                    self.prompt_accepted = true;
+                }
             }
             Ok(false) => self.stop(reason, true),
             Err(error) => self.stop(&error.0, false),

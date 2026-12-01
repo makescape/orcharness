@@ -352,7 +352,8 @@ the interrupt itself is answered with an error (the bridge's `session.interrupt(
 its own: `a_failed_interrupt_still_drains_the_stopped_turn_until_its_result`), answering
 any request among them as during an interrupt, and only then can the next prompt be sent; every frame after that
 result is the next prompt's, even without `system/init` or the prompt's echo (a resumed session's first answer). That
-result's usage is charged once. When it does not come within the request timeout (30 s), Claude Code is stopped as a
+result's usage is charged once, also when the request was cut before any frame of the model: tokens in it mark the
+prompt as taken, so the harness settles them (`a_turn_cut_before_its_first_frame_is_charged_what_its_result_counts`). When it does not come within the request timeout (30 s), Claude Code is stopped as a
 cap, as before sessions were kept, and the host starts a new one from a summary at the next message. Tests:
 `a_stopped_turn_is_drained_until_its_own_result_and_the_next_prompt_follows` (the last answer and the result 1.5 s
 after the interrupt's receipt, the next prompt sent after it, its first answer without echo nor `system/init` kept),

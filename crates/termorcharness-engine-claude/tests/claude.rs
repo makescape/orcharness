@@ -2998,3 +2998,36 @@ fn a_failed_interrupt_still_drains_the_stopped_turn_until_its_result() {
     assert_eq!(engine.exited(), None);
     assert_eq!(sessions(&fake), 1);
 }
+
+/// A turn cut at its timeout before any frame of the model still has its drained result
+/// charged: that result's tokens prove the provider took the prompt.
+#[test]
+fn a_turn_cut_before_its_first_frame_is_charged_what_its_result_counts() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "hang"),
+        ("FAKE_ABORT_OUTPUT", "100000"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-cut-unaccepted";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Attends", &mut engine)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("tour Claude de plus de 1 s"),
+        "{error}"
+    );
+    assert_eq!(engine.exited(), None);
+    assert_eq!(task.spend().tokens(), 100_000);
+}
