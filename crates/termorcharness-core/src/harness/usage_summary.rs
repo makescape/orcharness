@@ -17,6 +17,8 @@
 //!
 //! `budget.pool_usage` repeats the reports of workers: never counted. A deleted task
 //! leaves its slots in a `usage.retained` ([`rollup`]), read like the others.
+pub mod cache;
+
 use super::budget::cost;
 use crate::usage::TokenUsage;
 use serde::{Deserialize, Serialize};

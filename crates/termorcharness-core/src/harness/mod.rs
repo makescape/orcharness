@@ -171,6 +171,8 @@ pub struct Harness {
     python_env_rebuild: AtomicBool,
     /// Serializes wake decisions and their ceiling (`mail.wake`).
     mail: Mutex<()>,
+    /// The prompt cache of each task's conversations, for `cache.miss`.
+    cache_watch: Mutex<usage_summary::cache::CacheWatch>,
 }
 
 impl Harness {
@@ -206,6 +208,7 @@ impl Harness {
             secrets: Mutex::default(),
             python_env_rebuild: AtomicBool::new(false),
             mail: Mutex::default(),
+            cache_watch: Mutex::default(),
         })
     }
 
@@ -258,6 +261,17 @@ impl Harness {
         let event = self.journal.append(task_id, turn, kind, payload)?;
         self.transcripts.append(&self.journal, &event);
         self.sink.publish(&event);
+        // A request of an engine that missed the prompt cache, as it happens.
+        if kind.starts_with("engine.") || kind == "runtime.compacted" {
+            let miss = self
+                .cache_watch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .observe(&event);
+            if let Some(miss) = miss {
+                self.record(task_id, turn, "cache.miss", miss.payload())?;
+            }
+        }
         Ok(event)
     }
 

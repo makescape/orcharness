@@ -337,6 +337,31 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_miss_is_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        journal
+            .append(
+                "t8",
+                Some(2),
+                "cache.miss",
+                json!({ "missedTokens": 31_000, "promptTokens": 32_000, "cachedTokens": 0,
+                    "model": null, "modelChanged": false, "idleMs": 1000, "reason": "prefix_changed" }),
+            )
+            .unwrap();
+        let entries = project(&journal.task_events("t8").unwrap());
+        assert_eq!(
+            entries[0].content[0],
+            Block::Notice {
+                kind: "cache.miss".into(),
+                text: "Cache du prompt manqué : 31\u{202f}000 jetons renvoyés sans cache \
+                    (début du contexte modifié)"
+                    .into()
+            }
+        );
+    }
+
+    #[test]
     fn a_quota_wait_decision_is_a_notice() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());
