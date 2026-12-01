@@ -216,6 +216,40 @@ fn keyed_send_is_admitted_once() {
     assert_eq!(queued.len(), 1);
 }
 
+/// While a turn runs, a keyed send under a new key is refused like an unkeyed one, and
+/// nothing is journaled for it; the repeat of the admitted key still succeeds.
+#[test]
+fn a_new_keyed_send_during_a_turn_is_refused_without_admission() {
+    let f = Fixture::new();
+    let send = |text: &str, identity: &RequestIdentity| {
+        let mut turn = Turn::mail();
+        turn.consigne = text.into();
+        f.machine
+            .sessions
+            .lock()
+            .unwrap()
+            .get("c")
+            .unwrap()
+            .send_keyed(turn, identity)
+    };
+    let first = identity();
+    send("first", &first).unwrap();
+    assert_eq!(
+        send("second", &identity()).unwrap_err(),
+        "la tâche travaille déjà"
+    );
+    send("first", &first).unwrap();
+    let queued = f
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "turn.queued_by_user")
+        .count();
+    assert_eq!(queued, 1);
+}
+
 #[test]
 fn keyed_rpc_send_retries_return_the_original_result_and_reject_conflicts() {
     let f = Fixture::new();
@@ -429,6 +463,37 @@ fn keyed_rpc_admission_storage_failure_preserves_staged_attachments() {
         .unwrap()
         .iter()
         .all(|event| event.kind != "turn.queued_by_user"));
+}
+
+/// A worker of the removed cross-project feature never reopens: its resume is refused
+/// before the journal records an engine change or admits the request.
+#[test]
+fn a_cross_project_worker_resume_is_refused_before_anything_is_journaled() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = crate::HarnessHost::open(dir.path().join("data"));
+    let journal = host.ready_ref().unwrap().harness.journal();
+    journal
+        .append(
+            "desk-far",
+            None,
+            "task.created",
+            json!({"repo":"/r", "worker":{"coordinator":"desk-co", "project":{"id":"p"}}}),
+        )
+        .unwrap();
+    let request = json!({
+        "taskId":"desk-far", "engine":"codex", "workers":false,
+        "consigne":"hello", "attachments":[], "model":null, "effort":null,
+        "fast":null, "permissionMode":null, "idempotencyKey":"resume-far"
+    });
+    let error = crate::rpc::dispatch(&host, "harness_resume", request).unwrap_err();
+    assert!(error.contains("autre projet"), "{error}");
+    let kinds: Vec<_> = journal
+        .task_events("desk-far")
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(kinds, ["task.created"]);
 }
 
 #[test]
@@ -676,6 +741,40 @@ fn a_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_once(
     assert!(
         queue.recover("c").unwrap().is_empty(),
         "resume duplicated after consumption"
+    );
+}
+
+/// An unkeyed resume (termorcli sends none) is not journaled before the recovered
+/// turns: its mode still bounds them, so an older Full request runs read-only.
+#[test]
+fn an_unkeyed_resume_in_plan_mode_bounds_the_turns_recovered_before_it() {
+    let f = Fixture::new();
+    let queue = queue::Queue {
+        harness: Arc::clone(&f.harness),
+        dir: f._dir.path().join("data"),
+    };
+    let mut older = Turn::mail();
+    older.consigne = "Older request with every right".into();
+    older.permission_mode = Some(PermissionMode::Full);
+    let older_id = accept(&queue, "c", &older);
+    let mut unmoded = Turn::mail();
+    unmoded.consigne = "Older request in the task's mode".into();
+    let unmoded_id = accept(&queue, "c", &unmoded);
+    let mut resume = Turn::mail();
+    resume.consigne = "Resume, read only".into();
+    resume.permission_mode = Some(PermissionMode::Plan);
+    let initial = queue.reopen("c", resume).unwrap();
+    let modes: Vec<_> = initial
+        .iter()
+        .map(|(turn, id)| (id.clone(), turn.permission_mode))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            (Some(older_id), Some(PermissionMode::Plan)),
+            (Some(unmoded_id), Some(PermissionMode::Plan)),
+            (None, Some(PermissionMode::Plan)),
+        ]
     );
 }
 

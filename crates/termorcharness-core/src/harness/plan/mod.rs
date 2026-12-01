@@ -27,6 +27,7 @@ mod run;
 
 pub use graph::PlanNode;
 pub use replay::{recap_line, replay, worker_node_state, NodeState, NodeView, PlanView};
+pub use run::RETIRED_PLAN;
 
 use super::{Harness, HarnessError};
 
@@ -41,5 +42,14 @@ impl Harness {
     /// The plans of a coordinator as its journal says, for a reader of the journal.
     pub fn plans_of(&self, coordinator: &str) -> Result<Vec<PlanView>, HarnessError> {
         Ok(replay(&self.events_of(coordinator)?))
+    }
+
+    /// The ids of the plans of a removed feature, which are read back and never advanced.
+    pub fn retired_plans_of(&self, coordinator: &str) -> Result<Vec<String>, HarnessError> {
+        Ok(replay::replayed(&self.events_of(coordinator)?)
+            .into_iter()
+            .filter(|plan| plan.retired)
+            .map(|plan| plan.view.id)
+            .collect())
     }
 }

@@ -110,8 +110,14 @@ pub(crate) fn unsandboxed(data_dir: &Path) -> termorcharness_core::flags::Flags 
 /// It writes its pid to `<log>.pid`, and dies at its start while `<log>.broken` exists.
 #[cfg(all(test, unix))]
 pub(crate) fn scripted(turn: &str, log: &Path) -> super::EngineChoice {
+    scripted_with(turn, log, &[])
+}
+
+/// [`scripted`] with more `KEY=VALUE` settings of the agent (`FAKE_MODELS=1`).
+#[cfg(all(test, unix))]
+pub(crate) fn scripted_with(turn: &str, log: &Path, settings: &[&str]) -> super::EngineChoice {
     let leak = |value: String| -> &'static str { Box::leak(value.into_boxed_str()) };
-    let args: &'static [&'static str] = Box::leak(Box::new([
+    let mut args = vec![
         concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../crates/termorcharness-engine-acp/tests/fake_acp.py"
@@ -120,7 +126,9 @@ pub(crate) fn scripted(turn: &str, log: &Path) -> super::EngineChoice {
         leak(format!("FAKE_LOG={}", log.display())),
         leak(format!("FAKE_PID={}.pid", log.display())),
         leak(format!("FAKE_BROKEN={}.broken", log.display())),
-    ]));
+    ];
+    args.extend(settings.iter().map(|setting| leak((*setting).to_owned())));
+    let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
     let agent: &'static AcpAgent = Box::leak(Box::new(AcpAgent {
         id: "scripted",
         name: "Agent scripté",

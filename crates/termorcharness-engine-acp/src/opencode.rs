@@ -608,15 +608,12 @@ mod tests {
     #[test]
     fn its_folders_are_in_the_data_directory_and_inherited_variables_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
-        // Removed whatever their value, like any variable of an engine or of termorcharness.
+        // The ambient variable cannot override the profile's stored login.
         std::env::set_var("OPENCODE_AUTH_CONTENT", "{}");
         let config = AcpConfig::new(&OPENCODE, dir.path());
         let command = config.command().unwrap();
         let envs: std::collections::HashMap<_, _> = command.get_envs().collect();
-        assert_eq!(
-            envs.get(std::ffi::OsStr::new("OPENCODE_AUTH_CONTENT")),
-            Some(&None)
-        );
+        assert!(!envs.contains_key(std::ffi::OsStr::new("OPENCODE_AUTH_CONTENT")));
         let work = dir.path().join("acp/opencode");
         for (key, folder) in [
             ("HOME", "home"),

@@ -33,6 +33,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
     Some(AcpEngine {
         name: format!("termorcharness-{}", config.agent.id),
         config,
+        withheld_env: Vec::new(),
         process: Some(process),
         bridge,
         init,
@@ -45,6 +46,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
         activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
         last_activity: None,
         prompt_accepted: false,
+        model_refused: false,
         prompt: None,
         steps: VecDeque::new(),
         waiting: None,

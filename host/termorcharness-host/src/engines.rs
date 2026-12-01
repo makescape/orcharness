@@ -17,7 +17,7 @@ pub(crate) use openrouter::{compatible as compatible_engine, Target as ApiTarget
 
 pub(crate) use acp::config as acp_config;
 #[cfg(all(test, unix))]
-pub(crate) use acp::{scripted, unsandboxed};
+pub(crate) use acp::{scripted, scripted_with, unsandboxed};
 
 use crate::programs::{self, Choice, Machine, Managed, ProgramSpec};
 use serde::ser::{SerializeStruct, Serializer};

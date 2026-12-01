@@ -416,15 +416,7 @@ impl Session {
                 .into_iter()
                 .map(|(turn, id)| (turn, Some(id)))
                 .collect(),
-            (Some(queue), Origin::Reopen) => {
-                let mut pending: Vec<_> = queue
-                    .recover(&spec.task_id)?
-                    .into_iter()
-                    .map(|(turn, id)| (turn, Some(id)))
-                    .collect();
-                pending.push((first, None));
-                pending
-            }
+            (Some(queue), Origin::Reopen) => queue.reopen(&spec.task_id, first)?,
             _ => vec![(first, None)],
         };
         let (commands, inbox) = mpsc::channel();
@@ -565,8 +557,10 @@ impl Session {
         Ok(view.clone())
     }
 
-    /// Human and automatic turns share this admission lock. An unkeyed human turn is
-    /// refused while the task runs; a keyed one goes through the durable queue.
+    /// Human and automatic turns share this admission lock. A human turn is refused
+    /// while the task runs, keyed or not: the client holds it until the turn ends. A
+    /// keyed one is journaled in the durable queue once admitted, and its repeat is
+    /// answered as admitted, even during the turn it started.
     pub fn send(&self, turn: Turn) -> Result<(), String> {
         self.enqueue(turn, false, None)
     }
@@ -998,7 +992,7 @@ fn run(
     // engine up in its first turn: nothing is started before it there.
     let unused_after = warm.map(|warm| {
         if let Some(choice) = &warm.model {
-            if let Err(error) = engine.set_model(choice) {
+            if let Err(error) = engine.prepare_model(choice) {
                 eprintln!(
                     "[termorcharness] modèle de {} non appliqué d’avance : {error}",
                     task.id
@@ -1149,16 +1143,8 @@ fn run(
         let chosen = settled
             .and_then(|()| review::configure(harness, &task, &mut turn))
             .and_then(|()| engine.ready(harness, &mut task).map(drop))
-            .and_then(|()| match turn.model.take() {
-                // Kept by the task too: its workers and sub-agents on this engine
-                // run on the same model and effort unless they name another.
-                Some(choice) => {
-                    engine.set_model(&choice)?;
-                    task.set_model(&choice);
-                    Ok(())
-                }
-                None => Ok(()),
-            });
+            // Journaled when the turn names one: a reopened session goes on with it.
+            .and_then(|()| engine.choose_model(harness, &mut task, turn.model.take()));
         // `/goal …` (`runtime.goal`): the goal's first turn replaces this one; a control
         // runs none.
         let run = chosen.and_then(|()| goal_message(harness, &mut task, &mut turn));
@@ -1181,15 +1167,10 @@ fn run(
         });
         let error = match prompt {
             Ok(None) => None,
-            Ok(Some(prompt)) => {
-                let ran = engine.ready(harness, &mut task).and_then(|ready| {
-                    harness
-                        .run_admitted_turn(&mut task, &prompt, ready, admission_id.as_deref())
-                        .map_err(|e| e.to_string())
-                });
-                ran.err()
-                    .map(|error| engine.failed_turn(harness, &task, error))
-            }
+            Ok(Some(prompt)) => engine
+                .run_turn(harness, &mut task, &prompt, admission_id.as_deref())
+                .err()
+                .map(|error| engine.failed_turn(harness, &task, error)),
             Err(error) => Some(error),
         };
         // The turn is over: a stop from now on finds none, and the goal loop below is not cut.

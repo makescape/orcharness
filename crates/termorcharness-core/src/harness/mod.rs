@@ -110,11 +110,12 @@ pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]
 pub use plan::{
     recap_line, replay as replay_plans, worker_node_state, NodeState, NodeView, PlanNode, PlanView,
+    RETIRED_PLAN,
 };
 pub use publish::{GhProgram, PublishRequest, PublishTools, Published, PullRequest, SecretScan};
 pub use python::{KernelPython, PythonEnvOutcome, PythonSource};
 pub use rebase::{moves_base, task_base, unresolved_rebase, Bases, Conflicted, Rebased};
-pub use resume::{recap, restart_recap, unfinished_turn, Reopened};
+pub use resume::{left_behind, recap, restart_recap, unfinished_turn, Reopened};
 pub use rules::{
     native_user_rules, read_user, user_rules_path, Audience, NativeUserRules, Origin, RuleFile,
     Rules, RulesError, RulesFor, Skipped, UserRules, RULES_LIMIT,

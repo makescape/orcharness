@@ -193,26 +193,16 @@ struct OpenCode {
 }
 
 impl OpenCode {
-    /// `None` once the test is skipped: no sandbox, no OpenCode, or another version.
+    /// An isolated profile for commands that need neither a provider nor engine containment.
     #[track_caller]
-    fn new(global: Value) -> Option<Self> {
-        termorcharness_sandbox::testing::backend_or_skip()?;
-        let dir = tempfile::tempdir().unwrap();
-        let program = opencode::program(&dir.path().join("data"));
-        // Even `--version` runs in the temporary folders, never the user's.
-        let home = dir.path().join("version-home");
-        std::fs::create_dir_all(&home).unwrap();
-        let Some(output) = Command::new(&program)
-            .arg("--version")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &home)
-            .env("XDG_DATA_HOME", &home)
-            .env("XDG_STATE_HOME", &home)
-            .env("XDG_CACHE_HOME", &home)
-            .env("TMPDIR", &home)
-            .output()
+    fn available_config(dir: &Path) -> Option<AcpConfig> {
+        let data = dir.join("data");
+        let program = opencode::program(&data);
+        let mut config = AcpConfig::new(&OPENCODE, &data);
+        config.program = vec![program.clone(), "acp".into()];
+        let Some(output) = config
+            .side_command(&["--version"])
+            .and_then(|mut command| command.output())
             .ok()
             .filter(|o| o.status.success())
         else {
@@ -226,17 +216,15 @@ impl OpenCode {
         let version = printed.split_whitespace().last().unwrap_or("?");
         if version.trim_start_matches('v') != expected_version() {
             skip(format_args!(
-                "OpenCode {version} trouvé ({program:?}), contrat demandé pour {} ; donner cette version par TERMORCHARNESS_OPENCODE", expected_version()
+                "OpenCode {version} trouvé ({program:?}), contrat demandé pour {} ; donner cette version par TERMORCHARNESS_OPENCODE",
+                expected_version()
             ));
             return None;
         }
-        let provider = Provider::start();
-        let mut config = AcpConfig::new(&OPENCODE, &dir.path().join("data"));
-        config.program = vec![program, "acp".into()];
         config.accepted_versions = vec![expected_version()];
         config.request_timeout = Duration::from_secs(60);
-        // The catalog of models.dev is not fetched: the fake provider is the only one.
-        let models = dir.path().join("models.json");
+        // The catalog of models.dev is not fetched.
+        let models = dir.join("models.json");
         std::fs::write(&models, "{}").unwrap();
         config
             .env
@@ -244,13 +232,32 @@ impl OpenCode {
         config
             .env
             .push(("OPENCODE_MODELS_PATH".into(), models.into()));
+        Some(config)
+    }
+
+    /// `None` once the test is skipped: no sandbox, no OpenCode, or another version.
+    #[track_caller]
+    fn new(global: Value) -> Option<Self> {
+        termorcharness_sandbox::testing::backend_or_skip()?;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Self::available_config(dir.path())?;
+        let provider = Provider::start();
+        Self::configure_provider(&config, global, &provider.url);
+        Some(Self {
+            dir,
+            config,
+            provider,
+        })
+    }
+
+    fn configure_provider(config: &AcpConfig, global: Value, url: &str) {
         // The agent's own configuration, where a user declares a provider of theirs.
         let mut document = json!({
             "model": "termorcharness-test/test-model",
             "providers": { "termorcharness-test": {
                 "name": "Fournisseur de test",
                 "package": "aisdk:@ai-sdk/openai-compatible",
-                "settings": { "apiKey": "test", "baseURL": provider.url },
+                "settings": { "apiKey": "test", "baseURL": url },
                 "models": { "test-model": {
                     "name": "Modèle de test",
                     "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
@@ -265,11 +272,6 @@ impl OpenCode {
         let folder = config.work_dir.join("xdg/config/opencode");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("opencode.json"), document.to_string()).unwrap();
-        Some(Self {
-            dir,
-            config,
-            provider,
-        })
     }
 
     fn data(&self) -> PathBuf {
@@ -297,15 +299,8 @@ impl OpenCode {
 
     /// `opencode <args>` with the agent's environment, as termorcharness starts it.
     fn run(&self, cwd: &Path, args: &[&str]) -> Vec<u8> {
-        let template = self.config.command().unwrap();
-        let mut command = Command::new(template.get_program());
-        command.args(args).current_dir(cwd);
-        for (key, value) in template.get_envs() {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
-        }
+        let mut command = self.config.side_command(args).unwrap();
+        command.current_dir(cwd);
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -729,28 +724,92 @@ fn assert_no_service(work_dir: &Path) {
 /// service behind, which `auth` and `models` start without `--standalone`.
 #[test]
 fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
-    let Some(opencode) = OpenCode::new(json!({})) else {
+    const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+    if std::env::var(TOKEN).as_deref() != Ok("dummy") {
+        // Put it in the harness process, not in the agent command's explicit environment.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_commands_of_the_settings_are_standalone_and_leave_no_service",
+                "--nocapture",
+            ])
+            .env(TOKEN, "dummy")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut config) = OpenCode::available_config(dir.path()) else {
         return;
     };
-    let data = opencode.dir.path().join("neuf");
-    let mut config = AcpConfig::new(&OPENCODE, &data);
-    config.program = opencode.config.program.clone();
-    assert_eq!(
-        config.installed_version().unwrap().as_deref(),
-        Some(expected_version().as_str())
-    );
-    assert_eq!(config.providers().unwrap(), Vec::new());
-    let refused = config.sign_out("anthropic", "cred_absent").unwrap_err();
-    assert!(refused.contains("introuvable"), "{refused}");
+    // Fail on the presence of the variable before handing off to the real binary.
+    use std::os::unix::fs::PermissionsExt;
+    let wrapper = dir.path().join("opencode-check-env");
+    let clean_calls = dir.path().join("clean-calls");
+    let log = termorcharness_engine_acp::setup::shell_quote(clean_calls.to_str().unwrap());
+    let real = termorcharness_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap());
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"${{{TOKEN}+x}}\" = x ]; then\n  echo 'Jeton hôte transmis à OpenCode' >&2\n  exit 1\nfi\nprintf '%s\\n' \"$*\" >> {log} || exit 1\nexec {real} \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    config.program[0] = wrapper.into_os_string();
+    let version = config.installed_version();
+    let providers = config.providers();
+    let sign_out = config.sign_out("anthropic", "cred_absent");
+    let configured = config.configured_providers();
     let script = config.login_script().unwrap();
     let text = std::fs::read_to_string(&script.path).unwrap();
-    assert!(text.contains("'auth' 'login' '--standalone'"), "{text}");
-    assert!(!text.contains("'acp'") && !text.contains("token-sharing"));
-    // The models of a session, read the way `harness_models` does, without a provider.
-    let _ = catalog::models(&config);
+    let login = termorcharness_engine_acp::setup::shell_quote(&format!(
+        "exec {} 'auth' 'login' '--standalone' <&3 3<&-",
+        termorcharness_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap())
+    ));
+    assert!(text.contains(&login));
+    assert!(!text.contains("token-sharing"));
+    assert!(!text.contains(TOKEN));
+    // The catalog never calls a model, so its declared provider needs no listener.
+    OpenCode::configure_provider(&config, json!({}), "http://127.0.0.1:1/v1");
+    let models = catalog::models(&config);
+
+    let clean_calls = std::fs::read_to_string(clean_calls).unwrap_or_default();
+    let mut expected = vec![
+        "--version",
+        "auth list --standalone --format json",
+        "auth list --standalone --format json",
+        "models --standalone",
+    ];
+    // The public catalog entry point still requires a kernel sandbox.
+    let sandbox = termorcharness_sandbox::require();
+    if sandbox.is_ok() {
+        expected.push("acp");
+    }
+    assert_eq!(clean_calls.lines().collect::<Vec<_>>(), expected);
+    eprintln!(
+        "Jeton factice absent du script et des commandes OpenCode lancées hors du sandbox moteur ({})",
+        expected.join(", ")
+    );
+
+    assert_eq!(
+        version.unwrap().as_deref(),
+        Some(expected_version().as_str())
+    );
+    assert_eq!(providers.unwrap(), Vec::new());
+    let refused = sign_out.unwrap_err();
+    assert!(refused.contains("introuvable"), "{refused}");
     // A fresh folder declares nothing, and OpenCode Zen needs a connection.
-    let (none, _) = config.configured_providers().unwrap().unwrap();
+    let (none, _) = configured.unwrap().unwrap();
     assert_eq!(none, Vec::<String>::new());
+    if let Err(refusal) = sandbox {
+        assert_eq!(models.unwrap_err(), refusal.to_string());
+    } else {
+        let models = models.unwrap();
+        let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["termorcharness-test/test-model"]);
+    }
     assert_no_service(&config.work_dir);
 }
 

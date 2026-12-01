@@ -526,7 +526,16 @@ impl TurnHandler<'_> {
                 }
             }
         }
+        // A method refused as unknown (one removed, such as `rlm.state_save`, or behind a
+        // flag that is off) carries data nobody will act on: only its size is journaled.
+        let unknown = !crate::permissions::HOST_METHODS.contains(&method)
+            || self.harness.unknown_host_method(&PermissionRequest {
+                kind: RequestKind::HostCall,
+                name: method.into(),
+                input: Value::Null,
+            });
         let journal_params = match method {
+            _ if unknown => json!({"bytes": seen.to_string().len()}),
             "chat.say" => {
                 json!({"final":seen["final"].as_bool(), "bytes":seen["text"].as_str().map(str::len)})
             }

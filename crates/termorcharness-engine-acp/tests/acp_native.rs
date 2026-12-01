@@ -116,6 +116,54 @@ fn said(steps: &[EngineStep]) -> String {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn agy_keeps_its_linux_profile_environment_and_safe_node_options() {
+    const TEST: &str = "agy_keeps_its_linux_profile_environment_and_safe_node_options";
+    const DBUS: &str = "unix:path=/tmp/termorcharness-test-dbus";
+    const RUNTIME: &str = "/tmp/termorcharness-test-runtime";
+    if std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(DBUS) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("DBUS_SESSION_BUS_ADDRESS", DBUS)
+            .env("XDG_RUNTIME_DIR", RUNTIME)
+            .env("NODE_OPTIONS", "--use-system-ca")
+            .env("NODE_EXTRA_CA_CERTS", "/tmp/termorcharness-test-ca.pem")
+            .env("NODE_PATH", "/tmp/termorcharness-test-modules")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    use termorcharness_engine_acp::native::agy::AGY;
+    let run = Run::new();
+    let mut config = run.config(&[
+        format!("FAKE_NAME={}", AGY.agent_name),
+        format!("FAKE_VERSION={}", AGY.version),
+    ]);
+    config.agent = &AGY;
+    config.accepted_versions = vec![AGY.version.to_owned()];
+    let script = format!(
+        r#"
+        test "${{DBUS_SESSION_BUS_ADDRESS:-}}" = '{DBUS}' &&
+        test "${{XDG_RUNTIME_DIR:-}}" = '{RUNTIME}' &&
+        test "${{NODE_OPTIONS:-}}" = '--use-system-ca' &&
+        test "${{NODE_EXTRA_CA_CERTS:-}}" = '/tmp/termorcharness-test-ca.pem' &&
+        test -z "${{NODE_PATH+x}}" || exit 1
+        exec "$@"
+        "#
+    );
+    config.program.splice(
+        ..0,
+        ["/bin/sh".into(), "-c".into(), script.into(), "agy".into()],
+    );
+    let engine = NativeAcpEngine::connect(config, None, Duration::from_secs(30)).unwrap();
+    let withheld = engine.withheld_env();
+    assert!(withheld.iter().any(|name| name == "NODE_PATH"));
+    assert!(!withheld.iter().any(|name| name == "NODE_OPTIONS"));
+}
+
 #[test]
 fn an_allowed_card_lets_the_agent_act_once_never_always() {
     let run = Run::new();

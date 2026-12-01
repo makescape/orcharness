@@ -1626,6 +1626,52 @@ Body.
             assert!(crate::daemon::STARTS_WORK.contains(&method), "{method}");
         }
     }
+    /// A paused plan of a removed feature never advances: resuming it is refused rather
+    /// than announced, and its state says to declare a new plan, not to resume it.
+    #[cfg(feature = "orchestration")]
+    #[test]
+    fn a_retired_plan_is_not_announced_as_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let journal = host.ready_ref().unwrap().harness.journal();
+        journal
+            .append("desk-old", None, "task.created", json!({}))
+            .unwrap();
+        journal
+            .append(
+                "desk-old",
+                Some(1),
+                "plan.declared",
+                json!({"plan":"p1","automatic":{},"nodes":[{"id":"a","title":"a","prompt":"work"}]}),
+            )
+            .unwrap();
+        journal
+            .append(
+                "desk-old",
+                Some(1),
+                "plan.held",
+                json!({"plan":"p1", "node":"a", "reason":"budget incomplet"}),
+            )
+            .unwrap();
+        journal
+            .append("desk-old", None, "plan.paused", json!({}))
+            .unwrap();
+        let error = dispatch(
+            &host,
+            "harness_plan_control",
+            json!({"taskId":"desk-old", "action":"resume"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("retirée"), "{error}");
+        let state = dispatch(&host, "harness_plan_state", json!({"taskId":"desk-old"})).unwrap();
+        assert_eq!(state["paused"], true);
+        assert_eq!(state["holds"][0]["state"], "retired");
+        assert!(!state["holds"][0]["action"]
+            .as_str()
+            .unwrap()
+            .contains("reprendre"));
+    }
+
     #[cfg(feature = "orchestration")]
     #[test]
     fn plan_controls_are_durable_and_validate_actions() {
