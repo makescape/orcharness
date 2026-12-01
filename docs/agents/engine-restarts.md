@@ -277,7 +277,12 @@ as for the final-message request. Tests: `a_response_cut_by_the_output_limit_con
 A stop requested meanwhile ends the turn before any continuation; only the engine's own error is continued (a pool or
 journal error never is); the failed request is measured before the next starts; Claude Code's "API Error" text is
 not passed on as an agent message. Each continuation opens a new engine timeout, as each tool result already does.
-After an overloaded API, Claude Code has already spent its own retries.
+After an overloaded API, Claude Code has already spent its own retries. Since 01/12/2026 an overloaded or failing
+server (529, any 5xx, Claude Code's `server_error`, Codex's `serverOverloaded`, `internalServerError` and a 5xx after
+its own retries) is the transient refusal `overloaded`: the turn loop waits it out (15 s, doubled at each attempt, at
+most 120 s) before the same session goes on, even when Claude Code also flags it as continuable, which used to continue
+it at once (`an_overload_or_server_error_is_waited_out_then_the_same_session_goes_on` and
+`a_continuable_overload_is_waited_out_too` in `tests/end_to_end/refusals.rs`).
 Review and summary sessions use the same two allowances. The short continuation keeps the original summary
 requirements or asks the reviewer to inspect missing evidence in the read-only kernel and return the requested
 verdict and report. The journal records `runtime.auxiliary_continued` (`role`, `error`, `attempt`, `max`, `cause`).

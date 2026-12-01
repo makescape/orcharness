@@ -275,7 +275,7 @@ reports and continues the same engine session with a new prompt:
 | Claude cut while reasoning, before any text or tool call (`output_cut_before_answer`) | 1 (`MAX_CONTINUED_AFTER_CUT`) | `CONTINUE_TASK_AFTER_CUT` | `output_cut` |
 | Claude cut after its answer began, including in a tool call's arguments ("exceeded the … output token maximum"), an overloaded API, a stalled stream | 4 (`MAX_CONTINUED`), shared with temporary rate limits and broken connections | `CONTINUE_AFTER_FAILURE` | `failure` (or the refusal's kind) |
 | Claude cut while reasoning with `resumable: true` | up to 3 left to Claude Code itself (`MAX_THINKING_RESUMPTIONS`), then as the first row | none | none |
-| Codex | none: a failed Codex turn fails | none | none |
+| Codex | none: a failed Codex turn fails, except a temporary refusal (a 429, an overloaded or failing server, a broken stream), continued like Claude's after its wait | `CONTINUE_AFTER_FAILURE` after a temporary refusal | the refusal's kind |
 
 The values: 1 since 24/11/2026 (commit d66e0cb): on Terminal-Bench `photonic-waveguide-routing` every repeated cut
 was cut again, with no cell; the attempts each took about 20 minutes and 128,000 output tokens
@@ -293,8 +293,8 @@ and the engine's error otherwise. Claude Code had already ended that request, so
 message goes on in the same session.
 
 Codex runs its own loop in the app-server; its protocol (0.172.0) has no error code for an output cut, and a dynamic
-tool call reaches termorcharness only with its complete arguments. A turn Codex reports as failed is not continued; the
-next message goes on in the same thread. What Codex does itself with a cut response is not verified. The direct
+tool call reaches termorcharness only with its complete arguments. A turn Codex reports as failed is not continued unless its
+refusal is temporary (above); the next message goes on in the same thread. What Codex does itself with a cut response is not verified. The direct
 OpenRouter engine fails the turn on `finish_reason: length`.
 
 Tests: `tests/end_to_end/tool_call_limit.rs` (scripted engine: the note on the last five calls only, the call past the
