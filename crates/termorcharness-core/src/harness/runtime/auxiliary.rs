@@ -125,7 +125,7 @@ impl Harness {
         config.keep_outputs = false;
         config
             .helpers
-            .retain(|helper| !matches!(helper.as_str(), "say" | "web" | "rlm_variables"));
+            .retain(|helper| !matches!(helper.as_str(), "say" | "web"));
         let mut kernel = KernelSupervisor::new(config);
         self.record(
             &task.id,

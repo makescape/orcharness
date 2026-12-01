@@ -154,8 +154,27 @@ impl HarnessHost {
             .journal()
             .task_events(task_id)
             .map_err(|e| e.to_string())?;
+        let retired = ready
+            .harness
+            .retired_plans_of(task_id)
+            .map_err(|error| error.to_string())?;
         let mut holds = Vec::new();
         for plan in plans {
+            // Never advanced again: resuming it changes nothing, only a new plan does.
+            if retired.contains(&plan.id) {
+                for node in plan.nodes {
+                    if node.state != termorcharness_core::harness::NodeState::Done {
+                        holds.push(termorcharness_rpc::session::PlanHold {
+                            plan: plan.id.clone(),
+                            node: node.node.id,
+                            state: "retired".into(),
+                            reason: termorcharness_core::harness::RETIRED_PLAN.into(),
+                            action: "Déclarer un nouveau plan pour les étapes restantes".into(),
+                        });
+                    }
+                }
+                continue;
+            }
             for node in plan.nodes {
                 let (state, reason, action) = match node.state {
                     termorcharness_core::harness::NodeState::Uncertain => (
@@ -749,6 +768,8 @@ impl HarnessHost {
         let mut sessions = self.sessions()?;
         self.refuse_held(&task_id)?;
         self.refuse_during_update(engine.id())?;
+        // Before anything is journaled: a task that cannot reopen leaves no admission.
+        let repo = created_repo(ready.harness.journal(), &task_id)?;
         termorcharness_sandbox::require().map_err(|e| e.to_string())?;
         if let Some(identity) = identity {
             let queue = crate::session::queue::Queue {
@@ -772,7 +793,6 @@ impl HarnessHost {
                 _ => return Err(format!("la tâche {task_id} est encore ouverte")),
             }
         }
-        let repo = created_repo(ready.harness.journal(), &task_id)?;
         // The instance the window names, else the one of the journal on this engine, else
         // that of the account (named, or the journal's): an older journal maps to it.
         let instance = match (instance, &account) {
@@ -1104,16 +1124,24 @@ fn resume_account(
 }
 
 /// The repository a task was created on, from its `task.created` event.
+/// The repository of a task that can be resumed. A worker started in another project
+/// (a removed feature) never reopens: refused here, as `reopen_task` refuses it.
 fn created_repo(
     journal: &termorcharness_store::journal::Journal,
     task_id: &str,
 ) -> Result<PathBuf, String> {
-    journal
+    let created = journal
         .task_events(task_id)
         .map_err(|e| e.to_string())?
         .into_iter()
         .find(|e| e.kind == "task.created")
-        .and_then(|e| e.payload["repo"].as_str().map(PathBuf::from))
+        .ok_or_else(|| format!("la tâche {task_id} est absente du journal"))?;
+    if !created.payload["worker"]["project"].is_null() {
+        return Err("un worker lancé dans un autre projet ne se rouvre plus".into());
+    }
+    created.payload["repo"]
+        .as_str()
+        .map(PathBuf::from)
         .ok_or_else(|| format!("la tâche {task_id} est absente du journal"))
 }
 

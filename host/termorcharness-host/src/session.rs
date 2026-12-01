@@ -416,15 +416,7 @@ impl Session {
                 .into_iter()
                 .map(|(turn, id)| (turn, Some(id)))
                 .collect(),
-            (Some(queue), Origin::Reopen) => {
-                let mut pending: Vec<_> = queue
-                    .recover(&spec.task_id)?
-                    .into_iter()
-                    .map(|(turn, id)| (turn, Some(id)))
-                    .collect();
-                pending.push((first, None));
-                pending
-            }
+            (Some(queue), Origin::Reopen) => queue.reopen(&spec.task_id, first)?,
             _ => vec![(first, None)],
         };
         let (commands, inbox) = mpsc::channel();
@@ -565,8 +557,10 @@ impl Session {
         Ok(view.clone())
     }
 
-    /// Human and automatic turns share this admission lock. An unkeyed human turn is
-    /// refused while the task runs; a keyed one goes through the durable queue.
+    /// Human and automatic turns share this admission lock. A human turn is refused
+    /// while the task runs, keyed or not: the client holds it until the turn ends. A
+    /// keyed one is journaled in the durable queue once admitted, and its repeat is
+    /// answered as admitted, even during the turn it started.
     pub fn send(&self, turn: Turn) -> Result<(), String> {
         self.enqueue(turn, false, None)
     }
@@ -1152,10 +1146,21 @@ fn run(
             .and_then(|()| match turn.model.take() {
                 // Kept by the task too: its workers and sub-agents on this engine
                 // run on the same model and effort unless they name another.
+                // Journaled for this engine: a reopened session goes on with it.
                 Some(choice) => {
                     engine.set_model(&choice)?;
                     task.set_model(&choice);
-                    Ok(())
+                    harness
+                        .journal()
+                        .append(
+                            &task.id,
+                            None,
+                            "task.model_selected",
+                            serde_json::json!({"engine": spec.engine.id(), "model": choice.model,
+                                "effort": choice.effort, "fast": choice.fast}),
+                        )
+                        .map(drop)
+                        .map_err(|e| e.to_string())
                 }
                 None => Ok(()),
             });

@@ -173,6 +173,10 @@ interrupted turn, restore, engine/rules change or divergent state forces reconst
 are explicitly ambiguous and are never replayed automatically. Stable engine notes, especially those of workers, survive
 a context change.
 
+A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier). A session reopened
+on the same engine sets its new engine to the last one before its first turn, so workers that inherit it get it too; a
+turn that names its own model replaces it. Another engine starts on its defaults.
+
 Claude SDK can resume its persisted session, with its exact ID and provider root recorded. The native cache is marked
 incomplete before actions, then complete after checkpoint. Deleting the task removes its transcripts and subfolders with
 that exact ID, then the index; a path outside recognized roots or a symbolic link is refused. Other sessions in the

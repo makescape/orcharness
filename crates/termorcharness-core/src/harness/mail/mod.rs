@@ -10,7 +10,7 @@ const WAKE_WINDOW_MS: i64 = 30 * 60 * 1000;
 const MAX_WAKES: usize = 10;
 
 /// Inclusion is not processing: failed turns count only after prompt acceptance.
-fn processed(events: &[Event]) -> HashSet<String> {
+pub(in crate::harness) fn processed(events: &[Event]) -> HashSet<String> {
     let ended: HashSet<_> = events
         .iter()
         .filter(|e| {
@@ -165,13 +165,43 @@ impl Harness {
     }
 }
 
-/// Reconstructed history contains processed mail only. Pending mail is delivered
-/// separately in full, so recap truncation can never acknowledge or replace it.
+/// Reconstructed history contains processed mail only. Mail still pending is never
+/// delivered any more: the recap names it without its text ([`undelivered_mail`]).
 pub(in crate::harness) fn historical_request(events: &[Event], turn: &Event) -> String {
     let consigne = turn.payload["consigne"].as_str().unwrap_or_default();
     let mut text = historical_mail(events, turn);
     text.push_str(consigne);
     text
+}
+
+/// Messages an earlier version sent to the task that it never processed: a question
+/// nobody answered, a message or a worker's end. Coordination mail is removed, so they
+/// will never arrive. `(kind, id, from)` each, oldest first.
+pub(in crate::harness) fn undelivered_mail(events: &[Event]) -> Vec<(String, String, String)> {
+    let Some(task) = events.first().map(|e| e.task_id.as_str()) else {
+        return Vec::new();
+    };
+    let done = processed(events);
+    let closed = |id: &serde_json::Value| {
+        events.iter().any(|e| {
+            (matches!(e.kind.as_str(), "mail.expired" | "mail.cancelled") && e.payload["id"] == *id)
+                || (e.kind == "mail.sent"
+                    && e.payload["kind"] == "answer"
+                    && e.payload["replyTo"] == *id)
+        })
+    };
+    let mut seen = HashSet::new();
+    events
+        .iter()
+        .filter(|e| e.kind == "mail.sent" && e.payload["to"] == task)
+        .filter(|e| e.payload["kind"] != "answer" && !closed(&e.payload["id"]))
+        .filter_map(|e| {
+            let field = |name: &str| e.payload[name].as_str().unwrap_or_default().to_owned();
+            let id = field("id");
+            (!done.contains(&id) && seen.insert(id.clone()))
+                .then(|| (field("kind"), id, field("from")))
+        })
+        .collect()
 }
 
 pub(in crate::harness) fn historical_mail(events: &[Event], turn: &Event) -> String {

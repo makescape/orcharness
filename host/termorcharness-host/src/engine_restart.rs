@@ -138,6 +138,29 @@ impl Launch {
     }
 }
 
+/// The model choice last journaled (`task.model_selected`) for `engine`, if any.
+pub(crate) fn journaled_model(
+    events: &[termorcharness_store::journal::Event],
+    engine: &str,
+) -> Result<Option<ModelChoice>, String> {
+    let Some(event) = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "task.model_selected" && e.payload["engine"] == engine)
+    else {
+        return Ok(None);
+    };
+    let field = |name: &str| {
+        serde_json::from_value(event.payload[name].clone())
+            .map_err(|e| format!("modèle journalisé illisible : {e}"))
+    };
+    Ok(Some(ModelChoice {
+        model: field("model")?,
+        effort: field("effort")?,
+        fast: field("fast")?,
+    }))
+}
+
 /// The engine of one session, and the restarts it had.
 pub(crate) struct LiveEngine {
     launch: Launch,
@@ -161,13 +184,24 @@ impl LiveEngine {
         recap: Option<String>,
         ahead: bool,
     ) -> Result<Self, String> {
-        let engine = launch.connect(harness, task, recap, ahead)?;
+        let mut engine = launch.connect(harness, task, recap, ahead)?;
+        // A reopened session goes on with the model and effort last chosen on this engine;
+        // a turn that names its own sets it over this one.
+        let events = harness
+            .journal()
+            .task_events(&task.id)
+            .map_err(|e| e.to_string())?;
+        let model = journaled_model(&events, launch.engine.id())?;
+        if let Some(choice) = &model {
+            engine.set_model(choice).map_err(|e| e.to_string())?;
+            task.set_model(choice);
+        }
         Ok(Self {
             launch,
             engine: Some(engine),
             ended: None,
             budget: RestartBudget::default(),
-            model: None,
+            model,
         })
     }
 

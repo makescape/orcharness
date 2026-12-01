@@ -115,6 +115,11 @@ struct Bench {
 
 impl Bench {
     fn start(task: &'static str, kind: &str) -> Option<Self> {
+        Self::start_with(task, kind, &[])
+    }
+
+    /// `settings`: more `KEY=VALUE` settings of the scripted agent.
+    fn start_with(task: &'static str, kind: &str, settings: &[&str]) -> Option<Self> {
         // Skipped, and said, without a sandbox backend.
         termorcharness_sandbox::testing::backend_or_skip()?;
         if termorcharness_kernel::find_python().is_none() {
@@ -134,7 +139,7 @@ impl Bench {
             .start(
                 task.into(),
                 &repo,
-                engines::scripted(kind, &bench.log()),
+                engines::scripted_with(kind, &bench.log(), settings),
                 AccountId::default(),
                 None,
                 Placement::Worktree,
@@ -438,4 +443,43 @@ fn the_key_of_an_instance_is_masked_at_every_start_of_its_engine() {
     );
     assert!(!leaked(ROTATED) && !leaked(KEY));
     harness.close_task(task).unwrap();
+}
+
+/// A session reopened without a model goes on with the model journaled for its engine:
+/// the new agent is set to it before its first turn.
+#[test]
+fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
+    let Some(bench) = Bench::start_with("desk-model", "text", &["FAKE_MODELS=1"]) else {
+        return;
+    };
+    let mut chosen = turn("Sur m2");
+    chosen.model = Some(termorcharness_core::engine::ModelChoice {
+        model: Some("m2".into()),
+        effort: Some("high".into()),
+        fast: None,
+    });
+    bench.host.send(bench.task, chosen).unwrap();
+    assert_eq!(bench.idle(), None);
+    bench.close();
+    std::fs::remove_file(bench.log()).unwrap();
+    bench
+        .host
+        .resume(
+            bench.task.into(),
+            engines::scripted_with("text", &bench.log(), &["FAKE_MODELS=1"]),
+            None,
+            None,
+            turn("Encore"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(bench.idle(), None);
+    let log = std::fs::read_to_string(bench.log()).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("session/set_config_option")
+                && line.contains("\"value\": \"m2\"")),
+        "{log}"
+    );
+    bench.close();
 }
