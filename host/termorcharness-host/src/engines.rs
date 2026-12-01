@@ -30,7 +30,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use termorcharness_core::engine::{engine_sandbox, Capabilities, Engine, ModelInfo};
 use termorcharness_core::engine_env::SecretEnv;
-use termorcharness_core::flags::Flags;
+use termorcharness_core::flags::{Flag, Flags};
 use termorcharness_core::harness::AgentSource;
 use termorcharness_core::permissions::{Confinement, PermissionMode};
 use termorcharness_engine_claude::accounts as claude_accounts;
@@ -143,6 +143,9 @@ pub struct Entry {
     pub native: bool,
     /// On trial: the window offers it under dev mode only (ACP agents, native ACP agents).
     pub(crate) trial: bool,
+    /// The flag without which it is neither listed, started nor resumed (agy behind
+    /// `engines.agy`); `None`: always open. Every entry on trial has one.
+    pub(crate) gate: Option<Flag>,
     /// How its program is found on a machine (`programs`, DEV-ESC-82); `None`: its
     /// entry finds it alone (a scripted agent of the tests).
     pub(crate) program: Option<ProgramSpec>,
@@ -367,6 +370,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             },
             native: false,
             trial: false,
+            gate: None,
             driver: Driver::Native {
                 connect: connect_codex,
                 models: codex_models,
@@ -430,6 +434,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             },
             native: false,
             trial: false,
+            gate: None,
             driver: Driver::Native {
                 connect: connect_claude,
                 models: claude_models,
@@ -513,6 +518,13 @@ impl Serialize for Entry {
             view.serialize_field("api", &true)?;
         }
         view.end()
+    }
+}
+
+impl Entry {
+    /// Open on this machine: no gate, or its flag on.
+    pub(crate) fn is_open(&self, flags: &Flags) -> bool {
+        self.gate.is_none_or(|flag| flags.on(flag))
     }
 }
 
@@ -645,6 +657,14 @@ impl EngineChoice {
             .iter()
             .find(|entry| entry.provider == provider)
             .map(Self)
+    }
+
+    /// Refused while its gate is off on this machine, saying which flag opens it.
+    pub(crate) fn require_open(self, flags: &Flags) -> Result<(), String> {
+        match self.0.gate {
+            Some(flag) => crate::modules::require(flags, flag, &format!("moteur {}", self.0.name)),
+            None => Ok(()),
+        }
     }
 
     /// [`Self::parse`], plus the declarative driver while `providers.declarative` is on
@@ -780,6 +800,7 @@ pub(crate) fn connect_ahead(
     program: Option<Choice>,
     ahead: bool,
 ) -> Result<Box<dyn Engine>, String> {
+    choice.require_open(flags)?;
     termorcharness_sandbox::require().map_err(|e| e.to_string())?;
     let capabilities = Capabilities {
         agents: delegates,

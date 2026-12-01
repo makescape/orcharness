@@ -6,6 +6,7 @@ use super::{Connection, Driver, EngineChoice, EngineIdentity, Entry, TURN_TIMEOU
 use crate::programs::{Machine, Managed, ProgramSpec};
 use std::path::Path;
 use termorcharness_core::engine::{Engine, ModelInfo};
+use termorcharness_core::flags::Flag;
 use termorcharness_core::permissions::PermissionMode;
 use termorcharness_engine_acp::native::{self, agy::AGY, NativeAcpEngine};
 use termorcharness_engine_acp::AcpAgent;
@@ -32,6 +33,8 @@ fn entry(
     let mut entry = super::acp::entry(agent);
     entry.native = true;
     entry.trial = true;
+    // On standby: never run on an account yet, so off unless the machine opens it.
+    entry.gate = Some(Flag::EnginesAgy);
     entry.driver = Driver::Native {
         connect,
         models,
@@ -102,6 +105,59 @@ mod tests {
         let codex = EngineChoice::parse("codex").unwrap();
         assert!(!codex.agent_engines().contains(&"agy"));
         assert!(agy.agent_setup().is_err());
+    }
+
+    /// No engine on trial starts without a switch on the machine it runs on.
+    #[test]
+    fn every_engine_on_trial_has_a_gate() {
+        for entry in super::super::ENGINES.iter().filter(|entry| entry.trial) {
+            assert!(entry.gate.is_some(), "{}", entry.id);
+        }
+    }
+
+    /// `engines.agy` off: agy is neither listed nor started, and the refusal names the flag.
+    /// On: the same name resolves and the window lists it.
+    #[test]
+    fn agy_waits_behind_its_flag() {
+        let host = |flags: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("flags.json"), flags).unwrap();
+            let host = crate::HarnessHost::open(dir.path().to_path_buf());
+            (dir, host)
+        };
+        let listed = |host: &crate::HarnessHost| {
+            host.engine_descriptors()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == "agy")
+        };
+        let (dir, off) = host("{}");
+        let refused = crate::rpc::dispatch(
+            &off,
+            "harness_start",
+            serde_json::json!({
+                "taskId": "desk-agy-1",
+                "repo": dir.path(),
+                "engine": "agy",
+                "placement": "folder",
+                "permissionMode": "ask",
+                "consigne": "bonjour",
+                "attachments": [],
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("moteur Antigravity") && refused.contains("engines.agy"),
+            "{refused}"
+        );
+        assert!(!listed(&off));
+        assert!(off.engine_named("codex").is_ok());
+
+        let (_dir, on) = host(r#"{ "engines.agy": true }"#);
+        assert_eq!(on.engine_named("agy").unwrap().id(), "agy");
+        assert!(listed(&on));
     }
 
     #[test]

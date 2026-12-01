@@ -38,6 +38,7 @@ pub(super) fn entry() -> Entry {
         },
         native: false,
         trial: false,
+        gate: None,
         driver: Driver::Api { connect, models },
         program: None,
     }
@@ -110,6 +111,7 @@ pub(super) fn compatible_entry() -> Entry {
         },
         native: false,
         trial: false,
+        gate: None,
         driver: Driver::Api {
             connect: declarative::connect,
             models: declarative::models,

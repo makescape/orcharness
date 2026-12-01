@@ -169,9 +169,14 @@ pub fn account(data: &Path) -> Result<AccountView, String> {
 
 impl crate::HarnessHost {
     pub fn engine_descriptors(&self) -> Result<Value, String> {
-        let mut result =
-            serde_json::to_value(crate::engines::descriptors()).map_err(|e| e.to_string())?;
-        let data = &self.ready_ref()?.data_dir;
+        let ready = self.ready_ref()?;
+        // An entry whose gate is off is neither listed nor offered.
+        let open: Vec<_> = crate::engines::descriptors()
+            .iter()
+            .filter(|entry| entry.is_open(&ready.flags))
+            .collect();
+        let mut result = serde_json::to_value(open).map_err(|e| e.to_string())?;
+        let data = &ready.data_dir;
         for entry in result
             .as_array_mut()
             .ok_or("registre des moteurs illisible")?

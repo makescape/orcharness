@@ -9,21 +9,23 @@ use super::{EngineChoice, Entry, DECLARATIVE, ENGINES, ENGINE_IDS};
 use std::sync::LazyLock;
 pub use termorcharness_rpc::session::Isolation;
 
-/// The ids of the kernel-isolated entries: what a kernel-isolated session may start.
+/// The ids of the kernel-isolated entries: what a kernel-isolated session may start. An entry
+/// behind a gate is never delegated to, whatever its flag.
 static KERNEL_ENGINE_IDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     ENGINES
         .iter()
-        .filter(|entry| entry.isolation() == Isolation::Kernel)
+        .filter(|entry| entry.isolation() == Isolation::Kernel && entry.gate.is_none())
         .map(|entry| entry.id)
         .collect()
 });
 
-/// What a native session may start: every engine but the native ACP agents on trial, which
-/// no session delegates to yet (`docs/agents/acp-native-agents.md`, milestone 1).
+/// What a native session may start: every engine but the native ACP agents on trial and the
+/// entries behind a gate, which no session delegates to yet
+/// (`docs/agents/acp-native-agents.md`, milestone 1).
 static NATIVE_SESSION_ENGINE_IDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     ENGINES
         .iter()
-        .filter(|entry| !(entry.native && entry.trial))
+        .filter(|entry| !(entry.native && entry.trial) && entry.gate.is_none())
         .map(|entry| entry.id)
         .collect()
 });
