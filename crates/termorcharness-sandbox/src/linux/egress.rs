@@ -6,9 +6,8 @@
 //! - the egress helper, forked before the namespaces, in the user's network: it
 //!   answers `host` (connect to it on port 443) and `loopback port` (connect to a
 //!   forwarded port of the machine's 127.0.0.1) by passing the connected socket back
-//!   (`SCM_RIGHTS`). It resolves the name itself and refuses a local address
-//!   (loopback, link-local, unspecified, IPv4-mapped loopback), checked after the
-//!   resolution. Confined like an engine: TCP out to 443, 53 and the forwarded ports;
+//!   (`SCM_RIGHTS`). It resolves the name itself and refuses, after the resolution,
+//!   any address of this machine (its interfaces) or of its link ([`refused`]). Confined like an engine: TCP out to 443, 53 and the forwarded ports;
 //! - the forwarder, forked by the init inside the namespace: a CONNECT proxy on
 //!   127.0.0.1 (`HTTPS_PROXY` of the program) and one listener per forwarded port,
 //!   whose connections it asks the helper for, then copies both ways. One thread,
@@ -22,7 +21,9 @@ use super::run::{open_fds, quiet, SETUP_FAILED};
 use crate::Services;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
@@ -126,19 +127,22 @@ fn serve(socket: &OwnedFd, ports: &[u16]) {
 }
 
 fn answer(request: &[u8], ports: &[u16]) -> Result<TcpStream, (u8, String)> {
-    let refused = |reason: String| (REFUSED, reason);
+    let refusal = |reason: String| (REFUSED, reason);
     let (kind, text) = request
         .split_first()
-        .ok_or_else(|| refused("demande vide".into()))?;
-    let text = std::str::from_utf8(text).map_err(|_| refused("demande illisible".into()))?;
+        .ok_or_else(|| refusal("demande vide".into()))?;
+    let text = std::str::from_utf8(text).map_err(|_| refusal("demande illisible".into()))?;
     match *kind {
         ASK_HOST => {
             let found = (text, HTTPS)
                 .to_socket_addrs()
                 .map_err(|e| (FAILED, format!("{text} : {e}")))?;
-            let allowed: Vec<SocketAddr> = found.filter(|a| !local(a.ip())).collect();
+            // Read again at each request: an address the machine takes meanwhile counts.
+            let own = host_addresses()
+                .map_err(|e| (FAILED, format!("adresses de la machine illisibles : {e}")))?;
+            let allowed: Vec<SocketAddr> = found.filter(|a| !refused(a.ip(), &own)).collect();
             if allowed.is_empty() {
-                return Err(refused(format!("{text} : adresse locale refusée")));
+                return Err(refusal(format!("{text} : adresse locale refusée")));
             }
             connect(&allowed)
         }
@@ -147,11 +151,11 @@ fn answer(request: &[u8], ports: &[u16]) -> Result<TcpStream, (u8, String)> {
                 .parse::<u16>()
                 .ok()
                 .filter(|port| ports.contains(port))
-                .ok_or_else(|| refused(format!("port local {text} non transmis")))?;
+                .ok_or_else(|| refusal(format!("port local {text} non transmis")))?;
             // The address it was declared for, never another service on `::1`.
             connect(&[SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)])
         }
-        _ => Err(refused("demande inconnue".into())),
+        _ => Err(refusal("demande inconnue".into())),
     }
 }
 
@@ -167,19 +171,76 @@ fn connect(addresses: &[SocketAddr]) -> Result<TcpStream, (u8, String)> {
     Err((FAILED, last))
 }
 
-/// An address of this machine or of its link, never reached through the proxy.
+/// An address the proxy never reaches: one of this machine (`own`, its interfaces'
+/// addresses and broadcasts, in any IPv6 form of an IPv4 one), or any [`local`] one.
+/// Other hosts of the local network stay reachable on port 443, as under Seatbelt
+/// (`*:443`) and Landlock (ports only) for an engine without a loopback.
+pub(crate) fn refused(ip: IpAddr, own: &[IpAddr]) -> bool {
+    local(ip) || own.contains(&ip) || own.contains(&ip.to_canonical()) || {
+        // IPv4-compatible (`::a.b.c.d`), which `to_canonical` leaves in IPv6.
+        matches!(ip, IpAddr::V6(v6) if v6.to_ipv4().is_some_and(|v4| own.contains(&IpAddr::V4(v4))))
+    }
+}
+
+/// An address of this machine or of its link whatever the machine: loopback,
+/// link-local, unspecified, multicast, broadcast, and their IPv4-mapped or
+/// IPv4-compatible IPv6 forms.
 pub(crate) fn local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 || v6.segments()[0] & 0xffc0 == 0xfe80
-                || v6.to_ipv4_mapped().is_some_and(|v4| local(IpAddr::V4(v4)))
+                || v6.to_ipv4().is_some_and(|v4| local(IpAddr::V4(v4)))
         }
     }
+}
+
+/// The addresses of this machine's interfaces, and their IPv4 broadcasts.
+fn host_addresses() -> std::io::Result<Vec<IpAddr>> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: fills `list`, freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut found = Vec::new();
+    let mut entry = list;
+    // SAFETY: a list the kernel's answer filled, walked to its end, each address read
+    // as the family it names.
+    unsafe {
+        while !entry.is_null() {
+            let broadcast = (*entry).ifa_flags & libc::IFF_BROADCAST as libc::c_uint != 0;
+            let mut addresses = vec![(*entry).ifa_addr];
+            if broadcast {
+                addresses.push((*entry).ifa_ifu);
+            }
+            for address in addresses.into_iter().filter(|a| !a.is_null()) {
+                match (*address).sa_family as libc::c_int {
+                    libc::AF_INET => {
+                        let v4 = &*address.cast::<libc::sockaddr_in>();
+                        found.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))));
+                    }
+                    libc::AF_INET6 => {
+                        let v6 = &*address.cast::<libc::sockaddr_in6>();
+                        found.push(IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            entry = (*entry).ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    Ok(found)
 }
 
 /// Room for one descriptor's control message, aligned as `cmsghdr`.
@@ -701,7 +762,6 @@ fn write_out(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv6Addr;
 
     #[test]
     fn only_connect_to_port_443_passes_the_proxy() {
@@ -765,6 +825,11 @@ mod tests {
             "fe80::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "ff02::1",
+            "::ffff:224.0.0.1",
         ] {
             assert!(local(local_ip.parse().unwrap()), "{local_ip}");
         }
@@ -779,6 +844,33 @@ mod tests {
     }
 
     /// A forwarded port of 127.0.0.1 never lands on another service listening on `::1`.
+    /// An address of this machine, on any of its interfaces, is refused like its
+    /// loopback, in each IPv6 form of it; another host of its network is not.
+    #[test]
+    fn the_machines_own_addresses_are_never_reached_through_the_proxy() {
+        let own: Vec<IpAddr> = ["192.168.1.10", "192.168.1.255", "2001:db8::10"]
+            .map(|ip| ip.parse().unwrap())
+            .into();
+        for ip in [
+            "192.168.1.10",
+            "192.168.1.255",
+            "::ffff:192.168.1.10",
+            "::192.168.1.10",
+            "2001:db8::10",
+        ] {
+            assert!(refused(ip.parse().unwrap(), &own), "{ip}");
+        }
+        for ip in ["192.168.1.11", "10.0.0.1", "2001:db8::11", "93.184.216.34"] {
+            assert!(!refused(ip.parse().unwrap(), &own), "{ip}");
+        }
+        // This machine's real interfaces, loopback included.
+        let real = host_addresses().unwrap();
+        assert!(real.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)), "{real:?}");
+        for ip in &real {
+            assert!(refused(*ip, &real), "{ip}");
+        }
+    }
+
     #[test]
     fn a_forwarded_port_reaches_127_0_0_1_only() {
         let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
