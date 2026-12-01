@@ -993,29 +993,44 @@ fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
         "args": args,
         "env": env,
     });
-    // A subreaper of its own: an orphaned helper would come back to it as a child.
+    // A subreaper of its own (checked, or the test fails): an orphaned helper would
+    // come back to it as a child.
     let reaper = "import ctypes, json, os, subprocess, sys, time\n\
-        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\n\
+        libc = ctypes.CDLL(None, use_errno=True)\n\
+        flag = ctypes.c_int(0)\n\
+        if libc.prctl(36, 1, 0, 0, 0) != 0 or libc.prctl(37, ctypes.byref(flag), 0, 0, 0) != 0 \
+        or flag.value != 1:\n    sys.exit('PR_SET_CHILD_SUBREAPER refusé : %d' % ctypes.get_errno())\n\
         spec = json.loads(sys.argv[1])\n\
         env = dict(os.environ, **spec['env'])\n\
-        code = subprocess.run([spec['program']] + spec['args'], env=env, \
-        stderr=subprocess.DEVNULL).returncode\n\
+        run = subprocess.run([spec['program']] + spec['args'], env=env, \
+        stderr=subprocess.PIPE, text=True)\n\
         time.sleep(0.5)\n\
         left = 0\n\
         while True:\n    try:\n        pid, _ = os.waitpid(-1, os.WNOHANG)\n    \
         except ChildProcessError:\n        break\n    if pid == 0:\n        left += 1\n        \
         break\n    left += 1\n\
-        print(code, left)";
+        print(json.dumps({'code': run.returncode, 'left': left, 'stderr': run.stderr}))";
     let output = Command::new(&python)
         .args(["-I", "-c", reaper, &spec.to_string()])
         .output()
         .unwrap();
-    let answer = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        answer.trim(),
-        "125 0",
+    assert!(
+        output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The launcher failed on the protected path, which it binds after forking the
+    // helper (`run`): a failure before the fork would name something else.
+    let stderr = answer["stderr"].as_str().unwrap();
+    assert!(
+        stderr.contains("chemin protégé") && stderr.contains("missing"),
+        "{stderr}"
+    );
+    assert_eq!(
+        (answer["code"].as_i64(), answer["left"].as_i64()),
+        (Some(125), Some(0)),
+        "{stderr}"
     );
 }
 
