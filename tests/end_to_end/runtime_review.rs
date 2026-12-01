@@ -505,3 +505,55 @@ fn a_declared_reviewer_loads_only_the_skills_it_lists() {
     );
     h.close_task(task).unwrap();
 }
+
+/// A reviewer on Codex whose own user rules file does not read is refused with that
+/// error, as `delegate` refuses such a sub-agent, rather than reviewing with another file.
+#[test]
+fn a_reviewer_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
+    if python().is_none() || termorcharness::sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let codex = dir.path().join("codex/AGENTS.md");
+    std::fs::create_dir_all(&codex).unwrap();
+    let mut config = termorcharness::HarnessConfig::new(dir.path().join("data"));
+    config.native_user_rules = vec![termorcharness::harness::NativeUserRules {
+        audience: termorcharness::harness::Audience::Codex,
+        candidates: vec![codex],
+    }];
+    let h = termorcharness::Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = h.create_task(&repo, "rules-review", "HEAD").unwrap();
+    enable(&h, &mut task);
+    task.set_agents(Arc::new(CellReviewer("print(1)".into())));
+    h.configure_review(
+        &task,
+        &ReviewConfig {
+            trigger: ReviewTrigger::Always,
+            reviewer: Reviewer::Engine {
+                engine: "codex".into(),
+                model: None,
+                effort: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut actor = Runtime::new(r#"{"status":"ready","summary":"parent"}"#, &[]);
+    let error = h
+        .run_turn(&mut task, "Review", &mut actor)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("relecteur") && error.contains("illisibles"),
+        "{error}"
+    );
+    let events = h.journal().task_events(&task.id).unwrap();
+    assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
+    h.close_task(task).unwrap();
+}

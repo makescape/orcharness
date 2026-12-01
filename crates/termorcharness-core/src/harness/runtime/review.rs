@@ -243,6 +243,11 @@ pub(super) fn connect(
         }
         Reviewer::Inherit => unreachable!(),
     };
+    // As `delegate` does: a reviewer whose own user rules file does not read gets its
+    // error, never another file in its place.
+    task.rules
+        .check(crate::harness::RulesFor::of(&engine_id))
+        .map_err(|error| EngineError(format!("relecteur : {error}")))?;
     let mut engine = source
         .connect(&engine_id, &task.worktree.path, &notes, context.as_deref())
         .map_err(EngineError)?;
