@@ -177,19 +177,28 @@ pub(super) fn connect(
     config: &ReviewConfig,
     instructions: &str,
     skills_of: &dyn Fn(&str) -> Result<crate::harness::Skills, EngineError>,
-) -> Result<(Box<dyn crate::engine::Engine>, serde_json::Value), EngineError> {
+) -> Result<
+    (
+        Box<dyn crate::engine::Engine>,
+        serde_json::Value,
+        crate::harness::Skills,
+    ),
+    EngineError,
+> {
     use crate::engine::ModelChoice;
     if matches!(config.reviewer, Reviewer::Inherit) {
         return Ok((
             parent.auxiliary(instructions)?,
             json!({"kind":"inherit","engine":parent.id()}),
+            task.skills.clone(),
         ));
     }
     let source = task
         .agents
         .as_deref()
         .ok_or_else(|| EngineError("aucune source de moteurs pour le relecteur demandé".into()))?;
-    let (engine_id, choice, notes, context, profile) = match &config.reviewer {
+    // The reviewer's catalog: what its instructions list is what its kernel loads.
+    let (engine_id, choice, notes, context, profile, skills) = match &config.reviewer {
         Reviewer::Agent { name } => {
             let agent = task
                 .declared_agents
@@ -210,23 +219,28 @@ pub(super) fn connect(
                 format!("{}\n\n{instructions}", agent.instructions),
                 task.agent_context(&skills, &agent.runs_on.engine),
                 json!({"kind":"agent","name":name,"sha256":agent.sha256,"engine":agent.runs_on.engine}),
+                skills,
             )
         }
         Reviewer::Engine {
             engine,
             model,
             effort,
-        } => (
-            engine.clone(),
-            ModelChoice {
-                model: model.clone(),
-                effort: effort.clone(),
-                fast: None,
-            },
-            instructions.to_owned(),
-            task.agent_context(&skills_of(engine)?, engine),
-            json!({"kind":"engine","engine":engine}),
-        ),
+        } => {
+            let skills = skills_of(engine)?;
+            (
+                engine.clone(),
+                ModelChoice {
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    fast: None,
+                },
+                instructions.to_owned(),
+                task.agent_context(&skills, engine),
+                json!({"kind":"engine","engine":engine}),
+                skills,
+            )
+        }
         Reviewer::Inherit => unreachable!(),
     };
     let mut engine = source
@@ -236,5 +250,5 @@ pub(super) fn connect(
     let mut profile = profile;
     profile["model"] = json!(choice.model);
     profile["effort"] = json!(choice.effort);
-    Ok((engine, profile))
+    Ok((engine, profile, skills))
 }

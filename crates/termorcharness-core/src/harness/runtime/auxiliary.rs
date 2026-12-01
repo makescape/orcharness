@@ -96,7 +96,7 @@ impl Harness {
         self.budget_left(task)?;
         let instructions = "You are an independent read-only verifier. Use only the kernel tools. \
             Do not delegate, write files, contact services or request permissions. Report only evidence you observed.";
-        let (mut engine, reviewer) = match review {
+        let (mut engine, reviewer, skills) = match review {
             Some(config) => {
                 let instructions = if config.instructions.is_empty() {
                     instructions.to_owned()
@@ -115,6 +115,7 @@ impl Harness {
             None => (
                 parent.auxiliary(instructions)?,
                 json!({"kind":"inherit","engine":parent.id()}),
+                task.skills.clone(),
             ),
         };
         if engine.uses_native_tools() {
@@ -143,7 +144,6 @@ impl Harness {
             task.engine,
             &reviewer_engine,
         );
-        let skills = self.skills_for(task, &reviewer_engine)?;
         let mut kernel = KernelSupervisor::new(config);
         self.record(
             &task.id,
