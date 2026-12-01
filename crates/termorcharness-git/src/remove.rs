@@ -23,7 +23,7 @@ pub fn remove_checkpoints(git_dir: &Path, task_id: &str) -> Result<(), GitError>
     remove_plan_refs(task_id, git)
 }
 
-/// Removes only plan commits owned by the given coordinator.
+/// Removes only the plan commits that earlier versions pinned for the given coordinator.
 pub(super) fn remove_plan_commits(repo: &Path, task_id: &str) -> Result<(), GitError> {
     validate_task_id(task_id)?;
     remove_plan_refs(task_id, |args| git_direct(repo, args, &[]))
@@ -104,10 +104,16 @@ mod tests {
         std::fs::create_dir_all(&scratch).unwrap();
         std::fs::write(path.join("only-in-plan.txt"), "frozen").unwrap();
         let commit = worktree.freeze_now("plan base", &scratch).unwrap();
-        worktree.pin_plan_commit("plan-owner", &commit).unwrap();
-        worktree
-            .pin_plan_commit("plan-owner-other", &commit)
+        // Pins as earlier versions wrote them for their automatic plans.
+        for owner in ["plan-owner", "plan-owner-other"] {
+            let reference = format!("refs/termorcharness/plans/{owner}/{commit}");
+            git(
+                &repo,
+                ["update-ref", reference.as_str(), commit.as_str()],
+                &[],
+            )
             .unwrap();
+        }
 
         git(&repo, ["gc", "--prune=now"], &[]).unwrap();
         assert_eq!(worktree.commit_of(&commit).unwrap(), commit);
