@@ -26,7 +26,7 @@ harness start. A refusal before the harness receives the call is recorded as `to
 tool ID, name and redacted reason. Before closing the turn, the harness sends one recovery note per refused cell in the
 same Claude session. The bridge always uses Claude Code's `auto` permission mode on the `host` backend and in benchmark
 containers. With `claude.sdk` off, the direct `claude -p` path uses Claude Code's `auto` permission mode.
-**Full access** (`full`): no cards and kernel outside the sandbox (`unconfined_command`, same launcher and same job on
+**Full access** (`full`): no cards (a `secret.call` keeps its card when the secrets broker is on) and kernel outside the sandbox (`unconfined_command`, same launcher and same job on
 Windows), with the user's PATH and HOME, without engine variables (`is_engine_variable`). A mode lifts a card, never a
 refusal: `.git` remains forbidden everywhere. Policy protected paths (`protected_paths`: `.env`, `.github`, `Cargo.lock`,
 `bun.lock`) are read-only in the kernel profile whether or not they exist (DEV-ESC-30, 07/11/2026):
@@ -95,7 +95,7 @@ backend there), Windows and Linux.
 Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in termorcharness mode,
 codex app-server and Claude Code run under their own profile (`Services::Engine` in `termorcharness-sandbox`, built by
 `EngineSandbox::profile`); the kernel ACP driver of the CLI and bench asks for `Services::EngineLoopback`, refused under
-Landlock. In broad terms the engine writes only its account folder and reads the worktrees, the task folder and its own
+Landlock. In broad terms the engine writes its account folders (with the Claude CLI account on macOS, also its CLI files) and reads the worktrees, the task folder and its own
 program; the exact rights and network limits differ per backend and are the code's: `seatbelt.rs`, `linux/rules.rs` and
 `linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): OpenCode in the app, whose native
 driver (`opencode_native/server.rs`) starts `opencode serve` without any wrapper, with the user's HOME and OpenCode login,
