@@ -294,49 +294,70 @@ MCP servers (`Services::None` and `Services::Network`), not for engines; the rul
 
 01/12/2026. Before, a task reopened after the harness restarted got a new kernel and the recap said every variable was
 gone. Now the task kernel's variables come back, best effort, with stdlib `pickle` only (no `dill`). Sole owner:
-`state.rs` in `termorcharness-kernel`
-(`KernelSupervisor::keep_state`, `save_state`, `discard_state`, the load in `ensure_started`); the kernel's half is
-`_snapshot` and `_restore` in `kernel/termorcharness_kernel.py`.
+`state.rs` in `termorcharness-kernel` (`KernelSupervisor::keep_state`, `save_state`, `discard_state`, the load in
+`ensure_started`); the kernel's half is `_snapshot` and `_restore` in `kernel/termorcharness_kernel.py`. Off on
+Windows (`keep_state` does nothing): no file opens there without following a link, so the exchange files in the
+kernel's folder could not be read safely. On Linux and macOS it is on, with no flag.
 
 - **When**: at the end of every turn in which a cell ran (`Harness::save_kernel_state`, an idle point), and when the task
   closes. Not after each cell. Journaled as `kernel.snapshot` (names saved, names skipped with a reason, bytes, duration,
-  or `error`: `failed`, `lost`).
+  or `error`: `failed`, `secrets`, `timed_out`, `lost`).
 - **What**: each top-level name on its own, except `_`-prefixed ones and `termorcharness`, `HostError`. A module bound
   to a name (`import pandas as pd`) is kept by its name and imported again. Skipped, with a closed reason: a function or
   class defined in a cell (`defined_in_cell`: pickle saves those by reference only), anything pickle refuses
   (`unpicklable`: open files, sockets, locks, generators, instances of a cell's classes), a value over what is left of
   the 64 MiB cap (`too_large`, `STATE_LIMIT`; the other values are still written). Values come back as copies: two names
   that shared one object get one each.
-- **Where**: the kernel writes `.termorcharness-snapshot` in its own scratch directory and answers with its sha256; the
-  harness reads it without following a link, checks the hash, and writes `<données>/kernel-state/<tâche>/snapshot`
-  (private: 0700 folder, 0600 file): one JSON header line then the payload, through `snapshot.part`, `fsync` and a
-  rename, so a crash leaves the old snapshot whole. That folder is outside every sandboxed process's writable roots. The
-  header binds the payload's hash to the task, the interpreter path, its `major.minor`, termorcharness's environment and
-  the mode (sandboxed, read-only).
+- **Memory**: the kernel pickles each value straight into the file, the cap checked at every write; a record cut by the
+  cap or by an error is truncated away. A value whose size is cheap to know (bytes, strings, `nbytes` of an array, a
+  pandas object's `memory_usage`) and over what is left is skipped before any pickling. No copy of the whole file is
+  held, on either side, until the harness reads it back to check it (64 MiB at most). What pickle itself keeps while
+  it writes (its memo of the objects already written) is not bounded beyond the cap.
+- **Where**: the kernel writes `.termorcharness-snapshot` in its own scratch directory: a first line, then records
+  (kind, name, length, blob), no pickle around them; it answers with the file's sha256. The harness opens it without
+  following a link nor waiting on a FIFO (`O_NOFOLLOW | O_NONBLOCK`), only if it is a regular file, checks the hash,
+  looks for the task's known secret values in it, then writes `<données>/kernel-state/<tâche>/snapshot` (private: 0700
+  folder, 0600 file): one JSON header line then the payload, through `snapshot.part`, `fsync` and a rename, so a crash
+  leaves the old snapshot whole. Nothing is written when the stored header already has that hash. That folder is
+  outside every sandboxed process's writable roots. The header binds the payload's hash to the task, the interpreter
+  path, its `major.minor`, termorcharness's environment and the mode (sandboxed, read-only).
+- **Time**: a snapshot may take as long as a cell (`exec_timeout`), then it is interrupted, then abandoned after the
+  interrupt's grace: the kernel is never killed for it, its variables stay, the old snapshot stays, and the next cell
+  waits for the snapshot to end in the kernel (`timed_out`). A kernel that dies during it takes its snapshot with it
+  (`lost`).
 - **Load**: only the first kernel of a task's supervisor, so at a reopening, and never a background command's or a
   sub-agent's kernel. The harness never unpickles. A header that does not match is refused (`other_task`,
   `python_changed`, `mode_changed`), a payload whose hash differs is refused (`damaged`) without being given to the
   kernel; the kernel checks the hash again on the bytes it loads (copied as `.termorcharness-restore`, read once, then
-  deleted), and its outer layer is unpickled with no global allowed. Each value loads on its own; a failure is
-  `load_failed`. A load that takes over 60 s or stops the kernel (memory cap) kills it; a clean kernel starts, not
+  deleted), and every record's frame before it loads any. Each value loads on its own; a failure is `load_failed`. A
+  load that takes longer than a cell or stops the kernel (memory cap) kills that new kernel; a clean one starts, not
   counted as a crash. Every refused snapshot is deleted, so the next opening does not meet it again.
 - **What the model reads**: one line, `variablesRestored` in the first cell's result (`NOTE:`), composed by the
   harness from names checked as identifiers: what came back, from which turn, and what did not with why; or why
   nothing came back. The reopened recap says the kernel is new except for what that line names. The transcript shows a
   notice from `kernel.started.state` (French).
-- **Dropped on purpose**: a task tainted by a secret (`taint.md`) writes no snapshot and removes the one it had
-  (`kernel.snapshot` with `withheld: secrets`; also at a reopening): a value kept on disk could come back after its
-  file changed, past the masking of known values. A change of mode across the sandbox, a restored checkpoint, a rebase
-  and a kernel that died (crash, cap) remove it too: the snapshot always mirrors the live kernel. Deleting the task
-  and a factory reset remove `kernel-state/`.
+- **Secrets**: a task tainted by a secret (`taint.md`) writes no snapshot and removes the one it had (`kernel.snapshot`
+  with `withheld: secrets`; also at a reopening). A secret read without naming its file (`load_dotenv()`) taints
+  nothing: the harness looks for the task's known secret values, in every form the masking knows
+  (`secret_values::find_bytes`), in the snapshot's bytes, and keeps none that holds one, removing the old one too
+  (`error: secrets`). A value kept on disk could come back after its file changed, past the masking of known values.
+- **Dropped on purpose**: a change of mode across the sandbox, a restored checkpoint, a rebase and a kernel that died
+  (crash, cap) remove the snapshot, as does an emptied namespace: the snapshot always mirrors the live kernel. Deleting
+  the task and a factory reset remove `kernel-state/`.
 - **Limits**: a process with the user's rights can rewrite header and payload together, and the loaded code then runs
   in the kernel's sandbox; a MAC key kept beside the file would not stop it. A library upgraded in the machine's
-  Python passes the identity check (only its values fail to load). The variables of a turn cut by a crash of the
-  harness are lost; the previous turn's come back. Up to 64 MiB per task closed and not deleted, with no global cap.
-  No opt-out flag: the defaults above are the guard.
-- Tests: `variables_come_back_after_a_reopening_and_the_others_are_named` and
-  `a_tampered_snapshot_is_refused_without_running_and_secrets_are_never_saved` (`resume/reopen.rs`, real kernel),
-  `the_kernel_loads_a_snapshot_only_when_its_hash_matches` (`termorcharness-kernel`), the deletion and reset tests.
+  Python passes the identity check (only its values fail to load). A secret held in a form the masking does not know
+  (an array of UCS-4 characters, compressed bytes) is not found. The variables of a turn cut by a crash of the
+  harness are lost; the previous turn's come back. Up to 64 MiB per task closed and not deleted, with no global cap
+  nor display of the space used.
+- Tests: in `resume/reopen.rs` with a real kernel, `variables_come_back_after_a_reopening_and_the_others_are_named`,
+  `a_tampered_snapshot_is_refused_without_running_and_secrets_are_never_saved`,
+  `a_snapshot_holding_a_known_secret_value_is_not_kept`, `a_slow_snapshot_is_abandoned_without_killing_the_kernel`,
+  `a_restore_that_hangs_gives_a_clean_kernel`, `variables_dropped_on_purpose_never_come_back`,
+  `a_snapshot_of_another_task_python_or_mode_is_refused`; `a_rebase_removes_the_saved_kernel_variables`
+  (`rebase/tests.rs`); in `termorcharness-kernel`, `the_kernel_loads_a_snapshot_only_when_its_hash_matches`,
+  `the_harness_keeps_only_checked_bytes_without_secrets_and_once`, `a_fifo_in_place_of_the_kernel_s_file_is_refused_at_once`,
+  `only_the_task_kernel_keeps_its_variables`; the deletion and reset tests.
 
 ### Gaps and not yet done
 
@@ -348,8 +369,7 @@ gone. Now the task kernel's variables come back, best effort, with stdlib `pickl
   interrupted, and the next command (`python-env prepare`, host open) starts from scratch.
 - Windows: no ACL (only read-only file attributes), and moving aside an environment whose files are held by a kernel can
   fail (failure journaled, tasks remain on machine Python until the next attempt).
-- Variables kept across a restart (above): not run on Windows (no `O_NOFOLLOW` there: the exchange files rely on the
-  AppContainer not making links) nor on macOS; measured on Linux (Landlock) only.
+- Variables kept across a restart (above): off on Windows; not run on macOS; measured on Linux (Landlock) only.
 - Not verified on Windows (venv through the `Scripts\python.exe` launcher in AppContainer, task venv, read-only attribute)
   or Linux (Landlock, `python3-venv`, `lib64`): `termorcharness-kernel` passes clippy for `x86_64-pc-windows-msvc`, the workspace
   passes clippy under Linux (Docker), no tests ran there.
