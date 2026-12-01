@@ -86,6 +86,10 @@ mod systems;
 pub mod trust;
 pub mod workers;
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
 /// Overrides the data directory (tests, a second profile).
 pub const DATA_ENV: &str = "TERMORCHARNESS_DATA";
 /// A card left unanswered this long is refused.

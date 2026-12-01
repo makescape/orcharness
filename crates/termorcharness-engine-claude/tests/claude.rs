@@ -1,6 +1,9 @@
 //! Claude engine and sign-in check against a fake Claude Code CLI
 //! (`tests/fake_claude.py`): no network, no subscription used.
 #![cfg(unix)]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -871,16 +874,8 @@ fn through_the_bridge(fake: &mut Fake) -> bool {
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    std::fs::write(
-        &cli,
-        format!("#!/bin/sh\nexec '{}' '{}' \"$@\"\n", program[0], program[1]),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let script = format!("#!/bin/sh\nexec '{}' '{}' \"$@\"\n", program[0], program[1]);
+    executable_fixture::write(&cli, script, 0o755);
     fake.config.program = vec![cli.into_os_string()];
     fake.config.sdk_bridge = Some(bridge);
     true

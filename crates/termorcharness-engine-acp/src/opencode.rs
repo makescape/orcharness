@@ -646,14 +646,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_machines_latest_opencode_runs_unless_the_manifest_refuses_it() {
-        use std::os::unix::fs::PermissionsExt;
         use termorcharness_core::compat::Status;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let fake = |name: &str, version: &str| {
             let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\necho 'opencode v{version}'\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::executable_fixture::write(
+                &path,
+                format!("#!/bin/sh\necho 'opencode v{version}'\n"),
+                0o755,
+            );
             path
         };
         let latest = fake("opencode", "2.2.9");

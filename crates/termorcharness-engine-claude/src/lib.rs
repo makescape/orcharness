@@ -24,6 +24,10 @@ pub mod engine;
 pub mod sdk;
 pub mod stream;
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
 pub use termorcharness_sandbox::EngineSandbox;
 
 use serde_json::json;
@@ -1068,10 +1072,8 @@ mod tests {
 
     #[cfg(unix)]
     fn executable(path: &Path, text: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::executable_fixture::write(path, text, 0o755);
         path.to_path_buf()
     }
 

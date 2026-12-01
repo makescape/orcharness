@@ -5,10 +5,11 @@
 //! OpenCode the contract validates (`TERMORCHARNESS_OPENCODE`, skipped unless it is that
 //! version, failed then under `TERMORCHARNESS_CONTRACT_REQUIRED=1`).
 #![cfg(unix)]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -241,7 +242,7 @@ fn scripted(dir: &Path, extra: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
     write_file(&data, Flag::EngineSandbox, Some(false)).unwrap();
     let log = dir.join("agent.log");
     let program = dir.join("opencode");
-    std::fs::write(
+    executable_fixture::write(
         &program,
         format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'opencode v2.2.6'; exit 0; }}\n\
@@ -252,9 +253,8 @@ fn scripted(dir: &Path, extra: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
                 "/../../crates/termorcharness-engine-acp/tests/fake_acp.py"
             ),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     Some((data, program, log))
 }
 
