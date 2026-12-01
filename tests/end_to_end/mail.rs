@@ -1,14 +1,14 @@
 //! Mail through real turns and worktrees, with a host that retains worker inboxes.
 use crate::support::{python, repo, tempdir};
 use crate::workers::{answer, tool};
-use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use codeharness::flags::Flags;
-use codeharness::harness::{WorkerSource, WorkerStart, WorkerState};
-use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
-use codeharness::{Harness, HarnessConfig, NullSink, Task};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+use termorcharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use termorcharness::flags::Flags;
+use termorcharness::harness::{WorkerSource, WorkerStart, WorkerState};
+use termorcharness::permissions::{Decision, PermissionMode, StaticApprover};
+use termorcharness::{Harness, HarnessConfig, NullSink, Task};
 
 #[path = "mail/questions.rs"]
 mod questions;
@@ -181,7 +181,7 @@ fn mail_delivery_taints_the_worker_before_its_engine_starts_and_masks_both_copie
         return;
     };
     let secret =
-        codeharness_core::engine_env::SecretValue::new("private-mail-value-987654321".into());
+        termorcharness_core::engine_env::SecretValue::new("private-mail-value-987654321".into());
     harness
         .add_known_secrets(&mut task, "PROVIDER_KEY", [&secret])
         .unwrap();
@@ -367,7 +367,7 @@ fn mail_completion_report_masking_taints_the_coordinator_after_worker_closure() 
         return;
     };
     let secret =
-        codeharness_core::engine_env::SecretValue::new("private-report-value-123456".into());
+        termorcharness_core::engine_env::SecretValue::new("private-report-value-123456".into());
     {
         let mut tasks = inbox.tasks.lock().unwrap();
         let worker = tasks.get_mut("mail-c-w1").unwrap();
@@ -394,12 +394,12 @@ fn mail_completion_report_masking_taints_the_coordinator_after_worker_closure() 
             && !capture.prompt.contains("private-report-value-123456")
     );
     assert!(task.taint().iter().any(
-        |s| matches!(s, codeharness_core::taint::TaintSource::Worker { task } if task == "mail-c-w1")
+        |s| matches!(s, termorcharness_core::taint::TaintSource::Worker { task } if task == "mail-c-w1")
     ));
     assert!(task
         .taint()
         .iter()
-        .any(|s| matches!(s, codeharness_core::taint::TaintSource::Masked { .. })));
+        .any(|s| matches!(s, termorcharness_core::taint::TaintSource::Masked { .. })));
     let restart = harness.engine_restart_recap("mail-c").unwrap();
     assert!(restart.contains("Workers that finished") && restart.contains("mail-c-w1"));
     harness.close_task(task).unwrap();
@@ -410,7 +410,7 @@ fn mail_completion_report_masking_taints_the_coordinator_after_worker_closure() 
 
 #[test]
 fn human_remarks_are_delivered_with_the_coordinators_review_and_rounds_are_bounded() {
-    use codeharness::harness::review_loop::Anchor;
+    use termorcharness::harness::review_loop::Anchor;
     let Some((_dir, harness, host, mut coordinator)) =
         setup_with_flags("orchestration.mail,orchestration.wake,review.loop")
     else {
@@ -480,4 +480,94 @@ fn human_remarks_are_delivered_with_the_coordinators_review_and_rounds_are_bound
         }
     }
     host.close(&worker);
+}
+
+/// Accepts its prompt with its first frame (as Claude Code's first text), then stays silent
+/// and watches the turn's stop as the real engines do; its own lifetime ends a stop that is
+/// not seen.
+struct AcceptsThenSilent {
+    accepted: bool,
+    until: Option<std::time::Instant>,
+    stop: termorcharness::engine::StopProbe,
+}
+
+impl Engine for AcceptsThenSilent {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+    fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
+        self.until = Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
+        Ok(())
+    }
+    fn prompt_accepted(&self) -> bool {
+        self.accepted
+    }
+    fn watch_stop(&mut self, stop: termorcharness::engine::StopProbe) {
+        self.stop = stop;
+    }
+    fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if !std::mem::replace(&mut self.accepted, true) {
+            return Ok(EngineStep::Delta {
+                kind: termorcharness::engine::DeltaKind::Text,
+                text: "Je commence.".into(),
+            });
+        }
+        while self
+            .until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            self.stop.check()?;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Ok(EngineStep::Done)
+    }
+}
+
+/// Finding 6 of the first reviews, as the second review asked it tested: mail a provider
+/// accepted while the engine waited, the turn then stopped, is journaled as accepted and
+/// delivered, and the next turn does not carry it again.
+#[test]
+fn mail_accepted_before_a_stop_is_delivered_once_and_not_replayed() {
+    let Some((_dir, harness, inbox, mut task)) = setup() else {
+        return;
+    };
+    let worker = "mail-c-w1";
+    assert_eq!(inbox.turn(worker, "First", false), "First");
+    send(&harness, &mut task, "Keep the API compatible.");
+    let mut stopped = inbox.tasks.lock().unwrap().remove(worker).unwrap();
+    let control = stopped.turn_control();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        control.stop("la session a été fermée");
+    });
+    let mut engine = AcceptsThenSilent {
+        accepted: false,
+        until: None,
+        stop: Default::default(),
+    };
+    let ran = harness.run_turn(&mut stopped, "Second", &mut engine);
+    assert!(
+        matches!(ran, Err(termorcharness::HarnessError::Stopped(_))),
+        "{ran:?}"
+    );
+    let events = harness.journal().task_events(worker).unwrap();
+    let started = events.iter().rfind(|e| e.kind == "turn.started").unwrap();
+    assert!(started.payload["mail"].is_array(), "{:?}", started.payload);
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "turn.prompt_accepted" && e.turn == started.turn));
+    let done = events
+        .iter()
+        .find(|e| e.kind == "mail.done")
+        .expect("the accepted mail is marked delivered");
+    assert_eq!(done.payload["ids"], started.payload["mail"]);
+    harness.close_task(stopped).unwrap();
+
+    // Reopened, as after a close: the next turn does not carry the message again.
+    let reopened = harness.reopen_task(worker).unwrap().task;
+    inbox.tasks.lock().unwrap().insert(worker.into(), reopened);
+    let prompt = inbox.turn(worker, "Third", false);
+    assert_eq!(prompt, "Third");
+    inbox.close(worker);
+    harness.close_task(task).unwrap();
 }

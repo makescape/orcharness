@@ -1,0 +1,32 @@
+{
+  "format": "termorcharness-ladder-matrix/1",
+  "comment": "Models and efforts the ladder compares. Adding a model released tomorrow is one line here; it must also be priced in crates/termorcharness-core/src/harness/budget/prices.rs, or the preflight refuses it. Efforts are listed from lowest to highest: a higher effort inherits the tiers the effort below it saturated.",
+  "providers": {
+    "claude": {
+      "native": "claude@natif",
+      "harness": "claude@termorcharness",
+      "nativeFlags": ["claude.sdk=off", "runtime.context=off", "runtime.verify=off"],
+      "harnessFlags": ["claude.sdk=on", "runtime.context=off", "runtime.verify=off"],
+      "modelOption": "--claude-model",
+      "effortOption": "--claude-effort",
+      "effortField": "claudeEffort",
+      "models": [
+        { "id": "claude-sonnet-5-5", "efforts": ["medium", "high", "xhigh"] },
+        { "id": "claude-opus-5-5", "efforts": ["medium", "high", "xhigh"] }
+      ]
+    },
+    "codex": {
+      "native": "codex@natif",
+      "harness": "codex@termorcharness",
+      "nativeFlags": ["runtime.context=off", "runtime.verify=off"],
+      "harnessFlags": ["runtime.context=off", "runtime.verify=off"],
+      "modelOption": "--model",
+      "effortOption": "--effort",
+      "effortField": "codexEffort",
+      "models": [
+        { "id": "gpt-6.2-sol", "efforts": ["medium", "high", "xhigh"] },
+        { "id": "gpt-6.2-astra", "efforts": ["medium", "high", "xhigh"] }
+      ]
+    }
+  }
+}

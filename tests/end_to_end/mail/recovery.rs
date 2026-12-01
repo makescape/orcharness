@@ -29,8 +29,9 @@ impl Engine for FinishTaintedThenRead {
         {
             let mut tasks = self.inbox.tasks.lock().unwrap();
             let worker = tasks.get_mut("mail-c-w1").unwrap();
-            let secret =
-                codeharness_core::engine_env::SecretValue::new("worker-secret-value-123456".into());
+            let secret = termorcharness_core::engine_env::SecretValue::new(
+                "worker-secret-value-123456".into(),
+            );
             harness
                 .add_known_secrets(worker, "WORKER_SECRET", [&secret])
                 .unwrap();
@@ -116,12 +117,12 @@ fn mail_wait_and_result_taint_survives_crash_before_output_and_before_acknowledg
             )
             .unwrap();
             let reopened = harness.reopen_task("mail-c").unwrap();
-            assert!(reopened.task.taint().iter().any(|s| matches!(s, codeharness_core::taint::TaintSource::Worker { task } if task == "mail-c-w1")));
+            assert!(reopened.task.taint().iter().any(|s| matches!(s, termorcharness_core::taint::TaintSource::Worker { task } if task == "mail-c-w1")));
             assert!(reopened
                 .task
                 .taint()
                 .iter()
-                .any(|s| matches!(s, codeharness_core::taint::TaintSource::Masked { .. })));
+                .any(|s| matches!(s, termorcharness_core::taint::TaintSource::Masked { .. })));
             let events = harness.journal().task_events("mail-c").unwrap();
             assert_eq!(
                 events
@@ -204,7 +205,7 @@ fn mail_compaction_retains_the_earliest_kept_turns_mail_from_the_complete_journa
         harness
             .configure_runtime(
                 worker,
-                codeharness::harness::RuntimeOptions {
+                termorcharness::harness::RuntimeOptions {
                     context: true,
                     ..Default::default()
                 },

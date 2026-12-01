@@ -2,21 +2,21 @@
 
 Code in a cell calls an HTTPS service under an identity the user declared on this machine. The harness adds the
 identity's credential to the request; the model and the kernel never see it. Owner:
-`crates/codeharness-core/src/harness/secret_broker/` (`identities.rs` file format, `request.rs` pure checks, `send.rs`
+`crates/termorcharness-core/src/harness/secret_broker/` (`identities.rs` file format, `request.rs` pure checks, `send.rs`
 network edge, `tests.rs`).
 
 ## Contract
 
 - Kernel: only while the flag is on for the task (the kernel's `init` frame lists the helper, `helpers: ["service"]`;
-  off, the field is absent and `codeharness` has no `service` attribute, as before; a sub-agent's kernel never has it),
-  `codeharness.service(identity, url, method="GET", headers=None, body=None, json=None)` returns a
+  off, the field is absent and `termorcharness` has no `service` attribute, as before; a sub-agent's kernel never has it),
+  `termorcharness.service(identity, url, method="GET", headers=None, body=None, json=None)` returns a
   `ServiceResponse` (`.status`, `.ok`, `.headers` with lower-case names, `.text`, `.json()`); a refusal raises
   `HostError` with its reason. The host call is `secret.call` with `identity`, `url`, `http_method`, `headers`, `body`
   (`method` is taken by the kernel protocol itself).
-- Same path as `codeharness.mcp`: `host.call` journaled, checks, permission, execution, `host.result`. No new RPC method,
+- Same path as `termorcharness.mcp`: `host.call` journaled, checks, permission, execution, `host.result`. No new RPC method,
   card kind or TypeScript contract change: the card is an ordinary `host_call` card named `secret.call`, summary
   "Appeler GET https://… sous l'identité gh", input = the call's parameters (never the credential).
-- Flag off: `secret.call` (reachable only through `codeharness.call`) is refused exactly as an unknown host method:
+- Flag off: `secret.call` (reachable only through `termorcharness.call`) is refused exactly as an unknown host method:
   `unknown host method: secret.call`, `permission.decided` by policy, no taint label, no `secret.call` event.
 - Checked before any card (a refusal asks nobody): flag on, identities file readable and valid, identity declared,
   `https://` URL, host and port declared for the identity, headers valid, body within bounds, a value stored.
@@ -43,13 +43,13 @@ malformed: every call is refused with the reason, no identity of it is used. Unk
   IPv6; a sub-domain is another host.
 - `header`: `Name: text{secret}text`, `{secret}` exactly once; never a header the client writes (`Host`,
   `Content-Length`, `Transfer-Encoding`, `Connection`, `User-Agent`, `Proxy-Authorization`…).
-- The value: the machine's vault, the one that holds the instances' API keys (`codeharness-host` `providers::vault`:
+- The value: the machine's vault, the one that holds the instances' API keys (`termorcharness-host` `providers::vault`:
   macOS login keychain, else a 0600 file in `<data>/secrets/`), under the reference `secret-identity-<name>`. The host
-  hands it to the harness as `HarnessConfig::secret_store` (`codeharness_host::secret_identities::VaultStore`); a harness
+  hands it to the harness as `HarnessConfig::secret_store` (`termorcharness_host::secret_identities::VaultStore`); a harness
   without a store refuses every call (the CLI's own `run` has none).
 - The three CLI commands below are refused while the flag is off (13/11/2026): exit 1 naming `secrets.broker`,
   before the identities file or the vault is read and before any value is asked.
-- Stored with the CLI (`codeharness secret set <name> [--data <dir>]`): read from standard input (one trailing line
+- Stored with the CLI (`termorcharness secret set <name> [--data <dir>]`): read from standard input (one trailing line
   break dropped) or typed without echo at a terminal (termios; Windows: pipe it), never from argv; refused for an
   identity the file does not declare, for a value under 8 characters (the masking could not see it), with surrounding
   spaces or a control character. `secret remove <name>` takes it out (an undeclared name too, to clean up);
@@ -57,7 +57,7 @@ malformed: every call is refused with the reason, no identity of it is used. Unk
 
 ## Hard rules
 
-- HTTPS only, rustls with the platform verifier (`codeharness_mcp::Tls`, the same as MCP); no way to disable it.
+- HTTPS only, rustls with the platform verifier (`termorcharness_mcp::Tls`, the same as MCP); no way to disable it.
   `http://` is refused, never upgraded. Credentials inside the URL are refused.
 - No redirect is followed: a 3xx answer (other than 304) is a refusal naming the status, never the location.
 - The credential header cannot be set by the call (any case): refused, not dropped. `Accept-Encoding` is fixed to
@@ -84,7 +84,9 @@ the declared hosts, the header it may not set, the redirect it should replace by
 be called, its secret is never visible, only its hosts, a human approves each call) and names the helper in
 `run_code`'s description; sub-agents get neither (`Flags::without`). Off, instructions, `run_code`'s description and
 tools are byte for byte those of 319c157 for every combination of grep, MCP, delegate and workers
-(`secret_broker/capabilities_off.json`, dumped from the pinned code). Wording rule: never put "codeharness" and "sandbox" in
+(`secret_broker/capabilities_off.json`, dumped from the pinned code), but for the base instructions' later changes,
+made the same way in the snapshot: the MCP helpers' wording, and on 28/11/2026 one sentence on grouping steps and
+keeping what was read in variables. Wording rule: never put "termorcharness" and "sandbox" in
 one model-facing sentence; say "an isolated kernel".
 
 ## Journal

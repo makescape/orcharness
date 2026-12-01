@@ -1,0 +1,754 @@
+//! How termorcharness runs `codex app-server`: mode, disabled features, command, login, connection.
+
+use crate::auth;
+use crate::catalog::{MODEL_CATALOG_FILE, SEND_MESSAGE_TO_USER_ASYNC};
+use crate::client::{AppServer, ClientError};
+use crate::release::{
+    choose_program, default_program, prefer_installed, version_from_user_agent, CODEX_VERSION,
+};
+use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use termorcharness_core::compat::Manifest;
+use termorcharness_core::engine::WebSearchSandbox;
+use termorcharness_core::engine_program::ProgramChoice;
+use termorcharness_core::harness::AgentDeadline;
+use termorcharness_sandbox::EngineSandbox;
+
+/// Codex features that would give the model tools outside the harness.
+/// An unknown name makes app-server refuse to start, which is the safe failure.
+pub const DISABLED_FEATURES: &[&str] = &[
+    "shell_tool",
+    "unified_exec",
+    "shell_snapshot",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "browser_use",
+    "browser_use_external",
+    "in_app_browser",
+    "computer_use",
+    "image_generation",
+    "multi_agent",
+    "hooks",
+    "tool_suggest",
+    "view_image",
+    "sleep_tool",
+    "skill_search",
+    "skill_mcp_dependency_install",
+    "goals",
+    SEND_MESSAGE_TO_USER_ASYNC,
+];
+// `code_mode_host` stays on: Codex 0.164 models call every tool, `run_code`
+// included, from code run in `codex-code-mode-host`; without it the dynamic
+// tool is unreachable ("Code Mode will fail closed").
+
+/// Which harness runs the model's actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// termorcharness: Codex tools off, one dynamic tool `run_code` run in termorcharness's kernel.
+    Termorcharness,
+    /// Codex as shipped: its own shell and patch tools, its own sandbox
+    /// (`workspace-write`), no approvals. The baseline of the benchmark.
+    Native,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Termorcharness => "termorcharness",
+            Mode::Native => "codex",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CodexConfig {
+    /// Program and leading args; `["codex"]` normally, a fake server in tests.
+    pub program: Vec<OsString>,
+    pub codex_home: PathBuf,
+    /// `keyring` (default), `file`, `auto` or `ephemeral`; `None` keeps Codex's setting.
+    pub credentials_store: Option<String>,
+    /// `Termorcharness` also applies DISABLED_FEATURES. Web search is off in both modes.
+    pub mode: Mode,
+    /// Ask for raw Responses items and journal every unhandled notification
+    /// (`engine.codex.trace`): shows the code the model runs in Code Mode.
+    pub trace: bool,
+    /// Operator note appended to the harness instructions (use-case specific).
+    pub extra_instructions: Option<String>,
+    /// The project rules termorcharness read for the task (`Task::rules`), termorcharness mode only.
+    pub rules: Option<String>,
+    /// Kernel helpers announced to the model (termorcharness mode), from the flags.
+    pub capabilities: termorcharness_core::engine::Capabilities,
+    pub model: Option<String>,
+    /// `model_reasoning_effort` (low … max); `None` keeps the model's default.
+    pub reasoning_effort: Option<String>,
+    pub request_timeout: Duration,
+    /// Flag `engine.sandbox`: app-server itself runs under Seatbelt (termorcharness mode
+    /// only; native Codex starts its own sandbox, which cannot be nested).
+    pub sandbox: Option<EngineSandbox>,
+    /// Home of the Codex CLI, whose login serves when `codex_home` has none.
+    pub cli_home: Option<PathBuf>,
+    /// The versions termorcharness mode accepts from `initialize`: [`CODEX_VERSION`] alone in
+    /// [`Self::isolated`]. The app (termorcharness-host, DEV-ESC-82), the CLI and the bench
+    /// ([`Self::on_machine`]) set the version of the program they chose, the
+    /// machine's latest when termorcharness runs it: a program replaced before its start is refused.
+    pub accepted_versions: Vec<String>,
+    /// The API key of an instance billed to the API ([`API_KEY_ENV`] only), set last,
+    /// after every inherited `OPENAI*`/`CODEX_*` is removed and
+    /// [`termorcharness_core::engine_env::withhold`]: the host resolves it from its vault. Never
+    /// beside the CLI's login. `Debug` shows its name only.
+    pub secret_env: termorcharness_core::engine_env::SecretEnv,
+    /// A provider other than OpenAI's API, set by termorcharness in `config.toml` of
+    /// `codex_home` (an instance's own home), its key in [`OPENROUTER_KEY_ENV`].
+    pub gateway: Option<Gateway>,
+}
+
+/// The only variable [`CodexConfig::secret_env`] may set: never a token, never a base URL.
+pub const API_KEY_ENV: &str = "OPENAI_API_KEY";
+
+/// A model provider Codex reaches instead of OpenAI, as its documentation sets Codex
+/// up for it. Never an address a user or a file gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gateway {
+    /// <https://openrouter.ai/docs/cookbook/coding-agents/codex-cli.md>
+    OpenRouter,
+}
+
+/// The variable Codex reads OpenRouter's key from (`env_key`): never in `config.toml`.
+pub const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
+/// OpenRouter's OpenAI-compatible address.
+pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+impl Gateway {
+    /// `config.toml` of the instance's home: the provider and where its key is read,
+    /// never the key. `env_key` rather than an `auth` command, which would run a shell.
+    pub fn config_toml(self) -> String {
+        match self {
+            Self::OpenRouter => format!(
+                "# Written by termorcharness at each start of Codex for this instance.\n\
+                 model_provider = \"openrouter\"\n\
+                 \n\
+                 [model_providers.openrouter]\n\
+                 name = \"openrouter\"\n\
+                 base_url = \"{OPENROUTER_BASE_URL}\"\n\
+                 env_key = \"{OPENROUTER_KEY_ENV}\"\n\
+                 wire_api = \"responses\"\n"
+            ),
+        }
+    }
+
+    fn key_env(self) -> &'static str {
+        match self {
+            Self::OpenRouter => OPENROUTER_KEY_ENV,
+        }
+    }
+}
+
+/// Kept from termorcharness's environment although it starts with `CODEX_`: which certificate
+/// authorities to trust (a company proxy), no identity and no home.
+const KEPT_CODEX_VARS: &[&str] = &["CODEX_CA_CERTIFICATE"];
+
+/// Removes from `command` what termorcharness's own environment would hand Codex as an
+/// identity or a home: `OPENAI*` (key, base URL, organization) and `CODEX_*` (its home,
+/// `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, URL overrides…). An instance's identity is
+/// its home or its declared secret, never one inherited by the app.
+pub(crate) fn withhold_inherited_identity(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let Some(key) = key.to_str() else { continue };
+        let codex = key.starts_with("CODEX_") && !KEPT_CODEX_VARS.contains(&key);
+        if key.starts_with("OPENAI") || key.starts_with("OPENROUTER") || codex {
+            command.env_remove(key);
+        }
+    }
+}
+
+impl CodexConfig {
+    /// [`Self::isolated`] on the Codex [`choose_program`] chooses with `manifest` (the one
+    /// the app would use, read offline), at its version only: the CLI and the bench, which
+    /// then journal the choice (`engine.codex.program`).
+    pub fn on_machine(data_dir: &std::path::Path, manifest: &Manifest) -> (Self, ProgramChoice) {
+        let choice = choose_program(data_dir, manifest);
+        let mut config = Self::isolated(data_dir);
+        config.program = vec![choice.program.clone().into_os_string()];
+        config.accepted_versions = choice.accepted.clone();
+        (config, choice)
+    }
+
+    /// The pinned Codex ([`default_program`], or `TERMORCHARNESS_CODEX`), accepted at
+    /// [`CODEX_VERSION`] alone: what the contract tests validate by default, and the base
+    /// whose program termorcharness-host and [`Self::on_machine`] replace with their choice.
+    pub fn isolated(data_dir: &std::path::Path) -> Self {
+        let program = std::env::var_os("TERMORCHARNESS_CODEX")
+            .unwrap_or_else(|| prefer_installed(default_program(), data_dir));
+        Self {
+            program: vec![program],
+            codex_home: data_dir.join("codex-home"),
+            // An AppContainer does not reach the Credential Manager: on Windows
+            // the login stays in the account directory, private to the user.
+            credentials_store: Some(if cfg!(windows) { "file" } else { "keyring" }.into()),
+            mode: Mode::Termorcharness,
+            trace: false,
+            extra_instructions: None,
+            rules: None,
+            capabilities: Default::default(),
+            model: None,
+            reasoning_effort: None,
+            request_timeout: Duration::from_secs(30),
+            sandbox: None,
+            cli_home: None,
+            accepted_versions: vec![CODEX_VERSION.to_owned()],
+            secret_env: Default::default(),
+            gateway: None,
+        }
+    }
+
+    /// Whether termorcharness mode drives this version of Codex ([`Self::accepted_versions`]).
+    pub fn accepts(&self, version: Option<&str>) -> bool {
+        version.is_some_and(|version| self.accepted_versions.iter().any(|v| v == version))
+    }
+
+    /// Falls back on the login of the Codex CLI: one sign-in for both, which
+    /// survives the loss of the data directory.
+    pub fn with_cli_login(mut self) -> Self {
+        self.cli_home = auth::cli_home();
+        self
+    }
+
+    /// `codex --version`; `ClientError::Spawn` when Codex is not there.
+    pub fn installed_version(&self) -> Result<Option<String>, ClientError> {
+        let (program, leading) = self
+            .program
+            .split_first()
+            .ok_or_else(|| ClientError::Setup(std::io::Error::other("programme codex vide")))?;
+        let mut command = Command::new(program);
+        command.args(leading).arg("--version");
+        let output = run_bounded(command, self.request_timeout).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ClientError::Spawn(e)
+            } else {
+                ClientError::Setup(e)
+            }
+        })?;
+        Ok(String::from_utf8_lossy(&output)
+            .split_whitespace()
+            .last()
+            .map(str::to_owned))
+    }
+
+    /// The CLI's login, renewed by the CLI first if it is about to expire.
+    fn cli_login(&self) -> Option<auth::CliLogin> {
+        let login = auth::read_cli_login(self.cli_home.as_deref()?)?;
+        if login.expires_within(Duration::from_secs(5 * 60)) {
+            return self.renew_cli_login().ok();
+        }
+        Some(login)
+    }
+
+    /// Asks Codex, outside the sandbox and in the CLI's own home, to refresh
+    /// its login: a single-use refresh token must have a single user.
+    pub fn renew_cli_login(&self) -> Result<auth::CliLogin, ClientError> {
+        let setup = |text: &str| ClientError::Setup(std::io::Error::other(text.to_owned()));
+        let home = self
+            .cli_home
+            .as_deref()
+            .ok_or_else(|| setup("pas de login CLI à renouveler"))?;
+        let (program, leading) = self
+            .program
+            .split_first()
+            .ok_or_else(|| setup("programme codex vide"))?;
+        let mut command = Command::new(program);
+        command
+            .args(leading)
+            .args(["app-server", "-c", "check_for_update_on_startup=false"]);
+        withhold_inherited_identity(&mut command);
+        command.env("CODEX_HOME", home);
+        termorcharness_core::engine_env::withhold(&mut command);
+        let mut server = AppServer::spawn(command)?;
+        self.initialize(&mut server)?;
+        server.request(
+            "account/read",
+            json!({ "refreshToken": true }),
+            self.request_timeout,
+        )?;
+        auth::read_cli_login(home).ok_or_else(|| setup("login du CLI Codex illisible"))
+    }
+
+    /// `codex <subcommand…>` with this CODEX_HOME (0700), without configuration flags.
+    pub(crate) fn base_command(&self, subcommand: &[&str]) -> std::io::Result<Command> {
+        self.base_command_excluding(subcommand, None)
+    }
+
+    fn base_command_excluding(
+        &self,
+        subcommand: &[&str],
+        excluded: Option<&Path>,
+    ) -> std::io::Result<Command> {
+        std::fs::create_dir_all(&self.codex_home)?;
+        termorcharness_platform::restrict_dir(&self.codex_home)?;
+        let (program, leading) = self
+            .program
+            .split_first()
+            .ok_or_else(|| std::io::Error::other("programme codex vide"))?;
+        let mut args: Vec<OsString> = leading.to_vec();
+        args.extend(subcommand.iter().map(OsString::from));
+        let mut command = match (&self.sandbox, self.mode) {
+            (Some(sandbox), Mode::Termorcharness) => {
+                let binary = termorcharness_sandbox::resolve_program(program).ok_or_else(|| {
+                    std::io::Error::other(format!("codex introuvable : {program:?}"))
+                })?;
+                // `releases/<version>/bin/codex`: the release holds codex-code-mode-host too.
+                // npm's `bin/codex.js` is a script: the profile adds its interpreter and
+                // the `node_modules` tree that holds its native binary. So is pnpm's shim
+                // (`$PNPM_HOME/bin/codex`), whose folder is no release: the profile adds
+                // what it runs, never the folders above it.
+                let packaged = termorcharness_sandbox::is_script(&binary)
+                    || binary
+                        .ancestors()
+                        .any(|a| a.file_name().is_some_and(|n| n == "node_modules"));
+                let install = if packaged {
+                    binary.clone()
+                } else {
+                    binary
+                        .parent()
+                        .and_then(Path::parent)
+                        .unwrap_or(&binary)
+                        .to_path_buf()
+                };
+                let tmp = self.codex_home.join("tmp");
+                std::fs::create_dir_all(&tmp)?;
+                let mut profile = sandbox.profile(&install, std::slice::from_ref(&self.codex_home));
+                profile.denied.extend(excluded.map(Path::to_path_buf));
+                let mut command = termorcharness_sandbox::command(&binary, &args, &profile)
+                    .map_err(std::io::Error::other)?;
+                // The inherited directory (a repo, a home) is not readable here.
+                termorcharness_sandbox::set_home(&mut command, &self.codex_home, &tmp);
+                command.env("TMPDIR", tmp).current_dir(&self.codex_home);
+                command
+            }
+            _ => {
+                let mut command = Command::new(program);
+                command.args(&args);
+                command
+            }
+        };
+        withhold_inherited_identity(&mut command);
+        command.env("CODEX_HOME", &self.codex_home);
+        // npm's `codex` is a Node script: nothing of termorcharness's environment loads code into it.
+        termorcharness_core::engine_env::withhold(&mut command);
+        if self.mode == Mode::Termorcharness {
+            // npm's `codex` needs `node` from the login shell's PATH, which an app
+            // started from the desktop does not inherit (as for Claude Code).
+            command.env("PATH", termorcharness_platform::shell_path::login_path());
+        }
+        // Last: nothing above removes or replaces it.
+        if let Some(gateway) = self.gateway {
+            // Its key, and only its key, in the instance's own home.
+            if self.cli_home.is_some() || self.secret_env.names() != [gateway.key_env()] {
+                return Err(std::io::Error::other(
+                    "un fournisseur de Codex autre qu’OpenAI demande sa clé, et rien d’autre",
+                ));
+            }
+            std::fs::create_dir_all(&self.codex_home)?;
+            write_private(
+                &self.codex_home.join("config.toml"),
+                gateway.config_toml().as_bytes(),
+            )?;
+            self.secret_env
+                .apply(&mut command, &[gateway.key_env()])
+                .map_err(std::io::Error::other)?;
+        } else if !self.secret_env.is_empty() {
+            if self.cli_home.is_some() {
+                return Err(std::io::Error::other(
+                    "une clé d’API ne va pas avec le login du CLI de Codex",
+                ));
+            }
+            self.secret_env
+                .apply(&mut command, &[API_KEY_ENV])
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(command)
+    }
+
+    pub fn command(&self) -> std::io::Result<Command> {
+        self.app_server_command(None)
+    }
+
+    fn app_server_command(&self, search: Option<&WebSearchSandbox>) -> std::io::Result<Command> {
+        let excluded = search.map(|scope| scope.worktree.as_path());
+        let mut command = self.base_command_excluding(&["app-server"], excluded)?;
+        let search_catalog = search.map(|scope| scope.cwd.join(MODEL_CATALOG_FILE));
+        command.args(self.app_server_overrides(search_catalog.as_deref())?);
+        if let Some(search) = search {
+            command.current_dir(&search.cwd);
+        }
+        Ok(command)
+    }
+
+    /// Configuration flags of app-server, shared with `codex debug prompt-input`
+    /// in the contract test. Termorcharness mode writes the model catalog first.
+    pub fn overrides(&self) -> std::io::Result<Vec<OsString>> {
+        self.app_server_overrides(None)
+    }
+
+    fn app_server_overrides(
+        &self,
+        search_catalog: Option<&Path>,
+    ) -> std::io::Result<Vec<OsString>> {
+        let mut args: Vec<OsString> = Vec::new();
+        let mut config = |value: String| args.extend(["-c".into(), value.into()]);
+        if let Some(store) = &self.credentials_store {
+            config(format!("cli_auth_credentials_store=\"{store}\""));
+        }
+        if search_catalog.is_some() {
+            config("web_search=\"live\"".into());
+            config("sandbox_mode=\"read-only\"".into());
+            config("approval_policy=\"never\"".into());
+            config("agents.enabled=false".into());
+        } else {
+            config("web_search=\"disabled\"".into());
+        }
+        if let Some(effort) = &self.reasoning_effort {
+            config(format!("model_reasoning_effort=\"{effort}\""));
+        }
+        // No update behind termorcharness's back; the engine's version check enforces the pin.
+        config("check_for_update_on_startup=false".into());
+        if self.mode == Mode::Termorcharness {
+            let catalog = match search_catalog {
+                Some(path) => path.to_path_buf(),
+                None => self.write_model_catalog()?,
+            };
+            let catalog = catalog
+                .to_str()
+                .ok_or_else(|| std::io::Error::other("chemin du catalogue non UTF-8"))?;
+            // A JSON string is a valid TOML basic string.
+            config(format!("model_catalog_json={}", json!(catalog)));
+            for feature in DISABLED_FEATURES {
+                args.extend(["--disable".into(), (*feature).into()]);
+            }
+            if search_catalog.is_some() {
+                for feature in ["code_mode_host", "standalone_web_search"] {
+                    args.extend(["--disable".into(), feature.into()]);
+                }
+            }
+            // The project's AGENTS.md come from termorcharness, the same for every engine
+            // (`CodexConfig::rules`): Codex reads none itself. Checked by the
+            // contract test with `debug prompt-input`.
+            args.extend(["-c".into(), "project_doc_max_bytes=0".into()]);
+        }
+        Ok(args)
+    }
+
+    /// Spawns app-server and completes the `initialize` handshake.
+    pub fn connect(&self) -> Result<AppServer, ClientError> {
+        self.connect_versioned().map(|(server, _)| server)
+    }
+
+    /// Same as `connect`, plus the Codex version announced by `initialize`.
+    pub fn connect_versioned(&self) -> Result<(AppServer, Option<String>), ClientError> {
+        let (mut server, version) = self.start_app_server(None, None, None)?;
+        self.borrow_cli_login(&mut server)?;
+        Ok((server, version))
+    }
+
+    pub(crate) fn start_app_server(
+        &self,
+        deadline: Option<&AgentDeadline>,
+        search: Option<&WebSearchSandbox>,
+        mcp_override: Option<&str>,
+    ) -> Result<(AppServer, Option<String>), ClientError> {
+        let mut command = self
+            .app_server_command(search)
+            .map_err(ClientError::Setup)?;
+        if let Some(deadline) = deadline {
+            deadline.remaining().map_err(ClientError::Control)?;
+        }
+        if let Some(mcp_override) = mcp_override {
+            command.args(["-c", mcp_override]);
+        }
+        let mut server = AppServer::spawn(command)?;
+        if let Some(deadline) = deadline {
+            server.set_deadline(deadline.clone())?;
+        }
+        let version = self.initialize(&mut server)?;
+        Ok((server, version))
+    }
+
+    pub(crate) fn borrow_cli_login(&self, server: &mut AppServer) -> Result<(), ClientError> {
+        if let Some(login) = self.cli_login() {
+            auth::borrow_cli_login(server, &login)?;
+        }
+        Ok(())
+    }
+
+    /// The handshake; returns the version Codex announces.
+    fn initialize(&self, server: &mut AppServer) -> Result<Option<String>, ClientError> {
+        let result = server.request(
+            "initialize",
+            json!({
+                "clientInfo": { "name": "termorcharness", "title": "termorcharness", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": {
+                    "experimentalApi": true,
+                    "optOutNotificationMethods": ["remoteControl/status/changed", "skills/changed", "app/list/updated"],
+                },
+            }),
+            self.request_timeout,
+        )?;
+        server.notify("initialized", serde_json::Value::Null)?;
+        Ok(result
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .and_then(version_from_user_agent))
+    }
+}
+
+/// Runs a short Codex command; kills it at the deadline.
+pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> std::io::Result<Vec<u8>> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    let out = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let err = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other(format!(
+                "codex debug models : délai de {} s dépassé",
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = out
+        .join()
+        .map_err(|_| std::io::Error::other("lecture de codex interrompue"))??;
+    if !status.success() {
+        let stderr = err.join().unwrap_or_default();
+        return Err(std::io::Error::other(format!(
+            "codex debug models a échoué ({status}) : {}",
+            stderr.trim()
+        )));
+    }
+    Ok(stdout)
+}
+
+/// Atomic write, 0600; the temporary name is unique per call.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+    let written = (|| {
+        let mut file = termorcharness_platform::private_file(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+        )
+        .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| path.to_owned())
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+    use termorcharness_core::engine_env::{SecretEnv, SecretValue};
+
+    /// OpenRouter as its documentation sets Codex up: the provider block in the
+    /// instance's `config.toml`, the key in `OPENROUTER_API_KEY`, never in the file.
+    #[test]
+    fn openrouter_is_set_in_the_home_and_its_key_only_in_the_environment() {
+        std::env::set_var("OPENROUTER_API_KEY", "inherited-key");
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CodexConfig::isolated(dir.path());
+        config.program = vec!["codex".into()];
+        config.codex_home = dir.path().join("instances/codex-or");
+        config.gateway = Some(Gateway::OpenRouter);
+        let key = |name: &str| {
+            SecretEnv::new(vec![(
+                name.into(),
+                SecretValue::new("sk-or-v1-fake0123".into()),
+            )])
+        };
+        config.secret_env = key(OPENROUTER_KEY_ENV);
+        assert!(!format!("{config:?}").contains("sk-or"));
+        let command = config.base_command(&["app-server"]).unwrap();
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(
+            env(OPENROUTER_KEY_ENV).as_deref(),
+            Some("sk-or-v1-fake0123")
+        );
+        assert_eq!(env(API_KEY_ENV), None);
+        let written = std::fs::read_to_string(config.codex_home.join("config.toml")).unwrap();
+        assert_eq!(
+            written,
+            "# Written by termorcharness at each start of Codex for this instance.\n\
+             model_provider = \"openrouter\"\n\n\
+             [model_providers.openrouter]\n\
+             name = \"openrouter\"\n\
+             base_url = \"https://openrouter.ai/api/v1\"\n\
+             env_key = \"OPENROUTER_API_KEY\"\n\
+             wire_api = \"responses\"\n"
+        );
+        assert!(!written.contains("sk-or"));
+        // Its key only: not OpenAI's, not none, never beside the CLI's login.
+        config.secret_env = key(API_KEY_ENV);
+        assert!(config.base_command(&["app-server"]).is_err());
+        config.secret_env = SecretEnv::default();
+        assert!(config.base_command(&["app-server"]).is_err());
+        config.secret_env = key(OPENROUTER_KEY_ENV);
+        config.cli_home = Some(dir.path().join("cli"));
+        assert!(config.base_command(&["app-server"]).is_err());
+        // Without the gateway, its variable is refused.
+        config.cli_home = None;
+        config.gateway = None;
+        assert!(config.base_command(&["app-server"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Withheld from the engine (DEV-ESC-97): the variable is removed, not passed.
+    fn withheld(command: &std::process::Command, name: &str) -> bool {
+        command.get_envs().any(|(k, v)| k == name && v.is_none())
+    }
+
+    #[test]
+    fn codex_never_gets_what_loads_code_into_node() {
+        std::env::set_var("NODE_PATH", "/outside/node_modules");
+        let dir = tempfile::tempdir().unwrap();
+        let config = CodexConfig::isolated(dir.path());
+        assert!(withheld(
+            &config.base_command(&["app-server"]).unwrap(),
+            "NODE_PATH"
+        ));
+    }
+
+    /// An identity termorcharness inherited never reaches Codex: neither a key, nor a token,
+    /// nor a home of its own. Only the instance's home and declared key do.
+    /// (`CODEX_HOME` is not set here: `auth::cli_home` reads it in other tests.)
+    #[test]
+    fn codex_never_inherits_an_identity_or_a_home() {
+        for (name, value) in [
+            ("OPENAI_API_KEY", "sk-hérité"),
+            ("OPENAI_BASE_URL", "https://ailleurs.example"),
+            ("CODEX_API_KEY", "k"),
+            ("CODEX_ACCESS_TOKEN", "t"),
+            ("CODEX_CA_CERTIFICATE", "/etc/ca.pem"),
+        ] {
+            std::env::set_var(name, value);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = CodexConfig::isolated(dir.path());
+        let command = config.base_command(&["app-server"]).unwrap();
+        for name in [
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+        ] {
+            assert!(withheld(&command, name), "{name} transmise");
+        }
+        let set = |name: &str| {
+            command
+                .get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v.map(ToOwned::to_owned))
+        };
+        assert_eq!(set("CODEX_HOME"), Some(config.codex_home.clone().into()));
+        // A trust setting, not an identity: inherited as is.
+        assert!(command.get_envs().all(|(k, _)| k != "CODEX_CA_CERTIFICATE"));
+
+        // The declared key alone, set last; never beside the CLI's login.
+        let mut keyed = CodexConfig::isolated(dir.path());
+        keyed.secret_env = termorcharness_core::engine_env::SecretEnv::new(vec![(
+            API_KEY_ENV.into(),
+            termorcharness_core::engine_env::SecretValue::new("sk-instance-0123456789".into()),
+        )]);
+        let command = keyed.base_command(&["app-server"]).unwrap();
+        let key = command.get_envs().find(|(k, _)| *k == API_KEY_ENV);
+        assert_eq!(
+            key.and_then(|(_, v)| v),
+            Some(std::ffi::OsStr::new("sk-instance-0123456789"))
+        );
+        assert!(keyed
+            .with_cli_login()
+            .base_command(&["app-server"])
+            .is_err());
+    }
+
+    #[test]
+    fn a_missing_codex_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CodexConfig::isolated(dir.path());
+        config.program = vec![dir.path().join("nope").into()];
+        assert!(matches!(
+            config.installed_version(),
+            Err(ClientError::Spawn(_))
+        ));
+    }
+
+    /// The CLI and the bench drive the validated version alone; the app sets the one it
+    /// chose, a version its manifest supports.
+    #[test]
+    fn termorcharness_mode_accepts_the_versions_it_is_given_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CodexConfig::isolated(dir.path());
+        assert!(config.accepts(Some(CODEX_VERSION)));
+        assert!(!config.accepts(Some("0.165.0")) && !config.accepts(None));
+        config.accepted_versions = vec!["0.165.0".into()];
+        assert!(config.accepts(Some("0.165.0")) && !config.accepts(Some(CODEX_VERSION)));
+    }
+
+    #[test]
+    fn the_reasoning_effort_is_passed_only_when_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CodexConfig::isolated(dir.path());
+        config.mode = Mode::Native;
+        let effort = |config: &CodexConfig| {
+            config
+                .overrides()
+                .unwrap()
+                .iter()
+                .filter_map(|a| {
+                    a.to_str()?
+                        .strip_prefix("model_reasoning_effort=")
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(effort(&config).is_empty());
+        config.reasoning_effort = Some("medium".into());
+        assert_eq!(effort(&config), ["\"medium\""]);
+    }
+}

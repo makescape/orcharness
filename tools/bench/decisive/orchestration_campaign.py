@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live matched codeharness sessions, separate from the decisive Harbor campaigns."""
+"""Live matched termorcharness sessions, separate from the decisive Harbor campaigns."""
 import argparse
 import hashlib
 import json
@@ -25,7 +25,7 @@ from orchestration_host import (
 from orchestration_metrics import accounting, workflow_issues
 
 ROOT = HERE.parents[2]
-PROTOCOL_PATH = HERE / "codeharness-orchestration.json"
+PROTOCOL_PATH = HERE / "termorcharness-orchestration.json"
 HARBOR_PROTOCOL = HERE / "protocol.json"
 VERSIONED = [HARBOR_PROTOCOL] + sorted(HERE.glob("orchestration_*.py"))
 
@@ -80,13 +80,13 @@ def version(path):
 
 
 def cross_inventory(binary: Path):
-    # `codeharnessd` has no read-only --version command; never start a daemon just to inventory it.
+    # `termorcharnessd` has no read-only --version command; never start a daemon just to inventory it.
     available = binary.is_file() and os.access(binary, os.X_OK)
     try:
         fingerprint = digest(binary) if available else None
     except OSError:
         fingerprint = None
-    report = [{"runtime": "codeharness", "executable": "codeharnessd", "path": str(binary) if available else None,
+    report = [{"runtime": "termorcharness", "executable": "termorcharnessd", "path": str(binary) if available else None,
                "version": None, "sha256": fingerprint, "eligible": False,
                "blocker": ("daemon executable unavailable" if not available else
                            "daemon executable unreadable" if fingerprint is None else
@@ -102,7 +102,7 @@ def cross_inventory(binary: Path):
             row["externalBaseline"] = {
                 "preflight": "tools/bench/decisive/run.sh --dry-run --phase tbench --codex-baseline",
                 "run": "tools/bench/decisive/run.sh --phase tbench --codex-baseline",
-                "scope": "existing Harbor native CLI vs codeharness controls",
+                "scope": "existing Harbor native CLI vs termorcharness controls",
             }
         report.append(row)
     return report
@@ -134,9 +134,9 @@ def load_profile(path):
 def preflight(binary, profile_path, approval_files=False):
     report = {"mode": "preflight", "inferenceRequested": False, "liveReady": False, "blockers": []}
     if sys.platform not in ("darwin", "linux"):
-        report["blockers"].append("codeharnessd native Unix socket unavailable on this host")
+        report["blockers"].append("termorcharnessd native Unix socket unavailable on this host")
     if not binary.is_file() or not os.access(binary, os.X_OK):
-        report["blockers"].append("build codeharnessd with default orchestration: cargo build --locked -p codeharness-host --bin codeharnessd")
+        report["blockers"].append("build termorcharnessd with default orchestration: cargo build --locked -p termorcharness-host --bin termorcharnessd")
     try:
         profile = load_profile(profile_path)
     except (RunError, ValueError, OSError) as error:
@@ -679,7 +679,7 @@ def campaign(args):
 
 def start_campaign(args, order, manifest):
     directory = args.run.absolute()
-    if len(os.fsencode(directory / "000-revision" / "d" / "codeharnessd.sock")) >= 104:
+    if len(os.fsencode(directory / "000-revision" / "d" / "termorcharnessd.sock")) >= 104:
         raise RunError("campaign path is too long; choose a shorter path under /tmp")
     directory.mkdir(mode=0o700)
     write_json(directory / "campaign.json", manifest)
@@ -743,7 +743,7 @@ def main():
                         help="keep a prior incomplete attempt's proved cost in the campaign allocation")
     parser.add_argument("--protocol", type=Path, default=PROTOCOL_PATH)
     parser.add_argument("--frozen-manifest", type=Path, help="require an exact match with a preregistered campaign")
-    parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/codeharnessd")
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/termorcharnessd")
     parser.add_argument("--profile", type=Path, help="operator's exact Codex profile JSON")
     parser.add_argument("--output", type=Path, help="write the preflight report to a new file")
     args = parser.parse_args()

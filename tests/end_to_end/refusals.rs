@@ -1,0 +1,179 @@
+//! A provider's refusal decides what the loop does: a temporary limit is waited out and
+//! the same session goes on, a bounded number of times; a used-up quota or a spending
+//! limit ends the turn at once, journaled with its kind for the host to relay or wait.
+use crate::support::{harness, repo, tempdir, Collect};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use termorcharness::engine::{Engine, EngineError, EngineStep, ToolResult};
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::refusal::Refusal;
+
+/// Refuses its first `refusals.len()` requests with each refusal in turn, then answers.
+struct Refusing {
+    refusals: VecDeque<Refusal>,
+    current: Option<Refusal>,
+    prompts: Vec<String>,
+}
+
+impl Refusing {
+    fn new(refusals: Vec<Refusal>) -> Self {
+        Self {
+            refusals: refusals.into(),
+            current: None,
+            prompts: Vec::new(),
+        }
+    }
+}
+
+impl Engine for Refusing {
+    fn name(&self) -> &str {
+        "refusing"
+    }
+    fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+        self.prompts.push(prompt.into());
+        self.current = None;
+        Ok(())
+    }
+    fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if self.current.is_none() {
+            if let Some(refusal) = self.refusals.pop_front() {
+                let text = format!("refusé : {}", refusal.kind());
+                self.current = Some(refusal);
+                return Err(EngineError(text));
+            }
+        }
+        // The continuation of a refused request answers.
+        self.current = None;
+        Ok(EngineStep::Done)
+    }
+    fn refusal(&self) -> Option<Refusal> {
+        self.current.clone()
+    }
+}
+
+fn events(h: &termorcharness::Harness, task: &str) -> Vec<termorcharness::journal::Event> {
+    h.journal().events(task, 0, 1000).unwrap()
+}
+
+#[test]
+fn a_temporary_limit_is_waited_out_then_the_same_session_goes_on() {
+    let dir = tempdir();
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = h.create_task(&repo(dir.path()), "rate-1", "HEAD").unwrap();
+    let mut engine = Refusing::new(vec![Refusal::RateLimited {
+        retry_after_ms: Some(300),
+    }]);
+    let started = Instant::now();
+    h.run_turn(&mut task, "Travaille", &mut engine).unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "the provider's delay is waited out"
+    );
+    assert_eq!(
+        engine.prompts.len(),
+        2,
+        "one continuation of the same session"
+    );
+    let all = events(&h, "rate-1");
+    let continued = all
+        .iter()
+        .find(|e| e.kind == "runtime.turn_continued")
+        .expect("continued");
+    assert_eq!(continued.payload["cause"], "rate_limited");
+    assert_eq!(continued.payload["waitedMs"], 300);
+    assert!(all.iter().any(|e| e.kind == "turn.finished"));
+    assert!(!all.iter().any(|e| e.kind == "turn.failed"));
+}
+
+#[test]
+fn temporary_limits_are_retried_a_bounded_number_of_times() {
+    let dir = tempdir();
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = h.create_task(&repo(dir.path()), "rate-2", "HEAD").unwrap();
+    let limited = Refusal::RateLimited {
+        retry_after_ms: Some(1),
+    };
+    let mut engine = Refusing::new(vec![limited; 10]);
+    h.run_turn(&mut task, "Travaille", &mut engine).unwrap_err();
+    let all = events(&h, "rate-2");
+    let continued = all
+        .iter()
+        .filter(|e| e.kind == "runtime.turn_continued")
+        .count();
+    assert_eq!(continued, 4, "MAX_CONTINUED, then the turn fails");
+    let failed = all.iter().find(|e| e.kind == "turn.failed").unwrap();
+    assert_eq!(failed.payload["refusal"]["kind"], "rate_limited");
+}
+
+#[test]
+fn a_used_up_quota_or_a_spending_limit_ends_the_turn_at_once_with_its_kind() {
+    for (id, refusal) in [
+        (
+            "quota-1",
+            Refusal::Quota {
+                limit: Some("seven_day".into()),
+                resets_at_ms: Some(1_800_000_000_000),
+            },
+        ),
+        ("spend-1", Refusal::SpendCap),
+    ] {
+        let dir = tempdir();
+        let h = harness(
+            dir.path(),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(Collect::default()),
+        );
+        let mut task = h.create_task(&repo(dir.path()), id, "HEAD").unwrap();
+        let mut engine = Refusing::new(vec![refusal.clone()]);
+        h.run_turn(&mut task, "Travaille", &mut engine).unwrap_err();
+        assert_eq!(
+            engine.prompts.len(),
+            1,
+            "{id}: never retried on the same account"
+        );
+        let all = events(&h, id);
+        assert!(!all.iter().any(|e| e.kind == "runtime.turn_continued"));
+        let failed = all.iter().find(|e| e.kind == "turn.failed").unwrap();
+        assert_eq!(
+            Refusal::from_payload(&failed.payload["refusal"]),
+            Some(refusal),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn a_stop_during_the_wait_ends_it_without_another_request() {
+    let dir = tempdir();
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = h.create_task(&repo(dir.path()), "rate-3", "HEAD").unwrap();
+    let control = task.turn_control();
+    let mut engine = Refusing::new(vec![Refusal::RateLimited {
+        retry_after_ms: Some(60_000),
+    }]);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        control.stop("arrêté par l’utilisateur");
+    });
+    let started = Instant::now();
+    let _ = h.run_turn(&mut task, "Travaille", &mut engine);
+    stopper.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the wait ended at the stop"
+    );
+    assert_eq!(engine.prompts.len(), 1, "no request after the stop");
+}

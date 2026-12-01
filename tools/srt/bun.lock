@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "codeharness-srt",
+      "name": "termorcharness-srt",
       "dependencies": {
         "@anthropic-ai/sandbox-runtime": "0.0.81",
       },

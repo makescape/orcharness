@@ -2,14 +2,14 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { cp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import protocol from '../native-comparison/protocol.json'
 import { armArgs, armProblems, programChanges, programs, reviewFile, reviewPolicy, runProblem, type Arm } from './runtime-rules'
 
 const root = resolve(import.meta.dir, '../../..')
-const binary = join(root, 'target/debug/codeharness')
-const sdk = join(root, 'claude-sdk/dist/codeharness-claude-sdk')
+const binary = join(root, 'target/debug/termorcharness')
+const sdk = join(root, 'claude-sdk/dist/termorcharness-claude-sdk')
 const arg = (name: string) => {
   const index = process.argv.indexOf(name)
   if (index < 0) return undefined
@@ -17,11 +17,14 @@ const arg = (name: string) => {
   if (!value || value.startsWith('--')) throw new Error(`Missing ${name} value`)
   return value
 }
-const data = resolve(arg('--data') ?? `/tmp/codeharness-native-${new Date().toISOString().replaceAll(':', '-')}`)
+const data = resolve(arg('--data') ?? `/tmp/termorcharness-native-${new Date().toISOString().replaceAll(':', '-')}`)
 const pilot = process.argv.includes('--pilot')
 const repeats = pilot ? 1 : protocol.repeat
 if (!protocol.model.startsWith('claude-opus-') || protocol.effort !== 'medium') throw new Error('Claude reference benchmarks require Opus medium')
 const problems = armProblems(protocol.arms as Arm[])
+// Native Claude Code reads the user's ~/.claude/CLAUDE.md only from a folder under the home (it walks up
+// the parents; `--setting-sources=project,local` keeps it from reading it as the user's): equal rules need both.
+if ((protocol.arms as Arm[]).some((arm) => arm.userRules) && !data.startsWith(`${homedir()}/`)) problems.push(`userRules needs --data under ${homedir()}, where native Claude Code reads ~/.claude/CLAUDE.md`)
 if (problems.length) throw new Error(`Protocol: ${problems.join('; ')}`)
 const digest = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex')
 type Job = { name: string; arm: Arm; repeat: number; dir: string }
@@ -46,12 +49,12 @@ console.log(`Estimate: ${(total('tokens') / 1e6).toFixed(2)} M tokens, ${Math.ce
 console.log(`Example command: ${JSON.stringify(jobs[0] && command(jobs[0]))}`)
 if (!process.argv.includes('--run')) {
   if (existsSync(binary)) {
-    const probe = mkdtempSync(join(tmpdir(), 'codeharness-native-programs-'))
+    const probe = mkdtempSync(join(tmpdir(), 'termorcharness-native-programs-'))
     try {
       const found = programs(binary, probe).claude
-      console.log(`Claude Code codeharness would run: ${found.path ?? 'not found'} ${found.version ?? 'unreadable version'}`)
+      console.log(`Claude Code termorcharness would run: ${found.path ?? 'not found'} ${found.version ?? 'unreadable version'}`)
     } finally { rmSync(probe, { recursive: true, force: true }) }
-  } else console.log(`codeharness absent (${binary}): cargo build --bin codeharness`)
+  } else console.log(`termorcharness absent (${binary}): cargo build --bin termorcharness`)
   console.log(`Claude SDK bridge: ${existsSync(sdk) ? sdk : 'absent (bun --cwd claude-sdk run build)'}`)
   process.exit(0)
 }
@@ -59,16 +62,16 @@ const sdkPackage = JSON.parse(await readFile(join(root, 'claude-sdk/package.json
 if (sdkPackage.dependencies['@anthropic-ai/claude-agent-sdk'] !== protocol.sdkVersion) throw new Error('SDK pin mismatch')
 // Refuse to mix a new campaign into a previous run, even an interrupted one.
 await mkdir(data, { mode: 0o700 })
-// The Claude Code codeharness runs, recorded once and fixed for the campaign: both arms run this very program.
+// The Claude Code termorcharness runs, recorded once and fixed for the campaign: both arms run this very program.
 const probeData = join(data, 'programs-probe')
 const recorded = programs(binary, probeData)
 const cli = recorded.claude.path
-if (!cli || !recorded.claude.version) throw new Error('Claude Code not found by codeharness programs')
+if (!cli || !recorded.claude.version) throw new Error('Claude Code not found by termorcharness programs')
 const cases = join(data, 'cases')
 await mkdir(cases)
 for (const trigger of new Set((protocol.arms as Arm[]).flatMap((a) => a.review ?? []))) await writeFile(reviewFile(data, trigger), reviewPolicy(trigger), { mode: 0o600 })
 for (const name of protocol.caseNames) {
-  const source = name === 'inventory' ? join(root, 'tools/bench/native-comparison/cases', name) : join(root, 'crates/codeharness-bench/fixtures', name)
+  const source = name === 'inventory' ? join(root, 'tools/bench/native-comparison/cases', name) : join(root, 'crates/termorcharness-bench/fixtures', name)
   await cp(source, join(cases, name), { recursive: true })
   if (name === 'inventory') continue
   const file = join(cases, name, 'case.json')
@@ -100,7 +103,7 @@ for (const path of new TextDecoder().decode(sourceInventory.stdout).trim().split
   }
 }
 const results: unknown[] = []
-const metadata = { format: 'codeharness-native-comparison/1', pilot, protocol, programs: recorded, source, hashes, started: new Date().toISOString(), results }
+const metadata = { format: 'termorcharness-native-comparison/1', pilot, protocol, programs: recorded, source, hashes, started: new Date().toISOString(), results }
 const persist = () => writeFile(join(data, 'campaign.json'), JSON.stringify(metadata, null, 2), { mode: 0o600 })
 await persist()
 let totalCost = 0
@@ -114,14 +117,14 @@ for (const [index, job] of jobs.entries()) {
   const command = commandOf(job)
   console.log(`[${index + 1}/${jobs.length}] ${job.name}/${job.arm.id}/${job.repeat}`)
   await writeFile(join(job.dir, 'command.json'), JSON.stringify(command), { mode: 0o600 })
-  const child = Bun.spawn(command, { cwd: root, env: { ...process.env, CODEHARNESS_CLAUDE: cli, CODEHARNESS_CLAUDE_SDK: sdk },
+  const child = Bun.spawn(command, { cwd: root, env: { ...process.env, TERMORCHARNESS_CLAUDE: cli, TERMORCHARNESS_CLAUDE_SDK: sdk },
     stdout: Bun.file(join(job.dir, 'run.log')), stderr: Bun.file(join(job.dir, 'stderr.log')) })
   const exit = await child.exited
   const audit = Bun.spawnSync([binary, 'journal', 'check', '--data', job.dir, '--json'], { cwd: root })
   await writeFile(join(job.dir, 'audit.json'), audit.stdout, { mode: 0o600 })
   const reports = await readdir(join(job.dir, 'reports')).catch(() => [])
   const markdown = reports.length === 1 ? await readFile(join(job.dir, 'reports', reports[0]!), 'utf8') : ''
-  const record = markdown.match(/```json codeharness-bench\s*([\s\S]*?)```/)?.[1]
+  const record = markdown.match(/```json termorcharness-bench\s*([\s\S]*?)```/)?.[1]
   const parsed = record ? JSON.parse(record) : null
   results.push({ case: job.name, arm: job.arm.id, repeat: job.repeat, exit, auditExit: audit.exitCode, record: parsed })
   await persist()

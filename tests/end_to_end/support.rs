@@ -1,18 +1,18 @@
-use codeharness::engine::ScriptedEngine;
-use codeharness::flags::Flags;
-use codeharness::journal::Event;
-use codeharness::permissions::{Answer, Approver, Card, Decision, Scope, StaticApprover};
-use codeharness::{kernel, EventSink, Harness, HarnessConfig};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use termorcharness::engine::ScriptedEngine;
+use termorcharness::flags::Flags;
+use termorcharness::journal::Event;
+use termorcharness::permissions::{Answer, Approver, Card, Decision, Scope, StaticApprover};
+use termorcharness::{kernel, EventSink, Harness, HarnessConfig};
 
 /// The Python of the kernel, or `None` once the calling test is skipped: a
 /// kernel needs a sandbox and Python 3.
 #[track_caller]
 pub(crate) fn python() -> Option<PathBuf> {
-    use codeharness::sandbox::testing;
+    use termorcharness::sandbox::testing;
     testing::backend_or_skip()?;
     let found = kernel::find_python();
     if found.is_none() {
@@ -21,19 +21,14 @@ pub(crate) fn python() -> Option<PathBuf> {
     found
 }
 
-/// Git cannot run in an AppContainer under the user's profile, where `%TEMP%` is:
-/// on Windows, tests live at the root of the system drive, like the data directory.
+/// Git cannot run in an AppContainer under the user's profile, where `%TEMP%` is: on
+/// Windows, tests live outside it, under `C:\termorcharness-tmp` (`sandbox_temp_root`).
 pub(crate) fn tempdir() -> tempfile::TempDir {
-    #[cfg(windows)]
-    {
-        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-        tempfile::Builder::new()
-            .prefix("codeharness-test-")
-            .tempdir_in(format!(r"{drive}\"))
-            .unwrap()
-    }
-    #[cfg(not(windows))]
-    tempfile::tempdir().unwrap()
+    use termorcharness::sandbox::testing;
+    tempfile::Builder::new()
+        .prefix(&testing::sandbox_test_prefix())
+        .tempdir_in(testing::sandbox_temp_root())
+        .unwrap()
 }
 
 // ---- Full turns through the harness -------------------------------------
@@ -101,6 +96,9 @@ pub(crate) fn repo(dir: &Path) -> PathBuf {
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // The files are compared byte for byte, whatever the machine's git says
+    // (Git for Windows sets it system-wide).
+    git(&repo, &["config", "core.autocrlf", "false"]);
     std::fs::write(repo.join("data.csv"), "ville,ventes\nLyon,3\nNantes,5\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "init"]);
@@ -120,7 +118,7 @@ pub(crate) fn harness_with_flags(dir: &Path, flags: &[&str], sink: Arc<Collect>)
 }
 
 /// Runs one cell and returns its outcome (value or error).
-pub(crate) fn cell(harness: &Harness, task: &mut codeharness::Task, code: &str) -> Value {
+pub(crate) fn cell(harness: &Harness, task: &mut termorcharness::Task, code: &str) -> Value {
     let mut engine = ScriptedEngine::from_cells(&[code]);
     let summary = harness.run_turn(task, "Cherche", &mut engine).unwrap();
     assert_eq!(summary.executed, 1);

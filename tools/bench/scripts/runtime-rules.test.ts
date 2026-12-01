@@ -3,7 +3,7 @@ import runtime from '../runtime/protocol.json'
 import native from '../native-comparison/protocol.json'
 import { armArgs, armProblems, programChanges, reviewPolicy, runProblem, selectArms, type Arm, type Programs } from './runtime-rules'
 
-const review: Arm = { id: 'claude-D', engine: 'claude@codeharness', sdk: true, context: true, verify: true, review: 'always' }
+const review: Arm = { id: 'claude-D', engine: 'claude@termorcharness', sdk: true, context: true, verify: true, review: 'always' }
 const run = (runtime?: object) => ({ invalid: false, turnErrors: [], runtime })
 
 test('both protocols pre-register an explicit review trigger and stay consistent', () => {
@@ -13,7 +13,7 @@ test('both protocols pre-register an explicit review trigger and stay consistent
   // The default trigger (on_failure) never reviews a run whose checks pass: verify without a trigger is refused.
   expect(armProblems([{ ...review, review: undefined }])).toEqual(['claude-D: verify needs an explicit review trigger'])
   expect(armProblems([{ ...review, verify: false }])[0]).toContain('needs verify')
-  expect(armProblems([{ id: 'n', engine: 'claude@natif', sdk: false, context: false, verify: false, workers: true }])[0]).toContain('codeharness engine')
+  expect(armProblems([{ id: 'n', engine: 'claude@natif', sdk: false, context: false, verify: false, workers: true }])[0]).toContain('termorcharness engine')
 })
 
 test('Claude-only selection keeps every Claude configuration, workers included, and none of Codex', () => {
@@ -24,7 +24,7 @@ test('Claude-only selection keeps every Claude configuration, workers included, 
   expect(() => selectArms(runtime.arms as Arm[], 'opencode')).toThrow('No configuration')
 })
 
-test('a configuration becomes codeharness options: flags, explicit review policy, workers', () => {
+test('a configuration becomes termorcharness options: flags, explicit review policy, workers', () => {
   // --review-config takes a file (measured: inline JSON is read as a missing path and the turn fails).
   expect(armArgs(review, '/d')).toEqual(['--flag', 'claude.sdk=on', '--flag', 'runtime.context=on', '--flag', 'runtime.verify=on',
     '--review-config', '/d/review-always.json'])

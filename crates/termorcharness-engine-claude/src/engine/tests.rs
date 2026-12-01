@@ -1,0 +1,372 @@
+use super::*;
+use std::process::Command;
+
+fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
+    let Some(python) = termorcharness_kernel::find_python() else {
+        termorcharness_sandbox::testing::skip("Python indisponible pour le transport scripté");
+        return None;
+    };
+    let mut command = Command::new(python);
+    command
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py"))
+        .arg("-p")
+        .env("FAKE_TURN", mode)
+        .env("FAKE_LOG", dir.join("fake.log"));
+    let process = ClaudeProcess::spawn(command).unwrap();
+    let config = ClaudeConfig::isolated(dir);
+    let turn_timeout = Duration::from_secs(5);
+    let account = auth::Status::default();
+    Some(ClaudeEngine {
+        config,
+        process: Some(process),
+        cwd: None,
+        web_search: None,
+        web_search_version: None,
+        turn_timeout,
+        deadline: None,
+        activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
+        last_activity: None,
+        last_progress: Instant::now(),
+        awaiting_answer: false,
+        reasoning_cut: false,
+        thinking_resumptions: 0,
+        output_cut_before_answer: false,
+        prompt_accepted: false,
+        pending_call: None,
+        steps: VecDeque::new(),
+        session_id: None,
+        prompt_id: None,
+        session_cost_usd: None,
+        context_read: false,
+        auth_failed: false,
+        model: None,
+        requests: HashSet::new(),
+        turn_tokens: None,
+        request_usage: BTreeMap::new(),
+        streaming_request: None,
+        handled_permissions: HashSet::new(),
+        tool_errors: BTreeMap::new(),
+        stopped: None,
+        exit: None,
+        failed: None,
+        continuable: false,
+        rejected_window: None,
+        assistant_error: None,
+        refusal: None,
+        permission_mode: ClaudePermissionMode::Default,
+        applied_permission_mode: Some(ClaudePermissionMode::Default),
+        stop_probe: Default::default(),
+        account,
+    })
+}
+
+#[test]
+fn only_an_unanswered_main_thread_output_cut_in_termorcharness_mode_triggers_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    for (mode, parent, block, stop, expected) in [
+        (Mode::Termorcharness, None, "thinking", "max_tokens", true),
+        (Mode::Termorcharness, None, "text", "max_tokens", false),
+        (Mode::Termorcharness, None, "tool_use", "max_tokens", false),
+        (Mode::Termorcharness, None, "thinking", "end_turn", false),
+        (
+            Mode::Termorcharness,
+            Some("parent"),
+            "thinking",
+            "max_tokens",
+            false,
+        ),
+        (Mode::Native, None, "thinking", "max_tokens", false),
+    ] {
+        engine.config.mode = mode;
+        for event in [
+            json!({"type":"message_start", "message":{"model":"claude-fake"}}),
+            json!({"type":"content_block_start", "content_block":{"type":block}}),
+            json!({"type":"message_delta", "delta":{"stop_reason":stop}}),
+            json!({"type":"message_stop"}),
+        ] {
+            engine
+                .handle(
+                    json!({"type":"stream_event", "parent_tool_use_id":parent, "event":event}),
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(std::mem::take(&mut engine.reasoning_cut), expected);
+    }
+}
+
+#[test]
+fn only_a_literal_true_marks_an_output_cut_as_resumable() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    for (top, nested, interrupting, expected) in [
+        (json!(false), json!("true"), false, true),
+        (json!(1), Value::Null, false, true),
+        (json!(true), json!(false), false, false),
+        (Value::Null, json!(true), false, false),
+        (json!(true), Value::Null, true, false),
+    ] {
+        for event in [
+            json!({"type":"message_start", "message":{"id":"msg_cut","model":"claude-fake"}}),
+            json!({"type":"message_delta", "resumable":top,
+                "delta":{"stop_reason":"max_tokens", "resumable":nested}}),
+        ] {
+            engine
+                .handle(json!({"type":"stream_event", "event":event}), interrupting)
+                .unwrap();
+        }
+        assert_eq!(std::mem::take(&mut engine.reasoning_cut), expected);
+    }
+    assert_eq!(engine.thinking_resumptions, 2);
+}
+
+/// A turn the harness stops before its result: the output each request announced is reported
+/// (its largest value, the blocks repeat it), and the receipt stays incomplete.
+#[test]
+fn a_stopped_turn_reports_the_output_its_requests_announced() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    engine.start_turn("Review").unwrap();
+    let block = |output: u64| {
+        json!({"type":"assistant", "message":{"id":"msg-1", "model":"claude-opus-5-5",
+            "usage":{"input_tokens":100, "output_tokens":output},
+            "content":[{"type":"text","text":"checking"}]}})
+    };
+    for output in [3, 40, 12] {
+        engine.handle(block(output), false).unwrap();
+    }
+    let receipt = engine.stop_with_usage("cell limit");
+    assert!(!receipt.complete);
+    let total: (u64, u64) = receipt
+        .report
+        .iter()
+        .fold((0, 0), |(i, o), u| (i + u.input, o + u.output));
+    assert_eq!(total, (100, 40));
+    // A turn whose result came counts its output there: nothing is announced twice.
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    engine.start_turn("Review").unwrap();
+    engine.handle(block(40), false).unwrap();
+    engine
+        .handle(
+            json!({"type":"result", "is_error":false, "result":"done",
+            "usage":{"input_tokens":100, "output_tokens":55}}),
+            false,
+        )
+        .unwrap();
+    let after: u64 = engine
+        .stop_with_usage("late")
+        .report
+        .iter()
+        .map(|u| u.output)
+        .sum();
+    assert_eq!(after, 55);
+}
+
+#[test]
+fn mail_claude_acceptance_waits_for_provider_content_and_resets_each_turn() {
+    for (mode, accepted) in [("auth", false), ("crash", false), ("native", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(mut engine) = scripted(dir.path(), mode) else {
+            return;
+        };
+        engine.start_turn("Read this mail").unwrap();
+        assert!(!engine.prompt_accepted());
+        loop {
+            match engine.next(None) {
+                Ok(EngineStep::Done) | Err(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(engine.prompt_accepted(), accepted, "{mode}");
+        if mode == "native" {
+            engine.start_turn("Second prompt").unwrap();
+            assert!(!engine.prompt_accepted(), "previous turn leaked acceptance");
+            engine
+                .handle(
+                    json!({"type":"result", "is_error":true, "result":"prompt rejected"}),
+                    false,
+                )
+                .unwrap();
+            assert!(!engine.prompt_accepted());
+            for message in [
+                json!({"type":"system", "subtype":"init", "tools":["mcp__kernel__run_code"]}),
+                json!({"type":"assistant", "message":{"model":"<synthetic>","content":[{"type":"text","text":"rejected"}]}}),
+                json!({"type":"stream_event", "event":{"type":"error"}}),
+                json!({"type":"stream_event", "event":{"type":"message_start"}}),
+                json!({"type":"assistant", "message":{"content":[{"type":"text"}]}}),
+            ] {
+                engine.handle(message, false).unwrap();
+                assert!(
+                    !engine.prompt_accepted(),
+                    "local or invalid event accepted mail"
+                );
+            }
+            engine.handle(json!({"type":"assistant", "message":{"content":[{"type":"text","text":"valid response"}]}}), false).unwrap();
+            engine
+                .handle(json!({"type":"result", "is_error":true}), false)
+                .unwrap();
+            assert!(
+                engine.prompt_accepted(),
+                "later failure lost provider acceptance"
+            );
+        }
+    }
+}
+
+#[test]
+fn web_search_only_advertises_websearch_and_reports_usage() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none()
+        || termorcharness_sandbox::unwrapped()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "web_search") else {
+        return;
+    };
+    // The fake transport is deliberately unsandboxed. Production builds a
+    // fresh engine profile in connect_web_search.
+    engine.web_search =
+        Some(termorcharness_core::engine::WebSearchSandbox::new(dir.path()).unwrap());
+    let search = engine.web_search.as_ref().unwrap();
+    let command = engine
+        .config
+        .web_search_command(&search.cwd, &search.worktree)
+        .unwrap();
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert!(args.windows(2).any(|pair| pair == ["--tools", "WebSearch"]));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--allowedTools", "WebSearch"]));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--permission-mode", "dontAsk"]));
+    assert!(args.contains(&"--no-session-persistence") && args.contains(&"--strict-mcp-config"));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--mcp-config", r#"{"mcpServers":{}}"#]));
+    assert_ne!(search.cwd, search.worktree);
+    engine.start_turn("test search").unwrap();
+    let mut searched = false;
+    let mut usage = Vec::new();
+    let mut answer = None;
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Done => break,
+            EngineStep::Event { kind, .. } if kind == "web.search_performed" => searched = true,
+            EngineStep::Usage(report) => usage = report,
+            EngineStep::Say { text } => answer = Some(text),
+            _ => {}
+        }
+    }
+    let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
+    assert_eq!(answer[0]["title"], "Claude result");
+    assert!(searched);
+    assert_eq!(usage.iter().map(TokenUsage::total).sum::<u64>(), 1116);
+}
+
+#[test]
+fn a_turn_refused_by_a_used_up_window_says_which_and_when_it_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    engine.start_turn("First prompt").unwrap();
+    for message in [
+        json!({"type":"rate_limit_event", "rate_limit_info":
+            {"status":"rejected", "rateLimitType":"seven_day", "resetsAt": 1_800_000_000}}),
+        json!({"type":"assistant", "error":"rate_limit", "isApiErrorMessage": true,
+            "message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit"}]}}),
+        json!({"type":"result", "is_error":true, "api_error_status":429,
+            "result":"You've hit your weekly limit · resets Nov 30, 4am"}),
+    ] {
+        engine.handle(message, false).unwrap();
+    }
+    assert_eq!(
+        engine.refusal(),
+        Some(termorcharness_core::refusal::Refusal::Quota {
+            limit: Some("seven_day".into()),
+            resets_at_ms: Some(1_800_000_000_000),
+        })
+    );
+    assert!(!engine.continuable_failure());
+
+    // The next turn starts with nothing of the last one's refusal.
+    engine.start_turn("Second prompt").unwrap();
+    assert_eq!(engine.refusal(), None);
+    engine
+        .handle(
+            json!({"type":"result", "is_error":true, "api_error_status":429, "result":"Request rejected (429)"}),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.refusal(),
+        Some(termorcharness_core::refusal::Refusal::RateLimited {
+            retry_after_ms: None
+        })
+    );
+}
+
+#[test]
+fn client_uuids_are_valid_v4_uuids_the_sdk_bridge_accepts() {
+    // The bridge validates every user message's uuid (`z.uuid()`); since 0.2.0 an invalid one made
+    // it stop reading, and every SDK turn waited for its time limit.
+    let (a, b) = (client_uuid(), client_uuid());
+    for id in [&a, &b] {
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12],
+            "{id}"
+        );
+        assert!(
+            id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()),
+            "{id}"
+        );
+        assert!(
+            parts[2].starts_with('4') && parts[3].starts_with('a'),
+            "{id}"
+        );
+    }
+    assert_ne!(a, b);
+}
+
+/// A prepared session takes its sign-in from Claude Code's answer to `initialize` only when
+/// that answer names an account signed in; anything else is left to `claude auth status`.
+#[test]
+fn only_an_account_named_with_its_token_source_spares_the_sign_in_check() {
+    let named = json!({ "account": { "apiProvider": "firstParty", "tokenSource": "claude.ai",
+        "email": "kev@exemple.test", "organization": { "name": "Acme" },
+        "subscriptionType": "max" } });
+    let account = account_signed_in(&named).unwrap();
+    assert!(account.logged_in);
+    assert_eq!(account.email.as_deref(), Some("kev@exemple.test"));
+    assert_eq!(account.subscription.as_deref(), Some("max"));
+    assert_eq!(account.organization.as_deref(), Some("Acme"));
+    // What Claude Code 2.1.332 answers signed out, then the shapes that prove nothing.
+    for unproven in [
+        json!({ "account": { "apiProvider": "firstParty", "tokenSource": "none" } }),
+        json!({ "account": { "tokenSource": "none", "email": "kev@exemple.test" } }),
+        json!({ "account": { "tokenSource": "claude.ai" } }),
+        json!({ "account": { "email": "kev@exemple.test", "subscriptionType": "max" } }),
+        json!({ "account": { "tokenSource": "", "email": "" } }),
+        json!({ "account": null }),
+        json!({ "models": [] }),
+    ] {
+        assert!(account_signed_in(&unproven).is_none(), "{unproven}");
+    }
+}

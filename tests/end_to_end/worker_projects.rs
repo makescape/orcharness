@@ -2,12 +2,12 @@ use crate::{
     support::repo,
     workers::{coordinator, eventually, kinds, setup_with, tool},
 };
-use codeharness::{
+use serde_json::json;
+use termorcharness::{
     engine::{EngineStep, ScriptedEngine},
     flags::Flags,
     permissions::{Answer, Decision, PermissionMode, Scope},
 };
-use serde_json::json;
 
 #[test]
 fn a_cross_project_worker_requires_its_own_card_and_applies_only_to_the_target() {

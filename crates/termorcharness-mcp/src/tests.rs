@@ -1,0 +1,606 @@
+//! Fake MCP servers: one per transport, over http and https on a local port,
+//! and stdio servers written in `sh`.
+use super::*;
+use rustls::pki_types::PrivateKeyDer;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+trait Duplex: Read + Write + Send {}
+impl<T: Read + Write + Send> Duplex for T {}
+type Conn = Box<dyn Duplex>;
+
+/// A certificate authority made for the test, and a server certificate it
+/// signed for 127.0.0.1 and localhost. The client trusts this root only.
+struct TestCa {
+    root: CertificateDer<'static>,
+    server: Arc<ServerConfig>,
+}
+
+impl TestCa {
+    fn new() -> Self {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = ca.self_signed(&ca_key).unwrap().der().clone();
+        let issuer = Issuer::new(ca, ca_key);
+        let key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        Self {
+            root,
+            server: Arc::new(server),
+        }
+    }
+
+    fn client(&self) -> Tls {
+        Tls::trusting(vec![self.root.clone()]).unwrap()
+    }
+}
+
+/// The connections of `listener`, in TLS when `tls` is given.
+fn accept(listener: TcpListener, tls: Option<Arc<ServerConfig>>) -> impl Iterator<Item = Conn> {
+    (0..)
+        .map_while(move |_| listener.accept().ok())
+        .map(move |(socket, _)| -> Conn {
+            match &tls {
+                Some(config) => Box::new(StreamOwned::new(
+                    ServerConnection::new(config.clone()).unwrap(),
+                    socket,
+                )),
+                None => Box::new(socket),
+            }
+        })
+}
+
+/// Request line, headers (lower-case names) and body of one HTTP request.
+fn read_request(socket: &mut Conn) -> (String, Vec<(String, String)>, Value) {
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let mut headers = Vec::new();
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        let (name, value) = header.split_once(':').unwrap();
+        headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
+    }
+    let length = headers
+        .iter()
+        .find(|(n, _)| n == "content-length")
+        .map_or(0, |(_, v)| v.parse().unwrap());
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    (line.trim().to_string(), headers, body)
+}
+
+fn send(socket: &mut Conn, text: &str) {
+    socket.write_all(text.as_bytes()).unwrap();
+    socket.flush().unwrap();
+}
+
+fn chunk(socket: &mut Conn, text: &str) {
+    send(socket, &format!("{:x}\r\n{text}\r\n", text.len()));
+}
+
+fn result(id: &Value, method: &str) -> Value {
+    let result = match method {
+        "initialize" => {
+            json!({ "protocolVersion": PROTOCOL_VERSION, "capabilities": { "tools": {} } })
+        }
+        "tools/list" => {
+            json!({ "tools": [{ "name": "browser_navigate", "inputSchema": { "type": "object" } }] })
+        }
+        _ => json!({ "content": [{ "type": "text", "text": "navigated" }], "isError": false }),
+    };
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+/// An SSE server, in https when `ca` is given: its tools are listed and called,
+/// and its ping is answered.
+fn sse_round_trip(ca: Option<&TestCa>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stream: Arc<Mutex<Option<Conn>>> = Arc::default();
+    let pinged = Arc::new(Mutex::new(false));
+    let (stream2, pinged2) = (stream.clone(), pinged.clone());
+    let server = ca.map(|ca| ca.server.clone());
+    std::thread::spawn(move || {
+        let mut pending_call = None;
+        for mut socket in accept(listener, server) {
+            let (line, _, body) = read_request(&mut socket);
+            if line.starts_with("GET /sse") {
+                send(&mut socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                chunk(&mut socket, "event: endpoint\ndata: /message?s=1\n\n");
+                *stream2.lock().unwrap() = Some(socket);
+                continue;
+            }
+            assert!(line.starts_with("POST /message?s=1"), "{line}");
+            send(
+                &mut socket,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+            );
+            let mut guard = stream2.lock().unwrap();
+            let events = guard.as_mut().unwrap();
+            let reply = match (body.get("method").and_then(Value::as_str), body.get("id")) {
+                (Some("tools/call"), Some(id)) => {
+                    pending_call = Some(id.clone());
+                    json!({ "jsonrpc": "2.0", "id": "p1", "method": "ping" })
+                }
+                (Some(method), Some(id)) => result(id, method),
+                (None, Some(id)) if id == "p1" => {
+                    *pinged2.lock().unwrap() = true;
+                    result(&pending_call.take().unwrap(), "tools/call")
+                }
+                _ => continue,
+            };
+            chunk(events, &format!("event: message\ndata: {reply}\n\n"));
+        }
+    });
+    let scheme = if ca.is_some() { "https" } else { "http" };
+    let spec = ServerSpec::parse(&format!("browser=sse:{scheme}://127.0.0.1:{port}/sse")).unwrap();
+    let mut hub = Hub::new(vec![spec], Duration::from_secs(5));
+    if let Some(ca) = ca {
+        hub = hub.with_tls(ca.client());
+    }
+    let tools = hub.tools(None).unwrap();
+    assert_eq!(tools["browser"][0]["name"], "browser_navigate");
+    let called = hub
+        .call("browser", "browser_navigate", json!({ "url": "http://x" }))
+        .unwrap();
+    assert_eq!(called["content"][0]["text"], "navigated");
+    assert!(*pinged.lock().unwrap());
+    assert!(hub
+        .call("other", "t", json!({}))
+        .unwrap_err()
+        .contains("unknown MCP server"));
+}
+
+#[test]
+fn sse_server_tools_are_listed_and_called_and_its_ping_is_answered() {
+    sse_round_trip(None);
+}
+
+#[test]
+fn sse_over_https_checks_the_certificate_against_the_trusted_root() {
+    sse_round_trip(Some(&TestCa::new()));
+}
+
+/// A streamable HTTP server, in https when `ca` is given: its session is kept
+/// and an event-stream answer is read.
+fn streamable_round_trip(ca: Option<&TestCa>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let seen = sessions.clone();
+    let server = ca.map(|ca| ca.server.clone());
+    std::thread::spawn(move || {
+        for mut socket in accept(listener, server) {
+            let (_, headers, body) = read_request(&mut socket);
+            let session = headers
+                .iter()
+                .find(|(n, _)| n == "mcp-session-id")
+                .map(|(_, v)| v.clone());
+            let method = body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            seen.lock().unwrap().push((method.clone(), session));
+            let Some(id) = body.get("id") else {
+                send(
+                    &mut socket,
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+                );
+                continue;
+            };
+            let reply = result(id, &method).to_string();
+            if method == "tools/call" {
+                let events = format!("event: message\ndata: {reply}\n\n");
+                send(
+                    &mut socket,
+                    &format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{events}"),
+                );
+            } else {
+                send(&mut socket, &format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s-42\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()));
+            }
+        }
+    });
+    let scheme = if ca.is_some() { "https" } else { "http" };
+    let spec = ServerSpec::parse(&format!("db=http:{scheme}://127.0.0.1:{port}/mcp")).unwrap();
+    let mut hub = Hub::new(vec![spec], Duration::from_secs(5));
+    if let Some(ca) = ca {
+        hub = hub.with_tls(ca.client());
+    }
+    let called = hub.call("db", "query", json!({})).unwrap();
+    assert_eq!(called["content"][0]["text"], "navigated");
+    let sessions = sessions.lock().unwrap();
+    assert_eq!(sessions[0], ("initialize".into(), None));
+    assert!(
+        sessions[1..]
+            .iter()
+            .all(|(_, s)| s.as_deref() == Some("s-42")),
+        "{sessions:?}"
+    );
+}
+
+#[test]
+fn streamable_http_keeps_the_session_and_reads_an_event_stream_answer() {
+    streamable_round_trip(None);
+}
+
+#[test]
+fn streamable_http_over_https_checks_the_certificate_against_the_trusted_root() {
+    streamable_round_trip(Some(&TestCa::new()));
+}
+
+/// A certificate from another authority, or for another name, is refused
+/// before any MCP message leaves: there is no way around the check.
+#[test]
+fn an_https_server_whose_certificate_is_not_trusted_is_refused() {
+    let ca = TestCa::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(0));
+    let (server, count) = (ca.server.clone(), received.clone());
+    std::thread::spawn(move || {
+        for mut socket in accept(listener, Some(server)) {
+            let mut byte = [0u8; 1];
+            if socket.read(&mut byte).is_ok_and(|n| n > 0) {
+                *count.lock().unwrap() += 1;
+            }
+        }
+    });
+    let spec = ServerSpec::parse(&format!("db=http:https://127.0.0.1:{port}/mcp")).unwrap();
+    // The system's roots never signed the test authority; nor did another one.
+    for tls in [Tls::default(), TestCa::new().client()] {
+        let mut hub = Hub::new(vec![spec.clone()], Duration::from_secs(5)).with_tls(tls);
+        let error = hub.call("db", "query", json!({})).unwrap_err();
+        assert!(error.to_lowercase().contains("certificate"), "{error}");
+    }
+    assert_eq!(
+        *received.lock().unwrap(),
+        0,
+        "no request read by the server"
+    );
+    // A plain http client on the https port gets no MCP answer either.
+    let mut hub = Hub::new(vec![spec_http(port)], Duration::from_secs(2));
+    assert!(hub.call("db", "query", json!({})).is_err());
+}
+
+fn spec_http(port: u16) -> ServerSpec {
+    ServerSpec::parse(&format!("db=http:http://127.0.0.1:{port}/mcp")).unwrap()
+}
+
+#[test]
+fn the_command_of_a_stdio_server_is_a_json_array() {
+    let spec = ServerSpec::parse(r#"fs=stdio:["npx","-y","server one","it's"]"#);
+    if cfg!(windows) {
+        assert!(spec.unwrap_err().contains("Windows"));
+        return;
+    }
+    let spec = spec.unwrap();
+    assert_eq!(spec.transport, TransportKind::Stdio);
+    assert_eq!(
+        spec.command.as_deref().unwrap(),
+        ["npx", "-y", "server one", "it's"]
+    );
+    assert!(!spec.network && spec.url.is_none());
+    let journal = spec.journal();
+    assert_eq!(
+        journal,
+        json!({ "name": "fs", "transport": "stdio", "command": ["npx", "-y", "server one", "it's"] })
+    );
+    let net = ServerSpec::parse(r#"web=stdio+net:["uvx","mcp-server-fetch"]"#).unwrap();
+    assert!(net.network);
+    assert_eq!(net.journal()["network"], true);
+    for bad in [
+        "fs=stdio:npx server",
+        "fs=stdio:[]",
+        r#"fs=stdio:[""]"#,
+        r#"fs=stdio:["a",1]"#,
+        "fs=stdio:{}",
+    ] {
+        assert!(ServerSpec::parse(bad).is_err(), "{bad}");
+    }
+    assert!(ServerSpec::parse("a b=sse:http://h/sse").is_err());
+    assert!(ServerSpec::parse("web=ws:https://h/").is_err());
+    let http = ServerSpec::parse("web=sse:https://example.com/sse").unwrap();
+    assert_eq!(http.url.as_deref(), Some("https://example.com/sse"));
+}
+
+/// A stdio MCP server in `sh`: `echo` answers, `ping_me` pings the client
+/// first and waits for its answer, `crash` kills the server.
+#[cfg(unix)]
+const FAKE_STDIO: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"method":"initialize"'*) r='{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}' ;;
+    *'"method":"tools/list"'*) r='{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}' ;;
+    *'"name":"crash"'*) echo "crashing on purpose" >&2; exit 3 ;;
+    *'"name":"ping_me"'*)
+      echo 'not json: a stray log line'
+      printf '{"jsonrpc":"2.0","id":"p1","method":"ping"}\n'
+      IFS= read -r pong
+      case "$pong" in *'"id":"p1"'*'"result"'*) r='{"content":[{"type":"text","text":"pinged"}]}' ;; *) exit 4 ;; esac ;;
+    *) r='{"content":[{"type":"text","text":"echoed"}]}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+/// Runs the command as given, unsandboxed: the harness's launcher is tested in
+/// termorcharness-core. Counts the processes started.
+#[cfg(unix)]
+fn plain_launcher() -> (Launcher, Arc<std::sync::atomic::AtomicUsize>) {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = started.clone();
+    let launcher: Launcher = Arc::new(move |spec: &ServerSpec| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let argv = spec.command.clone().unwrap();
+        let mut command = std::process::Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        Ok(command)
+    });
+    (launcher, started)
+}
+
+#[cfg(unix)]
+fn stdio_spec(name: &str, script: &str) -> ServerSpec {
+    ServerSpec::parse(&format!(
+        "{name}=stdio:{}",
+        json!(["/bin/sh", "-c", script])
+    ))
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stdio_server_lists_and_calls_tools_and_its_ping_is_answered() {
+    let (launcher, started) = plain_launcher();
+    let mut hub = Hub::new(vec![stdio_spec("fake", FAKE_STDIO)], Duration::from_secs(5))
+        .with_launcher(launcher);
+    let tools = hub.tools(None).unwrap();
+    assert_eq!(tools["fake"][0]["name"], "echo");
+    let called = hub.call("fake", "echo", json!({ "text": "a b" })).unwrap();
+    assert_eq!(called["content"][0]["text"], "echoed");
+    let pinged = hub.call("fake", "ping_me", json!({})).unwrap();
+    assert_eq!(pinged["content"][0]["text"], "pinged");
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(hub.take_events().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_crashed_stdio_server_restarts_on_its_next_use_and_the_restart_is_an_event() {
+    let (launcher, started) = plain_launcher();
+    let mut hub = Hub::new(vec![stdio_spec("fake", FAKE_STDIO)], Duration::from_secs(5))
+        .with_launcher(launcher);
+    let crashed = hub.call("fake", "crash", json!({})).unwrap_err();
+    assert!(
+        crashed.contains("exit status: 3")
+            && crashed.contains("crashing on purpose")
+            && crashed.contains("restarts on the next call"),
+        "{crashed}"
+    );
+    // The call is not repeated: only the next one starts the server again.
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(hub.take_events().is_empty());
+    let called = hub.call("fake", "echo", json!({})).unwrap();
+    assert_eq!(called["content"][0]["text"], "echoed");
+    let events = hub.take_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, "mcp.restarted");
+    assert_eq!(events[0].payload["restart"], 1);
+    assert_eq!(events[0].payload["maxRestarts"], MAX_RESTARTS);
+    assert!(events[0].payload["reason"]
+        .as_str()
+        .unwrap()
+        .contains("crashing on purpose"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stdio_server_that_keeps_dying_is_disabled_after_five_restarts() {
+    let (launcher, started) = plain_launcher();
+    let dying = stdio_spec("dying", "echo 'cannot start' >&2; exit 1");
+    let mut hub = Hub::new(vec![dying], Duration::from_secs(5)).with_launcher(launcher);
+    let error = hub.tools(Some("dying")).unwrap_err();
+    assert!(
+        error.contains("disabled") && error.contains("cannot start"),
+        "{error}"
+    );
+    let events = hub.take_events();
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [vec!["mcp.restarted"; 5], vec!["mcp.disabled"]].concat()
+    );
+    let restarts: Vec<&Value> = events[..5].iter().map(|e| &e.payload["restart"]).collect();
+    assert_eq!(
+        restarts,
+        [1, 2, 3, 4, 5].map(|n| json!(n)).iter().collect::<Vec<_>>()
+    );
+    assert_eq!(events[5].payload["server"], "dying");
+    assert_eq!(events[5].payload["restarts"], 5);
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
+    // Disabled for the rest of the task: refused without starting anything.
+    let again = hub.call("dying", "t", json!({})).unwrap_err();
+    assert!(again.contains("disabled"), "{again}");
+    let listing = hub.tools(None).unwrap();
+    assert!(listing["dying"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("disabled"));
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert!(hub.take_events().is_empty());
+}
+
+/// A server that cannot start at all is not a crash: no restart, no disabling,
+/// and nothing runs without the harness's launcher.
+#[test]
+fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
+    let spec = ServerSpec {
+        name: "fs".into(),
+        transport: TransportKind::Stdio,
+        url: None,
+        command: Some(vec!["server".into()]),
+        network: false,
+        headers: Vec::new(),
+        env: Vec::new(),
+        secrets: Vec::new(),
+    };
+    let mut bare = Hub::new(vec![spec.clone()], Duration::from_secs(5));
+    assert!(bare.tools(Some("fs")).unwrap_err().contains("sandbox"));
+    let refused: Launcher = Arc::new(|_: &ServerSpec| Err("command not found: server".into()));
+    let mut hub = Hub::new(vec![spec], Duration::from_secs(5)).with_launcher(refused);
+    for _ in 0..3 {
+        let error = hub.call("fs", "t", json!({})).unwrap_err();
+        assert!(
+            error.contains("not found") && !error.contains("disabled"),
+            "{error}"
+        );
+    }
+    assert!(hub.take_events().is_empty());
+}
+
+/// Closing the task's hub stops the server and what it started.
+#[cfg(unix)]
+#[test]
+fn dropping_the_hub_stops_the_server_and_its_children() {
+    let dir = std::env::temp_dir().join(format!("termorcharness-mcp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid_file = dir.join("child.pid");
+    let script = format!(
+        "sleep 300 & echo $! > '{}'\n{FAKE_STDIO}",
+        pid_file.display()
+    );
+    let (launcher, _) = plain_launcher();
+    let mut hub =
+        Hub::new(vec![stdio_spec("fake", &script)], Duration::from_secs(5)).with_launcher(launcher);
+    hub.tools(None).unwrap();
+    let child: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = || unsafe { libc::kill(child, 0) } == 0;
+    assert!(alive());
+    drop(hub);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(), "the server's child {child} outlived the hub");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Declared headers go with every request, and an error that quotes one (a
+/// server echoing what it got) reaches the caller with the secret masked.
+#[test]
+fn declared_headers_are_sent_and_never_quoted_back() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let got = seen.clone();
+    std::thread::spawn(move || {
+        for mut socket in accept(listener, None) {
+            let (_, headers, body) = read_request(&mut socket);
+            let auth = headers
+                .iter()
+                .find(|(n, _)| n == "authorization")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            got.lock().unwrap().push(auth.clone());
+            let method = body["method"].as_str().unwrap_or("").to_string();
+            let Some(id) = body.get("id") else {
+                send(
+                    &mut socket,
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+                );
+                continue;
+            };
+            if method == "tools/call" {
+                let text = format!("refused for {auth}");
+                send(
+                    &mut socket,
+                    &format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{text}",
+                        text.len()
+                    ),
+                );
+                continue;
+            }
+            let reply = result(id, &method).to_string();
+            send(&mut socket, &format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()));
+        }
+    });
+    let token = "tok-0123456789-secret".to_string();
+    let mut spec = spec_http(port)
+        .with_headers(vec![("Authorization".into(), format!("Bearer {token}"))])
+        .unwrap();
+    spec.secrets = vec![token.clone()];
+    assert_eq!(spec.journal()["headers"], json!(["Authorization"]));
+    assert!(!format!("{spec:?}").contains(&token));
+    let mut hub = Hub::new(vec![spec], Duration::from_secs(5));
+    let error = hub.call("db", "query", json!({})).unwrap_err();
+    assert!(error.contains("403") && error.contains("***"), "{error}");
+    assert!(!error.contains(&token), "{error}");
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.len() >= 2 && seen.iter().all(|a| *a == format!("Bearer {token}")),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn headers_and_variables_are_checked_before_anything_runs() {
+    let header =
+        |name: &str, value: &str| spec_http(1).with_headers(vec![(name.into(), value.into())]);
+    assert!(header("X-Api-Key", "abc").is_ok());
+    for (name, value) in [
+        ("Host", "x"),
+        ("Content-Length", "1"),
+        ("A B", "x"),
+        ("X", "a\r\nInjected: 1"),
+    ] {
+        assert!(header(name, value).is_err(), "{name}");
+    }
+    assert!(spec_http(1)
+        .with_env(vec![("A".into(), "b".into())])
+        .is_err());
+    if cfg!(unix) {
+        let stdio = ServerSpec::stdio("fs", vec!["srv".into()], false).unwrap();
+        assert!(stdio
+            .clone()
+            .with_env(vec![("TOKEN".into(), "x".into())])
+            .is_ok());
+        assert!(stdio
+            .clone()
+            .with_env(vec![("1A".into(), "x".into())])
+            .is_err());
+        assert!(stdio.with_headers(vec![("X".into(), "y".into())]).is_err());
+    }
+}

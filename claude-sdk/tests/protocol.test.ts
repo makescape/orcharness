@@ -3,9 +3,9 @@ import { PassThrough } from 'node:stream'
 import { argumentsFor, frameReader, InputQueue } from '../src/protocol'
 
 describe('SDK transport boundaries', () => {
-  test('accepts the Codeharness bridge arguments emitted by the Rust adapter', () => {
-    const base = ['--codeharness-sdk-cli', '/bin/claude', '--tools', '']
-    for (const option of ['--codeharness-sdk-session', '--codeharness-sdk-resume']) {
+  test('accepts the Termorcharness bridge arguments emitted by the Rust adapter', () => {
+    const base = ['--termorcharness-sdk-cli', '/bin/claude', '--tools', '']
+    for (const option of ['--termorcharness-sdk-session', '--termorcharness-sdk-resume']) {
       const args = argumentsFor([...base, option, 'session-id'])
       expect(args.executable).toBe('/bin/claude')
       expect(args.values.get(option)).toBe('session-id')
@@ -13,9 +13,9 @@ describe('SDK transport boundaries', () => {
   })
 
   test('rejects native tools and unknown flags', () => {
-    expect(() => argumentsFor(['--codeharness-sdk-cli', '/bin/claude', '--tools', 'Bash'])).toThrow()
-    expect(() => argumentsFor(['--codeharness-sdk-cli', '/bin/claude', '--tools', '', '--settings', 'x'])).toThrow()
-    expect(() => argumentsFor(['--codeharness-sdk-cli', 'claude', '--tools', ''])).toThrow()
+    expect(() => argumentsFor(['--termorcharness-sdk-cli', '/bin/claude', '--tools', 'Bash'])).toThrow()
+    expect(() => argumentsFor(['--termorcharness-sdk-cli', '/bin/claude', '--tools', '', '--settings', 'x'])).toThrow()
+    expect(() => argumentsFor(['--termorcharness-sdk-cli', 'claude', '--tools', ''])).toThrow()
   })
   test('preserves messages queued during a tool call and closes', async () => {
     const queue = new InputQueue<string>()

@@ -1,4 +1,4 @@
-"""Existing codeharnessd JSON-lines transport and read-only durable evidence."""
+"""Existing termorcharnessd JSON-lines transport and read-only durable evidence."""
 import contextlib
 import json
 import os
@@ -98,17 +98,17 @@ class Rpc:
 def daemon(binary, directory, flags, profile, deadline):
     data = directory / "d"
     data.mkdir(mode=0o700)
-    short = data / "codeharnessd.sock"
+    short = data / "termorcharnessd.sock"
     if len(os.fsencode(short)) >= 104:
         raise RunError("Unix socket path is too long; choose a shorter campaign path under /tmp")
     settings = directory / "config"
     settings.mkdir(mode=0o700)
     env = os.environ.copy()
-    env["CODEHARNESS_FLAGS"] = ",".join(f"{name}={'on' if enabled else 'off'}" for name, enabled in flags.items())
+    env["TERMORCHARNESS_FLAGS"] = ",".join(f"{name}={'on' if enabled else 'off'}" for name, enabled in flags.items())
     env["XDG_CONFIG_HOME"] = str(settings)
     # Every job chooses one executable and one otherwise unmodified operator profile.
     if profile is not None:
-        env["CODEHARNESS_CODEX"] = profile["codex"]
+        env["TERMORCHARNESS_CODEX"] = profile["codex"]
         env["CODEX_HOME"] = profile["codexHome"]
     with (directory / "daemon.log").open("wb") as log, (directory / "rpc.jsonl").open("w") as traffic:
         process = subprocess.Popen([binary, "--data", str(data)], env=env, start_new_session=True,
@@ -118,14 +118,14 @@ def daemon(binary, directory, flags, profile, deadline):
             until = min(deadline, time.monotonic() + 15)
             while time.monotonic() < until:
                 if process.poll() is not None:
-                    raise RunError(f"codeharnessd exited at startup ({process.returncode}); see daemon.log")
+                    raise RunError(f"termorcharnessd exited at startup ({process.returncode}); see daemon.log")
                 try:
                     rpc = Rpc(short, traffic, deadline)
                     break
                 except (FileNotFoundError, ConnectionRefusedError):
                     time.sleep(0.05)
             if rpc is None:
-                raise RunError("codeharnessd never opened its Unix socket")
+                raise RunError("termorcharnessd never opened its Unix socket")
             yield rpc, data
         finally:
             try:
@@ -205,11 +205,11 @@ def arm_flags(arm):
 def check_host(rpc):
     status = rpc.call("harness_status")
     if not status["available"]:
-        raise RunError(f"codeharness unavailable: {status.get('reason')}")
+        raise RunError(f"termorcharness unavailable: {status.get('reason')}")
     if status.get("sandbox") in (None, "host", "container") or status.get("engineSandbox") is not True:
         raise RunError("Native sandbox with engine isolation is required")
     if any((status.get(key) or 0) < 1 for key in ("poolProtocol", "planControlProtocol", "reviewProtocol")):
-        raise RunError("codeharnessd does not report native plan control, shared budget and review protocols")
+        raise RunError("termorcharnessd does not report native plan control, shared budget and review protocols")
     return status
 
 
@@ -223,7 +223,7 @@ def check_profile(rpc, profile):
     instances = rpc.call("harness_provider_instances")
     instance = next((row for row in instances if row["id"] == profile["instance"] and row["driver"] == "codex"), None)
     if instance is None:
-        raise RunError("The chosen Codex instance is absent from the fresh codeharness host")
+        raise RunError("The chosen Codex instance is absent from the fresh termorcharness host")
     availability = instance.get("availability", {})
     if availability.get("state") != "ready":
         raise RunError(f"The chosen Codex instance is not ready: {availability.get('reason', availability.get('state'))}")

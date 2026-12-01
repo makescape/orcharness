@@ -2,12 +2,12 @@
 //! carried on across a stop of the harness in the middle, without a duplicate.
 use crate::support::Collect;
 use crate::workers::{answer, coordinator, eventually, kinds, setup, tool, write, Gate, Workers};
-use codeharness::engine::ScriptedEngine;
-use codeharness::harness::{replay_plans, NodeState, WorkerSource, WorkerState};
-use codeharness::{Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use termorcharness::engine::ScriptedEngine;
+use termorcharness::harness::{replay_plans, NodeState, WorkerSource, WorkerState};
+use termorcharness::{Harness, HarnessConfig};
 
 fn plan(c: &str) -> Value {
     json!({ "tasks": [
@@ -267,6 +267,50 @@ fn wait_and_result_take_the_id_of_a_plan_node() {
 /// DEV-ESC-116: interrupting the coordinator while it waits stops its workers, which
 /// frees their places; no other node of the plan starts in their stead during that
 /// turn. The node left stays pending and starts at the next turn.
+/// A stop of the coordinator's turn alone (a close, a delete: no interruption, no
+/// `agents_stop`) ends its `wait` at once instead of its 60 s.
+#[test]
+fn a_stop_of_the_turn_ends_wait_at_once() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "plan-s");
+    let plan = json!({ "tasks": [{ "id": "a", "title": "a", "prompt": "hang" }] });
+    let mut engine = ScriptedEngine::new(vec![
+        tool("plan", "plan_tasks", plan),
+        tool("wait", "wait", json!({ "timeout": 60 })),
+    ]);
+    let control = task.turn_control();
+    let harness = Arc::clone(&at.harness);
+    let stop = std::thread::spawn(move || {
+        eventually("the worker at work", || {
+            worker_tasks(&harness, "plan-s").len() == 1
+        });
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        control.stop("la session a été fermée");
+        std::time::Instant::now()
+    });
+    let ran = at.harness.run_turn(&mut task, "Planifie", &mut engine);
+    let ended = std::time::Instant::now();
+    let stopped_at = stop.join().unwrap();
+    at.workers.release.store(true, Ordering::SeqCst);
+    // From the stop itself: `wait` looks every 250 ms, then the checkpoint. A regression
+    // waits out the 60 s.
+    let after = ended.saturating_duration_since(stopped_at);
+    assert!(
+        after < std::time::Duration::from_secs(2),
+        "wait ended {after:?} after the stop"
+    );
+    assert!(
+        matches!(ran, Err(termorcharness::HarnessError::Stopped(_))),
+        "{ran:?}"
+    );
+    let waited = answer(&at.harness, "plan-s", "wait");
+    assert!(
+        waited.contains("The turn was stopped (la session a été fermée)."),
+        "{waited}"
+    );
+    at.harness.close_task(task).unwrap();
+}
+
 #[test]
 fn an_interruption_during_wait_starts_no_other_node() {
     let Some(at) = setup() else { return };
@@ -411,7 +455,7 @@ fn a_paused_plan_keeps_ready_steps_on_hold_across_reopen() {
 }
 
 fn automatic_flags(config: &mut HarnessConfig, extra: &str) {
-    config.flags = codeharness::flags::Flags::load(
+    config.flags = termorcharness::flags::Flags::load(
         &config.data_dir,
         Some(&format!("plan.auto-advance,{extra}")),
         &[],
@@ -713,7 +757,7 @@ fn automatic_plan_keeps_the_first_accepted_checkpoint_after_pause_and_new_worker
     crate::support::git(&at.repo, &["gc", "--prune=now"]);
     assert_eq!(
         task.worktree
-            .commit_of(&format!("refs/codeharness/plans/plan-frozen/{first}"))
+            .commit_of(&format!("refs/termorcharness/plans/plan-frozen/{first}"))
             .unwrap(),
         first
     );
@@ -812,8 +856,8 @@ fn automatic_plan_rejects_a_stale_result_and_an_unresolved_launch_intent() {
 
 #[test]
 fn automatic_plan_holds_after_permission_change_and_incomplete_budget() {
-    use codeharness::harness::Budget;
-    use codeharness::permissions::PermissionMode;
+    use termorcharness::harness::Budget;
+    use termorcharness::permissions::PermissionMode;
 
     let Some(at) = crate::workers::setup_with(|config| {
         automatic_flags(config, "orchestration.pool");
@@ -870,9 +914,9 @@ fn automatic_plan_holds_after_permission_change_and_incomplete_budget() {
 
 #[test]
 fn automatic_plan_holds_a_local_budget_after_a_failed_partially_measured_turn() {
-    use codeharness::engine::{Engine, EngineError, EngineStep, ToolResult};
-    use codeharness::harness::Budget;
-    use codeharness::usage::TokenUsage;
+    use termorcharness::engine::{Engine, EngineError, EngineStep, ToolResult};
+    use termorcharness::harness::Budget;
+    use termorcharness::usage::TokenUsage;
 
     struct FailsAfterUsage(bool);
     impl Engine for FailsAfterUsage {
@@ -946,7 +990,7 @@ fn automatic_plan_holds_a_local_budget_after_a_failed_partially_measured_turn() 
 
 #[test]
 fn automatic_plan_holds_when_a_local_budget_is_added_after_unmeasured_usage() {
-    use codeharness::harness::Budget;
+    use termorcharness::harness::Budget;
 
     let Some(at) = crate::workers::setup_with(|config| automatic_flags(config, "")) else {
         return;
@@ -1021,7 +1065,7 @@ fn initial_revision_worker(
     at: &crate::workers::Setup,
     id: &str,
     extra: usize,
-) -> codeharness::Task {
+) -> termorcharness::Task {
     let mut task = coordinator(at, id);
     let mut nodes = vec![json!({"id":"a", "title":"a", "prompt":write("one.txt", "one\n")})];
     for index in 0..extra {
@@ -1058,8 +1102,8 @@ fn revision_of(at: &crate::workers::Setup, id: &str) -> Value {
     }})
 }
 
-fn allow_revision(card: &codeharness::permissions::Card, at: &crate::workers::Setup) {
-    use codeharness::permissions::{Answer, Decision, Scope};
+fn allow_revision(card: &termorcharness::permissions::Card, at: &crate::workers::Setup) {
+    use termorcharness::permissions::{Answer, Decision, Scope};
     assert!(!card.groupable);
     at.gate.answer(
         &card.id,
@@ -1152,7 +1196,7 @@ fn plan_revision_asks_in_auto_mode_and_reopens_a_durable_approval_exactly_once()
 
 #[test]
 fn durable_revision_returns_before_the_answer_and_reopens_without_a_model_turn() {
-    use codeharness::permissions::{Decision, Scope};
+    use termorcharness::permissions::{Decision, Scope};
     let Some(at) = crate::workers::setup_with(|config| automatic_flags(config, "plan.revision"))
     else {
         return;
@@ -1187,7 +1231,7 @@ fn durable_revision_returns_before_the_answer_and_reopens_without_a_model_turn()
         .unwrap()
         .pop()
         .unwrap();
-    let approved = codeharness::permissions::Answer {
+    let approved = termorcharness::permissions::Answer {
         decision: Decision::Allow,
         scope: Scope::Task,
     };
@@ -1266,7 +1310,7 @@ fn plan_revision_rejects_stale_evidence_and_an_existing_node_without_approval() 
 
 #[test]
 fn plan_revision_holds_a_human_decision_when_the_shared_budget_changes() {
-    use codeharness::harness::Budget;
+    use termorcharness::harness::Budget;
     let Some(at) = crate::workers::setup_with(|config| {
         automatic_flags(config, "plan.revision,orchestration.pool");
     }) else {
@@ -1356,5 +1400,164 @@ fn plan_revision_respects_total_capacity_and_is_off_by_default() {
             disabled.workers.as_ref(),
             "fin du test",
         )
+        .unwrap();
+}
+
+/// The relay scenario: worker A writes half its work, then its account's weekly quota
+/// runs out; B finishes. The plan never marks A failed and the integration waits. A late
+/// result of the old A is not taken. The harness restarts in the middle of the relay; A
+/// goes on, on its relay, from the file it already wrote; then only the integration starts,
+/// on the results accepted for A and B.
+#[test]
+fn an_automatic_plan_waits_for_a_worker_relayed_after_its_quota_ran_out() {
+    let flags = "quota.fallback";
+    let Some(at) = crate::workers::setup_with(|config| automatic_flags(config, flags)) else {
+        return;
+    };
+    let id = "plan-relay";
+    let mut task = coordinator(&at, id);
+    let mut engine = ScriptedEngine::new(vec![tool(
+        "plan",
+        "plan_tasks",
+        json!({"tasks": [
+            {"id":"a", "title":"A", "prompt":"quota-refused"},
+            {"id":"b", "title":"B", "prompt":write("two.txt", "two\n")},
+            {"id":"c", "title":"Intégration", "prompt":write("three.txt", "three\n"), "after":["a","b"]}
+        ]}),
+    )]);
+    at.harness.run_turn(&mut task, "Plan", &mut engine).unwrap();
+    let (a, b) = ("plan-relay-w1", "plan-relay-w2");
+    eventually("A refused, B done", || {
+        at.workers.state(a) == WorkerState::Idle && at.workers.state(b) == WorkerState::Idle
+    });
+    let failed = kinds(&at.harness, a, "turn.failed");
+    assert_eq!(failed[0]["refusal"]["kind"], "quota");
+    at.harness.advance_automatic_plans(&task).unwrap();
+    let plan = &at.harness.plans_of(id).unwrap()[0];
+    assert_eq!(
+        plan.nodes[0].state,
+        NodeState::Working,
+        "A awaits its relay"
+    );
+    assert_eq!(plan.nodes[1].state, NodeState::Done);
+    assert_eq!(
+        plan.nodes[2].state,
+        NodeState::Pending,
+        "the integration waits"
+    );
+    assert_eq!(worker_tasks(&at.harness, id).len(), 2);
+    assert!(!kinds(&at.harness, id, "plan.node")
+        .iter()
+        .any(|node| node["node"] == "a" && node["state"] == "failed"));
+
+    // A late end of the refused turn, after its failure: never A's result.
+    let journal = at.harness.journal();
+    let late_seq = journal
+        .append(
+            a,
+            Some(1),
+            "turn.finished",
+            json!({ "checkpoint": task.worktree.base, "completion": null }),
+        )
+        .unwrap();
+    // The relay decides and switches the worker's engine, then the daemon stops.
+    let failed_seq = journal
+        .task_events(a)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "turn.failed")
+        .unwrap()
+        .seq;
+    journal
+        .append(
+            a,
+            None,
+            "engine.scripted.quota_fallback",
+            json!({"decision":"switch","from":"scripted","to":"scripted-b","home":"scripted",
+                "cause":{"failedSeq":failed_seq,"refusal":{"kind":"quota","limit":"seven_day"}}}),
+        )
+        .unwrap();
+    journal
+        .append(
+            a,
+            None,
+            "task.engine_changed",
+            json!({"from":"scripted","to":"scripted","fromInstance":"scripted","toInstance":"scripted-b"}),
+        )
+        .unwrap();
+    at.workers.stop(a);
+    at.workers.stop(b);
+    eventually("old sessions closed", || {
+        at.workers.state(a) == WorkerState::Closed && at.workers.state(b) == WorkerState::Closed
+    });
+    drop(task);
+
+    // A new harness on the same data: the plan still waits for A, the late end ignored.
+    let gate = Arc::new(Gate::default());
+    let mut config = HarnessConfig::new(&at.data);
+    automatic_flags(&mut config, flags);
+    let harness =
+        Arc::new(Harness::open(config, gate.clone(), Arc::new(Collect::default())).unwrap());
+    let workers = Workers::new(&harness, &gate);
+    let mut task = harness.reopen_task(id).unwrap().task;
+    assert!(task.set_workers(workers.clone()));
+    harness.advance_automatic_plans(&task).unwrap();
+    let plan = &harness.plans_of(id).unwrap()[0];
+    assert_eq!(
+        plan.nodes[0].state,
+        NodeState::Working,
+        "{:?}",
+        plan.nodes[0]
+    );
+    assert_eq!(plan.nodes[2].state, NodeState::Pending);
+    assert_eq!(worker_tasks(&harness, id).len(), 2);
+
+    // The relay resumes A: same task, same worktree, the half already there.
+    let mut relayed = harness.reopen_task(a).unwrap().task;
+    let mut engine = ScriptedEngine::from_cells(&[
+        "text = open('partial.txt').read()\ntermorcharness.write_file('done.txt', text + 'fin\\n')",
+    ]);
+    harness
+        .run_turn(&mut relayed, "Continue on the relay", &mut engine)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(relayed.worktree.path.join("done.txt")).unwrap(),
+        "moitié\nfin\n"
+    );
+    harness.close_task(relayed).unwrap();
+
+    // Now A's result is accepted, and the integration starts on A's and B's.
+    harness.advance_automatic_plans(&task).unwrap();
+    let accepted = kinds(&harness, id, "plan.node");
+    let a_done = accepted
+        .iter()
+        .find(|node| node["node"] == "a" && node["state"] == "done")
+        .expect("A accepted");
+    let finished = kinds(&harness, a, "turn.finished");
+    let relayed_commit = finished.last().unwrap()["checkpoint"].clone();
+    assert_eq!(a_done["accepted"]["commit"], relayed_commit);
+    assert_ne!(a_done["accepted"]["commit"], json!(task.worktree.base));
+    assert!(harness
+        .journal()
+        .task_events(a)
+        .unwrap()
+        .iter()
+        .any(|e| e.seq == late_seq.seq));
+    assert_eq!(
+        worker_tasks(&harness, id).len(),
+        3,
+        "the integration started"
+    );
+    let c = "plan-relay-w3";
+    eventually("integration done", || workers.state(c) == WorkerState::Idle);
+    harness.advance_automatic_plans(&task).unwrap();
+    let plan = &harness.plans_of(id).unwrap()[0];
+    assert!(
+        plan.nodes.iter().all(|node| node.state == NodeState::Done),
+        "{:?}",
+        plan.nodes
+    );
+    harness
+        .stop_workers(id, workers.as_ref(), "fin du test")
         .unwrap();
 }

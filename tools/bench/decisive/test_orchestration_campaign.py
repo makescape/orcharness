@@ -72,7 +72,7 @@ class CampaignTests(unittest.TestCase):
             raise ShutdownUncertain("daemon shutdown not confirmed; unsupported guarded RPC")
 
         with tempfile.TemporaryDirectory() as temporary:
-            binary = Path(temporary) / "codeharnessd"
+            binary = Path(temporary) / "termorcharnessd"
             binary.write_text("fixture")
             binary.chmod(0o700)
             profile = {"codex": "/fake", "codexHome": "/fake", "instance": "fixture", "model": "fixture", "effort": "low"}
@@ -117,22 +117,22 @@ class CampaignTests(unittest.TestCase):
             shutdown_daemon(rpc, SimpleNamespace(pid=42), Path("/tmp/campaign"))
         self.assertEqual(rpc.methods, ["server_shutdown_for_update"])
 
-    def test_cross_inventory_records_codeharness_without_starting_its_daemon(self):
+    def test_cross_inventory_records_termorcharness_without_starting_its_daemon(self):
         from orchestration_campaign import cross_inventory
         with tempfile.TemporaryDirectory() as tmp:
-            binary = Path(tmp) / "codeharnessd"
+            binary = Path(tmp) / "termorcharnessd"
             binary.write_bytes(b"not an executable daemon")
             binary.chmod(0o700)
             with patch("orchestration_campaign.shutil.which", return_value=None), \
                  patch("orchestration_campaign.version", return_value=None) as read_version:
                 rows = cross_inventory(binary)
             self.assertTrue(all(call.args == (None,) for call in read_version.call_args_list))
-            codeharness = next(row for row in rows if row["runtime"] == "codeharness")
-            self.assertEqual(codeharness["path"], str(binary))
-            self.assertEqual(codeharness["sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
-            self.assertIsNone(codeharness["version"])
-            self.assertFalse(codeharness["eligible"])
-            self.assertIn("unverified", codeharness["blocker"])
+            termorcharness = next(row for row in rows if row["runtime"] == "termorcharness")
+            self.assertEqual(termorcharness["path"], str(binary))
+            self.assertEqual(termorcharness["sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
+            self.assertIsNone(termorcharness["version"])
+            self.assertFalse(termorcharness["eligible"])
+            self.assertIn("unverified", termorcharness["blocker"])
             with patch("orchestration_campaign.shutil.which", return_value=None), \
                  patch("orchestration_campaign.version", return_value=None), \
                  patch("orchestration_campaign.digest", side_effect=OSError("unreadable")):
@@ -150,7 +150,7 @@ class CampaignTests(unittest.TestCase):
 
         with patch("orchestration_campaign.shutil.which", side_effect=which), \
              patch("orchestration_campaign.version", return_value="fixture-version"):
-            rows = cross_inventory(Path("/definitely-not-a-codeharness-binary"))
+            rows = cross_inventory(Path("/definitely-not-a-termorcharness-binary"))
         deepseek = next(row for row in rows if row["runtime"] == "DeepSeek Harness")
         self.assertIn("dsh", seen)
         self.assertEqual(deepseek["executable"], "dsh")
@@ -361,12 +361,12 @@ class CampaignTests(unittest.TestCase):
                 carried_expense([path, other])
 
     def test_preregistration_admits_no_assignment_and_refuses_changed_input(self):
-        protocol = PROTOCOL_PATH.with_name("codeharness-orchestration-240k.json")
+        protocol = PROTOCOL_PATH.with_name("termorcharness-orchestration-240k.json")
         self.assertEqual(schedule(json.loads(protocol.read_text())),
                          schedule(json.loads(PROTOCOL_PATH.read_text())))
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            binary = directory / "codeharnessd"
+            binary = directory / "termorcharnessd"
             binary.write_bytes(b"frozen daemon")
             config = {"codex": str(binary)}
             args = SimpleNamespace(binary=binary, profile=None, approval_files=True, protocol=protocol,
@@ -465,13 +465,13 @@ class CampaignTests(unittest.TestCase):
         self.assertFalse(safe_bootstrap_card(card, Path("/repo"), "desk-campaign"))
 
 
-@unittest.skipUnless(os.environ.get("CODEHARNESS_CAMPAIGN_NATIVE_TEST"), "requires opt-in native codeharnessd smoke test")
+@unittest.skipUnless(os.environ.get("TERMORCHARNESS_CAMPAIGN_NATIVE_TEST"), "requires opt-in native termorcharnessd smoke test")
 class NativeGateTest(unittest.TestCase):
     def standalone_fake(self, root, scenario=""):
-        release = ROOT / "crates/codeharness-engine-codex/src/release.rs"
+        release = ROOT / "crates/termorcharness-engine-codex/src/release.rs"
         version = next(line.split('"')[1] for line in release.read_text().splitlines()
                        if line.startswith("pub const CODEX_VERSION:"))
-        source = (ROOT / "crates/codeharness-engine-codex/tests/fake_app_server.py").read_text()
+        source = (ROOT / "crates/termorcharness-engine-codex/tests/fake_app_server.py").read_text()
         prelude = (
             f"#!{sys.executable}\nimport os, sys\n"
             f"os.environ.update(FAKE_VERSION={version!r}, FAKE_LOG=os.devnull, FAKE_SIGNED_IN='1')\n"
@@ -489,7 +489,7 @@ class NativeGateTest(unittest.TestCase):
         return {"codex": str(program), "codexHome": str(root / "codex-home")}
 
     def test_native_budget_trust_gate_precedes_any_engine_turn(self):
-        binary = Path(os.environ["CODEHARNESS_CAMPAIGN_NATIVE_TEST"]).resolve()
+        binary = Path(os.environ["TERMORCHARNESS_CAMPAIGN_NATIVE_TEST"]).resolve()
         with tempfile.TemporaryDirectory(prefix="esc-smoke-", dir="/tmp") as temporary:
             root = Path(temporary)
             profile = self.standalone_fake(root)
@@ -522,7 +522,7 @@ class NativeGateTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "fixture uses the Linux system Python")
     def test_a_real_long_python_preparation_keeps_the_daemon_and_data_after_timeout(self):
-        binary = Path(os.environ["CODEHARNESS_CAMPAIGN_NATIVE_TEST"]).resolve()
+        binary = Path(os.environ["TERMORCHARNESS_CAMPAIGN_NATIVE_TEST"]).resolve()
         with tempfile.TemporaryDirectory(prefix="esc-pyhold-", dir="/tmp") as temporary:
             root = Path(temporary)
             tools = root / "bin"
@@ -547,7 +547,7 @@ class NativeGateTest(unittest.TestCase):
                         self.assertTrue(entered.exists(), "Python preparation never reached the held venv")
                         # A timed-out RPC may still receive its late reply: never reuse that connection.
                         with (run / "timeout-probe.jsonl").open("w") as traffic:
-                            probe = Rpc(data / "codeharnessd.sock", traffic, time.monotonic() + 3)
+                            probe = Rpc(data / "termorcharnessd.sock", traffic, time.monotonic() + 3)
                             try:
                                 with self.assertRaisesRegex(ShutdownUncertain, "preserve"):
                                     shutdown_daemon(probe, SimpleNamespace(pid=0), run, timeout=0.2)
@@ -570,9 +570,9 @@ class NativeGateTest(unittest.TestCase):
                 self.check_native_delivery("revision", family)
 
     def check_native_delivery(self, arm, family="simple"):
-        binary = Path(os.environ["CODEHARNESS_CAMPAIGN_NATIVE_TEST"]).resolve()
+        binary = Path(os.environ["TERMORCHARNESS_CAMPAIGN_NATIVE_TEST"]).resolve()
         case = Case(family, 31)
-        codes = {f"campaign-write-{name}": f"codeharness.write_file({name!r}, {content!r})"
+        codes = {f"campaign-write-{name}": f"termorcharness.write_file({name!r}, {content!r})"
                  for name, content in (case.parts() | case.discovery()).items()}
         nodes = [{"id": Path(name).stem, "title": f"Produce {name}", "prompt": f"campaign-write-{name}"}
                  for name in case.parts()]

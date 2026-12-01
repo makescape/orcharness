@@ -5,8 +5,10 @@
 Text appears while the model writes it: `EngineStep::Delta` (`stream_event` via `--include-partial-messages` for Claude,
 `item/agentMessage/delta` and `item/reasoning/summaryTextDelta` for Codex), `EventSink::delta`, `Update::Delta`. This is the
 only exception to "nothing reaches the window before the journal": a delta is never journaled; the following entry replaces
-it (`settled`, `harness-runs.ts`). The sent message appears immediately (`pending`), until its entry arrives. codeharness mode
+it (`settled`, `harness-runs.ts`). A delta is masked as a stream before `EventSink::delta` (known values and known formats, each
+stream's end held back while it may be the start of a secret, bounded): see "Live deltas" in [taint.md](taint.md). What
+reaches the window may therefore come in pieces other than the engine's, never other bytes when nothing is masked. The sent message appears immediately (`pending`), until its entry arrives. termorcharness mode
 instructions (`INSTRUCTIONS`) prohibit em dashes in responses (request from 06/11/2026); what the model reads (instructions,
-mode notes, rules block, refusals) never puts "codeharness" and "sandbox" in the same sentence (DEV-ESC-60, tested by
-`codeharness_beside_sandbox`): it says an isolated kernel, without the product name; bench prompts (container, native) stay as
+mode notes, rules block, refusals) never puts "termorcharness" and "sandbox" in the same sentence (DEV-ESC-60, tested by
+`termorcharness_beside_sandbox`): it says an isolated kernel, without the product name; bench prompts (container, native) stay as
 they are so measurements remain comparable.

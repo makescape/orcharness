@@ -2,11 +2,6 @@
 //! checkpoint, what it used stays journaled, and a turn without a free place of its
 //! engine waits in line instead of starting.
 use crate::support::{git, python, repo, tempdir, Collect};
-use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use codeharness::harness::Budget;
-use codeharness::permissions::{Decision, StaticApprover};
-use codeharness::usage::TokenUsage;
-use codeharness::{Harness, HarnessConfig, HarnessError, Task};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,6 +9,11 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use termorcharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use termorcharness::harness::Budget;
+use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::usage::TokenUsage;
+use termorcharness::{Harness, HarnessConfig, HarnessError, Task};
 
 fn open(dir: &Path, budget: Budget, max_agents: &[(&str, usize)]) -> Harness {
     let mut config = HarnessConfig::new(dir.join("data"));
@@ -51,7 +51,7 @@ fn kinds(harness: &Harness, task: &str) -> Vec<String> {
         .collect()
 }
 
-fn last<'a>(events: &'a [codeharness::journal::Event], kind: &str) -> &'a serde_json::Value {
+fn last<'a>(events: &'a [termorcharness::journal::Event], kind: &str) -> &'a serde_json::Value {
     &events
         .iter()
         .rev()
@@ -78,7 +78,7 @@ fn a_turn_over_its_budget_stops_after_its_checkpoint() {
         EngineStep::UseTool {
             id: "c1".into(),
             name: "run_code".into(),
-            input: json!({ "code": "codeharness.write_file('notes.md', 'avant')" }),
+            input: json!({ "code": "termorcharness.write_file('notes.md', 'avant')" }),
         },
         usage(800, 50),
         usage(1100, 100),
@@ -215,6 +215,49 @@ fn a_failed_turn_keeps_its_usage_and_an_unknown_price_is_said() {
     harness.close_task(task).unwrap();
 }
 
+/// 300 000 uncached input tokens of GPT-6.2 Sol: 1.20 $ at its long-context rate,
+/// 0.60 $ at the standard rate only.
+fn long_request() -> ScriptedEngine {
+    ScriptedEngine::new(vec![
+        EngineStep::Usage(vec![TokenUsage {
+            model: Some("gpt-6.2-sol".into()),
+            input: 300_000,
+            ..TokenUsage::default()
+        }]),
+        EngineStep::Say {
+            text: "never said".into(),
+        },
+    ])
+}
+
+#[test]
+fn a_long_request_crosses_the_dollar_limit() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let usd = Budget {
+        tokens: None,
+        usd: Some(1.0),
+    };
+    let harness = open(dir.path(), usd, &[]);
+    let mut task = harness.create_task(&repo, "budget-tiers", "HEAD").unwrap();
+    let error = harness
+        .run_turn(&mut task, "Lis", &mut long_request())
+        .unwrap_err();
+    assert!(matches!(error, HarnessError::Budget(_)), "{error}");
+    let events = harness.journal().task_events("budget-tiers").unwrap();
+    let spent = last(&events, "budget.usage");
+    assert!(
+        (spent["usd"].as_f64().unwrap() - 1.2).abs() < 1e-9,
+        "{spent}"
+    );
+    assert_eq!(spent["estimated"], true);
+    assert_eq!(last(&events, "budget.exceeded")["limit"], "usd");
+    harness.close_task(task).unwrap();
+}
+
 /// Holds its turn until the test lets it end.
 struct Held(mpsc::Receiver<()>);
 
@@ -314,7 +357,7 @@ fn a_turn_without_a_free_place_waits_in_line_instead_of_starting() {
 #[cfg(feature = "orchestration")]
 fn a_worker_gets_the_budget_of_its_coordinator_which_lends_its_place_while_it_waits() {
     use crate::workers::{answer, coordinator, kinds, setup_with, tool, write};
-    use codeharness::harness::WorkerSource;
+    use termorcharness::harness::WorkerSource;
     let budget = Budget {
         tokens: Some(5000),
         usd: None,
@@ -386,7 +429,7 @@ impl Engine for Reporting {
 
 struct Agents;
 
-impl codeharness::harness::AgentSource for Agents {
+impl termorcharness::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
@@ -459,6 +502,105 @@ fn what_sub_agents_use_counts_in_their_task_and_an_unmeasured_one_is_said() {
     harness.close_task(task).unwrap();
 }
 
+/// What the usage page counts of a task is what its budget counted, its long request's
+/// floor included; a sub-agent counts under its own engine; and all of it stays the same
+/// once the task is deleted (`usage.retained`).
+#[test]
+fn the_usage_of_a_task_is_its_budget_and_outlives_its_deletion() {
+    use termorcharness::harness::usage_summary::{self, Summary};
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = open(dir.path(), Budget::default(), &[]);
+    let mut task = harness.create_task(&repo, "usage-1", "HEAD").unwrap();
+    task.set_agents(Arc::new(Agents));
+    let sol = |input, output| {
+        EngineStep::Usage(vec![TokenUsage {
+            model: Some("gpt-6.2-sol".into()),
+            input,
+            output,
+            ..TokenUsage::default()
+        }])
+    };
+    let agents = json!({ "agents": [{ "engine": "codex", "title": "Revue", "prompt": "Relis" }] });
+    let mut engine = ScriptedEngine::new(vec![
+        sol(300_000, 0),
+        EngineStep::UseTool {
+            id: "d1".into(),
+            name: "delegate".into(),
+            input: agents,
+        },
+        // The output of the long request, reported apart: priced at its tier.
+        sol(300_000, 100_000),
+        EngineStep::Say {
+            text: "Fini".into(),
+        },
+    ]);
+    harness
+        .run_turn(&mut task, "Travaille", &mut engine)
+        .unwrap();
+    harness.close_task(task).unwrap();
+    let read = || -> Summary {
+        let mut kinds = vec![usage_summary::USAGE, usage_summary::RETAINED];
+        kinds.extend(usage_summary::STARTS);
+        let events = harness
+            .journal()
+            .kinds_between(i64::MIN, i64::MAX, &kinds)
+            .unwrap();
+        usage_summary::summarize(&events, 0, i64::MAX, |engine| {
+            Some(
+                if engine.contains("codex") {
+                    "chatgpt"
+                } else {
+                    engine
+                }
+                .to_owned(),
+            )
+        })
+    };
+
+    let events = harness.journal().task_events("usage-1").unwrap();
+    let reports: Vec<_> = events.iter().filter(|e| e.kind == "budget.usage").collect();
+    let engines: Vec<_> = reports
+        .iter()
+        .map(|e| e.payload["engine"].clone())
+        .collect();
+    assert_eq!(
+        engines,
+        [json!("scripted"), json!("codex"), json!("scripted")]
+    );
+    let before = read();
+    let total: f64 = before
+        .buckets
+        .iter()
+        .filter_map(|b| b.counts.cost_usd)
+        .sum();
+    let budget = reports.last().unwrap().payload["usd"].as_f64().unwrap();
+    assert!((total - budget).abs() < 1e-9, "{total} {budget}");
+    let sol = before
+        .buckets
+        .iter()
+        .find(|b| b.model.as_deref() == Some("gpt-6.2-sol"))
+        .unwrap();
+    // 300 000 input tokens at the long-context rate, then 100 000 output at it too.
+    assert!((sol.counts.cost_usd.unwrap() - 2.7).abs() < 1e-9, "{sol:?}");
+    assert_eq!(sol.provider.as_deref(), Some("scripted"));
+    let agent = before
+        .buckets
+        .iter()
+        .find(|b| b.model.as_deref() == Some("claude-opus-5-5"))
+        .unwrap();
+    assert_eq!(agent.provider.as_deref(), Some("chatgpt"));
+    assert_eq!((agent.counts.input, agent.counts.output), (120, 30));
+
+    harness.delete_task("usage-1").unwrap();
+
+    assert!(harness.journal().task_events("usage-1").unwrap().is_empty());
+    assert_eq!(read(), before);
+}
+
 #[cfg(feature = "orchestration")]
 #[test]
 fn a_tool_result_is_not_sent_when_the_next_request_would_exceed_the_pool() {
@@ -491,7 +633,7 @@ fn a_tool_result_is_not_sent_when_the_next_request_would_exceed_the_pool() {
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            termorcharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -526,8 +668,8 @@ fn a_tool_result_is_not_sent_when_the_next_request_would_exceed_the_pool() {
 #[test]
 fn a_delegate_reports_before_finishing_and_preserves_its_stop_receipt() {
     use crate::workers::{coordinator, setup_with, tool};
-    use codeharness::engine::StoppedUsage;
-    use codeharness::harness::AgentSource;
+    use termorcharness::engine::StoppedUsage;
+    use termorcharness::harness::AgentSource;
 
     struct LiveAgent(u8);
     impl Engine for LiveAgent {
@@ -574,7 +716,7 @@ fn a_delegate_reports_before_finishing_and_preserves_its_stop_receipt() {
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            termorcharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -631,11 +773,11 @@ fn a_delegate_reports_before_finishing_and_preserves_its_stop_receipt() {
 #[test]
 fn shared_usage_survives_worker_deletion_and_reopen() {
     use crate::workers::{coordinator, eventually, setup_with, tool};
-    use codeharness::harness::{WorkerSource, WorkerState};
+    use termorcharness::harness::{WorkerSource, WorkerState};
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            termorcharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -699,7 +841,7 @@ fn reopening_an_accepted_turn_without_usage_marks_the_pool_incomplete_once() {
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            termorcharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -742,7 +884,7 @@ fn a_failed_turn_with_intermediate_usage_keeps_the_pool_incomplete_after_reopen(
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            termorcharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -791,7 +933,7 @@ fn an_interrupted_turn_with_intermediate_usage_keeps_its_known_cost_and_blocks()
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            termorcharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -863,7 +1005,7 @@ fn reopening_a_legacy_failed_turn_with_partial_usage_marks_it_incomplete() {
 
     let Some(at) = setup_with(|config| {
         config.flags =
-            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            termorcharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -909,7 +1051,7 @@ fn reopening_a_legacy_failed_turn_with_partial_usage_marks_it_incomplete() {
 #[cfg(feature = "orchestration")]
 #[test]
 fn settled_budget_failure_retains_the_last_delta_and_its_completeness_after_reopen() {
-    use codeharness::engine::StoppedUsage;
+    use termorcharness::engine::StoppedUsage;
 
     struct Settling(bool);
     impl Engine for Settling {
@@ -935,7 +1077,7 @@ fn settled_budget_failure_retains_the_last_delta_and_its_completeness_after_reop
 
     let Some(at) = crate::workers::setup_with(|config| {
         config.flags =
-            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
+            termorcharness::flags::Flags::load(&config.data_dir, Some("orchestration.pool"), &[])
                 .unwrap();
     }) else {
         return;
@@ -979,4 +1121,190 @@ fn settled_budget_failure_retains_the_last_delta_and_its_completeness_after_reop
         assert_eq!(pool.tokens_complete, complete);
         at.harness.close_task(task).unwrap();
     }
+}
+
+/// Plays its steps, one list per turn, and keeps each tool result as the model reads it.
+struct Reads {
+    turns: std::collections::VecDeque<Vec<EngineStep>>,
+    queue: std::collections::VecDeque<EngineStep>,
+    read: Vec<String>,
+}
+
+impl Reads {
+    fn new(turns: Vec<Vec<EngineStep>>) -> Self {
+        Self {
+            turns: turns.into(),
+            queue: Default::default(),
+            read: Vec::new(),
+        }
+    }
+}
+
+impl Engine for Reads {
+    fn name(&self) -> &str {
+        "reads"
+    }
+    fn start_turn(&mut self, _consigne: &str) -> Result<(), EngineError> {
+        self.queue = self.turns.pop_front().unwrap_or_default().into();
+        Ok(())
+    }
+    fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if let Some(result) = last {
+            self.read
+                .push(termorcharness::engine::render_result_with_note(&result).1);
+        }
+        Ok(self.queue.pop_front().unwrap_or(EngineStep::Done))
+    }
+}
+
+fn write(id: &str) -> EngineStep {
+    EngineStep::UseTool {
+        id: id.into(),
+        name: "run_code".into(),
+        input: json!({ "code": format!("termorcharness.write_file('{id}.txt', 'x')") }),
+    }
+}
+
+const BUDGET_NOTE: &str = "[termorcharness] By the usage the engine reported so far";
+
+/// The model is told of 80 % of its budget with the next tool result, once in the turn;
+/// `budget.warning` and the stop at the limit are as before.
+#[test]
+fn the_model_is_told_of_eighty_percent_with_the_next_tool_result_only() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let budget = Budget {
+        tokens: Some(1000),
+        usd: None,
+    };
+    let harness = open(dir.path(), budget, &[]);
+    let mut task = harness.create_task(&repo, "budget-note", "HEAD").unwrap();
+    let mut engine = Reads::new(vec![vec![
+        usage(500, 0),
+        write("c1"),
+        usage(800, 50),
+        write("c2"),
+        write("c3"),
+        usage(1100, 100),
+        EngineStep::Say {
+            text: "never said".into(),
+        },
+    ]]);
+    let error = harness
+        .run_turn(&mut task, "Écris", &mut engine)
+        .unwrap_err();
+    assert!(matches!(error, HarnessError::Budget(_)), "{error}");
+
+    // Three results reached the model; only the one after the crossing has the note.
+    assert_eq!(engine.read.len(), 3, "{:?}", engine.read);
+    let noted: Vec<bool> = engine
+        .read
+        .iter()
+        .map(|text| text.contains(BUDGET_NOTE))
+        .collect();
+    assert_eq!(noted, [false, true, false], "{:?}", engine.read);
+    let note = &engine.read[1];
+    assert_eq!(note.matches(BUDGET_NOTE).count(), 1);
+    assert!(
+        note.ends_with(
+            "--- turn limit ---\n[termorcharness] By the usage the engine reported so far, this task has used 850 tokens of its budget of 1000 tokens (85 %). Reports can lag, so the real figure may already be higher. When a budget limit is reached, the turn is stopped after its checkpoint, even before your final answer. Wrap up: finish the step in progress, check your work, then give your final answer. The user can then raise the budget and continue the task."
+        ),
+        "{note}"
+    );
+    // The third call ran, after the note.
+    assert!(task.worktree.path.join("c3.txt").exists());
+
+    // The journal is as before: one warning at 850, then the stop at the limit.
+    let events = harness.journal().task_events("budget-note").unwrap();
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "budget.warning").count(), 1);
+    assert_eq!(
+        last(&events, "budget.warning"),
+        &json!({ "limit": "tokens", "used": 850.0, "budget": 1000.0, "ratio": 0.8 })
+    );
+    let at = |kind: &str| kinds.iter().position(|k| *k == kind).unwrap();
+    assert!(at("budget.warning") < at("budget.exceeded"));
+    assert!(at("budget.exceeded") < at("checkpoint.created"));
+    assert!(at("checkpoint.created") < at("turn.failed"));
+    assert_eq!(last(&events, "turn.failed")["reason"], "budget");
+    assert!(!kinds.contains(&"engine.message"), "the turn stopped first");
+}
+
+/// A turn that starts above 80 % (crossed in an earlier turn, the task reopened since) is
+/// told on its first tool result, before the note on the calls left; no new warning.
+#[test]
+fn a_reopened_task_above_eighty_percent_is_told_on_its_first_tool_result() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.python = python();
+    config.budget = Budget {
+        tokens: Some(1000),
+        usd: None,
+    };
+    config.max_tool_calls = 2;
+    let harness = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "budget-later", "HEAD").unwrap();
+    // The first turn crosses the share after its last tool result, as an engine that
+    // reports only at the end of its prompt: that turn cannot be told.
+    let mut engine = Reads::new(vec![
+        vec![
+            write("c1"),
+            usage(850, 0),
+            EngineStep::Say {
+                text: "fini".into(),
+            },
+        ],
+        vec![
+            write("d1"),
+            write("d2"),
+            EngineStep::Say {
+                text: "fini".into(),
+            },
+        ],
+    ]);
+    harness.run_turn(&mut task, "Écris", &mut engine).unwrap();
+    assert_eq!(engine.read.len(), 1);
+    assert!(!engine.read[0].contains(BUDGET_NOTE), "{}", engine.read[0]);
+    let warnings = |harness: &Harness| {
+        kinds(harness, "budget-later")
+            .iter()
+            .filter(|k| *k == "budget.warning")
+            .count()
+    };
+    assert_eq!(warnings(&harness), 1);
+
+    harness.close_task(task).unwrap();
+    let mut task = harness.reopen_task("budget-later").unwrap().task;
+    assert_eq!(task.spend().tokens(), 850);
+    engine.read.clear();
+    harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap();
+    assert_eq!(engine.read.len(), 2, "{:?}", engine.read);
+    let first = &engine.read[0];
+    let budget_at = first.find(BUDGET_NOTE).expect(first);
+    let calls_at = first
+        .find("[termorcharness] 1 tool call left")
+        .expect(first);
+    assert!(budget_at < calls_at, "{first}");
+    assert!(first.contains("850 tokens of its budget of 1000 tokens (85 %)"));
+    assert_eq!(first.matches("--- turn limit ---").count(), 1, "{first}");
+    // Told once in the turn: the last result has the calls note only.
+    assert!(!engine.read[1].contains(BUDGET_NOTE), "{}", engine.read[1]);
+    assert!(engine.read[1].contains("That was the last tool call"));
+    // Nothing journaled anew for the note.
+    assert_eq!(warnings(&harness), 1);
+    harness.close_task(task).unwrap();
 }

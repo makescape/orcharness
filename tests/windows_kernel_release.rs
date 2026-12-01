@@ -1,10 +1,10 @@
 //! A closed kernel leaves no AppContainer profile. Alone in its test binary:
 //! it watches a directory that every other kernel of the machine writes to.
 #![cfg(windows)]
-use codeharness::kernel::{self, KernelConfig, KernelSupervisor};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
+use termorcharness::kernel::{self, KernelConfig, KernelSupervisor};
 
 fn profiles() -> HashSet<PathBuf> {
     let packages = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Packages");
@@ -14,7 +14,7 @@ fn profiles() -> HashSet<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("codeharness.kernel."))
+                .is_some_and(|name| name.to_string_lossy().starts_with("termorcharness.kernel."))
         })
         .collect()
 }
@@ -25,10 +25,10 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
         eprintln!("ignoré : aucun Python 3 trouvé");
         return;
     };
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    use termorcharness::sandbox::testing;
     let data = tempfile::Builder::new()
-        .prefix("codeharness-test-")
-        .tempdir_in(format!(r"{drive}\"))
+        .prefix(&testing::sandbox_test_prefix())
+        .tempdir_in(testing::sandbox_temp_root())
         .unwrap();
     let worktree = data.path().join("worktrees").join("t");
     std::fs::create_dir_all(&worktree).unwrap();
@@ -42,6 +42,9 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
         denied_roots: vec![],
         readable_roots: vec![],
         write_denied: vec![],
+        git_protected: false,
+        windows_guard: false,
+        linux_absent_guard: None,
         tool_dirs: vec![],
         sandboxed: true,
         read_only: false,
@@ -51,6 +54,7 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
         startup_timeout: Duration::from_secs(30),
         limits: kernel::KernelLimits::NONE,
         helpers: Vec::new(),
+        keep_outputs: false,
     });
 
     let before = profiles();

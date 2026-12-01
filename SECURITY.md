@@ -1,0 +1,164 @@
+# Security model
+
+Termorcharness runs code that a model writes. This page says what it protects, what it does not, and where each guarantee
+is described in detail. When a detail page and this page disagree, the detail page and the code win.
+
+## Trust boundaries
+
+| Party | Trusted? | What holds it |
+| --- | --- | --- |
+| The user, the machine host and its data directory | Yes | The host runs outside the sandbox with the user's rights. |
+| Code the model writes and runs in the kernel | No | The kernel sandbox and the host's permission policy on every HostCall ([permission modes](docs/agents/permission-modes.md)). |
+| The engine (Codex, Claude Code, ACP agents) | No | Its own sandbox profile, on by default ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox)). |
+| Repository content: rules, skills, MCP servers, agents | Rules (`AGENTS.md`) are read regardless; the rest only after the user trusts the project | Declarations are fingerprinted; a changed one is dropped until trusted again ([project trust](docs/agents/project-trust.md)). |
+| MCP servers | No | Under a confining backend, a stdio server runs sandboxed, without network unless declared, and cannot read the worktree; on an SSH machine under `host` it runs unconfined. `mcp.call` has a card in Ask and Auto, none in Full access ([MCP servers](docs/agents/mcp-servers.md)). |
+| Web content | No | `termorcharness.fetch` connects only to addresses it has checked as public; search results are only checked to be HTTP(S) URLs with a host and may name any address, private ones included. Returned text and URLs are untrusted ([web access](docs/agents/web-access.md), `crates/termorcharness-core/src/harness/web.rs`). |
+
+## What the kernel sandbox prevents
+
+The sandbox confines the kernel and everything it starts. Per permission mode ([permission
+modes](docs/agents/permission-modes.md)):
+
+- **Plan**: read-only kernel. `fs.write` and web HostCalls are refused.
+- **Ask** (default for the harness and CLI) and **Auto**: sandboxed kernel with no network, the user's home and chosen
+  temporary roots denied except the task paths (see the platform list below), the worktree writable. Policy-protected
+  paths (`.env`, `.github`, `Cargo.lock`, `bun.lock`) are read-only in the kernel profile, with the platform
+  differences below; `termorcharness.write_file` writes them through the host, after its card. Auto only waives the
+  routine `run_code` card; protected paths, `mcp.call` and web HostCalls keep theirs.
+- **Full access**: the kernel runs outside the sandbox (see below).
+
+A sub-agent (`delegate`) gets a read-only kernel in every mode, and is refused where that cannot hold (`host`). A mode
+lifts a card of the host policy, never one of its refusals.
+
+Per platform, for the kernel:
+
+- **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
+  `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own
+  exceptions. Data elsewhere that the user can read (for example under `/opt/homebrew` or `/usr/local`) stays
+  readable. No network (`crates/termorcharness-sandbox/src/seatbelt.rs`, `default_denied_roots` in
+  `crates/termorcharness-sandbox/src/lib.rs`). Through libproc and the process sysctls, processes outside the kernel's
+  sandbox can be neither listed nor inspected (command line, process record, path); the sysctls are a deny-list, which
+  covers only what it names, `getpgid` and `getsid` still tell that a pid exists and its group and session ids, and
+  the engine profile does not have this rule. `multiprocessing` primitives built on POSIX named semaphores (`Lock`, `Pool`,
+  `ProcessPoolExecutor`, joblib) do not work in a cell: semaphores stay closed, because one outlives the kernel against
+  a machine-wide quota and a shared name is a channel between sandboxes; threads and `subprocess` work. Two `fcntl`
+  commands that change a file through a descriptor opened read-only are refused to every profile, engines included:
+  `F_MAKECOMPRESSED`, which emptied such a file here, and `F_TRANSFEREXTENTS`, refused with it though its effect was
+  not reproduced ([kernel Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files)).
+- **Linux** (Landlock and seccomp, in user, mount and PID namespaces): denied roots (`/home`, `/root`, `/tmp`,
+  `/dev/shm`, `/run/user`, `/media`, `/mnt`, `$HOME`…) appear absent, and the rest of the file system the user can
+  read stays readable; no `socket(2)` (no TCP, UDP, Unix or netlink; `socketpair` stays allowed); no kernel keyring,
+  io_uring or terminal injection; nothing outside the namespace can be signalled or traced. Without Landlock ABI 4 and
+  unprivileged user namespaces there is no backend and nothing starts ([Linux](docs/agents/linux.md)).
+- **Windows** (AppContainer, no administrator rights): reads what ACLs grant to the container (system locations open
+  to every AppContainer included), not the user's profile under `C:\Users`; no network capability; protected paths are
+  denied by ACL ([Windows](docs/agents/windows.md)).
+
+Known platform differences: on Linux and Windows a protected path absent when the kernel starts (a `.env` to be
+created) can still be created, and on Linux moving a parent folder of a nested protected path frees its name. On Linux the
+experimental flag `sandbox.linux_absent_guard`, off by default, holds such a path with an empty placeholder file in
+the worktree, at known costs that keep it off ([Linux](docs/agents/linux.md)).
+
+The worktree's `.git` (`git_protected` of `SandboxProfile`, when `.git` is in the policy's `denied_paths`, the
+default) is guarded against a confined cell so that git, run later by the user's IDE or shell prompt, is not handed code
+by it. The rule is made of fixed names under the worktree root: nothing is read from the checkout, and no link is
+followed. The rest of a `.git` directory stays writable, so a cell commits in place as before. Commands that write `.git/config` are refused by design: `git config <key> <value>`, `git remote add`, `git branch -u`, `git push -u`, and `git switch` to a branch that exists only on a remote (it creates the branch, prints "could not write config file .git/config" and exits 0 without the upstream); commits, branches, tags, stash, rebase, gc and fetch work. What holds, per platform:
+
+- **macOS**: whatever exists, at any time while the kernel runs. The entry `<worktree>/.git` cannot be created,
+  rewritten, renamed, removed or replaced, as a file, a directory or a link (in any case of its name); `config`,
+  `config.worktree`, `commondir` and `hooks` beneath it cannot be written, created, renamed, removed or hard-linked
+  elsewhere. The worktree root and each writable folder above it are pinned: they cannot be renamed, removed, replaced
+  by a rename over them or swapped, so `.git` cannot leave its rule with them; inside the root, files and folders are
+  created, renamed and removed as before. Creating a repository at the worktree root (`git init`) is therefore
+  refused in a confined cell; one in a sub-folder still works.
+- **Linux**: what exists when the kernel starts, while it stays in place. At each launch the launcher opens
+  `<worktree>/.git` once without following links and decides on that descriptor: a regular file (a linked worktree's)
+  is bound read-only over itself; a directory gets those of the four settings that exist and are not links bound
+  read-only, and is itself bound over itself writable, so that it cannot be renamed or removed. The worktree root
+  cannot be moved: its folder is not writable (Landlock), and under a hidden root (`/tmp`, `/home`…) it is also a
+  mount point. A bind holds the entry found at launch: when
+  the host replaces it meanwhile (`git config` renames a lock file over `.git/config`), the new file is writable to
+  the running kernel until the next launch, which binds it in turn. An entry absent at launch (a `commondir`, or a
+  `.git` in a folder that had none) can be created.
+- **Windows**: nothing. An AppContainer's rule on a protected path also denies deleting the children of its folder,
+  here `.git`, where git renames and removes its lock files, so no commit could run under it. An unverified version, written
+  without a Windows machine and never run, exists behind the experimental flag `sandbox.windows_guard`, off by default
+  ([Windows](docs/agents/windows.md)).
+
+Not covered anywhere: a `.git`, or a setting, that is a link (git reads what it leads to, which keeps its own rules);
+a `commondir` or `core.hooksPath` that already pointed into a writable place before the cell ran; nested repositories
+and submodules (a `.git` in a sub-folder, `.git/modules/…`); hard links to a protected file that already exist (a cell
+cannot make new ones); on Linux, entries absent at launch or replaced by the host while the kernel runs. The host still
+passes the git directory explicitly on every command ([session placement](docs/agents/session-placement.md), [kernel
+Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files), [Linux](docs/agents/linux.md)).
+
+### What the confined engine can do
+
+Under `engine.sandbox` the engine can write its account folder, read worktrees and the task folder, reach outbound
+HTTPS and DNS, and use the keychain on macOS. Its profile denies the same roots as the kernel's, minus readable
+exceptions for its program, what its package manager installed beside it and its account paths; outside those roots,
+what the user can read stays readable to it, with the same platform nuances as above (`EngineSandbox::profile` in
+`crates/termorcharness-sandbox/src/lib.rs`). Full access does not take the engine out of its sandbox; turning
+`engine.sandbox` off or the `host` backend does. Platform differences: on Windows the engine can reach every outbound
+port; on Linux UDP stays open to it; on macOS it can list the user's processes and read their command lines, which the
+kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox),
+[Linux](docs/agents/linux.md), [Windows](docs/agents/windows.md)).
+
+## Out of scope and intended bypasses
+
+- **Full access**: no cards, and the kernel runs with the user's PATH and HOME, network on, and every file the user
+  can reach. Taint is still journaled, but tainted exits are sent without a card ([taint](docs/agents/taint.md)).
+- **`host` backend on an SSH machine**: `termorcharness-server` uses Landlock when the machine has it, unless its daemon
+  environment sets `TERMORCHARNESS_SANDBOX=host`; otherwise, or when so forced, it runs `host` (`settle_server_backend`
+  in `crates/termorcharness-sandbox/src/backend.rs`), where children run with the account's rights, the engine is not
+  sandboxed and stdio MCP servers run unconfined. Plan and `delegate` are refused there; the reason is logged and
+  shown ([remote hosts](docs/agents/remote-hosts.md)). SSH login is the only authentication to the remote daemon.
+- **`engine.sandbox` off**: a user flag; the engine then runs unconfined while the kernel keeps its profile.
+- **What the sandbox does not cover**: the model provider receives every cell output (protected only by redaction and
+  masking); images are sent as is; reads through `open()` are not observed ([taint](docs/agents/taint.md)).
+
+## Host writes and sandbox-controlled folders
+
+Rule: the host, running outside the sandbox, must not write into a folder that a sandboxed process controls. Such a
+process can replace a file or folder with a link, and the host would then write wherever it points with the user's
+rights. Two recent cases:
+
+- The matplotlib font cache was copied by the host into the kernel HOME; a cell could make the host overwrite any user
+  file. The kernel now copies it itself, inside the sandbox ([kernel
+  Python](docs/agents/kernel-python.md#matplotlib-font-cache-dev-esc-96)).
+- Copying the user's `xcrun` cache into each sandboxed `TMPDIR` was tried and removed for the same reason; that cost
+  stays unfixed ([engine programs](docs/agents/engine-programs.md)).
+
+## Secrets
+
+- **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and
+  TMPDIR (`crates/termorcharness-kernel/src/spawn.rs`). In Full access it inherits the user's environment minus engine
+  variables (`ANTHROPIC*`, `CLAUDE*`, `CODEX*`, `OPENAI*`…, `is_engine_variable`). Where the container or the host is
+  the sandbox (`host` on an SSH machine, the bench container), the kernel inherits the daemon's environment minus the
+  same variables, in every mode (until 29/11/2026, Ask and Auto kept them there). Engines get a filtered environment
+  (`engine_env`: code-loading variables such as `NODE_OPTIONS --require`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` are
+  withheld). A stdio MCP server keeps only PATH, locale and its declared `env`, plus its own HOME and TMPDIR
+  (`crates/termorcharness-core/src/mcp.rs`).
+- **Masking**: known token formats are redacted. Values discovered in secret files of the task folder (`.env`,
+  `.npmrc`, `*.pem`…) and judged eligible are masked in several encodings, on the covered paths (cell output, HostCall
+  parameters and results, sub-agent and worker reports, the journal and cards) ([known
+  values](docs/agents/taint.md#known-values-dev-esc-84-08112026)). Discovery is bounded: 3 folder levels below the
+  root, 20,000 entries, 32 files, 64 KiB per file, dependency and build folders skipped, links not followed. Short or
+  ordinary-looking values (under 8 characters, numbers, paths, `localhost`…) are excluded on purpose. A value printed
+  before its file is discovered, or written by the model itself, can reach the journal in clear. Results of OpenCode's
+  native tools go to the model as the engine sends them, unmasked; only the journal's copy is masked, and the task is
+  tainted instead ([taint](docs/agents/taint.md), `crates/termorcharness-core/src/harness/turn/native.rs`).
+- **Taint**: a task that may have seen a secret, as far as the harness observes it, is tainted for its whole life. In
+  Ask and Auto, each recognized exit (`mcp.call`, `secret.call`, web HostCalls, native exits) then needs its own
+  non-groupable card. Exceptions: Full access lifts these cards; `delegate` is not an exit, so a sub-agent from
+  another provider receives its instruction without a taint card; a native command already granted in the task can
+  read and send a secret in one call before its event taints the task ([taint](docs/agents/taint.md)).
+- **Limits**: an unknown secret (an environment variable, a file outside the task folder or with an unknown name, a
+  form not handled such as encrypted or split by code) reaches the provider unmasked. Images are not read (no OCR). A
+  value the model writes itself is journaled in clear. A value written in clear in an MCP configuration file stays
+  there.
+
+## Reporting a vulnerability
+
+TODO (maintainer): add the private contact and disclosure procedure. Until then, do not open a public issue for a
+vulnerability.

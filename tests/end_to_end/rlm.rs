@@ -1,12 +1,12 @@
 use crate::support::{cell, harness_with_flags, python, repo, tempdir, Collect};
-use codeharness::engine::{
-    Engine, EngineError, EngineStep, ScriptedEngine, TokenUsage, ToolResult,
-};
-use codeharness::harness::{AgentDeadline, AgentSource, Budget};
-use codeharness::permissions::PermissionMode;
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use termorcharness::engine::{
+    Engine, EngineError, EngineStep, ScriptedEngine, TokenUsage, ToolResult,
+};
+use termorcharness::harness::{AgentDeadline, AgentSource, Budget};
+use termorcharness::permissions::PermissionMode;
 
 #[test]
 fn awaits_keep_variables_and_cancel_suspended_tasks() {
@@ -48,30 +48,30 @@ fn json_state_reopens_at_a_checkpoint_and_is_invalidated_by_restore() {
     let h = harness_with_flags(directory.path(), &["kernel.rlm_state"], Arc::default());
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "state", "HEAD").unwrap();
-    let data = "codeharness.state.save('rows', [{'count': 7}])";
+    let data = "termorcharness.state.save('rows', [{'count': 7}])";
     assert_eq!(cell(&h, &mut t, data)["status"], "ok");
     let refused = cell(
         &h,
         &mut t,
-        "codeharness.state.save('large', 'x' * (1024 * 1024))",
+        "termorcharness.state.save('large', 'x' * (1024 * 1024))",
     );
     assert!(refused["error"].as_str().unwrap().contains("1 MiB"));
     h.close_task(t).unwrap();
     let mut reopened = h.reopen_task("state").unwrap();
     assert!(reopened
         .recap
-        .contains("codeharness.state.load(name): rows"));
+        .contains("termorcharness.state.load(name): rows"));
     assert_eq!(
         cell(
             &h,
             &mut reopened.task,
-            "codeharness.state.load('rows')[0]['count']"
+            "termorcharness.state.load('rows')[0]['count']"
         )["value"],
         "7"
     );
     h.restore_checkpoint(&mut reopened.task, "base").unwrap();
     assert_eq!(
-        cell(&h, &mut reopened.task, "codeharness.state.load('rows')")["status"],
+        cell(&h, &mut reopened.task, "termorcharness.state.load('rows')")["status"],
         "error"
     );
     h.close_task(reopened.task).unwrap();
@@ -90,7 +90,7 @@ fn jobs_are_on_by_default_write_the_worktree_and_keep_their_own_scratch() {
         &h,
         &mut t,
         r#"
-job = codeharness.start_job(['/bin/sh', '-c', 'sleep 1; echo written > made.txt; echo marker > "$CODEHARNESS_JOB_SCRATCH/output"; cat "$CODEHARNESS_JOB_SCRATCH/output"'])
+job = termorcharness.start_job(['/bin/sh', '-c', 'sleep 1; echo written > made.txt; echo marker > "$TERMORCHARNESS_JOB_SCRATCH/output"; cat "$TERMORCHARNESS_JOB_SCRATCH/output"'])
 job.id
 "#,
     );
@@ -133,9 +133,9 @@ job.id
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn harness_with_short_cells(dir: &Path) -> codeharness::Harness {
-    use codeharness::permissions::{Decision, StaticApprover};
-    use codeharness::{Harness, HarnessConfig};
+fn harness_with_short_cells(dir: &Path) -> termorcharness::Harness {
+    use termorcharness::permissions::{Decision, StaticApprover};
+    use termorcharness::{Harness, HarnessConfig};
     let mut config = HarnessConfig::new(dir.join("data"));
     config.exec_timeout = std::time::Duration::from_secs(1);
     Harness::open(
@@ -161,7 +161,7 @@ fn job_wait_pauses_the_cell_wall_clock_only_while_blocked() {
         &mut t,
         r#"
 from pathlib import Path
-h = codeharness.run('while [ ! -f go ]; do sleep 0.05; done; sleep 2; exit 7', timeout=15)
+h = termorcharness.run('while [ ! -f go ]; do sleep 0.05; done; sleep 2; exit 7', timeout=15)
 h.wait(0.15)['status']
 "#,
     );
@@ -200,7 +200,7 @@ fn an_interrupt_or_turn_stop_releases_a_pending_job_wait() {
         let result = cell(
             &h,
             &mut t,
-            "h = codeharness.run('sleep 20', timeout=25); h.id",
+            "h = termorcharness.run('sleep 20', timeout=25); h.id",
         );
         assert_eq!(result["value"], "'1-1'", "{result}");
         let interrupter = t.interrupter();
@@ -256,7 +256,9 @@ fn an_interrupt_or_turn_stop_releases_a_pending_job_wait() {
 }
 
 /// What the engine received for each `run_code` call.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct Recording(ScriptedEngine, Arc<Mutex<Vec<String>>>);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Engine for Recording {
     fn name(&self) -> &str {
         "scripted"
@@ -284,30 +286,30 @@ fn polling_job_status_reuses_host_replies_including_completed_waits() {
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut engine = Recording(
         ScriptedEngine::from_cells(&[
-            "job = codeharness.run('while [ ! -f go ]; do sleep 0.05; done; exit 7', timeout=30)",
+            "job = termorcharness.run('while [ ! -f go ]; do sleep 0.05; done; exit 7', timeout=30)",
             r#"
 from pathlib import Path
 import time
-same_job = codeharness.job(job.id)
+same_job = termorcharness.job(job.id)
 assert same_job.running
 time.sleep(0.3)  # Expire the kernel's cache while the job is still running.
-before = codeharness._next
+before = termorcharness._next
 for _ in range(12):
     assert same_job.running
-    assert codeharness.call('rlm.job_status', id=job.id)['status'] == 'running'
-assert 1 <= codeharness._next - before < 8
+    assert termorcharness.call('rlm.job_status', id=job.id)['status'] == 'running'
+assert 1 <= termorcharness._next - before < 8
 assert job.wait(0.05)['status'] == 'running'
 Path('go').touch()
 print(job.wait(10)['exitCode'])
 "#,
             r#"
-before = codeharness._next
+before = termorcharness._next
 for _ in range(12):
     result = same_job.status()
     assert result['status'] == 'failed'
     result['status'] = 'running'
     assert job.wait(5)['exitCode'] == 7
-assert codeharness._next == before
+assert termorcharness._next == before
 print('terminal status reused')
 "#,
         ]),
@@ -352,7 +354,7 @@ print('terminal status reused')
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn codeharness_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
+fn termorcharness_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
     let Some(_) = python() else { return };
     let directory = tempdir();
     let h = harness_with_flags(directory.path(), &[], Arc::default());
@@ -361,7 +363,7 @@ fn codeharness_run_takes_a_command_line_and_its_end_comes_with_the_next_result()
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut engine = Recording(
         ScriptedEngine::from_cells(&[
-            "build = codeharness.run('sleep 0.3 && echo built > out.txt && echo done', timeout=30)\nprint(build.id)",
+            "build = termorcharness.run('sleep 0.3 && echo built > out.txt && echo done', timeout=30)\nprint(build.id)",
             "print(build.wait(10)['status'])",
             "print(open('out.txt').read())",
         ]),
@@ -381,7 +383,7 @@ fn codeharness_run_takes_a_command_line_and_its_end_comes_with_the_next_result()
     assert!(!results[2].contains("Background commands finished"));
     assert!(results[2].contains("built"), "{}", results[2]);
     drop(results);
-    let tail = cell(&h, &mut t, "codeharness.job('1-1').output()");
+    let tail = cell(&h, &mut t, "termorcharness.job('1-1').output()");
     assert!(tail["value"].as_str().unwrap().contains("done"), "{tail}");
     h.close_task(t).unwrap();
 }
@@ -395,16 +397,16 @@ fn a_command_keeps_plan_mode_read_only_and_bad_commands_are_refused() {
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "plan-run", "HEAD").unwrap();
     for (code, refusal) in [
-        ("codeharness.run('')", "nonempty command"),
+        ("termorcharness.run('')", "nonempty command"),
         (
-            "codeharness.run('true', timeout=0)",
+            "termorcharness.run('true', timeout=0)",
             "timeout from 1 to 86400",
         ),
         (
-            "codeharness.run('true', timeout=86401)",
+            "termorcharness.run('true', timeout=86401)",
             "timeout from 1 to 86400",
         ),
-        ("codeharness.run(42)", "string or a list"),
+        ("termorcharness.run(42)", "string or a list"),
     ] {
         let refused = cell(&h, &mut t, code);
         assert!(
@@ -416,7 +418,7 @@ fn a_command_keeps_plan_mode_read_only_and_bad_commands_are_refused() {
     let status = cell(
         &h,
         &mut t,
-        "codeharness.run('echo no > denied.txt').wait(10)['status']",
+        "termorcharness.run('echo no > denied.txt').wait(10)['status']",
     );
     assert_eq!(status["value"], "'failed'", "{status}");
     assert!(!t.worktree.path.join("denied.txt").exists());
@@ -430,7 +432,7 @@ fn jobs_off_leave_no_command_helper() {
     let h = harness_with_flags(directory.path(), &["kernel.jobs=off"], Arc::default());
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "no-jobs", "HEAD").unwrap();
-    let missing = cell(&h, &mut t, "codeharness.run('true')");
+    let missing = cell(&h, &mut t, "termorcharness.run('true')");
     assert!(
         missing["error"]
             .as_str()
@@ -501,7 +503,7 @@ fn rlm_requires_budget_uses_bounded_source_and_refuses_unmeasured_followups() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     t.set_agents(Arc::new(Child(Arc::clone(&calls), false)));
     assert!(
-        cell(&h, &mut t, "codeharness.llm_query('Analyze')")["error"]
+        cell(&h, &mut t, "termorcharness.llm_query('Analyze')")["error"]
             .as_str()
             .unwrap()
             .contains("token budget")
@@ -517,7 +519,7 @@ fn rlm_requires_budget_uses_bounded_source_and_refuses_unmeasured_followups() {
     let result = cell(
         &h,
         &mut t,
-        "codeharness.llm_query('Analyze', context={'selected': [1, 2]})",
+        "termorcharness.llm_query('Analyze', context={'selected': [1, 2]})",
     );
     assert_eq!(result["status"], "ok", "{result}");
     assert!(
@@ -527,10 +529,12 @@ fn rlm_requires_budget_uses_bounded_source_and_refuses_unmeasured_followups() {
             .contains("not available to a sub-agent"),
         "{result}"
     );
-    assert!(cell(&h, &mut t, "codeharness.llm_query('Again')")["error"]
-        .as_str()
-        .unwrap()
-        .contains("unknown usage"));
+    assert!(
+        cell(&h, &mut t, "termorcharness.llm_query('Again')")["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown usage")
+    );
     assert_eq!(calls.lock().unwrap().len(), 1);
     h.close_task(t).unwrap();
 }
@@ -566,7 +570,7 @@ fn a_measured_query_can_use_and_return_the_only_engine_place() {
     .unwrap();
     t.set_agents(Arc::new(Child(Arc::default(), true)));
     let mut parent = CodexParent(ScriptedEngine::from_cells(&[
-        "codeharness.llm_query('Measure this')",
+        "termorcharness.llm_query('Measure this')",
     ]));
     h.run_turn(&mut t, "Analyze", &mut parent).unwrap();
     let events = h.journal().task_events(&t.id).unwrap();
@@ -598,7 +602,7 @@ fn a_large_combined_output_is_drained_and_reported_as_truncated() {
             &mut t,
             r#"
 import sys
-job = codeharness.start_job([sys.executable, '-I', '-c', "import sys; print('a' * 1400000); print('b' * 1400000, file=sys.stderr)"], timeout=3)
+job = termorcharness.start_job([sys.executable, '-I', '-c', "import sys; print('a' * 1400000); print('b' * 1400000, file=sys.stderr)"], timeout=3)
 job.id
 "#
         )["value"],
@@ -636,13 +640,13 @@ fn job_timeout_kills_descendants_and_masks_split_output() {
         &mut t,
         r#"
 import shlex, sys
-child = 'echo ready > "$CODEHARNESS_JOB_SCRATCH/child"; sleep 2; touch "$CODEHARNESS_JOB_SCRATCH/escaped"'
+child = 'echo ready > "$TERMORCHARNESS_JOB_SCRATCH/child"; sleep 2; touch "$TERMORCHARNESS_JOB_SCRATCH/escaped"'
 if sys.platform.startswith('linux'):
     descendant = 'setsid /bin/sh -c ' + shlex.quote(child)
 else:
     descendant = '/bin/sh -c ' + shlex.quote(child)
 work = 'v=$(cut -d= -f2 .env); printf "%.10s" "$v"; sleep 0.1; printf "%s\\n" "${v#??????????}"; '
-job = codeharness.start_job(['/bin/sh', '-c', work + descendant + ' & wait'], timeout=1)
+job = termorcharness.start_job(['/bin/sh', '-c', work + descendant + ' & wait'], timeout=1)
 job.id
 "#,
     );
@@ -668,6 +672,8 @@ job.id
     h.close_task(t).unwrap();
 }
 
+// Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-rlm.md).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn job_wakes_are_on_by_default_deduplicated_and_can_be_turned_off() {
     let Some(_) = python() else { return };
@@ -731,7 +737,7 @@ fn interrupted_job_is_recovered_once_and_corrupt_saved_data_is_reported() {
     );
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "recover", "HEAD").unwrap();
-    cell(&h, &mut t, "codeharness.state.save('rows', [2, 3])");
+    cell(&h, &mut t, "termorcharness.state.save('rows', [2, 3])");
     h.close_task(t).unwrap();
     std::fs::write(
         directory.path().join("data/scratch/recover/rlm-state.json"),
@@ -758,4 +764,214 @@ fn interrupted_job_is_recovered_once_and_corrupt_saved_data_is_reported() {
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].payload["status"], "interrupted");
     h.close_task(reopened.task).unwrap();
+}
+
+const VARIABLES: &[&str] = &["kernel.rlm_variables"];
+const CRASH: &str = "import os\nos._exit(1)";
+const KEY: &str = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+
+/// Plays `cells` in one turn and returns what the model read of each result.
+fn read_turn(
+    h: &termorcharness::Harness,
+    task: &mut termorcharness::Task,
+    cells: &[&str],
+) -> Vec<String> {
+    let (mut engine, read) = crate::secret_values::Recording::new(cells);
+    h.run_turn(task, "Calcule", &mut engine).unwrap();
+    let read = read.lock().unwrap().clone();
+    read
+}
+
+fn harness_with(dir: &Path, flags: &[&str], cell_timeout: u64) -> termorcharness::Harness {
+    use termorcharness::permissions::{Decision, StaticApprover};
+    let data = dir.join("data");
+    let mut config = termorcharness::HarnessConfig::new(&data);
+    let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+    config.flags = termorcharness::flags::Flags::load(&data, None, &flags).unwrap();
+    config.exec_timeout = std::time::Duration::from_secs(cell_timeout);
+    termorcharness::Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_restarted_kernel_gets_the_json_variables_back_and_is_told_how_many() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), VARIABLES, Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "restart", "HEAD").unwrap();
+    let define = format!(
+        r#"
+import json
+rows = [{{'city': 'Lyon', 'sales': 3, 'share': 0.25, 'ok': True, 'note': None}}]
+total = 8
+deleted = 'soon gone'
+changed = [1]
+obj = object()
+pair = (1, 2)
+keyed = {{1: 'a'}}
+nan = float('nan')
+huge = 2 ** 70
+large_float = 1e30
+deep = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+_private = 1
+def helper():
+    return 1
+key = {KEY:?}
+pem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1c2Vjb25kIGxpbmUgb2YgYSBrZXk\n-----END RSA PRIVATE KEY-----\n'
+class Meta(type):
+    def __hash__(cls):
+        raise RuntimeError('a hook of the cell ran')
+    def __eq__(cls, other):
+        raise RuntimeError('a hook of the cell ran')
+class Odd(metaclass=Meta):
+    pass
+odd = [Odd()]
+"#
+    );
+    let check =
+        "[name for name in ('rows', 'total', 'deleted', 'changed', 'obj', 'pair', 'keyed', \
+                 'nan', 'huge', 'large_float', 'deep', '_private', 'helper', 'key', 'pem', 'odd', \
+                 'json') if name in globals()], rows[0]['share'], total";
+    let read = read_turn(
+        &h,
+        &mut t,
+        &[
+            &define,
+            "del deleted\nchanged = object()\n1 / 0",
+            CRASH,
+            check,
+        ],
+    );
+    assert!(read[0].starts_with("status: ok"), "{}", read[0]);
+    assert!(read[1].starts_with("status: error"), "{}", read[1]);
+    let last = read.last().unwrap();
+    assert!(last.contains("(['rows', 'total'], 0.25, 8)"), "{last}");
+    assert!(
+        last.contains("NOTE: 2 JSON variable(s) of earlier cells were set again"),
+        "{last}"
+    );
+    assert!(!last.contains("WARNING"), "{last}");
+    assert!(
+        !read
+            .iter()
+            .any(|text| text.contains("a hook of the cell ran")),
+        "{read:?}"
+    );
+    let events = h.journal().task_events("restart").unwrap();
+    let started = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "kernel.started")
+        .unwrap();
+    assert_eq!(started.payload["restored"], 2);
+    h.close_task(t).unwrap();
+
+    // Closed, then reopened: nothing comes back, nothing was written.
+    let mut reopened = h.reopen_task("restart").unwrap();
+    assert!(reopened
+        .recap
+        .contains("variables, imports and files kept in memory by earlier cells are gone"));
+    let after = cell(&h, &mut reopened.task, "'rows' in globals()");
+    assert_eq!(after["value"], "False");
+    assert!(!directory
+        .path()
+        .join("data/scratch/restart/rlm-state.json")
+        .exists());
+    h.close_task(reopened.task).unwrap();
+}
+
+#[test]
+fn a_missing_snapshot_keeps_the_last_and_an_interrupted_cell_drops_it() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with(directory.path(), VARIABLES, 1);
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "missing", "HEAD").unwrap();
+    // The second cell breaks the kernel's walk: no snapshot comes with its result.
+    let read = read_turn(
+        &h,
+        &mut t,
+        &[
+            "kept = 1",
+            "import sys\nsys.modules['__main__']._json_variables = None\nlater = 2",
+            CRASH,
+            "'kept' in globals(), 'later' in globals()",
+        ],
+    );
+    assert!(read[1].starts_with("status: ok"), "{read:?}");
+    assert!(read.last().unwrap().contains("(True, False)"), "{read:?}");
+    let read = read_turn(
+        &h,
+        &mut t,
+        &["import time\ntime.sleep(30)", CRASH, "'kept' in globals()"],
+    );
+    assert!(read[0].starts_with("status: interrupted"), "{}", read[0]);
+    let last = read.last().unwrap();
+    assert!(last.contains("False"), "{last}");
+    assert!(last.contains("WARNING: the kernel restarted"), "{last}");
+    h.close_task(t).unwrap();
+}
+
+#[test]
+fn a_tainted_session_keeps_no_variable() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), VARIABLES, Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "tainted", "HEAD").unwrap();
+    let read = read_turn(
+        &h,
+        &mut t,
+        &[
+            "early = 1",
+            &format!("late = 2\nprint({KEY:?})"),
+            CRASH,
+            "'early' in globals(), 'late' in globals()",
+        ],
+    );
+    assert!(!t.taint().is_empty());
+    let last = read.last().unwrap();
+    assert!(last.contains("(False, False)"), "{last}");
+    assert!(last.contains("WARNING"), "{last}");
+    h.close_task(t).unwrap();
+}
+
+#[test]
+fn a_restore_drops_the_variables_and_the_flag_off_changes_nothing() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), VARIABLES, Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "restored", "HEAD").unwrap();
+    cell(&h, &mut t, "kept = [1]");
+    h.restore_checkpoint(&mut t, "base").unwrap();
+    assert_eq!(cell(&h, &mut t, "'kept' in globals()")["value"], "False");
+    h.close_task(t).unwrap();
+
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &["kernel.rlm_state"], Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "off", "HEAD").unwrap();
+    let read = read_turn(
+        &h,
+        &mut t,
+        &[
+            "kept = [1]\ntermorcharness.state.save('rows', [1])",
+            CRASH,
+            "'kept' in globals()",
+        ],
+    );
+    let last = read.last().unwrap();
+    assert!(last.contains("False") && last.contains("WARNING"), "{last}");
+    h.close_task(t).unwrap();
+    // The explicit state's file is the one it always was.
+    let path = directory.path().join("data/scratch/off/rlm-state.json");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let keys: Vec<_> = saved.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["checkpoint", "epoch", "task", "values", "version"]);
 }

@@ -85,13 +85,13 @@ Paths below are relative to the repository root, as seen in the working tree on 
 
 | Responsibility | Current code | Consequence |
 | --- | --- | --- |
-| Official CLI and identity | `crates/codeharness-engine-claude/src/lib.rs`, `crates/codeharness-engine-claude/src/auth.rs` | Claude retains and renews its login; our instances choose its folder |
-| Tools and permissions | `crates/codeharness-engine-claude/src/engine/control.rs`, `harness/crates/codeharness-core/src/harness/turn.rs` | We already run our tools; Claude waits for their result |
-| Active conversation | `crates/codeharness-engine-claude/src/engine/mod.rs` | The same process receives successive messages and retains its context |
-| Durable history | `crates/codeharness-store/src/transcript/`, journal | Redacted audit source; transcript is a projection with capped blocks |
-| Restart and reopen | `crates/codeharness-core/src/harness/resume/recap.rs`, `host/codeharness-host/src/engine_restart.rs` | New engine supplied with a recap, not native resume |
-| Context measurement | `crates/codeharness-engine-claude/src/engine/mod.rs`, `docs/agents/context-usage.md` | Reads native context; not a message selection policy |
-| End of turn | `harness/crates/codeharness-core/src/harness/turn.rs` | `EngineStep::Done` ends the turn without independently checking the whole objective |
+| Official CLI and identity | `crates/termorcharness-engine-claude/src/lib.rs`, `crates/termorcharness-engine-claude/src/auth.rs` | Claude retains and renews its login; our instances choose its folder |
+| Tools and permissions | `crates/termorcharness-engine-claude/src/engine/control.rs`, `harness/crates/termorcharness-core/src/harness/turn.rs` | We already run our tools; Claude waits for their result |
+| Active conversation | `crates/termorcharness-engine-claude/src/engine/mod.rs` | The same process receives successive messages and retains its context |
+| Durable history | `crates/termorcharness-store/src/transcript/`, journal | Redacted audit source; transcript is a projection with capped blocks |
+| Restart and reopen | `crates/termorcharness-core/src/harness/resume/recap.rs`, `host/termorcharness-host/src/engine_restart.rs` | New engine supplied with a recap, not native resume |
+| Context measurement | `crates/termorcharness-engine-claude/src/engine/mod.rs`, `docs/agents/context-usage.md` | Reads native context; not a message selection policy |
+| End of turn | `harness/crates/termorcharness-core/src/harness/turn.rs` | `EngineStep::Done` ends the turn without independently checking the whole objective |
 
 Our command already uses `--tools ""`, a controlled MCP server, `--strict-mcp-config`, `--setting-sources=` and
 `--safe-mode`. It also uses `--no-session-persistence`. This last flag prevents native persistence on disk, not context
@@ -123,7 +123,7 @@ memory.
    evidence; any automatic continuation must remain bounded by budget, cancellation and lack of progress. This check is
    independent of the CLI/SDK choice and is not universal proof of success.
 
-`codeharness-core` remains the owner of shared rules, `codeharness-engine-claude` of Claude sessions and their synchronization,
+`termorcharness-core` remains the owner of shared rules, `termorcharness-engine-claude` of Claude sessions and their synchronization,
 and the host resolves instances and programs. Any experimental feature follows existing dev mode. The details of
 Claude resume are not applied to Codex or ACP without checking their contracts.
 

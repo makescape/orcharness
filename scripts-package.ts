@@ -1,15 +1,18 @@
 #!/usr/bin/env bun
-// Builds the harness package Codescape installs (Réglages → Extensions): `codeharnessd`
+// Builds the harness package Codescape installs (Réglages → Extensions): `termorcharnessd`
 // and the Claude SDK bridge beside it, with a `harness.json` manifest that pins every file
 // by sha256.
 //
-//   bun scripts-package.ts [--archive] [--out <dir>] [--sdk <dir with codeharness-claude-sdk>]
+//   bun scripts-package.ts [--archive] [--out <dir>] [--sdk <dir with termorcharness-claude-sdk>]
 //
 // Prints the archive path with `--archive`, otherwise the package folder. The build id is baked
-// into `codeharnessd` (`CODEHARNESS_BUILD_ID`) and written as the manifest's `version` for the desktop.
+// into `termorcharnessd` (`TERMORCHARNESS_BUILD_ID`) and written as the manifest's `version` for the desktop.
+//
+// A Windows package names `.exe` files and launches `termorcharnessd --stdio`: the daemon has no socket
+// there, it serves the process that started it on its standard streams (`launch.args`).
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 
 const root = import.meta.dir
 const args = process.argv.slice(2)
@@ -39,21 +42,21 @@ const dirty = run(['git', 'status', '--porcelain', '--untracked-files=no']) !== 
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const buildId = `${version}+${revision}${dirty ? `.dirty.${stamp}` : ''}`
 
-console.error(`[package] codeharnessd ${buildId} (${target})`)
+console.error(`[package] termorcharnessd ${buildId} (${target})`)
 const build = run(
-  ['cargo', 'build', '--release', '--locked', '--target', target, '-p', 'codeharness-host', '--bin', 'codeharnessd', '--message-format=json-render-diagnostics'],
-  { CODEHARNESS_BUILD_ID: buildId },
+  ['cargo', 'build', '--release', '--locked', '--target', target, '-p', 'termorcharness-host', '--bin', 'termorcharnessd', '--message-format=json-render-diagnostics'],
+  { TERMORCHARNESS_BUILD_ID: buildId },
 )
 const executables = build.split('\n')
   .filter(line => line.startsWith('{'))
   .flatMap(line => {
     const message = JSON.parse(line) as { reason?: string; target?: { name: string }; executable?: string }
-    return message.reason === 'compiler-artifact' && message.target?.name === 'codeharnessd' && message.executable
+    return message.reason === 'compiler-artifact' && message.target?.name === 'termorcharnessd' && message.executable
       ? [message.executable]
       : []
   })
-if (executables.length !== 1) throw new Error(`cargo reported ${executables.length} codeharnessd executables, expected one`)
-const [codeharnessd] = executables
+if (executables.length !== 1) throw new Error(`cargo reported ${executables.length} termorcharnessd executables, expected one`)
+const [termorcharnessd] = executables
 
 const sdkDir = resolve(option('--sdk') ?? join(root, 'claude-sdk', 'dist'))
 const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string }
@@ -62,7 +65,7 @@ if (sdkManifest.target !== target) throw new Error(`le pont Claude SDK de ${sdkD
 const sdk = join(sdkDir, sdkManifest.executable)
 if (sha256(sdk) !== sdkManifest.sha256) throw new Error(`${sdk} ne correspond pas à son manifest.json : reconstruis-le`)
 
-const id = 'codeharness'
+const id = 'termorcharness'
 const out = resolve(option('--out') ?? join(root, 'dist', 'packages'))
 const name = `${id}-${buildId}-${target}`
 const folder = join(out, name)
@@ -70,24 +73,41 @@ const staging = join(out, `.${name}.part`)
 rmSync(staging, { recursive: true, force: true })
 mkdirSync(join(staging, 'bin'), { recursive: true })
 
+const windows = target.includes('windows')
+const suffix = windows ? '.exe' : ''
+const program = `bin/termorcharnessd${suffix}`
 const files: Record<string, { sha256: string; executable: boolean }> = {}
-for (const [source, path] of [[codeharnessd, 'bin/codeharnessd'], [sdk, 'bin/codeharness-claude-sdk']] as const) {
+for (const [source, path] of [[termorcharnessd, program], [sdk, `bin/termorcharness-claude-sdk${suffix}`]] as const) {
   const destination = join(staging, path)
   copyFileSync(source, destination)
   chmodSync(destination, 0o755)
   files[path] = { sha256: sha256(destination), executable: true }
 }
+// Apache-2.0, section 4: whoever receives the package receives the licence and the notice;
+// and the MIT text of the models.dev catalog, which `termorcharnessd` embeds.
+const notices = [
+  ['LICENSE', 'LICENSE'],
+  ['NOTICE', 'NOTICE'],
+  ['host/termorcharness-host/src/model_catalog/LICENSE.models-dev', 'LICENSE.models-dev'],
+] as const
+for (const [source, path] of notices) {
+  const destination = join(staging, path)
+  copyFileSync(join(root, source), destination)
+  chmodSync(destination, 0o644)
+  files[path] = { sha256: sha256(destination), executable: false }
+}
 
 const manifest = {
   format: 1,
   id,
-  name: 'Codeharness',
+  name: 'Termorcharness',
   version: buildId,
   target,
-  launch: { protocol: 1, program: 'bin/codeharnessd' },
+  launch: { protocol: 1, program, ...(windows ? { args: ['--stdio'] } : {}) },
   rpcProtocol: 1,
-  // What the window may ask of this package outside its socket: `codeharnessd --factory-reset`.
-  capabilities: ['factory-reset'],
+  // What the window may ask of this package outside its socket: `termorcharnessd --factory-reset`.
+  // Not on Windows, where the harness refuses a factory reset (`reset::supported`).
+  capabilities: windows ? [] : ['factory-reset'],
   components: { claudeSdk: sdkManifest.sdkVersion },
   files,
 }
@@ -100,7 +120,9 @@ if (args.includes('--archive')) {
   const archive = `${folder}.tar.gz`
   const temporary = `${archive}.${process.pid}.part`
   try {
-    run(['tar', '-czf', temporary, '-C', folder, 'harness.json', 'bin'], { COPYFILE_DISABLE: '1' })
+    // Every file the manifest lists, by name: nothing else of the folder enters the archive.
+    // Relative names from `out`: a GNU tar reads a drive letter (`C:\…`) as a remote host.
+    run(['tar', '-czf', basename(temporary), '-C', name, 'harness.json', ...Object.keys(files)], { COPYFILE_DISABLE: '1' }, out)
     renameSync(temporary, archive)
   } finally {
     rmSync(temporary, { force: true })

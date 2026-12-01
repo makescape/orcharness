@@ -5,13 +5,15 @@ use crate::support::Collect;
 use crate::workers::{
     answer, coordinator, eventually, kinds, setup, setup_with, tool, write, Gate, Setup, Workers,
 };
-use codeharness::engine::ScriptedEngine;
-use codeharness::flags::Flags;
-use codeharness::harness::{replay_plans, AssemblyRecovery, NodeState, WorkerSource, WorkerState};
-use codeharness::{Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+use termorcharness::engine::ScriptedEngine;
+use termorcharness::flags::Flags;
+use termorcharness::harness::{
+    replay_plans, AssemblyRecovery, NodeState, WorkerSource, WorkerState,
+};
+use termorcharness::{Harness, HarnessConfig};
 
 fn combining() -> Option<Setup> {
     setup_with(|config| {
@@ -169,7 +171,7 @@ fn automatic_combination_uses_accepted_checkpoints_after_a_worker_changes() {
     at.harness.advance_automatic_plans(&task).unwrap();
     assert_eq!(
         task.worktree
-            .commit_of(&format!("refs/codeharness/plans/{id}/{joined_base}"))
+            .commit_of(&format!("refs/termorcharness/plans/{id}/{joined_base}"))
             .unwrap(),
         joined_base
     );
@@ -226,7 +228,10 @@ fn automatic_combination_uses_accepted_checkpoints_after_a_worker_changes() {
     std::fs::remove_file(task.worktree.path.join("a.txt")).unwrap();
     assert_eq!(
         task.worktree
-            .commit_of(&format!("refs/codeharness/plans/{id}/{}", assembly.commit))
+            .commit_of(&format!(
+                "refs/termorcharness/plans/{id}/{}",
+                assembly.commit
+            ))
             .unwrap(),
         assembly.commit
     );
@@ -242,7 +247,7 @@ fn automatic_combination_uses_accepted_checkpoints_after_a_worker_changes() {
     for image in [&proposal.before, &proposal.candidate] {
         assert_eq!(
             task.worktree
-                .commit_of(&format!("refs/codeharness/plans/{id}/{image}"))
+                .commit_of(&format!("refs/termorcharness/plans/{id}/{image}"))
                 .unwrap(),
             *image
         );
@@ -651,7 +656,7 @@ fn a_combining_worker_starts_with_both_changes_and_yields_one_change_with_its_ow
     // The coordinator's own folder has a change of its own, not committed.
     std::fs::write(task.worktree.path.join("coord.txt"), "c\n").unwrap();
     // `a` names `.env`: its context is tainted. `z` changes nothing.
-    let seen = "codeharness.write_file('seen.txt', open('a.txt').read() + open('b.txt').read() + open('coord.txt').read())";
+    let seen = "termorcharness.write_file('seen.txt', open('a.txt').read() + open('b.txt').read() + open('coord.txt').read())";
     let plan = json!({ "tasks": [
         { "id": "a", "title": "A", "prompt": format!("name = '.env'|{}", write("a.txt", "a\n")) },
         { "id": "z", "title": "Rien", "prompt": "x = 1" },

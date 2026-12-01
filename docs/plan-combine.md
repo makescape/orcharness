@@ -1,7 +1,7 @@
 # Combining a plan's workers (`plan.combine`)
 
-Flag `plan.combine` (experimental, off by default). Owner: `crates/codeharness-core/src/harness/plan/combine/`;
-Git plumbing: `crates/codeharness-git/src/combine.rs` (`Worktree::combine`).
+Flag `plan.combine` (experimental, off by default). Owner: `crates/termorcharness-core/src/harness/plan/combine/`;
+Git plumbing: `crates/termorcharness-git/src/combine.rs` (`Worktree::combine`).
 
 ## Contract
 

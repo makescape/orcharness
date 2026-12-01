@@ -1,23 +1,26 @@
 use crate::workers::{answer, eventually, kinds, setup_with, tool};
-use codeharness::engine::{EngineStep, ScriptedEngine};
-use codeharness::harness::{Identity, WorkerSource, WorkerState};
-use codeharness::permissions::{Answer, Decision, PermissionMode, RequestKind, Scope};
 use serde_json::json;
 use std::path::Path;
+use termorcharness::engine::{EngineStep, ScriptedEngine};
+use termorcharness::harness::{Identity, WorkerSource, WorkerState};
+use termorcharness::permissions::{Answer, Decision, PermissionMode, RequestKind, Scope};
 
 const INSTRUCTIONS: &str = "Describe the mission and ask the implementation agent";
 
 #[test]
 fn a_system_cannot_bind_machine_variables_to_an_mcp_server() {
     let Some(at) = setup_with(|config| {
-        config.flags =
-            codeharness::flags::Flags::load(&config.data_dir, Some("orchestration.systems"), &[])
-                .unwrap();
+        config.flags = termorcharness::flags::Flags::load(
+            &config.data_dir,
+            Some("orchestration.systems"),
+            &[],
+        )
+        .unwrap();
     }) else {
         return;
     };
     let package_dir = tempfile::tempdir().unwrap();
-    let package = codeharness_platform::canonicalize(package_dir.path()).unwrap();
+    let package = termorcharness_platform::canonicalize(package_dir.path()).unwrap();
     std::fs::write(
         package.join("system.json"),
         json!({
@@ -61,7 +64,7 @@ fn a_system_cannot_bind_machine_variables_to_an_mcp_server() {
 #[test]
 fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     let Some(at) = setup_with(|config| {
-        config.flags = codeharness::flags::Flags::load(
+        config.flags = termorcharness::flags::Flags::load(
             &config.data_dir,
             Some("orchestration.systems,orchestration.mail"),
             &[],
@@ -86,7 +89,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
         .unwrap();
     assert_eq!(task.mode(), PermissionMode::Ask);
     assert!(!task
-        .project_context()
+        .project_context(termorcharness::harness::RulesFor::Codex)
         .unwrap_or_default()
         .contains(INSTRUCTIONS));
     assert!(task.set_workers(at.workers.clone()));
@@ -164,7 +167,10 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     assert!(
         answer(&at.harness, "coord-system", "mission").contains("Worker coord-system-w1 started")
     );
-    assert!(task.project_context().unwrap().contains(INSTRUCTIONS));
+    assert!(task
+        .project_context(termorcharness::harness::RulesFor::Codex)
+        .unwrap()
+        .contains(INSTRUCTIONS));
     let created = kinds(&at.harness, "coord-system", "task.created");
     assert_eq!(created[0]["system"]["digest"], package.binding.digest);
     let worker = kinds(&at.harness, "coord-system-w1", "task.created");
@@ -234,7 +240,10 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     at.harness.close_task(task).unwrap();
     let mut reopened = at.harness.reopen_task("coord-system").unwrap().task;
     at.harness.settle_trust(&mut reopened).unwrap();
-    assert!(reopened.project_context().unwrap().contains(INSTRUCTIONS));
+    assert!(reopened
+        .project_context(termorcharness::harness::RulesFor::Codex)
+        .unwrap()
+        .contains(INSTRUCTIONS));
     at.harness.revoke_system("example").unwrap();
     assert!(at
         .harness
@@ -253,7 +262,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
 
 struct TestAgents;
 
-impl codeharness::harness::AgentSource for TestAgents {
+impl termorcharness::harness::AgentSource for TestAgents {
     fn home_engine(&self) -> &str {
         "scripted"
     }
@@ -264,7 +273,7 @@ impl codeharness::harness::AgentSource for TestAgents {
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn codeharness::engine::Engine>, String> {
+    ) -> Result<Box<dyn termorcharness::engine::Engine>, String> {
         Ok(Box::new(ScriptedEngine::new(vec![])))
     }
 }
@@ -272,7 +281,7 @@ impl codeharness::harness::AgentSource for TestAgents {
 #[test]
 fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() {
     let Some(at) = setup_with(|config| {
-        config.flags = codeharness::flags::Flags::load(
+        config.flags = termorcharness::flags::Flags::load(
             &config.data_dir,
             Some("orchestration.systems,orchestration.mail"),
             &[],
@@ -314,7 +323,8 @@ fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() 
                 .unwrap();
             assert_eq!(
                 Path::new(card.input["project"].as_str().unwrap()),
-                project.canonicalize().unwrap()
+                // As the harness names it: without the verbatim prefix of Windows.
+                termorcharness_platform::canonicalize(project).unwrap()
             );
             let decision = if accept {
                 Decision::Allow
@@ -333,7 +343,9 @@ fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() 
             assert_eq!(running.join().unwrap().is_ok(), accept);
         });
         assert_eq!(
-            task.project_context().unwrap().contains(INSTRUCTIONS),
+            task.project_context(termorcharness::harness::RulesFor::Codex)
+                .unwrap()
+                .contains(INSTRUCTIONS),
             accept
         );
         assert!(kinds(&at.harness, id, "turn.started").is_empty());

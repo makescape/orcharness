@@ -1,9 +1,9 @@
 use crate::support::{allow, cell, git, harness, python, repo, tempdir, Collect, Scripted};
-use codeharness::engine::ScriptedEngine;
-use codeharness::permissions::{Decision, PermissionMode, Scope, StaticApprover};
-use codeharness::transcript;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use termorcharness::engine::ScriptedEngine;
+use termorcharness::permissions::{Decision, PermissionMode, Scope, StaticApprover};
+use termorcharness::transcript;
 
 #[test]
 fn a_grant_covers_its_turn_or_its_task_but_never_a_protected_path() {
@@ -23,8 +23,8 @@ fn a_grant_covers_its_turn_or_its_task_but_never_a_protected_path() {
     let turns: [&[&str]; 3] = [
         &[
             "1",
-            "codeharness.write_file('.env', 'A=1')",
-            "codeharness.write_file('.env', 'A=2')",
+            "termorcharness.write_file('.env', 'A=1')",
+            "termorcharness.write_file('.env', 'A=2')",
         ],
         &["2", "3"],
         &["4"],
@@ -76,7 +76,7 @@ fn a_grant_covers_its_turn_or_its_task_but_never_a_protected_path() {
             (Some(3), "grant", "task"),
         ]
     );
-    let report = codeharness::analysis::analyze(&events);
+    let report = termorcharness::analysis::analyze(&events);
     assert_eq!(report.findings, Vec::new());
     assert_eq!(report.tasks[0].cards, 4);
 }
@@ -111,7 +111,7 @@ fn a_refused_card_reaches_the_engine_and_nothing_runs() {
         .map(|e| e.kind.clone())
         .collect();
     assert!(!kinds.iter().any(|k| k.starts_with("kernel.")), "{kinds:?}");
-    let report = codeharness::analysis::analyze(&sink.0.lock().unwrap());
+    let report = termorcharness::analysis::analyze(&sink.0.lock().unwrap());
     assert_eq!(report.findings, Vec::new());
     assert_eq!(
         (report.tasks[0].tools_executed, report.tasks[0].tools_denied),
@@ -159,7 +159,7 @@ fn protected_and_forbidden_paths_are_enforced_by_the_harness() {
 out = []
 for path in [".env", ".git/config", "../hors.txt", "ok.txt"]:
     try:
-        codeharness.write_file(path, "API_KEY=sk-ant-api03-ABCDEFGHIJKLMNOPQRSTU")
+        termorcharness.write_file(path, "API_KEY=sk-ant-api03-ABCDEFGHIJKLMNOPQRSTU")
         out.append((path, "écrit"))
     except HostError as e:
         out.append((path, "refusé"))
@@ -234,7 +234,7 @@ fn broker_protects_case_aliases_for_existing_missing_and_linked_paths() {
 out = []
 for path in [".ENV", ".GITHUB/workflows/new.yml", ".CLAUDE/SKILLS/new/SKILL.md", ".GIT/config", "alias/new.txt"]:
     try:
-        codeharness.write_file(path, "changed")
+        termorcharness.write_file(path, "changed")
         out.append((path, "written"))
     except HostError:
         out.append((path, "denied"))
@@ -283,17 +283,17 @@ out = {
 if os.name != "nt":
     shell = subprocess.run(["/bin/sh", "-c", "echo A=1 > .env"], capture_output=True)
     out["sh .env"] = "refused" if shell.returncode else "written"
-codeharness.write_file(".env", "A=2")
+termorcharness.write_file(".env", "A=2")
 out["host .env"] = open(".env").read()
 print(json.dumps(out))
 "#;
 
 /// The sandbox holds the protected paths of the policy, not only the host: in
 /// Ask and Auto the kernel reads them and cannot write them, by any means, and
-/// `codeharness.write_file` still asks, then writes through the host. Full access
+/// `termorcharness.write_file` still asks, then writes through the host. Full access
 /// leaves the sandbox: nothing changes there.
 #[test]
-fn the_kernel_cannot_write_a_protected_path_itself_but_codeharness_can_after_its_card() {
+fn the_kernel_cannot_write_a_protected_path_itself_but_termorcharness_can_after_its_card() {
     if python().is_none() {
         return;
     }

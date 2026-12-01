@@ -1,5 +1,5 @@
 {
-  "format": "codeharness-runtime/1",
+  "format": "termorcharness-runtime/1",
   "started": "2026-11-09T13:33:27.324Z",
   "baselineHead": "040a4ed128db9bbf294ec77dae42e92c83aef1c6",
   "protocol": {
@@ -23,49 +23,49 @@
     "arms": [
       {
         "id": "claude-A",
-        "engine": "claude@codeharness",
+        "engine": "claude@termorcharness",
         "sdk": false,
         "context": false,
         "verify": false
       },
       {
         "id": "claude-B",
-        "engine": "claude@codeharness",
+        "engine": "claude@termorcharness",
         "sdk": true,
         "context": false,
         "verify": false
       },
       {
         "id": "claude-C",
-        "engine": "claude@codeharness",
+        "engine": "claude@termorcharness",
         "sdk": true,
         "context": true,
         "verify": false
       },
       {
         "id": "claude-D",
-        "engine": "claude@codeharness",
+        "engine": "claude@termorcharness",
         "sdk": true,
         "context": true,
         "verify": true
       },
       {
         "id": "codex-A",
-        "engine": "codex@codeharness",
+        "engine": "codex@termorcharness",
         "sdk": false,
         "context": false,
         "verify": false
       },
       {
         "id": "codex-B",
-        "engine": "codex@codeharness",
+        "engine": "codex@termorcharness",
         "sdk": false,
         "context": true,
         "verify": false
       },
       {
         "id": "codex-C",
-        "engine": "codex@codeharness",
+        "engine": "codex@termorcharness",
         "sdk": false,
         "context": true,
         "verify": true
@@ -100,7 +100,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -147,7 +147,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -195,7 +195,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -243,7 +243,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -291,7 +291,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -338,7 +338,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -385,7 +385,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -806,7 +806,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -854,7 +854,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -902,7 +902,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -950,7 +950,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -997,7 +997,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -1044,7 +1044,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -1091,7 +1091,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -1512,7 +1512,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -1560,7 +1560,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -1608,7 +1608,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -1655,7 +1655,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -1702,7 +1702,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -1749,7 +1749,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {
@@ -1796,7 +1796,7 @@
         {
           "control": false,
           "detail": "True",
-          "label": "tests verts, relanc\u00e9s par codeharness",
+          "label": "tests verts, relanc\u00e9s par termorcharness",
           "passed": true
         },
         {

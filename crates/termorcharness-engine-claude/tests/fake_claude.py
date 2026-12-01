@@ -1,0 +1,561 @@
+"""Fake Claude Code CLI for tests: `auth status --json` and `-p` in stream-json
+with the control protocol of 2.1.312 (SDK MCP server on stdio, can_use_tool).
+Every client message is logged to FAKE_LOG.
+
+FAKE_SIGNED_IN=1   auth status reports a Claude subscription
+FAKE_TOOLS=a,b     tools listed in system/init (default: mcp__kernel__run_code)
+FAKE_TURN=tool     turn: a permission request, one run_code call, a reply
+FAKE_TURN=web_search  WebSearch and a JSON list
+FAKE_TURN=auto_prompt  ask the host about run_code before invoking MCP
+FAKE_TURN=sdk_auto_prompt  as auto_prompt, with a text-only turn in Plan
+FAKE_TURN=auto_classifier  deny run_code before can_use_tool, then verify the recovery prompt
+FAKE_TURN=native   turn: Claude's own Bash tool and its result, a reply
+FAKE_TURN=auth     turn fails as signed out
+FAKE_TURN=hang     turn never completes (timeout test)
+interrupt          like Claude Code: answered with `still_queued`, and a running turn
+                   ends at once with an `error_during_execution` result
+FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
+FAKE_TURN=exit     the process ends cleanly during the turn (code 0, nothing said)
+FAKE_TURN=cut_once the first turn ends on the output-token limit, later ones as `tool`
+FAKE_TURN=cut_always every turn ends on the output-token limit
+FAKE_TURN=refusal  every turn ends on a safeguards refusal
+FAKE_TURN=stall_once the first turn's request never answers (until interrupted), later ones as `tool`
+FAKE_TURN=ping_once as stall_once, but the stalled stream continues to send pings
+FAKE_TURN=reasoning_cut_once the first response hits the output-token limit with thinking text omitted
+                   and no text or tool block; the retry hangs until interrupted; later turns as `tool`
+FAKE_TURN=reasoning_cut_with_marker as reasoning_cut_once, with thinking text visible in the stream
+FAKE_TURN=reasoning_cut_always every prompt is cut while reasoning
+FAKE_TURN=reasoning_resumable one resumable cut, followed by a resumed tool call in the same prompt
+FAKE_TURN=reasoning_resumable_limit four resumable cuts in one prompt, then one on each follow-up prompt
+FAKE_CUT_FOLLOWUP=text answer the continuation with text instead of a cell
+FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (default 1; code FAKE_CODE, else a print), the text
+                   of each answer's content blocks logged, then a reply
+FAKE_TURN=cut_tool  the first FAKE_CUTS prompts (default 1) stream a response cut by the output limit
+                   while it writes a run_code call's arguments, and fail as Claude Code reports it;
+                   later prompts as `tool`; counted in `<FAKE_LOG>.cuts`, across processes
+FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests during interruption
+FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
+FAKE_TURN=stall_success / stall_auth a natural result arrives before the interrupt receipt
+FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
+FAKE_TURN=compaction  Claude Code compacts its context once, fails a second time, then the turn goes on as `tool`
+FAKE_TURN=started_hang  the model starts answering (a text frame), then nothing more
+FAKE_TURN=late_start_hang  silent for 1.5 s, then the text frame, then nothing more
+FAKE_TURN=stream   the model writes a text delta every 0.1 s for FAKE_FOR seconds (default 2.5),
+                   then its answer and the result
+FAKE_TURN=stream_then_silent  as stream, then nothing more (until interrupted)
+FAKE_TURN=noise    for FAKE_FOR seconds, every 0.05 s, frames that are not the model producing
+                   (API pings, keep_alive, a status, a sub-agent's text, a main-thread block stop
+                   and empty text delta), then nothing more
+FAKE_TURN=other_session  for FAKE_FOR seconds, every 0.1 s, a main-thread text delta of another
+                   session (`S2`, no prompt echo), then nothing more
+FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, then a cut by the
+                   output limit before any answer; the retry hangs until interrupted
+FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
+FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
+FAKE_CLAUDE_VERSION=x  version announced in system/init
+FAKE_CODE=...      code of the run_code call (default: an addition)
+"""
+import json
+import os
+import sys
+import threading
+import time
+import uuid
+
+LOG = os.environ["FAKE_LOG"]
+lock = threading.Lock()
+waiting = {}
+# A turn runs from the user message to its result; `interrupt` ends it.
+turn_lock = threading.Lock()
+running = threading.Event()
+interrupted = threading.Event()
+permission_mode = "default"
+cut_done = False
+stall_done = False
+reasoning_cut_done = False
+prompt_id = None
+REASONING = "PLAN-7: route the nets along the west corridor, then verify clearance."
+
+
+class Interrupted(Exception):
+    """The turn was interrupted while it waited for the host."""
+
+
+def log(entry):
+    with lock, open(LOG, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def send(message):
+    with lock:
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+
+def ask(request, observe_interrupt=True):
+    """CLI → host control request; blocks until the host answers."""
+    request_id = str(uuid.uuid4())
+    event = threading.Event()
+    waiting[request_id] = [event, None]
+    send({"type": "control_request", "request_id": request_id, "request": request})
+    for _ in range(600):
+        if event.wait(0.05):
+            return waiting.pop(request_id)[1]
+        if observe_interrupt and interrupted.is_set():
+            waiting.pop(request_id, None)
+            raise Interrupted
+    raise SystemExit(f"no answer to {request['subtype']}")
+
+
+def mcp(message):
+    return ask({"subtype": "mcp_message", "server_name": "kernel", "message": message})
+
+
+requests = [0]
+
+
+def request(read, write):
+    # One API request: Claude Code repeats its id and usage on every content block.
+    requests[0] += 1
+    return {"id": f"msg{requests[0]}", "usage": {"input_tokens": 2, "cache_creation_input_tokens": write,
+                                                  "cache_read_input_tokens": read, "output_tokens": 3}}
+
+
+def assistant(content, error=None, api=None, resumed=False):
+    if interrupted.is_set():
+        raise Interrupted
+    message = {"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
+               "message": {"role": "assistant", "content": content, **(api or {})}}
+    if error:
+        message["error"] = error
+    if resumed:
+        message["resumed_from_incomplete_thinking"] = True
+    send(message)
+
+
+def reasoning_cut(api, reasoning="", resumable=None, assistant_output=128000):
+    def event(e):
+        send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+              "uuid": str(uuid.uuid4())})
+
+    event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+    event({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
+    if reasoning:
+        event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": reasoning}})
+    event({"type": "content_block_stop", "index": 0})
+    delta = {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}}
+    if resumable == "event":
+        delta["resumable"] = True
+    elif resumable == "delta":
+        delta["delta"]["resumable"] = True
+    event(delta)
+    event({"type": "message_stop"})
+    assistant([{"type": "thinking", "thinking": reasoning}],
+              api={**api, "usage": {**api["usage"], "output_tokens": assistant_output}})
+
+
+session_cost = [0.0]
+
+
+def result(is_error=False, text="done", denials=None):
+    with turn_lock:
+        if not running.is_set():
+            return  # interrupted: its result is already out
+        running.clear()
+    # Like Claude Code: total_cost_usd is the running total of the session, 0.01 per turn here.
+    session_cost[0] = round(session_cost[0] + 0.01, 6)
+    send({"type": "result", "subtype": "success", "is_error": is_error, "result": text, "session_id": "S1",
+          "user_message_uuid": prompt_id,
+          "permission_denials": denials or [],
+          "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0],
+          "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 1000,
+                    "output_tokens": 5}})
+
+
+def interrupt():
+    """Claude Code's answer to `interrupt`: the receipt (`interrupt_receipt_v1`), then the
+    running turn aborted, its tools ended, and its result as `error_during_execution`."""
+    with turn_lock:
+        stopped = running.is_set()
+        running.clear()
+        if stopped:
+            interrupted.set()
+    log({"interrupt": "stopped" if stopped else "idle", "interrupt_at": time.monotonic()})
+    return {"still_queued": []}, stopped
+
+
+def interrupted_result():
+    output = 128000 if os.environ.get("FAKE_TURN") == "reasoning_retry_tool" else 0
+    send({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": "S1",
+          "user_message_uuid": prompt_id, "terminal_reason": "aborted_streaming",
+          "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0], "errors": [],
+          "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                    "output_tokens": output}})
+
+
+def start_turn(prompt, user_uuid):
+    global prompt_id
+    with turn_lock:
+        prompt_id = user_uuid
+        interrupted.clear()
+        running.set()
+    try:
+        run_turn(prompt)
+    except Interrupted:
+        pass
+
+
+def run_turn(prompt):
+    mode = os.environ.get("FAKE_TURN", "tool")
+    web = mode == "web_search"
+    tools = ["WebSearch"] if web else os.environ.get("FAKE_TOOLS", "mcp__kernel__run_code").split(",")
+    send({"type": "system", "subtype": "init", "session_id": "S1", "tools": tools, "model": "claude-fake",
+          "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": permission_mode,
+          "capabilities": ["interrupt_receipt_v1"],
+          "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
+    if web:
+        api = {**request(0, 0), "model": "claude-sonnet-5"}
+        assistant([{"type": "tool_use", "name": "WebSearch", "id": "web-1",
+                    "input": {"query": prompt}}], api=api)
+        send({"type": "user", "parent_tool_use_id": None, "session_id": "S1",
+              "message": {"role": "user", "content": [
+                  {"type": "tool_result", "tool_use_id": "web-1", "content": "A public result."}]}})
+        hits = [{"title": "Claude result", "url": "https://example.test/claude", "snippet": "A result"}]
+        text = json.dumps(hits)
+        assistant([{"type": "text", "text": text}], api={**request(0, 0), "model": "claude-sonnet-5"})
+        result(text=text)
+        return
+    global cut_done, stall_done, reasoning_cut_done
+    if mode == "reasoning_cut_always" or (not reasoning_cut_done and mode in (
+            "reasoning_cut_once", "reasoning_cut_with_marker", "reasoning_retry_tool", "reasoning_stream_usage")):
+        reasoning_cut_done = True
+        reasoning_cut({**request(0, 0), "model": "claude-opus-5-5", "usage": {"input_tokens": 5, "output_tokens": 1}},
+                      reasoning=REASONING if mode == "reasoning_cut_with_marker" else "",
+                      assistant_output=3 if mode == "reasoning_stream_usage" else 128000)
+        return  # Claude Code's own retry, from scratch: it hangs until interrupted
+    if mode in ("reasoning_resumable", "reasoning_resumable_limit"):
+        cuts = ("delta",)
+        if mode == "reasoning_resumable_limit" and not reasoning_cut_done:
+            cuts = ("event", "delta", "event", "delta")
+        reasoning_cut_done = True
+        for resumable in cuts:
+            reasoning_cut({**request(0, 0), "model": "claude-opus-5-5"}, resumable=resumable)
+        if mode == "reasoning_resumable_limit":
+            return  # Termorcharness must interrupt after the third cut it leaves to Claude Code.
+    if reasoning_cut_done and os.environ.get("FAKE_CUT_FOLLOWUP") == "text":
+        assistant([{"type": "text", "text": "Answer after the output limit."}],
+                  api=request(0, 500) if mode == "reasoning_resumable" else None,
+                  resumed=mode == "reasoning_resumable")
+        result()
+        return
+    if mode in ("stall_once", "ping_once", "stall_success", "stall_auth") and not stall_done:
+        stall_done = True
+        if mode == "ping_once":
+            log({"pings_started_at": time.monotonic()})
+            while not interrupted.wait(0.04):
+                send({"type": "stream_event", "event": {"type": "ping"},
+                      "parent_tool_use_id": None, "session_id": "S1", "uuid": str(uuid.uuid4())})
+        return  # the request hangs: only an interrupt ends the turn
+    if mode == "ping_once":
+        assistant([{"type": "text", "text": "Answer after the pings."}])
+        result()
+        return
+    if mode == "tools":
+        calls = int(os.environ.get("FAKE_CALLS", "1"))
+        for n in range(1, calls + 1):
+            tool_id = f"tu-{requests[0] + 1}-{n}"
+            code = {"code": os.environ.get("FAKE_CODE", f"print('call {n}')")}
+            assistant([{"type": "tool_use", "id": tool_id, "name": "mcp__kernel__run_code", "input": code}],
+                      api=request(0, 0))
+            answer = mcp({"jsonrpc": "2.0", "id": 100 + n, "method": "tools/call", "params": {
+                "name": "run_code", "arguments": code, "_meta": {"claudecode/toolUseId": tool_id}}})
+            log({"tool_answers": [block.get("text") for block in answer["response"]["mcp_response"]["result"]["content"]]})
+        assistant([{"type": "text", "text": f"{calls} appels faits."}], api=request(0, 0))
+        result()
+        return
+    cuts_file = LOG + ".cuts"
+    cuts_made = int(open(cuts_file).read()) if os.path.exists(cuts_file) else 0
+    if mode == "cut_tool" and cuts_made < int(os.environ.get("FAKE_CUTS", "1")):
+        with open(cuts_file, "w") as f:
+            f.write(str(cuts_made + 1))
+        api = {**request(0, 0), "model": "claude-opus-5-5"}
+
+        def event(e):
+            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+                  "uuid": str(uuid.uuid4())})
+
+        event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+        event({"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "tu-cut", "name": "mcp__kernel__run_code", "input": {}}})
+        event({"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": "{\"code\": \"open('big.txt', 'w').write('"}})
+        event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
+        event({"type": "message_stop"})
+        text = ("API Error: Claude's response exceeded the 128000 output token maximum. To configure this "
+                "behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.")
+        assistant([{"type": "text", "text": text}], error="unknown")
+        result(is_error=True, text=text)
+        return
+    if mode == "cut_always" or (mode == "cut_once" and not cut_done):
+        cut_done = True
+        text = ("API Error: Claude's response exceeded the 128000 output token maximum. To configure this "
+                "behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.")
+        assistant([{"type": "text", "text": text}], error="unknown")
+        result(is_error=True, text=text)
+        return
+    if mode == "refusal":
+        text = "API Error: Opus 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup)."
+        assistant([{"type": "text", "text": text}], error="unknown")
+        result(is_error=True, text=text)
+        return
+    if mode == "refusal_fallback":
+        send({"type": "system", "subtype": "model_refusal_fallback", "original_model": "claude-opus-5-5",
+              "fallback_model": "claude-opus-5", "api_refusal_category": "bio", "api_refusal_explanation": None,
+              "scope": "session", "session_id": "S1", "uuid": "u-fallback"})
+    if mode == "compaction":
+        # Frames as the Agent SDK types them (`SDKStatusMessage`, `SDKCompactBoundaryMessage`).
+        send({"type": "system", "subtype": "status", "status": "compacting", "permissionMode": permission_mode,
+              "session_id": "S1", "uuid": str(uuid.uuid4())})
+        send({"type": "system", "subtype": "compact_boundary", "session_id": "S1", "uuid": str(uuid.uuid4()),
+              "compact_metadata": {"trigger": "auto", "pre_tokens": 181000, "post_tokens": 42000,
+                                   "duration_ms": 9100}})
+        send({"type": "system", "subtype": "status", "status": None, "compact_result": "success",
+              "permissionMode": permission_mode, "session_id": "S1", "uuid": str(uuid.uuid4())})
+        send({"type": "system", "subtype": "status", "status": None, "compact_result": "failed",
+              "compact_error": "Conversation too long to summarize", "permissionMode": permission_mode,
+              "session_id": "S1", "uuid": str(uuid.uuid4())})
+    if mode == "hang":
+        return
+    if mode == "other_session":
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
+        while time.monotonic() < until and not interrupted.is_set():
+            send({"type": "stream_event", "parent_tool_use_id": None, "session_id": "S2",
+                  "uuid": str(uuid.uuid4()), "event": {"type": "content_block_delta", "index": 0,
+                                                     "delta": {"type": "text_delta", "text": "other"}}})
+            time.sleep(0.1)
+        return
+    if mode in ("stream", "stream_then_silent", "noise"):
+        # A finite time of its own, whatever the client does.
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
+
+        def frame(event, parent=None):
+            if interrupted.is_set():
+                raise Interrupted
+            send({"type": "stream_event", "event": event, "parent_tool_use_id": parent,
+                  "session_id": "S1", "uuid": str(uuid.uuid4())})
+
+        if mode == "noise":
+            while time.monotonic() < until:
+                frame({"type": "ping"})
+                send({"type": "keep_alive"})
+                send({"type": "system", "subtype": "status", "status": None, "session_id": "S1",
+                      "uuid": str(uuid.uuid4())})
+                frame({"type": "content_block_delta", "index": 0,
+                       "delta": {"type": "text_delta", "text": "sub-agent"}}, parent="tu-sub")
+                frame({"type": "content_block_stop", "index": 0})
+                frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ""}})
+                time.sleep(0.05)
+            log({"noise_ended_at": time.monotonic()})
+            return
+        api = {**request(0, 0), "model": "claude-fake"}
+        frame({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+        frame({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+        while time.monotonic() < until:
+            frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "."}})
+            time.sleep(0.1)
+        log({"activity_ended_at": time.monotonic()})
+        if mode == "stream_then_silent":
+            return
+        frame({"type": "content_block_stop", "index": 0})
+        frame({"type": "message_stop"})
+        assistant([{"type": "text", "text": "Answer after a long stream."}], api=api)
+        result()
+        return
+    if mode == "reasoning_cut_late":
+        until = time.monotonic() + float(os.environ.get("FAKE_FOR", "1"))
+        api = {**request(0, 0), "model": "claude-opus-5-5"}
+
+        def event(e):
+            if interrupted.is_set():
+                raise Interrupted
+            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+                  "uuid": str(uuid.uuid4())})
+
+        event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+        event({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
+        while time.monotonic() < until:
+            event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "."}})
+            time.sleep(0.1)
+        event({"type": "content_block_stop", "index": 0})
+        event({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 128000}})
+        event({"type": "message_stop"})
+        log({"cut_at": time.monotonic()})
+        return  # Claude Code's own retry: it hangs until interrupted
+    if mode in ("started_hang", "late_start_hang"):
+        if mode == "late_start_hang":
+            time.sleep(1.5)
+        assistant([{"type": "text", "text": "Je commence."}], api=request(0, 0))
+        return
+    if mode == "crash":
+        sys.stderr.write("fatal: out of memory, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n")
+        sys.stderr.flush()
+        os._exit(3)
+    if mode == "exit":
+        sys.stdout.flush()
+        os._exit(0)
+    if mode == "auth":
+        assistant([{"type": "text", "text": "Not logged in · Please run /login"}], error="authentication_failed")
+        result(is_error=True, text="Not logged in · Please run /login")
+        return
+    if mode == "auto_classifier" and "Replace the function" in prompt:
+        assert permission_mode == "auto"
+        denials = []
+        for tool_id in ["tu-denied-advisory", "tu-denied-result"]:
+            name = "mcp__kernel__run_code"
+            code = {"code": "raise AssertionError('PRIVATE_CELL_LITERAL')"}
+            reason = ("Auto mode blocked this action: [Destructive or Unwanted Actions] "
+                      "sk-ant-api03-abcdefghijklmnopqrstuvwxyz")
+            assistant([{"type": "tool_use", "id": tool_id, "name": name, "input": code}])
+            if tool_id == "tu-denied-advisory":
+                for _ in range(2):
+                    send({"type": "system", "subtype": "permission_denied", "tool_use_id": tool_id,
+                          "tool_name": name, "decision_reason_type": "classifier", "message": reason,
+                          "session_id": "S1", "uuid": str(uuid.uuid4())})
+            send({"type": "user", "parent_tool_use_id": None, "session_id": "S1",
+                  "message": {"role": "user", "content": [
+                      {"type": "tool_result", "tool_use_id": tool_id, "is_error": True,
+                       "content": reason}]}})
+            denials.append({"tool_name": name, "tool_use_id": tool_id, "tool_input": code})
+        assistant([{"type": "text", "text": "The classifier refused the edits."}])
+        result(denials=denials)
+        return
+    if mode == "auto_classifier":
+        assert permission_mode == "auto"
+        if not all(prompt.count(f"({tool_id})") == 1
+                   for tool_id in ["tu-denied-advisory", "tu-denied-result"]):
+            result(is_error=True, text="Missing or repeated recovery guidance.")
+            return
+        log({"classifier_guidance": prompt})
+        assistant([{"type": "text", "text": "I received the guidance."}])
+        result()
+        return
+    if mode == "sdk_auto_prompt" and permission_mode == "plan":
+        assistant([{"type": "text", "text": "Plan ready."}])
+        result()
+        return
+    if mode == "native":
+        send({"type": "system", "subtype": "model_refusal_no_fallback", "original_model": "claude-fake",
+              "api_refusal_category": "cyber", "api_refusal_explanation": None, "session_id": "S1",
+              "content": "refused", "uuid": "u1"})
+        assistant([{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}}])
+        send({"type": "user", "parent_tool_use_id": None, "session_id": "S1", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu1", "is_error": False, "content": "a.txt"}]}})
+        assistant([{"type": "text", "text": f"Consigne « {prompt} » : a.txt"}])
+        result()
+        return
+    permission = ask({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf /"},
+                      "tool_use_id": "tu0"})
+    log({"permission_answer": permission})
+    code = {"code": os.environ.get("FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")}
+    assistant([{"type": "tool_use", "id": "tu1", "name": "mcp__kernel__run_code", "input": code}],
+              api=request(0, 500), resumed=mode == "reasoning_resumable")
+    if mode in ("auto_prompt", "sdk_auto_prompt"):
+        approval = ask({"subtype": "can_use_tool", "tool_name": "mcp__kernel__run_code",
+                        "input": code, "tool_use_id": "tu1"})
+        log({"kernel_permission_answer": approval})
+        if approval["response"]["behavior"] != "allow":
+            assistant([{"type": "text", "text": "Permission denied."}])
+            result()
+            return
+    tool = mcp({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+        "name": "run_code", "arguments": code,
+        "_meta": {"claudecode/toolUseId": "tu1"}}})
+    log({"tool_answer": tool})
+    text = tool["response"]["mcp_response"]["result"]["content"][0]["text"]
+    answer = request(500, 40)
+    assistant([{"type": "thinking", "thinking": "the kernel answered"}], api=answer)
+    assistant([{"type": "text", "text": f"Consigne « {prompt} ». J'ai obtenu :\n{text}"}], api=answer)
+    result()
+
+
+def stream():
+    for line in sys.stdin:
+        message = json.loads(line)
+        log({"received": message})
+        kind = message.get("type")
+        if kind == "control_response":
+            slot = waiting.get(message["response"]["request_id"])
+            if slot:
+                slot[1] = message["response"]
+                slot[0].set()
+        elif kind == "control_request":
+            request = message["request"]
+
+            def answer(request_id=message["request_id"], request=request):
+                global permission_mode
+                if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
+                    log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                                "params": {"protocolVersion": "2025-11-25"}})})
+                reply, stopped = {}, False
+                if request["subtype"] == "interrupt":
+                    mode = os.environ.get("FAKE_TURN")
+                    if running.is_set() and mode == "stall_success":
+                        assistant([{"type": "text", "text": "Natural answer before the receipt."}])
+                        result()
+                    if running.is_set() and mode == "stall_auth":
+                        assistant([{"type": "text", "text": "Please run /login"}], error="authentication_failed")
+                        result(is_error=True, text="Please run /login")
+                    if running.is_set() and mode == "reasoning_retry_tool":
+                        send({"type": "result", "subtype": "success", "is_error": False,
+                              "user_message_uuid": str(uuid.uuid4()), "session_id": "S1"})
+                        log({"obsolete_mcp": mcp({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+                            "name": "run_code", "arguments": {"code": "raise AssertionError('obsolete retry ran')"},
+                            "_meta": {"claudecode/toolUseId": "obsolete"}}})})
+                    reply, stopped = interrupt()
+                if request["subtype"] == "set_permission_mode":
+                    permission_mode = request["mode"]
+                if request["subtype"] == "get_context_usage":
+                    maximum = 200000 if os.environ.get("FAKE_TURN", "").startswith("reasoning_") else 100
+                    reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": 5, "kind": "used"}],
+                             "gridRows": [[{}]], "totalTokens": 5, "maxTokens": maximum}
+                send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
+                                                               "response": reply}})
+                if stopped:
+                    if os.environ.get("FAKE_ABORT_DELAY"):
+                        time.sleep(float(os.environ["FAKE_ABORT_DELAY"]))
+                    if os.environ.get("FAKE_TURN") == "reasoning_retry_tool":
+                        log({"obsolete_permission": ask({"subtype": "can_use_tool",
+                             "tool_name": "mcp__kernel__run_code", "input": {}, "tool_use_id": "obsolete"},
+                             observe_interrupt=False)})
+                    interrupted_result()
+                if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
+                    mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                    log({"tools_list": mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})})
+
+            threading.Thread(target=answer, daemon=True).start()
+        elif kind == "user":
+            threading.Thread(target=start_turn, args=(message["message"]["content"], message.get("uuid")),
+                             daemon=True).start()
+
+
+def main():
+    args = sys.argv[1:]
+    log({"argv": args, "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"), "cwd": os.getcwd(),
+         "inherited": sorted(k for k in os.environ if k.startswith(("CLAUDE", "ANTHROPIC", "CMUX"))),
+         "refusal_fallback_disabled": os.environ.get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK")})
+    if args[:2] == ["auth", "status"]:
+        signed_in = os.environ.get("FAKE_SIGNED_IN") == "1"
+        print(json.dumps({"loggedIn": signed_in, "authMethod": "claude.ai" if signed_in else "none",
+                          "email": "kevin@example.test" if signed_in else None,
+                          "subscriptionType": "max" if signed_in else None,
+                          "configDirectory": os.environ.get("CLAUDE_CONFIG_DIR")}))
+        return
+    # `-p` from termorcharness; the Agent SDK (bridge) starts the CLI in stream-json without it.
+    if "-p" in args or "--input-format" in args:
+        if os.environ.get("FAKE_LIFETIME"):
+            threading.Timer(float(os.environ["FAKE_LIFETIME"]), lambda: os._exit(7)).start()
+        stream()
+
+
+if __name__ == "__main__":
+    main()

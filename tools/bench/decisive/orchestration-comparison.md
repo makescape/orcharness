@@ -1,6 +1,6 @@
 # Orchestration comparison
 
-Compare codeharness, Orca and T3 Code at the point where two workers' changes have
+Compare termorcharness, Orca and T3 Code at the point where two workers' changes have
 to reach one verified result. Run the mechanical checks with scripted workers
 and coordinator actions first. Use live Codex trials to measure the outcome of
 each configured product workflow.
@@ -36,9 +36,9 @@ actions, and whether a human had to intervene.
 
 ## Live workflow trials
 
-### codeharness orchestration arms
+### termorcharness orchestration arms
 
-For the codeharness campaign, preregister four separate arms on the same task and
+For the termorcharness campaign, preregister four separate arms on the same task and
 base commit: solo, the existing delegation workflow, automatic fixed plans,
 and plans that may add a step after a discovery. Record the effective flags and
 verify that each assignment actually exercised its intended mode; an arm that
@@ -49,7 +49,7 @@ unknown costs, elapsed time, human interventions, and failures for each task.
 Do not publish a comparative verdict until every preregistered arm and task
 has a measured outcome and the evaluator has graded the final trees.
 
-Run the cross-harness comparison separately for codeharness, Claude Code, Codex CLI,
+Run the cross-harness comparison separately for termorcharness, Claude Code, Codex CLI,
 DeepSeek Harness, and OpenCode only where the same model and equivalent
 conditions are actually available. Record executable versions, model and effort,
 permissions, cache state, and the scope and completeness of cost accounting.
@@ -94,13 +94,13 @@ happy-path demo and the existing solo-versus-workers benchmark against the same
 set of seeded faults. Report which faults each method detects, false alarms on
 clean runs, and evaluation cost.
 
-## Reproduce the codeharness join check
+## Reproduce the termorcharness join check
 
-Run with Git supporting `merge-tree --write-tree`, a working native codeharness
+Run with Git supporting `merge-tree --write-tree`, a working native termorcharness
 sandbox and Python.
 
 ```sh
-CODEHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --bin codeharness \
+TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --bin termorcharness \
   a_cli_plan_combines_disjoint_changes_and_blocks_a_conflicting_join -- --nocapture
 ```
 
@@ -112,14 +112,14 @@ their original contents. On a conflict it checks the journal and verifies that
 no join worktree was created. If the sandbox reports a skip, it supplies no
 execution evidence.
 
-The existing [Harbor protocol](protocol.json) measures the codeharness workers
+The existing [Harbor protocol](protocol.json) measures the termorcharness workers
 toggle. It does not register Orca or T3 Code arms.
 
 ## Evidence collected on 2026-11-15
 
 | Runtime | Executed checks | Observed result |
 |---|---|---|
-| codeharness, working tree based on `bbf973b` | CLI worker-source suite and `end_to_end` plan and workers filters | The scripted join checkpoint contains both changes and its check marker. An overlapping edit records the conflicted path and prevents the join from launching. With automatic combination disabled, the join's tree lacks the predecessor changes. The 25 plan and worker tests include simulated interruption, crash recovery, replay across restart, and a permission card that the coordinator cannot answer. |
+| termorcharness, working tree based on `bbf973b` | CLI worker-source suite and `end_to_end` plan and workers filters | The scripted join checkpoint contains both changes and its check marker. An overlapping edit records the conflicted path and prevents the join from launching. With automatic combination disabled, the join's tree lacks the predecessor changes. The 25 plan and worker tests include simulated interruption, crash recovery, replay across restart, and a permission card that the coordinator cannot answer. |
 | Orca 1.4.214, source archive SHA-256 `cb2e02e7a9b3f850a72d9f8ce18b1eeb7e3002178291fed3de7f4253e309a9f7` | Upstream `orchestration-task-dispatch-invariant.test.ts` and `worker-lifecycle-recovery.test.ts` | 8 tests passed. The selected tests cover dispatch state, capability revocation, and recovery when a worker or its start or stop receipt becomes uncertain. |
 | T3 Code, `24e77473` | Upstream `OrchestratorMcpToolkit.integration.test.ts` and `DelegatedCompletionDelivery.test.ts` | 52 tests passed. The selected tests cover the MCP surface and delivery of delegated results. |
 

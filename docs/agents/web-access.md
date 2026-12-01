@@ -1,14 +1,14 @@
-# Web access for codeharness-mode tasks
+# Web access for termorcharness-mode tasks
 
-The Beta flag `web.access` is on by default. Codeharness mode Claude, Codex, and ACP tasks get the same two
+The Beta flag `web.access` is on by default. Termorcharness mode Claude, Codex, and ACP tasks get the same two
 Python helpers and a short instruction. The harness performs both actions through HostCalls.
 Disable the flag in the app's development settings for the next harness start or with
-`codeharness flags set web.access off` for the machine. Use `--flag web.access=off` or
-`CODEHARNESS_FLAGS=web.access=off` to override the setting.
+`termorcharness flags set web.access off` for the machine. Use `--flag web.access=off` or
+`TERMORCHARNESS_FLAGS=web.access=off` to override the setting.
 
 ## Fetch a page
 
-`codeharness.fetch(url, max_chars=20000)` sends an HTTP GET and returns a `WebPage` dictionary with `status`,
+`termorcharness.fetch(url, max_chars=20000)` sends an HTTP GET and returns a `WebPage` dictionary with `status`,
 final `url`, `content_type`, `text`, `truncated`, and `note`, also available as attributes. Use
 `page.text` to slice the text or `print(page)` to display the untrusted-content note followed by the
 text. The harness checks the scheme and credentials before each request. It resolves each destination,
@@ -26,7 +26,7 @@ configuration.
 
 ## Search the web
 
-`codeharness.web_search(query, max_results=8)` returns a list of dictionaries with `title`, `url`, and `snippet`.
+`termorcharness.web_search(query, max_results=8)` returns a list of dictionaries with `title`, `url`, and `snippet`.
 The list carries the same untrusted-content note in its representation and exposes it as `.note`.
 
 Claude and Codex use the account of the current task. For ACP, the host tries Claude Code first, then
@@ -70,16 +70,16 @@ Run these explicitly with the installed CLIs and signed-in accounts. The Codex t
 login from its `auth.json` and declares an MCP server in a temporary `CODEX_HOME`.
 
 ```sh
-cargo test -p codeharness-engine-claude --test contract live_web_search_through_claude -- --ignored
-cargo test -p codeharness-engine-codex --test contract live_web_search_through_codex_with_mcp_configured -- --ignored
+cargo test -p termorcharness-engine-claude --test contract live_web_search_through_claude -- --ignored
+cargo test -p termorcharness-engine-codex --test contract live_web_search_through_codex_with_mcp_configured -- --ignored
 ```
 
 The ACP test also needs OpenCode with a configured provider and an engine sandbox that supports its
-loopback server. Point `CODEHARNESS_WEB_TEST_ACP_DATA` at the data directory containing the
-`acp/opencode` profile. Set `CODEHARNESS_WEB_TEST_ACP_MODEL` to `provider/model` to select a model.
+loopback server. Point `TERMORCHARNESS_WEB_TEST_ACP_DATA` at the data directory containing the
+`acp/opencode` profile. Set `TERMORCHARNESS_WEB_TEST_ACP_MODEL` to `provider/model` to select a model.
 
 ```sh
-CODEHARNESS_WEB_TEST_ACP_DATA=/path/to/data cargo test -p codeharness --test end_to_end \
+TERMORCHARNESS_WEB_TEST_ACP_DATA=/path/to/data cargo test -p termorcharness --test end_to_end \
   live_web_search_on_opencode_falls_back_to_claude_or_codex -- --ignored
 ```
 
@@ -97,7 +97,7 @@ claude -p --output-format stream-json --verbose --input-format stream-json \
   --system-prompt 'You perform a single public web search and return structured results.'
 ```
 
-The Codex auxiliary request uses app-server with the regular codeharness-mode feature disables and
+The Codex auxiliary request uses app-server with the regular termorcharness-mode feature disables and
 the account's configured credential store and optional reasoning effort. The `config/read`
 checks and the ephemeral, read-only `thread/start` happen over stdio. If the first read
 lists MCP servers, the second process also gets a TOML override such as
@@ -106,7 +106,7 @@ lists MCP servers, the second process also gets a TOML override such as
 ```sh
 codex app-server -c 'web_search="live"' -c 'sandbox_mode="read-only"' \
   -c 'approval_policy="never"' -c agents.enabled=false -c check_for_update_on_startup=false \
-  -c 'model_catalog_json="/path/to/temporary/codeharness-model-catalog.json"' \
+  -c 'model_catalog_json="/path/to/temporary/termorcharness-model-catalog.json"' \
   --disable shell_tool --disable unified_exec --disable shell_snapshot \
   --disable apps --disable plugins --disable remote_plugin \
   --disable browser_use --disable browser_use_external --disable in_app_browser \

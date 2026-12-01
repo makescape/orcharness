@@ -1,12 +1,13 @@
-//! The project rules: read once by codeharness, the same block for every engine,
+//! The project rules: read once by termorcharness, each engine with the files it reads natively,
 //! journaled with their digests, and given again when they change.
 use crate::support::{git, python, repo, tempdir, Collect};
-use codeharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use codeharness::permissions::{Decision, PermissionMode, StaticApprover};
-use codeharness::{Harness, HarnessConfig};
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use termorcharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use termorcharness::harness::{Audience, NativeUserRules, RulesFor};
+use termorcharness::permissions::{Decision, PermissionMode, StaticApprover};
+use termorcharness::{Harness, HarnessConfig};
 
 /// Keeps the consigne of each turn as the engine got it, and answers nothing.
 /// `native`: it reads the project's files itself, as a native engine of the bench.
@@ -36,7 +37,7 @@ impl Engine for Heard {
 #[derive(Default)]
 struct Agents(Mutex<Vec<(String, Option<String>)>>);
 
-impl codeharness::harness::AgentSource for Agents {
+impl termorcharness::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
@@ -63,7 +64,7 @@ fn open(dir: &Path, user: &Path) -> Harness {
 
 #[test]
 fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() {
-    if python().is_none() || codeharness::sandbox::backend().is_none() {
+    if python().is_none() || termorcharness::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -75,7 +76,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     std::fs::write(repo.join("app/CLAUDE.md"), "App rule.\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "rules"]);
-    let user = dir.path().join("config/codeharness/AGENTS.md");
+    let user = dir.path().join("config/termorcharness/AGENTS.md");
     std::fs::create_dir_all(user.parent().unwrap()).unwrap();
     std::fs::write(&user, "Answer in French.\n").unwrap();
 
@@ -92,7 +93,11 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
         .unwrap();
     let files: Vec<&str> = task.rules().files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(&files[1..], ["AGENTS.md", "docs/style.md", "app/CLAUDE.md"]);
-    let block = task.rules().block().unwrap().to_owned();
+    let block = task
+        .rules()
+        .block(termorcharness::harness::RulesFor::Codex)
+        .unwrap()
+        .to_owned();
     for rule in [
         "Answer in French.",
         "Use tabs.",
@@ -196,7 +201,11 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     harness.close_task(task).unwrap();
     std::fs::write(&user, "Answer in English.\n").unwrap();
     let task = harness.reopen_task("rules-1").unwrap().task;
-    assert!(task.rules().block().unwrap().contains("Answer in English."));
+    assert!(task
+        .rules()
+        .block(termorcharness::harness::RulesFor::Codex)
+        .unwrap()
+        .contains("Answer in English."));
     let events = harness.journal().task_events("rules-1").unwrap();
     let changes = events
         .iter()
@@ -211,4 +220,43 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     let refused = harness.create_task_with(&repo, "rules-2", "HEAD", PermissionMode::Ask, None);
     assert!(refused.is_err());
     assert!(!dir.path().join("data/worktrees/rules-2").exists());
+}
+
+#[test]
+fn each_engine_gets_the_user_file_its_agent_reads_natively() {
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let home = dir.path().join("home");
+    for (path, text) in [
+        (".claude/CLAUDE.md", "Claude user rule."),
+        (".codex/AGENTS.override.md", "Codex override."),
+        (".codex/AGENTS.md", "Codex rule, overridden."),
+    ] {
+        std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+        std::fs::write(home.join(path), text).unwrap();
+    }
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.native_user_rules = vec![
+        NativeUserRules {
+            audience: Audience::Claude,
+            candidates: vec![home.join(".claude/CLAUDE.md")],
+        },
+        NativeUserRules {
+            audience: Audience::Codex,
+            candidates: vec![
+                home.join(".codex/AGENTS.override.md"),
+                home.join(".codex/AGENTS.md"),
+            ],
+        },
+    ];
+    let approver = Arc::new(StaticApprover(Decision::Allow));
+    let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+    let task = harness.create_task(&repo, "natives", "HEAD").unwrap();
+    let block = |engine| task.rules().block(engine).unwrap_or_default().to_owned();
+    let (claude, codex) = (block(RulesFor::Claude), block(RulesFor::Codex));
+    assert!(claude.contains("Claude user rule.") && !claude.contains("Codex"));
+    assert!(codex.contains("Codex override.") && !codex.contains("overridden"));
+    assert!(!codex.contains("Claude user rule."));
+    assert_eq!(task.rules().block(RulesFor::Other), None);
+    harness.close_task(task).unwrap();
 }

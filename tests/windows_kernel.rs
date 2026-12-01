@@ -1,16 +1,17 @@
 //! Real kernel, real AppContainer, real git on Windows. Skipped (with a message)
 //! when no Python 3 is installed.
 #![cfg(windows)]
-use codeharness::engine::ScriptedEngine;
-use codeharness::kernel::{self, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
-use codeharness::permissions::{Answer, Approver, Card, Decision};
-use codeharness::protocol::Stream;
-use codeharness::{Harness, HarnessConfig, NullSink};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use termorcharness::engine::ScriptedEngine;
+use termorcharness::kernel::{self, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use termorcharness::permissions::{Answer, Approver, Card, Decision};
+use termorcharness::protocol::Stream;
+use termorcharness::sandbox::testing;
+use termorcharness::{Harness, HarnessConfig, NullSink};
 
 fn python() -> Option<PathBuf> {
     let found = kernel::find_python();
@@ -38,8 +39,8 @@ impl ExecHandler for Recorder {
     }
 }
 
-/// Laid out like the real data directory: at the root of the system drive,
-/// because git needs to `stat` every parent of its working directory.
+/// Laid out like the real data directory: outside the user's profile (under
+/// `C:\termorcharness-tmp`), because git needs to `stat` every parent of its working directory.
 struct Fixture {
     _data: tempfile::TempDir,
     secret: tempfile::TempDir,
@@ -48,10 +49,9 @@ struct Fixture {
 }
 
 fn fixture(python: PathBuf) -> Fixture {
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let data = tempfile::Builder::new()
-        .prefix("codeharness-test-")
-        .tempdir_in(format!(r"{drive}\"))
+        .prefix(&testing::sandbox_test_prefix())
+        .tempdir_in(testing::sandbox_temp_root())
         .unwrap();
     let base = data.path().to_path_buf();
     let worktree = base.join("worktrees").join("t");
@@ -68,6 +68,9 @@ fn fixture(python: PathBuf) -> Fixture {
         denied_roots: vec![],
         readable_roots: vec![],
         write_denied: vec![],
+        git_protected: false,
+        windows_guard: false,
+        linux_absent_guard: None,
         tool_dirs: vec![],
         sandboxed: true,
         read_only: false,
@@ -77,6 +80,7 @@ fn fixture(python: PathBuf) -> Fixture {
         startup_timeout: Duration::from_secs(30),
         limits: kernel::KernelLimits::NONE,
         helpers: Vec::new(),
+        keep_outputs: false,
     };
     Fixture {
         _data: data,
@@ -150,6 +154,34 @@ attempt("net", lambda: socket.create_connection(("1.1.1.1", 80), timeout=5))
         std::fs::read_to_string(env.worktree.join("written.txt")).unwrap(),
         "ok"
     );
+}
+
+/// Python 3.13+ gives a folder made with mode 0o700 a protected DACL for its owner,
+/// SYSTEM and the administrators only: none for the container, which made the folder
+/// but could then neither write in it nor remove it. `tempfile` asks for that mode.
+#[test]
+fn a_private_folder_of_a_cell_stays_writable_and_removable() {
+    let Some(python) = python() else { return };
+    let env = fixture(python);
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap().unwrap();
+    let code = r#"
+import os, pathlib, tempfile
+temporary = tempfile.TemporaryDirectory(prefix="t-", dir=".")
+pathlib.Path(temporary.name, "marker.txt").write_text("ok")
+print("temporary", pathlib.Path(temporary.name, "marker.txt").read_text())
+temporary.cleanup()
+print("removed", not os.path.exists(temporary.name))
+os.makedirs("private/inner", mode=0o700)
+pathlib.Path("private/inner/file.txt").write_text("ok")
+pathlib.Path("made", "deep").mkdir(mode=0o700, parents=True)
+pathlib.Path("made/deep/file.txt").write_text("ok")
+print("made", len(os.listdir("private/inner")) + len(os.listdir("made/deep")))
+"#;
+    let (status, text) = run(&mut kernel, code);
+    assert_eq!(status, Outcome::Ok, "{text}");
+    assert_eq!(text, "temporary ok\nremoved True\nmade 2\n");
+    assert!(env.worktree.join("made/deep/file.txt").is_file());
 }
 
 #[test]
@@ -273,10 +305,9 @@ fn write_file_reaches_a_subfolder_and_a_protected_one_asks_a_human() {
     git(repo, &["add", "README"]);
     git(repo, &["commit", "-q", "-m", "init"]);
 
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let data = tempfile::Builder::new()
-        .prefix("codeharness-test-")
-        .tempdir_in(format!(r"{drive}\"))
+        .prefix(&testing::sandbox_test_prefix())
+        .tempdir_in(testing::sandbox_temp_root())
         .unwrap();
     let refused = || Decision::Deny {
         reason: "non".into(),
@@ -300,7 +331,7 @@ fn write_file_reaches_a_subfolder_and_a_protected_one_asks_a_human() {
 out = []
 for path in ["rapport/mois/total.txt", ".github/ci.yml", r".github\deploy.yml", r"Z:\autre.txt"]:
     try:
-        codeharness.write_file(path, "x")
+        termorcharness.write_file(path, "x")
         out.append("écrit")
     except HostError:
         out.append("refusé")

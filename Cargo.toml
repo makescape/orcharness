@@ -5,36 +5,37 @@ members = ["crates/*", "host/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.4"
 edition = "2021"
+license = "Apache-2.0"
 publish = false
 
 # Dependency versions belong to this workspace; consumers lock their own resolution.
 [workspace.dependencies]
-# Masking the secret values of a task's folder in every output (codeharness-core, secret_values).
+# Masking the secret values of a task's folder in every output (termorcharness-core, secret_values).
 aho-corasick = "1"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-codeharness-api = { path = "crates/codeharness-api" }
-codeharness-bench = { path = "crates/codeharness-bench" }
+termorcharness-api = { path = "crates/termorcharness-api" }
+termorcharness-bench = { path = "crates/termorcharness-bench" }
 # Without its default `orchestration`: a crate that needs workers, plans or the review
-# loop enables it (codeharness-host, the CLI); the others build against the core alone.
-codeharness-core = { path = "crates/codeharness-core", default-features = false }
-codeharness-engine-acp = { path = "crates/codeharness-engine-acp" }
-codeharness-engine-claude = { path = "crates/codeharness-engine-claude" }
-codeharness-engine-codex = { path = "crates/codeharness-engine-codex" }
-codeharness-git = { path = "crates/codeharness-git" }
-# A machine's harness without Tauri (bins codeharness-server and codeharnessd); the app takes it by path.
-codeharness-host = { path = "host/codeharness-host" }
-codeharness-kernel = { path = "crates/codeharness-kernel" }
-codeharness-mcp = { path = "crates/codeharness-mcp" }
-codeharness-platform = { path = "crates/codeharness-platform" }
-codeharness-protocol = { path = "crates/codeharness-protocol" }
+# loop enables it (termorcharness-host, the CLI); the others build against the core alone.
+termorcharness-core = { path = "crates/termorcharness-core", default-features = false }
+termorcharness-engine-acp = { path = "crates/termorcharness-engine-acp" }
+termorcharness-engine-claude = { path = "crates/termorcharness-engine-claude" }
+termorcharness-engine-codex = { path = "crates/termorcharness-engine-codex" }
+termorcharness-git = { path = "crates/termorcharness-git" }
+# A machine's harness without Tauri (bins termorcharness-server and termorcharnessd); the app takes it by path.
+termorcharness-host = { path = "host/termorcharness-host" }
+termorcharness-kernel = { path = "crates/termorcharness-kernel" }
+termorcharness-mcp = { path = "crates/termorcharness-mcp" }
+termorcharness-platform = { path = "crates/termorcharness-platform" }
+termorcharness-protocol = { path = "crates/termorcharness-protocol" }
 # The contract between a client and the harness: serde and serde_json only (harness/host).
-codeharness-rpc = { path = "host/codeharness-rpc" }
-codeharness-search = { path = "crates/codeharness-search" }
-codeharness-sandbox = { path = "crates/codeharness-sandbox" }
-codeharness-store = { path = "crates/codeharness-store" }
+termorcharness-rpc = { path = "host/termorcharness-rpc" }
+termorcharness-search = { path = "crates/termorcharness-search" }
+termorcharness-sandbox = { path = "crates/termorcharness-sandbox" }
+termorcharness-store = { path = "crates/termorcharness-store" }
 flate2 = "1"
 globset = "0.4.21"
 http-body-util = "0.1.5"
@@ -49,10 +50,10 @@ rayon = "1.12"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 regex = "1.13"
 regex-syntax = "0.8.11"
-# HTTPS of codeharness-host only (harness/host): never in harness/crates.
+# HTTPS of termorcharness-host only (harness/host): never in harness/crates.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
-# TLS of the MCP client, on ring: no aws-lc (cmake, nasm) in the musl build of codeharness-server.
+# TLS of the MCP client, on ring: no aws-lc (cmake, nasm) in the musl build of termorcharness-server.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"
 serde = { version = "1", features = ["derive"] }
@@ -61,7 +62,7 @@ sha2 = "0.10"
 tar = "0.4"
 thiserror = "2"
 tempfile = "3"
-# TypeScript of the wire contract (codeharness-rpc), in its tests only: never in a build.
+# TypeScript of the wire contract (termorcharness-rpc), in its tests only: never in a build.
 ts-rs = "12.0.1"
 tokio = { version = "1.54", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 url = "2"
@@ -69,38 +70,39 @@ url = "2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [package]
-name = "codeharness"
-description = "codeharness v2 harness: CLI, use cases, and benchmark on top of the schema crates."
+name = "termorcharness"
+description = "termorcharness v2 harness: CLI, use cases, and benchmark on top of the schema crates."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]
 default = ["orchestration"]
-# Workers, orchestration plans and the experimental review loop (codeharness-core).
-orchestration = ["codeharness-core/orchestration"]
+# Workers, orchestration plans and the experimental review loop (termorcharness-core).
+orchestration = ["termorcharness-core/orchestration"]
 # Bench binary only (Terminal-Bench, Linux musl): compiles in the `container` sandbox
-# mode (CODEHARNESS_SANDBOX=container, `run --in-place`) and the operator's Claude Code OAuth
+# mode (TERMORCHARNESS_SANDBOX=container, `run --in-place`) and the operator's Claude Code OAuth
 # token (`--claude-oauth-token-env`). Never in a build for the user.
-tbench = ["codeharness-sandbox/container", "codeharness-engine-claude/tbench"]
+tbench = ["termorcharness-sandbox/container", "termorcharness-engine-claude/tbench"]
 
 [dependencies]
-codeharness-api.workspace = true
-codeharness-bench.workspace = true
-codeharness-platform.workspace = true
-codeharness-core.workspace = true
-codeharness-engine-acp.workspace = true
-codeharness-engine-claude.workspace = true
-codeharness-engine-codex.workspace = true
-codeharness-git.workspace = true
+termorcharness-api.workspace = true
+termorcharness-bench.workspace = true
+termorcharness-platform.workspace = true
+termorcharness-core.workspace = true
+termorcharness-engine-acp.workspace = true
+termorcharness-engine-claude.workspace = true
+termorcharness-engine-codex.workspace = true
+termorcharness-git.workspace = true
 # The machine's vault, for `secret set|remove|list` (the secret broker's identities).
-codeharness-host.workspace = true
-codeharness-kernel.workspace = true
-codeharness-mcp.workspace = true
-codeharness-protocol.workspace = true
-codeharness-sandbox.workspace = true
-codeharness-search.workspace = true
-codeharness-store.workspace = true
+termorcharness-host.workspace = true
+termorcharness-kernel.workspace = true
+termorcharness-mcp.workspace = true
+termorcharness-protocol.workspace = true
+termorcharness-sandbox.workspace = true
+termorcharness-search.workspace = true
+termorcharness-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
