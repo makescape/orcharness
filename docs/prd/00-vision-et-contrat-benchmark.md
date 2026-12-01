@@ -10,7 +10,9 @@ Vérifier si un harness minimal (1 outil bash, comportement en fichiers) consomm
 3. Le taux de réussite Terminal-Bench reste dans ±5 points de termorcharness.
 
 ## Règles du jeu (identiques pour les deux harness)
-- Même modèle Claude, même température, même limite de tours et de temps par tâche.
+- Même modèle Claude, même température, même limite de tours et de temps par tâche. La limite de tours se
+  compte en appels d'outil (commande bash pour leanharness, cellule `run_code` pour termorcharness) : termorcharness
+  v0.2.4 n'a pas de plafond de requêtes au modèle, le nombre de requêtes n'est donc pas plafonné à l'identique.
 - Même sous-ensemble de tâches Terminal-Bench (repris de `~/lab/sandbox/codeharness-tbench`), même image, même ordre.
 - Cache de prompt activé des deux côtés ou désactivé des deux côtés.
 - termorcharness en session kernel (`run_code`), flags par défaut de la v0.2.4 (commit fad3b739).

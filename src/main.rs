@@ -104,7 +104,14 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
             "--task" => cfg.task = value.clone(),
             // Keeps the task out of the process list: a model's `pkill -f <word of the task>`
             // would otherwise kill the harness.
+            // A regular file only: the re-exec reads `parse` again with the key on its
+            // stdin, so /dev/stdin, a pipe or a device would hand it the key as the task.
             "--task-file" => {
+                let meta =
+                    std::fs::metadata(value).map_err(|e| format!("--task-file {value}: {e}"))?;
+                if !meta.is_file() {
+                    return Err(format!("--task-file {value}: not a regular file"));
+                }
                 cfg.task = std::fs::read_to_string(value)
                     .map_err(|e| format!("--task-file {value}: {e}"))?
             }

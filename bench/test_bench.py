@@ -13,6 +13,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -165,13 +166,84 @@ class PureParts(unittest.TestCase):
         self.assertFalse(bench_results.repro([], [])[0])
         self.assertFalse(bench_results.repro(run("leanharness", ten, 5), run("termorcharness", ten, 5))[0])
         self.assertFalse(bench_results.repro(run("leanharness", ten[:5], 5), run("leanharness", ten[5:], 5))[0])
-        # Successes of trials with an infrastructure error do not count.
-        first, second = run("leanharness", ten, 7), run("leanharness", ten, 5)
-        for row in first[5:7]:
-            row["infra_error"] = "NonZeroAgentExitCodeError"
+        # A full run against a one-task ONLY run: never reproducible, even on their common task.
+        ok, message = bench_results.repro(run("leanharness", ten, 1), run("leanharness", ten[:1], 1))
+        self.assertFalse(ok)
+        self.assertIn("périmètres différents", message)
+        # Successes of trials with an infrastructure error do not count...
+        first, second = run("leanharness", ten, 6), run("leanharness", ten, 5)
+        first[5]["infra_error"] = "NonZeroAgentExitCodeError"
         ok, message = bench_results.repro(first, second)
         self.assertTrue(ok, message)
-        self.assertIn("sur 8 tâches communes : 5 puis 5", message)
+        self.assertIn("sur 9 tâches communes : 5 puis 5", message)
+        # ...but enough unjudged tasks to exceed the tolerance leave the check incomplete.
+        first[6]["infra_error"] = "NonZeroAgentExitCodeError"
+        ok, message = bench_results.repro(first, second)
+        self.assertFalse(ok)
+        self.assertIn("incomplet : selon 2 tâche(s) non jugée(s), l'écart irait de 0 à 2", message)
+        # A task unjudged on one side only moves the gap one way: known to stay within tolerance.
+        first, second = run("leanharness", ten, 5), run("leanharness", ten, 4)
+        first[9]["infra_error"] = "ApiError"
+        second[9]["success"] = True
+        ok, message = bench_results.repro(first, second)
+        self.assertTrue(ok, message)
+
+    def test_a_job_played_elsewhere_is_checked_against_the_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            fake_termorch_trial(job, "task-a", reward=1.0)
+            expected = {"agent.model_name": "anthropic/claude-opus-5-5", "agent.kwargs.max_tool_calls": "300",
+                        "agent.kwargs.engine": "claude", "agent.kwargs.claude_auth": "api-key",
+                        "agent.kwargs.turn_timeout": "9000", "agent.kwargs.claude_version": "1.0.0",
+                        "agent_timeout_multiplier": "0.3125"}
+            self.assertEqual(bench_results.contract_gaps(job, expected), [])
+            expected["agent.kwargs.max_tool_calls"] = "2000"
+            [gap] = bench_results.contract_gaps(job, expected)
+            self.assertIn("agent.kwargs.max_tool_calls = 300, contrat '2000'", gap)
+            expected["agent.kwargs.max_tool_calls"] = "300"
+            # A setting the contract does not name (here, the effort) is a gap too.
+            played = job / "task-a__abc1234/result.json"
+            result = json.loads(played.read_text())
+            result["config"]["agent"]["kwargs"]["effort"] = "max"
+            result["task_checksum"] = "aaa"
+            played.write_text(json.dumps(result))
+            [gap] = bench_results.contract_gaps(job, expected)
+            self.assertIn("agent.kwargs.effort = 'max', hors contrat", gap)
+            # A second trial of the same task, and another task version than the other arm's.
+            fake_termorch_trial(job / "again", "task-a", reward=0.0)
+            shutil.move(job / "again/task-a__abc1234", job / "task-a__def5678")
+            reference = job / "lean"
+            (reference / "task-a__x").mkdir(parents=True)
+            write_result(reference / "task-a__x", "task-a", "leanharness_agent:LeanharnessAgent", 1.0)
+            gaps = bench_results.contract_gaps(job, expected, reference)
+            self.assertIn("task-a : 2 essais, contrat 1", gaps)
+            self.assertIn(f"task-a : task_checksum 'aaa', None dans {reference}", gaps)
+
+    def test_a_last_line_cut_inside_a_multibyte_character_is_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "j.jsonl"
+            path.write_bytes(b'{"n": 1}\n{"text": "' + "é".encode()[:1])
+            self.assertEqual(bench_results.read_jsonl(path), [{"n": 1}])
+            path.write_bytes(b'{"text": "' + "é".encode()[:1] + b'"}\n{"n": 2}\n')
+            with self.assertRaises(UnicodeDecodeError):
+                bench_results.read_jsonl(path)
+
+    def test_an_api_failure_is_infrastructure_and_the_stop_reason_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            errors = {"relay": "HTTP 502: relay: upstream unreachable", "key": "HTTP 401: invalid x-api-key",
+                      "net": "transport error: connection refused", "long": "HTTP 400: prompt is too long"}
+            for task, error in errors.items():
+                trial = job / f"{task}__abc1234"
+                (trial / "agent").mkdir(parents=True)
+                (trial / "agent" / "leanharness.jsonl").write_text(
+                    json.dumps({"turn": 1, "role": "error", "error": error}) + "\n"
+                    + json.dumps({"role": "summary", "stop": "api_error"}) + "\n")
+                write_result(trial, task, "leanharness_agent:LeanharnessAgent", 0.0)
+            rows = {r["task_id"]: r for r in bench_results.collect("leanharness", job)}
+        self.assertEqual({t: r["infra_error"] for t, r in rows.items()},
+                         {"relay": "ApiError", "key": "ApiError", "net": "ApiError", "long": None})
+        self.assertEqual({r["stop"] for r in rows.values()}, {"api_error"})
 
     def test_cost_uses_termorcharness_prices_and_never_guesses(self):
         # 1 M of each kind: 4 + 0.20 + 5 + 20.
@@ -264,13 +336,18 @@ def fake_termorch_trial(job: Path, task: str, reward: float) -> None:
         db.executemany("INSERT INTO events (kind, payload) VALUES (?, ?)",
                        [(k, json.dumps(p)) for k, p in events])
         db.commit()
-    write_result(trial, task, "termorcharness_agent:TermorcharnessAgent", reward)
+    # The trial's config as Harbor records it, under the contract of contract.env.
+    config = {"agent_timeout_multiplier": 0.3125, "agent_setup_timeout_multiplier": 5.0,
+              "agent": {"name": "termorcharness_agent:TermorcharnessAgent", "model_name": "anthropic/claude-opus-5-5",
+                        "kwargs": {"engine": "claude", "claude_auth": "api-key", "max_tool_calls": 300,
+                                   "turn_timeout": 9000, "claude_version": "1.0.0", "bin_dir": "/opt/termorch"}}}
+    write_result(trial, task, "termorcharness_agent:TermorcharnessAgent", reward, config=config)
 
 
-def write_result(trial: Path, task: str, agent_name: str, reward: float, agent_result=None) -> None:
+def write_result(trial: Path, task: str, agent_name: str, reward: float, agent_result=None, config=None) -> None:
     (trial / "result.json").write_text(json.dumps({
         "task_name": f"terminal-bench/{task}",
-        "config": {"agent": {"name": agent_name, "model_name": "anthropic/claude-opus-5-5"}},
+        "config": {"agent": {"name": agent_name, "model_name": "anthropic/claude-opus-5-5"}} | (config or {}),
         "agent_result": agent_result or {},
         "verifier_result": {"rewards": {"reward": reward}},
         "exception_info": None,
@@ -461,6 +538,35 @@ class KeyRelay(unittest.TestCase):
         self.assertIn("bad key " + "*" * len(FAKE_KEY), body)
         self.assertNotIn(FAKE_KEY, body)
 
+    def test_the_relay_reads_no_body_without_the_token_and_bounds_it_with_one(self):
+        self.addCleanup(setattr, key_relay, "READ_TIMEOUT", key_relay.READ_TIMEOUT)
+        key_relay.READ_TIMEOUT = 1
+        relay = key_relay.serve("127.0.0.1:0", FAKE_KEY, TOKEN, "http://127.0.0.1:9")
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.addCleanup(relay.server_close)
+        self.addCleanup(relay.shutdown)
+
+        def raw(data: bytes) -> bytes:
+            """Everything the relay sends before it closes the connection."""
+            with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
+                conn.sendall(data)
+                received = b""
+                while chunk := conn.recv(4096):
+                    received += chunk
+                return received
+
+        def post(key, length, body=b""):
+            return (f"POST /v1/messages HTTP/1.1\r\nHost: x\r\nx-api-key: {key}\r\n"
+                    f"Content-Length: {length}\r\n\r\n").encode() + body
+
+        # A huge announced body that never comes: refused at once and the connection closed,
+        # without waiting for the body (recv returns only once the relay closes).
+        self.assertTrue(raw(post("wrong", 10**12)).startswith(b"HTTP/1.1 401 "))
+        self.assertTrue(raw(post(TOKEN, key_relay.MAX_BODY + 1)).startswith(b"HTTP/1.1 413 "))
+        # With the token, an unfinished body, or headers that never end, are cut at the deadline.
+        self.assertEqual(raw(post(TOKEN, 10, b"{}")), b"")
+        self.assertEqual(raw(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\n"), b"")
+
     def test_the_relay_refuses_to_start_without_a_long_token(self):
         env = {"PATH": os.environ["PATH"], "ANTHROPIC_API_KEY": FAKE_KEY, "LEANHARNESS_RELAY_TOKEN": "short"}
         done = subprocess.run([sys.executable, "-I", str(HERE / "key_relay.py"), "127.0.0.1:0"],
@@ -507,20 +613,18 @@ class DryRun(unittest.TestCase):
             self.assertIn("--ak max_tool_calls=300", command)
         self.assertIn("--ak relay=8787", commands[1])
         self.assertIn("clé API   : définie", done.stdout)
+        self.assertIn("termorch  : bras bloqué ici", done.stdout)
         self.assertIn("tâche cad-model absente", done.stdout)
 
 
 class JobContract(unittest.TestCase):
     def test_a_resumed_job_with_another_contract_or_none_is_refused(self):
-        termorch_repo = Path.home() / "lab/sandbox/termorch/termorcharness"
-        if not (termorch_repo / ".git").exists():
-            self.skipTest(f"{termorch_repo} absent (git archive du commit épinglé)")
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         # Harbor that plays nothing: the collect then finds no trial and the script stops there.
         for name in ("harbor", "leanharness", "termorcharness"):
-            (bin_dir / name).write_text("#!/bin/sh\nexit 0\n")
+            (bin_dir / name).write_text(f'#!/bin/sh\necho "$*" >> {tmp}/calls\nexit 0\n')
             (bin_dir / name).chmod(0o755)
         for task in ("cad-model", "formal-crypto"):
             (tmp / "tbench/tasks/terminal-bench" / task).mkdir(parents=True)
@@ -529,7 +633,7 @@ class JobContract(unittest.TestCase):
         def compare(job, only):
             env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp), "ANTHROPIC_API_KEY": FAKE_KEY,
                    "CLAUDE_VERSION": "1.0.0", "LEAN_BIN": str(bin_dir), "TERMORCH_BIN": str(bin_dir),
-                   "TBENCH": str(tmp / "tbench"), "TERMORCH_REPO": str(termorch_repo), "WORK": str(tmp / "work"),
+                   "TBENCH": str(tmp / "tbench"), "WORK": str(tmp / "work"),
                    "ONLY": only}
             done = subprocess.run(["bash", str(HERE / "compare.sh"), job], env=env,
                                   capture_output=True, text=True, timeout=120)
@@ -548,6 +652,33 @@ class JobContract(unittest.TestCase):
         (tmp / "work/jobs/orphelin-leanharness").mkdir(parents=True)
         orphan = compare("orphelin", "cad-model")
         self.assertIn("essais sans contrat enregistré", orphan.stderr)
+        # The termorcharness arm is never launched (its adapter would put the key in the container):
+        # with every leanharness trial in place, the script stops on that arm.
+        for task in ("cad-model", "formal-crypto"):
+            trial = tmp / "work/jobs/essai-leanharness" / f"{task}__abc1234"
+            (trial / "agent").mkdir(parents=True)
+            (trial / "agent" / "leanharness.jsonl").write_text('{"role": "summary", "stop": "end_turn"}\n')
+            write_result(trial, task, "leanharness_agent:LeanharnessAgent", 1.0)
+        blocked = compare("essai", "cad-model formal-crypto")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("termorcharness : bras bloqué", blocked.stderr)
+        self.assertNotIn("termorcharness_agent", (tmp / "calls").read_text())
+        # A termorcharness job played elsewhere is checked against the contract, then collected.
+        termorch_job = tmp / "work/jobs/essai-termorcharness"
+        fake_termorch_trial(termorch_job, "cad-model", reward=1.0)
+        fake_termorch_trial(termorch_job, "formal-crypto", reward=0.0)
+        played = termorch_job / "formal-crypto__abc1234/result.json"
+        result = json.loads(played.read_text())
+        result["config"]["agent"]["kwargs"]["max_tool_calls"] = 2000
+        played.write_text(json.dumps(result))
+        other = compare("essai", "cad-model formal-crypto")
+        self.assertIn("ne suit pas le contrat", other.stderr)
+        self.assertIn("agent.kwargs.max_tool_calls = 2000, contrat '300'", other.stderr)
+        result["config"]["agent"]["kwargs"]["max_tool_calls"] = 300
+        played.write_text(json.dumps(result))
+        done = compare("essai", "cad-model formal-crypto")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Tâches comparées : 2", (tmp / "work/essai/rapport.md").read_text())
 
 
 if __name__ == "__main__":

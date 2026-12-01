@@ -3,10 +3,12 @@
     python3 -I bench/bench_results.py collect <leanharness|termorcharness> <harbor job dir> > results.jsonl
     python3 -I bench/bench_results.py report <a.jsonl> <b.jsonl> > rapport.md
     python3 -I bench/bench_results.py repro <run1.jsonl> <run2.jsonl>
+    python3 -I bench/bench_results.py check <harbor job dir> <other arm's job dir> <config.path>=<value>...
 
 One JSON line per trial: harness, task_id, success, turns, input_tokens, output_tokens,
 cache_read_tokens, cache_write_tokens, cost_usd, duration_s, tool_errors, plus `journal`
-(path of the trial's journal) and `infra_error` (Harbor exception, null when none).
+(path of the trial's journal), `infra_error` (Harbor exception, ApiError or NoJournal, null
+when none) and `stop` (leanharness's stop reason, null for termorcharness).
 `input_tokens` counts uncached input only, as the Messages API reports it.
 Standard library only: runs with any Python 3.10+.
 """
@@ -57,17 +59,32 @@ def lean_totals(lines: list[dict]) -> dict:
         "cache_write_tokens": total("cache_write_tokens"),
         "tool_errors": sum(1 for r in lines if r.get("role") == "tool" and r.get("is_error")),
         "stop": summary.get("stop"),
+        "api_error": next((r.get("error") for r in lines if r.get("role") == "error"), None),
     }
 
 
+def api_failure(error: str | None) -> bool:
+    """The API, not the model, ended the run: connection lost or refused (the relay answers
+    502), key refused, rate limit, server error or unknown model, as src/api.rs reports them
+    once its retries are spent. A 400 (a conversation too long, a bad request) stays the
+    harness's."""
+    if not error:
+        return False
+    if error.startswith(("transport error", "reading response")):
+        return True
+    status = error.removeprefix("HTTP ").split(":", 1)[0]
+    return status.isdigit() and (int(status) in (401, 403, 404, 429) or int(status) >= 500)
+
+
 def read_jsonl(path: Path) -> list[dict]:
-    """A trial killed at its time limit may leave its last line cut: that line alone is dropped.
-    Split on "\n" only: `splitlines` also splits on U+2028, which JSON strings may hold raw."""
-    lines = [line for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
-    records = [json.loads(line) for line in lines[:-1]]
+    """A trial killed at its time limit may leave its last line cut, even inside a multibyte
+    character: that line alone is dropped. Split the bytes on "\n" only: `splitlines` also
+    splits on U+2028, which JSON strings may hold raw."""
+    lines = [line for line in path.read_bytes().split(b"\n") if line.strip()]
+    records = [json.loads(line.decode("utf-8")) for line in lines[:-1]]
     try:
-        records += [json.loads(line) for line in lines[-1:]]
-    except json.JSONDecodeError:
+        records += [json.loads(line.decode("utf-8")) for line in lines[-1:]]
+    except (UnicodeDecodeError, json.JSONDecodeError):
         pass
     return records
 
@@ -120,13 +137,16 @@ def collect(harness: str, job: Path) -> list[dict]:
             "duration_s": seconds(result.get("agent_execution")),
             "tool_errors": None,
             "journal": None,
+            # leanharness's stop reason (end_turn, max_tool_calls, api_error...); null for termorcharness.
+            "stop": None,
             # Without a verifier reward (Docker failure, cancelled job), the harness was not judged.
             "infra_error": exception if exception in INFRASTRUCTURE or (exception and reward is None) else None,
         }
         if harness == "leanharness" and (agent_dir / LEAN_JOURNAL).is_file():
             journal = agent_dir / LEAN_JOURNAL
             totals = lean_totals(read_jsonl(journal))
-            totals.pop("stop")
+            if api_failure(totals.pop("api_error")):
+                line["infra_error"] = line["infra_error"] or "ApiError"
             totals["cost_usd"] = cost_usd(model, totals["input_tokens"], totals["cache_read_tokens"],
                                           totals["cache_write_tokens"], totals["output_tokens"])
             line.update(totals, journal=str(journal))
@@ -139,6 +159,53 @@ def collect(harness: str, job: Path) -> list[dict]:
             line.update(termorch_totals(journal), journal=str(journal))
         lines.append(line)
     return lines
+
+
+# Harbor kwargs that may differ without changing the measure: where the binary sits on the host.
+FREE_KWARGS = {"bin_dir"}
+
+
+def contract_gaps(job: Path, expected: dict[str, str], reference: Path | None = None) -> list[str]:
+    """Every term of `expected` (a dotted path of the trial's `config`, `agent.kwargs.max_tool_calls`
+    for instance) that a trial of `job` played with another value; any `agent.kwargs` entry that
+    `expected` does not name (an `effort`, other `flags`), except FREE_KWARGS; a task played more than
+    once; and, with `reference` (the other arm's job), a task whose `task_checksum` differs from
+    there. Numbers compare as numbers: Harbor decodes `--ak` values as JSON and stores multipliers
+    as floats."""
+    def same(got, want: str) -> bool:
+        try:
+            return float(got) == float(want)
+        except (TypeError, ValueError):
+            return str(got) == want
+
+    def checksums(directory: Path) -> dict[str, list]:
+        seen = {}
+        for result_file in sorted(directory.glob("*__*/result.json")):
+            result = json.loads(result_file.read_text())
+            task = (result.get("task_name") or result_file.parent.name.split("__")[0]).split("/")[-1]
+            seen.setdefault(task, []).append(result.get("task_checksum"))
+        return seen
+
+    named = {path.split(".", 2)[2] for path in expected if path.startswith("agent.kwargs.")}
+    gaps = []
+    for result_file in sorted(job.glob("*__*/result.json")):
+        config = json.loads(result_file.read_text()).get("config") or {}
+        for path, want in expected.items():
+            got = config
+            for key in path.split("."):
+                got = got.get(key) if isinstance(got, dict) else None
+            if not same(got, want):
+                gaps.append(f"{result_file.parent.name} : {path} = {got!r}, contrat {want!r}")
+        kwargs = (config.get("agent") or {}).get("kwargs") or {}
+        for key in sorted(set(kwargs) - named - FREE_KWARGS):
+            gaps.append(f"{result_file.parent.name} : agent.kwargs.{key} = {kwargs[key]!r}, hors contrat")
+    played = checksums(job)
+    gaps += [f"{task} : {len(sums)} essais, contrat 1" for task, sums in played.items() if len(sums) > 1]
+    if reference is not None:
+        other = checksums(reference)
+        gaps += [f"{task} : task_checksum {sums[0]!r}, {other[task][0]!r} dans {reference}"
+                 for task, sums in played.items() if task in other and sums[0] != other[task][0]]
+    return gaps
 
 
 def percentile(values: list, p: float):
@@ -203,6 +270,10 @@ def report(runs: list[list[dict]]) -> str:
         "# Banc de comparaison leanharness / termorcharness",
         "",
         f"Tâches comparées : {len(shared)} (jouées par les deux harness sans erreur d'infrastructure).",
+        "Limite commune : appels d'outil (commande bash / cellule `run_code`) et temps ; le nombre de requêtes "
+        "au modèle n'est pas plafonné à l'identique (termorcharness v0.2.4 n'a pas ce plafond).",
+        "Pannes d'API (`ApiError`) : détectées et exclues pour leanharness seulement ; côté termorcharness, "
+        "elles comptent comme des échecs.",
     ]
     if excluded:
         out.append(f"Tâches exclues : {len(excluded)} ({', '.join(excluded)}).")
@@ -233,17 +304,36 @@ def report(runs: list[list[dict]]) -> str:
 
 
 def repro(first: list[dict], second: list[dict]) -> tuple[bool, str]:
-    """Two runs of the same harness agree when, on the tasks both judged (no infrastructure
-    error), their successes differ by one task at most."""
+    """Two runs of the same harness on the same tasks agree when their successes differ by one
+    task at most. A task not judged in one run (infrastructure error) could have gone either
+    way: the agreement holds only if it holds whatever those tasks would have given."""
     harnesses = [{r["harness"] for r in run} for run in (first, second)]
     if any(len(h) != 1 for h in harnesses) or harnesses[0] != harnesses[1]:
         return False, f"harness : un seul et le même attendu des deux côtés, trouvé {harnesses}"
+    tasks = [{r["task_id"] for r in run} for run in (first, second)]
+    if tasks[0] != tasks[1]:
+        return False, (f"périmètres différents : {len(tasks[0])} puis {len(tasks[1])} tâches, "
+                       f"{len(tasks[0] ^ tasks[1])} jouée(s) d'un seul côté")
     valid = [{r["task_id"]: r for r in run if not r["infra_error"]} for run in (first, second)]
     common = sorted(set(valid[0]) & set(valid[1]))
     if not common:
         return False, "aucune tâche jugée dans les deux exécutions"
     a, b = (sum(1 for t in common if run[t]["success"]) for run in valid)
-    return abs(a - b) <= 1, f"réussites sur {len(common)} tâches communes : {a} puis {b} (écart {abs(a - b)}, tolérance 1)"
+    # Bounds of the full-set gap (first minus second): an unjudged side may have gone either way,
+    # a judged side keeps its known outcome.
+    low = high = a - b
+    unjudged = sorted(tasks[0] - set(common))
+    for t in unjudged:
+        outcomes = [{int(run[t]["success"])} if t in run else {0, 1} for run in valid]
+        gaps = [x - y for x in outcomes[0] for y in outcomes[1]]
+        low, high = low + min(gaps), high + max(gaps)
+    message = f"réussites sur {len(common)} tâches communes : {a} puis {b} (écart {abs(a - b)}, tolérance 1)"
+    if max(abs(low), abs(high)) <= 1:
+        return True, message
+    if low > 1 or high < -1:
+        return False, message
+    return False, (f"{message} ; incomplet : selon {len(unjudged)} tâche(s) non jugée(s), l'écart irait "
+                   f"de {low} à {high}")
 
 
 def main(argv: list[str]) -> int:
@@ -259,6 +349,10 @@ def main(argv: list[str]) -> int:
             return 1
         sys.stdout.write(text)
         return 0
+    if len(argv) >= 4 and argv[0] == "check" and all("=" in a for a in argv[3:]):
+        gaps = contract_gaps(Path(argv[1]), dict(a.split("=", 1) for a in argv[3:]), Path(argv[2]))
+        print("\n".join(gaps), file=sys.stderr)
+        return 1 if gaps else 0
     if len(argv) == 3 and argv[0] == "repro":
         ok, message = repro(read_jsonl(Path(argv[1])), read_jsonl(Path(argv[2])))
         print(message)
