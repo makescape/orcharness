@@ -1959,27 +1959,38 @@ mod tests {
         assert_eq!(received.join().unwrap(), b"");
     }
 
-    /// In a forked child: closes every descriptor but `keep` and the standard ones,
-    /// then allows no more than `limit` (descriptors and sockets in flight alike).
-    fn narrow(keep: RawFd, limit: libc::rlim_t) {
-        for fd in open_fds() {
-            if fd > 2 && fd != keep {
-                // SAFETY: the child's own descriptors, nothing uses them any more.
-                unsafe { libc::close(fd) };
-            }
-        }
-        let limit = libc::rlimit {
-            rlim_cur: limit,
-            rlim_max: limit,
-        };
-        // SAFETY: plain syscall.
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    /// Whether this process is exempt from the limit on sockets in flight
+    /// (`CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN` in effect, `net/unix/scm.c`).
+    fn exempt_from_the_inflight_limit() -> bool {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let effective = status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+            .unwrap_or(u64::MAX);
+        // CAP_SYS_ADMIN is capability 21, CAP_SYS_RESOURCE 24 (linux/capability.h).
+        effective & (1 << 21 | 1 << 24) != 0
+    }
+
+    /// Bytes queued for reading on `socket`, every message of a seqpacket pair summed.
+    fn queued(socket: &OwnedFd) -> usize {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: an int filled by the call.
+        unsafe { libc::ioctl(socket.as_raw_fd(), libc::FIONREAD, &mut bytes) };
+        bytes as usize
     }
 
     /// Sockets the forwarder has not taken yet count against the helper's limit: past
     /// it (`ETOOMANYREFS`), each request fails alone and the helper keeps serving.
     #[test]
     fn a_socket_that_cannot_travel_fails_its_request_only() {
+        if exempt_from_the_inflight_limit() {
+            return crate::testing::skip(
+                "CAP_SYS_RESOURCE ou CAP_SYS_ADMIN en vigueur : aucune limite de sockets en transit",
+            );
+        }
+        // Few descriptors, enough for one worker; at most LIMIT + 1 sockets in flight.
+        const LIMIT: usize = 10;
         let (ours, theirs) = socket_pair().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
@@ -1992,29 +2003,51 @@ mod tests {
         // SAFETY: the child only narrows its descriptors and runs the helper.
         let child = unsafe { libc::fork() };
         if child == 0 {
-            narrow(theirs.as_raw_fd(), 24);
-            serve_hosts(
+            quiet(&open_fds(), &[theirs.as_raw_fd()]);
+            let limit = libc::rlimit {
+                rlim_cur: LIMIT as libc::rlim_t,
+                rlim_max: LIMIT as libc::rlim_t,
+            };
+            // SAFETY: plain syscall.
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+            serve(
                 &theirs,
-                Arc::new(move |_: &Job| {
-                    TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()))
+                // The worker may get ahead of the thread sending its sockets: its table
+                // then fills for a moment, which is not the limit tested here.
+                Arc::new(move |_: &Job| loop {
+                    match TcpStream::connect(address) {
+                        Err(e) if e.raw_os_error() == Some(libc::EMFILE) => {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        other => return other.map_err(|e| (FAILED, e.to_string())),
+                    }
                 }),
+                1,
             );
             std::process::exit(0);
         }
         drop(theirs);
-        let count = 60u64;
+        let count = 40u64;
         for id in 0..count {
             ask(&ours, ASK_HOST, id, "host.example");
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // Nothing read until an answer that is not a socket is queued: past the
+        // CONNECTED answers that may be in flight (9 bytes each), every byte more is a
+        // failed one's. No answer read means no socket taken: the limit holds meanwhile.
+        let sockets_at_most = (LIMIT + 1) * message(CONNECTED, 0, b"").len();
+        let limit_seen = wait_for(|| queued(&ours) > sockets_at_most);
         let mut failed = 0;
+        let mut reasons = BTreeSet::new();
         for _ in 0..count {
-            let (answer, _) = wait_message(&ours, Duration::from_secs(5)).expect("helper gone");
+            let Some((answer, _)) = wait_message(&ours, Duration::from_secs(5)) else {
+                break;
+            };
             let (code, _, reason) = parse(&answer).unwrap();
-            // A worker may also find the table full while sockets wait to go.
-            if code == FAILED && String::from_utf8_lossy(reason).contains("socket non transmis") {
+            let reason = String::from_utf8_lossy(reason).into_owned();
+            if code == FAILED && reason.contains("socket non transmis") {
                 failed += 1;
             }
+            reasons.insert(reason);
         }
         // Once the sockets are taken, the next one travels.
         ask(&ours, ASK_HOST, 1000, "host.example");
@@ -2024,12 +2057,27 @@ mod tests {
             libc::kill(child, libc::SIGKILL);
             libc::waitpid(child, std::ptr::null_mut(), 0);
         }
-        assert!(failed > 0, "the limit was never reached");
+        assert!(
+            limit_seen && failed > 0,
+            "limit seen {limit_seen}, {failed} failed, answers {reasons:?}"
+        );
         let (answer, fd) = last.expect("helper gone");
         assert_eq!(
             (answered(&answer), fd.is_some()),
             (Some((CONNECTED, 1000)), true)
         );
+    }
+
+    /// Polls `condition` for up to 10 s.
+    fn wait_for(condition: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     /// A socket that does not fit in the receiver's table arrives without it
