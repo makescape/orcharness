@@ -472,6 +472,10 @@ impl Engine for AcpEngine {
         self.init["agentCapabilities"]["loadSession"] == true
     }
 
+    fn session_cost(&self) -> Option<f64> {
+        self.session_cost
+    }
+
     fn set_session_cost(&mut self, usd: f64) {
         if usd.is_finite() && usd >= 0.0 {
             self.session_cost = Some(self.session_cost.map_or(usd, |known| known.max(usd)));

@@ -150,8 +150,12 @@ impl Harness {
             .collect();
         let state = context::load(&self.runtime_path(task, engine))?;
         let current_boundary = boundary(&previous);
+        // An engine already on a session of its own (Claude Code's id is chosen ahead, and a
+        // refused load leaves it on a new one) does not hold the indexed one: rebuilt.
+        let own = engine.runtime_session();
         let coherent = state.as_ref().filter(|s| {
-            s.identity == digest(&engine.runtime_identity())
+            own.as_ref().is_none_or(|own| *own == s.session)
+                && s.identity == digest(&engine.runtime_identity())
                 && s.boundary == current_boundary
                 && previous
                     .iter()

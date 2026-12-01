@@ -702,6 +702,11 @@ pub trait Engine: Send {
     /// The cost in US dollars of the session the engine loads again, as it last reported
     /// it (journaled): its next cost counts from there, never from less.
     fn set_session_cost(&mut self, _usd: f64) {}
+    /// The cost in US dollars of its open session so far, as it knows it (reported, or given
+    /// by [`Self::set_session_cost`]): journaled with the session id as its baseline.
+    fn session_cost(&self) -> Option<f64> {
+        None
+    }
     /// The notes its open session's instructions were built with, for an engine that reads
     /// its instructions again at each start (Claude Code takes its system prompt from its
     /// command line): journaled with the session, so that loading it again rebuilds the same

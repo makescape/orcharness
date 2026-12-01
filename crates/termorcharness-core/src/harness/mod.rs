@@ -116,7 +116,8 @@ pub use publish::{GhProgram, PublishRequest, PublishTools, Published, PullReques
 pub use python::{KernelPython, PythonEnvOutcome, PythonSource};
 pub use rebase::{moves_base, task_base, unresolved_rebase, Bases, Conflicted, Rebased};
 pub use resume::{
-    left_behind, native_session, recap, restart_recap, unfinished_turn, NativeSession, Reopened,
+    left_behind, native_resume_barred, native_session, recap, renewed_recap, restart_recap,
+    unfinished_turn, NativeSession, Reopened,
 };
 pub use rules::{
     native_user_rules, read_user, user_rules_path, Audience, NativeUserRules, Origin, RuleFile,

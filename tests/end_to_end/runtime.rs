@@ -627,6 +627,47 @@ fn a_refused_restore_rebuilds_the_context() {
     h.close_task(t).unwrap();
 }
 
+/// An engine already on a session of its own when the turn starts (Claude Code, whose new
+/// session id is chosen ahead, after the host's load of the indexed one was refused) is not
+/// on the indexed session: the context is rebuilt, never "restored separately" alone.
+#[test]
+fn an_engine_on_another_session_than_the_indexed_one_rebuilds_the_context() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h
+        .create_task(&repo, "runtime-other-session", "HEAD")
+        .unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            context: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut first = Runtime::new("", &[]);
+    h.run_turn(&mut t, "Remember CEDAR", &mut first).unwrap();
+    let mut second = Runtime::new("", &[]);
+    second.session = Some("fresh-session".into());
+    h.run_turn(&mut t, "Continue", &mut second).unwrap();
+    let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
+    assert!(events.iter().any(|e| e.kind == "runtime.reconstructed"));
+    let prompt = second.calls.lock().unwrap()[0].clone();
+    assert!(
+        prompt.contains("Conversation checkpoint") && prompt.contains("Remember CEDAR"),
+        "{prompt}"
+    );
+    h.close_task(t).unwrap();
+}
+
 #[test]
 fn a_changing_candidate_still_stops_after_two_corrections() {
     if python().is_none() {

@@ -1121,8 +1121,10 @@ impl Harness {
             "task.closed",
             json!({ "worktree": task.worktree.path }),
         );
+        // Its engine is gone: a transcript holding a secret must not outlive the session.
+        let forgotten = self.forget_barred_sessions(&task.id);
         self.forget_secrets(&task.id);
-        jobs.and(closed.map(drop))
+        jobs.and(closed.map(drop)).and(forgotten)
     }
 }
 
