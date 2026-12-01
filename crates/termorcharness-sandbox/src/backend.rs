@@ -279,6 +279,7 @@ mod tests {
             readable: vec![],
             denied: vec![],
             services: Services::None,
+            loopback_ports: Vec::new(),
         };
         assert!(container_read_only().is_err());
         let refused = container_read_only_command(Path::new("/bin/true"), &[] as &[&str], &profile)
@@ -405,6 +406,7 @@ mod tests {
             readable: vec![],
             denied: vec![],
             services: Services::None,
+            loopback_ports: Vec::new(),
         };
         assert!(matches!(
             command(Path::new("/bin/true"), &[] as &[&str], &profile),

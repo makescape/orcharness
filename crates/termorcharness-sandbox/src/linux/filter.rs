@@ -33,9 +33,8 @@ const REFUSED: [libc::c_long; 6] = [
 /// the worktree. `socketpair(2)`, which reaches nobody, stays allowed.
 pub(crate) fn families(services: Services) -> &'static [i32] {
     match services {
-        // EngineLoopback is refused before any launch: closed if it ever gets here.
-        Services::None | Services::EngineLoopback => &[],
-        Services::Engine | Services::Network => &NETWORK_FAMILIES,
+        Services::None => &[],
+        Services::Engine | Services::EngineLoopback | Services::Network => &NETWORK_FAMILIES,
     }
 }
 
@@ -194,12 +193,21 @@ mod tests {
     #[test]
     fn the_kernel_opens_no_socket_and_nothing_opens_a_unix_one() {
         assert!(families(Services::None).is_empty());
-        for services in [Services::Engine, Services::Network] {
+        for services in [
+            Services::Engine,
+            Services::EngineLoopback,
+            Services::Network,
+        ] {
             let allowed = families(services);
             assert!(allowed.contains(&libc::AF_INET) && allowed.contains(&libc::AF_INET6));
             assert!(!allowed.contains(&libc::AF_UNIX) && !allowed.contains(&libc::AF_PACKET));
         }
-        for services in [Services::None, Services::Engine, Services::Network] {
+        for services in [
+            Services::None,
+            Services::Engine,
+            Services::EngineLoopback,
+            Services::Network,
+        ] {
             assert!(!program(services).unwrap().is_empty());
         }
     }

@@ -9,11 +9,17 @@
 //!   namespace, `setsid` and double forks included. It dies with the launcher;
 //! - the program, confined by Landlock and seccomp just before its exec.
 //!
+//! An engine with a server of its own (`EngineLoopback`) also gets a network
+//! namespace, and two processes more (`egress`): the egress helper, forked by the
+//! launcher before the namespaces, and the forwarder, forked by the init before
+//! the program, which reaches the outside through the helper alone.
+//!
 //! The launcher runs at the top of `main`, before any thread: it may fork,
 //! allocate and enter a user namespace (refused to a threaded process), which a
 //! `pre_exec` hook in the threaded harness could not.
 
 use super::absent::Placeholders;
+use super::egress;
 use super::filter;
 use super::ns;
 use super::plan::{parse, Plan, Request};
@@ -22,13 +28,14 @@ use crate::Services;
 use seccompiler::BpfProgram;
 use std::ffi::OsString;
 use std::io::{PipeReader, PipeWriter, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Exit code of a launch that failed before the program ran.
-const SETUP_FAILED: i32 = 125;
+pub(super) const SETUP_FAILED: i32 = 125;
 /// Exit code of the probe's init when the bind by descriptor is refused.
 const MOUNT_REFUSED: i32 = 124;
 /// Signals passed on to the program, as if the caller had sent them to it.
@@ -46,6 +53,7 @@ const FORWARDED: [libc::c_int; 7] = [
 pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
     let outcome = match parse(args) {
         Ok(Request::Probe) => probe().map(|()| 0),
+        Ok(Request::ProbeLoopback) => probe_loopback().map(|()| 0),
         #[cfg(feature = "container")]
         Ok(Request::ProbeLandlockOnly) => super::landlock_only::probe().map(|()| 0),
         #[cfg(feature = "container")]
@@ -67,7 +75,7 @@ pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
 /// trusting the backend.
 fn probe() -> Result<(), String> {
     let filter = filter::program(Services::None)?;
-    ns::enter()?;
+    ns::enter(false)?;
     let (mut refusal_r, mut refusal_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
@@ -106,24 +114,35 @@ fn probe() -> Result<(), String> {
             }
         }
     }
-    let plan = Plan {
-        writable: Vec::new(),
-        readable: Vec::new(),
-        protected: Vec::new(),
-        git: Vec::new(),
-        absent: Vec::new(),
-        record: None,
-        denied: Vec::new(),
-        services: Services::None,
-        program: PathBuf::new(),
-        args: Vec::new(),
-        landlock_only: false,
-    };
-    confine(&plan, &filter)
+    confine(&Plan::nothing(Services::None), &filter)
+}
+
+/// What `EngineLoopback` needs besides [`probe`]: a network namespace whose loopback
+/// the launcher brings up, and, under its confinement, an ephemeral port bound and
+/// reached while a fixed one is refused (Landlock's rule on port 0).
+fn probe_loopback() -> Result<(), String> {
+    let filter = filter::program(Services::EngineLoopback)?;
+    ns::enter(true)?;
+    ns::loopback_up()?;
+    confine(&Plan::nothing(Services::EngineLoopback), &filter)?;
+    let error = |e: std::io::Error| format!("port éphémère dans l'espace réseau du sandbox : {e}");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
+    TcpStream::connect(listener.local_addr().map_err(error)?).map_err(error)?;
+    listener.accept().map_err(error)?;
+    match TcpListener::bind((Ipv4Addr::LOCALHOST, 1)) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        _ => Err("Landlock : un port fixe reste ouvert dans l'espace réseau du sandbox".into()),
+    }
 }
 
 fn run(plan: &Plan) -> Result<i32, String> {
     let filter = filter::program(plan.services)?;
+    let loopback = plan.services == Services::EngineLoopback;
+    // In the user's network namespace, before the launcher leaves it.
+    let egress = match loopback {
+        true => Some(egress::start_helper(plan)?),
+        false => None,
+    };
     // Experimental `sandbox.linux_absent_guard`: no registry, nothing made (the flag off).
     // Made before the namespaces, on the real file system; removed when dropped, on any
     // return below, and by `supervise` before the launcher ends like its program.
@@ -131,7 +150,10 @@ fn run(plan: &Plan) -> Result<i32, String> {
         None => None,
         Some(registry) => Some(Placeholders::make(registry, &plan.absent, &plan.protected)?),
     };
-    ns::enter()?;
+    ns::enter(loopback)?;
+    if loopback {
+        ns::loopback_up()?;
+    }
     let mut shown: Vec<PathBuf> = plan
         .writable
         .iter()
@@ -162,11 +184,12 @@ fn run(plan: &Plan) -> Result<i32, String> {
         // The init leaves by `exit`, never dropping the placeholders: the launcher's.
         0 => {
             drop((alive_w, status_r));
-            init(plan, &filter, alive_r, status_w)
+            init(plan, &filter, alive_r, status_w, egress)
         }
         pid => {
-            let gone = [alive_r.as_raw_fd(), status_w.as_raw_fd()];
-            drop((alive_r, status_w));
+            let mut gone = vec![alive_r.as_raw_fd(), status_w.as_raw_fd()];
+            gone.extend(egress.as_ref().map(AsRawFd::as_raw_fd));
+            drop((alive_r, status_w, egress));
             let open: Vec<RawFd> = open.into_iter().filter(|fd| !gone.contains(fd)).collect();
             let mut keep = vec![status_r.as_raw_fd(), alive_w.as_raw_fd()];
             keep.extend(placeholders.iter().flat_map(Placeholders::fds));
@@ -177,7 +200,13 @@ fn run(plan: &Plan) -> Result<i32, String> {
 }
 
 /// PID 1 of the namespace. Never returns.
-fn init(plan: &Plan, filter: &BpfProgram, alive: PipeReader, status: PipeWriter) -> ! {
+fn init(
+    plan: &Plan,
+    filter: &BpfProgram,
+    alive: PipeReader,
+    status: PipeWriter,
+    egress: Option<OwnedFd>,
+) -> ! {
     // SAFETY: plain syscalls.
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -194,12 +223,18 @@ fn init(plan: &Plan, filter: &BpfProgram, alive: PipeReader, status: PipeWriter)
         eprintln!("termorcharness-sandbox-launch : {reason}");
         std::process::exit(SETUP_FAILED);
     }
+    let proxy = egress.map(|helper| {
+        egress::start_forwarder(helper, &plan.loopback_ports).unwrap_or_else(|reason| {
+            eprintln!("termorcharness-sandbox-launch : {reason}");
+            std::process::exit(SETUP_FAILED)
+        })
+    });
     // SAFETY: the init has a single thread.
     let program = match unsafe { libc::fork() } {
         -1 => std::process::exit(SETUP_FAILED),
         0 => {
             drop(status);
-            std::process::exit(start(plan, filter));
+            std::process::exit(start(plan, filter, proxy));
         }
         program => program,
     };
@@ -219,17 +254,25 @@ fn launcher_gone(alive: &PipeReader) -> bool {
     ready != 0 && poll.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
-/// The program: confined, then executed. Returns only on failure.
-fn start(plan: &Plan, filter: &BpfProgram) -> i32 {
+/// The program: confined, then executed, reaching HTTPS through the forwarder's
+/// `proxy` port when it has one. Returns only on failure.
+fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
     // SAFETY: plain syscall.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     if let Err(reason) = confine(plan, filter) {
         eprintln!("termorcharness-sandbox-launch : {reason}");
         return SETUP_FAILED;
     }
-    let error = std::process::Command::new(&plan.program)
-        .args(&plan.args)
-        .exec();
+    let mut command = std::process::Command::new(&plan.program);
+    command.args(&plan.args);
+    if let Some(port) = proxy {
+        let url = format!("http://127.0.0.1:{port}");
+        command.env("HTTPS_PROXY", &url).env("https_proxy", &url);
+        command
+            .env("NO_PROXY", egress::NO_PROXY)
+            .env("no_proxy", egress::NO_PROXY);
+    }
+    let error = command.exec();
     eprintln!(
         "termorcharness-sandbox-launch : {} : {error}",
         plan.program.display()
@@ -321,7 +364,7 @@ fn code(raw: libc::c_int) -> i32 {
 /// Only the program holds the caller's pipes: an end left open in the
 /// launcher or the init would hold back the EOF the caller waits for.
 /// Standard error stays, for the launcher's own messages.
-fn quiet(open: &[RawFd], keep: &[RawFd]) {
+pub(super) fn quiet(open: &[RawFd], keep: &[RawFd]) {
     for fd in open {
         if *fd > 2 && !keep.contains(fd) {
             // SAFETY: closing a descriptor no Rust value owns any more.
@@ -342,7 +385,7 @@ fn quiet(open: &[RawFd], keep: &[RawFd]) {
     }
 }
 
-fn open_fds() -> Vec<RawFd> {
+pub(super) fn open_fds() -> Vec<RawFd> {
     std::fs::read_dir("/proc/self/fd")
         .map(|entries| {
             entries

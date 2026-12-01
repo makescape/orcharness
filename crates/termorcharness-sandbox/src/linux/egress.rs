@@ -1,0 +1,774 @@
+//! The way out of an engine's network namespace (`Services::EngineLoopback`). Its
+//! loopback is its own: the engine binds an ephemeral port there and talks to its
+//! own server, and reaches nothing else by itself. Two processes of the launcher
+//! give it the rest:
+//!
+//! - the egress helper, forked before the namespaces, in the user's network: it
+//!   answers `host` (connect to it on port 443) and `loopback port` (connect to a
+//!   forwarded port of the machine's 127.0.0.1) by passing the connected socket back
+//!   (`SCM_RIGHTS`). It resolves the name itself and refuses a local address
+//!   (loopback, link-local, unspecified, IPv4-mapped loopback), checked after the
+//!   resolution. Confined like an engine: TCP out to 443, 53 and the forwarded ports;
+//! - the forwarder, forked by the init inside the namespace: a CONNECT proxy on
+//!   127.0.0.1 (`HTTPS_PROXY` of the program) and one listener per forwarded port,
+//!   whose connections it asks the helper for, then copies both ways. One thread,
+//!   one `poll(2)` loop: nothing in the namespace may start a thread. Confined to no
+//!   file at all and no connection of its own.
+
+use super::filter;
+use super::plan::Plan;
+use super::rules;
+use super::run::{open_fds, quiet, SETUP_FAILED};
+use crate::Services;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::time::Duration;
+
+/// `NO_PROXY` of the program: its own server, reached directly.
+pub(crate) const NO_PROXY: &str = "127.0.0.1,localhost,::1";
+/// The one port the proxy opens to the outside.
+const HTTPS: u16 = 443;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest CONNECT request read before the answer.
+const HEADER_LIMIT: usize = 8 * 1024;
+/// Bytes held per direction before reading stops.
+const BUFFER: usize = 64 * 1024;
+
+/// One message per request to the helper: its kind, then a host name or a port.
+const ASK_HOST: u8 = b'H';
+const ASK_LOOPBACK: u8 = b'L';
+/// The helper's answer: its first byte, then the socket (`SCM_RIGHTS`) or a reason.
+const CONNECTED: u8 = 0;
+const REFUSED: u8 = 1;
+const FAILED: u8 = 2;
+
+const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
+const BAD_REQUEST: &str = "400 Bad Request";
+const FORBIDDEN: &str = "403 Forbidden";
+const NOT_ALLOWED: &str = "405 Method Not Allowed";
+const BAD_GATEWAY: &str = "502 Bad Gateway";
+
+/// Forks the egress helper, which serves until the launcher dies or the forwarder
+/// closes its end; returns that end (close-on-exec). Before the namespaces.
+pub(crate) fn start_helper(plan: &Plan) -> Result<OwnedFd, String> {
+    let (ours, theirs) = socket_pair()?;
+    // SAFETY: plain syscall.
+    let launcher = unsafe { libc::getpid() };
+    // SAFETY: no other thread exists in the launcher.
+    match unsafe { libc::fork() } {
+        -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
+        0 => {
+            drop(ours);
+            // SAFETY: plain syscalls.
+            unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+            if unsafe { libc::getppid() } != launcher {
+                std::process::exit(SETUP_FAILED);
+            }
+            quiet(&open_fds(), &[theirs.as_raw_fd()]);
+            let own = Plan {
+                denied: plan.denied.clone(),
+                loopback_ports: plan.loopback_ports.clone(),
+                ..Plan::nothing(Services::Engine)
+            };
+            let confined = confine(&own);
+            if let Err(reason) = confined {
+                eprintln!("termorcharness-sandbox-launch : sortie réseau : {reason}");
+                std::process::exit(SETUP_FAILED);
+            }
+            serve(&theirs, &plan.loopback_ports);
+            std::process::exit(0)
+        }
+        _ => Ok(ours),
+    }
+}
+
+/// Landlock under `plan`, then the seccomp filter of an engine. Without the
+/// launcher's securebits: neither helper executes anything, and the egress helper,
+/// outside the user namespace, has no right to set them.
+fn confine(plan: &Plan) -> Result<(), String> {
+    let filter = filter::program(Services::Engine)?;
+    rules::restrict(plan)?;
+    filter::apply(&filter)
+}
+
+fn socket_pair() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [0; 2];
+    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+    // SAFETY: plain syscall filling two descriptors, owned below.
+    if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "paire de sockets : {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: descriptors just opened and owned by nobody else.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// The helper's loop: one request at a time, until the other end is closed.
+fn serve(socket: &OwnedFd, ports: &[u16]) {
+    let mut request = [0u8; 512];
+    loop {
+        let read = match receive(socket.as_raw_fd(), &mut request, 0) {
+            Ok((0, _)) | Err(_) => return,
+            Ok((read, _)) => read,
+        };
+        let sent = match answer(&request[..read], ports) {
+            Ok(stream) => send(socket, &[CONNECTED], Some(stream.as_raw_fd())),
+            Err((code, reason)) => send(socket, &[&[code], reason.as_bytes()].concat(), None),
+        };
+        if sent.is_err() {
+            return;
+        }
+    }
+}
+
+fn answer(request: &[u8], ports: &[u16]) -> Result<TcpStream, (u8, String)> {
+    let refused = |reason: String| (REFUSED, reason);
+    let (kind, text) = request
+        .split_first()
+        .ok_or_else(|| refused("demande vide".into()))?;
+    let text = std::str::from_utf8(text).map_err(|_| refused("demande illisible".into()))?;
+    match *kind {
+        ASK_HOST => {
+            let found = (text, HTTPS)
+                .to_socket_addrs()
+                .map_err(|e| (FAILED, format!("{text} : {e}")))?;
+            let allowed: Vec<SocketAddr> = found.filter(|a| !local(a.ip())).collect();
+            if allowed.is_empty() {
+                return Err(refused(format!("{text} : adresse locale refusée")));
+            }
+            connect(&allowed)
+        }
+        ASK_LOOPBACK => {
+            let port = text
+                .parse::<u16>()
+                .ok()
+                .filter(|port| ports.contains(port))
+                .ok_or_else(|| refused(format!("port local {text} non transmis")))?;
+            let local = [
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ];
+            connect(&local.map(|ip| SocketAddr::new(ip, port)))
+        }
+        _ => Err(refused("demande inconnue".into())),
+    }
+}
+
+/// The first of `addresses` that answers.
+fn connect(addresses: &[SocketAddr]) -> Result<TcpStream, (u8, String)> {
+    let mut last = String::new();
+    for address in addresses {
+        match TcpStream::connect_timeout(address, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = format!("{address} : {e}"),
+        }
+    }
+    Err((FAILED, last))
+}
+
+/// An address of this machine or of its link, never reached through the proxy.
+pub(crate) fn local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.segments()[0] & 0xffc0 == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| local(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Room for one descriptor's control message, aligned as `cmsghdr`.
+type Control = [u64; 4];
+
+/// One message, with `fd` passed along when given.
+fn send(socket: &OwnedFd, bytes: &[u8], fd: Option<RawFd>) -> std::io::Result<()> {
+    let mut control: Control = [0; 4];
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: a zeroed msghdr is valid; every pointer set below outlives the call.
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut iov;
+    header.msg_iovlen = 1;
+    if let Some(fd) = fd {
+        let size = std::mem::size_of::<libc::c_int>() as libc::c_uint;
+        header.msg_control = control.as_mut_ptr().cast();
+        // SAFETY: CMSG_* compute sizes and walk the buffer given to the header, which
+        // holds one control message of one descriptor.
+        unsafe {
+            header.msg_controllen = libc::CMSG_SPACE(size) as _;
+            let message = libc::CMSG_FIRSTHDR(&header);
+            (*message).cmsg_level = libc::SOL_SOCKET;
+            (*message).cmsg_type = libc::SCM_RIGHTS;
+            (*message).cmsg_len = libc::CMSG_LEN(size) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(message).cast::<libc::c_int>(), fd);
+        }
+    }
+    loop {
+        // SAFETY: a valid descriptor and message.
+        if unsafe { libc::sendmsg(socket.as_raw_fd(), &header, libc::MSG_NOSIGNAL) } >= 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// One message into `buffer`, and the descriptor it carried (close-on-exec).
+fn receive(
+    socket: RawFd,
+    buffer: &mut [u8],
+    flags: libc::c_int,
+) -> std::io::Result<(usize, Option<OwnedFd>)> {
+    let mut control: Control = [0; 4];
+    let mut iov = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    // SAFETY: a zeroed msghdr is valid; every pointer set below outlives the call.
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut iov;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast();
+    header.msg_controllen = std::mem::size_of::<Control>() as _;
+    let read = loop {
+        // SAFETY: a valid descriptor and message.
+        let read = unsafe { libc::recvmsg(socket, &mut header, flags | libc::MSG_CMSG_CLOEXEC) };
+        if read >= 0 {
+            break read as usize;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error);
+        }
+    };
+    // SAFETY: CMSG_* walk the control buffer the kernel filled; a descriptor it
+    // passed is owned by nobody else.
+    let fd = unsafe {
+        let message = libc::CMSG_FIRSTHDR(&header);
+        (!message.is_null()
+            && (*message).cmsg_level == libc::SOL_SOCKET
+            && (*message).cmsg_type == libc::SCM_RIGHTS)
+            .then(|| {
+                let fd = std::ptr::read_unaligned(libc::CMSG_DATA(message).cast::<libc::c_int>());
+                OwnedFd::from_raw_fd(fd)
+            })
+    };
+    Ok((read, fd))
+}
+
+/// The host of `CONNECT host:443 HTTP/1.x`, or the status the proxy answers.
+pub(crate) fn connect_target(header: &[u8]) -> Result<String, &'static str> {
+    let text = std::str::from_utf8(header).map_err(|_| BAD_REQUEST)?;
+    let line = text.split("\r\n").next().unwrap_or_default();
+    let words: Vec<&str> = line.split(' ').collect();
+    let [method, target, version] = words[..] else {
+        return Err(BAD_REQUEST);
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err(BAD_REQUEST);
+    }
+    if method != "CONNECT" {
+        return Err(NOT_ALLOWED);
+    }
+    let (host, port) = match target.strip_prefix('[') {
+        Some(bracketed) => bracketed.split_once("]:").ok_or(BAD_REQUEST)?,
+        None => target
+            .split_once(':')
+            .filter(|(_, port)| !port.contains(':'))
+            .ok_or(BAD_REQUEST)?,
+    };
+    let valid = |c: char| c.is_ascii_alphanumeric() || "-._:".contains(c);
+    if host.is_empty() || host.len() > 253 || !host.chars().all(valid) {
+        return Err(BAD_REQUEST);
+    }
+    if port != HTTPS.to_string() {
+        return Err(FORBIDDEN);
+    }
+    Ok(host.to_owned())
+}
+
+fn status_answer(status: &str, reason: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{reason}",
+        reason.len()
+    )
+    .into_bytes()
+}
+
+/// Binds, in the namespace, the proxy on an ephemeral port of 127.0.0.1 and each
+/// forwarded port, then forks the forwarder, which owns them with `helper`; returns
+/// the proxy's port. Called by the init, before the program.
+pub(crate) fn start_forwarder(helper: OwnedFd, ports: &[u16]) -> Result<u16, String> {
+    let bind = |port: u16| {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .map_err(|e| format!("port local {port} du sandbox : {e}"))
+    };
+    let proxy = bind(0)?;
+    let proxy_port = proxy.local_addr().map_err(|e| e.to_string())?.port();
+    let mut listeners = vec![(proxy, None)];
+    for port in ports {
+        listeners.push((bind(*port)?, Some(*port)));
+    }
+    // SAFETY: the init has a single thread.
+    match unsafe { libc::fork() } {
+        -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
+        0 => {
+            let mut keep: Vec<RawFd> = listeners.iter().map(|(l, _)| l.as_raw_fd()).collect();
+            keep.push(helper.as_raw_fd());
+            quiet(&open_fds(), &keep);
+            // No file but the devices, no bind nor connect: it only accepts.
+            let nothing = Plan {
+                denied: vec!["/".into()],
+                ..Plan::nothing(Services::None)
+            };
+            let confined = confine(&nothing);
+            if let Err(reason) = confined {
+                eprintln!("termorcharness-sandbox-launch : relais réseau : {reason}");
+                std::process::exit(SETUP_FAILED);
+            }
+            for (listener, _) in &listeners {
+                let _ = listener.set_nonblocking(true);
+            }
+            Forwarder {
+                listeners,
+                helper: Some(helper),
+                pending: VecDeque::new(),
+                links: BTreeMap::new(),
+                next: 0,
+            }
+            .run()
+        }
+        _ => Ok(proxy_port),
+    }
+}
+
+/// A connection accepted in the namespace and what it is joined to.
+struct Link {
+    client: TcpStream,
+    upstream: Option<TcpStream>,
+    /// A proxy connection still reading its CONNECT request.
+    header: Option<Vec<u8>>,
+    /// Through the proxy, which answers its status; a forwarded port answers nothing.
+    proxied: bool,
+    /// Client to upstream, and back.
+    up: Vec<u8>,
+    down: Vec<u8>,
+    client_done: bool,
+    upstream_done: bool,
+    /// Dropped once `down` is written.
+    closing: bool,
+    broken: bool,
+}
+
+impl Link {
+    fn new(client: TcpStream, proxied: bool) -> Self {
+        Link {
+            client,
+            upstream: None,
+            header: proxied.then(Vec::new),
+            proxied,
+            up: Vec::new(),
+            down: Vec::new(),
+            client_done: false,
+            upstream_done: false,
+            closing: false,
+            broken: false,
+        }
+    }
+
+    fn refuse(&mut self, status: &str, reason: &str) {
+        if self.proxied {
+            self.down = status_answer(status, reason);
+            self.closing = true;
+        } else {
+            self.broken = true;
+        }
+    }
+
+    /// Half-closes each side whose other side ended and is written out; whether
+    /// the link is over.
+    fn settle(&mut self) -> bool {
+        if self.broken || (self.closing && self.down.is_empty()) {
+            return true;
+        }
+        let Some(upstream) = &self.upstream else {
+            return false;
+        };
+        if self.client_done && self.up.is_empty() {
+            let _ = upstream.shutdown(Shutdown::Write);
+        }
+        if self.upstream_done && self.down.is_empty() {
+            let _ = self.client.shutdown(Shutdown::Write);
+        }
+        self.client_done && self.upstream_done && self.up.is_empty() && self.down.is_empty()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Owner {
+    Listener(usize),
+    Helper,
+    Client(u64),
+    Upstream(u64),
+}
+
+struct Forwarder {
+    /// The proxy (`None`), then each forwarded port.
+    listeners: Vec<(TcpListener, Option<u16>)>,
+    /// `None` once the helper is gone: every request then fails.
+    helper: Option<OwnedFd>,
+    /// The links waiting for the helper, in the order it answers.
+    pending: VecDeque<u64>,
+    links: BTreeMap<u64, Link>,
+    next: u64,
+}
+
+impl Forwarder {
+    fn run(mut self) -> ! {
+        loop {
+            let (mut polled, owners) = self.interests();
+            // SAFETY: a valid array of pollfd, its length given.
+            let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as _, -1) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                std::process::exit(SETUP_FAILED);
+            }
+            for (poll, owner) in polled.iter().zip(owners) {
+                if poll.revents != 0 {
+                    self.handle(owner, poll.revents);
+                }
+            }
+            self.links.retain(|_, link| !link.settle());
+        }
+    }
+
+    fn interests(&self) -> (Vec<libc::pollfd>, Vec<Owner>) {
+        let mut polled = Vec::new();
+        let mut owners = Vec::new();
+        // A socket with nothing awaited is left out (a negative descriptor): a hang-up
+        // it reports would wake the loop for nothing.
+        let mut add = |fd: RawFd, events: libc::c_short, owner: Owner| {
+            polled.push(libc::pollfd {
+                fd: if events == 0 { -1 } else { fd },
+                events,
+                revents: 0,
+            });
+            owners.push(owner);
+        };
+        for (index, (listener, _)) in self.listeners.iter().enumerate() {
+            add(listener.as_raw_fd(), libc::POLLIN, Owner::Listener(index));
+        }
+        if let Some(helper) = &self.helper {
+            add(helper.as_raw_fd(), libc::POLLIN, Owner::Helper);
+        }
+        for (id, link) in &self.links {
+            let mut events = 0;
+            let piping = link.upstream.is_some() && !link.client_done && link.up.len() < BUFFER;
+            if link.header.is_some() || piping {
+                events |= libc::POLLIN;
+            }
+            if !link.down.is_empty() {
+                events |= libc::POLLOUT;
+            }
+            add(link.client.as_raw_fd(), events, Owner::Client(*id));
+            if let Some(upstream) = &link.upstream {
+                let mut events = 0;
+                if !link.upstream_done && link.down.len() < BUFFER {
+                    events |= libc::POLLIN;
+                }
+                if !link.up.is_empty() {
+                    events |= libc::POLLOUT;
+                }
+                add(upstream.as_raw_fd(), events, Owner::Upstream(*id));
+            }
+        }
+        (polled, owners)
+    }
+
+    fn handle(&mut self, owner: Owner, revents: libc::c_short) {
+        match owner {
+            Owner::Listener(index) => self.accept(index),
+            Owner::Helper => self.answers(),
+            Owner::Client(id) => self.client(id, revents),
+            Owner::Upstream(id) => {
+                if let Some(link) = self.links.get_mut(&id) {
+                    upstream(link, revents);
+                }
+            }
+        }
+    }
+
+    fn accept(&mut self, index: usize) {
+        let port = self.listeners[index].1;
+        while let Ok((client, _)) = self.listeners[index].0.accept() {
+            if client.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let id = self.next;
+            self.next += 1;
+            self.links.insert(id, Link::new(client, port.is_none()));
+            if let Some(port) = port {
+                self.ask(id, ASK_LOOPBACK, &port.to_string());
+            }
+        }
+    }
+
+    /// Asks the helper for a socket for link `id`; its answer comes in order.
+    fn ask(&mut self, id: u64, kind: u8, text: &str) {
+        let sent = match &self.helper {
+            Some(helper) => send(helper, &[&[kind], text.as_bytes()].concat(), None).is_ok(),
+            None => false,
+        };
+        if sent {
+            self.pending.push_back(id);
+        } else {
+            self.helper_gone();
+            if let Some(link) = self.links.get_mut(&id) {
+                link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
+            }
+        }
+    }
+
+    fn helper_gone(&mut self) {
+        self.helper = None;
+        for id in std::mem::take(&mut self.pending) {
+            if let Some(link) = self.links.get_mut(&id) {
+                link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
+            }
+        }
+    }
+
+    fn answers(&mut self) {
+        let mut buffer = [0u8; 1024];
+        loop {
+            let Some(helper) = &self.helper else {
+                return;
+            };
+            let (read, fd) = match receive(helper.as_raw_fd(), &mut buffer, libc::MSG_DONTWAIT) {
+                Ok((0, _)) => return self.helper_gone(),
+                Ok(received) => received,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(_) => return self.helper_gone(),
+            };
+            let Some(link) = self
+                .pending
+                .pop_front()
+                .and_then(|id| self.links.get_mut(&id))
+            else {
+                // Its client left meanwhile: the socket is dropped.
+                continue;
+            };
+            let reason = String::from_utf8_lossy(&buffer[1..read]);
+            match (buffer[0], fd) {
+                (CONNECTED, Some(fd)) => {
+                    let stream = TcpStream::from(fd);
+                    if stream.set_nonblocking(true).is_err() {
+                        link.broken = true;
+                        continue;
+                    }
+                    if link.proxied {
+                        link.down = ESTABLISHED.to_vec();
+                    }
+                    link.upstream = Some(stream);
+                }
+                (REFUSED, _) => link.refuse(FORBIDDEN, &reason),
+                _ => link.refuse(BAD_GATEWAY, &reason),
+            }
+        }
+    }
+
+    fn client(&mut self, id: u64, revents: libc::c_short) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        if revents & libc::POLLOUT != 0 && write_out(&mut link.client, &mut link.down).is_err() {
+            link.broken = true;
+            return;
+        }
+        if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+            return;
+        }
+        let Some(header) = &mut link.header else {
+            if link.upstream.is_some() && !link.client_done {
+                match read_in(&mut link.client, &mut link.up) {
+                    Ok(true) => link.client_done = true,
+                    Ok(false) => {}
+                    Err(_) => link.broken = true,
+                }
+            } else if revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                link.broken = true;
+            }
+            return;
+        };
+        match read_in(&mut link.client, header) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => {
+                link.broken = true;
+                return;
+            }
+        }
+        let Some(end) = header.windows(4).position(|w| w == b"\r\n\r\n") else {
+            if header.len() > HEADER_LIMIT {
+                link.broken = true;
+            }
+            return;
+        };
+        let rest = header.split_off(end + 4);
+        let target = connect_target(header);
+        link.header = None;
+        link.up = rest;
+        match target {
+            Ok(host) => self.ask(id, ASK_HOST, &host),
+            Err(status) => link.refuse(status, "seul CONNECT vers le port 443 passe"),
+        }
+    }
+}
+
+fn upstream(link: &mut Link, revents: libc::c_short) {
+    let Some(upstream) = &mut link.upstream else {
+        return;
+    };
+    if revents & libc::POLLOUT != 0 && write_out(upstream, &mut link.up).is_err() {
+        link.broken = true;
+        return;
+    }
+    if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 && !link.upstream_done {
+        match read_in(upstream, &mut link.down) {
+            Ok(true) => link.upstream_done = true,
+            Ok(false) => {}
+            Err(_) => link.broken = true,
+        }
+    }
+}
+
+/// Reads what is there into `buffer`, up to [`BUFFER`]; `true` at the end of the stream.
+fn read_in(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<bool> {
+    let mut chunk = [0u8; 16 * 1024];
+    while buffer.len() < BUFFER.max(HEADER_LIMIT + 1) {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+/// Writes what `buffer` holds and the stream takes now.
+fn write_out(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+    while !buffer.is_empty() {
+        match stream.write(buffer) {
+            Ok(written) => {
+                buffer.drain(..written);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_connect_to_port_443_passes_the_proxy() {
+        let target = |request: &str| connect_target(request.as_bytes());
+        assert_eq!(
+            target("CONNECT api.example.com:443 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap(),
+            "api.example.com"
+        );
+        assert_eq!(
+            target("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n\r\n").unwrap(),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            target("CONNECT example.com:80 HTTP/1.1\r\n\r\n"),
+            Err(FORBIDDEN)
+        );
+        assert_eq!(
+            target("GET http://example.com/ HTTP/1.1\r\n\r\n"),
+            Err(NOT_ALLOWED)
+        );
+        for bad in [
+            "CONNECT example.com HTTP/1.1\r\n\r\n",
+            "CONNECT a@b:443 HTTP/1.1\r\n\r\n",
+            "CONNECT :443 HTTP/1.1\r\n\r\n",
+            "CONNECT ::1:443 HTTP/1.1\r\n\r\n",
+            "CONNECT example.com:443 SPDY\r\n\r\n",
+            "CONNECT  example.com:443 HTTP/1.1\r\n\r\n",
+        ] {
+            assert_eq!(target(bad), Err(BAD_REQUEST), "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_addresses_are_never_reached_through_the_proxy() {
+        for local_ip in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "0.0.0.0",
+            "0.1.2.3",
+            "169.254.169.254",
+            "::1",
+            "::",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(local(local_ip.parse().unwrap()), "{local_ip}");
+        }
+        for remote in [
+            "93.184.216.34",
+            "10.0.0.1",
+            "2001:db8::1",
+            "::ffff:93.184.216.34",
+        ] {
+            assert!(!local(remote.parse().unwrap()), "{remote}");
+        }
+    }
+
+    #[test]
+    fn a_socket_crosses_the_pair_with_its_message() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        send(&theirs, &[CONNECTED], Some(stream.as_raw_fd())).unwrap();
+        send(&theirs, &[REFUSED, b'x'], None).unwrap();
+        let mut buffer = [0u8; 16];
+        let (read, fd) = receive(ours.as_raw_fd(), &mut buffer, 0).unwrap();
+        assert_eq!((read, buffer[0]), (1, CONNECTED));
+        let mut passed = TcpStream::from(fd.unwrap());
+        passed.write_all(b"ok").unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        let mut two = [0u8; 2];
+        accepted.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"ok");
+        let (read, fd) = receive(ours.as_raw_fd(), &mut buffer, 0).unwrap();
+        assert_eq!(
+            (&buffer[..read], fd.is_none()),
+            (&[REFUSED, b'x'][..], true)
+        );
+    }
+}

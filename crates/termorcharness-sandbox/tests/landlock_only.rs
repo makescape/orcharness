@@ -83,6 +83,7 @@ fn profile(tree: &Tree) -> SandboxProfile {
         readable: vec![tree.task.clone()],
         denied: default_denied_roots(),
         services: Services::None,
+        loopback_ports: Vec::new(),
     }
 }
 

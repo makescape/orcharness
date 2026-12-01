@@ -39,6 +39,7 @@ fn profile(writable: &[&Path], services: Services) -> SandboxProfile {
         readable: Vec::new(),
         denied: default_denied_roots(),
         services,
+        loopback_ports: Vec::new(),
     }
 }
 
@@ -680,6 +681,119 @@ fn the_launcher_ends_like_its_program_and_passes_signals_on() {
     std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
     assert_eq!(rest.trim(), "got");
     assert!(child.wait().unwrap().success());
+}
+
+/// The processes still running whose command line holds `marker`: a launcher and
+/// what it forks (the egress helper, the init, the forwarder keep its arguments).
+fn launched_with(marker: &str) -> usize {
+    let alive = |pid: &str| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat.rsplit(')').next().unwrap_or_default().trim_start();
+        !state.is_empty() && !state.starts_with('Z')
+    };
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|pid| {
+            let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            String::from_utf8_lossy(&line).contains(marker) && alive(pid)
+        })
+        .count()
+}
+
+fn wait_for(what: impl Fn() -> bool) -> bool {
+    let started = Instant::now();
+    while !what() {
+        if started.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// An engine with a server of its own (`EngineLoopback`, OpenCode's `serve --port 0`):
+/// in a network namespace of its own, it binds an ephemeral port and reaches it; of the
+/// machine's local ports, only the forwarded one; through its proxy, never a local
+/// address nor a port other than 443; still no Unix socket. Nothing of it outlives it.
+#[test]
+fn an_engine_with_a_loopback_server_reaches_only_its_own_namespace() {
+    use std::io::Write;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        termorcharness_sandbox::testing::skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let hidden = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hidden_port = hidden.local_addr().unwrap().port();
+    let forwarded = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let forwarded_port = forwarded.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = forwarded.accept().unwrap();
+        stream.write_all(b"pong").unwrap();
+    });
+    let python = python().unwrap();
+    let mut engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    engine.services = Services::EngineLoopback;
+    engine.loopback_ports = vec![forwarded_port];
+    let code = format!(
+        "{TRY}def own():\n    server = socket.socket()\n    server.bind(('127.0.0.1', 0))\n    \
+         server.listen(1)\n    client = socket.create_connection(server.getsockname(), 2)\n    \
+         peer, _ = server.accept()\n    client.sendall(b'ping')\n    assert peer.recv(4) == b'ping'\n\
+         def forwarded():\n    stream = socket.create_connection(('127.0.0.1', {forwarded_port}), 5)\n    \
+         got = b''\n    while len(got) < 4:\n        chunk = stream.recv(4)\n        assert chunk\n        \
+         got += chunk\n    assert got == b'pong'\n\
+         def proxied(target):\n    port = int(os.environ['HTTPS_PROXY'].rsplit(':', 1)[1])\n    \
+         stream = socket.create_connection(('127.0.0.1', port), 5)\n    \
+         stream.sendall(('CONNECT ' + target + ' HTTP/1.1\\r\\nHost: ' + target + '\\r\\n\\r\\n').encode())\n    \
+         return stream.recv(200).split(b' ')[1].decode()\n\
+         print(attempt(own), attempt(lambda: socket.create_connection(('127.0.0.1', {hidden_port}), 2)), \
+         attempt(forwarded), proxied('127.0.0.1:443'), proxied('localhost:443'), \
+         proxied('[::ffff:127.0.0.1]:443'), proxied('example.com:80'), \
+         attempt(lambda: socket.socket().bind(('127.0.0.1', 8080))), \
+         attempt(lambda: socket.socket(socket.AF_UNIX)), os.environ['NO_PROXY'])"
+    );
+    let answer = run_python(&code, &engine, &account);
+    assert_eq!(
+        answer,
+        "ok ECONNREFUSED ok 403 403 403 403 EACCES EPERM 127.0.0.1,localhost,::1"
+    );
+    server.join().unwrap();
+    hidden.set_nonblocking(true).unwrap();
+    assert!(hidden.accept().is_err(), "a connection reached the host");
+
+    // The launcher, its egress helper, the init and the forwarder, while the program
+    // runs; none once the launcher is killed.
+    let marker = account.display().to_string();
+    assert!(wait_for(|| launched_with(&marker) == 0));
+    let mut child = sandboxed(
+        &python,
+        &["-I", "-c", "import time; time.sleep(30)"],
+        &engine,
+        &account,
+    )
+    .spawn()
+    .unwrap();
+    assert!(
+        wait_for(|| launched_with(&marker) >= 4),
+        "{}",
+        launched_with(&marker)
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        wait_for(|| launched_with(&marker) == 0),
+        "{} left",
+        launched_with(&marker)
+    );
 }
 
 /// A program cannot signal what runs outside its sandbox, the harness included.

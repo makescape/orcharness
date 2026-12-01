@@ -58,12 +58,11 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
     let error = |e: landlock::RulesetError| format!("Landlock : {e}");
     // Files and TCP as of ABI 4 must hold; newer rights are taken when there.
     let net = match plan.services {
-        // EngineLoopback is refused by `command`: closed here too if it ever gets through.
-        Services::None | Services::Engine | Services::EngineLoopback => {
-            AccessNet::from_all(ABI::V4)
-        }
-        // Any port out, no listening port.
-        Services::Network => AccessNet::BindTcp.into(),
+        Services::None | Services::Engine => AccessNet::from_all(ABI::V4),
+        // Any port out, no listening port. In a network namespace of its own
+        // (EngineLoopback), out is only its own loopback, where it binds an
+        // ephemeral port alone (the rule below).
+        Services::Network | Services::EngineLoopback => AccessNet::BindTcp.into(),
     };
     // Without namespaces (`landlock_only`), the scopes are the only thing that keeps
     // signals and abstract sockets inside: everything of ABI 6 must hold.
@@ -109,11 +108,20 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
             .map_err(error)?;
     }
     if plan.services == Services::Engine {
-        for port in ENGINE_PORTS {
+        // An engine's plan has no loopback port: those are the egress helper's.
+        for port in ENGINE_PORTS
+            .into_iter()
+            .chain(plan.loopback_ports.iter().copied())
+        {
             created = created
                 .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
                 .map_err(error)?;
         }
+    }
+    if plan.services == Services::EngineLoopback {
+        created = created
+            .add_rule(NetPort::new(0, AccessNet::BindTcp))
+            .map_err(error)?;
     }
     let status = created.restrict_self().map_err(error)?;
     if status.ruleset == RulesetStatus::NotEnforced {

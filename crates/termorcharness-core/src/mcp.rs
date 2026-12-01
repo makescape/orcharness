@@ -46,6 +46,7 @@ pub fn stdio_server_sandbox(
         } else {
             Services::None
         },
+        loopback_ports: Vec::new(),
     };
     Ok((profile, own))
 }
