@@ -13,8 +13,8 @@ use ts_rs::{Config, TS};
 
 use crate::methods::{SERVER_SHUTDOWN, SERVER_VERSION, SUBSCRIBE};
 use crate::{
-    accounts, activity, changes, envelope, files, models, modules, opencode, programs, providers,
-    reset, session, systems, usage, METHODS, PROTOCOL_VERSION,
+    accounts, activity, changes, envelope, files, models, modules, programs, providers, reset,
+    session, systems, usage, METHODS, PROTOCOL_VERSION,
 };
 
 /// Set to write the file instead of comparing it.
@@ -155,13 +155,6 @@ fn contract() -> String {
     declare::<modules::EndpointAdd>(&cfg, &mut out);
     declare::<modules::PublishCall>(&cfg, &mut out);
     declare::<modules::RebaseCall>(&cfg, &mut out);
-
-    section(&mut out, "opencode");
-    declare::<opencode::CustomModel>(&cfg, &mut out);
-    declare::<opencode::View>(&cfg, &mut out);
-    declare::<opencode::Update>(&cfg, &mut out);
-    declare::<opencode::VariableUpdate>(&cfg, &mut out);
-    declare::<opencode::Questions>(&cfg, &mut out);
 
     section(&mut out, "providers");
     declare::<providers::AuthMethod>(&cfg, &mut out);

@@ -10,7 +10,7 @@
 //! - [`envelope`]: `Request`, `Response` and the event frame
 //! - [`methods`]: each method and whether it starts work
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
-//!   [`providers`], [`models`], [`activity`], [`usage`], [`opencode`], [`modules`]
+//!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`]
 
 pub mod accounts;
 pub mod activity;
@@ -20,7 +20,6 @@ pub mod files;
 pub mod methods;
 pub mod models;
 pub mod modules;
-pub mod opencode;
 pub mod programs;
 pub mod providers;
 pub mod reset;
@@ -44,5 +43,7 @@ pub use methods::{Method, METHODS, STARTS_WORK};
 /// (`harness_review_remark`, `harness_budget_*`, `harness_worker_project*`,
 /// `harness_plan_assembly`, `harness_schedules*`, `harness_quota_fallbacks*`), the
 /// engine-named account aliases and the `legacy` key of `server_methods`, without raising
-/// it: no client still calls them, and termorcli's methods are unchanged.
+/// it: no client still calls them, and termorcli's methods are unchanged. The same day,
+/// for the same reason, the native OpenCode driver's `harness_opencode_*` methods and
+/// their types went with it (OpenCode runs through ACP).
 pub const PROTOCOL_VERSION: u32 = 1;

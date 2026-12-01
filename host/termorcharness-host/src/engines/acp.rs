@@ -176,6 +176,132 @@ mod tests {
         EngineChoice(Box::leak(Box::new(entry(&SCRIPTED))))
     }
 
+    /// OpenCode starts from the registry like any kernel engine: the program chosen for it,
+    /// over ACP, its model acting through `run_code` only (a scripted agent answering as
+    /// OpenCode 2.2.6 stands for it; the real one is `termorcharness-engine-acp`'s contract).
+    #[test]
+    fn opencode_starts_from_the_registry_as_a_kernel_engine() {
+        use crate::programs::{Program, Source};
+        use std::os::unix::fs::PermissionsExt;
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let Some(python) = termorcharness_kernel::find_python() else {
+            termorcharness_sandbox::testing::skip(
+                "l’agent scripté est un script Python 3, introuvable ici",
+            );
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        // `opencode acp`, as the registry starts it: the scripted agent, named OpenCode.
+        let program = dir.path().join("opencode");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nexec {:?} {:?} FAKE_NAME=OpenCode FAKE_VERSION=2.2.6 FAKE_TURN=tool \"$@\"\n",
+                python,
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../crates/termorcharness-engine-acp/tests/fake_acp.py"
+                ),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let chosen = Choice {
+            engine: "opencode",
+            name: "OpenCode",
+            source: Source::Machine,
+            named: true,
+            chosen: Some(Program {
+                path: program,
+                version: None,
+                compatibility: termorcharness_core::compat::Manifest::embedded()
+                    .resolve("opencode", "OpenCode", None),
+            }),
+            machine: None,
+            managed: None,
+            validated: "2.2.6",
+            any_version: false,
+        };
+        let harness = Harness::open(
+            HarnessConfig::new(data.clone()),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut task = harness.create_task(&repo, "acp-opencode", "HEAD").unwrap();
+        let opencode = EngineChoice::parse("opencode").unwrap();
+        let mut engine = connect(
+            opencode,
+            &EngineIdentity::default(),
+            &data,
+            &unsandboxed(&data),
+            &task.worktree.path,
+            None,
+            None,
+            false,
+            false,
+            false,
+            Some(chosen),
+        )
+        .unwrap();
+        assert_eq!(engine.name(), "termorcharness-opencode");
+        assert!(!engine.uses_native_tools());
+        assert_eq!(
+            opencode.confirm_isolation(engine.uses_native_tools()),
+            Ok(super::super::Isolation::Kernel)
+        );
+        let summary = harness
+            .run_turn(&mut task, "Calcule", engine.as_mut())
+            .unwrap();
+        assert_eq!((summary.executed, summary.denied), (1, 0));
+        assert!(task.worktree.path.join("hello.txt").exists());
+        let kinds: Vec<String> = harness
+            .journal()
+            .events("acp-opencode", 0, 1000)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        for expected in [
+            "engine.opencode.init",
+            "permission.card",
+            "kernel.result",
+            "turn.finished",
+        ] {
+            assert!(
+                kinds.iter().any(|k| k == expected),
+                "{expected} : {kinds:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_acp_agent_reaches_the_window_on_trial_without_accounts() {
         let entry = entry(&SCRIPTED);

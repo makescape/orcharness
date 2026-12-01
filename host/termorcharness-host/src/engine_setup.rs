@@ -117,16 +117,25 @@ impl HarnessHost {
 mod tests {
     use super::*;
 
+    /// OpenCode, a kernel engine driven over ACP, signs its providers in from its own
+    /// terminal, in its folder of the data directory.
     #[test]
-    fn native_opencode_never_opens_the_legacy_acp_login() {
+    fn opencode_signs_in_from_its_own_terminal() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().to_path_buf());
         let engine = EngineChoice::parse("opencode").unwrap();
-        let error = host
-            .engine_login_terminal_with(engine, |_| panic!("legacy terminal opened"))
-            .unwrap_err();
-        assert!(error.contains("ne se règle pas"), "{error}");
-        assert!(!dir.path().join("acp/opencode").exists());
+        let login = host
+            .engine_login_terminal_with(engine, |script| {
+                assert!(script.is_file(), "{}", script.display());
+                Ok(None)
+            })
+            .unwrap();
+        assert!(login.error.is_none(), "{:?}", login.error);
+        assert!(
+            Path::new(&login.script).starts_with(dir.path().join("acp/opencode")),
+            "{}",
+            login.script
+        );
     }
 
     #[test]

@@ -63,16 +63,6 @@ impl Launch {
                 .settle_trust(task)
                 .map_err(|error| error.to_string())?;
         }
-        if self.engine.is_native() {
-            let settings = crate::opencode_native::settings::load(&self.data_dir)?;
-            for (name, value) in
-                crate::opencode_native::settings::secrets(&self.data_dir, &settings)?
-            {
-                harness
-                    .add_known_secrets(task, &name, std::iter::once(&value))
-                    .map_err(|e| e.to_string())?;
-            }
-        }
         // Which program runs the engine, said before it starts (DEV-ESC-82): it may be the
         // machine's in a version other than the validated one, or termorcharness's copy.
         let program = self.engine.program(&self.data_dir);
