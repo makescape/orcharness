@@ -63,6 +63,9 @@ pub struct Skill {
     captured: Option<(String, Vec<(String, String)>)>,
 }
 
+/// A skill's files with their digests, relative to its folder.
+type Listing = Vec<(String, String)>;
+
 /// A skill there but not loaded, and why, for the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillWarning {
@@ -264,11 +267,7 @@ impl Skills {
     /// The skill `name` read whole, as resolved: its `SKILL.md` and its files, refused if
     /// anything in it changed since. `by_user`: the user's `/skill:name`, which also
     /// brings a skill the model may not load. Errors are for the model.
-    fn whole(
-        &self,
-        name: &str,
-        by_user: bool,
-    ) -> Result<(&Skill, String, Vec<(String, String)>), String> {
+    fn whole(&self, name: &str, by_user: bool) -> Result<(&Skill, String, Listing), String> {
         let found = self
             .skills
             .iter()

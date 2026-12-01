@@ -419,7 +419,7 @@ pub(super) fn cache_miss(p: &Value) -> String {
     // Thousands apart, as French writes them.
     let mut grouped = String::new();
     for (index, digit) in missed.chars().enumerate() {
-        if index > 0 && (missed.len() - index) % 3 == 0 {
+        if index > 0 && (missed.len() - index).is_multiple_of(3) {
             grouped.push('\u{202f}');
         }
         grouped.push(digit);

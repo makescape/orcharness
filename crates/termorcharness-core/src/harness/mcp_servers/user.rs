@@ -132,7 +132,7 @@ pub fn native_mcp_files() -> Vec<NativeMcp> {
 
 /// The servers of an agent's own file, each in the common format or why not; an
 /// absent file has none. One that does not read is an error.
-pub fn native_servers(native: &NativeMcp) -> Result<Vec<(String, Result<Value, String>)>, String> {
+pub fn native_servers(native: &NativeMcp) -> Result<Vec<super::codex::Server>, String> {
     let file = &native.file;
     let shown = |e: &dyn std::fmt::Display| format!("{} : {e}", file.display());
     let data = match std::fs::metadata(file) {

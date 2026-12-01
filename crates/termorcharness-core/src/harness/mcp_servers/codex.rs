@@ -21,9 +21,15 @@ enum Toml {
     Table(Vec<(String, String)>),
 }
 
+/// A server as read so far: its keys with their values, or why it is left out.
+type Found = (String, Result<Vec<(Vec<String>, Toml)>, String>);
+
+/// A server in the common format, or why not.
+pub type Server = (String, Result<Value, String>);
+
 /// Each server of `text` in its order: its `mcpServers` value, or why not, in French.
-pub fn servers(text: &str) -> Vec<(String, Result<Value, String>)> {
-    let mut servers: Vec<(String, Result<Vec<(Vec<String>, Toml)>, String>)> = Vec::new();
+pub fn servers(text: &str) -> Vec<Server> {
+    let mut servers: Vec<Found> = Vec::new();
     let mut table: Vec<String> = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
@@ -87,17 +93,13 @@ pub fn servers(text: &str) -> Vec<(String, Result<Value, String>)> {
         .collect()
 }
 
-fn entry(servers: &mut Vec<(String, Result<Vec<(Vec<String>, Toml)>, String>)>, name: &str) {
+fn entry(servers: &mut Vec<Found>, name: &str) {
     if !servers.iter().any(|(n, _)| n == name) {
         servers.push((name.to_owned(), Ok(Vec::new())));
     }
 }
 
-fn fail(
-    servers: &mut Vec<(String, Result<Vec<(Vec<String>, Toml)>, String>)>,
-    name: &str,
-    reason: String,
-) {
+fn fail(servers: &mut Vec<Found>, name: &str, reason: String) {
     entry(servers, name);
     if let Some((_, keys)) = servers.iter_mut().find(|(n, _)| n == name) {
         if keys.is_ok() {

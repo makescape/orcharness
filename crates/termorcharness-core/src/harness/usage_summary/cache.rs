@@ -167,9 +167,7 @@ impl CacheWatch {
         if request.input == 0 {
             return None;
         }
-        let Some(before) = self.previous.insert(key.clone(), next) else {
-            return None;
-        };
+        let before = self.previous.insert(key.clone(), next)?;
         if before.reported {
             if let Some(now) = self.previous.get_mut(&key) {
                 now.reported = true;
