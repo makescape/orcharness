@@ -62,6 +62,8 @@ pub enum Flag {
     /// A human publishes a task's change as one commit on a new branch pushed to `origin`,
     /// with a draft pull request (`harness::publish`).
     ChangesPublish,
+    /// The native ACP agent `agy` (Antigravity): listed, started and resumed only while on.
+    EnginesAgy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -322,6 +324,18 @@ pub const FLAGS: &[FlagSpec] = &[
                   l'utilisateur, jamais forcée, puis une pull request en brouillon (gh) ou son adresse. \
                   Copie de travail, index et branches existantes intacts. Coupé : refusé.",
     },
+    // On standby since 01/12/2026: written against agy's ACP contract, never run on an account.
+    // Off, the registry keeps its entry but no window lists it and no session starts on it.
+    FlagSpec {
+        flag: Flag::EnginesAgy,
+        name: "engines.agy",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Moteurs et comptes",
+        summary: "Antigravity (agy), agent ACP natif : ses propres outils derrière les cartes du \
+                  harness, hors sandbox moteur, avec son propre login. Jamais essayé sur un compte. \
+                  Coupé : ni listé ni démarré.",
+    },
 ];
 
 /// Names of flags whose feature was deleted. Read from `flags.json` or `TERMORCHARNESS_FLAGS`,
@@ -514,6 +528,7 @@ impl Flags {
                         | Flag::SandboxWindowsGuard
                         | Flag::SandboxWindowsTrialLaunch
                         | Flag::SandboxLinuxAbsentGuard
+                        | Flag::EnginesAgy
                 ) || *on
                     || *source != Source::Default
             })
@@ -740,6 +755,23 @@ mod tests {
         assert!(flags.on(flag));
         assert_eq!(
             flags.snapshot()["sandbox.linux_absent_guard"],
+            json!({ "on": true, "source": "env" })
+        );
+    }
+
+    /// On standby: off, experimental, and absent from what a task journals unless set.
+    #[test]
+    fn the_agy_engine_is_off_and_journaled_only_when_set() {
+        let flag = Flag::parse("engines.agy").unwrap();
+        assert_eq!(flag, Flag::EnginesAgy);
+        assert_eq!(flag.spec().stage, Stage::Experimental);
+        assert!(!Flags::default().on(flag));
+        assert!(Flags::default().snapshot().get("engines.agy").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let flags = Flags::load(dir.path(), Some("engines.agy=on"), &[]).unwrap();
+        assert!(flags.on(flag));
+        assert_eq!(
+            flags.snapshot()["engines.agy"],
             json!({ "on": true, "source": "env" })
         );
     }
