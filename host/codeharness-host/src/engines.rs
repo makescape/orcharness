@@ -110,6 +110,10 @@ pub struct Connection<'a> {
     /// The program chosen for it on this machine (`programs`); `None` for an engine
     /// whose entry finds its own (a scripted agent of the tests).
     pub program: Option<Choice>,
+    /// The session is prepared ahead of its first message (`harness_prepare`): an engine
+    /// that can start what [`Engine::warm`] starts while it connects does so. Never a
+    /// prompt.
+    pub ahead: bool,
 }
 
 /// One engine of the registry: what the window shows of it, and how the host
@@ -760,7 +764,7 @@ pub fn connect(
 ) -> Result<Box<dyn Engine>, String> {
     connect_with_ask(
         choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, false, mcp,
-        program,
+        program, false,
     )
 }
 
@@ -778,6 +782,7 @@ pub(crate) fn connect_with_ask(
     ask: bool,
     mcp: bool,
     program: Option<Choice>,
+    ahead: bool,
 ) -> Result<Box<dyn Engine>, String> {
     codeharness_sandbox::require().map_err(|e| e.to_string())?;
     let capabilities = Capabilities {
@@ -803,6 +808,7 @@ pub(crate) fn connect_with_ask(
         notes,
         rules,
         program,
+        ahead,
     })
 }
 
@@ -920,9 +926,17 @@ fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     config.sandbox = at.sandbox;
     config.extra_instructions = at.notes;
     config.rules = at.rules;
-    let mut engine = ClaudeEngine::connect(config, TURN_TIMEOUT).map_err(|e| e.to_string())?;
-    engine.set_cwd(at.worktree.to_path_buf());
-    Ok(Box::new(engine))
+    let worktree = at.worktree.to_path_buf();
+    // Prepared ahead: Claude Code starts while its sign-in is checked, not after.
+    let engine = if at.ahead {
+        ClaudeEngine::connect_started(config, TURN_TIMEOUT, worktree)
+    } else {
+        ClaudeEngine::connect(config, TURN_TIMEOUT).map(|mut engine| {
+            engine.set_cwd(worktree);
+            engine
+        })
+    };
+    Ok(Box::new(engine.map_err(|e| e.to_string())?))
 }
 
 /// Search for an ACP task borrows the first available native login. Connecting

@@ -28,6 +28,64 @@ an empty `CLAUDE_CONFIG_DIR`): spawn and `initialize` 0.55 to 1.5 s, then `syste
 that warm process. How much of the 6 s of a signed-in, sandboxed first turn this removes has to be read in the journal
 of a real session on the new build (`turn.started` to `engine.claude.init`).
 
+## Where Claude Code's start went under the AppContainer (01/12/2026)
+
+The journal of the owner's first prepared Claude session (Windows 11, harness 0.2.4+55d95d7, Claude Code 2.1.332,
+account signed in, AppContainer, bridge) gave the preparation 7.16 s: 0.13 s to the task and its program, 1.47 s to
+`engine.claude.isolation` (the sign-in check, `claude auth status`), 5.56 s from `session.engine_ready` to
+`session.prepared` (`Engine::warm`: the process and its `initialize`). The same stages were then timed signed out on a
+throwaway data folder with `examples/start_timing.rs` of `codeharness-engine-claude` (debug build, bridge of
+`claude-sdk/dist`, three runs or more each):
+
+| Stage, signed out | Outside the sandbox | AppContainer, before | AppContainer, after |
+| --- | --- | --- | --- |
+| `claude auth status` | 0.20 s | 1.46 s | 1.01 s, and not run when `initialize` names the account |
+| spawn to the answer of `initialize`, bridge | 0.45 s | 4.93 to 5.00 s | 1.21 s |
+| the same with `claude -p` | 0.36 to 0.58 s | 4.68 to 4.89 s | 1.08 to 1.34 s |
+| building the commands (ACL grants, launcher) | 0 to 2 ms | 1 to 2 ms | unchanged |
+
+Neither the data folder's place (under `C:SERS` or not), nor the environment `set_home` gives, nor the network (a
+dead proxy changes nothing, a plain HTTPS request takes 0.13 s in the container), nor a child process (Claude Code
+starts none), nor `fs.watch`, nor the registry explains the difference: the same measurements outside the container
+with the container's environment stay at 0.36 to 0.60 s. Claude Code's own startup profile
+(`CLAUDE_CODE_PROFILE_STARTUP=1`, `<config dir>/startup-perf/`) names two waits, during which its process uses no CPU:
+
+- **`mdm_keychain_await`, 1.16 s, at every start of Claude Code** (`auth status` included). A thread sits in
+  `CredReadW` (the Windows Credential Manager, an RPC to LSA) for the whole of it. The reads of several processes of
+  one container wait for one another: three `claude auth status` started together end after 1.0, 1.8 and 2.6 s. Not
+  reduced: no setting of Claude Code skips that read, and letting the container reach the Credential Manager would
+  widen the sandbox. It is what is left of the 1.0 to 1.2 s of a start.
+- **`model_catalog`, 3.46 to 3.95 s, at every start of `claude -p`**: the published model catalog
+  (`downloads.claude.ai/model-catalog`), whose two wait budgets (1.5 s, then 2 s) both run out in the container, after
+  which Claude Code goes on without it. Removed: under an AppContainer `ClaudeConfig::base_command` sets
+  `CLAUDE_CODE_MODEL_CATALOG_URL=off`, which Claude Code reads as "not an address, published path off" (its debug
+  log says so). `initialize` answers the same five models with and without it. The catalog its API serves to a
+  signed-in account is another path, untouched (`CLAUDE_CODE_MODEL_CATALOG=0` and `DISABLE_TELEMETRY=1` remove the
+  wait too, and were not chosen because they turn that one off as well). Why the published path waits in the
+  container and not outside was not found. `CODEHARNESS_CLAUDE_PUBLISHED_CATALOG` set in the harness's environment
+  keeps Claude Code's default, to measure again with another version.
+
+The second start of Claude Code is removed for a prepared session: `Launch::connect` tells the engine the session is
+prepared ahead (`Connection::ahead`), and `ClaudeEngine::connect_started` starts the process first and takes the
+sign-in from the `account` of its `initialize` answer (a token source other than `none` and an address, as
+`engine::probe` already reads the account there), running `claude auth status` only when that answer names no
+account (signed out, an API key instance). Running both at once was tried first and dropped: the two credential reads
+wait for each other, so it took 1.85 s against 1.0 + 1.2 s in a row.
+
+Expected for a signed-in prepared session, **not measured** (no account may be signed in on a throwaway folder):
+0.13 s + one start of about 1.2 s instead of 0.13 + 1.47 + 5.56 s. What only a signed-in run can tell: that
+`initialize` names the account with a token source (otherwise `auth status` still runs, 1 s more, as before), and
+that the 5.56 s held the same catalog wait as signed out (the journal gives the total only; the signed-out start
+took 4.9 to 5.3 s on the same machine). To read it: prepare a Claude session with the new build and read
+`session.engine_ready` to `session.prepared` in its journal, or run, with no session open on that folder,
+`cargo run -p codeharness-engine-claude --example start_timing -- <data dir> --prepared` (no prompt is sent).
+
+A preparation refused for want of a sign-in now takes longer to say so (3.2 s against 1.5 s, signed out with the
+bridge): the process is started, `auth status` asked, then the bridge given its second to stop.
+
+A cold first turn (`harness_start` without a preparation) keeps `claude auth status` then the process, in a row; it
+gains the catalog wait only.
+
 ## The default for every engine
 
 Loading at once when a session opens is the intended behaviour for every engine, as Claude Code's own CLI loads when
@@ -43,7 +101,7 @@ Not when the model or the permission mode changes: both come with the first mess
 | Engine | Set up by the preparation | Left to the first turn |
 | --- | --- | --- |
 | Codex | task, app-server process, sign-in check, `thread/start` | `turn/start` |
-| Claude Code (bridge or `claude -p`) | task, sign-in check, the process and its `initialize` | the user message |
+| Claude Code (bridge or `claude -p`) | task, the process and its `initialize`, the sign-in check (read from that answer, else `claude auth status`) | the user message |
 | ACP agents | task, the agent's process, `initialize`, `session/new` | model and mode of the session, `session/prompt` |
 | OpenRouter and OpenAI-compatible instances (API) | task, the key read from the vault, the model catalog | the HTTPS request: there is no process and no session to start, and no request is made with the key before the message |
 | OpenCode (native driver) | **nothing: `harness_prepare` is refused** | everything, as before |
@@ -90,7 +148,9 @@ digest, Plan refused where nothing isolates). Then the task's thread runs the us
 worktree, trust (a project that declares something raises its trust card now rather than at the first message),
 skills, MCP, the engine's connection (`session.engine_ready`), then `Engine::warm` and `session.prepared`:
 
-- Claude Code: its process and `initialize` (no message is sent);
+- Claude Code: its process and `initialize` (no message is sent), started by the connection itself
+  (`ClaudeEngine::connect_started`), so `warm` finds it running. The model the composer shows is then set on the
+  running process (`set_model`, `apply_flag_settings`), as for any later message, instead of on its command line;
 - Codex: `thread/start` (its app-server already runs since the connection; no `turn/start`);
 - an ACP agent: `session/new` (its process already runs since the connection; no `session/prompt`);
 - an API engine: nothing more than the connection, which starts no process;
@@ -132,6 +192,13 @@ expiry). `a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothin
 whole path with the scripted Codex on Unix, and `warming_starts_claude_code_without_a_prompt_and_the_first_turn_uses_it`
 in `codeharness-engine-claude/tests/claude.rs` checks `warm` against the fake Claude Code; both files are Unix-only:
 **these two tests were written on Windows and have not been compiled or run**.
+
+Run on Windows 11 on 01/12/2026: the stage timings above, signed out;
+`the_published_catalog_gets_no_address_under_an_appcontainer_only` and
+`only_an_account_named_with_its_token_source_spares_the_sign_in_check` (unit tests of `codeharness-engine-claude`).
+`a_prepared_connection_starts_claude_code_while_its_sign_in_is_checked` in `tests/claude.rs` is Unix-only: **written
+on Windows, not compiled or run**; its fake Claude Code names no account in `initialize`, so it covers the
+`auth status` branch only.
 
 Not verified: Claude prepared with an account (above); an ACP agent or an API engine prepared for real (`warm` of
 the ACP engine is `open_session`, the call its first turn made; no test of it was added, its tests are Unix-only); the 15-minute expiry in a real daemon (its critical section is

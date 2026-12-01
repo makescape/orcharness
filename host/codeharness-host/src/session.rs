@@ -1245,7 +1245,11 @@ fn run(
         worker_notes,
         updates: Arc::clone(&spec.updates),
     };
-    let mut engine = match LiveEngine::start(harness, &mut task, launch, recap) {
+    // Prepared ahead of its first message: what `warm` starts below may start while the
+    // engine connects. `runtime.context` sets the engine up in its first turn.
+    let ahead = warm.is_some()
+        && !codeharness_core::harness::RuntimeOptions::from_flags(&spec.flags).context;
+    let mut engine = match LiveEngine::start(harness, &mut task, launch, recap, ahead) {
         Ok(engine) => engine,
         Err(error) => {
             let _ = harness.close_task(task);
@@ -1277,7 +1281,7 @@ fn run(
                 );
             }
         }
-        if !codeharness_core::harness::RuntimeOptions::from_flags(&spec.flags).context {
+        if ahead {
             engine.warm();
         }
         if let Err(error) =

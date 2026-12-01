@@ -10,7 +10,10 @@ keeps its login in a `CLAUDE_CONFIG_DIR`, and reads and renews it itself. codeha
 a token, and makes no inference using this account. No direct API calls with the Claude Code identity.
 The account and quotas are read from the control protocol, without inference: `initialize` (`account`) and `get_usage`
 (`rate_limits`, as in T3 Code), in `engine/account.rs` of `codeharness-engine-claude`; the journal (`engine.claude.rate_limit`,
-which carries the account) is the fallback. Hermes has two separate paths: its direct Anthropic provider and its
+which carries the account) is the fallback. A session refuses to start without a sign-in: `claude auth status` says so
+(`ClaudeEngine::connect`), except for a session prepared ahead, whose engine process is started first and whose
+`initialize` answer is the check when it names an account with its token source (`connect_started`, 01/12/2026,
+[prepared sessions](prepared-sessions.md)); `auth status` still decides when it names none. Hermes has two separate paths: its direct Anthropic provider and its
 experimental official plugin that drives the CLI. See [Claude, OAuth, and context control](claude-runtime-context.md)
 for their differences, the 09/11/2026 sources, and proposed consequences for our runtime.
 

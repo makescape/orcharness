@@ -204,21 +204,136 @@ fn err(error: impl std::fmt::Display) -> EngineError {
     EngineError(error.to_string())
 }
 
+/// Who is signed in, as `claude auth status` says; refused when nobody is.
+fn signed_in(config: &ClaudeConfig) -> Result<auth::Status, EngineError> {
+    let account = auth::status(config).map_err(err)?;
+    if !account.logged_in {
+        return Err(EngineError(if config.account.is_cli() {
+            CLI_NOT_LOGGED_IN.into()
+        } else {
+            NOT_LOGGED_IN.into()
+        }));
+    }
+    Ok(account)
+}
+
+/// The account Claude Code says it runs on when it answers `initialize`, when it names one
+/// signed in: a token source and an address. `None` leaves the question to
+/// `claude auth status`: signed out (`tokenSource: none`, checked by the contract tests),
+/// an API key, or an answer of another shape.
+fn account_signed_in(initialized: &Value) -> Option<auth::Status> {
+    let account = initialized.get("account")?;
+    let text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let source = text(&account["tokenSource"]).filter(|source| source != "none")?;
+    let email = text(&account["email"])?;
+    let organization = &account["organization"];
+    Some(auth::Status {
+        logged_in: true,
+        auth_method: Some(source),
+        email: Some(email),
+        subscription: text(&account["subscriptionType"]),
+        organization: text(organization)
+            .or_else(|| text(&organization["name"]))
+            .or_else(|| text(&organization["uuid"])),
+        config_dir: None,
+    })
+}
+
+/// Claude Code's process in `cwd` and its answer to `initialize`: no message is sent. A
+/// failure of `initialize` comes with how the process ended.
+fn launch(
+    config: &ClaudeConfig,
+    cwd: &Path,
+    web_search: Option<&codeharness_core::engine::WebSearchSandbox>,
+    turn_timeout: Duration,
+) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
+    let command = if let Some(search) = web_search {
+        config.web_search_command(cwd, &search.worktree)
+    } else {
+        config.agent_command(cwd, turn_timeout)
+    }
+    .map_err(|error| (err(error), None))?;
+    let mut process = ClaudeProcess::spawn(command).map_err(|error| (err(error), None))?;
+    let mut request = json!({ "subtype": "initialize" });
+    if config.mode == Mode::Codeharness && web_search.is_none() {
+        request["sdkMcpServers"] = json!([MCP_SERVER]);
+    }
+    let initialized = process.control(
+        request,
+        config.request_timeout,
+        &mut answer_outside_turn(config.capabilities),
+    );
+    let initialized = match initialized {
+        Ok(initialized) => initialized,
+        Err(error) => {
+            let error = error.to_string();
+            let exit = process
+                .exit()
+                .unwrap_or_else(|| EngineExit::stopped(&error, false));
+            return Err((EngineError(error), Some(exit)));
+        }
+    };
+    if config.sdk_bridge.is_some()
+        && (initialized["bridgeVersion"].as_u64() != Some(crate::sdk::PROTOCOL_VERSION)
+            || initialized["sdkVersion"] != crate::sdk::version().map_err(|e| (err(e), None))?)
+    {
+        return Err((
+            EngineError("protocole ou version du SDK Claude incompatible".into()),
+            None,
+        ));
+    }
+    Ok((process, initialized))
+}
+
 impl ClaudeEngine {
     /// Refuses to go on without a Claude sign-in. Call `set_cwd` with the
     /// task worktree before the first turn.
     /// Without codeharness's sandbox nothing is spawned, not even `claude auth status`.
     pub fn connect(config: ClaudeConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
         codeharness_sandbox::require().map_err(err)?;
-        let account = auth::status(&config).map_err(err)?;
-        if !account.logged_in {
-            return Err(EngineError(if config.account.is_cli() {
-                CLI_NOT_LOGGED_IN.into()
-            } else {
-                NOT_LOGGED_IN.into()
-            }));
-        }
-        Ok(Self {
+        let account = signed_in(&config)?;
+        Ok(Self::new(config, turn_timeout, account))
+    }
+
+    /// [`Self::connect`] for a session prepared ahead of its first message, in `cwd`, with
+    /// what [`Engine::warm`] starts: Claude Code's process and its `initialize`, whose
+    /// answer names the account signed in (`account`, as `engine::probe` reads it). When it
+    /// does, that is the sign-in check, and `claude auth status` is not run: one start of
+    /// Claude Code instead of two, which an AppContainer makes wait one after the other
+    /// (`docs/agents/prepared-sessions.md`). When it names none (signed out, an API key, a
+    /// version that says otherwise), `claude auth status` decides as in `connect`: refused,
+    /// the process started is stopped. A process that did not start leaves everything to
+    /// `connect`, then to `warm` and the first turn, which say why. No message is sent, so
+    /// no model is asked.
+    pub fn connect_started(
+        config: ClaudeConfig,
+        turn_timeout: Duration,
+        cwd: PathBuf,
+    ) -> Result<Self, EngineError> {
+        codeharness_sandbox::require().map_err(err)?;
+        // What `warm` leaves to the first turn is left to it here too.
+        let started = match config.persist_session {
+            true => None,
+            false => launch(&config, &cwd, None, turn_timeout).ok(),
+        };
+        let Some((process, initialized)) = started else {
+            let mut engine = Self::connect(config, turn_timeout)?;
+            engine.set_cwd(cwd);
+            return Ok(engine);
+        };
+        // Refused: `process` is dropped, which stops it.
+        let account = match account_signed_in(&initialized) {
+            Some(account) => account,
+            None => signed_in(&config)?,
+        };
+        let mut engine = Self::new(config, turn_timeout, account);
+        engine.cwd = Some(cwd);
+        engine.process = Some(process);
+        Ok(engine)
+    }
+
+    fn new(config: ClaudeConfig, turn_timeout: Duration, account: auth::Status) -> Self {
+        Self {
             config,
             process: None,
             cwd: None,
@@ -259,7 +374,7 @@ impl ClaudeEngine {
             applied_permission_mode: Some(ClaudePermissionMode::Default),
             stop_probe: Default::default(),
             account,
-        })
+        }
     }
 
     pub fn connect_web_search(
@@ -318,43 +433,22 @@ impl ClaudeEngine {
                 .cwd
                 .clone()
                 .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
-            let command = if let Some(search) = &self.web_search {
-                self.config.web_search_command(&cwd, &search.worktree)
-            } else {
-                self.config.agent_command(&cwd, self.turn_timeout)
-            }
-            .map_err(err)?;
-            let mut process = ClaudeProcess::spawn(command).map_err(err)?;
-            let mut request = json!({ "subtype": "initialize" });
-            if self.config.mode == Mode::Codeharness && self.web_search.is_none() {
-                request["sdkMcpServers"] = json!([MCP_SERVER]);
-            }
-            let initialized = process.control(
-                request,
-                self.config.request_timeout,
-                &mut answer_outside_turn(self.config.capabilities),
+            let started = launch(
+                &self.config,
+                &cwd,
+                self.web_search.as_ref(),
+                self.turn_timeout,
             );
-            if let Err(error) = initialized {
-                // Said like any end of the process: the host starts another one.
-                let error = error.to_string();
-                self.exit = Some(
-                    process
-                        .exit()
-                        .unwrap_or_else(|| EngineExit::stopped(&error, false)),
-                );
-                return Err(EngineError(error));
-            }
-            if self.config.sdk_bridge.is_some() {
-                let initialized = initialized.map_err(err)?;
-                if initialized["bridgeVersion"].as_u64() != Some(crate::sdk::PROTOCOL_VERSION)
-                    || initialized["sdkVersion"] != crate::sdk::version().map_err(err)?
-                {
-                    return Err(EngineError(
-                        "protocole ou version du SDK Claude incompatible".into(),
-                    ));
+            match started {
+                Ok((process, _)) => self.process = Some(process),
+                Err((error, exit)) => {
+                    // Said like any end of the process: the host starts another one.
+                    if exit.is_some() {
+                        self.exit = exit;
+                    }
+                    return Err(error);
                 }
             }
-            self.process = Some(process);
         }
         Ok(self.process.as_mut().expect("process just set"))
     }
