@@ -886,6 +886,56 @@ fn an_engine_with_a_loopback_server_reaches_only_its_own_namespace() {
     );
 }
 
+/// The forwarded ports share nothing with the proxy: with every connection the proxy
+/// lets wait taken (and more in its backlog), the forwarded model server still answers
+/// at once, through the namespace's real listener.
+#[test]
+fn a_full_proxy_never_delays_a_forwarded_port() {
+    use std::io::Write;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        termorcharness_sandbox::testing::skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let forwarded = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = forwarded.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in forwarded.incoming().flatten() {
+            let _ = stream.write_all(b"pong");
+        }
+    });
+    let python = python().unwrap();
+    let mut engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    engine.services = Services::EngineLoopback;
+    engine.loopback_ports = vec![port];
+    // 64 connections that never finish their CONNECT fill the proxy; 16 more wait in
+    // its backlog; one more is then not even read.
+    let code = format!(
+        "import os, socket, time\n\
+         proxy = ('127.0.0.1', int(os.environ['HTTPS_PROXY'].rsplit(':', 1)[1]))\n\
+         held = [socket.create_connection(proxy, 5) for _ in range(80)]\n\
+         time.sleep(0.3)\n\
+         late = socket.create_connection(proxy, 5)\n\
+         late.sendall(b'GET / HTTP/1.1\\r\\n\\r\\n')\n\
+         late.settimeout(0.3)\n\
+         try:\n    full = late.recv(1) == b''\nexcept socket.timeout:\n    full = True\n\
+         started = time.monotonic()\n\
+         stream = socket.create_connection(('127.0.0.1', {port}), 5)\n\
+         stream.settimeout(5)\n\
+         got = b''\n\
+         while len(got) < 4:\n    chunk = stream.recv(4)\n    if not chunk:\n        break\n    got += chunk\n\
+         print(full, got.decode() or 'closed', time.monotonic() - started < 1)"
+    );
+    let answer = run_python(&code, &engine, &account);
+    assert_eq!(answer, "True pong True");
+}
+
 /// A ^C sent to the caller's process group reaches the program, which may carry on:
 /// its egress helper, out of that group, still serves it afterwards.
 #[test]

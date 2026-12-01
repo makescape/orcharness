@@ -10,9 +10,10 @@
 //! - the program, confined by Landlock and seccomp just before its exec.
 //!
 //! An engine with a server of its own (`EngineLoopback`) also gets a network
-//! namespace, and two processes more (`egress`): the egress helper, forked by the
-//! launcher before the namespaces, and the forwarder, forked by the init before
-//! the program, which reaches the outside through the helper alone.
+//! namespace, and two processes more per lane (`egress::Lane`): the egress
+//! helper, forked by the launcher before the namespaces, and the forwarder, forked
+//! by the init before the program, which reaches the outside through its helper
+//! alone.
 //!
 //! The launcher runs at the top of `main`, before any thread: it may fork,
 //! allocate and enter a user namespace (refused to a threaded process), which a
@@ -144,13 +145,20 @@ fn run(plan: &Plan) -> Result<i32, String> {
     let filter = filter::program(plan.services)?;
     let loopback = plan.services == Services::EngineLoopback;
     // In the user's network namespace, before the launcher leaves it.
-    let (egress, helper) = match loopback {
-        true => {
-            let (egress, helper) = egress::start_helper(plan)?;
-            (Some(egress), Some(Helper(helper)))
+    // One helper per lane (`egress::Lane`), the forwarded ports' only when there are.
+    let mut helpers = Vec::new();
+    let mut egress = None;
+    if loopback {
+        let (hosts, pid) = egress::start_helper(plan, egress::Lane::Hosts)?;
+        helpers.push(Helper(pid));
+        let mut forwarded = None;
+        if !plan.loopback_ports.is_empty() {
+            let (end, pid) = egress::start_helper(plan, egress::Lane::Loopback)?;
+            helpers.push(Helper(pid));
+            forwarded = Some(end);
         }
-        false => (None, None),
-    };
+        egress = Some((hosts, forwarded));
+    }
     // Experimental `sandbox.linux_absent_guard`: no registry, nothing made (the flag off).
     // Made before the namespaces, on the real file system; removed when dropped, on any
     // return below, and by `supervise` before the launcher ends like its program.
@@ -196,13 +204,16 @@ fn run(plan: &Plan) -> Result<i32, String> {
         }
         pid => {
             let mut gone = vec![alive_r.as_raw_fd(), status_w.as_raw_fd()];
-            gone.extend(egress.as_ref().map(AsRawFd::as_raw_fd));
+            if let Some((hosts, forwarded)) = &egress {
+                gone.push(hosts.as_raw_fd());
+                gone.extend(forwarded.as_ref().map(AsRawFd::as_raw_fd));
+            }
             drop((alive_r, status_w, egress));
             let open: Vec<RawFd> = open.into_iter().filter(|fd| !gone.contains(fd)).collect();
             let mut keep = vec![status_r.as_raw_fd(), alive_w.as_raw_fd()];
             keep.extend(placeholders.iter().flat_map(Placeholders::fds));
             quiet(&open, &keep);
-            Ok(supervise(pid, helper, status_r, alive_w, placeholders))
+            Ok(supervise(pid, helpers, status_r, alive_w, placeholders))
         }
     }
 }
@@ -213,7 +224,7 @@ fn init(
     filter: &BpfProgram,
     alive: PipeReader,
     status: PipeWriter,
-    egress: Option<OwnedFd>,
+    egress: Option<(OwnedFd, Option<OwnedFd>)>,
 ) -> ! {
     // SAFETY: plain syscalls.
     unsafe {
@@ -231,8 +242,8 @@ fn init(
         eprintln!("termorcharness-sandbox-launch : {reason}");
         std::process::exit(SETUP_FAILED);
     }
-    let proxy = egress.map(|helper| {
-        egress::start_forwarder(helper, &plan.loopback_ports).unwrap_or_else(|reason| {
+    let proxy = egress.map(|(hosts, forwarded)| {
+        egress::start_forwarders(hosts, forwarded, &plan.loopback_ports).unwrap_or_else(|reason| {
             eprintln!("termorcharness-sandbox-launch : {reason}");
             std::process::exit(SETUP_FAILED)
         })
@@ -348,7 +359,7 @@ impl Drop for Helper {
 /// egress `helper` if it ends first, then ends the way the program ended.
 fn supervise(
     init: libc::pid_t,
-    mut helper: Option<Helper>,
+    mut helpers: Vec<Helper>,
     mut status: PipeReader,
     _alive: PipeWriter,
     placeholders: Option<Placeholders>,
@@ -361,17 +372,15 @@ fn supervise(
         if pid == init {
             break raw;
         }
-        if pid > 0 && helper.as_ref().is_some_and(|helper| helper.0 == pid) {
-            if let Some(helper) = helper.take() {
-                helper.reaped();
-            }
+        if let Some(ended) = helpers.iter().position(|helper| helper.0 == pid) {
+            helpers.swap_remove(ended).reaped();
             continue;
         }
         if pid < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
             return SETUP_FAILED;
         }
     };
-    drop(helper);
+    drop(helpers);
     let mut bytes = [0u8; 4];
     let raw = match status.read_exact(&mut bytes) {
         Ok(()) => libc::c_int::from_ne_bytes(bytes),

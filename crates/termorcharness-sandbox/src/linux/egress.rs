@@ -1,7 +1,8 @@
 //! The way out of an engine's network namespace (`Services::EngineLoopback`). Its
 //! loopback is its own: the engine binds an ephemeral port there and talks to its
-//! own server, and reaches nothing else by itself. Two processes of the launcher
-//! give it the rest:
+//! own server, and reaches nothing else by itself. Processes of the launcher give it
+//! the rest, in two [`Lane`]s that share nothing (the CONNECT proxy's, the forwarded
+//! ports'), each with the two processes below:
 //!
 //! - the egress helper, forked before the namespaces, in the user's network: it
 //!   answers `host` (connect to it on port 443) and `loopback port` (connect to a
@@ -44,9 +45,9 @@ const HEADER_LIMIT: usize = 8 * 1024;
 /// Bytes held per direction before reading stops.
 const BUFFER: usize = 64 * 1024;
 
-/// Workers of the helper resolving and connecting to hosts at once.
+/// Workers of the hosts' helper resolving and connecting at once.
 const WORKERS: usize = 8;
-/// Workers of the helper connecting to forwarded ports: never behind a host's request.
+/// Workers of the forwarded ports' helper.
 const LOOPBACK_WORKERS: usize = 2;
 /// Requests the helper holds at once; past it, it reads no more until the forwarder
 /// takes its answers.
@@ -70,10 +71,37 @@ const FORBIDDEN: &str = "403 Forbidden";
 const NOT_ALLOWED: &str = "405 Method Not Allowed";
 const BAD_GATEWAY: &str = "502 Bad Gateway";
 
-/// Forks the egress helper, which serves until the launcher dies or the forwarder
-/// closes its end; returns that end (close-on-exec) and its pid, for the launcher
-/// to reap. Before the namespaces.
-pub(crate) fn start_helper(plan: &Plan) -> Result<(OwnedFd, libc::pid_t), String> {
+/// The two ways out of the namespace, which share nothing: neither process, socket
+/// pair, queue, worker nor limit. CONNECT traffic, however much of it, never delays a
+/// forwarded port (the user's model server).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Lane {
+    /// The CONNECT proxy, to port 443 of other hosts.
+    Hosts,
+    /// The forwarded ports of 127.0.0.1.
+    Loopback,
+}
+
+impl Lane {
+    /// What this lane's helper answers, with how many workers.
+    fn helper(self, ports: Vec<u16>) -> (Arc<Answer>, usize) {
+        match self {
+            Lane::Hosts => (Arc::new(|job: &Job| answer(job, &[])), WORKERS),
+            Lane::Loopback => (
+                Arc::new(move |job: &Job| match job.kind {
+                    ASK_LOOPBACK => answer(job, &ports),
+                    _ => Err((REFUSED, "demande inconnue".into())),
+                }),
+                LOOPBACK_WORKERS,
+            ),
+        }
+    }
+}
+
+/// Forks the egress helper of `lane`, which serves until the launcher dies or the
+/// forwarder closes its end; returns that end (close-on-exec) and its pid, for the
+/// launcher to reap. Before the namespaces.
+pub(crate) fn start_helper(plan: &Plan, lane: Lane) -> Result<(OwnedFd, libc::pid_t), String> {
     let (ours, theirs) = socket_pair()?;
     // SAFETY: plain syscall.
     let launcher = unsafe { libc::getpid() };
@@ -103,8 +131,8 @@ pub(crate) fn start_helper(plan: &Plan) -> Result<(OwnedFd, libc::pid_t), String
                 eprintln!("termorcharness-sandbox-launch : sortie réseau : {reason}");
                 std::process::exit(SETUP_FAILED);
             }
-            let ports = plan.loopback_ports.clone();
-            serve(&theirs, Arc::new(move |job: &Job| answer(job, &ports)));
+            let (answer, workers) = lane.helper(plan.loopback_ports.clone());
+            serve(&theirs, answer, workers);
             std::process::exit(0)
         }
         helper => Ok((ours, helper)),
@@ -198,10 +226,9 @@ fn workers(
 /// [`HELPER_HELD`] requests held, it reads no more until the forwarder takes answers,
 /// which it always does. Threads are allowed here: the helper is outside the PID
 /// namespace.
-fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
+fn serve(socket: &OwnedFd, answer: Arc<Answer>, count: usize) {
     let (done_tx, done) = mpsc::channel();
-    let (hosts, hosts_rx) = mpsc::channel::<Job>();
-    let (loopback, loopback_rx) = mpsc::channel::<Job>();
+    let (jobs, jobs_rx) = mpsc::channel::<Job>();
     // A byte per answer made, so that `poll` wakes for it.
     let Ok((wake_r, wake_w)) = std::io::pipe() else {
         return;
@@ -210,9 +237,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
         return;
     }
     let wake_w = Arc::new(wake_w);
-    if !workers(WORKERS, hosts_rx, &done_tx, &wake_w, &answer)
-        || !workers(LOOPBACK_WORKERS, loopback_rx, &done_tx, &wake_w, &answer)
-    {
+    if !workers(count, jobs_rx, &done_tx, &wake_w, &answer) {
         return;
     }
     drop(done_tx);
@@ -318,11 +343,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>) {
                 deadline: instant(u64::from_le_bytes(*deadline)),
                 cancelled,
             };
-            let queue = match kind {
-                ASK_LOOPBACK => &loopback,
-                _ => &hosts,
-            };
-            if queue.send(job).is_err() {
+            if jobs.send(job).is_err() {
                 return;
             }
         }
@@ -701,19 +722,36 @@ fn status_answer(status: &str, reason: &str) -> Vec<u8> {
 }
 
 /// Binds, in the namespace, the proxy on an ephemeral port of 127.0.0.1 and each
-/// forwarded port, then forks the forwarder, which owns them with `helper`; returns
-/// the proxy's port. Called by the init, before the program.
-pub(crate) fn start_forwarder(helper: OwnedFd, ports: &[u16]) -> Result<u16, String> {
+/// forwarded port, then forks one forwarder per [`Lane`]: the proxy's with `hosts`, the
+/// forwarded ports' with `loopback` (their helper's ends); returns the proxy's port.
+/// Called by the init, before the program.
+pub(crate) fn start_forwarders(
+    hosts: OwnedFd,
+    loopback: Option<OwnedFd>,
+    ports: &[u16],
+) -> Result<u16, String> {
     let bind = |port: u16| {
         TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .map_err(|e| format!("port local {port} du sandbox : {e}"))
     };
     let proxy = bind(0)?;
     let proxy_port = proxy.local_addr().map_err(|e| e.to_string())?.port();
-    let mut listeners = vec![(proxy, None)];
+    let mut forwarded = Vec::new();
     for port in ports {
-        listeners.push((bind(*port)?, Some(*port)));
+        forwarded.push((bind(*port)?, Some(*port)));
     }
+    start_forwarder(hosts, vec![(proxy, None)])?;
+    if let Some(loopback) = loopback {
+        start_forwarder(loopback, forwarded)?;
+    }
+    Ok(proxy_port)
+}
+
+/// Forks a forwarder owning `listeners` and `helper`, its helper's end.
+fn start_forwarder(
+    helper: OwnedFd,
+    listeners: Vec<(TcpListener, Option<u16>)>,
+) -> Result<(), String> {
     // SAFETY: the init has a single thread.
     match unsafe { libc::fork() } {
         -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
@@ -733,7 +771,7 @@ pub(crate) fn start_forwarder(helper: OwnedFd, ports: &[u16]) -> Result<u16, Str
             }
             Forwarder::new(listeners, helper, LIMITS).run()
         }
-        _ => Ok(proxy_port),
+        _ => Ok(()),
     }
 }
 
@@ -1253,6 +1291,11 @@ fn write_out(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<()
 mod tests {
     use super::*;
 
+    /// [`serve`] with the hosts' helper's workers.
+    fn serve_hosts(socket: &OwnedFd, answer: Arc<Answer>) {
+        serve(socket, answer, WORKERS)
+    }
+
     #[test]
     fn only_connect_to_port_443_passes_the_proxy() {
         let target = |request: &str| connect_target(request.as_bytes());
@@ -1431,7 +1474,7 @@ mod tests {
     fn stuck_helper(local: SocketAddr) -> OwnedFd {
         let (ours, theirs) = socket_pair().unwrap();
         std::thread::spawn(move || {
-            serve(
+            serve_hosts(
                 &theirs,
                 Arc::new(move |job: &Job| {
                     if job.kind == ASK_HOST && job.text != "fast.example" {
@@ -1447,19 +1490,74 @@ mod tests {
         ours
     }
 
-    /// Every host worker stuck on an unreachable host: a forwarded port, which has
-    /// workers of its own, is still connected at once.
+    /// The lanes share nothing: with the CONNECT lane full everywhere (256 requests
+    /// held by its helper, every worker stuck, 64 connections waiting in its forwarder,
+    /// more in its backlog), a forwarded port still answers at once, through its own
+    /// forwarder's listener and its own helper.
     #[test]
-    fn a_forwarded_port_never_waits_behind_unreachable_hosts() {
-        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let helper = stuck_helper(local.local_addr().unwrap());
-        for id in 0..WORKERS as u64 + 2 {
-            ask(&helper, ASK_HOST, id, "unreachable.example");
+    fn a_full_connect_lane_never_delays_a_forwarded_port() {
+        // The CONNECT lane: a helper whose hosts never answer, filled to its limit.
+        let (hosts_end, theirs) = socket_pair().unwrap();
+        std::thread::spawn(move || {
+            serve_hosts(
+                &theirs,
+                Arc::new(|job: &Job| {
+                    while !job.over() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err((FAILED, "injoignable".into()))
+                }),
+            )
+        });
+        for id in 0..HELPER_HELD as u64 {
+            ask(&hosts_end, ASK_HOST, 1_000_000 + id, "unreachable.example");
         }
-        ask(&helper, ASK_LOOPBACK, 100, "1234");
-        let (answer, fd) = wait_message(&helper, Duration::from_millis(500)).expect("waited");
-        assert_eq!(answered(&answer), Some((CONNECTED, 100)));
-        assert!(fd.is_some());
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let proxy_at = proxy.local_addr().unwrap();
+        let hosts = Forwarder::new(vec![(proxy, None)], hosts_end, LIMITS);
+        std::thread::spawn(move || hosts.run());
+        let waiting: Vec<TcpStream> = (0..LIMITS.pending + 16)
+            .map(|i| proxied(proxy_at, &format!("n{i}.example")))
+            .collect();
+        // The forwarded ports' lane, as the launcher wires it.
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in server.incoming().flatten() {
+                let _ = stream.write_all(b"pong");
+            }
+        });
+        let (loopback_end, theirs) = socket_pair().unwrap();
+        std::thread::spawn(move || {
+            let (answer, workers) = Lane::Loopback.helper(vec![target]);
+            serve(&theirs, answer, workers)
+        });
+        let forwarded = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let forwarded_at = forwarded.local_addr().unwrap();
+        let loopback = Forwarder::new(vec![(forwarded, Some(target))], loopback_end, LIMITS);
+        std::thread::spawn(move || loopback.run());
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        let mut client = TcpStream::connect(forwarded_at).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut pong = [0u8; 4];
+        client
+            .read_exact(&mut pong)
+            .expect("the forwarded port waited");
+        assert_eq!(&pong, b"pong");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        // The CONNECT lane is indeed full: one more is not even read.
+        let mut late = proxied(proxy_at, "late.example");
+        late.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        assert!(late.read(&mut [0u8; 1]).is_err());
+        drop(waiting);
     }
 
     /// A cancelled request frees its worker: the next host is answered at once.
@@ -1556,7 +1654,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            serve(
+            serve_hosts(
                 &theirs,
                 Arc::new(move |job: &Job| {
                     if job.text == "slow.example" {
@@ -1758,6 +1856,8 @@ mod tests {
         // SAFETY: the child only fills its descriptor table and runs the forwarder.
         let child = unsafe { libc::fork() };
         if child == 0 {
+            // Nothing of the other tests' sockets kept (their resets would wait for it).
+            quiet(&open_fds(), &[proxy.as_raw_fd(), ours.as_raw_fd()]);
             // Every free descriptor taken but three.
             let mut taken = Vec::new();
             // SAFETY: plain syscalls.
@@ -1893,7 +1993,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         if child == 0 {
             narrow(theirs.as_raw_fd(), 24);
-            serve(
+            serve_hosts(
                 &theirs,
                 Arc::new(move |_: &Job| {
                     TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()))
@@ -1949,6 +2049,7 @@ mod tests {
         // SAFETY: the child only fills its table and reads one message.
         let child = unsafe { libc::fork() };
         if child == 0 {
+            quiet(&open_fds(), &[ours.as_raw_fd()]);
             // SAFETY: plain syscalls.
             while unsafe { libc::dup(0) } >= 0 {}
             let mut buffer = [0u8; 64];
@@ -2023,7 +2124,7 @@ mod tests {
         let asked = Arc::new(AtomicBool::new(false));
         let seen = asked.clone();
         std::thread::spawn(move || {
-            serve(
+            serve_hosts(
                 &theirs,
                 Arc::new(move |_: &Job| {
                     seen.store(true, Ordering::Relaxed);
@@ -2058,7 +2159,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            serve(
+            serve_hosts(
                 &theirs,
                 Arc::new(move |job: &Job| {
                     // Its connect finishes once the cancel came.
