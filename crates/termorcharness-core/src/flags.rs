@@ -242,9 +242,10 @@ pub const FLAGS: &[FlagSpec] = &[
         block: "Autres processus enfants · termorcharness-sandbox",
         summary: "En mode termorcharness, les moteurs (codex app-server, Claude Code, pilote ACP noyau) tournent sous \
                   le sandbox de la plateforme (Seatbelt, AppContainer, Landlock) : HTTPS sortant, DNS, \
-                  trousseau sur macOS, leur dossier de compte et les worktrees en lecture ; le reste du \
-                  disque utilisateur est illisible. Actif par défaut ; sans effet sur une machine SSH \
-                  (termorcharness-server) ni dans un conteneur de banc, qui n'ont pas de sandbox. Hors sandbox : \
+                  trousseau sur macOS, leur dossier de compte en écriture et les worktrees en lecture ; le \
+                  reste du disque utilisateur est illisible (tout port sortant sous AppContainer). Actif \
+                  par défaut ; sans effet sous le backend host (machine SSH sans sandbox) ni dans un \
+                  conteneur de banc. Hors sandbox : \
                   OpenCode natif et agy, avec les droits de l'utilisateur.",
     },
     // Written on 29/11/2026 from macOS, without a Windows machine: compiled for the Windows

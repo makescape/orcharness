@@ -48,7 +48,7 @@ until the next launch. Windows applies none of it (`windows.md`). Not covered on
 `SECURITY.md`. Tests: `a_cell_cannot_plant_code_for_git_in_the_worktree` (`tests/seatbelt.rs`, real Seatbelt), and in
 `tests/linux.rs` (container, Linux 7.2) `the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work`,
 `a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch` and
-`the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`. **The engine remains confined in every mode**: it only acts through the
+`the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`. **Codex and Claude Code remain confined in every mode**: it only acts through the
 kernel, so a sandbox is still required to start it. T3 Code and Synara do not isolate anything and pass the mode to the
 engine. Console side: `apps/desktop/src/permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
 (DEV-ESC-89, decision of 08/11/2026, replacing Full access, chosen on 05/11/2026: the kernel stays sandboxed, and a
@@ -94,7 +94,8 @@ backend there), Windows and Linux.
 
 Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in termorcharness mode,
 codex app-server, Claude Code and the kernel ACP driver (CLI and bench) run under their own profile (`Services::Engine` in
-`termorcharness-sandbox`: their account folder writable, worktrees and task folder readable, outgoing HTTPS and DNS, keychain
+`termorcharness-sandbox`: their account folder writable, worktrees and task folder readable, outgoing HTTPS and DNS (any outgoing port under
+AppContainer), keychain
 on macOS; the rest of the user's disk unreadable). **Not covered** (checked 01/12/2026): OpenCode in the app, whose native
 driver (`opencode_native/server.rs`) starts `opencode serve` without any wrapper, with the user's HOME and OpenCode login,
 and native ACP agents (`agy`), which `native()` in `termorcharness-engine-acp/src/native/mod.rs` takes out of the engine

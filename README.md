@@ -86,7 +86,7 @@ Codescape pins the repository, version, and revision in [`harness.lock`](https:/
 
 ## Security
 
-[Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. In short, under a confining backend: the kernel is confined in Plan, Ask and Auto, and runs outside the sandbox in Full access; engines run under their own sandbox profile unless `engine.sandbox` is turned off. On an SSH machine without a sandbox backend, `termorcharness-server` falls back to `host`, where the kernel in every mode, the other children, the engine and stdio MCP servers run with the account's rights. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
+[Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. In short, under a confining backend: the kernel is confined in Plan, Ask and Auto, and runs outside the sandbox in Full access; Codex and Claude Code run under their own sandbox profile unless `engine.sandbox` is turned off; native agents (OpenCode in the app, `agy`) do not. On an SSH machine without a sandbox backend, `termorcharness-server` falls back to `host`, where the kernel in every mode, the other children, the engine and stdio MCP servers run with the account's rights. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
 
 ## Repository layout
 
