@@ -158,6 +158,12 @@ pub struct TurnControl {
     admitted: Arc<std::sync::Mutex<Admitted>>,
 }
 
+/// The images that may wait together for a running turn ([`TurnControl::steer`]): as many
+/// as one message may carry at their largest (10 of 2 MiB), so that messages sent while a
+/// tool holds the engine never pile up without bound.
+pub const STEERED_IMAGE_BYTES: usize =
+    crate::image::MAX_IMAGES_PER_TURN * crate::image::MAX_IMAGE_BYTES;
+
 /// The turn a host admitted and runs now ([`TurnControl::admit`]), and a stop raised for it.
 #[derive(Default)]
 struct Admitted {
@@ -224,15 +230,22 @@ impl TurnControl {
     }
 
     /// A message the user sent while the admitted turn runs, for its engine to inject into
-    /// that turn (steering). Given back when no turn is admitted or its engine does not take
-    /// messages (it never asked, or its turn is not accepted yet): the host then refuses it
-    /// as before. A message taken is journaled by the engine (`engine.steered`).
+    /// that turn (steering). Given back when no turn is admitted, its engine does not take
+    /// messages (it never asked, or its turn is not accepted yet), or the images waiting would
+    /// pass [`STEERED_IMAGE_BYTES`]: the host then refuses it as before. A message taken is journaled by the engine (`engine.steered`).
     pub fn steer(
         &self,
         message: crate::engine::UserMessage,
     ) -> Result<(), crate::engine::UserMessage> {
         let mut admitted = self.admitted();
         if !(admitted.open && admitted.taking && !admitted.closed) {
+            return Err(message);
+        }
+        let bytes = |message: &crate::engine::UserMessage| -> usize {
+            message.images.iter().map(|image| image.bytes).sum()
+        };
+        let waiting: usize = admitted.messages.iter().map(bytes).sum();
+        if waiting + bytes(&message) > STEERED_IMAGE_BYTES {
             return Err(message);
         }
         admitted.messages.push_back(message);
@@ -1132,6 +1145,46 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The messages waiting for a turn hold at most [`STEERED_IMAGE_BYTES`] of images
+    /// together: past it a message is refused, and the host says the task is at work.
+    #[test]
+    fn the_images_waiting_for_a_turn_are_capped_together() {
+        // A PNG of about 1.9 MiB: structure only, its IDAT padded.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], body: &[u8]| {
+            png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            png.extend_from_slice(kind);
+            png.extend_from_slice(body);
+            png.extend_from_slice(&[0; 4]);
+        };
+        let mut header = 64u32.to_be_bytes().to_vec();
+        header.extend_from_slice(&48u32.to_be_bytes());
+        header.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(b"IHDR", &header);
+        chunk(b"IDAT", &vec![0; 1900 * 1024]);
+        chunk(b"IEND", &[]);
+        let image = crate::image::ToolImage::check(png, "capture.png").unwrap();
+        let control = TurnControl::default();
+        let _admitted = control.admit();
+        assert_eq!(control.stop_probe().take_message(), None);
+        let message = || crate::engine::UserMessage {
+            text: "regarde".into(),
+            images: vec![image.clone()],
+        };
+        let fits = STEERED_IMAGE_BYTES / image.bytes;
+        for _ in 0..fits {
+            assert!(control.steer(message()).is_ok());
+        }
+        assert!(control.steer(message()).is_err());
+        // Text alone still goes in.
+        assert!(control
+            .steer(crate::engine::UserMessage {
+                text: "et sans image".into(),
+                images: Vec::new(),
+            })
+            .is_ok());
+    }
 
     /// A message sent during a turn reaches its engine only once that engine asked for them
     /// in this admitted turn; one given back, or left at the turn's end, is the host's.
