@@ -97,8 +97,9 @@ impl Skills {
     /// The skills of a task: `trusted`, what [`crate::harness::Harness::trusted_declarations`]
     /// allows of the task's folder `root`, then those of the user's folder `user`. Each one
     /// is read again beneath its root and must have the digest it was found with. On a
-    /// name used twice, the project's skill of the deepest folder wins.
-    pub fn resolve(root: &Path, trusted: &[Declaration], user: Option<&Path>) -> Self {
+    /// name used twice, the project's skill of the deepest folder wins, then the user's
+    /// folder that comes first.
+    pub fn resolve(root: &Path, trusted: &[Declaration], users: &[&Path]) -> Self {
         let mut warnings = Vec::new();
         let mut candidates: Vec<Candidate> = trusted
             .iter()
@@ -115,7 +116,7 @@ impl Skills {
             })
             .collect();
         candidates.sort_by_key(|c| (Reverse(depth(&c.folder)), c.folder.clone()));
-        if let Some(user) = user {
+        for user in users {
             candidates.extend(user_candidates(user, &mut warnings));
         }
         let mut skills: Vec<Skill> = Vec::new();
@@ -491,7 +492,7 @@ mod tests {
             &skill_md("review", "User review."),
         );
         let trusted = Declarations::read_down(&root, "app").items;
-        let skills = Skills::resolve(&root, &trusted, Some(&user));
+        let skills = Skills::resolve(&root, &trusted, &[&user]);
         let user_root = termorcharness_platform::canonicalize(&user).unwrap();
         let notes = user_root.join("notes").display().to_string();
         assert_eq!(
@@ -556,7 +557,7 @@ mod tests {
         );
         write(root, ".claude/skills/review/scripts/run.py", "print('ok')");
         let trusted = Declarations::read(root).items;
-        let skills = Skills::resolve(root, &trusted, None);
+        let skills = Skills::resolve(root, &trusted, &[]);
         let (value, summary) = skills.open("review").unwrap();
         assert!(value["content"].as_str().unwrap().contains("Do it well."));
         assert_eq!(value["files"], json!(["SKILL.md", "scripts/run.py"]));
@@ -571,7 +572,7 @@ mod tests {
         );
         assert!(skills.open("review").unwrap_err().contains("changed"));
         // Resolved with the digest it was trusted with, it is a warning, not a skill.
-        let again = Skills::resolve(root, &trusted, None);
+        let again = Skills::resolve(root, &trusted, &[]);
         assert!(again.skills.is_empty());
         assert!(again.warnings[0].reason.contains("changé"));
         assert!(!again.same_as(&skills.journal()));
@@ -589,7 +590,7 @@ mod tests {
             ".claude/skills/review/SKILL.md",
             &skill_md("review", "Reviews."),
         );
-        let none = Skills::resolve(root, &[], None);
+        let none = Skills::resolve(root, &[], &[]);
         assert!(none.is_empty() && none.block().is_none());
         assert!(none.open("review").is_err());
 
@@ -602,7 +603,7 @@ mod tests {
                 &skill_md(&name, &"d".repeat(300)),
             );
         }
-        let skills = Skills::resolve(root, &[], Some(&user));
+        let skills = Skills::resolve(root, &[], &[&user]);
         assert_eq!(skills.skills.len(), 40);
         assert!(skills.truncated && skills.bytes <= SKILLS_LIMIT);
         let block = skills.block().unwrap();

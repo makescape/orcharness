@@ -45,21 +45,21 @@ pub struct NativeUserSkills {
 }
 
 /// The skills folders Claude Code and Codex read natively, from the variables they
-/// read too: `$CLAUDE_CONFIG_DIR/skills` (else `~/.claude/skills`) and
-/// `$CODEX_HOME/skills` (else `~/.codex/skills`).
+/// read too: `$CLAUDE_CONFIG_DIR/skills` (else `~/.claude/skills`); for Codex, its
+/// documented user folder `$HOME/.agents/skills`
+/// (https://learn.chatgpt.com/docs/build-skills#where-to-save-skills), then
+/// `$CODEX_HOME/skills` (else `~/.codex/skills`), which earlier Codex versions read.
 pub fn native_user_skills() -> Vec<NativeUserSkills> {
-    [
-        (RulesFor::Claude, "CLAUDE_CONFIG_DIR", ".claude"),
-        (RulesFor::Codex, "CODEX_HOME", ".codex"),
-    ]
-    .into_iter()
-    .filter_map(|(engine, var, default)| {
-        Some(NativeUserSkills {
-            engine,
-            dir: agent_home(var, default)?.join("skills"),
-        })
-    })
-    .collect()
+    let home = termorcharness_platform::home_dir();
+    let claude = agent_home("CLAUDE_CONFIG_DIR", ".claude")
+        .map(|dir| (RulesFor::Claude, dir.join("skills")));
+    let agents = home.map(|home| (RulesFor::Codex, home.join(".agents").join("skills")));
+    let codex = agent_home("CODEX_HOME", ".codex").map(|dir| (RulesFor::Codex, dir.join("skills")));
+    [claude, agents, codex]
+        .into_iter()
+        .flatten()
+        .map(|(engine, dir)| NativeUserSkills { engine, dir })
+        .collect()
 }
 
 /// Whether `path`, `a/b` relative to the task's folder, is in a skill folder of any
@@ -100,23 +100,34 @@ fn project_skill_dirs(root: &Path, dir: &str) -> Vec<PathBuf> {
 }
 
 impl Harness {
-    /// The user's skills folder of `engine`: its agent's own when it is there, else
-    /// termorcharness's. Never another agent's.
-    fn user_skills_of(&self, engine: RulesFor) -> Option<&Path> {
-        self.config
+    /// The user's skills folders of `engine`, in order: its agent's own that are there,
+    /// else termorcharness's. Never another agent's.
+    fn user_skills_of(&self, engine: RulesFor) -> Vec<&Path> {
+        let native: Vec<&Path> = self
+            .config
             .native_user_skills
             .iter()
-            .find(|native| native.engine == engine && native.dir.is_dir())
+            .filter(|native| native.engine == engine && native.dir.is_dir())
             .map(|native| native.dir.as_path())
-            .or(self.config.user_skills.as_deref())
+            .collect();
+        match native.is_empty() {
+            true => self
+                .config
+                .user_skills
+                .iter()
+                .map(PathBuf::as_path)
+                .collect(),
+            false => native,
+        }
     }
 
-    /// The user's skills folder of `engine` as the kernel may read it: resolved, if it is one.
-    fn user_skills_dir(&self, engine: RulesFor) -> Option<PathBuf> {
-        let dir = self.user_skills_of(engine)?;
-        termorcharness_platform::canonicalize(dir)
-            .ok()
+    /// The user's skills folders of `engine` as the kernel may read them: resolved.
+    fn user_skills_dirs(&self, engine: RulesFor) -> Vec<PathBuf> {
+        self.user_skills_of(engine)
+            .into_iter()
+            .filter_map(|dir| termorcharness_platform::canonicalize(dir).ok())
             .filter(|dir| dir.is_dir())
+            .collect()
     }
 
     /// The kernel's side of the skills: it reads them, and writes none of their folders.
@@ -125,7 +136,7 @@ impl Harness {
         let roots = project_skill_dirs(&task.worktree.path, &task.rules.dir);
         let config = &mut task.kernel.config;
         config.write_denied.extend(roots);
-        if let Some(user) = self.user_skills_dir(task.engine) {
+        for user in self.user_skills_dirs(task.engine) {
             config.readable_roots.push(user.clone());
             config.write_denied.push(user);
         }
@@ -147,8 +158,8 @@ impl Harness {
         system: Option<&BoundSystem>,
         engine: RulesFor,
     ) -> Result<Skills, HarnessError> {
-        let user = self.user_skills_of(engine);
-        let skills = Skills::resolve(root, trusted, user);
+        let users = self.user_skills_of(engine);
+        let skills = Skills::resolve(root, trusted, &users);
         match system {
             Some(system) => skills.with_system(system).map_err(HarnessError::System),
             None => Ok(skills),
@@ -254,6 +265,10 @@ mod tests {
             },
             NativeUserSkills {
                 engine: RulesFor::Codex,
+                dir: dir.path().join("home/.agents/skills"),
+            },
+            NativeUserSkills {
+                engine: RulesFor::Codex,
                 dir: dir.path().join("codex-home/skills"),
             },
         ];
@@ -272,6 +287,13 @@ mod tests {
         assert_eq!(names(RulesFor::Claude), ["x"]);
         assert_eq!(names(RulesFor::Codex), ["own"]);
         assert_eq!(names(RulesFor::Other), ["own"]);
+        // Codex's documented user folder, then its older one; the first wins a name.
+        write("home/.agents/skills", "a");
+        write("home/.agents/skills", "c");
+        write("codex-home/skills", "c");
+        write("codex-home/skills", "old");
+        assert_eq!(names(RulesFor::Codex), ["a", "c", "old"]);
+        assert_eq!(names(RulesFor::Claude), ["x"]);
     }
 
     /// A task created and reopened on Claude may run the scripts of Claude's own

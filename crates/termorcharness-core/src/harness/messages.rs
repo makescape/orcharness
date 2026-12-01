@@ -76,7 +76,7 @@ mod tests {
         let root = dir.path();
         write(root, "review", "");
         write(root, "deploy", "disable-model-invocation: true\n");
-        let skills = Skills::resolve(root, &Declarations::read(root).items, None);
+        let skills = Skills::resolve(root, &Declarations::read(root).items, &[]);
 
         let sent = expand_skill_command(&skills, "/skill:review x");
         assert!(sent.starts_with("<skill name=\"review\" path=\".claude/skills/review\">"));
