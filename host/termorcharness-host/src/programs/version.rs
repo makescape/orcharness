@@ -2,8 +2,8 @@
 //! real path, size and modification date. A program replaced in place (an update) is read
 //! again; a failure is never kept.
 //!
-//! The program runs with none of the engines' variables, and with a home, temporary and
-//! XDG folders of termorcharness's own: reading a version never writes in the user's folders.
+//! Probes use a private working directory, home, temporary and XDG folders. ACP probes
+//! start from the ACP launch allowlist; other probes remove known engine variables.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,32 +15,35 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// A version line is short: the rest is not read.
 const MAX_OUTPUT: usize = 64 * 1024;
 
-type Key = (PathBuf, u64, Option<SystemTime>);
+type Key = (PathBuf, u64, Option<SystemTime>, bool);
 
 type CachedVersion = (Instant, Option<String>);
 static VERSIONS: LazyLock<Mutex<HashMap<Key, CachedVersion>>> = LazyLock::new(Mutex::default);
 
 /// The file a program is, and what says it changed.
-fn key(program: &Path) -> Option<Key> {
+fn key(program: &Path, acp: bool) -> Option<Key> {
     let real = termorcharness_platform::canonicalize(program).ok()?;
     let meta = std::fs::metadata(&real).ok()?;
     meta.is_file()
-        .then(|| (real, meta.len(), meta.modified().ok()))
+        .then(|| (real, meta.len(), meta.modified().ok(), acp))
 }
 
-/// The version `program` prints; `Ok(None)` when it prints none. `scratch` is a private
-/// folder of termorcharness's, its home for the call.
-pub fn read(program: &Path, scratch: &Path) -> Result<Option<String>, String> {
-    read_version(program, scratch, false)
+pub(crate) fn is_acp(engine: &str) -> bool {
+    termorcharness_engine_acp::agent(engine).is_some()
+        || termorcharness_engine_acp::native::agent(engine).is_some()
 }
 
-pub(super) fn read_version(
+/// Reads the version with the engine's launch policy; `Ok(None)` when it prints none.
+/// `scratch` is a private folder of termorcharness's, its home for the call.
+pub(crate) fn read_engine(
+    engine: &str,
     program: &Path,
     scratch: &Path,
     fresh: bool,
 ) -> Result<Option<String>, String> {
     let started = Instant::now();
-    let key = key(program);
+    let acp = is_acp(engine);
+    let key = key(program, acp);
     if !fresh {
         if let Some(key) = &key {
             let known = VERSIONS.lock().unwrap_or_else(|p| p.into_inner());
@@ -49,7 +52,7 @@ pub(super) fn read_version(
             }
         }
     }
-    let version = run(program, scratch).map(|printed| parse(&printed));
+    let version = run(program, scratch, acp).map(|printed| parse(&printed));
     if let Some(key) = key {
         let mut known = VERSIONS.lock().unwrap_or_else(|p| p.into_inner());
         let value = version.as_ref().ok().and_then(|version| version.clone());
@@ -61,19 +64,23 @@ pub(super) fn read_version(
     version
 }
 
-fn run(program: &Path, scratch: &Path) -> Result<String, String> {
+fn run(program: &Path, scratch: &Path, acp: bool) -> Result<String, String> {
     let home = scratch.join("home");
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     termorcharness_platform::restrict_dir(scratch).map_err(|e| e.to_string())?;
     let mut command = Command::new(program);
     command.arg("--version").current_dir(&home);
-    for (name, _) in std::env::vars_os() {
-        if termorcharness_kernel::is_engine_variable(&name) {
-            command.env_remove(name);
+    if acp {
+        termorcharness_engine_acp::apply_inherited_env(&mut command);
+    } else {
+        for (name, _) in std::env::vars_os() {
+            if termorcharness_kernel::is_engine_variable(&name) {
+                command.env_remove(name);
+            }
         }
+        // A program installed by npm needs `node` from the login shell's PATH.
+        command.env("PATH", termorcharness_platform::shell_path::login_path());
     }
-    // A program installed by npm needs `node` from the login shell's PATH.
-    command.env("PATH", termorcharness_platform::shell_path::login_path());
     for name in [
         "HOME",
         "TMPDIR",
@@ -120,6 +127,11 @@ pub fn parse(printed: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn read(program: &Path, scratch: &Path) -> Result<Option<String>, String> {
+        read_engine("codex", program, scratch, false)
+    }
 
     #[test]
     fn the_version_is_the_first_word_that_reads_as_one() {
@@ -179,12 +191,14 @@ pub(crate) mod tests {
         std::fs::write(&payload, "1.2.4").unwrap();
         assert_eq!(read(&program, &scratch).unwrap().as_deref(), Some("1.2.3"));
         assert_eq!(
-            read_version(&program, &scratch, true).unwrap().as_deref(),
+            read_engine("codex", &program, &scratch, true)
+                .unwrap()
+                .as_deref(),
             Some("1.2.4")
         );
         assert_eq!(read(&program, &scratch).unwrap().as_deref(), Some("1.2.4"));
         std::fs::remove_file(&payload).unwrap();
-        assert!(read_version(&program, &scratch, true).is_err());
+        assert!(read_engine("codex", &program, &scratch, true).is_err());
         assert!(read(&program, &scratch).is_err());
     }
 
@@ -198,7 +212,7 @@ pub(crate) mod tests {
             "vars",
             "echo \"$HOME $TMPDIR $XDG_CONFIG_HOME $XDG_DATA_HOME $(pwd -P)\"",
         );
-        let printed = run(&printing, &scratch).unwrap();
+        let printed = run(&printing, &scratch, false).unwrap();
         let home = termorcharness_platform::canonicalize(scratch.join("home")).unwrap();
         let words: Vec<&str> = printed.split_whitespace().collect();
         assert_eq!(words.len(), 5, "{printed}");

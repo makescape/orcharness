@@ -73,6 +73,10 @@ shell PATH (`termorcharness-platform/src/shell_path.rs`), shell wrappers ignored
 access token passes to the sandboxed engine, via `chatgptAuthTokens` on app-server. Never copy this file or the refresh
 token into the sandbox, and never spend it instead of the CLI: it is single-use; renewal goes through the official CLI,
 outside the sandbox and in its own folder.
+During a turn, an `account/rateLimits/updated` window past one of Claude Code's early-warning thresholds (2.1.333: the
+five-hour window at 90 % within its first 72 %; the weekly one at 75 %, 50 % or 25 % within its first 60 %, 35 % or
+15 %) journals `engine.codex.rate_limits` once per threshold and reset (`windows`: `limit` as `codex-secondary`,
+`usedPercent`, `threshold`, `windowDurationMins`, `resetsAt`), which the transcript shows as a notice.
 
 A thread can change engines (request of 06/11/2026, replaces "a thread cannot change engines"): the `ModelPicker` rail
 shows both engines, and only choosing a model from the other one takes effect, starting with the next message.

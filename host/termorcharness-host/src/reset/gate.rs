@@ -171,14 +171,6 @@ impl Machine {
         }
     }
 
-    pub(crate) fn track_stop(&self, name: String, thread: JoinHandle<()>) {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .jobs
-            .push((name, thread));
-    }
-
     pub(crate) fn close_journals(&self) -> Result<(), String> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for harness in state.harnesses.iter().filter_map(Weak::upgrade) {
@@ -409,6 +401,26 @@ impl Drop for Client {
 mod update_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// With `kernel.python_env` off no preparation job exists, so it can never hold a
+    /// shutdown back (the job used to start and only then return Skipped).
+    #[test]
+    fn disabled_python_preparation_registers_no_background_job() {
+        use termorcharness_core::flags::{write_file, Flag};
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+        let host = crate::HarnessHost::open(data);
+        let ready = host.ready_ref().unwrap();
+        assert!(!ready.flags.on(Flag::PythonEnv));
+
+        host.prepare_python_env_in_background();
+
+        let state = ready.reset.state.lock().unwrap();
+        assert!(!state.jobs.iter().any(|(name, _)| name == "python-env"));
+    }
 
     #[test]
     fn update_reservation_refuses_active_calls_and_replays_deferred_wake_once() {

@@ -26,6 +26,7 @@ const ENTRIES: &[&str] = &[
     "worked-folders",
     "programs",
     "model-catalog",
+    // Left by the native OpenCode driver, removed on 01/12/2026: a reset still clears it.
     "native-opencode",
     "claude-home",
     "claude-accounts",
@@ -52,6 +53,7 @@ const ENTRIES: &[&str] = &[
     "engine-fallbacks.json.illisible",
     "schedules.json.illisible",
     "secret-identities.json.illisible",
+    // The native OpenCode driver's settings, removed with it on 01/12/2026.
     "opencode-native.json",
     "schedules.json",
     "worker-projects.json",

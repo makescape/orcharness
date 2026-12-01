@@ -9,11 +9,18 @@
 //!   namespace, `setsid` and double forks included. It dies with the launcher;
 //! - the program, confined by Landlock and seccomp just before its exec.
 //!
+//! An engine with a server of its own (`EngineLoopback`) also gets a network
+//! namespace, and two processes more per lane (`egress::Lane`): the egress
+//! helper, forked by the launcher before the namespaces, and the forwarder, forked
+//! by the init before the program, which reaches the outside through its helper
+//! alone.
+//!
 //! The launcher runs at the top of `main`, before any thread: it may fork,
 //! allocate and enter a user namespace (refused to a threaded process), which a
 //! `pre_exec` hook in the threaded harness could not.
 
 use super::absent::Placeholders;
+use super::egress;
 use super::filter;
 use super::ns;
 use super::plan::{parse, Plan, Request};
@@ -22,13 +29,14 @@ use crate::Services;
 use seccompiler::BpfProgram;
 use std::ffi::OsString;
 use std::io::{PipeReader, PipeWriter, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Exit code of a launch that failed before the program ran.
-const SETUP_FAILED: i32 = 125;
+pub(super) const SETUP_FAILED: i32 = 125;
 /// Exit code of the probe's init when the bind by descriptor is refused.
 const MOUNT_REFUSED: i32 = 124;
 /// Signals passed on to the program, as if the caller had sent them to it.
@@ -46,6 +54,7 @@ const FORWARDED: [libc::c_int; 7] = [
 pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
     let outcome = match parse(args) {
         Ok(Request::Probe) => probe().map(|()| 0),
+        Ok(Request::ProbeLoopback) => probe_loopback().map(|()| 0),
         #[cfg(feature = "container")]
         Ok(Request::ProbeLandlockOnly) => super::landlock_only::probe().map(|()| 0),
         #[cfg(feature = "container")]
@@ -66,8 +75,9 @@ pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
 /// /proc of their own, Landlock and seccomp. The parent runs it once before
 /// trusting the backend.
 fn probe() -> Result<(), String> {
+    reset_sigchld();
     let filter = filter::program(Services::None)?;
-    ns::enter()?;
+    ns::enter(false)?;
     let (mut refusal_r, mut refusal_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
@@ -92,10 +102,7 @@ fn probe() -> Result<(), String> {
         }
         pid => {
             drop(refusal_w);
-            let mut raw = 0;
-            // SAFETY: plain syscall on our own child.
-            unsafe { libc::waitpid(pid, &mut raw, 0) };
-            match code(raw) {
+            match code(wait_child(pid)?) {
                 0 => {}
                 MOUNT_REFUSED => {
                     let mut refusal = String::new();
@@ -106,24 +113,47 @@ fn probe() -> Result<(), String> {
             }
         }
     }
-    let plan = Plan {
-        writable: Vec::new(),
-        readable: Vec::new(),
-        protected: Vec::new(),
-        git: Vec::new(),
-        absent: Vec::new(),
-        record: None,
-        denied: Vec::new(),
-        services: Services::None,
-        program: PathBuf::new(),
-        args: Vec::new(),
-        landlock_only: false,
-    };
-    confine(&plan, &filter)
+    confine(&Plan::nothing(Services::None), &filter)
+}
+
+/// What `EngineLoopback` needs besides [`probe`]: a network namespace whose loopback
+/// the launcher brings up, and, under its confinement, an ephemeral port bound and
+/// reached while a fixed one is refused (Landlock's rule on port 0).
+fn probe_loopback() -> Result<(), String> {
+    let filter = filter::program(Services::EngineLoopback)?;
+    ns::enter(true)?;
+    ns::loopback_up()?;
+    confine(&Plan::nothing(Services::EngineLoopback), &filter)?;
+    let error = |e: std::io::Error| format!("port éphémère dans l'espace réseau du sandbox : {e}");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
+    TcpStream::connect(listener.local_addr().map_err(error)?).map_err(error)?;
+    listener.accept().map_err(error)?;
+    match TcpListener::bind((Ipv4Addr::LOCALHOST, 1)) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        _ => Err("Landlock : un port fixe reste ouvert dans l'espace réseau du sandbox".into()),
+    }
 }
 
 fn run(plan: &Plan) -> Result<i32, String> {
+    reset_sigchld();
     let filter = filter::program(plan.services)?;
+    let loopback = plan.services == Services::EngineLoopback;
+    // In the user's network namespace, before the launcher leaves it.
+    // One helper per lane (`egress::Lane`), the forwarded ports' only when there are.
+    let mut helpers = Vec::new();
+    let mut egress = None;
+    if loopback {
+        let (channel, pid) = egress::start_helper(plan, egress::Lane::Hosts)?;
+        helpers.push(Helper(pid));
+        let hosts = egress::HelperEnd::new(channel, pid)?;
+        let mut forwarded = None;
+        if !plan.loopback_ports.is_empty() {
+            let (channel, pid) = egress::start_helper(plan, egress::Lane::Loopback)?;
+            helpers.push(Helper(pid));
+            forwarded = Some(egress::HelperEnd::new(channel, pid)?);
+        }
+        egress = Some((hosts, forwarded));
+    }
     // Experimental `sandbox.linux_absent_guard`: no registry, nothing made (the flag off).
     // Made before the namespaces, on the real file system; removed when dropped, on any
     // return below, and by `supervise` before the launcher ends like its program.
@@ -131,7 +161,10 @@ fn run(plan: &Plan) -> Result<i32, String> {
         None => None,
         Some(registry) => Some(Placeholders::make(registry, &plan.absent, &plan.protected)?),
     };
-    ns::enter()?;
+    ns::enter(loopback)?;
+    if loopback {
+        ns::loopback_up()?;
+    }
     let mut shown: Vec<PathBuf> = plan
         .writable
         .iter()
@@ -162,22 +195,32 @@ fn run(plan: &Plan) -> Result<i32, String> {
         // The init leaves by `exit`, never dropping the placeholders: the launcher's.
         0 => {
             drop((alive_w, status_r));
-            init(plan, &filter, alive_r, status_w)
+            init(plan, &filter, alive_r, status_w, egress)
         }
         pid => {
-            let gone = [alive_r.as_raw_fd(), status_w.as_raw_fd()];
-            drop((alive_r, status_w));
+            let mut gone = vec![alive_r.as_raw_fd(), status_w.as_raw_fd()];
+            if let Some((hosts, forwarded)) = &egress {
+                gone.extend(hosts.fds());
+                gone.extend(forwarded.iter().flat_map(egress::HelperEnd::fds));
+            }
+            drop((alive_r, status_w, egress));
             let open: Vec<RawFd> = open.into_iter().filter(|fd| !gone.contains(fd)).collect();
             let mut keep = vec![status_r.as_raw_fd(), alive_w.as_raw_fd()];
             keep.extend(placeholders.iter().flat_map(Placeholders::fds));
             quiet(&open, &keep);
-            Ok(supervise(pid, status_r, alive_w, placeholders))
+            Ok(supervise(pid, helpers, status_r, alive_w, placeholders))
         }
     }
 }
 
 /// PID 1 of the namespace. Never returns.
-fn init(plan: &Plan, filter: &BpfProgram, alive: PipeReader, status: PipeWriter) -> ! {
+fn init(
+    plan: &Plan,
+    filter: &BpfProgram,
+    alive: PipeReader,
+    status: PipeWriter,
+    egress: Option<(egress::HelperEnd, Option<egress::HelperEnd>)>,
+) -> ! {
     // SAFETY: plain syscalls.
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -190,21 +233,47 @@ fn init(plan: &Plan, filter: &BpfProgram, alive: PipeReader, status: PipeWriter)
         std::process::exit(SETUP_FAILED);
     }
     drop(alive);
+    // Before anything waits (the egress lanes): a stop received from now on ends the
+    // launch before the program, never lost on a PID 1 without a handler.
+    forward_signals(0);
     if let Err(reason) = ns::mount_proc() {
         eprintln!("termorcharness-sandbox-launch : {reason}");
         std::process::exit(SETUP_FAILED);
     }
+    let proxy = egress.map(|(hosts, forwarded)| {
+        let started = egress::start_forwarders(hosts, forwarded, &plan.loopback_ports);
+        stopped_before_the_program(&status);
+        started.unwrap_or_else(|reason| {
+            eprintln!("termorcharness-sandbox-launch : {reason}");
+            std::process::exit(SETUP_FAILED)
+        })
+    });
+    // The forwarded signals held across the fork: none lost between the last check
+    // and the program's pid known, none run by the child's copy of the handler.
+    let forwarded = signal_set(&FORWARDED);
+    // SAFETY: plain syscall on a valid set.
+    unsafe { libc::sigprocmask(libc::SIG_BLOCK, &forwarded, std::ptr::null_mut()) };
+    stopped_before_the_program(&status);
     // SAFETY: the init has a single thread.
     let program = match unsafe { libc::fork() } {
         -1 => std::process::exit(SETUP_FAILED),
         0 => {
             drop(status);
-            std::process::exit(start(plan, filter));
+            // SAFETY: plain syscalls: the program's signals as before the init's.
+            unsafe {
+                for signal in FORWARDED {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                libc::sigprocmask(libc::SIG_UNBLOCK, &forwarded, std::ptr::null_mut());
+            }
+            std::process::exit(start(plan, filter, proxy));
         }
         program => program,
     };
+    FORWARD_TO.store(program, Ordering::Relaxed);
+    // SAFETY: plain syscall; a signal held meanwhile now reaches the program.
+    unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &forwarded, std::ptr::null_mut()) };
     quiet(&open_fds(), &[status.as_raw_fd()]);
-    forward_signals(program);
     std::process::exit(reap(program, status))
 }
 
@@ -219,17 +288,60 @@ fn launcher_gone(alive: &PipeReader) -> bool {
     ready != 0 && poll.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
-/// The program: confined, then executed. Returns only on failure.
-fn start(plan: &Plan, filter: &BpfProgram) -> i32 {
+/// The program: confined, then executed, reaching HTTPS through the forwarder's
+/// `proxy` port when it has one. Returns only on failure.
+/// The wait status of our child `pid`; an error if it was not ours to reap any more
+/// (`ECHILD`: reaped behind our back, its end unknown), never a status of zero.
+fn wait_child(pid: libc::pid_t) -> Result<libc::c_int, String> {
+    loop {
+        let mut raw = 0;
+        // SAFETY: plain syscall on our own child.
+        if unsafe { libc::waitpid(pid, &mut raw, 0) } == pid {
+            return Ok(raw);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("attente du processus {pid} : {error}"));
+        }
+    }
+}
+
+/// Whether the caller ignored SIGCHLD ([`reset_sigchld`]): the program gets it so again.
+static CALLER_IGNORES_SIGCHLD: AtomicBool = AtomicBool::new(false);
+
+/// An ignored SIGCHLD, inherited from the caller, would have the kernel reap the
+/// launcher's and the init's children on its own: `waitpid` would never see them
+/// end, and the pid of a child reaped so could be another process's by the time the
+/// launcher signals it. Reset to its default before any child, the caller's choice
+/// kept for the program ([`start`]). A handler never survives an `exec`: only an
+/// ignored SIGCHLD can come in.
+fn reset_sigchld() {
+    // SAFETY: plain syscall, before any child.
+    let before = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    CALLER_IGNORES_SIGCHLD.store(before == libc::SIG_IGN, Ordering::Relaxed);
+}
+
+fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
     // SAFETY: plain syscall.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     if let Err(reason) = confine(plan, filter) {
         eprintln!("termorcharness-sandbox-launch : {reason}");
         return SETUP_FAILED;
     }
-    let error = std::process::Command::new(&plan.program)
-        .args(&plan.args)
-        .exec();
+    let mut command = std::process::Command::new(&plan.program);
+    command.args(&plan.args);
+    if let Some(port) = proxy {
+        let url = format!("http://127.0.0.1:{port}");
+        command.env("HTTPS_PROXY", &url).env("https_proxy", &url);
+        command
+            .env("NO_PROXY", egress::NO_PROXY)
+            .env("no_proxy", egress::NO_PROXY);
+    }
+    if CALLER_IGNORES_SIGCHLD.load(Ordering::Relaxed) {
+        // SAFETY: plain syscall, right before the exec: the caller's disposition back.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    }
+    let error = command.exec();
     eprintln!(
         "termorcharness-sandbox-launch : {} : {error}",
         plan.program.display()
@@ -269,26 +381,56 @@ fn reap(program: libc::pid_t, mut status: PipeWriter) -> i32 {
     }
 }
 
-/// The launcher, once the init is started: passes signals on, waits, then
-/// ends the way the program ended.
+/// The egress helper, killed and reaped once dropped: on every return of the
+/// launcher after its fork, a setup that failed before the init included.
+struct Helper(libc::pid_t);
+
+impl Helper {
+    /// Reaped already: nothing left to do.
+    fn reaped(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        // SAFETY: plain syscalls on our own child. SIGCHLD is not ignored (`run`), so
+        // its pid stays its own until reaped here: signalled only while still running.
+        unsafe {
+            if libc::waitpid(self.0, std::ptr::null_mut(), libc::WNOHANG) == 0 {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+}
+
+/// The launcher, once the init is started: passes signals on, waits, reaping the
+/// egress `helper` if it ends first, then ends the way the program ended.
 fn supervise(
     init: libc::pid_t,
+    mut helpers: Vec<Helper>,
     mut status: PipeReader,
     _alive: PipeWriter,
     placeholders: Option<Placeholders>,
 ) -> i32 {
     forward_signals(init);
-    let mut own = 0;
-    loop {
-        // SAFETY: plain syscall.
-        let pid = unsafe { libc::waitpid(init, &mut own, 0) };
+    let own = loop {
+        let mut raw = 0;
+        // SAFETY: plain syscall; the init and the helper are its only children.
+        let pid = unsafe { libc::waitpid(-1, &mut raw, 0) };
         if pid == init {
-            break;
+            break raw;
         }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        if let Some(ended) = helpers.iter().position(|helper| helper.0 == pid) {
+            helpers.swap_remove(ended).reaped();
+            continue;
+        }
+        if pid < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
             return SETUP_FAILED;
         }
-    }
+    };
+    drop(helpers);
     let mut bytes = [0u8; 4];
     let raw = match status.read_exact(&mut bytes) {
         Ok(()) => libc::c_int::from_ne_bytes(bytes),
@@ -321,7 +463,7 @@ fn code(raw: libc::c_int) -> i32 {
 /// Only the program holds the caller's pipes: an end left open in the
 /// launcher or the init would hold back the EOF the caller waits for.
 /// Standard error stays, for the launcher's own messages.
-fn quiet(open: &[RawFd], keep: &[RawFd]) {
+pub(super) fn quiet(open: &[RawFd], keep: &[RawFd]) {
     for fd in open {
         if *fd > 2 && !keep.contains(fd) {
             // SAFETY: closing a descriptor no Rust value owns any more.
@@ -342,7 +484,7 @@ fn quiet(open: &[RawFd], keep: &[RawFd]) {
     }
 }
 
-fn open_fds() -> Vec<RawFd> {
+pub(super) fn open_fds() -> Vec<RawFd> {
     std::fs::read_dir("/proc/self/fd")
         .map(|entries| {
             entries
@@ -354,12 +496,46 @@ fn open_fds() -> Vec<RawFd> {
 }
 
 static FORWARD_TO: AtomicI32 = AtomicI32::new(0);
+/// A stop the init got before its program ran ([`STOPS`]), 0 for none.
+static STOP: AtomicI32 = AtomicI32::new(0);
+/// The forwarded signals that end a launch not started yet.
+const STOPS: [libc::c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
 
 extern "C" fn forward(signal: libc::c_int) {
     let pid = FORWARD_TO.load(Ordering::Relaxed);
     if pid > 0 {
         // SAFETY: kill is async-signal-safe.
         unsafe { libc::kill(pid, signal) };
+    } else if STOPS.contains(&signal) {
+        STOP.store(signal, Ordering::Relaxed);
+    }
+}
+
+/// The stop the init got before its program ran, if any: what it waits on gives up.
+pub(super) fn stop_requested() -> Option<libc::c_int> {
+    let signal = STOP.load(Ordering::Relaxed);
+    (signal != 0).then_some(signal)
+}
+
+/// Ends the init, its program never started, when a stop came: the launcher then
+/// ends as if the program had been killed by it.
+fn stopped_before_the_program(status: &PipeWriter) {
+    if let Some(signal) = stop_requested() {
+        // A wait status of a process killed by `signal`.
+        let _ = (&*status).write_all(&signal.to_ne_bytes());
+        std::process::exit(128 + signal);
+    }
+}
+
+fn signal_set(signals: &[libc::c_int]) -> libc::sigset_t {
+    // SAFETY: an empty set filled with valid signal numbers.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in signals {
+            libc::sigaddset(&mut set, *signal);
+        }
+        set
     }
 }
 
@@ -374,5 +550,88 @@ fn forward_signals(pid: libc::pid_t) {
             libc::sigemptyset(&mut action.sa_mask);
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
+    }
+}
+
+/// `fork(2)` for a test: the child's pid, 0 in the child; panics when it fails, so that
+/// no test ever signals the `-1` a failed fork returns (every process of the user).
+#[cfg(test)]
+pub(super) fn fork_for_test() -> libc::pid_t {
+    // SAFETY: the caller's child only runs what its test gives it.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork : {}", std::io::Error::last_os_error());
+    pid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A child the kernel reaped on its own (SIGCHLD ignored) is an error, never the
+    /// status of zero a probe would read as a success. In a forked child: the
+    /// disposition is per process.
+    #[test]
+    fn a_child_reaped_behind_our_back_is_an_error() {
+        let child = fork_for_test();
+        if child == 0 {
+            // SAFETY: plain syscalls in the child.
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+            let grandchild = unsafe { libc::fork() };
+            if grandchild < 0 {
+                unsafe { libc::_exit(2) };
+            }
+            if grandchild == 0 {
+                unsafe { libc::_exit(7) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let code = match wait_child(grandchild) {
+                Err(reason) if reason.contains("attente du processus") => 0,
+                _ => 1,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        assert_eq!(code(wait_child(child).unwrap()), 0);
+        let ordinary = fork_for_test();
+        if ordinary == 0 {
+            unsafe { libc::_exit(7) };
+        }
+        assert_eq!(code(wait_child(ordinary).unwrap()), 7);
+    }
+
+    /// A stop sent to the init while it waits for its egress lanes is not lost: the
+    /// wait gives up at once and the stop is there to end the launch. In a forked
+    /// child, standing for the init: the handlers are per process.
+    #[test]
+    fn a_stop_during_the_lanes_wait_ends_it_at_once() {
+        let child = fork_for_test();
+        if child == 0 {
+            forward_signals(0);
+            // SAFETY: plain syscalls in the child.
+            let init = unsafe { libc::getpid() };
+            let sender = unsafe { libc::fork() };
+            if sender < 0 {
+                unsafe { libc::_exit(2) };
+            }
+            if sender == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                unsafe {
+                    libc::kill(init, libc::SIGTERM);
+                    libc::_exit(0);
+                }
+            }
+            // A lane that never answers.
+            let (never, _kept) = std::io::pipe().unwrap();
+            let started = std::time::Instant::now();
+            let ready = super::super::egress::readable_for_test(never.as_raw_fd());
+            let quick = started.elapsed() < std::time::Duration::from_secs(3);
+            let code = match (ready, quick, stop_requested()) {
+                (false, true, Some(libc::SIGTERM)) => 0,
+                _ => 1,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        let raw = wait_child(child).unwrap();
+        assert!(libc::WIFEXITED(raw), "killed by its stop: {raw}");
+        assert_eq!(libc::WEXITSTATUS(raw), 0);
     }
 }

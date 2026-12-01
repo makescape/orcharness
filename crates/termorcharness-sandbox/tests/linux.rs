@@ -39,6 +39,7 @@ fn profile(writable: &[&Path], services: Services) -> SandboxProfile {
         readable: Vec::new(),
         denied: default_denied_roots(),
         services,
+        loopback_ports: Vec::new(),
     }
 }
 
@@ -125,6 +126,51 @@ fn the_kernel_reaches_no_network_nor_any_socket_of_the_session() {
     assert_eq!(answer, "EPERM EPERM EPERM True ok");
     listener.set_nonblocking(true).unwrap();
     assert!(listener.accept().is_err(), "a connection reached the port");
+}
+
+/// A datagram Unix pair could `sendto` a socket named by a path (the journal's, a
+/// daemon's) whatever the network namespace: refused under every profile, while a
+/// connected stream pair, which reaches only its twin, stays.
+#[test]
+fn no_profile_reaches_a_unix_socket_through_a_datagram_pair() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    // A host daemon's datagram socket, even inside the writable folder.
+    let journal = account.join("journal.sock");
+    let host = std::os::unix::net::UnixDatagram::bind(&journal).unwrap();
+    host.set_nonblocking(true).unwrap();
+    let code = format!(
+        "{TRY}def dgram(kind):\n    a, b = socket.socketpair(socket.AF_UNIX, kind)\n    \
+         a.sendto(b'x', {journal:?})\n\
+         def stream():\n    a, b = socket.socketpair()\n    a.sendall(b'x')\n    assert b.recv(1) == b'x'\n\
+         print(attempt(lambda: dgram(socket.SOCK_DGRAM)), attempt(lambda: dgram(socket.SOCK_RAW)), \
+         attempt(stream))",
+        journal = journal.display().to_string(),
+    );
+    let python = python().unwrap();
+    let mut profiles = vec![
+        profile(&[&account], Services::None),
+        termorcharness_sandbox::EngineSandbox::default()
+            .profile(&python, std::slice::from_ref(&account)),
+        profile(&[&account], Services::Network),
+    ];
+    if termorcharness_sandbox::loopback_status().is_ok() {
+        let mut loopback = profiles[1].clone();
+        loopback.services = Services::EngineLoopback;
+        profiles.push(loopback);
+    }
+    for profile in &profiles {
+        let answer = run_python(&code, profile, &account);
+        assert_eq!(answer, "EPERM EPERM ok", "{:?}", profile.services);
+    }
+    assert!(
+        host.recv(&mut [0u8; 8]).is_err(),
+        "a datagram reached the host"
+    );
 }
 
 #[test]
@@ -630,6 +676,56 @@ fn nothing_a_child_detaches_outlives_it() {
     );
 }
 
+/// A caller that ignores SIGCHLD (inherited across its exec) changes nothing: the
+/// launcher still waits for its init, and its egress helpers, by their own pids, and
+/// the program gets SIGCHLD as the caller left it, ignored or not.
+#[test]
+fn an_ignored_sigchld_of_the_caller_changes_nothing() {
+    use std::os::unix::process::CommandExt;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let python = python().unwrap();
+    let engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    let mut profiles = vec![engine.clone()];
+    if termorcharness_sandbox::loopback_status().is_ok() {
+        let mut loopback = engine;
+        loopback.services = Services::EngineLoopback;
+        loopback.loopback_ports = vec![9];
+        profiles.push(loopback);
+    }
+    let code = "import signal\n\
+        print('ignored' if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN else 'default')\n\
+        raise SystemExit(3)";
+    for profile in &profiles {
+        for ignored in [true, false] {
+            let mut launch = sandboxed(&python, &["-I", "-c", code], profile, &account);
+            if ignored {
+                // SAFETY: only a signal disposition set, between fork and exec.
+                unsafe {
+                    launch.pre_exec(|| {
+                        libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                        Ok(())
+                    });
+                }
+            }
+            let output = launch.stderr(Stdio::piped()).output().unwrap();
+            let seen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            assert_eq!(
+                (output.status.code(), seen.as_str()),
+                (Some(3), if ignored { "ignored" } else { "default" }),
+                "{:?}: {}",
+                profile.services,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
 /// The program's end is the caller's: its exit code, its signal; and the
 /// caller's signals reach it.
 #[test]
@@ -680,6 +776,320 @@ fn the_launcher_ends_like_its_program_and_passes_signals_on() {
     std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
     assert_eq!(rest.trim(), "got");
     assert!(child.wait().unwrap().success());
+}
+
+/// The processes still running whose command line holds `marker`: a launcher and
+/// what it forks (the egress helper, the init, the forwarder keep its arguments).
+fn launched_with(marker: &str) -> usize {
+    let alive = |pid: &str| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat.rsplit(')').next().unwrap_or_default().trim_start();
+        !state.is_empty() && !state.starts_with('Z')
+    };
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|pid| {
+            let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            String::from_utf8_lossy(&line).contains(marker) && alive(pid)
+        })
+        .count()
+}
+
+fn wait_for(what: impl Fn() -> bool) -> bool {
+    let started = Instant::now();
+    while !what() {
+        if started.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// An engine with a server of its own (`EngineLoopback`, OpenCode's `serve --port 0`):
+/// in a network namespace of its own, it binds an ephemeral port and reaches it; of the
+/// machine's local ports, only the forwarded one; through its proxy, never a local
+/// address nor a port other than 443; still no Unix socket. Nothing of it outlives it.
+#[test]
+fn an_engine_with_a_loopback_server_reaches_only_its_own_namespace() {
+    use std::io::Write;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        termorcharness_sandbox::testing::skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let hidden = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hidden_port = hidden.local_addr().unwrap().port();
+    let forwarded = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let forwarded_port = forwarded.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = forwarded.accept().unwrap();
+        stream.write_all(b"pong").unwrap();
+    });
+    let python = python().unwrap();
+    let mut engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    engine.services = Services::EngineLoopback;
+    engine.loopback_ports = vec![forwarded_port];
+    let code = format!(
+        "{TRY}def own():\n    server = socket.socket()\n    server.bind(('127.0.0.1', 0))\n    \
+         server.listen(1)\n    client = socket.create_connection(server.getsockname(), 2)\n    \
+         peer, _ = server.accept()\n    client.sendall(b'ping')\n    assert peer.recv(4) == b'ping'\n\
+         def forwarded():\n    stream = socket.create_connection(('127.0.0.1', {forwarded_port}), 5)\n    \
+         got = b''\n    while len(got) < 4:\n        chunk = stream.recv(4)\n        assert chunk\n        \
+         got += chunk\n    assert got == b'pong'\n\
+         def proxied(target):\n    port = int(os.environ['HTTPS_PROXY'].rsplit(':', 1)[1])\n    \
+         stream = socket.create_connection(('127.0.0.1', port), 5)\n    \
+         stream.sendall(('CONNECT ' + target + ' HTTP/1.1\\r\\nHost: ' + target + '\\r\\n\\r\\n').encode())\n    \
+         return stream.recv(200).split(b' ')[1].decode()\n\
+         print(attempt(own), attempt(lambda: socket.create_connection(('127.0.0.1', {hidden_port}), 2)), \
+         attempt(forwarded), proxied('127.0.0.1:443'), proxied('localhost:443'), \
+         proxied('[::ffff:127.0.0.1]:443'), proxied('example.com:80'), \
+         attempt(lambda: socket.socket().bind(('127.0.0.1', 8080))), \
+         attempt(lambda: socket.socket(socket.AF_UNIX)), os.environ['NO_PROXY'])"
+    );
+    let answer = run_python(&code, &engine, &account);
+    assert_eq!(
+        answer,
+        "ok ECONNREFUSED ok 403 403 403 403 EACCES EPERM 127.0.0.1,localhost,::1"
+    );
+    server.join().unwrap();
+    hidden.set_nonblocking(true).unwrap();
+    assert!(hidden.accept().is_err(), "a connection reached the host");
+
+    // The launcher, its egress helper, the init and the forwarder, while the program
+    // runs; none once the launcher is killed.
+    let marker = account.display().to_string();
+    assert!(wait_for(|| launched_with(&marker) == 0));
+    let mut child = sandboxed(
+        &python,
+        &["-I", "-c", "import time; time.sleep(30)"],
+        &engine,
+        &account,
+    )
+    .spawn()
+    .unwrap();
+    assert!(
+        wait_for(|| launched_with(&marker) >= 4),
+        "{}",
+        launched_with(&marker)
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        wait_for(|| launched_with(&marker) == 0),
+        "{} left",
+        launched_with(&marker)
+    );
+}
+
+/// The forwarded ports share nothing with the proxy: with every connection the proxy
+/// lets wait taken (and more in its backlog), the forwarded model server still answers
+/// at once, through the namespace's real listener.
+#[test]
+fn a_full_proxy_never_delays_a_forwarded_port() {
+    use std::io::Write;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        termorcharness_sandbox::testing::skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let forwarded = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = forwarded.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in forwarded.incoming().flatten() {
+            let _ = stream.write_all(b"pong");
+        }
+    });
+    let python = python().unwrap();
+    let mut engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    engine.services = Services::EngineLoopback;
+    engine.loopback_ports = vec![port];
+    // 64 connections that never finish their CONNECT fill the proxy; 16 more wait in
+    // its backlog; one more is then not even read.
+    let code = format!(
+        "import os, socket, time\n\
+         proxy = ('127.0.0.1', int(os.environ['HTTPS_PROXY'].rsplit(':', 1)[1]))\n\
+         held = [socket.create_connection(proxy, 5) for _ in range(80)]\n\
+         time.sleep(0.3)\n\
+         late = socket.create_connection(proxy, 5)\n\
+         late.sendall(b'GET / HTTP/1.1\\r\\n\\r\\n')\n\
+         late.settimeout(0.3)\n\
+         try:\n    full = late.recv(1) == b''\nexcept socket.timeout:\n    full = True\n\
+         started = time.monotonic()\n\
+         stream = socket.create_connection(('127.0.0.1', {port}), 5)\n\
+         stream.settimeout(5)\n\
+         got = b''\n\
+         while len(got) < 4:\n    chunk = stream.recv(4)\n    if not chunk:\n        break\n    got += chunk\n\
+         print(full, got.decode() or 'closed', time.monotonic() - started < 1)"
+    );
+    let answer = run_python(&code, &engine, &account);
+    assert_eq!(answer, "True pong True");
+}
+
+/// A ^C sent to the caller's process group reaches the program, which may carry on:
+/// its egress helper, out of that group, still serves it afterwards.
+#[test]
+fn an_interrupt_to_the_launchers_group_leaves_the_egress_helper_running() {
+    use std::io::{BufRead, Write};
+    use std::os::unix::process::CommandExt;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        termorcharness_sandbox::testing::skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let forwarded = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = forwarded.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = forwarded.accept().unwrap();
+        stream.write_all(b"pong").unwrap();
+    });
+    let python = python().unwrap();
+    let mut engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    engine.services = Services::EngineLoopback;
+    engine.loopback_ports = vec![port];
+    let code = format!(
+        "import signal, socket, time\ngot = []\nsignal.signal(signal.SIGINT, lambda *a: got.append(1))\n\
+         print('ready', flush=True)\nwhile not got:\n    time.sleep(0.05)\ntime.sleep(0.3)\n\
+         try:\n    s = socket.create_connection(('127.0.0.1', {port}), 5)\n    \
+         print(s.recv(4).decode() or 'closed', flush=True)\n\
+         except OSError as e:\n    print(e, flush=True)"
+    );
+    let mut child = sandboxed(&python, &["-I", "-c", &code], &engine, &account)
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    // Its lines, read on a thread: a wait that never ends fails the test instead.
+    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (lines_tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in out.lines().map_while(Result::ok) {
+            if lines_tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let group = child.id() as libc::pid_t;
+    let next = || lines.recv_timeout(Duration::from_secs(10)).ok();
+    let ready = next();
+    if ready.is_some() {
+        // SAFETY: plain syscall on the group our own child leads.
+        unsafe { libc::killpg(group, libc::SIGINT) };
+    }
+    let answer = next();
+    if answer.as_deref() != Some("pong") {
+        // SAFETY: plain syscall on the group our own child leads.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+        let _ = child.wait();
+        panic!("ready: {ready:?}, then: {answer:?}");
+    }
+    assert!(child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+/// A launch whose setup fails after its egress helpers started (a protected path
+/// that cannot be bound) still reaps both, the CONNECT lane's and the forwarded
+/// ports' (one port forwarded): nothing is left for its parent's reaper.
+#[test]
+fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        termorcharness_sandbox::testing::skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let python = python().unwrap();
+    let mut engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    engine.services = Services::EngineLoopback;
+    // Both lanes, so both helpers are forked before the failing mount.
+    engine.loopback_ports = vec![9];
+    let launch = sandboxed(&python, &["-I", "-c", "pass"], &engine, &account);
+    let mut args: Vec<String> = launch
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let end = args.iter().position(|a| a == "--").unwrap();
+    let missing = dir.path().join("missing").display().to_string();
+    args.splice(end..end, ["--protect".to_owned(), missing]);
+    let mut env = serde_json::Map::new();
+    for (key, value) in launch.get_envs() {
+        if let Some(value) = value {
+            env.insert(
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned().into(),
+            );
+        }
+    }
+    let spec = serde_json::json!({
+        "program": launch.get_program().to_string_lossy(),
+        "args": args,
+        "env": env,
+    });
+    // A subreaper of its own (checked, or the test fails): an orphaned helper would
+    // come back to it as a child.
+    let reaper = "import ctypes, json, os, subprocess, sys, time\n\
+        libc = ctypes.CDLL(None, use_errno=True)\n\
+        flag = ctypes.c_int(0)\n\
+        if libc.prctl(36, 1, 0, 0, 0) != 0 or libc.prctl(37, ctypes.byref(flag), 0, 0, 0) != 0 \
+        or flag.value != 1:\n    sys.exit('PR_SET_CHILD_SUBREAPER refusé : %d' % ctypes.get_errno())\n\
+        spec = json.loads(sys.argv[1])\n\
+        env = dict(os.environ, **spec['env'])\n\
+        run = subprocess.run([spec['program']] + spec['args'], env=env, \
+        stderr=subprocess.PIPE, text=True)\n\
+        time.sleep(0.5)\n\
+        left = 0\n\
+        while True:\n    try:\n        pid, _ = os.waitpid(-1, os.WNOHANG)\n    \
+        except ChildProcessError:\n        break\n    if pid == 0:\n        left += 1\n        \
+        break\n    left += 1\n\
+        print(json.dumps({'code': run.returncode, 'left': left, 'stderr': run.stderr}))";
+    let output = Command::new(&python)
+        .args(["-I", "-c", reaper, &spec.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The launcher failed on the protected path, which it binds after forking the
+    // helper (`run`): a failure before the fork would name something else.
+    let stderr = answer["stderr"].as_str().unwrap();
+    assert!(
+        stderr.contains("chemin protégé") && stderr.contains("missing"),
+        "{stderr}"
+    );
+    assert_eq!(
+        (answer["code"].as_i64(), answer["left"].as_i64()),
+        (Some(125), Some(0)),
+        "{stderr}"
+    );
 }
 
 /// A program cannot signal what runs outside its sandbox, the harness included.

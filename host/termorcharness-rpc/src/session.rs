@@ -29,7 +29,7 @@ pub enum Isolation {
     /// mode's cards, the journal of each cell and the task's taint apply, and the engine
     /// process runs under `engine.sandbox` when the machine turns it on.
     Kernel,
-    /// Through the engine's own native tools (OpenCode's native driver, authorized by the
+    /// Through the engine's own native tools (a native ACP agent, `agy`, authorized by the
     /// user), in the CLI's usual profile: neither the kernel, its sandbox, the engine
     /// sandbox nor taint confine them. Only the engine's own permission requests become
     /// cards; Full access lets them run without one.
@@ -83,6 +83,21 @@ pub struct ForkView {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AttachmentInput {
     pub name: String,
+    pub content: String,
+}
+
+/// An image joined to a message (`images` of `harness_start`, `harness_resume` and
+/// `harness_send`, optional): shown to the model with its text, never written to the task
+/// folder. `content` is a `data:image/png|jpeg|gif|webp;base64,` URL; the host checks the
+/// bytes (complete image, 1568 px on its longest side and 2 MiB at most, 10 per message) and
+/// refuses the message otherwise. An engine that cannot show images refuses its turn.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ImageInput {
+    /// What the journal and the model call it; absent: `image <n>`.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub name: Option<String>,
     pub content: String,
 }
 

@@ -94,13 +94,12 @@ backend there), Windows and Linux.
 
 Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in termorcharness mode,
 codex app-server and Claude Code run under their own profile (`Services::Engine` in `termorcharness-sandbox`, built by
-`EngineSandbox::profile`); the kernel ACP driver of the CLI and bench asks for `Services::EngineLoopback`, refused under
-Landlock. In broad terms the engine writes its account folders (with the Claude CLI account on macOS, also its CLI files) and reads the worktrees, the task folder and its own
+`EngineSandbox::profile`); OpenCode, a kernel engine driven over ACP in the app, the CLI and the bench (01/12/2026), asks for `Services::EngineLoopback` (Linux: a network
+namespace of its own, see [Linux](linux.md); refused on Windows). In broad terms the engine writes its account folders (with the Claude CLI account on macOS, also its CLI files) and reads the worktrees, the task folder and its own
 program; the exact rights and network limits differ per backend and are the code's: `seatbelt.rs`, `linux/rules.rs` and
-`linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): OpenCode in the app, whose native
-driver (`opencode_native/server.rs`) starts `opencode serve` without any wrapper, with the user's HOME and OpenCode login,
-and native ACP agents (`agy`), which `native()` in `termorcharness-engine-acp/src/native/mod.rs` takes out of the engine
-sandbox. Both run with the rights of the user's account. Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
+`linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): native ACP agents (`agy`), which `native()` in
+`termorcharness-engine-acp/src/native/mod.rs` takes out of the engine sandbox: they run with the rights of the user's
+account. OpenCode's former native driver, which started `opencode serve` without any wrapper, is removed (01/12/2026). Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
 (`--tools ""`, `check_init`, OpenCode configuration); the sandbox is the defense in depth. It changes nothing about the
 kernel, which keeps its own profile, or the modes: Full access takes the kernel out of the sandbox, never the engine.
 
@@ -160,12 +159,20 @@ nested: the flag still applies only to termorcharness mode.
     `NODE_REDIRECT_WARNINGS` (module search, loaded data and caches, a parent Node channel); `BUN_OPTIONS` (arguments added
     to every Bun executable, including `--preload`) and `BUN_BE_BUN` (turns an executable compiled by Bun, Claude Code or
     OpenCode, into the Bun CLI); `LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`.
-  - Kept: `BUN_INSTALL`, `PNPM_HOME`, `npm_config_*` (read by installers, not launchers: pnpm's shim uses its own folder,
-    Bun's link points to the script or native binary; `BUN_INSTALL` only changes the Codex launcher indication
-    `CODEX_MANAGED_BY_BUN`), `NODE_EXTRA_CA_CERTS` (Node only warns if it cannot read it).
-  - Journal: `turn.started.engineEnvWithheld` gives excluded names, never a value (`Engine::withheld_env`, empty for an
-    engine without a process); absent when nothing is excluded. A sub-agent (`delegate`) is filtered the same way;
-    `agent.started` does not repeat the names, those of the turn that launched it apply to it.
+  - The Codex and Claude Code engine launchers retain `BUN_INSTALL`, `PNPM_HOME` and `npm_config_*`. These are
+    installer settings; `BUN_INSTALL` only changes Codex's `CODEX_MANAGED_BY_BUN` indication.
+  - ACP sessions, side commands, interactive login programs and host version and maintenance probes start from an empty environment. The
+    shared allowlist in `termorcharness-engine-acp` includes the login shell's PATH, locale and terminal settings,
+    platform startup variables, proxies, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE` and safe `NODE_OPTIONS`
+    as checked by `engine_env::passes`. Commands add the agent's profile or private probe folders explicitly.
+    Login scripts read allowlisted variables, including `TERM`, `COLORTERM`, `LANG`, proxies and CA settings, from the
+    environment of the terminal that runs them. They omit `NODE_OPTIONS`, whose value check runs in the Rust launchers.
+    The private script remains available for manual login. It stores the names of inherited variables and passes their
+    values through an anonymous pipe to a clean shell, which exports them before executing the login program.
+  - Journal: `turn.started.engineEnvWithheld` reports names of withheld launcher variables, never values
+    (`Engine::withheld_env`). ACP records which tracked host values the prepared session command withheld, including
+    `NODE_OPTIONS` when the command excludes it. The field is absent when no tracked variable is excluded.
+    A sub-agent (`delegate`) uses the same filter. `agent.started` carries no separate list.
   Tests: offline unit tests (`engine_env`, `program_support` with pnpm 11 layout); real installations, ignored by default
   because they require the network and all three installers (in a temporary folder, never the user's installations):
   `TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test -p termorcharness-engine-codex --test installers -- --ignored` and
@@ -174,7 +181,7 @@ nested: the flag still applies only to termorcharness mode.
   under the sandbox (`initialize` replied, without a model turn), with and without
   `NODE_OPTIONS=--require <file under /var/folders>`; previously, npm and Bun Codex failed with this `NODE_OPTIONS`, and
   pnpm installations always failed. npm and Bun Claude Code is a native binary: it did not already read `NODE_OPTIONS`.
-  OpenCode (ACP agent) receives the same filtering; its contract was not rerun. Linux (Landlock) and Windows: not measured.
+  Those installer measurements were on macOS only.
 - **Login and quotas**: `claude auth login`, `claude auth status`, `get_usage` and the catalog (`initialize`) read by the
   app use a configuration without an engine profile, as before: the flag does not change them. The CLI (`status`,
   `usecase`, `bench`) launches its engines with the profile, now by default; `--in-place` adds the task folder to reads,
@@ -187,11 +194,15 @@ nested: the flag still applies only to termorcharness mode.
     account signs in as one of termorcharness's own, `provider-instances.md`), and "Réglages → Sandbox" says so. On macOS, the profile opens `~/.claude`, `~/.claude.json` and its
     neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login (`tests/cli_login.rs`, ignored
     by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
-  - OpenCode's kernel ACP driver (CLI and bench) on Linux; the app's native driver is not concerned, it runs outside the
-    sandbox (see above). Its local server requires `Services::EngineLoopback`, which Landlock cannot enforce (it filters
-    TCP by port, never by host). Decision: refuse at startup through `loopback_unsandboxable` in `termorcharness-engine-acp`
-    (before the launcher), which says to turn off the flag to use it, with the kernel remaining isolated; never silently
-    launch outside the sandbox. OpenCode is still experimental (dev feature `acp`); not measured on a Linux machine on
-    08/11/2026 (the unit test only exercises the refusal there under Landlock).
+  - OpenCode (a kernel engine over ACP) where `loopback_status` fails: Windows (an AppContainer reaches the
+    loopback only through an exemption that needs an administrator and opens every local service), or a Linux kernel
+    whose launcher cannot give a network namespace with an ephemeral port (`--probe-loopback`). Its local server requires
+    `Services::EngineLoopback`. Decision: refuse at startup through `loopback_unsandboxable` in
+    `termorcharness-engine-acp` (before the launcher), which names the missing prerequisite and says to turn off the flag
+    to use it, with the kernel remaining isolated; never silently launch outside the sandbox. On Linux it runs in its own
+    network namespace since 01/12/2026 (measured with OpenCode 2.2.6, see [Linux](linux.md)). `harness_engines` lists
+    OpenCode `enabled: false` with its `unavailable` reason, whatever its own settings say
+    (`engines::loopback_refusal`): on Windows, whose refusal no setting lifts, and on Linux while
+    `engine.sandbox` is on and the probe fails, saying to turn the flag off.
 - Neither the managed Python environment (DEV-ESC-83, owned by the kernel) nor value masking (DEV-ESC-84, on the
   harness side) uses the engine profile.

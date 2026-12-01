@@ -224,80 +224,6 @@ fn purge_preserves_external_symlink_and_hardlink_targets_and_removes_readonly_py
 }
 
 #[test]
-fn external_opencode_stop_survives_reset_retry_and_startup_recovery() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        for recovered in [false, false, true] {
-            for (request, status, body) in [
-                ("GET /api/info ", "200 OK", r#"{"version":"2.0.0"}"#),
-                (
-                    "DELETE /api/session/ses_reset/inbox/msg_test ",
-                    "404 Not Found",
-                    "",
-                ),
-                (
-                    "POST /api/session/ses_reset/interrupt?resume=false ",
-                    if recovered {
-                        "200 OK"
-                    } else {
-                        "500 Internal Server Error"
-                    },
-                    r#"{"data":{"interrupted":true}}"#,
-                ),
-            ] {
-                let (mut socket, _) = listener.accept().unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = BufReader::new(&mut socket);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                assert!(line.starts_with(request), "unexpected request: {line}");
-                while line != "\r\n" {
-                    line.clear();
-                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                }
-                write!(
-                    socket,
-                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            }
-        }
-    });
-    let root = tempfile::tempdir().unwrap();
-    let data = termorcharness_platform::canonicalize(root.path())
-        .unwrap()
-        .join("data");
-    let host = populated(&data);
-    std::fs::write(
-        data.join("opencode-native.json"),
-        json!({"enabled":true,"serverUrl":url}).to_string(),
-    )
-    .unwrap();
-    crate::opencode_native::pending::record(&data, &url, "ses_reset", Some("msg_test")).unwrap();
-    let fake = Fake::default();
-    for _ in 0..2 {
-        let error = host.reset_with(request(&data), &fake).unwrap_err();
-        assert!(error.contains("arrêt OpenCode non confirmé"), "{error}");
-        assert!(data.join("journal.sqlite3").exists());
-        let manifest = manifest::read(&data).unwrap().unwrap();
-        assert!(!manifest.done("sessions"));
-        assert!(fake.calls().is_empty());
-    }
-    drop(host);
-    let report = resume_with(&data, &fake).unwrap();
-    assert!(report.phases_done.iter().any(|phase| phase == "purge"));
-    assert!(!data.exists());
-    server.join().unwrap();
-}
-
-#[test]
 fn failed_rename_preserves_all_data_and_resumes_without_repeating_completed_effects() {
     let root = tempfile::tempdir().unwrap();
     let data = termorcharness_platform::canonicalize(root.path())
@@ -444,6 +370,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         request_review: false,
         consigne: "test".into(),
         attachments: Vec::new(),
+        images: Vec::new(),
         model: None,
         permission_mode: None,
     };
@@ -457,6 +384,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         request_review: false,
         consigne: "test".into(),
         attachments: Vec::new(),
+        images: Vec::new(),
         model: None,
         permission_mode: None,
     };

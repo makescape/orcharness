@@ -150,7 +150,7 @@ impl HarnessHost {
             reads
                 .borrow_mut()
                 .entry(key)
-                .or_insert_with(|| super::version::read_version(path, &scratch, true))
+                .or_insert_with(|| super::version::read_engine(engine.id(), path, &scratch, true))
                 .clone()
         };
         let mut choice = engine.program_reading(data_dir, read).ok_or_else(|| {

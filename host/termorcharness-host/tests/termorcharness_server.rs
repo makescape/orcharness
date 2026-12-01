@@ -70,8 +70,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// A HOME with termorcharness's data: no Python environment to download, and the engine
-/// sandbox as `engine_sandbox` says (OpenCode, the scripted agent here, is refused
-/// under it on Landlock, as in the Linux app).
+/// sandbox as `engine_sandbox` says.
 fn home(dir: &Path, name: &str, engine_sandbox: bool) -> PathBuf {
     use termorcharness_core::flags::{write_file, Flag};
     let home = dir.join(name);
@@ -225,8 +224,8 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
     window.call("server_shutdown", Value::Null).unwrap();
     drop((window, server));
 
-    // OpenCode needs the loopback, which Landlock cannot give alone: the engine sandbox
-    // off for the scripted agent, the kernel still isolated.
+    // What follows checks the kernel's confinement alone: the engine sandbox off for the
+    // scripted agent, the kernel still isolated.
     let data = home.join(".termorcharness").join("data");
     termorcharness_core::flags::write_file(
         &data,

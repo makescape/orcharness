@@ -25,6 +25,8 @@ struct Runtime {
     /// How many review answers are cut by an API error the session survives.
     review_cuts: usize,
     review_output_cut: bool,
+    /// The session it is asked to restore is gone (an ACP agent refusing `session/load`).
+    refuse_restore: bool,
 }
 impl Runtime {
     fn new(review: &str, cells: &[&str]) -> Self {
@@ -39,6 +41,7 @@ impl Runtime {
             review_persists: false,
             review_cuts: 0,
             review_output_cut: false,
+            refuse_restore: false,
         }
     }
 }
@@ -53,6 +56,9 @@ impl Engine for Runtime {
         self.session.clone()
     }
     fn restore_session(&mut self, id: &str) -> Result<(), EngineError> {
+        if self.refuse_restore {
+            return Err(EngineError(format!("session {id} not found")));
+        }
         self.session = Some(id.into());
         Ok(())
     }
@@ -578,6 +584,46 @@ fn context_resumes_only_after_a_complete_turn_and_reset_retains_history() {
     assert_eq!(second.session.as_deref(), Some("session-1"));
     let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
     assert!(events.iter().any(|e| e.kind == "runtime.resumed"));
+    h.close_task(t).unwrap();
+}
+
+/// A session the engine no longer has is not left with "restored separately" alone: the
+/// refusal is journaled and the context is rebuilt from the journal for the new session.
+#[test]
+fn a_refused_restore_rebuilds_the_context() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h.create_task(&repo, "runtime-refused", "HEAD").unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            context: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut first = Runtime::new("", &[]);
+    h.run_turn(&mut t, "Remember CEDAR", &mut first).unwrap();
+    let mut second = Runtime::new("", &[]);
+    second.refuse_restore = true;
+    h.run_turn(&mut t, "Continue", &mut second).unwrap();
+    let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
+    assert!(events.iter().any(|e| e.kind == "runtime.resume_refused"));
+    assert!(events.iter().any(|e| e.kind == "runtime.reconstructed"));
+    assert!(!events.iter().any(|e| e.kind == "runtime.resumed"));
+    let prompt = second.calls.lock().unwrap()[0].clone();
+    assert!(
+        prompt.contains("Conversation checkpoint") && prompt.contains("Remember CEDAR"),
+        "{prompt}"
+    );
     h.close_task(t).unwrap();
 }
 

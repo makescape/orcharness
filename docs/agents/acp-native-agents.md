@@ -3,8 +3,10 @@
 # Native ACP agents
 
 Status: **accepted** 01/12/2026, with the isolation exception granted by the user that day; milestone 1 in progress.
-This driver stands on its own: it neither builds on nor changes the existing OpenCode integrations (OpenCode is
-another third-party harness, out of scope here).
+This driver stands on its own: it neither builds on nor changes OpenCode's integration. OpenCode is a kernel engine
+(01/12/2026: its ACP agent on termorcharness kernel tools only, `run_code` and `delegate` when the task delegates,
+under the engine sandbox, [acp-agents.md](acp-agents.md)); its former native
+driver is removed and was never this one.
 
 ## Goal
 
@@ -21,7 +23,7 @@ driver is also refused on Windows (`bridge/mod.rs:106`), the main development ma
 
 ## Non-goals
 
-- OpenCode, in any form: it is not an agent of this driver, and its integrations are neither reused nor migrated.
+- OpenCode, in any form: it is not an agent of this driver; it stays a kernel engine of the ACP driver.
 - Replacing the kernel-mode ACP driver: an agent whose tools can be removed and replaced by `run_code` should keep
   using it.
 - Reading, copying or refreshing an agent's credentials (OS keyring, OAuth tokens, token files), for any purpose,
@@ -58,6 +60,9 @@ termorcharness-host
 
 A native agent is described by the same `AcpAgent` as a kernel one (id, program, arguments, `agentInfo.name`,
 validated version, environment), listed in `NATIVE_AGENTS`, never in `AGENTS`: the kernel driver never starts it.
+Native launches use the same environment allowlist as the [kernel driver](acp-agents.md#acp-agents).
+The `agy` descriptor adds the profile directory variables and, on Linux, the session bus and runtime directory
+for its existing login and OS keyring.
 `AcpEngine::connect` starts the FIFO bridge unconditionally (`engine/mod.rs:106`) and `client.rs` turns `fs/*` and
 `terminal/*` into `run_code` cells: the native engine shares neither.
 
@@ -104,6 +109,9 @@ but do not stop it.
 
 - The agent keeps its own login and profile; termorcharness has no account for it (`AuthMethod::AgentProviders`). It
   never reads the keyring or credential files.
+  Sessions add the profile variables explicitly to the [ACP environment allowlist](permission-modes.md#engine-sandbox-enginesandbox).
+  On Linux this includes `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` when set, so agy can reach the user's keyring.
+  Host program discovery applies the same allowlist with a private home and XDG folders.
 - Milestone 1 login: the user signs in once by running `agy` in their own terminal; an agent that answers that it is
   not signed in fails the turn with that hint in French. An in-app login script (`agy acp --login`, 0700, no secret)
   comes later.

@@ -685,6 +685,16 @@ pub trait Engine: Send {
     fn restore_session(&mut self, _session: &str) -> Result<(), EngineError> {
         Err(EngineError("reprise native indisponible".into()))
     }
+    /// The engine keeps its conversations and takes one back by its id
+    /// ([`Self::restore_session`]) whatever the runtime options: a reopened task goes on in
+    /// it rather than from a recap (an ACP agent that declares `loadSession`). Its id is
+    /// the `sessionId` of its last `engine.<id>.init`.
+    fn loads_sessions(&self) -> bool {
+        false
+    }
+    /// The cost in US dollars of the session the engine loads again, as it last reported
+    /// it (journaled): its next cost counts from there, never from less.
+    fn set_session_cost(&mut self, _usd: f64) {}
     fn reset_context(&mut self) -> Result<(), EngineError> {
         Err(EngineError(
             "reconstruction du contexte indisponible".into(),
@@ -746,6 +756,21 @@ pub trait Engine: Send {
     fn set_mode(&mut self, _mode: PermissionMode) -> Result<(), EngineError> {
         Ok(())
     }
+    /// The images the user joined to the next prompt, checked at the RPC boundary
+    /// ([`ToolImage::from_data_url`]). The next [`Engine::start_turn`] or
+    /// [`Engine::continue_turn`] sends them with its text, takes them, and journals their
+    /// references only ([`user_images`]); a later call replaces any not sent yet, so the host
+    /// calls it before each of its turns, with no image too. An engine that cannot show an
+    /// image to its model refuses any.
+    fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+        if images.is_empty() {
+            Ok(())
+        } else {
+            Err(EngineError(
+                "ce moteur ne prend pas d’image jointe à un message".into(),
+            ))
+        }
+    }
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError>;
     /// Send a follow-up prompt within the current harness turn.
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
@@ -756,6 +781,12 @@ pub trait Engine: Send {
     /// when `next` subsequently fails. Reset for each new turn.
     fn prompt_accepted(&self) -> bool {
         true
+    }
+    /// Whether the last `start_turn` failed because the engine refused the model or effort
+    /// it was set to ([`Self::set_model`]), before sending the message. Reset by each
+    /// `start_turn`.
+    fn model_refused(&self) -> bool {
+        false
     }
     /// Whether the error `next` just returned left a session that a new turn continues
     /// from: a response cut by the model's output limit, an overloaded API. The harness then
@@ -777,10 +808,12 @@ pub trait Engine: Send {
     /// `last` answers the previous tool call or permission request, if any.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError>;
     /// The stop of the turn about to run, given before its first request. The engine
-    /// looks at it in its receive loop, every [`STOP_POLL`], only once it read that the
-    /// provider took this prompt ([`Engine::prompt_accepted`]), through
-    /// [`StopProbe::check`], and then returns that error at once, its pending tool
-    /// unanswered and its turn left for `stop_with_usage`. Nothing by default: such an
+    /// looks at it in its receive loop, every [`STOP_POLL`], through [`StopProbe::check`],
+    /// usually once it read that the provider took this prompt
+    /// ([`Engine::prompt_accepted`]); Claude Code looks from its start (`initialize`
+    /// included: `start_turn` then fails with it, and the harness ends the turn as stopped)
+    /// and interrupts the request itself. It then returns that error at once, its turn left for
+    /// `stop_with_usage`. Nothing by default: such an
     /// engine sees a stop only between two steps.
     fn watch_stop(&mut self, _stop: StopProbe) {}
     /// Drivers with a bounded receive loop also check the guard while waiting.
@@ -813,6 +846,16 @@ pub trait Engine: Send {
     /// engine without a process of its own.
     fn exited(&mut self) -> Option<EngineExit> {
         None
+    }
+}
+
+/// What the journal keeps of the images the user joined to a prompt
+/// ([`Engine::attach_images`]): `engine.user_images`, each by its sha256, size and label,
+/// never its bytes.
+pub fn user_images(images: &[ToolImage]) -> EngineStep {
+    EngineStep::Event {
+        kind: "user_images".into(),
+        payload: json!({ "images": images }),
     }
 }
 

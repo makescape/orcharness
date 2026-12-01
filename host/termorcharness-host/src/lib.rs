@@ -301,6 +301,9 @@ impl HarnessHost {
         let Ok(ready) = self.ready_ref() else {
             return;
         };
+        if !ready.flags.on(Flag::PythonEnv) {
+            return;
+        }
         let harness = Arc::clone(&ready.harness);
         let spawned =
             ready
@@ -324,5 +327,3 @@ impl HarnessHost {
         }
     }
 }
-
-pub mod opencode_native;

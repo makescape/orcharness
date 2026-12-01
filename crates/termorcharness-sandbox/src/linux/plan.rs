@@ -7,6 +7,10 @@ use std::path::PathBuf;
 
 /// First argument after the launch flag that asks for a probe only.
 pub(crate) const PROBE: &str = "--probe";
+/// First argument after the launch flag that asks for a probe of what
+/// `Services::EngineLoopback` needs: a network namespace with its loopback up, and
+/// Landlock's rule on ephemeral ports.
+pub(crate) const PROBE_LOOPBACK: &str = "--probe-loopback";
 /// Bench build only: first argument that asks for a probe of the mode without
 /// namespaces (`landlock_only`). Unknown to the default build.
 #[cfg(feature = "container")]
@@ -33,6 +37,10 @@ pub(crate) struct Plan {
     pub record: Option<PathBuf>,
     pub denied: Vec<PathBuf>,
     pub services: Services,
+    /// `Services::EngineLoopback` only: the machine's local ports reached at the same
+    /// port of the child's loopback. Within the launcher, the ports the egress helper
+    /// connects to (`egress`).
+    pub loopback_ports: Vec<u16>,
     pub program: PathBuf,
     pub args: Vec<OsString>,
     /// Confined by Landlock, seccomp and dropped capabilities alone, in the
@@ -46,6 +54,7 @@ pub(crate) struct Plan {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Request {
     Probe,
+    ProbeLoopback,
     #[cfg(feature = "container")]
     ProbeLandlockOnly,
     Run(Plan),
@@ -56,12 +65,30 @@ fn services_name(services: Services) -> &'static str {
         Services::None => "none",
         Services::Engine => "engine",
         Services::Network => "network",
-        // Refused by `command` before any launch, and by the launcher if it ever gets here.
         Services::EngineLoopback => "engine-loopback",
     }
 }
 
 impl Plan {
+    /// Nothing to read, write or run, under `services`: a probe's, or the confinement
+    /// of the launcher's own helpers (`egress`).
+    pub fn nothing(services: Services) -> Self {
+        Plan {
+            writable: Vec::new(),
+            readable: Vec::new(),
+            protected: Vec::new(),
+            git: Vec::new(),
+            absent: Vec::new(),
+            record: None,
+            denied: Vec::new(),
+            services,
+            loopback_ports: Vec::new(),
+            program: PathBuf::new(),
+            args: Vec::new(),
+            landlock_only: false,
+        }
+    }
+
     /// The launcher's arguments, after its flag: `--write P`… then `--`, the
     /// program and its arguments, untouched.
     pub fn to_args(&self) -> Vec<OsString> {
@@ -86,6 +113,10 @@ impl Plan {
             args.push("--absent-record".into());
             args.push(record.clone().into_os_string());
         }
+        for port in &self.loopback_ports {
+            args.push("--loopback-port".into());
+            args.push(port.to_string().into());
+        }
         args.push("--services".into());
         args.push(services_name(self.services).into());
         args.push("--".into());
@@ -98,23 +129,14 @@ impl Plan {
 /// Reads the arguments written by [`Plan::to_args`], or a probe.
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request, String> {
     let mut args = args.into_iter();
-    let mut plan = Plan {
-        writable: Vec::new(),
-        readable: Vec::new(),
-        protected: Vec::new(),
-        git: Vec::new(),
-        absent: Vec::new(),
-        record: None,
-        denied: Vec::new(),
-        services: Services::None,
-        program: PathBuf::new(),
-        args: Vec::new(),
-        landlock_only: false,
-    };
+    let mut plan = Plan::nothing(Services::None);
     let mut first = true;
     while let Some(flag) = args.next() {
         if first && flag == OsStr::new(PROBE) {
             return Ok(Request::Probe);
+        }
+        if first && flag == OsStr::new(PROBE_LOOPBACK) {
+            return Ok(Request::ProbeLoopback);
         }
         #[cfg(feature = "container")]
         if first && flag == OsStr::new(PROBE_LANDLOCK_ONLY) {
@@ -128,6 +150,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
         }
         first = false;
         if flag == OsStr::new("--") {
+            if !plan.loopback_ports.is_empty() && plan.services != Services::EngineLoopback {
+                return Err("ports locaux transmis hors du réseau local d'un moteur".into());
+            }
             let program = args.next().ok_or("programme manquant après --")?;
             plan.program = PathBuf::from(program);
             plan.args = args.collect();
@@ -144,14 +169,19 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
             Some("--protect-absent") => plan.absent.push(value.into()),
             Some("--absent-record") => plan.record = Some(value.into()),
             Some("--deny") => plan.denied.push(value.into()),
+            Some("--loopback-port") => plan.loopback_ports.push(
+                value
+                    .to_str()
+                    .and_then(|port| port.parse().ok())
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| format!("port local invalide : {}", value.to_string_lossy()))?,
+            ),
             Some("--services") => {
                 plan.services = match value.to_str() {
                     Some("none") => Services::None,
                     Some("engine") => Services::Engine,
                     Some("network") => Services::Network,
-                    Some("engine-loopback") => {
-                        return Err("réseau local d'un moteur refusé sous Linux".into())
-                    }
+                    Some("engine-loopback") => Services::EngineLoopback,
                     _ => return Err(format!("services inconnus : {}", value.to_string_lossy())),
                 }
             }
@@ -176,6 +206,7 @@ mod tests {
             record: None,
             denied: vec!["/home".into()],
             services: Services::Engine,
+            loopback_ports: Vec::new(),
             program: "/usr/bin/python3".into(),
             // Arguments that look like the launcher's own stay the program's.
             args: vec!["--write".into(), "--".into(), "-I".into()],
@@ -193,7 +224,20 @@ mod tests {
             record: Some("/data/scratch/.sandbox-placeholders".into()),
             ..plan
         };
-        assert_eq!(parse(guarded.to_args()).unwrap(), Request::Run(guarded));
+        assert_eq!(
+            parse(guarded.to_args()).unwrap(),
+            Request::Run(guarded.clone())
+        );
+        let loopback = Plan {
+            services: Services::EngineLoopback,
+            loopback_ports: vec![11434, 8080],
+            ..guarded
+        };
+        assert_eq!(parse(loopback.to_args()).unwrap(), Request::Run(loopback));
+        assert_eq!(
+            parse([OsString::from(PROBE_LOOPBACK)]).unwrap(),
+            Request::ProbeLoopback
+        );
     }
 
     /// The mode without namespaces exists in the bench build only: the default
@@ -209,6 +253,7 @@ mod tests {
             record: None,
             denied: vec!["/root".into()],
             services: Services::None,
+            loopback_ports: Vec::new(),
             program: "/usr/bin/python3".into(),
             args: vec!["--landlock-only".into()],
             landlock_only: true,
@@ -238,6 +283,31 @@ mod tests {
             &["--services", "all", "--", "/bin/true"],
             &["--other", "x", "--", "/bin/true"],
             &["--"],
+            // A forwarded port: a number, never 0, and for the loopback of an engine only.
+            &[
+                "--loopback-port",
+                "x",
+                "--services",
+                "engine-loopback",
+                "--",
+                "/bin/true",
+            ],
+            &[
+                "--loopback-port",
+                "0",
+                "--services",
+                "engine-loopback",
+                "--",
+                "/bin/true",
+            ],
+            &[
+                "--loopback-port",
+                "80",
+                "--services",
+                "engine",
+                "--",
+                "/bin/true",
+            ],
         ] {
             assert!(parse(args(bad)).is_err(), "{bad:?}");
         }

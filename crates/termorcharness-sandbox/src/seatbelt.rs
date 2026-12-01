@@ -380,6 +380,7 @@ mod tests {
             readable: vec![],
             denied: vec![home.clone()],
             services: Services::None,
+            loopback_ports: Vec::new(),
         })
         .unwrap();
         assert!(policy.starts_with("(version 1)\n(deny default)"));
@@ -428,6 +429,7 @@ mod tests {
 
         let kernel = SandboxProfile {
             services: Services::None,
+            loopback_ports: Vec::new(),
             ..engine.clone()
         };
         let policy = seatbelt_policy(&kernel).unwrap();
@@ -464,6 +466,7 @@ mod tests {
         // A program given the network: any port, but no keychain and no preferences.
         let network = SandboxProfile {
             services: Services::Network,
+            loopback_ports: Vec::new(),
             ..engine.clone()
         };
         let policy = seatbelt_policy(&network).unwrap();
@@ -475,6 +478,7 @@ mod tests {
         // An engine with a server of its own: the engine's services and the loopback only.
         let loopback = SandboxProfile {
             services: Services::EngineLoopback,
+            loopback_ports: Vec::new(),
             ..engine
         };
         let policy = seatbelt_policy(&loopback).unwrap();
@@ -538,6 +542,7 @@ mod tests {
             readable: vec![],
             denied: vec![],
             services: Services::None,
+            loopback_ports: Vec::new(),
         };
         assert!(matches!(
             seatbelt_policy(&profile(odd)),
@@ -568,6 +573,7 @@ mod tests {
             readable: vec![],
             denied: vec![home.clone()],
             services: Services::Engine,
+            loopback_ports: Vec::new(),
         };
         let policy = seatbelt_policy(&profile(".claude.json")).unwrap();
         let home = termorcharness_platform::canonicalize(&home).unwrap();
@@ -622,6 +628,7 @@ mod tests {
             readable: vec![],
             denied: vec![],
             services: Services::None,
+            loopback_ports: Vec::new(),
         };
         let policy = seatbelt_policy(&profile).unwrap();
         let allow = policy.find("(allow file-write* (subpath").unwrap();

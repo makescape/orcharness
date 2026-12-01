@@ -9,7 +9,7 @@ is described in detail. When a detail page and this page disagree, the detail pa
 | --- | --- | --- |
 | The user, the machine host and its data directory | Yes | The host runs outside the sandbox with the user's rights. |
 | Code the model writes and runs in the kernel | No | The kernel sandbox and the host's permission policy on every HostCall ([permission modes](docs/agents/permission-modes.md)). |
-| The engine (Codex, Claude Code) | No | Its own sandbox profile, on by default ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox)). Not covered: OpenCode in the app (native driver) and `agy` (native ACP agent, on trial) run outside any sandbox, with the user's rights. |
+| The engine (Codex, Claude Code, OpenCode) | No | Its own sandbox profile, on by default ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox)). OpenCode's local server gets a loopback of its own: a network namespace on Linux, the machine's loopback on macOS; it is refused on Windows. Not covered: `agy` (native ACP agent, on trial) runs outside any sandbox, with the user's rights. |
 | Repository content: rules, skills, MCP servers, agents | Rules (`AGENTS.md`) are read regardless; the rest only after the user trusts the project | Declarations are fingerprinted; a changed one is dropped until trusted again ([project trust](docs/agents/project-trust.md)). |
 | MCP servers | No | Under a confining backend, a stdio server runs sandboxed, without network unless declared, and cannot read the worktree; on an SSH machine under `host` it runs unconfined. `mcp.call` has a card in Ask and Auto, none in Full access ([MCP servers](docs/agents/mcp-servers.md)). |
 | Web content | No | `termorcharness.fetch` connects only to addresses it has checked as public; search results are only checked to be HTTP(S) URLs with a host and may name any address, private ones included. Returned text and URLs are untrusted ([web access](docs/agents/web-access.md), `crates/termorcharness-core/src/harness/web.rs`). |
@@ -47,8 +47,9 @@ Per platform, for the kernel:
   not reproduced ([kernel Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files)).
 - **Linux** (Landlock and seccomp, in user, mount and PID namespaces): denied roots (`/home`, `/root`, `/tmp`,
   `/dev/shm`, `/run/user`, `/media`, `/mnt`, `$HOME`…) appear absent, and the rest of the file system the user can
-  read stays readable; no `socket(2)` (no TCP, UDP, Unix or netlink; `socketpair` stays allowed); no kernel keyring,
-  io_uring or terminal injection; nothing outside the namespace can be signalled or traced. Without Landlock ABI 4 and
+  read stays readable; no `socket(2)` (no TCP, UDP, Unix or netlink); `socketpair` allows only connected Unix pairs
+  (`SOCK_STREAM`, `SOCK_SEQPACKET`), a datagram or raw pair (`SOCK_DGRAM`, `SOCK_RAW`) is refused under every profile;
+  no kernel keyring, io_uring or terminal injection; nothing outside the namespace can be signalled or traced. Without Landlock ABI 4 and
   unprivileged user namespaces there is no backend and nothing starts ([Linux](docs/agents/linux.md)).
 - **Windows** (AppContainer, no administrator rights): reads what ACLs grant to the container (system locations open
   to every AppContainer included), not the user's profile under `C:\Users`; no network capability; protected paths are
@@ -145,8 +146,8 @@ rights. Two recent cases:
   values](docs/agents/taint.md#known-values-dev-esc-84-08112026)). Discovery is bounded: 3 folder levels below the
   root, 20,000 entries, 32 files, 64 KiB per file, dependency and build folders skipped, links not followed. Short or
   ordinary-looking values (under 8 characters, numbers, paths, `localhost`…) are excluded on purpose. A value printed
-  before its file is discovered, or written by the model itself, can reach the journal in clear. Results of OpenCode's
-  native tools go to the model as the engine sends them, unmasked; only the journal's copy is masked, and the task is
+  before its file is discovered, or written by the model itself, can reach the journal in clear. Results of a native
+  agent's own tools (`agy`) go to the model as the engine sends them, unmasked; only the journal's copy is masked, and the task is
   tainted instead ([taint](docs/agents/taint.md), `crates/termorcharness-core/src/harness/turn/native.rs`).
 - **Taint**: a task that may have seen a secret, as far as the harness observes it, is tainted for its whole life. In
   Ask and Auto, each recognized exit (`mcp.call`, `secret.call`, web HostCalls, native exits) then needs its own

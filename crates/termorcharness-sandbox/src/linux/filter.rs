@@ -17,6 +17,15 @@ use std::collections::BTreeMap;
 /// netlink that the resolver and `getifaddrs` read.
 const NETWORK_FAMILIES: [i32; 3] = [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK];
 
+/// Types of `socketpair(2)` refused whatever the profile: a datagram Unix socket
+/// (`SOCK_RAW` is its alias) may `sendto` any socket named by a path, the journal's
+/// included, which neither Landlock below ABI 9 nor the network namespace holds. A
+/// stream or seqpacket pair is connected for good and reaches only its twin.
+const PAIR_TYPES_REFUSED: [i32; 2] = [libc::SOCK_DGRAM, libc::SOCK_RAW];
+/// The type bits of `socketpair`'s second argument, without `SOCK_CLOEXEC` and
+/// `SOCK_NONBLOCK`.
+const SOCK_TYPE_MASK: u64 = 0xf;
+
 /// Refused whatever the profile, with `EPERM`.
 const REFUSED: [libc::c_long; 6] = [
     libc::SYS_keyctl,
@@ -30,12 +39,12 @@ const REFUSED: [libc::c_long; 6] = [
 /// The families of `socket(2)` a profile may open: none for the kernel, IP
 /// and netlink for the others. Never a Unix socket, as under Seatbelt: neither
 /// the SSH agent, D-Bus and the secret stores behind it, nor a socket left in
-/// the worktree. `socketpair(2)`, which reaches nobody, stays allowed.
+/// the worktree. `socketpair(2)` stays allowed for the connected types alone
+/// ([`PAIR_TYPES_REFUSED`]).
 pub(crate) fn families(services: Services) -> &'static [i32] {
     match services {
-        // EngineLoopback is refused before any launch: closed if it ever gets here.
-        Services::None | Services::EngineLoopback => &[],
-        Services::Engine | Services::Network => &NETWORK_FAMILIES,
+        Services::None => &[],
+        Services::Engine | Services::EngineLoopback | Services::Network => &NETWORK_FAMILIES,
     }
 }
 
@@ -72,6 +81,20 @@ fn program_with(
         vec![SeccompRule::new(conditions).map_err(error)?]
     };
     rules.insert(libc::SYS_socket, socket);
+    let pairs = PAIR_TYPES_REFUSED
+        .into_iter()
+        .map(|kind| {
+            SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::MaskedEq(SOCK_TYPE_MASK),
+                kind as u64,
+            )
+            .and_then(|condition| SeccompRule::new(vec![condition]))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    rules.insert(libc::SYS_socketpair, pairs);
     // A terminal inherited from the user's shell: no keystrokes pushed into it.
     // An ioctl request is a c_ulong with glibc, a c_int with musl (termorcharness-server).
     #[allow(clippy::unnecessary_cast)]
@@ -194,12 +217,21 @@ mod tests {
     #[test]
     fn the_kernel_opens_no_socket_and_nothing_opens_a_unix_one() {
         assert!(families(Services::None).is_empty());
-        for services in [Services::Engine, Services::Network] {
+        for services in [
+            Services::Engine,
+            Services::EngineLoopback,
+            Services::Network,
+        ] {
             let allowed = families(services);
             assert!(allowed.contains(&libc::AF_INET) && allowed.contains(&libc::AF_INET6));
             assert!(!allowed.contains(&libc::AF_UNIX) && !allowed.contains(&libc::AF_PACKET));
         }
-        for services in [Services::None, Services::Engine, Services::Network] {
+        for services in [
+            Services::None,
+            Services::Engine,
+            Services::EngineLoopback,
+            Services::Network,
+        ] {
             assert!(!program(services).unwrap().is_empty());
         }
     }

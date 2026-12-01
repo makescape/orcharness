@@ -186,6 +186,14 @@ impl AcpEngine {
                     "measured": true, "used": update["used"], "size": update["size"],
                     "cost": update["cost"],
                 }));
+                if let Some(usd) = usd_cost(&update["cost"]).filter(|_| provider) {
+                    // The session's cost only rises: a total that went down (the agent's own
+                    // accounting) lowers nothing. The turn costs what it rose by since the
+                    // turn started, whatever the order of its reports (10, 11, 10: 1).
+                    let session = self.session_cost.map_or(usd, |s| s.max(usd));
+                    self.session_cost = Some(session);
+                    self.turn_cost = Some((session - self.turn_cost_from).max(0.0));
+                }
             }
             "current_mode_update" => {
                 if let (Some(session), Some(mode)) =
@@ -232,15 +240,34 @@ impl AcpEngine {
                 payload: json!({ "stopReason": reason }),
             });
         }
+        let model = self.session.as_ref().and_then(|s| s.model.clone());
+        let model = model.or_else(|| self.config.model.clone());
         let usage = match result.get("usage").filter(|u| u.is_object()) {
             Some(usage) => {
-                let model = self.session.as_ref().and_then(|s| s.model.clone());
-                let tokens = turn_tokens(usage, model.or_else(|| self.config.model.clone()));
+                let tokens = TokenUsage {
+                    cost_usd: self.turn_cost,
+                    ..turn_tokens(usage, model)
+                };
                 self.steps.push_back(EngineStep::Usage(vec![tokens]));
                 json!({ "measured": true, "stopReason": reason, "usage": usage })
             }
-            None => json!({ "measured": false, "stopReason": reason }),
+            None => {
+                // A cost without tokens still counts against the budget in dollars.
+                if let Some(usd) = self.turn_cost.filter(|usd| *usd > 0.0) {
+                    self.steps.push_back(EngineStep::Usage(vec![TokenUsage {
+                        model,
+                        cost_usd: Some(usd),
+                        ..TokenUsage::default()
+                    }]));
+                }
+                json!({ "measured": false, "stopReason": reason })
+            }
         };
+        // The session's cost as the budget knows it: where a session loaded again counts from.
+        let mut usage = usage;
+        if let Some(usd) = self.session_cost {
+            usage["sessionUsd"] = json!(usd);
+        }
         self.steps.push_back(EngineStep::Event {
             kind: self.kind("usage"),
             payload: usage,
@@ -276,6 +303,16 @@ impl AcpEngine {
     }
 }
 
+/// `usage_update.cost` (`{ "amount", "currency" }`) when it is in US dollars: the only
+/// currency the budget counts. Any other, or an amount that is not a positive number, is
+/// no cost: the price table counts the tokens then.
+pub(crate) fn usd_cost(cost: &Value) -> Option<f64> {
+    (cost["currency"].as_str()?.eq_ignore_ascii_case("USD"))
+        .then(|| cost["amount"].as_f64())
+        .flatten()
+        .filter(|usd| usd.is_finite() && *usd >= 0.0)
+}
+
 /// The `usage` of an ACP turn, for the budget. ACP does not say whether its input
 /// includes what was read from the cache, nor its output the reasoning: both are
 /// counted apart, the larger reading, rather than too little.
@@ -288,6 +325,7 @@ pub(crate) fn turn_tokens(usage: &Value, model: Option<String>) -> TokenUsage {
         cache_write: 0,
         cache_write_long: field("cachedWriteTokens"),
         output: field("outputTokens") + field("thoughtTokens"),
+        cost_usd: None,
     }
 }
 
@@ -305,5 +343,20 @@ mod usage_tests {
         assert_eq!(tokens.total(), 30);
         assert_eq!((tokens.output, tokens.cache_write_long), (8, 4));
         assert_eq!(turn_tokens(&json!({}), None).total(), 0);
+    }
+
+    #[test]
+    fn only_a_cost_in_us_dollars_is_a_cost() {
+        assert_eq!(
+            usd_cost(&json!({ "amount": 0.42, "currency": "USD" })),
+            Some(0.42)
+        );
+        assert_eq!(
+            usd_cost(&json!({ "amount": 0.42, "currency": "EUR" })),
+            None
+        );
+        assert_eq!(usd_cost(&json!({ "amount": -1, "currency": "USD" })), None);
+        assert_eq!(usd_cost(&json!({ "currency": "USD" })), None);
+        assert_eq!(usd_cost(&Value::Null), None);
     }
 }

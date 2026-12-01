@@ -35,7 +35,8 @@ FAKE_TURN=cut_tool  the first FAKE_CUTS prompts (default 1) stream a response cu
                    later prompts as `tool`; counted in `<FAKE_LOG>.cuts`, across processes
 FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests during interruption
 FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
-FAKE_TURN=stall_success / stall_auth a natural result arrives before the interrupt receipt
+FAKE_TURN=stall_success / stall_auth / stall_503 a natural result (a success, signed out, a 503) arrives
+                   before the interrupt receipt
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
 FAKE_TURN=compaction  Claude Code compacts its context once, fails a second time, then the turn goes on as `tool`
 FAKE_TURN=started_hang  the model starts answering (a text frame), then nothing more
@@ -50,9 +51,23 @@ FAKE_TURN=other_session  for FAKE_FOR seconds, every 0.1 s, a main-thread text d
                    session (`S2`, no prompt echo), then nothing more
 FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, then a cut by the
                    output limit before any answer; the retry hangs until interrupted
+FAKE_TURN=api_retry  for FAKE_FOR seconds (default 2.5), an `api_retry` every 0.3 s (529, overloaded) and
+                   nothing else, then the turn goes on as `tool`
+FAKE_MODE_DELAY=s  `set_permission_mode` is applied at once, then answered s seconds late
+FAKE_INIT_DELAY=s  `initialize` is answered s seconds late (a cold start), after its MCP handshake
+FAKE_LATE=s        the interrupted turn's last answer (no prompt echo) and its aborted result come s
+                   seconds after the interrupt's receipt
+FAKE_RESUMED=1     prompts after the first get no system/init and start with an answer without echo, as a
+                   resumed session's may
+FAKE_INTERRUPT_ERROR=s  `interrupt` answered with an error (as the bridge when `session.interrupt()` fails),
+                   then the running turn ends naturally s seconds later
+FAKE_INTERRUPT_IGNORE=1  `interrupt` never answered, and the running turn never ends
+FAKE_ABORT_OUTPUT=n  output tokens the aborted result of an interrupt reports (default 0)
+FAKE_MODE_FAIL=1   the first `set_permission_mode` is answered with an error
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
+FAKE_REFUSE_EFFORT=1  `apply_flag_settings` that sets an effort is refused (other controls succeed)
 FAKE_CODE=...      code of the run_code call (default: an addition)
 """
 import json
@@ -74,6 +89,7 @@ cut_done = False
 stall_done = False
 reasoning_cut_done = False
 prompt_id = None
+mode_failed = [False]
 REASONING = "PLAN-7: route the nets along the west corridor, then verify clearance."
 
 
@@ -185,7 +201,8 @@ def interrupt():
 
 
 def interrupted_result():
-    output = 128000 if os.environ.get("FAKE_TURN") == "reasoning_retry_tool" else 0
+    output = 128000 if os.environ.get("FAKE_TURN") == "reasoning_retry_tool" else int(
+        os.environ.get("FAKE_ABORT_OUTPUT", "0"))
     send({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": "S1",
           "user_message_uuid": prompt_id, "terminal_reason": "aborted_streaming",
           "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0], "errors": [],
@@ -193,8 +210,18 @@ def interrupted_result():
                     "output_tokens": output}})
 
 
+def prompt_text(content):
+    """The text of a user message: a string, or the text blocks of a content array (its
+    image blocks are only counted, as a model would not repeat their base64)."""
+    if isinstance(content, str):
+        return content
+    log({"user_images": sum(1 for block in content if block.get("type") == "image")})
+    return "\n".join(block["text"] for block in content if block.get("type") == "text")
+
+
 def start_turn(prompt, user_uuid):
     global prompt_id
+    prompt = prompt_text(prompt)
     with turn_lock:
         prompt_id = user_uuid
         interrupted.clear()
@@ -205,14 +232,29 @@ def start_turn(prompt, user_uuid):
         pass
 
 
+prompts_seen = [0]
+
+
 def run_turn(prompt):
     mode = os.environ.get("FAKE_TURN", "tool")
     web = mode == "web_search"
     tools = ["WebSearch"] if web else os.environ.get("FAKE_TOOLS", "mcp__kernel__run_code").split(",")
+    prompts_seen[0] += 1
+    if os.environ.get("FAKE_RESUMED") == "1" and prompts_seen[0] > 1:
+        assistant([{"type": "text", "text": "Resumed answer."}], api=request(0, 0))
+    else:
+        send_init(tools)
+    run_mode(prompt, mode, web)
+
+
+def send_init(tools):
     send({"type": "system", "subtype": "init", "session_id": "S1", "tools": tools, "model": "claude-fake",
           "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": permission_mode,
           "capabilities": ["interrupt_receipt_v1"],
           "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
+
+
+def run_mode(prompt, mode, web):
     if web:
         api = {**request(0, 0), "model": "claude-sonnet-5"}
         assistant([{"type": "tool_use", "name": "WebSearch", "id": "web-1",
@@ -248,7 +290,7 @@ def run_turn(prompt):
                   resumed=mode == "reasoning_resumable")
         result()
         return
-    if mode in ("stall_once", "ping_once", "stall_success", "stall_auth") and not stall_done:
+    if mode in ("stall_once", "ping_once", "stall_success", "stall_auth", "stall_503") and not stall_done:
         stall_done = True
         if mode == "ping_once":
             log({"pings_started_at": time.monotonic()})
@@ -256,6 +298,16 @@ def run_turn(prompt):
                 send({"type": "stream_event", "event": {"type": "ping"},
                       "parent_tool_use_id": None, "session_id": "S1", "uuid": str(uuid.uuid4())})
         return  # the request hangs: only an interrupt ends the turn
+    if mode == "api_retry":
+        # As Claude Code's own retries of an overloaded API: system frames, no model output.
+        until, attempt = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5")), 0
+        while time.monotonic() < until and not interrupted.is_set():
+            attempt += 1
+            send({"type": "system", "subtype": "api_retry", "attempt": attempt, "max_retries": 10,
+                  "retry_delay_ms": 300, "error_status": 529, "error": "overloaded",
+                  "session_id": "S1", "uuid": str(uuid.uuid4())})
+            time.sleep(0.3)
+        log({"retries_ended_at": time.monotonic()})
     if mode == "ping_once":
         assistant([{"type": "text", "text": "Answer after the pings."}])
         result()
@@ -496,7 +548,28 @@ def stream():
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
                     log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                                                 "params": {"protocolVersion": "2025-11-25"}})})
+                if request["subtype"] == "initialize" and os.environ.get("FAKE_INIT_DELAY"):
+                    time.sleep(float(os.environ["FAKE_INIT_DELAY"]))
                 reply, stopped = {}, False
+                if request["subtype"] == "interrupt" and os.environ.get("FAKE_INTERRUPT_IGNORE") == "1":
+                    log({"interrupt": "ignored", "interrupt_at": time.monotonic()})
+                    return
+                if request["subtype"] == "interrupt" and os.environ.get("FAKE_INTERRUPT_ERROR") \
+                        and running.is_set():
+                    # As the bridge when `session.interrupt()` throws: an error, and the turn
+                    # still ends on its own a little later.
+                    send({"type": "control_response", "response": {
+                        "subtype": "error", "request_id": request_id, "error": "interrupt failed"}})
+                    log({"interrupt": "error"})
+                    time.sleep(float(os.environ["FAKE_INTERRUPT_ERROR"]))
+                    assistant([{"type": "text", "text": "Natural answer after a failed interrupt."}])
+                    result()
+                    return
+                if (os.environ.get("FAKE_REFUSE_EFFORT") == "1" and request["subtype"] == "apply_flag_settings"
+                        and request["settings"].get("effortLevel") is not None):
+                    send({"type": "control_response", "response": {"subtype": "error", "request_id": request_id,
+                                                                   "error": "effort not available"}})
+                    return
                 if request["subtype"] == "interrupt":
                     mode = os.environ.get("FAKE_TURN")
                     if running.is_set() and mode == "stall_success":
@@ -505,6 +578,10 @@ def stream():
                     if running.is_set() and mode == "stall_auth":
                         assistant([{"type": "text", "text": "Please run /login"}], error="authentication_failed")
                         result(is_error=True, text="Please run /login")
+                    if running.is_set() and mode == "stall_503":
+                        text = "API Error: 503 Service Unavailable"
+                        assistant([{"type": "text", "text": text}], error="server_error")
+                        result(is_error=True, text=text)
                     if running.is_set() and mode == "reasoning_retry_tool":
                         send({"type": "result", "subtype": "success", "is_error": False,
                               "user_message_uuid": str(uuid.uuid4()), "session_id": "S1"})
@@ -513,7 +590,14 @@ def stream():
                             "_meta": {"claudecode/toolUseId": "obsolete"}}})})
                     reply, stopped = interrupt()
                 if request["subtype"] == "set_permission_mode":
+                    if os.environ.get("FAKE_MODE_FAIL") == "1" and not mode_failed[0]:
+                        mode_failed[0] = True
+                        send({"type": "control_response", "response": {"subtype": "error",
+                              "request_id": request_id, "error": "mode refused"}})
+                        return
                     permission_mode = request["mode"]
+                    if os.environ.get("FAKE_MODE_DELAY"):
+                        time.sleep(float(os.environ["FAKE_MODE_DELAY"]))
                 if request["subtype"] == "get_context_usage":
                     maximum = 200000 if os.environ.get("FAKE_TURN", "").startswith("reasoning_") else 100
                     reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": 5, "kind": "used"}],
@@ -527,13 +611,20 @@ def stream():
                         log({"obsolete_permission": ask({"subtype": "can_use_tool",
                              "tool_name": "mcp__kernel__run_code", "input": {}, "tool_use_id": "obsolete"},
                              observe_interrupt=False)})
+                    if os.environ.get("FAKE_LATE"):
+                        time.sleep(float(os.environ["FAKE_LATE"]))
+                        send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
+                              "message": {"role": "assistant", "model": "claude-fake",
+                                          "content": [{"type": "text", "text": "Late answer of the stopped turn."}]}})
                     interrupted_result()
+                    log({"aborted_result_at": time.monotonic()})
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
                     mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
                     log({"tools_list": mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})})
 
             threading.Thread(target=answer, daemon=True).start()
         elif kind == "user":
+            log({"prompt_at": time.monotonic()})
             threading.Thread(target=start_turn, args=(message["message"]["content"], message.get("uuid")),
                              daemon=True).start()
 

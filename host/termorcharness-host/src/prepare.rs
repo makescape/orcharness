@@ -545,9 +545,6 @@ mod tests {
         assert!(call(|p| p["model"] = json!("--flag")).contains("invalide"));
         let unknown = call(|p| p["engine"] = json!("aucun"));
         assert!(!unknown.contains("méthode inconnue"), "{unknown}");
-        // OpenCode's native driver opens its session on OpenCode's server: never ahead.
-        let native = call(|p| p["engine"] = json!("opencode"));
-        assert!(native.contains("ne se prépare pas d’avance"), "{native}");
         assert_eq!(events(&host, "desk-prepare-1"), 0);
         assert!(!host.ready_ref().unwrap().prepared.any());
 

@@ -2,7 +2,7 @@
 //! sandbox at all, and the command that runs a program through the launcher.
 
 use super::diagnose::{landlock_refusal, Machine};
-use super::plan::{Plan, PROBE};
+use super::plan::{Plan, PROBE, PROBE_LOOPBACK};
 use super::rules::{kernel_abi, MIN_ABI};
 use crate::{SandboxError, SandboxProfile, Services};
 use std::ffi::OsStr;
@@ -58,17 +58,37 @@ pub(crate) fn status() -> Result<(), &'static str> {
     *STATUS.get_or_init(|| check().map_err(|reason| &*Box::leak(reason.into_boxed_str())))
 }
 
+/// Whether the launcher can give `Services::EngineLoopback` (`--probe-loopback`),
+/// checked once per process after [`status`]; otherwise why not.
+pub(crate) fn loopback_status() -> Result<(), &'static str> {
+    static STATUS: OnceLock<Result<(), &'static str>> = OnceLock::new();
+    *STATUS.get_or_init(|| {
+        status()?;
+        found_launcher()
+            .and_then(|launcher| probe(launcher, PROBE_LOOPBACK))
+            .map_err(|reason| &*Box::leak(reason.into_boxed_str()))
+    })
+}
+
 fn check() -> Result<(), String> {
     if let Some(refusal) = landlock_refusal(&kernel_abi(), MIN_ABI, Machine::read) {
         return Err(refusal);
     }
-    let mut probe = launcher_command().ok_or_else(|| {
+    probe(found_launcher()?, PROBE)
+}
+
+fn found_launcher() -> Result<Command, String> {
+    launcher_command().ok_or_else(|| {
         format!(
             "Linux : lanceur {LAUNCHER_FILE} introuvable à côté de l'exécutable ({LAUNCHER_ENV})"
         )
-    })?;
-    let output = probe
-        .arg(PROBE)
+    })
+}
+
+/// Runs `launcher` with `request` alone: `Err` carries the launcher's own line.
+fn probe(mut launcher: Command, request: &str) -> Result<(), String> {
+    let output = launcher
+        .arg(request)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -93,14 +113,11 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     args: &[A],
     profile: &SandboxProfile,
 ) -> Result<Command, SandboxError> {
-    // Landlock filters TCP by port, never by host: the loopback alone cannot be opened.
-    if profile.services == Services::EngineLoopback {
-        return Err(SandboxError::Unsupported(
-            "réseau local d'un moteur (EngineLoopback) sous Seatbelt seulement : Landlock \
-             ouvrirait ces ports vers tous les hôtes",
-        ));
-    }
     status().map_err(SandboxError::Unsupported)?;
+    // A network namespace of its own: Landlock filters TCP by port, never by host.
+    if profile.services == Services::EngineLoopback {
+        loopback_status().map_err(SandboxError::Unsupported)?;
+    }
     // Landlock grants a hierarchy, not a family of names to come.
     if !profile.writable_siblings.is_empty() {
         return Err(SandboxError::Unsupported(
@@ -186,6 +203,7 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
         record,
         denied,
         services: profile.services,
+        loopback_ports: profile.loopback_ports.clone(),
         program: program.to_path_buf(),
         args: args.iter().map(|a| a.as_ref().to_owned()).collect(),
         landlock_only: false,
@@ -198,7 +216,7 @@ mod tests {
     use crate::Services;
 
     #[test]
-    fn the_loopback_of_an_engine_is_refused_before_any_launch() {
+    fn the_loopback_of_an_engine_is_launched_where_its_probe_passes_and_refused_otherwise() {
         let profile = SandboxProfile {
             writable: vec![],
             writable_siblings: vec![],
@@ -209,12 +227,42 @@ mod tests {
             readable: vec![],
             denied: vec![],
             services: Services::EngineLoopback,
+            loopback_ports: vec![11434],
         };
-        let refusal = command(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap_err();
-        assert!(refusal.to_string().contains("EngineLoopback"), "{refusal}");
-        let args =
-            ["--services", "engine-loopback", "--", "/bin/true"].map(std::ffi::OsString::from);
-        assert!(super::super::plan::parse(args).is_err());
+        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap();
+        assert_eq!(plan.loopback_ports, [11434]);
+        let parsed = super::super::plan::parse(plan.to_args()).unwrap();
+        assert_eq!(parsed, super::super::plan::Request::Run(plan));
+        match (status(), loopback_status()) {
+            (Ok(()), Ok(())) => {
+                let command = command(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap();
+                let args: Vec<_> = command.get_args().collect();
+                assert!(args.windows(2).any(|w| w == ["--loopback-port", "11434"]));
+                assert!(args
+                    .windows(2)
+                    .any(|w| w == ["--services", "engine-loopback"]));
+            }
+            (_, Err(reason)) => {
+                let refusal = command(Path::new("/bin/true"), &[] as &[&str], &profile);
+                assert!(refusal.unwrap_err().to_string().contains(reason));
+            }
+            (Err(_), Ok(())) => unreachable!("the loopback probe runs after the machine's"),
+        }
+        // A failed probe refuses with the launcher's own line, or says it said nothing.
+        let mut failing = Command::new("/bin/sh");
+        failing.args([
+            "-c",
+            "echo 'termorcharness-sandbox-launch : boucle locale absente' >&2; exit 125",
+            "sh",
+        ]);
+        assert_eq!(
+            probe(failing, PROBE_LOOPBACK),
+            Err("Linux : boucle locale absente".into())
+        );
+        assert_eq!(
+            probe(Command::new("/bin/false"), PROBE_LOOPBACK),
+            Err("Linux : ".into())
+        );
     }
 
     #[test]
@@ -241,6 +289,7 @@ mod tests {
             readable: vec![],
             denied: vec![dir.path().join("absent")],
             services: Services::None,
+            loopback_ports: Vec::new(),
         };
         let plan = resolve(Path::new("/bin/true"), &["x"], &profile).unwrap();
         let real = termorcharness_platform::canonicalize(&worktree).unwrap();

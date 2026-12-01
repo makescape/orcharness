@@ -488,6 +488,7 @@ mod tests {
             cache_write: 0,
             cache_write_long: 1_000_000,
             output: 1_000_000,
+            cost_usd: None,
         }
     }
 
@@ -696,6 +697,7 @@ mod tests {
             cache_write: u64::MAX,
             cache_write_long: u64::MAX,
             output: u64::MAX,
+            cost_usd: None,
         };
         assert_eq!(prompt_tokens(&usage), u64::MAX);
         let rates = Rates {

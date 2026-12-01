@@ -193,26 +193,16 @@ struct OpenCode {
 }
 
 impl OpenCode {
-    /// `None` once the test is skipped: no sandbox, no OpenCode, or another version.
+    /// An isolated profile for commands that need neither a provider nor engine containment.
     #[track_caller]
-    fn new(global: Value) -> Option<Self> {
-        termorcharness_sandbox::testing::backend_or_skip()?;
-        let dir = tempfile::tempdir().unwrap();
-        let program = opencode::program(&dir.path().join("data"));
-        // Even `--version` runs in the temporary folders, never the user's.
-        let home = dir.path().join("version-home");
-        std::fs::create_dir_all(&home).unwrap();
-        let Some(output) = Command::new(&program)
-            .arg("--version")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &home)
-            .env("XDG_DATA_HOME", &home)
-            .env("XDG_STATE_HOME", &home)
-            .env("XDG_CACHE_HOME", &home)
-            .env("TMPDIR", &home)
-            .output()
+    fn available_config(dir: &Path) -> Option<AcpConfig> {
+        let data = dir.join("data");
+        let program = opencode::program(&data);
+        let mut config = AcpConfig::new(&OPENCODE, &data);
+        config.program = vec![program.clone(), "acp".into()];
+        let Some(output) = config
+            .side_command(&["--version"])
+            .and_then(|mut command| command.output())
             .ok()
             .filter(|o| o.status.success())
         else {
@@ -226,17 +216,15 @@ impl OpenCode {
         let version = printed.split_whitespace().last().unwrap_or("?");
         if version.trim_start_matches('v') != expected_version() {
             skip(format_args!(
-                "OpenCode {version} trouvé ({program:?}), contrat demandé pour {} ; donner cette version par TERMORCHARNESS_OPENCODE", expected_version()
+                "OpenCode {version} trouvé ({program:?}), contrat demandé pour {} ; donner cette version par TERMORCHARNESS_OPENCODE",
+                expected_version()
             ));
             return None;
         }
-        let provider = Provider::start();
-        let mut config = AcpConfig::new(&OPENCODE, &dir.path().join("data"));
-        config.program = vec![program, "acp".into()];
         config.accepted_versions = vec![expected_version()];
         config.request_timeout = Duration::from_secs(60);
-        // The catalog of models.dev is not fetched: the fake provider is the only one.
-        let models = dir.path().join("models.json");
+        // The catalog of models.dev is not fetched.
+        let models = dir.join("models.json");
         std::fs::write(&models, "{}").unwrap();
         config
             .env
@@ -244,13 +232,32 @@ impl OpenCode {
         config
             .env
             .push(("OPENCODE_MODELS_PATH".into(), models.into()));
+        Some(config)
+    }
+
+    /// `None` once the test is skipped: no sandbox, no OpenCode, or another version.
+    #[track_caller]
+    fn new(global: Value) -> Option<Self> {
+        termorcharness_sandbox::testing::backend_or_skip()?;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Self::available_config(dir.path())?;
+        let provider = Provider::start();
+        Self::configure_provider(&config, global, &provider.url);
+        Some(Self {
+            dir,
+            config,
+            provider,
+        })
+    }
+
+    fn configure_provider(config: &AcpConfig, global: Value, url: &str) {
         // The agent's own configuration, where a user declares a provider of theirs.
         let mut document = json!({
             "model": "termorcharness-test/test-model",
             "providers": { "termorcharness-test": {
                 "name": "Fournisseur de test",
                 "package": "aisdk:@ai-sdk/openai-compatible",
-                "settings": { "apiKey": "test", "baseURL": provider.url },
+                "settings": { "apiKey": "test", "baseURL": url },
                 "models": { "test-model": {
                     "name": "Modèle de test",
                     "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
@@ -265,11 +272,6 @@ impl OpenCode {
         let folder = config.work_dir.join("xdg/config/opencode");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("opencode.json"), document.to_string()).unwrap();
-        Some(Self {
-            dir,
-            config,
-            provider,
-        })
     }
 
     fn data(&self) -> PathBuf {
@@ -297,15 +299,8 @@ impl OpenCode {
 
     /// `opencode <args>` with the agent's environment, as termorcharness starts it.
     fn run(&self, cwd: &Path, args: &[&str]) -> Vec<u8> {
-        let template = self.config.command().unwrap();
-        let mut command = Command::new(template.get_program());
-        command.args(args).current_dir(cwd);
-        for (key, value) in template.get_envs() {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
-        }
+        let mut command = self.config.side_command(args).unwrap();
+        command.current_dir(cwd);
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -433,8 +428,15 @@ fn opencode_answers_initialize_as_the_validated_version_and_lists_its_models() {
 /// OpenCode, comes with no tool at all.
 #[test]
 fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
-    let Some(opencode) = OpenCode::new(json!({})) else {
+    let Some(mut opencode) = OpenCode::new(json!({})) else {
         return;
+    };
+    // As the daemon connects it on a confined host: the task delegates to the kernel
+    // engines, nothing else of the flags' defaults offered.
+    opencode.config.capabilities = Capabilities {
+        agents: true,
+        agent_engines: &["codex", "claude", "openrouter", "opencode"],
+        ..Capabilities::from_flags(&termorcharness_core::flags::Flags::default())
     };
     let repo = repo(opencode.dir.path(), None);
     let (harness, cards) = opencode.harness();
@@ -459,8 +461,9 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
 
     let tool_sets = opencode.provider.tool_sets();
     assert!(!tool_sets.is_empty());
+    // termorcharness's kernel tools only: `run_code`, and `delegate` since the task delegates.
     for tools in &tool_sets {
-        assert_eq!(tools, &names(&["kernel_run_code"]));
+        assert_eq!(tools, &names(&["kernel_delegate", "kernel_run_code"]));
     }
     let requests = opencode.provider.requests();
     let title = requests
@@ -482,6 +485,48 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
     assert_eq!(usage[0]["measured"], true, "{usage:?}");
     let context = events(&harness, "oc-1", "engine.opencode.context");
     assert!(context[0]["size"].as_u64().unwrap() > 0, "{context:?}");
+}
+
+/// A task reopened on a new OpenCode process loads its session (`session/load`, which
+/// 2.2.6 declares): the model gets the first turn's history with the next message, and the
+/// history OpenCode replays is never journaled as the new turn's. Its cost comes in
+/// dollars with its usage: the budget counts it (the fake model costs nothing).
+#[test]
+fn a_reopened_task_loads_its_opencode_session() {
+    use termorcharness_core::engine::Engine;
+    let Some(opencode) = OpenCode::new(json!({})) else {
+        return;
+    };
+    let repo = repo(opencode.dir.path(), None);
+    let (harness, _) = opencode.harness();
+    let mut task = harness.create_task(&repo, "oc-load", "HEAD").unwrap();
+    let mut first = opencode.engine(&task.worktree.path);
+    assert!(first.supports_runtime());
+    let earlier = harness
+        .run_turn(&mut task, "Écris hello.txt", &mut first)
+        .unwrap();
+    let session = first.runtime_session().unwrap();
+    drop(first);
+    let mut second = opencode.engine(&task.worktree.path);
+    second.restore_session(&session).unwrap();
+    let later = harness
+        .run_turn(&mut task, "MARQUEUR-SUITE", &mut second)
+        .unwrap();
+    assert_eq!(second.runtime_session(), Some(session));
+    // The model saw the first turn with the new message, in one conversation.
+    let requests = opencode.provider.requests();
+    let last = requests
+        .iter()
+        .rev()
+        .find(|r| r.to_string().contains("MARQUEUR-SUITE") && !tools(r).is_empty())
+        .expect("the second turn reaches the model");
+    assert!(last.to_string().contains("Écris hello.txt"), "{last}");
+    // The replayed answer is not said again: the turn has its own messages only.
+    assert_eq!(later.messages.len(), earlier.messages.len(), "{later:?}");
+    assert_eq!(later.executed, 1);
+    let context = events(&harness, "oc-load", "engine.opencode.context");
+    let cost = &context.last().unwrap()["cost"];
+    assert!(cost.is_null() || cost["currency"] == "USD", "{context:?}");
 }
 
 /// A project, or the agent's own global configuration, that reopens OpenCode's tools
@@ -568,15 +613,22 @@ fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
 }
 
 /// Under the engine sandbox: its folder in the data directory writable, the task's
-/// folder readable, the loopback for its own server (and here the fake provider).
+/// folder readable, a loopback for its own server (Seatbelt: the machine's; Linux: its
+/// network namespace's, the fake provider's port forwarded because its configuration
+/// names it, `opencode::local_ports`).
 #[test]
 fn opencode_runs_a_turn_under_the_engine_sandbox() {
-    if !termorcharness_sandbox::testing::seatbelt_or_skip() {
-        return;
-    }
     let Some(mut opencode) = OpenCode::new(json!({})) else {
         return;
     };
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        skip(reason);
+        return;
+    }
+    let port = opencode.provider.url.split(':').nth(2).unwrap();
+    let port: u16 = port.split('/').next().unwrap().parse().unwrap();
+    assert_eq!(opencode::local_ports(&opencode.config.work_dir), [port]);
+    assert!(opencode.config.loopback_ports.is_empty());
     let repo = repo(opencode.dir.path(), None);
     let (harness, _) = opencode.harness();
     let mut task = harness.create_task(&repo, "oc-3", "HEAD").unwrap();
@@ -672,28 +724,92 @@ fn assert_no_service(work_dir: &Path) {
 /// service behind, which `auth` and `models` start without `--standalone`.
 #[test]
 fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
-    let Some(opencode) = OpenCode::new(json!({})) else {
+    const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+    if std::env::var(TOKEN).as_deref() != Ok("dummy") {
+        // Put it in the harness process, not in the agent command's explicit environment.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_commands_of_the_settings_are_standalone_and_leave_no_service",
+                "--nocapture",
+            ])
+            .env(TOKEN, "dummy")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut config) = OpenCode::available_config(dir.path()) else {
         return;
     };
-    let data = opencode.dir.path().join("neuf");
-    let mut config = AcpConfig::new(&OPENCODE, &data);
-    config.program = opencode.config.program.clone();
-    assert_eq!(
-        config.installed_version().unwrap().as_deref(),
-        Some(expected_version().as_str())
-    );
-    assert_eq!(config.providers().unwrap(), Vec::new());
-    let refused = config.sign_out("anthropic", "cred_absent").unwrap_err();
-    assert!(refused.contains("introuvable"), "{refused}");
+    // Fail on the presence of the variable before handing off to the real binary.
+    use std::os::unix::fs::PermissionsExt;
+    let wrapper = dir.path().join("opencode-check-env");
+    let clean_calls = dir.path().join("clean-calls");
+    let log = termorcharness_engine_acp::setup::shell_quote(clean_calls.to_str().unwrap());
+    let real = termorcharness_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap());
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"${{{TOKEN}+x}}\" = x ]; then\n  echo 'Jeton hôte transmis à OpenCode' >&2\n  exit 1\nfi\nprintf '%s\\n' \"$*\" >> {log} || exit 1\nexec {real} \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    config.program[0] = wrapper.into_os_string();
+    let version = config.installed_version();
+    let providers = config.providers();
+    let sign_out = config.sign_out("anthropic", "cred_absent");
+    let configured = config.configured_providers();
     let script = config.login_script().unwrap();
     let text = std::fs::read_to_string(&script.path).unwrap();
-    assert!(text.contains("'auth' 'login' '--standalone'"), "{text}");
-    assert!(!text.contains("'acp'") && !text.contains("token-sharing"));
-    // The models of a session, read the way `harness_models` does, without a provider.
-    let _ = catalog::models(&config);
+    let login = termorcharness_engine_acp::setup::shell_quote(&format!(
+        "exec {} 'auth' 'login' '--standalone' <&3 3<&-",
+        termorcharness_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap())
+    ));
+    assert!(text.contains(&login));
+    assert!(!text.contains("token-sharing"));
+    assert!(!text.contains(TOKEN));
+    // The catalog never calls a model, so its declared provider needs no listener.
+    OpenCode::configure_provider(&config, json!({}), "http://127.0.0.1:1/v1");
+    let models = catalog::models(&config);
+
+    let clean_calls = std::fs::read_to_string(clean_calls).unwrap_or_default();
+    let mut expected = vec![
+        "--version",
+        "auth list --standalone --format json",
+        "auth list --standalone --format json",
+        "models --standalone",
+    ];
+    // The public catalog entry point still requires a kernel sandbox.
+    let sandbox = termorcharness_sandbox::require();
+    if sandbox.is_ok() {
+        expected.push("acp");
+    }
+    assert_eq!(clean_calls.lines().collect::<Vec<_>>(), expected);
+    eprintln!(
+        "Jeton factice absent du script et des commandes OpenCode lancées hors du sandbox moteur ({})",
+        expected.join(", ")
+    );
+
+    assert_eq!(
+        version.unwrap().as_deref(),
+        Some(expected_version().as_str())
+    );
+    assert_eq!(providers.unwrap(), Vec::new());
+    let refused = sign_out.unwrap_err();
+    assert!(refused.contains("introuvable"), "{refused}");
     // A fresh folder declares nothing, and OpenCode Zen needs a connection.
-    let (none, _) = config.configured_providers().unwrap().unwrap();
+    let (none, _) = configured.unwrap().unwrap();
     assert_eq!(none, Vec::<String>::new());
+    if let Err(refusal) = sandbox {
+        assert_eq!(models.unwrap_err(), refusal.to_string());
+    } else {
+        let models = models.unwrap();
+        let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["termorcharness-test/test-model"]);
+    }
     assert_no_service(&config.work_dir);
 }
 

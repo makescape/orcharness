@@ -1,6 +1,6 @@
 //! The DTOs and input checks of the harness surface, shared by the embedded calls
 //! and the RPC of `termorcharness-server`. Inputs are checked here, at the border.
-use crate::attachments::{self, AttachmentInput, Turn};
+use crate::attachments::{self, AttachmentInput, ImageInput, Turn};
 use crate::session::TaskView;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -114,17 +114,19 @@ fn consigne(value: String) -> Result<String, String> {
     Ok(value)
 }
 
-/// A message may hold only files; the text is then left empty.
+/// A message may hold only files or images; the text is then left empty.
 pub fn turn(
     consigne: String,
     attachments: Vec<AttachmentInput>,
+    images: Vec<ImageInput>,
     model: Option<String>,
     effort: Option<String>,
     fast: Option<String>,
     permission_mode: Option<PermissionMode>,
 ) -> Result<Turn, String> {
     let attachments = attachments::decode(attachments)?;
-    let consigne = if attachments.is_empty() || !consigne.trim().is_empty() {
+    let images = attachments::decode_images(images)?;
+    let consigne = if (attachments.is_empty() && images.is_empty()) || !consigne.trim().is_empty() {
         self::consigne(consigne)?
     } else {
         String::new()
@@ -135,6 +137,7 @@ pub fn turn(
         request_review: false,
         consigne,
         attachments,
+        images,
         model: model_choice(model, effort, fast)?,
         permission_mode,
     })
@@ -146,7 +149,11 @@ pub(crate) fn model_choice(
     effort: Option<String>,
     fast: Option<String>,
 ) -> Result<Option<ModelChoice>, String> {
-    let name = |value: &String| {
+    // Named by its field, never by what the client sent.
+    let name = |(field, value): (&str, &Option<String>)| {
+        let Some(value) = value else {
+            return Ok(());
+        };
         let valid = !value.is_empty()
             && value.len() <= 80
             && !value.starts_with('-')
@@ -155,11 +162,15 @@ pub(crate) fn model_choice(
                 .all(|c| c.is_ascii_alphanumeric() || "._:-[]".contains(c));
         match valid {
             true => Ok(()),
-            false => Err(format!("nom de modèle ou d'effort invalide : {value}")),
+            false => Err(format!(
+                "{field} : nom invalide (lettres, chiffres et ._:-[] seulement, 80 caractères au plus)"
+            )),
         }
     };
+    [("model", &model), ("effort", &effort), ("fast", &fast)]
+        .into_iter()
+        .try_for_each(name)?;
     let names = [&model, &effort, &fast];
-    names.into_iter().flatten().try_for_each(name)?;
     let chosen = names.into_iter().any(Option::is_some);
     Ok(chosen.then_some(ModelChoice {
         model,

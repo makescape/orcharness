@@ -138,7 +138,8 @@ fn budget_note(spend: &Spend, told: &mut Vec<Limit>, explicit: bool) -> Option<S
         final_answer(explicit)
     ))
 }
-/// First wait before a turn refused by a temporary limit or a broken connection is continued,
+/// First wait before a turn refused by a temporary limit, an overloaded or failing server or a
+/// broken connection is continued,
 /// when the provider gave no delay; doubled at each attempt, never more than
 /// [`MAX_RETRY_WAIT`]. A used-up quota or a spending limit is never retried here.
 const RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -347,11 +348,18 @@ impl Harness {
             return Err(HarnessError::Stopped(reason));
         }
         self.check_task_system(task)?;
-        // Watched by the engine itself, only once it reads that the provider took the
-        // prompt (`Engine::watch_stop`); before that, nothing changes.
+        // Watched by the engine itself while it waits (`Engine::watch_stop`): once it reads
+        // that the provider took the prompt, or from its start for Claude Code.
         let stop_probe = task.turn_control.stop_probe();
         engine.watch_stop(stop_probe.clone());
-        self.start_runtime_turn(task, consigne, engine)?;
+        // A stop the engine saw while it started (a cold Claude Code's `initialize`): the turn
+        // ends as one stopped before it began, its prompt never sent.
+        if let Err(error) = self.start_runtime_turn(task, consigne, engine) {
+            return Err(match stop_probe.take_seen() {
+                Some(reason) => HarnessError::Stopped(reason),
+                None => error,
+            });
+        }
         if engine.prompt_accepted() {
             if self.jobs_enabled() {
                 self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
@@ -409,22 +417,17 @@ impl Harness {
             }
             let step = match step {
                 // Only the engine's own error is the session's to continue from, when the
-                // engine flagged its last failure as continuable.
+                // engine flagged its last failure as continuable or the provider's refusal
+                // as temporary.
                 Err(HarnessError::Engine(error))
                     if engine.continuable_failure()
-                        || engine.refusal().is_some_and(|refusal| {
-                            matches!(
-                                refusal,
-                                crate::refusal::Refusal::RateLimited { .. }
-                                    | crate::refusal::Refusal::Connection
-                            )
-                        }) =>
+                        || engine.refusal().is_some_and(|refusal| refusal.transient()) =>
                 {
-                    // A temporary limit or a broken stream: waited out before the same
-                    // session goes on, within the same bounded count of continuations.
-                    let temporary = (!engine.continuable_failure())
-                        .then(|| engine.refusal())
-                        .flatten();
+                    // A temporary limit, an overloaded or failing server, a broken stream:
+                    // waited out before the same session goes on, within the same bounded
+                    // count of continuations, even when the engine also flagged it as
+                    // continuable (Claude Code's overload).
+                    let temporary = engine.refusal().filter(|refusal| refusal.transient());
                     let output_cut = engine.output_cut_before_answer();
                     let (attempt, max, prompt) = if output_cut {
                         (
