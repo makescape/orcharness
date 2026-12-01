@@ -21,15 +21,16 @@ impl Harness {
             "tool.requested",
             json!({ "toolId": id, "name": name, "input": input }),
         )?;
-        #[allow(unused_mut)]
-        let mut request = PermissionRequest {
+        let request = PermissionRequest {
             kind: RequestKind::Tool,
             name: name.clone(),
             input: input.clone(),
         };
-        if task.system.is_some() || task.worker_project.is_some() {
+        if task.system.is_some() {
             self.set_mode(task, task.mode())?;
         }
+        // RETIRED(wp6): plan revisions are deleted; this guard keeps the ordinary grant
+        // from approving one until the plan tool stops accepting `revision`.
         #[cfg(feature = "orchestration")]
         if name == crate::engine_tools::PLAN_TOOL && input.get("revision").is_some() {
             if task.workers.is_none() {
@@ -55,97 +56,6 @@ impl Harness {
                 },
                 None,
             ));
-        }
-        #[cfg(feature = "orchestration")]
-        let schedule = if name == crate::engine_tools::PROPOSE_SCHEDULE_TOOL {
-            use crate::flags::Flag;
-            let source = task.workers.as_ref().filter(|_| {
-                self.config.flags.on(Flag::Schedules)
-                    && self.config.flags.on(Flag::ScheduleProposals)
-                    && !task.turn_control.interrupted()
-            });
-            let Some(source) = source else {
-                return Ok((
-                    ToolResult::Denied {
-                        id,
-                        reason: "Schedule proposals are unavailable.".into(),
-                    },
-                    None,
-                ));
-            };
-            let mut checked = input.clone();
-            if !task.taint.sources().is_empty()
-                || crate::taint::value_holds_secret(&input)
-                || !task.secrets.values().mask_value(&mut checked).is_empty()
-            {
-                return Ok((
-                    ToolResult::Denied {
-                        id,
-                        reason:
-                            "A schedule must not carry secrets or instructions from a tainted turn."
-                                .into(),
-                    },
-                    None,
-                ));
-            }
-            let proposal = match source.schedule_proposal(task, &format!("{turn}:{id}"), &input) {
-                Ok(proposal) => proposal,
-                Err(reason) => return Ok((ToolResult::Denied { id, reason }, None)),
-            };
-            let mut checked = proposal.clone();
-            if crate::taint::value_holds_secret(&proposal)
-                || !task.secrets.values().mask_value(&mut checked).is_empty()
-            {
-                return Ok((
-                    ToolResult::Denied {
-                        id,
-                        reason: "The schedule proposal contains sensitive data.".into(),
-                    },
-                    None,
-                ));
-            }
-            request.input = proposal.clone();
-            self.record(&task.id, Some(turn), "schedule.proposed", proposal.clone())?;
-            Some((source.clone(), proposal))
-        } else {
-            None
-        };
-        #[cfg(feature = "orchestration")]
-        let project = if name == crate::engine::SPAWN_TASK_TOOL && input.get("project").is_some() {
-            let resolved = input["project"]
-                .as_str()
-                .ok_or_else(|| "A worker project must be an authorized project ID.".to_owned())
-                .and_then(|id| {
-                    self.resolve_worker_project(id)
-                        .map_err(|error| error.to_string())
-                });
-            match resolved {
-                Ok(project) if task.workers.is_some() && input.get("base").is_none()
-                    && !task.turn_control.interrupted()
-                    && task.mode() != crate::permissions::PermissionMode::Plan =>
-                {
-                    request.input["target"] = json!(project.path);
-                    request.input["permissionMode"] = json!(task.mode().narrowest(project.mode));
-                    Some(project)
-                }
-                Err(reason) => return Ok((ToolResult::Denied { id, reason }, None)),
-                Ok(_) => return Ok((ToolResult::Denied {
-                    id, reason: "Cross-project workers require a running coordinator and use the target repository's HEAD.".into(),
-                }, None)),
-            }
-        } else {
-            None
-        };
-        #[cfg(feature = "orchestration")]
-        if let Some(project) = &project {
-            self.record(
-                &task.id,
-                Some(turn),
-                "worker.project_requested",
-                json!({
-                    "project": project.id, "requestId": format!("{turn}:{id}"), "mode": request.input["permissionMode"],
-                }),
-            )?;
         }
         let authorized_mode = task.mode();
         let decision = self.authorize(
@@ -187,6 +97,7 @@ impl Harness {
                         "accepted checkpoints and checks on the combined candidate",
                     ))
                 }
+                // RETIRED(wp6): plan revisions are deleted.
                 crate::engine::PLAN_TOOL if has_workers => Some((
                     "revise",
                     "coordinator proposed an additional step",
@@ -207,85 +118,10 @@ impl Harness {
                 }))?;
             }
         }
-        #[cfg(feature = "orchestration")]
-        if let Some((source, proposal)) = schedule {
-            let decision = if task.turn_control.interrupted() {
-                Decision::Deny {
-                    reason: "The turn was interrupted.".into(),
-                }
-            } else {
-                decision
-            };
-            let decision = if decision == Decision::Allow {
-                let current = source.schedule_proposal(task, &format!("{turn}:{id}"), &input);
-                if matches!(current, Ok(ref current) if current["entry"] == proposal["entry"] && current["nextRun"] == proposal["nextRun"])
-                {
-                    decision
-                } else {
-                    Decision::Deny {
-                        reason: "The schedule changed while awaiting approval.".into(),
-                    }
-                }
-            } else {
-                decision
-            };
-            self.record(
-                &task.id,
-                Some(turn),
-                "schedule.proposal_decided",
-                json!({
-                    "schedule": proposal["entry"]["id"], "decision": decision,
-                }),
-            )?;
-            let result = match decision {
-                Decision::Deny { reason } => ToolResult::Denied { id, reason },
-                Decision::Allow => match source.publish_schedule(&proposal) {
-                    Ok(()) => {
-                        let schedule = proposal["entry"]["id"].as_str().unwrap_or_default();
-                        let message = format!("Schedule {schedule} was approved and saved.");
-                        if !task.runtime.context {
-                            self.record(
-                                &task.id,
-                                Some(turn),
-                                "tool.result",
-                                json!({
-                                    "toolId": id, "status": "ok", "output": message,
-                                }),
-                            )?;
-                        }
-                        ToolResult::Completed {
-                            id,
-                            output: json!({"status":"ok","stdout":message}),
-                            images: Vec::new(),
-                        }
-                    }
-                    Err(reason) => ToolResult::Denied { id, reason },
-                },
-            };
-            return Ok((result, None));
-        }
         let result = match decision {
             Decision::Deny { reason } => ToolResult::Denied { id, reason },
             Decision::Allow => {
-                #[cfg(feature = "orchestration")]
-                let _project_guard = project
-                    .as_ref()
-                    .map(|_| crate::harness::worker_projects::lock_worker_projects());
-                #[cfg(feature = "orchestration")]
-                if let Some(project) = &project {
-                    if !matches!(self.resolve_worker_project(&project.id), Ok(current) if &current == project)
-                    {
-                        return Ok((
-                            ToolResult::Denied {
-                                id,
-                                reason: "The target authorization changed while awaiting approval."
-                                    .into(),
-                            },
-                            None,
-                        ));
-                    }
-                }
-                if task.system.is_some() || task.worker_project.is_some() {
+                if task.system.is_some() {
                     self.set_mode(task, authorized_mode)?;
                     if task.mode() != authorized_mode {
                         return Ok((ToolResult::Denied {
@@ -294,7 +130,6 @@ impl Harness {
                         }, None));
                     }
                 }
-                self.pool_left(task.coordinator().unwrap_or(&task.id))?;
                 match (name.as_str(), input.get("code").and_then(Value::as_str)) {
                     ("run_code", Some(code)) => {
                         let (output, images) = self.run_code(task, &id, code, messages, engine)?;
@@ -319,47 +154,15 @@ impl Harness {
                         }
                     }
                     #[cfg(feature = "orchestration")]
-                    (crate::engine_tools::LIST_WORKER_PROJECTS_TOOL, _)
-                        if task.workers.is_some()
-                            && self
-                                .config
-                                .flags
-                                .on(crate::flags::Flag::CrossProjectWorkers) =>
-                    {
-                        let projects: Vec<_> = self
-                            .worker_projects()?
-                            .into_iter()
-                            .filter(|grant| self.resolve_worker_project(&grant.id).is_ok())
-                            .map(|grant| json!({"id": grant.id, "name": grant.name}))
-                            .collect();
-                        let output = Value::Array(projects).to_string();
-                        if !task.runtime.context {
-                            self.record(
-                                &task.id,
-                                Some(turn),
-                                "tool.result",
-                                json!({
-                                    "toolId": id, "status": "ok", "output": output,
-                                }),
-                            )?;
-                        }
-                        ToolResult::Completed {
-                            id,
-                            output: json!({"status":"ok", "stdout": output}),
-                            images: Vec::new(),
-                        }
-                    }
-                    #[cfg(feature = "orchestration")]
                     (tool, _)
-                        if (task.workers.is_some()
-                            && crate::engine::WORKER_TOOLS.contains(&tool)
-                            && (!matches!(
+                        if task.workers.is_some()
+                            && matches!(
                                 tool,
-                                crate::engine::SEND_TASK_TOOL | crate::engine::ANSWER_TOOL
-                            ) || self.mail_enabled()))
-                            || (tool == crate::engine::ASK_COORDINATOR_TOOL
-                                && task.coordinator.is_some()
-                                && self.mail_enabled()) =>
+                                crate::engine::SPAWN_TASK_TOOL
+                                    | crate::engine::PLAN_TOOL
+                                    | crate::engine::WAIT_TOOL
+                                    | crate::engine::RESULT_TOOL
+                            ) =>
                     {
                         let (output, sources) = self.worker_tool(task, turn, &id, tool, &input)?;
                         // What a worker read reaches this model with its result.
