@@ -306,6 +306,19 @@ fn compose(head: &str, before: Option<&str>, events: &[Event], after: &str) -> S
                     }
                 }
             }
+            // A message the user sent during the turn: part of its request, in order.
+            "engine.steered" => {
+                if let Some(turn) = current {
+                    turn.request = capped(
+                        &format!(
+                            "{}\nAdded by the user during the turn:\n{}",
+                            turn.request,
+                            text(&event.payload, "text")
+                        ),
+                        PART_MAX_CHARS,
+                    );
+                }
+            }
             "engine.message" => {
                 if let Some(turn) = current {
                     turn.answer = Some(capped(text(&event.payload, "text"), PART_MAX_CHARS));
@@ -394,6 +407,33 @@ mod tests {
     use super::*;
     use crate::harness::resume::tests::event;
     use serde_json::json;
+
+    /// A message the user steered into a turn (`engine.steered`) is part of that turn's
+    /// request in the recap, after the first message, in order.
+    #[test]
+    fn a_message_steered_into_a_turn_stays_in_its_request() {
+        let events = [
+            event(
+                1,
+                Some(1),
+                "turn.started",
+                json!({"consigne": "Relis le code"}),
+            ),
+            event(
+                2,
+                Some(1),
+                "engine.steered",
+                json!({"text": "Et le README", "images": []}),
+            ),
+            event(3, Some(1), "engine.message", json!({"text": "Fait."})),
+            event(4, Some(1), "turn.finished", json!({})),
+        ];
+        let text = recap(&events);
+        let first = text.find("Relis le code").expect(&text);
+        let steered = text.find("Et le README").expect(&text);
+        assert!(first < steered, "{text}");
+        assert!(steered < text.find("Fait.").unwrap(), "{text}");
+    }
 
     /// Mail an earlier version left pending, and Python data it saved, will never come
     /// back: the recap says so, without the text of the messages.
