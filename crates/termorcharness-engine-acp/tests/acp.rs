@@ -286,6 +286,65 @@ fn the_cost_the_agent_reports_in_dollars_counts_against_the_budget() {
     }
 }
 
+/// A reopened task goes on in the agent's own session (`session/load`) when the agent can
+/// load one: its history replays as updates, which are drained, never journaled as the
+/// new turn's; the cost it replays is where the new turn's cost starts from. An agent
+/// that cannot load one does not offer it.
+#[test]
+fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
+    let Some(plain) = Fake::new(&[("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    assert!(!plain.engine(plain.dir.path()).supports_runtime());
+    let Some(fake) = Fake::new(&[
+        ("FAKE_TURN", "tool"),
+        ("FAKE_LOAD", "1"),
+        ("FAKE_COST", "0.125"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _) = fake.harness(Decision::Allow);
+    let mut task = harness.create_task(&repo, "acp-load", "HEAD").unwrap();
+    let mut engine = fake.engine(&task.worktree.path);
+    assert!(engine.supports_runtime());
+    assert_eq!(engine.runtime_session(), None);
+    engine.restore_session("S0").unwrap();
+    harness.run_turn(&mut task, "Calcule", &mut engine).unwrap();
+    assert_eq!(engine.runtime_session().as_deref(), Some("S0"));
+    // Loaded in the task folder with termorcharness's MCP server, never a new session.
+    let loaded = fake.received("session/load");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0]["sessionId"], "S0");
+    assert_eq!(loaded[0]["cwd"], json!(task.worktree.path));
+    assert_eq!(loaded[0]["mcpServers"].as_array().unwrap().len(), 1);
+    assert!(fake.received("session/new").is_empty());
+    // The instructions are in the history it loaded: not sent again.
+    let prompt = &fake.received("session/prompt")[0]["prompt"];
+    assert_eq!(prompt.as_array().unwrap().len(), 1, "{prompt}");
+    let journal = serde_json::to_string(
+        &harness
+            .journal()
+            .events("acp-load", 0, 1000)
+            .unwrap()
+            .iter()
+            .map(|e| &e.payload)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(!journal.contains("Réponse d'avant"), "{journal}");
+    assert!(!journal.contains("Question d'avant"), "{journal}");
+    // 0.5 replayed, 0.625 after the turn: the turn cost 0.125.
+    let usage = events(&harness, "acp-load", "budget.usage");
+    assert_eq!(usage.last().unwrap()["added"]["usd"], 0.125, "{usage:?}");
+    // A context rebuilt from the recap opens a new session at the next turn.
+    engine.reset_context().unwrap();
+    assert_eq!(engine.runtime_session(), None);
+    harness.run_turn(&mut task, "Encore", &mut engine).unwrap();
+    assert_eq!(fake.received("session/new").len(), 1);
+    assert!(engine.restore_session("S0").is_err(), "already open");
+}
+
 #[test]
 fn an_agent_that_is_not_the_validated_version_is_stopped_at_startup() {
     let Some(fake) = Fake::new(&[("FAKE_VERSION", "1.0.1")]) else {

@@ -57,6 +57,8 @@ pub struct AcpEngine {
     init: Value,
     cwd: Option<PathBuf>,
     session: Option<Session>,
+    /// The agent's session to load instead of opening a new one ([`Engine::restore_session`]).
+    resume: Option<String>,
     turn_timeout: Duration,
     /// The turn timeout, counted from the prompt or the last tool result sent back.
     deadline: Option<Instant>,
@@ -126,6 +128,7 @@ impl AcpEngine {
             init,
             cwd: None,
             session: None,
+            resume: None,
             turn_timeout,
             deadline: None,
             activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
@@ -201,21 +204,50 @@ impl AcpEngine {
             .clone()
             .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
         let mut params = json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] });
-        // `append` keeps the agent's own prompt, termorcharness's instructions after it.
-        if self.init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object() {
-            params["systemPrompt"] = json!({ "mode": "append", "content": [
-                { "type": "text", "text": self.config.instructions() },
-            ] });
-            self.instructions_sent = true;
-        }
         let timeout = self.config.request_timeout;
-        let answer = self
-            .process()?
-            .request("session/new", params, timeout)
-            .map_err(err)?;
-        let id = answer["sessionId"]
-            .as_str()
-            .ok_or_else(|| EngineError("session/new : sessionId absent".into()))?;
+        let (id, answer) = match self.resume.take() {
+            // Its history replays as updates before the answer: drained, never journaled
+            // again, but for the session's cost so far, which the next turn counts from.
+            // The instructions are in that history already.
+            Some(id) => {
+                params["sessionId"] = json!(id);
+                let process = self.process()?;
+                let answer = process
+                    .request("session/load", params, timeout)
+                    .map_err(err)?;
+                let replayed = process.drain_updates(&id);
+                if let Some(usd) = replayed
+                    .iter()
+                    .filter(|u| u["sessionUpdate"] == "usage_update")
+                    .filter_map(|u| turn::usd_cost(&u["cost"]))
+                    .next_back()
+                {
+                    self.session_cost = Some(usd);
+                }
+                self.instructions_sent = true;
+                (id, answer)
+            }
+            None => {
+                // `append` keeps the agent's own prompt, termorcharness's instructions after it.
+                if self.init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object()
+                {
+                    params["systemPrompt"] = json!({ "mode": "append", "content": [
+                        { "type": "text", "text": self.config.instructions() },
+                    ] });
+                    self.instructions_sent = true;
+                }
+                let answer = self
+                    .process()?
+                    .request("session/new", params, timeout)
+                    .map_err(err)?;
+                let id = answer["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| EngineError("session/new : sessionId absent".into()))?
+                    .to_owned();
+                (id, answer)
+            }
+        };
+        let id = id.as_str();
         let (models, _) = catalog::session_models(&answer);
         let modes: Vec<&str> = answer["modes"]["availableModes"]
             .as_array()
@@ -390,6 +422,47 @@ impl Engine for AcpEngine {
             return Ok(());
         }
         self.open_session()
+    }
+
+    /// The agent keeps its sessions, and loads one again (`session/load`) when it says it
+    /// can (`loadSession`): a reopened task goes on with its history, not a recap.
+    fn supports_runtime(&self) -> bool {
+        self.init["agentCapabilities"]["loadSession"] == true
+    }
+
+    fn runtime_identity(&self) -> String {
+        format!(
+            "acp:{}:{:?}:{:?}",
+            self.config.agent.id, self.config.work_dir, self.config.program
+        )
+    }
+
+    fn runtime_session(&self) -> Option<String> {
+        self.session.as_ref().map(|s| s.id.clone())
+    }
+
+    /// Loaded with the first turn, in the task folder; until then nothing is asked of it.
+    fn restore_session(&mut self, session: &str) -> Result<(), EngineError> {
+        if self.session.is_some() {
+            return Err(EngineError(format!(
+                "{} a déjà une session ouverte",
+                self.config.agent.name
+            )));
+        }
+        self.resume = Some(session.to_owned());
+        Ok(())
+    }
+
+    /// The next turn opens a new session, the history coming with its message.
+    fn reset_context(&mut self) -> Result<(), EngineError> {
+        if self.waiting.is_some() {
+            return Err(EngineError("appel d'outil encore en attente".into()));
+        }
+        self.session = None;
+        self.resume = None;
+        self.session_cost = None;
+        self.instructions_sent = false;
+        Ok(())
     }
 
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
