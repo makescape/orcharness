@@ -187,6 +187,11 @@ impl CacheWatch {
             return None;
         }
         let request = request(event)?;
+        // A report without its counters (read as zeros) is no request: it never
+        // replaces the reference of the conversation.
+        if request.input == 0 {
+            return None;
+        }
         let session = match event.kind.as_str() {
             "engine.claude.request" => self.sessions.get(task).map_or("", String::as_str),
             _ => "",
@@ -362,6 +367,25 @@ mod tests {
             claude(1, "m", 20_000, 0, 20_000),
             init(2, "s1"),
             claude(3, "m", 20_000, 0, 20_000)
+        ])
+        .is_empty());
+    }
+
+    #[test]
+    fn an_empty_report_keeps_the_reference_and_a_rebuilt_context_resets_it() {
+        // Counters absent: the next request is still compared with the 20 000 written.
+        let found = misses(&[
+            claude(0, "m", 20_000, 0, 20_000),
+            claude(1, "m", 0, 0, 0),
+            claude(2, "m", 21_000, 0, 21_000),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].missed_tokens, 20_000);
+        // Claude to Claude across a rebuilt context: a new conversation, no miss.
+        assert!(misses(&[
+            claude(0, "m", 20_000, 0, 20_000),
+            event(1, "runtime.reconstructed", json!({})),
+            claude(2, "m", 20_000, 0, 20_000),
         ])
         .is_empty());
     }
