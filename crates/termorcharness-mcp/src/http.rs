@@ -18,13 +18,11 @@ pub struct Url {
 
 impl Url {
     pub fn parse(text: &str) -> Result<Self, String> {
-        // What a reason may show of it: never its `user:password@`, nor a key of its query.
-        let shown = crate::redact::url(text, &[]);
+        // A reason never quotes the URL: any part of it may be a credential.
         let (secure, rest) = match (text.strip_prefix("https://"), text.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
             (None, Some(rest)) => (false, rest),
-            // Without a scheme, nothing tells its parts apart: none is shown.
-            (None, None) => return Err("URL http:// ou https:// attendue".into()),
+            (None, None) => return Err("URL refusée : http:// ou https:// attendu".into()),
         };
         let (authority, path) = match rest.find(['/', '?']) {
             Some(i) if rest[i..].starts_with('/') => (&rest[..i], rest[i..].to_string()),
@@ -32,13 +30,13 @@ impl Url {
             None => (rest, "/".to_string()),
         };
         if authority.is_empty() || authority.contains('@') {
-            return Err(format!("{shown} : hôte absent ou identifiants dans l'URL"));
+            return Err("URL refusée : hôte absent ou identifiants".to_owned());
         }
         let (host, port) = match authority.strip_prefix('[') {
             Some(bracketed) => {
                 let (host, after) = bracketed
                     .split_once(']')
-                    .ok_or_else(|| format!("{shown} : adresse IPv6 non fermée"))?;
+                    .ok_or_else(|| "URL refusée : adresse IPv6 non fermée".to_owned())?;
                 (host, after.strip_prefix(':'))
             }
             None => match authority.rsplit_once(':') {
@@ -49,12 +47,12 @@ impl Url {
         let port = match port {
             Some(port) => port
                 .parse::<u16>()
-                .map_err(|_| format!("{shown} : port invalide"))?,
+                .map_err(|_| "URL refusée : port invalide".to_owned())?,
             None if secure => 443,
             None => 80,
         };
         if host.is_empty() {
-            return Err(format!("{shown} : hôte absent"));
+            return Err("URL refusée : hôte absent".to_owned());
         }
         Ok(Self {
             secure,
@@ -347,9 +345,14 @@ mod tests {
             "https://user:hunter2pass@/mcp",
             "user:hunter2pass@host/mcp",
             "https://host:port?key=hunter2pass",
+            "https://me:hunter2#pass@host/mcp",
         ] {
             let error = Url::parse(url).unwrap_err();
-            assert!(!error.contains("hunter2pass"), "{url}: {error}");
+            assert!(error.starts_with("URL refusée : "), "{url}: {error}");
+            assert!(
+                !error.contains("hunter2") && !error.contains("host"),
+                "{url}: {error}"
+            );
         }
     }
 
