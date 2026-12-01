@@ -676,6 +676,51 @@ fn nothing_a_child_detaches_outlives_it() {
     );
 }
 
+/// A caller that ignores SIGCHLD (inherited across its exec) changes nothing: the
+/// launcher still waits for its init, and its egress helper, by their own pids.
+#[test]
+fn an_ignored_sigchld_of_the_caller_changes_nothing() {
+    use std::os::unix::process::CommandExt;
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let python = python().unwrap();
+    let engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    let mut profiles = vec![engine.clone()];
+    if termorcharness_sandbox::loopback_status().is_ok() {
+        let mut loopback = engine;
+        loopback.services = Services::EngineLoopback;
+        profiles.push(loopback);
+    }
+    for profile in &profiles {
+        let mut launch = sandboxed(
+            &python,
+            &["-I", "-c", "raise SystemExit(3)"],
+            profile,
+            &account,
+        );
+        // SAFETY: only a signal disposition set, between fork and exec.
+        unsafe {
+            launch.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let output = launch.stderr(Stdio::piped()).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{:?}: {}",
+            profile.services,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// The program's end is the caller's: its exit code, its signal; and the
 /// caller's signals reach it.
 #[test]

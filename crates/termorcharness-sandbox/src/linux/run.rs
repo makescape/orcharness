@@ -136,6 +136,11 @@ fn probe_loopback() -> Result<(), String> {
 }
 
 fn run(plan: &Plan) -> Result<i32, String> {
+    // An ignored SIGCHLD, inherited from the caller, would have the kernel reap the
+    // children on its own: `waitpid` would never see the init end, and the pid of a
+    // child reaped so could be another process's by the time the launcher signals it.
+    // SAFETY: plain syscall, before any child.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let filter = filter::program(plan.services)?;
     let loopback = plan.services == Services::EngineLoopback;
     // In the user's network namespace, before the launcher leaves it.
@@ -328,10 +333,13 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        // SAFETY: plain syscalls on our own child, not reaped yet.
+        // SAFETY: plain syscalls on our own child. SIGCHLD is not ignored (`run`), so
+        // its pid stays its own until reaped here: signalled only while still running.
         unsafe {
-            libc::kill(self.0, libc::SIGKILL);
-            libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            if libc::waitpid(self.0, std::ptr::null_mut(), libc::WNOHANG) == 0 {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            }
         }
     }
 }
