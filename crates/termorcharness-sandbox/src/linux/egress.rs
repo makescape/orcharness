@@ -12,7 +12,8 @@
 //!   on the other to write. Confined like an engine: TCP out to 443, 53 and the
 //!   forwarded ports; it may start threads, being outside the PID namespace;
 //! - the forwarder, forked by the init inside the namespace: a CONNECT proxy on
-//!   127.0.0.1 (`HTTPS_PROXY` of the program, TLS only) and one listener per forwarded port,
+//!   127.0.0.1 (`HTTPS_PROXY` of the program, opened by a TLS ClientHello's framing
+//!   only, [`tls_start`]) and one listener per forwarded port,
 //!   whose connections it asks the helper for, then copies both ways. One thread,
 //!   one `poll(2)` loop: nothing in the namespace may start a thread. Confined to no
 //!   file at all and no connection of its own.
@@ -598,15 +599,41 @@ pub(crate) fn connect_target(header: &[u8]) -> Result<String, &'static str> {
     Ok(host.to_owned())
 }
 
-/// Whether `bytes` open a TLS handshake record (type `0x16`, version 3.1 to 3.3, the
-/// record version every TLS 1.0 to 1.3 client hello carries); `None` until enough of
-/// them came. Port 443 is reached for HTTPS only, never another protocol.
+/// Whether `bytes` open with the framing of a TLS ClientHello: a whole record header
+/// of the handshake type (`0x16`), version 3.1 to 3.3 (the record version every TLS
+/// 1.0 to 1.3 client hello carries) and a length a handshake record may have (4 to
+/// 2^14 bytes), then the ClientHello message type (`0x01`); `None` until those six
+/// bytes came. The framing only: the hello itself is not parsed, and nothing past it
+/// is checked.
 fn tls_start(bytes: &[u8]) -> Option<bool> {
-    match bytes {
-        [0x16, 0x03, 0x01..=0x03, ..] => Some(true),
-        [] | [0x16] | [0x16, 0x03] => None,
-        _ => Some(false),
+    const HELLO: usize = 6;
+    let expected = |index: usize, byte: u8| match index {
+        0 => byte == 0x16,
+        1 => byte == 0x03,
+        2 => (0x01..=0x03).contains(&byte),
+        5 => byte == 0x01,
+        _ => true,
+    };
+    if !bytes
+        .iter()
+        .take(HELLO)
+        .enumerate()
+        .all(|(i, b)| expected(i, *b))
+    {
+        return Some(false);
     }
+    if let [_, _, _, high, low, ..] = bytes {
+        if !(4..=1 << 14).contains(&u16::from_be_bytes([*high, *low])) {
+            return Some(false);
+        }
+    }
+    (bytes.len() >= HELLO).then_some(true)
+}
+
+/// The first bytes of a ClientHello whose record holds `body` more bytes.
+#[cfg(test)]
+fn hello(body: u16) -> Vec<u8> {
+    [&[0x16, 0x03, 0x01][..], &body.to_be_bytes(), &[0x01]].concat()
 }
 
 /// Where the CONNECT request in `buffer` ends (after its empty line), `Ok(None)` while
@@ -910,7 +937,8 @@ impl Forwarder {
             add(link.client.as_raw_fd(), events, Owner::Client(*id));
             if let Some(upstream) = &link.upstream {
                 let mut events = 0;
-                if !link.upstream_done && link.down.len() < BUFFER {
+                // Nothing of the server reaches the client before its ClientHello passed.
+                if !link.upstream_done && link.down.len() < BUFFER && !link.held {
                     events |= libc::POLLIN;
                 }
                 if !link.up.is_empty() && !link.held {
@@ -1587,8 +1615,8 @@ mod tests {
         tunnel
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut echoed = [0u8; 8];
-        tunnel.write_all(b"\x16\x03\x01hello").unwrap();
+        let mut echoed = [0u8; 6];
+        tunnel.write_all(&hello(512)).unwrap();
         tunnel.read_exact(&mut echoed).unwrap();
         // The helper reads nothing more: its queue fills, then the forwarder's.
         let waiting: Vec<TcpStream> = (0..60)
@@ -1706,14 +1734,21 @@ mod tests {
 
     #[test]
     fn only_a_tls_handshake_opens_a_tunnel() {
-        assert_eq!(tls_start(b""), None);
-        assert_eq!(tls_start(b"\x16\x03"), None);
-        for hello in [
-            &b"\x16\x03\x01\x02\x00"[..],
-            b"\x16\x03\x03",
-            b"\x16\x03\x02x",
+        // Not enough yet, even three valid bytes.
+        for partial in [
+            &b""[..],
+            b"\x16\x03",
+            b"\x16\x03\x01",
+            b"\x16\x03\x03\x02\x00",
         ] {
-            assert_eq!(tls_start(hello), Some(true), "{hello:?}");
+            assert_eq!(tls_start(partial), None, "{partial:?}");
+        }
+        for valid in [
+            [&b"\x16\x03\x01\x02\x00\x01"[..], b"rest"].concat(),
+            b"\x16\x03\x03\x00\x04\x01".to_vec(),
+            b"\x16\x03\x02\x40\x00\x01".to_vec(),
+        ] {
+            assert_eq!(tls_start(&valid), Some(true), "{valid:?}");
         }
         for other in [
             &b"GET / HTTP/1.1"[..],
@@ -1721,6 +1756,12 @@ mod tests {
             b"\x16\x02",
             b"\x17\x03\x03",
             b"SSH-2.0",
+            // Three valid bytes, then garbage: a length no record has.
+            b"\x16\x03\x01garbage",
+            b"\x16\x03\x01\x00\x03\x01",
+            b"\x16\x03\x01\x40\x01\x01",
+            // A whole header, then another handshake message than a ClientHello.
+            b"\x16\x03\x01\x02\x00\x02",
         ] {
             assert_eq!(tls_start(other), Some(false), "{other:?}");
         }
@@ -1858,5 +1899,48 @@ mod tests {
         // SAFETY: plain syscall on our own child.
         unsafe { libc::waitpid(child, &mut status, 0) };
         assert_eq!(libc::WEXITSTATUS(status), 0);
+    }
+
+    /// A server that speaks first (a banner) is heard only once the client's
+    /// ClientHello passed; three valid bytes then garbage close the tunnel unheard.
+    #[test]
+    fn nothing_of_the_server_reaches_the_engine_before_its_client_hello() {
+        let (proxy, helper) = forwarder();
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in server.incoming().flatten() {
+                let _ = stream.write_all(b"SSH-2.0-banner\r\n");
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut stream.try_clone().unwrap(), &mut std::io::sink());
+                });
+            }
+        });
+        let open = |host: &str| {
+            let mut client = proxied(proxy, host);
+            answer_with(&helper, address);
+            assert_eq!(status(&mut client), "HTTP/1.1 200 Connection established");
+            client
+        };
+        let mut garbage = open("garbage.example");
+        garbage
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        assert!(garbage.read(&mut byte).is_err(), "the banner came first");
+        garbage.write_all(b"\x16\x03\x01garbage").unwrap();
+        garbage
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut heard = Vec::new();
+        garbage.read_to_end(&mut heard).unwrap();
+        assert_eq!(heard, b"");
+
+        let mut tls = open("tls.example");
+        tls.write_all(&hello(512)).unwrap();
+        tls.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut banner = [0u8; 16];
+        tls.read_exact(&mut banner).unwrap();
+        assert_eq!(&banner, b"SSH-2.0-banner\r\n");
     }
 }
