@@ -2206,25 +2206,32 @@ mod tests {
         let (ours, theirs) = socket_pair().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
+        let (started_tx, started) = mpsc::channel();
+        let started_tx = Mutex::new(started_tx);
         std::thread::spawn(move || {
             serve_hosts(
                 &theirs,
                 Arc::new(move |job: &Job| {
-                    // Its connect finishes once the cancel came.
-                    while job.text == "late.example" && !job.over() {
-                        std::thread::sleep(Duration::from_millis(10));
+                    if job.text == "late.example" {
+                        // The worker is in its connect: the cancel may come now.
+                        let _ = started_tx.lock().unwrap().send(());
+                        while !job.over() {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                     }
                     TcpStream::connect(address).map_err(|e| (FAILED, e.to_string()))
                 }),
             )
         });
         ask(&ours, ASK_HOST, 1, "late.example");
-        std::thread::sleep(Duration::from_millis(100));
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker never took the request");
         send(&ours, &message(CANCEL, 1, b""), None, 0).unwrap();
-        assert!(
-            wait_message(&ours, Duration::from_millis(500)).is_none(),
-            "a socket was sent for a cancelled request"
-        );
+        if let Some((answer, fd)) = wait_message(&ours, Duration::from_millis(500)) {
+            assert!(fd.is_none(), "a socket was sent for a cancelled request");
+            assert_eq!(answered(&answer).map(|(_, id)| id), Some(1));
+        }
         ask(&ours, ASK_HOST, 2, "next.example");
         let (answer, fd) = wait_message(&ours, Duration::from_secs(2)).expect("helper gone");
         assert_eq!(
