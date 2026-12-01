@@ -167,6 +167,8 @@ struct Run<'a> {
     kernel: &'a KernelConfig,
     /// The session's engine, whose user skills folders `kernel` reads.
     home: super::RulesFor,
+    /// The user's skills folders `kernel` reads ([`Task::user_skill_roots`]).
+    user_skill_roots: &'a [std::path::PathBuf],
     scratch: &'a Path,
     search: Option<&'a WorktreeSearch>,
     /// The parent's interruption (`agents_stop`), reset when a `delegate` call starts.
@@ -253,6 +255,7 @@ impl Harness {
             tool_id,
             kernel: &task.kernel.config,
             home: task.engine,
+            user_skill_roots: &task.user_skill_roots,
             scratch: &task.scratch,
             search: task.search.as_ref(),
             stop: &task.agents_stop,
@@ -533,8 +536,12 @@ impl Run<'_> {
         }
         self.record("agent.started", started)?;
         let mut config = self.kernel_config(&id);
-        self.harness
-            .skills_kernel(&mut config, self.home, &launch.engine);
+        self.harness.skills_kernel(
+            &mut config,
+            self.user_skill_roots,
+            self.home,
+            &launch.engine,
+        );
         let mut kernel = KernelSupervisor::new(config);
         let mut usage = None;
         let outcome = self.drive(&id, spec, launch, &mut kernel, &mut usage);

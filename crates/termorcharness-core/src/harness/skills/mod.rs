@@ -131,11 +131,13 @@ impl Harness {
     }
 
     /// The kernel of a sub-agent or a reviewer on `engine` (a registry id; empty: the
-    /// session's, `home`), from a copy of the session's `config`: it reads the user's
-    /// skills folders of its own engine only, never another engine's.
+    /// session's, `home`), from a copy of the session's `config`: the user's skills
+    /// folders the session's kernel was given (`added`, [`Task::user_skill_roots`]) are
+    /// taken out, whatever they point to now, then `engine`'s own put in.
     pub(super) fn skills_kernel(
         &self,
         config: &mut termorcharness_kernel::KernelConfig,
+        added: &[PathBuf],
         home: RulesFor,
         engine: &str,
     ) {
@@ -143,18 +145,8 @@ impl Harness {
             "" => home,
             engine => RulesFor::of(engine),
         };
-        // Every user skills folder any engine may have had, whatever the session's
-        // engine was when its kernel was set up: then only `engine`'s.
-        let any: Vec<PathBuf> = self
-            .config
-            .native_user_skills
-            .iter()
-            .map(|native| native.dir.as_path())
-            .chain(self.config.user_skills.as_deref())
-            .filter_map(|dir| termorcharness_platform::canonicalize(dir).ok())
-            .collect();
-        config.readable_roots.retain(|root| !any.contains(root));
-        config.write_denied.retain(|root| !any.contains(root));
+        config.readable_roots.retain(|root| !added.contains(root));
+        config.write_denied.retain(|root| !added.contains(root));
         for user in self.user_skills_dirs(engine) {
             config.readable_roots.push(user.clone());
             config.write_denied.push(user);
@@ -169,7 +161,8 @@ impl Harness {
         config.write_denied.extend(roots);
         for user in self.user_skills_dirs(task.engine) {
             config.readable_roots.push(user.clone());
-            config.write_denied.push(user);
+            config.write_denied.push(user.clone());
+            task.user_skill_roots.push(user);
         }
     }
 
@@ -418,6 +411,77 @@ mod tests {
             .unwrap()
             .task;
         assert!(printed(&mut task).contains("native-script-ok"));
+        harness.close_task(task).unwrap();
+    }
+
+    /// The session's kernel was given Claude's skills folder through a link whose
+    /// target then changes: a Codex sub-agent's kernel loses the folder it was given,
+    /// not only the one the link points to now.
+    #[cfg(unix)]
+    #[test]
+    fn another_engine_s_kernel_drops_the_folder_given_even_after_its_link_moved() {
+        use crate::harness::{HarnessConfig, Identity, NullSink};
+        use crate::permissions::{Decision, PermissionMode, StaticApprover};
+        if termorcharness_kernel::find_python().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let link = dir.path().join("claude-skills");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.native_user_skills = vec![NativeUserSkills {
+            engine: RulesFor::Claude,
+            dir: link.clone(),
+        }];
+        let approver = std::sync::Arc::new(StaticApprover(Decision::Allow));
+        let harness = Harness::open(config, approver, std::sync::Arc::new(NullSink)).unwrap();
+        let identity = Identity {
+            engine: Some("claude".into()),
+            ..Identity::default()
+        };
+        let task = harness
+            .create_task_as(&repo, "link-1", "HEAD", PermissionMode::Auto, identity)
+            .unwrap();
+        let first = termorcharness_platform::canonicalize(&first).unwrap();
+        assert!(task.kernel.config.readable_roots.contains(&first));
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        let mut codex = task.kernel.config.clone();
+        harness.skills_kernel(&mut codex, &task.user_skill_roots, task.engine, "codex");
+        let second = termorcharness_platform::canonicalize(&second).unwrap();
+        assert!(
+            !codex.readable_roots.contains(&first),
+            "{:?}",
+            codex.readable_roots
+        );
+        assert!(!codex.readable_roots.contains(&second));
         harness.close_task(task).unwrap();
     }
 

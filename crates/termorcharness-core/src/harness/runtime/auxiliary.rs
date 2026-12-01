@@ -137,7 +137,12 @@ impl Harness {
             .retain(|helper| !matches!(helper.as_str(), "say" | "web"));
         // The reviewer's own engine: its user skills folders and its catalog.
         let reviewer_engine = reviewer["engine"].as_str().unwrap_or_default().to_owned();
-        self.skills_kernel(&mut config, task.engine, &reviewer_engine);
+        self.skills_kernel(
+            &mut config,
+            &task.user_skill_roots,
+            task.engine,
+            &reviewer_engine,
+        );
         let skills = self.skills_for(task, &reviewer_engine)?;
         let mut kernel = KernelSupervisor::new(config);
         self.record(

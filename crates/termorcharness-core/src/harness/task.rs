@@ -329,6 +329,9 @@ pub struct Task {
     /// The engine of the session, whose own user files (skills, MCP servers) the task
     /// reads ([`Task::set_engine`]); [`rules::RulesFor::Other`] until the host says.
     pub(super) engine: rules::RulesFor,
+    /// The user's skills folders the kernel was given to read ([`Harness::guard_skills`]),
+    /// as resolved then: a sub-agent's or a reviewer's kernel takes them out.
+    pub(super) user_skill_roots: Vec<PathBuf>,
     /// The declared agents as the engine last got them.
     pub(super) declared_agents: DeclaredAgents,
     /// The declared MCP servers as last journaled (`mcp.servers`).
@@ -1050,6 +1053,7 @@ impl Harness {
             trust: Default::default(),
             skills: Skills::default(),
             engine: Default::default(),
+            user_skill_roots: Vec::new(),
             declared_agents: DeclaredAgents::default(),
             mcp_journaled: None,
             taint: Default::default(),
