@@ -127,29 +127,33 @@ fn only_a_literal_true_marks_an_output_cut_as_resumable() {
 }
 
 /// A turn the harness stops before its result: the output each request announced is reported
-/// (its largest value, the blocks repeat it), and the receipt stays incomplete.
+/// (its largest value, the blocks repeat it). Incomplete when Claude Code is gone and its
+/// result never comes (`crash`); complete when the interrupt drains it (`hang`, whose aborted
+/// result counts nothing more).
 #[test]
 fn a_stopped_turn_reports_the_output_its_requests_announced() {
-    let dir = tempfile::tempdir().unwrap();
-    let Some(mut engine) = scripted(dir.path(), "hang") else {
-        return;
-    };
-    engine.start_turn("Review").unwrap();
     let block = |output: u64| {
         json!({"type":"assistant", "message":{"id":"msg-1", "model":"claude-opus-5-5",
             "usage":{"input_tokens":100, "output_tokens":output},
             "content":[{"type":"text","text":"checking"}]}})
     };
-    for output in [3, 40, 12] {
-        engine.handle(block(output), false).unwrap();
+    for (mode, complete) in [("crash", false), ("hang", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(mut engine) = scripted(dir.path(), mode) else {
+            return;
+        };
+        engine.start_turn("Review").unwrap();
+        for output in [3, 40, 12] {
+            engine.handle(block(output), false).unwrap();
+        }
+        let receipt = engine.stop_with_usage("cell limit");
+        assert_eq!(receipt.complete, complete, "{mode}");
+        let total: (u64, u64) = receipt
+            .report
+            .iter()
+            .fold((0, 0), |(i, o), u| (i + u.input, o + u.output));
+        assert_eq!(total, (100, 40), "{mode}");
     }
-    let receipt = engine.stop_with_usage("cell limit");
-    assert!(!receipt.complete);
-    let total: (u64, u64) = receipt
-        .report
-        .iter()
-        .fold((0, 0), |(i, o), u| (i + u.input, o + u.output));
-    assert_eq!(total, (100, 40));
     // A turn whose result came counts its output there: nothing is announced twice.
     let dir = tempfile::tempdir().unwrap();
     let Some(mut engine) = scripted(dir.path(), "hang") else {

@@ -28,10 +28,10 @@ pub use account::{probe, AccountProbe};
 pub use catalog::models;
 pub use mcp::mcp_reply;
 
-use crate::stream::ClaudeProcess;
+use crate::stream::{ClaudeProcess, StreamError};
 use crate::{auth, context, ClaudeConfig, Mode, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
-use mcp::{answer_during_interrupt, answer_outside_turn, tool_result};
+use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -65,6 +65,8 @@ pub fn allowed_tools(capabilities: termorcharness_core::engine::Capabilities) ->
 }
 
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stop waits for the receipt of its interrupt, when no deadline bounds it.
+const STOP_INTERRUPT: Duration = Duration::from_secs(10);
 
 fn client_uuid() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -243,12 +245,14 @@ fn account_signed_in(initialized: &Value) -> Option<auth::Status> {
 }
 
 /// Claude Code's process in `cwd` and its answer to `initialize`: no message is sent. A
-/// failure of `initialize` comes with how the process ended.
+/// failure of `initialize` comes with how the process ended. A stop of the turn (`stop`) seen
+/// while it waits for that answer gives the start up: the process is dropped, which ends it.
 fn launch(
     config: &ClaudeConfig,
     cwd: &Path,
     web_search: Option<&termorcharness_core::engine::WebSearchSandbox>,
     turn_timeout: Duration,
+    stop: &termorcharness_core::engine::StopProbe,
 ) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
     let command = if let Some(search) = web_search {
         config.web_search_command(cwd, &search.worktree)
@@ -261,13 +265,15 @@ fn launch(
     if config.mode == Mode::Termorcharness && web_search.is_none() {
         request["sdkMcpServers"] = json!([MCP_SERVER]);
     }
-    let initialized = process.control(
+    let initialized = process.control_watched(
         request,
         config.request_timeout,
         &mut answer_outside_turn(config.capabilities),
+        &mut || stop.check().map_err(|error| error.0),
     );
     let initialized = match initialized {
         Ok(initialized) => initialized,
+        Err(StreamError::Stopped(reason)) => return Err((EngineError(reason), None)),
         Err(error) => {
             let error = error.to_string();
             let exit = process
@@ -317,7 +323,7 @@ impl ClaudeEngine {
         // What `warm` leaves to the first turn is left to it here too.
         let started = match config.persist_session {
             true => None,
-            false => launch(&config, &cwd, None, turn_timeout).ok(),
+            false => launch(&config, &cwd, None, turn_timeout, &Default::default()).ok(),
         };
         let Some((process, initialized)) = started else {
             let mut engine = Self::connect(config, turn_timeout)?;
@@ -442,6 +448,7 @@ impl ClaudeEngine {
                 &cwd,
                 self.web_search.as_ref(),
                 self.turn_timeout,
+                &self.stop_probe,
             );
             match started {
                 Ok((process, _)) => self.process = Some(process),
@@ -461,15 +468,32 @@ impl ClaudeEngine {
     /// cannot go on cleanly, later turns fail with `reason`. `cap`: stopped for a cap
     /// (budget, time limit), which is not a crash.
     fn stop(&mut self, reason: &str, cap: bool) {
+        self.stop_until(reason, cap, None);
+    }
+
+    /// [`Self::stop`] within `until`, when one is given: reading how a bridge ended, its
+    /// interrupt (written without blocking past it) and its close get only what is left of
+    /// it, never their own 2 s, 10 s and 2 s.
+    fn stop_until(&mut self, reason: &str, cap: bool, until: Option<Instant>) {
         if let Some(mut process) = self.process.take() {
+            let left = |until: Instant| until.saturating_duration_since(Instant::now());
             // Ended on its own: that is the cause. Otherwise termorcharness stops it now.
-            self.exit = process.exit();
+            self.exit = match until {
+                Some(until) => process.exit_within(left(until)),
+                None => process.exit(),
+            };
             if self.exit.is_none() {
-                let _ = process.control(
-                    json!({ "subtype": "interrupt" }),
-                    Duration::from_secs(10),
-                    &mut answer_during_interrupt(self.config.capabilities),
-                );
+                let wait = until.map_or(STOP_INTERRUPT, |until| left(until).min(STOP_INTERRUPT));
+                if !wait.is_zero() {
+                    let _ = process.control(
+                        json!({ "subtype": "interrupt" }),
+                        wait,
+                        &mut answer_during_interrupt(self.config.capabilities),
+                    );
+                }
+            }
+            if let Some(until) = until {
+                process.close_within(left(until));
             }
         }
         if self.exit.is_none() {
@@ -499,7 +523,13 @@ impl ClaudeEngine {
 
 impl ClaudeEngine {
     fn recover_request(&mut self, reason: &str) -> Result<(), EngineError> {
-        match self.interrupt_request(reason) {
+        // The turn timeout, never the deadline activity extended, bounds the receipt of new
+        // frames, as before: a recovery that has not ended by then fails as a cap. A terminal
+        // result already buffered can still be settled after it when the receipt never came
+        // (`interrupt_request`), then the engine is torn down.
+        let until = (Instant::now() + self.config.request_timeout)
+            .min(self.deadline.expect("active request"));
+        match self.interrupt_request(reason, until) {
             Ok(true) => Ok(()),
             Ok(false) => {
                 self.stop(reason, true);
@@ -513,14 +543,9 @@ impl ClaudeEngine {
     }
 
     /// A receipt acknowledges the command. Only the active prompt's terminal result settles it.
-    fn interrupt_request(&mut self, reason: &str) -> Result<bool, EngineError> {
-        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
-        // The turn timeout, never the deadline activity extended, bounds the receipt of new
-        // frames, as before: a recovery that has not ended by then fails as a cap. A terminal
-        // result already buffered can still be settled after it when the receipt never came
-        // (`next_queued` below), then the engine is torn down.
-        let until = (Instant::now() + timeout).min(self.deadline.expect("active request"));
-        let mut answer = answer_during_interrupt(capabilities);
+    /// New frames are read until `until`; past it, only a result already buffered.
+    fn interrupt_request(&mut self, reason: &str, until: Instant) -> Result<bool, EngineError> {
+        let mut answer = answer_during_interrupt(self.config.capabilities);
         let confirmed = self
             .process
             .as_mut()
@@ -534,10 +559,12 @@ impl ClaudeEngine {
         loop {
             let process = self.process.as_mut().expect("active process");
             let wait = until.saturating_duration_since(Instant::now());
-            let message = if confirmed && !wait.is_zero() {
+            // Read until the deadline even when the interrupt was refused (the bridge's
+            // `session.interrupt()` can throw while the request still ends on its own); past
+            // it, a result already buffered is still settled.
+            let message = if !wait.is_zero() {
                 process.next(wait).ok().flatten()
             } else {
-                // Preserve a natural result buffered before a late or failed receipt.
                 process.next_queued()
             };
             let Some(message) = message else {
@@ -561,6 +588,90 @@ impl ClaudeEngine {
                 return Ok(true);
             }
         }
+    }
+
+    /// Ends the running request and keeps the session, as Claude Code's own Esc does: the
+    /// call or permission request still open is answered with an error ([`ABORTED`]), then
+    /// the request is interrupted and drained until its own `result`, which Claude Code always
+    /// sends for an interrupted request. Only then can a next prompt be sent: the turn is
+    /// sequential, so every frame after that result is the next prompt's. That result
+    /// settles the request's usage, once. Not read within the request timeout, the process is
+    /// stopped as a cap, as before this rule, and the host starts a new one from a summary.
+    /// Between two requests only the open call is answered.
+    fn abandon_request(&mut self, reason: &str) {
+        if self.stopped.is_some() || self.process.is_none() {
+            self.deadline = None;
+            self.pending_call = None;
+            return;
+        }
+        if let Some(pending) = self.pending_call.take() {
+            let process = self.process.as_mut().expect("process checked above");
+            let answered = match pending {
+                PendingCall::Tool { request_id, rpc_id } => {
+                    let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {
+                        "isError": true, "content": [{ "type": "text", "text": ABORTED }],
+                    } });
+                    process.respond(&request_id, json!({ "mcp_response": reply }))
+                }
+                PendingCall::Permission {
+                    request_id,
+                    tool_use_id,
+                    ..
+                } => process.respond(
+                    &request_id,
+                    json!({ "behavior": "deny", "message": ABORTED, "toolUseID": tool_use_id }),
+                ),
+            };
+            if let Err(error) = answered {
+                self.stop(&error.to_string(), false);
+                return;
+            }
+        }
+        if self.deadline.is_none() {
+            return;
+        }
+        let until = Instant::now() + self.config.request_timeout;
+        match self.interrupt_request(reason, until) {
+            Ok(true) => {
+                // The turn ends here: what the drained result says (a failure, a 503 or a
+                // used-up window) is not a failure to continue from nor a refusal to wait out.
+                self.deadline = None;
+                self.failed = None;
+                self.continuable = false;
+                self.refusal = None;
+                self.rejected_window = None;
+                self.assistant_error = None;
+                // Tokens counted for it prove the provider took the prompt, even with no
+                // frame of the model before the cut: the harness then settles them.
+                if self
+                    .turn_tokens
+                    .as_ref()
+                    .is_some_and(|usage| usage.iter().any(|u| u.total() > 0))
+                {
+                    self.prompt_accepted = true;
+                }
+            }
+            // Everything after the Stop comes out of the one deadline: the drain above, then
+            // the second interrupt and the close.
+            Ok(false) => self.stop_until(reason, true, Some(until)),
+            Err(error) => self.stop_until(&error.0, false, Some(until)),
+        }
+    }
+
+    /// The running turn's stop, once a request runs. Before the provider took the prompt,
+    /// the harness settles nothing ([`Engine::stop_with_usage`] is not called), so the
+    /// request is ended here.
+    fn check_stop(&mut self) -> Result<(), EngineError> {
+        if self.deadline.is_none() {
+            return Ok(());
+        }
+        let seen = self.stop_probe.check();
+        if let Err(error) = &seen {
+            if !self.prompt_accepted {
+                self.abandon_request(&error.0);
+            }
+        }
+        seen
     }
 
     fn matches_active_turn(&self, message: &Value) -> bool {
@@ -745,14 +856,17 @@ impl Engine for ClaudeEngine {
         termorcharness_core::engine_env::withheld()
     }
 
-    /// Claude Code cannot be told to drop a turn and go on: its process stops, and
-    /// the session must be reopened.
+    /// A user's Stop, the per-turn tool-call limit, a spent budget: the request is
+    /// interrupted and the session kept when Claude Code confirms it (`abandon_request`).
     fn abandon_turn(&mut self, reason: &str) {
-        self.stop(reason, true);
+        self.abandon_request(reason);
     }
 
-    /// A stopped turn may never send a result. Report at least what its requests announced.
+    /// The turn is abandoned first: the interrupted request's own result, drained there,
+    /// settles its usage (`turn_tokens`). A turn whose result never came reports at least what
+    /// its requests announced.
     fn stop_with_usage(&mut self, reason: &str) -> StoppedUsage {
+        self.abandon_turn(reason);
         let complete = self
             .turn_tokens
             .as_ref()
@@ -762,7 +876,6 @@ impl Engine for ClaudeEngine {
             termorcharness_core::usage::add_to(&mut report, &announced);
         }
         self.request_usage.clear();
-        self.abandon_turn(reason);
         StoppedUsage { report, complete }
     }
 
@@ -871,17 +984,26 @@ impl Engine for ClaudeEngine {
         let session = self.session_id.clone().unwrap_or_default();
         let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
         let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
-        let process = self.ensure_process()?;
+        let stop = self.stop_probe.clone();
+        self.ensure_process()?;
         if Some(mode) != applied {
+            // Unknown until its answer: Claude Code applies a mode before it confirms it, so
+            // a wait cut short (a stop, a timeout) leaves the next prompt to send it again.
+            self.applied_permission_mode = None;
+            let process = self.ensure_process()?;
             process
-                .control(
+                .control_watched(
                     json!({ "subtype": "set_permission_mode", "mode": mode.wire() }),
                     timeout,
                     &mut answer_outside_turn(capabilities),
+                    &mut || stop.check().map_err(|error| error.0),
                 )
                 .map_err(err)?;
             self.applied_permission_mode = Some(mode);
         }
+        // A stop raised while a control wait above got its answer in the same `STOP_POLL`
+        // slice: looked at once more, so the prompt is never sent after it.
+        self.stop_probe.check()?;
         let prompt_id = client_uuid();
         let process = self.ensure_process()?;
         process
@@ -931,17 +1053,16 @@ impl Engine for ClaudeEngine {
         self.stop_probe = stop;
     }
 
-    /// Once this prompt's acceptance was read, a stop of the turn is looked at every
-    /// `STOP_POLL` while Claude Code is silent (`StopProbe::check`), and returned as an
-    /// error with its reason: the turn then ends by its usual stop path. Not while a request
-    /// cut by the output limit or the stall watchdog recovers (`recover_request`: its
-    /// interrupt receipt and result, up to the request timeout). Nothing else changes, and
-    /// before the acceptance nothing at all.
+    /// While a request runs, a stop of the turn is looked at every `STOP_POLL` while Claude
+    /// Code is silent (`StopProbe::check`), and returned as an error with its reason: the
+    /// turn then ends by its usual stop path. Before the provider took the prompt too (a
+    /// slow start, the API's own retries): that request is then interrupted here
+    /// (`check_stop`). Not while a request cut by the output limit or the stall watchdog
+    /// recovers (`recover_request`: its interrupt receipt and result, up to the request
+    /// timeout).
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         // As a stop seen between two steps: the last tool's result is not sent.
-        if self.prompt_accepted && self.deadline.is_some() {
-            self.stop_probe.check()?;
-        }
+        self.check_stop()?;
         if let Some(result) = last {
             let pending = self
                 .pending_call
@@ -1007,16 +1128,14 @@ impl Engine for ClaudeEngine {
             let Some(deadline) = self.turn_deadline() else {
                 return Ok(EngineStep::Done);
             };
-            if self.prompt_accepted {
-                self.stop_probe.check()?;
-            }
+            self.check_stop()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let reason = format!(
                     "tour Claude de plus de {} s : interrompu",
                     self.turn_timeout.as_secs()
                 );
-                self.stop(&reason, true);
+                self.abandon_request(&reason);
                 return Err(EngineError(reason));
             }
             // Only before the turn timeout, where it may act: past it, a turn its activity extended
@@ -1034,7 +1153,7 @@ impl Engine for ClaudeEngine {
                 remaining
             };
             // Sliced only once a stop is watched, so it is seen within `STOP_POLL`.
-            let wait = match self.prompt_accepted && self.stop_probe.armed() {
+            let wait = match self.stop_probe.armed() {
                 true => wait.min(termorcharness_core::engine::STOP_POLL),
                 false => wait,
             };

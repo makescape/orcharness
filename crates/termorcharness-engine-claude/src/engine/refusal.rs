@@ -36,7 +36,14 @@ pub(super) fn classify(failed: &Failed) -> Option<Refusal> {
     if matches!(text, Some(Refusal::Quota { .. } | Refusal::SpendCap)) {
         return text;
     }
-    if failed.status == Some(529) || failed.assistant_error == Some("overloaded") {
+    // An overloaded or failing server (529, any 5xx, `server_error`), after Claude Code's own
+    // retries: the same account, a little later.
+    if failed
+        .status
+        .is_some_and(|status| (500..600).contains(&status))
+        || matches!(failed.assistant_error, Some("overloaded" | "server_error"))
+        || server_status(failed.detail).is_some()
+    {
         return Some(Refusal::Overloaded);
     }
     if failed.status == Some(429) || failed.assistant_error == Some("rate_limit") {
@@ -46,6 +53,13 @@ pub(super) fn classify(failed: &Failed) -> Option<Refusal> {
         });
     }
     text
+}
+
+/// The 5xx status of Claude Code's error text (`API Error: 500 {...}`), when it gives one.
+fn server_status(detail: &str) -> Option<u16> {
+    let (_, rest) = detail.split_once("API Error: ")?;
+    let status: u16 = rest.get(..3)?.parse().ok()?;
+    (500..600).contains(&status).then_some(status)
 }
 
 #[cfg(test)]
@@ -171,11 +185,36 @@ mod tests {
             Some(Refusal::Connection)
         );
         assert_eq!(classify(&failed("prompt is too long")), None);
+        assert_eq!(classify(&failed("API Error: 400 bad request")), None);
         assert_eq!(
             classify(&failed(
                 "Claude's response exceeded the 128000 output token maximum"
             )),
             None
+        );
+    }
+
+    #[test]
+    fn a_server_error_or_any_5xx_is_an_overload() {
+        assert_eq!(
+            classify(&failed(
+                r#"API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}"#
+            )),
+            Some(Refusal::Overloaded)
+        );
+        assert_eq!(
+            classify(&Failed {
+                status: Some(503),
+                ..failed("API Error")
+            }),
+            Some(Refusal::Overloaded)
+        );
+        assert_eq!(
+            classify(&Failed {
+                assistant_error: Some("server_error"),
+                ..failed("API Error")
+            }),
+            Some(Refusal::Overloaded)
         );
     }
 }

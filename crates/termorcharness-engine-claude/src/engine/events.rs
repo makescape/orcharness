@@ -14,8 +14,11 @@ use termorcharness_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage
 /// behind the signal was off on both of the owner's accounts, so no real resumption was seen.
 const MAX_THINKING_RESUMPTIONS: u8 = 3;
 
+/// What the stall watchdog counts as progress: the model producing on the main thread, and
+/// Claude Code's own retries of a failing API (`api_retry`), which are not a stalled stream.
 pub(super) fn foreground_progress(message: &Value) -> bool {
     match message["type"].as_str() {
+        Some("system") => message["subtype"] == "api_retry",
         Some("assistant") => {
             message["parent_tool_use_id"].is_null()
                 && message["error"].is_null()
@@ -120,6 +123,18 @@ impl ClaudeEngine {
                     payload: json!({
                         "trigger": meta["trigger"], "preTokens": meta["pre_tokens"],
                         "postTokens": meta["post_tokens"], "durationMs": meta["duration_ms"],
+                    }),
+                });
+            }
+            // Claude Code retries a failing API request itself (`SDKAPIRetryMessage`): said, so a
+            // long wait on an overloaded API is not silence.
+            Some("system") if message["subtype"] == "api_retry" => {
+                self.steps.push_back(EngineStep::Event {
+                    kind: "claude.api_retry".into(),
+                    payload: json!({
+                        "attempt": message["attempt"], "maxRetries": message["max_retries"],
+                        "retryDelayMs": message["retry_delay_ms"],
+                        "errorStatus": message["error_status"], "error": message["error"],
                     }),
                 });
             }
