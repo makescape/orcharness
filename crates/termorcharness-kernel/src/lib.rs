@@ -449,7 +449,7 @@ _seed_font_cache()
 import hashlib, os, pickle, sys, threading
 
 sys.path.insert(0, sys.argv[1])
-from termorcharness_kernel import _restore, _snapshot
+from termorcharness_kernel import STATE_MAGIC, _restore, _snapshot
 
 root = sys.argv[2]
 path = os.path.join(root, 'exchange')
@@ -457,39 +457,56 @@ path = os.path.join(root, 'exchange')
 def cell_function():
     pass
 
+class Counted:
+    """Pickled only when asked: a value whose size is known is not."""
+    pickled = 0
+    nbytes = 5000
+    def __reduce__(self):
+        Counted.pickled += 1
+        return (int, ())
+
 ns = {'__name__': '__main__', 'termorcharness': object(), '_': 1, 'x': 41, 'lock': threading.Lock(),
-      'cell_function': cell_function, 'big': b'0' * 2000, 'os': os}
+      'cell_function': cell_function, 'big': b'0' * 2000, 'array': Counted(), 'os': os,
+      'grows': [bytes([i]) * 300 for i in range(4)], 'y': 'kept'}
 cell_function.__module__ = '__main__'
 saved = _snapshot({'path': path, 'limit': 1000}, ns)
-assert saved['saved'] == ['os', 'x'], saved
+assert saved['saved'] == ['os', 'x', 'y'], saved
 assert saved['skipped'] == [{'name': 'lock', 'reason': 'unpicklable'},
                             {'name': 'cell_function', 'reason': 'defined_in_cell'},
-                            {'name': 'big', 'reason': 'too_large'}], saved
+                            {'name': 'big', 'reason': 'too_large'},
+                            {'name': 'array', 'reason': 'too_large'},
+                            {'name': 'grows', 'reason': 'too_large'}], saved
+# Over the cap by its size alone: never pickled. Over it while pickling: the record is
+# cut off, and the file never grew past the cap.
+assert Counted.pickled == 0
 data = open(path, 'rb').read()
+assert data.startswith(STATE_MAGIC) and len(data) <= 1000
 assert saved['sha256'] == hashlib.sha256(data).hexdigest() and saved['bytes'] == len(data)
 
 fresh = {}
 assert _restore({'path': path, 'sha256': saved['sha256'], 'limit': len(data)}, fresh) == \
-    {'restored': ['os', 'x'], 'failed': []}
-assert fresh == {'os': os, 'x': 41} and not os.path.exists(path)
+    {'restored': ['os', 'x', 'y'], 'failed': []}
+assert fresh == {'os': os, 'x': 41, 'y': 'kept'} and not os.path.exists(path)
 
 # A value that writes a file when unpickled, behind a hash that is not its own.
 marker = os.path.join(root, 'ran')
 class Planted:
     def __reduce__(self):
         return (open, (marker, 'w'))
-open(path, 'wb').write(pickle.dumps({'modules': {}, 'values': {'x': pickle.dumps(Planted())}}))
+blob = pickle.dumps(Planted())
+planted = STATE_MAGIC + b'v' + (1).to_bytes(2, 'little') + b'x' + len(blob).to_bytes(8, 'little') + blob
+open(path, 'wb').write(planted)
 assert _restore({'path': path, 'sha256': saved['sha256'], 'limit': 1 << 20}, fresh) == {'refused': True}
 assert not os.path.exists(marker) and not os.path.exists(path)
-# Its outer layer names no global: one that does is refused before it runs.
-open(path, 'wb').write(pickle.dumps(Planted()))
+# A damaged frame refuses the whole file before any record loads.
+open(path, 'wb').write(planted + b'v' + (9).to_bytes(2, 'little'))
 digest = hashlib.sha256(open(path, 'rb').read()).hexdigest()
 try:
     _restore({'path': path, 'sha256': digest, 'limit': 1 << 20}, fresh)
-except pickle.UnpicklingError:
+except ValueError:
     pass
 else:
-    raise AssertionError('a global in the outer layer was loaded')
+    raise AssertionError('a damaged snapshot was loaded')
 assert not os.path.exists(marker)
 "#,
                 concat!(env!("CARGO_MANIFEST_DIR"), "/kernel"),

@@ -67,19 +67,26 @@ impl KernelSupervisor {
     }
 
     /// Makes this the kernel of a task whose variables outlive the harness: kept in
-    /// `dir` at [`Self::save_state`], loaded by its first kernel.
+    /// `dir` at [`Self::save_state`], loaded by its first kernel. Not on Windows,
+    /// where no file opens without following a link (`O_NOFOLLOW`): the exchange files
+    /// in the kernel's folder could not be read safely.
     pub fn keep_state(&mut self, dir: PathBuf) {
+        if cfg!(windows) {
+            return;
+        }
         self.state = Some(KernelState::new(dir));
     }
 
     /// Snapshot of the live kernel's variables, when a cell ran since the last one.
-    /// `None`: nothing to save, or not a task kernel.
-    pub fn save_state(&mut self, turn: u32) -> Option<Saved> {
+    /// `holds_secret` says whether the snapshot's bytes hold a secret value the
+    /// harness knows: such a snapshot is not kept. `None`: nothing to save, or not a
+    /// task kernel.
+    pub fn save_state(&mut self, turn: u32, holds_secret: &dyn Fn(&[u8]) -> bool) -> Option<Saved> {
         let state = self.state.as_mut()?;
         match self.kernel.as_mut() {
-            Some(kernel) if kernel.is_alive() => {
-                state.dirty.then(|| state.save(kernel, &self.config, turn))
-            }
+            Some(kernel) if kernel.is_alive() => state
+                .dirty
+                .then(|| state.save(kernel, &self.config, turn, holds_secret)),
             // Died since its last cell, with its variables.
             Some(_) => {
                 state.discard();

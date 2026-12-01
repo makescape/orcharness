@@ -9,7 +9,7 @@
 //! the mode. The harness never unpickles: only a new kernel of the same task, in its
 //! sandbox, loads it, after checking the hash again on the bytes it loads.
 
-use crate::{Event, Kernel, KernelConfig};
+use crate::{Breach, Event, Kernel, KernelConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -19,10 +19,9 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use termorcharness_protocol::{FromKernel, SkipReason, StateSkip, ToKernel};
 
-/// Bytes of pickled values a snapshot holds at most; what does not fit is skipped.
+/// Bytes a snapshot file holds at most, enforced at every write as the kernel
+/// pickles straight to it; a value that does not fit is skipped.
 pub const STATE_LIMIT: u64 = 64 * 1024 * 1024;
-/// The outer pickle's own bytes (names, module names) over [`STATE_LIMIT`].
-const PAYLOAD_SLACK: u64 = 1024 * 1024;
 const HEADER_LIMIT: u64 = 256 * 1024;
 const FORMAT: u32 = 1;
 const SNAPSHOT: &str = "snapshot";
@@ -30,8 +29,6 @@ const PART: &str = "snapshot.part";
 /// Exchange files in the kernel's scratch directory, opened without following a link.
 const SAVE_EXCHANGE: &str = ".termorcharness-snapshot";
 const RESTORE_EXCHANGE: &str = ".termorcharness-restore";
-const SAVE_TIMEOUT: Duration = Duration::from_secs(30);
-const RESTORE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Names a sentence lists; the rest are counted.
 const LISTED: usize = 30;
 const NAME_CHARS: usize = 64;
@@ -88,8 +85,10 @@ pub struct Saved {
     pub skipped: Vec<StateSkip>,
     pub bytes: u64,
     pub duration_ms: u64,
-    /// Nothing kept: `failed` (the kernel could not write it, or its hash did not
-    /// match), `lost` (the kernel died or ignored the interrupt, and was killed).
+    /// Nothing new kept: `failed` (the kernel could not write it, or its hash did not
+    /// match), `secrets` (it holds a known secret value: the old one is removed too),
+    /// `timed_out` (abandoned past a cell's time, the kernel left alive and the old
+    /// snapshot kept), `lost` (the kernel died).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
 }
@@ -103,7 +102,7 @@ pub enum Refusal {
     OtherTask,
     PythonChanged,
     ModeChanged,
-    /// Loading it stopped the kernel, or took too long.
+    /// Loading it stopped the kernel, or took longer than a cell may.
     KernelLost,
 }
 
@@ -203,14 +202,15 @@ fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
-/// Opens a file the kernel may have replaced, without following a link.
+/// Opens a file the kernel may have replaced, without following a link nor
+/// waiting on a FIFO, and only if it is a regular file (checked on the open file).
 fn open_no_follow(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
@@ -259,8 +259,16 @@ impl KernelState {
         remove(&self.dir.join(SNAPSHOT))
     }
 
-    /// Takes a snapshot of `kernel`, alive and between cells.
-    pub(crate) fn save(&mut self, kernel: &mut Kernel, config: &KernelConfig, turn: u32) -> Saved {
+    /// Takes a snapshot of `kernel`, alive and between cells. `holds_secret` says
+    /// whether the bytes hold a secret value the harness knows. A snapshot that fails
+    /// or takes longer than a cell may is abandoned: the kernel is never killed for it.
+    pub(crate) fn save(
+        &mut self,
+        kernel: &mut Kernel,
+        config: &KernelConfig,
+        turn: u32,
+        holds_secret: &dyn Fn(&[u8]) -> bool,
+    ) -> Saved {
         let started = Instant::now();
         let exchange = config.scratch_dir.join(SAVE_EXCHANGE);
         kernel.next_exec += 1;
@@ -270,9 +278,10 @@ impl KernelState {
             path: exchange.to_string_lossy().into_owned(),
             limit: STATE_LIMIT,
         });
-        let answer = asked
-            .ok()
-            .and_then(|()| kernel.state_answer(id, SAVE_TIMEOUT, config.interrupt_grace));
+        let answer = match asked {
+            Ok(()) => kernel.state_answer(id, config.exec_timeout, config.interrupt_grace),
+            Err(_) => Answer::Dead,
+        };
         let mut saved = Saved {
             turn,
             saved: Vec::new(),
@@ -282,7 +291,7 @@ impl KernelState {
             error: None,
         };
         match answer {
-            Some(FromKernel::Saved {
+            Answer::Frame(FromKernel::Saved {
                 saved: names,
                 skipped,
                 bytes,
@@ -306,15 +315,20 @@ impl KernelState {
                     self.discard();
                     Ok(())
                 } else {
-                    self.keep(&exchange, &header)
+                    self.keep(&exchange, &header, holds_secret)
                 };
-                if kept.is_err() {
-                    saved.error = Some("failed");
+                match kept {
+                    Ok(()) => self.dirty = false,
+                    Err(Keep::Secret) => {
+                        self.discard();
+                        saved.error = Some("secrets");
+                    }
+                    Err(Keep::Failed) => saved.error = Some("failed"),
                 }
-                self.dirty = false;
             }
-            Some(_) => saved.error = Some("failed"),
-            None => {
+            Answer::Frame(_) => saved.error = Some("failed"),
+            Answer::TimedOut => saved.error = Some("timed_out"),
+            Answer::Dead => {
                 // The kernel is gone with its variables: so is their snapshot.
                 self.discard();
                 saved.error = Some("lost");
@@ -325,13 +339,39 @@ impl KernelState {
         saved
     }
 
-    /// The kernel's file, checked against the hash it announced, written as one file
-    /// beside the old snapshot, flushed, then renamed over it.
-    fn keep(&self, exchange: &Path, header: &Header) -> io::Result<()> {
-        let payload = read_capped(open_no_follow(exchange)?, STATE_LIMIT + PAYLOAD_SLACK)?;
+    /// The kernel's file, checked against the hash it announced and for the task's
+    /// secret values, written as one file beside the old snapshot, flushed, then
+    /// renamed over it; not written again when the old one holds the same bytes.
+    fn keep(
+        &self,
+        exchange: &Path,
+        header: &Header,
+        holds_secret: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<(), Keep> {
+        let payload = read_capped(open_no_follow(exchange)?, STATE_LIMIT)?;
         if payload.len() as u64 != header.bytes || sha256_hex(&payload) != header.sha256 {
-            return Err(io::Error::other("the file does not match its hash"));
+            return Err(Keep::Failed);
         }
+        if holds_secret(&payload) {
+            return Err(Keep::Secret);
+        }
+        if self.stored_sha256().as_deref() == Some(header.sha256.as_str()) {
+            return Ok(());
+        }
+        Ok(self.write(header, &payload)?)
+    }
+
+    /// The hash the stored snapshot's header gives, if it reads.
+    fn stored_sha256(&self) -> Option<String> {
+        let mut line = Vec::new();
+        BufReader::new(File::open(self.dir.join(SNAPSHOT)).ok()?)
+            .take(HEADER_LIMIT)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        Some(serde_json::from_slice::<Header>(&line).ok()?.sha256)
+    }
+
+    fn write(&self, header: &Header, payload: &[u8]) -> io::Result<()> {
         termorcharness_platform::private_dir(&self.dir)?;
         let part = self.dir.join(PART);
         remove(&part);
@@ -340,7 +380,7 @@ impl KernelState {
                 .open(&part)?;
         serde_json::to_writer(&mut file, header)?;
         file.write_all(b"\n")?;
-        file.write_all(&payload)?;
+        file.write_all(payload)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&part, self.dir.join(SNAPSHOT))?;
@@ -386,7 +426,7 @@ impl KernelState {
             };
             return Some(self.refuse(refusal));
         }
-        let payload = match read_capped(reader, STATE_LIMIT + PAYLOAD_SLACK) {
+        let payload = match read_capped(reader, STATE_LIMIT) {
             Ok(payload)
                 if payload.len() as u64 == header.bytes
                     && sha256_hex(&payload) == header.sha256 =>
@@ -411,15 +451,17 @@ impl KernelState {
             id,
             path: exchange.to_string_lossy().into_owned(),
             sha256: header.sha256.clone(),
-            limit: STATE_LIMIT + PAYLOAD_SLACK,
+            limit: STATE_LIMIT,
         });
-        // No interrupt: a restore cut halfway would leave half a namespace.
-        let answer = asked
-            .ok()
-            .and_then(|()| kernel.state_answer(id, RESTORE_TIMEOUT, Duration::ZERO));
+        // No interrupt: a restore cut halfway would leave half a namespace. It may take
+        // as long as a cell; past that, this new kernel is killed.
+        let answer = match asked {
+            Ok(()) => kernel.state_answer(id, config.exec_timeout, Duration::ZERO),
+            Err(_) => Answer::Dead,
+        };
         remove(&exchange);
         match answer {
-            Some(FromKernel::Restored {
+            Answer::Frame(FromKernel::Restored {
                 restored,
                 failed,
                 refused: false,
@@ -434,8 +476,8 @@ impl KernelState {
                     refused: None,
                 })
             }
-            Some(_) => Some(self.refuse(Refusal::Damaged)),
-            None => {
+            Answer::Frame(_) => Some(self.refuse(Refusal::Damaged)),
+            Answer::TimedOut | Answer::Dead => {
                 kernel.kill();
                 Some(self.refuse(Refusal::KernelLost))
             }
@@ -449,10 +491,30 @@ impl KernelState {
     }
 }
 
+/// Why a snapshot was not kept.
+enum Keep {
+    Failed,
+    Secret,
+}
+
+impl From<io::Error> for Keep {
+    fn from(_: io::Error) -> Self {
+        Keep::Failed
+    }
+}
+
+enum Answer {
+    Frame(FromKernel),
+    /// No answer within the time given, nor `grace` after an interrupt; the kernel
+    /// is left as it is.
+    TimedOut,
+    /// Died, or stopped for a cap.
+    Dead,
+}
+
 impl Kernel {
-    /// The answer `id` to a snapshot or a restore. `None`: the kernel died, went over
-    /// a cap, or still had not answered `grace` after an interrupt, and was killed.
-    fn state_answer(&mut self, id: u64, timeout: Duration, grace: Duration) -> Option<FromKernel> {
+    /// The answer `id` to a snapshot or a restore.
+    fn state_answer(&mut self, id: u64, timeout: Duration, grace: Duration) -> Answer {
         let mut deadline = Instant::now() + timeout;
         let mut interrupted = false;
         loop {
@@ -461,23 +523,162 @@ impl Kernel {
                 Ok(Event::Frame(
                     answer @ (FromKernel::Saved { id: got, .. }
                     | FromKernel::Restored { id: got, .. }),
-                )) if got == id => return Some(answer),
-                Ok(Event::Frame(_)) => {}
+                )) if got == id => return Answer::Frame(answer),
+                // A CPU cap flagged for the cell that just ended: not this kernel's end.
+                Ok(
+                    Event::Frame(_)
+                    | Event::Limit {
+                        breach: Breach::Cpu { .. },
+                        ..
+                    },
+                ) => {}
                 Ok(Event::Limit { .. } | Event::Closed(_))
                 | Err(RecvTimeoutError::Disconnected) => {
                     self.kill();
-                    return None;
+                    return Answer::Dead;
                 }
                 Err(RecvTimeoutError::Timeout) if !interrupted && !grace.is_zero() => {
                     interrupted = true;
                     let _ = self.send(&ToKernel::Interrupt { id });
                     deadline = Instant::now() + grace;
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    self.kill();
-                    return None;
-                }
+                Err(RecvTimeoutError::Timeout) => return Answer::TimedOut,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::KernelSupervisor;
+
+    fn header(payload: &[u8]) -> Header {
+        Header {
+            format: FORMAT,
+            identity: Identity {
+                task: "t".into(),
+                python: "/usr/bin/python3".into(),
+                version: "3.12".into(),
+                env: None,
+                sandboxed: true,
+                read_only: false,
+            },
+            turn: 1,
+            sha256: sha256_hex(payload),
+            bytes: payload.len() as u64,
+            skipped: Vec::new(),
+        }
+    }
+
+    fn snapshot(dir: &Path) -> Vec<u8> {
+        std::fs::read(dir.join(SNAPSHOT)).unwrap_or_default()
+    }
+
+    /// The harness keeps only what hashes to what the kernel announced, never a value
+    /// it knows as a secret (and drops the old snapshot then), and writes nothing
+    /// when the snapshot it has holds the same bytes.
+    #[test]
+    fn the_harness_keeps_only_checked_bytes_without_secrets_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = KernelState::new(dir.path().join("state"));
+        let exchange = dir.path().join("exchange");
+        let none = |_: &[u8]| false;
+        std::fs::write(&exchange, b"values").unwrap();
+
+        // Announced for other bytes: nothing written.
+        let mut wrong = header(b"values");
+        wrong.sha256 = sha256_hex(b"other");
+        assert!(matches!(
+            state.keep(&exchange, &wrong, &none),
+            Err(Keep::Failed)
+        ));
+        assert!(snapshot(&state.dir).is_empty());
+
+        assert!(state.keep(&exchange, &header(b"values"), &none).is_ok());
+        let kept = snapshot(&state.dir);
+        assert!(kept.ends_with(b"\nvalues"));
+
+        // A known secret in the bytes: refused.
+        let secret = |bytes: &[u8]| bytes.windows(6).any(|w| w == b"values");
+        assert!(matches!(
+            state.keep(&exchange, &header(b"values"), &secret),
+            Err(Keep::Secret)
+        ));
+
+        // Same hash as the stored header: the stored file is not written again.
+        let mut stored = header(b"values");
+        stored.turn = 7;
+        let mut file = serde_json::to_vec(&stored).unwrap();
+        file.extend_from_slice(b"\nvalues");
+        std::fs::write(state.dir.join(SNAPSHOT), &file).unwrap();
+        assert!(state.keep(&exchange, &header(b"values"), &none).is_ok());
+        assert_eq!(snapshot(&state.dir), file);
+    }
+
+    /// A FIFO planted where the kernel's file should be neither blocks the harness
+    /// nor is read: the open does not wait for a writer, and only a regular file passes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_the_kernel_s_file_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid C string, a plain syscall.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(open_no_follow(&fifo).is_err());
+        });
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the open waited on the FIFO, or read it"
+        );
+        let link = dir.path().join("link");
+        std::fs::write(dir.path().join("target"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("target"), &link).unwrap();
+        assert!(open_no_follow(&link).is_err());
+    }
+
+    /// The snapshot belongs to the supervisor it was given to: a kernel built from
+    /// the same configuration (a background command's, a sub-agent's) keeps none.
+    #[test]
+    fn only_the_task_kernel_keeps_its_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = KernelConfig {
+            python: PathBuf::from("/usr/bin/python3"),
+            python_env: None,
+            task_id: "t".into(),
+            worktree: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("runtime"),
+            scratch_dir: dir.path().join("home"),
+            denied_roots: Vec::new(),
+            readable_roots: Vec::new(),
+            write_denied: Vec::new(),
+            git_protected: false,
+            windows_guard: false,
+            linux_absent_guard: None,
+            tool_dirs: Vec::new(),
+            sandboxed: true,
+            read_only: false,
+            confined_in_container: false,
+            exec_timeout: Duration::from_secs(1),
+            interrupt_grace: Duration::from_secs(1),
+            startup_timeout: Duration::from_secs(1),
+            limits: Default::default(),
+            helpers: Vec::new(),
+            keep_outputs: false,
+        };
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join(SNAPSHOT), b"kept").unwrap();
+        let mut task = KernelSupervisor::new(config.clone());
+        task.keep_state(state.clone());
+        let mut job = KernelSupervisor::new(task.config.clone());
+        assert!(job.save_state(1, &|_| false).is_none());
+        assert!(!job.discard_state());
+        assert!(state.join(SNAPSHOT).exists());
+        assert_eq!(task.discard_state(), !cfg!(windows));
     }
 }

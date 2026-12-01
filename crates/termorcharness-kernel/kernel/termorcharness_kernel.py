@@ -1519,32 +1519,34 @@ STATE_KEEP_OUT = frozenset(("termorcharness", "HostError"))
 # Names listed in an answer; what a frame carries stays far under MAX_FRAME.
 STATE_NAMES = 500
 _NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+# The snapshot file: this line, then records `kind (m: module, v: value), name length
+# (u16), name, blob length (u64), blob`, little-endian. No pickle frames the records.
+STATE_MAGIC = b"termorcharness-kernel-state 2\n"
+STATE_CHUNK = 1024 * 1024
 
 
 class _TooLarge(Exception):
     pass
 
 
-class _CappedBuffer:
-    """What `pickle.dump` writes, refused past `limit` bytes: a huge value costs
-    at most the cap in memory and time before it is skipped."""
+class _CappedFile:
+    """The snapshot file, refused past `limit` bytes at every write: a value is
+    pickled straight to disk, never held whole in memory."""
 
-    def __init__(self, limit):
-        self.data = bytearray()
+    def __init__(self, file, limit):
+        self.file = file
         self.limit = limit
+        self.used = 0
 
     def write(self, chunk):
-        if len(self.data) + len(chunk) > self.limit:
+        if self.used + len(chunk) > self.limit:
             raise _TooLarge
-        self.data += chunk
+        self.file.write(chunk)
+        self.used += len(chunk)
         return len(chunk)
 
-
-class _OuterUnpickler(pickle.Unpickler):
-    """The snapshot's outer layer holds dicts, strings and bytes only: no global."""
-
-    def find_class(self, module, name):
-        raise pickle.UnpicklingError(f"global {module}.{name} refused")
+    def left(self):
+        return self.limit - self.used
 
 
 def _state_name(name):
@@ -1560,41 +1562,98 @@ def _defined_in_cell(value):
             and globals().get(getattr(value, "__qualname__", "")) is not value)
 
 
+def _size_hint(value):
+    """What a value plainly takes when it is cheap to know (bytes, strings, arrays,
+    DataFrames), so that one over the cap is skipped before any pickling."""
+    try:
+        if isinstance(value, (bytes, bytearray, str)):
+            return len(value)
+        nbytes = getattr(value, "nbytes", None)
+        if isinstance(nbytes, int):
+            return nbytes
+        if type(value).__module__.startswith("pandas") and hasattr(value, "memory_usage"):
+            usage = value.memory_usage(index=True, deep=False)
+            return int(usage.sum() if hasattr(usage, "sum") else usage)
+    except Exception:
+        pass
+    return 0
+
+
 def _snapshot(message, namespace):
-    limit = int(message["limit"])
-    values, modules, skipped, used = {}, {}, [], 0
-    for name, value in list(namespace.items()):
-        if not _state_name(name):
-            continue
-        if isinstance(value, types.ModuleType):
-            modules[name] = value.__name__
-            continue
-        if _defined_in_cell(value):
-            skipped.append({"name": name, "reason": "defined_in_cell"})
-            continue
-        buffer = _CappedBuffer(limit - used)
-        try:
-            pickle.dump(value, buffer, protocol=pickle.HIGHEST_PROTOCOL)
-        except _TooLarge:
-            skipped.append({"name": name, "reason": "too_large"})
-            continue
-        except Exception:
-            skipped.append({"name": name, "reason": "unpicklable"})
-            continue
-        values[name] = bytes(buffer.data)
-        used += len(buffer.data)
-    payload = pickle.dumps({"modules": modules, "values": values},
-                           protocol=pickle.HIGHEST_PROTOCOL)
     path = message["path"]
     try:
         os.unlink(path)
     except FileNotFoundError:
         pass
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_FOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as file:
-        file.write(payload)
-    return {"saved": sorted([*values, *modules])[:STATE_NAMES], "skipped": skipped[:STATE_NAMES],
-            "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NO_FOLLOW, 0o600)
+    saved, skipped = [], []
+    with os.fdopen(fd, "w+b") as file:
+        out = _CappedFile(file, int(message["limit"]))
+        out.write(STATE_MAGIC)
+        for name, value in list(namespace.items()):
+            if not _state_name(name):
+                continue
+            module = isinstance(value, types.ModuleType)
+            if not module and _defined_in_cell(value):
+                skipped.append({"name": name, "reason": "defined_in_cell"})
+                continue
+            if not module and _size_hint(value) > out.left():
+                skipped.append({"name": name, "reason": "too_large"})
+                continue
+            encoded = name.encode("utf-8")
+            start = out.used
+            try:
+                out.write((b"m" if module else b"v") + len(encoded).to_bytes(2, "little")
+                          + encoded + bytes(8))
+                if module:
+                    out.write(value.__name__.encode("utf-8"))
+                else:
+                    pickle.dump(value, out, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception as error:
+                # Back to where the record began: the file holds whole records only.
+                file.seek(start)
+                file.truncate()
+                out.used = start
+                reason = "too_large" if isinstance(error, _TooLarge) else "unpicklable"
+                skipped.append({"name": name, "reason": reason})
+                continue
+            end = out.used
+            blob = start + 3 + len(encoded) + 8
+            file.seek(blob - 8)
+            file.write((end - blob).to_bytes(8, "little"))
+            file.seek(end)
+            saved.append(name)
+        file.flush()
+        file.seek(0)
+        digest = hashlib.sha256()
+        while chunk := file.read(STATE_CHUNK):
+            digest.update(chunk)
+    return {"saved": sorted(saved)[:STATE_NAMES], "skipped": skipped[:STATE_NAMES],
+            "bytes": out.used, "sha256": digest.hexdigest()}
+
+
+def _records(data):
+    """The records of a snapshot, all checked before anything loads: a damaged
+    frame refuses the whole file."""
+    if not data.startswith(STATE_MAGIC):
+        raise ValueError("not a snapshot")
+    view, at, records = memoryview(data), len(STATE_MAGIC), []
+    while at < len(view):
+        if at + 3 > len(view) or view[at] not in b"mv":
+            raise ValueError("damaged record")
+        kind, size = view[at], int.from_bytes(view[at + 1:at + 3], "little")
+        at += 3
+        if at + size + 8 > len(view):
+            raise ValueError("damaged record")
+        name = bytes(view[at:at + size]).decode("utf-8")
+        at += size
+        size = int.from_bytes(view[at:at + 8], "little")
+        at += 8
+        if at + size > len(view):
+            raise ValueError("damaged record")
+        records.append((kind == ord("m"), name, view[at:at + size]))
+        at += size
+    return records
 
 
 def _restore(message, namespace):
@@ -1610,24 +1669,15 @@ def _restore(message, namespace):
         pass
     if len(data) > limit or hashlib.sha256(data).hexdigest() != message["sha256"]:
         return {"refused": True}
-    state = _OuterUnpickler(io.BytesIO(data)).load()
-    modules, values = state["modules"], state["values"]
-    if not isinstance(modules, dict) or not isinstance(values, dict):
-        return {"refused": True}
     restored, failed = [], []
-    for name, module in modules.items():
-        if not _state_name(name) or not isinstance(module, str):
+    for module, name, blob in _records(data):
+        if not _state_name(name):
             continue
         try:
-            namespace[name] = importlib.import_module(module)
-            restored.append(name)
-        except Exception:
-            failed.append({"name": name, "reason": "load_failed"})
-    for name, blob in values.items():
-        if not _state_name(name) or not isinstance(blob, bytes):
-            continue
-        try:
-            namespace[name] = pickle.loads(blob)
+            if module:
+                namespace[name] = importlib.import_module(str(blob, "utf-8"))
+            else:
+                namespace[name] = pickle.loads(blob)
             restored.append(name)
         except Exception:
             failed.append({"name": name, "reason": "load_failed"})
