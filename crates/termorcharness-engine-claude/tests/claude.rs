@@ -2947,5 +2947,10 @@ fn a_stop_during_set_permission_mode_makes_the_next_turn_send_its_mode_again() {
     engine.set_mode(PermissionMode::Full).unwrap();
     engine.start_turn("Écris").unwrap();
     assert_eq!(modes(&fake), ["plan", "default"]);
+    // Sent: the fake logs it once it read it.
+    let waited = std::time::Instant::now();
+    while prompts(&fake).is_empty() && waited.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(prompts(&fake), ["Écris"]);
 }
