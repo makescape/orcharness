@@ -68,6 +68,9 @@ pub struct Spec {
     pub placement: Placement,
     /// For a new task; a reopened one follows its journal.
     pub permission_mode: PermissionMode,
+    /// For a reopened task: the mode its first turn names, set before its engine starts, so
+    /// that a change of mode ends native resume before any session is loaded.
+    pub reopen_mode: Option<PermissionMode>,
     /// For [`Origin::Worker`]: its task.
     pub worker: Option<Worker>,
     pub system: Option<termorcharness_core::harness::systems::BoundSystem>,
@@ -419,6 +422,9 @@ impl Session {
             (Some(queue), Origin::Reopen) => queue.reopen(&spec.task_id, first)?,
             _ => vec![(first, None)],
         };
+        if spec.origin == Origin::Reopen {
+            spec.reopen_mode = initial.first().and_then(|(turn, _)| turn.permission_mode);
+        }
         let (commands, inbox) = mpsc::channel();
         shared
             .admission
@@ -896,6 +902,18 @@ fn run(
         termorcharness_core::harness::RuntimeOptions::from_flags(&spec.flags),
     ) {
         return shared.set(TaskState::Failed, Some(error.to_string()));
+    }
+    // Reopened in another mode than the journal's: a mode change, journaled before the engine
+    // starts, so that it starts from the recap with that mode's notes, never in a session
+    // whose instructions name the old mode.
+    if let Some(mode) = spec.reopen_mode.filter(|mode| *mode != task.mode()) {
+        if let Err(error) = harness.set_mode(&mut task, mode) {
+            let _ = harness.close_task(task);
+            return shared.set(
+                state_after_engine_failure(spec.origin),
+                Some(error.to_string()),
+            );
+        }
     }
     *shared.interrupter.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.interrupter());
     // A sub-agent's kernel is read-only, which an SSH host left without sandbox (`host`)

@@ -69,6 +69,8 @@ FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the cli
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_REFUSE_EFFORT=1  `apply_flag_settings` that sets an effort is refused (other controls succeed)
 FAKE_CODE=...      code of the run_code call (default: an addition)
+FAKE_KILL_PID=pid  on `initialize`, the session's transcript gets a line, then that process (the
+                   host) is killed: a crash before the first prompt was sent
 FAKE_RESUME_FAIL=1 `--resume` ends at once as Claude Code does for a session it does not have,
                    even when its transcript exists
 
@@ -604,6 +606,11 @@ def stream():
 
             def answer(request_id=message["request_id"], request=request):
                 global permission_mode
+                if request["subtype"] == "initialize" and os.environ.get("FAKE_KILL_PID"):
+                    keep({"prompt": "(written before the host died)"})
+                    log({"killed_host": os.environ["FAKE_KILL_PID"]})
+                    os.kill(int(os.environ["FAKE_KILL_PID"]), 9)
+                    return
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
                     log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                                                 "params": {"protocolVersion": "2025-11-25"}})})

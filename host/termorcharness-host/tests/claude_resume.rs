@@ -162,8 +162,9 @@ struct Setup {
 impl Setup {
     /// `None` once skipped. The Claude script reads its switches from files of the test
     /// folder, since the engine's environment is cleared: `resume_fail` (refuse every
-    /// `--resume`), `text_turns` (turns that only write text, no cell to approve) and
-    /// `crash_once` (the next `-p` process dies during its turn).
+    /// `--resume`), `text_turns` (turns that only write text, no cell to approve),
+    /// `crash_once` (the next `-p` process dies during its turn) and `kill_daemon` (the next
+    /// `-p` process kills the daemon that started it before any prompt).
     fn new() -> Option<Self> {
         backend_or_skip()?;
         let Some(python) = termorcharness_kernel::find_python() else {
@@ -187,6 +188,9 @@ impl Setup {
                  if [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\n\
                  [ -f '{root}/resume_fail' ] && export FAKE_RESUME_FAIL=1\n\
                  [ -f '{root}/text_turns' ] && export FAKE_TURN=stream FAKE_FOR=0.2\n\
+                 if [ \"$1\" = -p ] && [ -f '{root}/kill_daemon' ]; then\n\
+                 rm '{root}/kill_daemon'; export FAKE_KILL_PID=$PPID\n\
+                 fi\n\
                  if [ \"$1\" = -p ] && [ -f '{root}/crash_once' ]; then\n\
                  rm '{root}/crash_once'; export FAKE_TURN=crash\n\
                  fi\n\
@@ -592,10 +596,12 @@ fn a_hot_restore_ends_the_session_and_the_reopened_task_never_loads_it() {
     assert_eq!(flag(&launches[2], "--resume"), Some(renewed));
 }
 
-/// The permission mode changed after the session was opened (Full, then Ask): the reopened
-/// task starts from the recap, with the notes of the mode it is in now.
+/// Reopened in another mode than the session was opened in (Full, then Ask through
+/// `harness_resume`): the mode change comes before any load, so the very launch that
+/// reopens it starts from the recap with the notes of Ask, never the Full session. That new
+/// session is the one a later reopening loads.
 #[test]
-fn a_mode_change_ends_native_resume() {
+fn a_resume_in_another_mode_starts_from_the_recap() {
     let Some(setup) = Setup::new() else {
         return;
     };
@@ -614,15 +620,17 @@ fn a_mode_change_ends_native_resume() {
     second.call("harness_resume", ask);
     second.finished(2);
     assert_eq!(second.kinds("task.mode_changed").len(), 1);
+    let launches = setup.launches();
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    started_from_the_recap(&setup, None);
+    let system = flag(&launches[1], "--append-system-prompt").unwrap();
+    assert!(!system.contains(full), "{system}");
+    let renewed = flag(&launches[1], "--session-id").unwrap();
     second.close();
     let third = Daemon::start(&setup);
     third.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
     third.finished(3);
-    let launches = setup.launches();
-    assert_eq!(launches.len(), 3, "{launches:?}");
-    started_from_the_recap(&setup, None);
-    let system = flag(&launches[2], "--append-system-prompt").unwrap();
-    assert!(!system.contains(full), "{system}");
+    assert_eq!(flag(&setup.launches()[2], "--resume"), Some(renewed));
 }
 
 /// A message holding a value the journal masks (a token format) bars native resume: the
@@ -710,4 +718,57 @@ fn a_barred_task_left_open_loses_its_transcripts_when_it_reopens() {
         "{kept:?}"
     );
     started_from_the_recap(&setup, None);
+}
+
+/// The daemon dies as Claude Code starts, before the first prompt is sent, in a task whose
+/// first message held a secret: the session id was journaled before Claude Code started, so
+/// the reopened task finds the transcript and removes it, and starts from the recap.
+#[test]
+fn a_crash_before_the_first_prompt_leaves_the_session_id_journaled() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    setup.switch("kill_daemon");
+    let mut first = Daemon::start(&setup);
+    let mut start = turn(
+        "claude",
+        "Le jeton est ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    );
+    for (key, value) in [
+        ("repo", json!(setup.repo)),
+        ("placement", json!("worktree")),
+        ("permissionMode", json!("full")),
+        ("system", Value::Null),
+        ("systemDigest", Value::Null),
+    ] {
+        start[key] = value;
+    }
+    first.call("harness_start", start);
+    let deadline = Instant::now() + WAIT;
+    while first.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "le daemon n’a pas été tué");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(first);
+    let kept = setup.transcripts();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let second = Daemon::start(&setup);
+    let session = journaled_session(&second);
+    assert!(kept[0].ends_with(format!("{session}.jsonl")), "{kept:?}");
+    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    // The first turn never ended: the daemon died in it.
+    second.ended(1);
+    assert_eq!(second.kinds("turn.finished").len(), 1);
+    assert!(
+        setup
+            .transcripts()
+            .iter()
+            .all(|path| !path.ends_with(format!("{session}.jsonl"))),
+        "{:?}",
+        setup.transcripts()
+    );
+    let launches = setup.launches();
+    let last = launches.last().unwrap();
+    assert_eq!(flag(last, "--resume"), None, "{launches:?}");
+    assert_ne!(flag(last, "--session-id"), Some(session));
 }
