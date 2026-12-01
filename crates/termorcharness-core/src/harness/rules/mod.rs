@@ -165,7 +165,10 @@ impl Harness {
         }
         let user = self.user_rules(engine)?;
         let rules = Rules::read(&task.worktree.path, &task.rules.dir, &user);
+        // The same files: nothing to journal nor to tell, but what does not read may
+        // have changed (`Rules::check`), so the state in memory is this read's.
         if rules.same_as(&task.rules.journal()) {
+            task.rules = rules;
             return Ok(());
         }
         self.record(&task.id, None, "task.rules_changed", rules.journal())?;
@@ -228,6 +231,69 @@ mod tests {
         // A Codex sub-agent of that session would have read termorcharness's file: its error.
         assert!(rules.check(RulesFor::Codex).is_err());
         assert!(user_files(Some(&own), &natives, RulesFor::Codex).is_err());
+    }
+
+    /// The files read stay the same while Codex's own starts, then stops, not reading:
+    /// each refresh says it, in both directions.
+    #[test]
+    fn a_refresh_keeps_what_does_not_read_current() {
+        use crate::harness::{HarnessConfig, Identity, NullSink};
+        use crate::permissions::{Decision, PermissionMode, StaticApprover};
+        if termorcharness_kernel::find_python().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let codex = dir.path().join("codex/AGENTS.md");
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.native_user_rules = vec![NativeUserRules {
+            audience: Audience::Codex,
+            candidates: vec![codex.clone()],
+        }];
+        let approver = std::sync::Arc::new(StaticApprover(Decision::Allow));
+        let harness = Harness::open(config, approver, std::sync::Arc::new(NullSink)).unwrap();
+        let identity = Identity {
+            engine: Some("claude".into()),
+            ..Identity::default()
+        };
+        let mut task = harness
+            .create_task_as(&repo, "refresh-1", "HEAD", PermissionMode::Auto, identity)
+            .unwrap();
+        assert!(task.rules.check(RulesFor::Codex).is_ok());
+        std::fs::create_dir_all(&codex).unwrap();
+        harness
+            .refresh_rules(&mut task, false, RulesFor::Claude)
+            .unwrap();
+        assert!(task.rules.check(RulesFor::Codex).is_err());
+        std::fs::remove_dir(&codex).unwrap();
+        harness
+            .refresh_rules(&mut task, false, RulesFor::Claude)
+            .unwrap();
+        assert!(task.rules.check(RulesFor::Codex).is_ok());
+        harness.close_task(task).unwrap();
     }
 
     #[test]
