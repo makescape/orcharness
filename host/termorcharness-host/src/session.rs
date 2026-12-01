@@ -557,8 +557,10 @@ impl Session {
         Ok(view.clone())
     }
 
-    /// Human and automatic turns share this admission lock. An unkeyed human turn is
-    /// refused while the task runs; a keyed one goes through the durable queue.
+    /// Human and automatic turns share this admission lock. A human turn is refused
+    /// while the task runs, keyed or not: the client holds it until the turn ends. A
+    /// keyed one is journaled in the durable queue once admitted, and its repeat is
+    /// answered as admitted, even during the turn it started.
     pub fn send(&self, turn: Turn) -> Result<(), String> {
         self.enqueue(turn, false, None)
     }

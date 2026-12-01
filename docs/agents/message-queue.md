@@ -8,7 +8,8 @@ method and parameters with the same key returns the admitted result without disp
 key for different parameters is refused. The key and complete request are hashed before the journal receives them.
 Admission is atomic across journal connections, and attachments are persisted before acceptance. Keyed admissions
 survive restarts even when coordinator mail is off. A turn already marked started is not replayed automatically;
-an admitted turn that never started is recovered on reopening.
+an admitted turn that never started is recovered on reopening. A keyed send with a new key while the task runs a turn is
+refused (`la tâche travaille déjà`), as an unkeyed one is: the client keeps it and sends it once the turn ends.
 When concurrent callers stage attachments for the same key, the losing directory is removed only after the journal
 confirms a duplicate or a different request already admitted under that key. Other admission failures leave staged
 bytes in place because the outcome might be uncertain; those files are not automatically garbage-collected.

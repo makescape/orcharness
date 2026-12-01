@@ -216,6 +216,40 @@ fn keyed_send_is_admitted_once() {
     assert_eq!(queued.len(), 1);
 }
 
+/// While a turn runs, a keyed send under a new key is refused like an unkeyed one, and
+/// nothing is journaled for it; the repeat of the admitted key still succeeds.
+#[test]
+fn a_new_keyed_send_during_a_turn_is_refused_without_admission() {
+    let f = Fixture::new();
+    let send = |text: &str, identity: &RequestIdentity| {
+        let mut turn = Turn::mail();
+        turn.consigne = text.into();
+        f.machine
+            .sessions
+            .lock()
+            .unwrap()
+            .get("c")
+            .unwrap()
+            .send_keyed(turn, identity)
+    };
+    let first = identity();
+    send("first", &first).unwrap();
+    assert_eq!(
+        send("second", &identity()).unwrap_err(),
+        "la tâche travaille déjà"
+    );
+    send("first", &first).unwrap();
+    let queued = f
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "turn.queued_by_user")
+        .count();
+    assert_eq!(queued, 1);
+}
+
 #[test]
 fn keyed_rpc_send_retries_return_the_original_result_and_reject_conflicts() {
     let f = Fixture::new();
