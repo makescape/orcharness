@@ -175,7 +175,8 @@ pub(in crate::harness) fn historical_request(events: &[Event], turn: &Event) -> 
 }
 
 /// Messages an earlier version sent to the task that it never processed: a question
-/// nobody answered, a message or a worker's end. Coordination mail is removed, so they
+/// nobody answered, an answer never acknowledged, a message or a worker's end.
+/// Coordination mail is removed, so they
 /// will never arrive. `(kind, id, from)` each, oldest first.
 pub(in crate::harness) fn undelivered_mail(events: &[Event]) -> Vec<(String, String, String)> {
     let Some(task) = events.first().map(|e| e.task_id.as_str()) else {
@@ -194,7 +195,9 @@ pub(in crate::harness) fn undelivered_mail(events: &[Event]) -> Vec<(String, Str
     events
         .iter()
         .filter(|e| e.kind == "mail.sent" && e.payload["to"] == task)
-        .filter(|e| e.payload["kind"] != "answer" && !closed(&e.payload["id"]))
+        // An answer is kept too: one the worker never acknowledged (`mail.done`) before
+        // the stop was never read.
+        .filter(|e| !closed(&e.payload["id"]))
         .filter_map(|e| {
             let field = |name: &str| e.payload[name].as_str().unwrap_or_default().to_owned();
             let id = field("id");

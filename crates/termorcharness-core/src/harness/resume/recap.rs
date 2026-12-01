@@ -425,6 +425,32 @@ mod tests {
         assert!(!plain.contains("coordination mail") && !plain.contains("rlm.state_save"));
     }
 
+    /// An answer of the coordinator journaled for this worker but never acknowledged
+    /// before the stop is named like any other undelivered message; one it read is not.
+    #[test]
+    fn a_reopened_recap_names_an_answer_never_acknowledged() {
+        let answer = |seq: i64, id: &str| {
+            event(
+                seq,
+                None,
+                "mail.sent",
+                json!({"id": id, "from": "c", "to": "t", "kind": "answer",
+                    "replyTo": "q-0", "text": "answer text"}),
+            )
+        };
+        let events = [
+            event(1, Some(1), "turn.started", json!({"consigne": "Go"})),
+            event(2, Some(1), "turn.finished", json!({})),
+            answer(3, "a-1"),
+            answer(4, "a-2"),
+            event(5, None, "mail.done", json!({"ids": ["a-2"]})),
+        ];
+        let text = recap(&events);
+        assert!(text.contains("answer a-1 from c"), "{text}");
+        assert!(!text.contains("a-2"), "{text}");
+        assert!(!text.contains("answer text"), "{text}");
+    }
+
     #[test]
     fn recaps_without_messaging_preserve_legacy_unicode_selection() {
         let events: Vec<_> = (1..=3)
