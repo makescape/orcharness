@@ -19,7 +19,7 @@
 //! - [`analysis`]: health check of the journal (`termorcharness journal check`)
 //!
 //! Concrete engines live in `termorcharness-engine-*` and depend on this crate, never
-//! the other way round. The crate does not depend on Tauri.
+//! the other way round. The crate depends on no user interface.
 pub mod analysis;
 pub mod compat;
 pub mod engine;
@@ -38,8 +38,8 @@ pub mod semver;
 pub mod taint;
 pub mod usage;
 
-/// Version of termorcharness, one for the harness, `termorcharness-server` and the app (`[workspace.package]`
-/// of `harness/Cargo.toml`, checked against the others by `apps/desktop/tests/version.test.ts`).
+/// Version of termorcharness, one for the harness and `termorcharness-server` (`[workspace.package]`
+/// of `Cargo.toml`).
 /// Every task journals it in `task.created` (`termorcharnessVersion`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

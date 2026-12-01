@@ -25,7 +25,7 @@ termorcharness-engine-acp = { path = "crates/termorcharness-engine-acp" }
 termorcharness-engine-claude = { path = "crates/termorcharness-engine-claude" }
 termorcharness-engine-codex = { path = "crates/termorcharness-engine-codex" }
 termorcharness-git = { path = "crates/termorcharness-git" }
-# A machine's harness without Tauri (bins termorcharness-server and termorcharnessd); the app takes it by path.
+# A machine's harness (bins termorcharness-server and termorcharnessd); a client takes it by path.
 termorcharness-host = { path = "host/termorcharness-host" }
 termorcharness-kernel = { path = "crates/termorcharness-kernel" }
 termorcharness-mcp = { path = "crates/termorcharness-mcp" }

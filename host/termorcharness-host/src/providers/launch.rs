@@ -1,6 +1,6 @@
 //! A session on a provider instance: which one, checked ready, and what its engine
 //! runs as (`engines::EngineIdentity`). The window names the instance (`instance` of
-//! `harness_start` and `harness_resume`), or an older window its account, which maps to
+//! `harness_start` and `harness_resume`), or a client its account, which maps to
 //! its instance ([`super::instance_of`]). An instance that is not ready is refused with
 //! its reason, never replaced by another identity.
 use super::model::{AuthMethod, Availability, Home, Instance, InstanceId};
@@ -456,7 +456,7 @@ mod tests {
         }
     }
 
-    /// An older window names an account: its instance, as before.
+    /// A client that names an account gets its instance.
     #[test]
     fn an_account_binds_to_its_own_instance() {
         let (_dir, host, _) = host_with_key();

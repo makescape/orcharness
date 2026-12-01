@@ -68,7 +68,7 @@ mod tests {
         );
     }
 
-    /// The bytes an older window reads: the event frame is the one `json!` wrote.
+    /// The bytes a client reads: the event frame is the one `json!` wrote.
     #[test]
     fn an_event_is_the_frame_an_older_client_reads() {
         let update = json!({ "type": "status", "taskId": "desk-1", "state": "idle" });

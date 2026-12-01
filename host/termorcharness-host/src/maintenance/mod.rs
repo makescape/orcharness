@@ -455,7 +455,7 @@ pub(crate) fn refuse_during(updates: &Updates, engine: &str) -> Result<(), Strin
     }
 }
 
-/// `harness_engine_update`, the same on Tauri and on a machine's RPC.
+/// `harness_engine_update`, the same embedded and on a machine's RPC.
 pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Call {
