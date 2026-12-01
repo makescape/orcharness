@@ -541,11 +541,12 @@ mod tests {
     /// block past its timeout, and the stream is then closed (its line half written).
     #[test]
     fn a_control_request_to_a_child_that_never_reads_ends_at_its_timeout() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30"]);
+        // `sleep` itself, no shell in between: dropping the process kills and reaps it.
+        let mut command = Command::new("sleep");
+        command.arg("30");
         let mut process = ClaudeProcess::spawn(command).unwrap();
         let (done, ended) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let writer = std::thread::spawn(move || {
             let big = "x".repeat(4 << 20);
             let started = Instant::now();
             let answer = process.control(
@@ -554,10 +555,13 @@ mod tests {
                 &mut |_, _| Ok(false),
             );
             let _ = done.send((answer.is_err(), started.elapsed(), process.closed.is_some()));
+            drop(process);
         });
         let (failed, took, closed) = ended
             .recv_timeout(Duration::from_secs(5))
             .expect("the write blocked past its timeout");
+        // The child is killed and reaped before the test returns.
+        writer.join().unwrap();
         assert!(failed && closed);
         assert!(took < Duration::from_secs(2), "{took:?}");
     }
