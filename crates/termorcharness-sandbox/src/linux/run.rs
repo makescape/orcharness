@@ -75,6 +75,7 @@ pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
 /// /proc of their own, Landlock and seccomp. The parent runs it once before
 /// trusting the backend.
 fn probe() -> Result<(), String> {
+    reset_sigchld();
     let filter = filter::program(Services::None)?;
     ns::enter(false)?;
     let (mut refusal_r, mut refusal_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
@@ -101,10 +102,7 @@ fn probe() -> Result<(), String> {
         }
         pid => {
             drop(refusal_w);
-            let mut raw = 0;
-            // SAFETY: plain syscall on our own child.
-            unsafe { libc::waitpid(pid, &mut raw, 0) };
-            match code(raw) {
+            match code(wait_child(pid)?) {
                 0 => {}
                 MOUNT_REFUSED => {
                     let mut refusal = String::new();
@@ -271,6 +269,22 @@ fn launcher_gone(alive: &PipeReader) -> bool {
 
 /// The program: confined, then executed, reaching HTTPS through the forwarder's
 /// `proxy` port when it has one. Returns only on failure.
+/// The wait status of our child `pid`; an error if it was not ours to reap any more
+/// (`ECHILD`: reaped behind our back, its end unknown), never a status of zero.
+fn wait_child(pid: libc::pid_t) -> Result<libc::c_int, String> {
+    loop {
+        let mut raw = 0;
+        // SAFETY: plain syscall on our own child.
+        if unsafe { libc::waitpid(pid, &mut raw, 0) } == pid {
+            return Ok(raw);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("attente du processus {pid} : {error}"));
+        }
+    }
+}
+
 /// Whether the caller ignored SIGCHLD ([`reset_sigchld`]): the program gets it so again.
 static CALLER_IGNORES_SIGCHLD: AtomicBool = AtomicBool::new(false);
 
@@ -481,5 +495,40 @@ fn forward_signals(pid: libc::pid_t) {
             libc::sigemptyset(&mut action.sa_mask);
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A child the kernel reaped on its own (SIGCHLD ignored) is an error, never the
+    /// status of zero a probe would read as a success. In a forked child: the
+    /// disposition is per process.
+    #[test]
+    fn a_child_reaped_behind_our_back_is_an_error() {
+        // SAFETY: the child forks once more and exits.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // SAFETY: plain syscalls in the child.
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+            let grandchild = unsafe { libc::fork() };
+            if grandchild == 0 {
+                unsafe { libc::_exit(7) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let code = match wait_child(grandchild) {
+                Err(reason) if reason.contains("attente du processus") => 0,
+                _ => 1,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        assert_eq!(code(wait_child(child).unwrap()), 0);
+        // SAFETY: plain syscall.
+        let ordinary = unsafe { libc::fork() };
+        if ordinary == 0 {
+            unsafe { libc::_exit(7) };
+        }
+        assert_eq!(code(wait_child(ordinary).unwrap()), 7);
     }
 }
