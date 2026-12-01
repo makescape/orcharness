@@ -79,10 +79,12 @@ pub(super) struct Prices {
 /// Read 2026-12-01 on https://platform.claude.com/docs/en/about-claude/pricing (model
 /// pricing, fast mode pricing, prompt caching): Claude Haiku 5.5 (with its tier over
 /// 100 000 prompt tokens, [`LONG_CONTEXT`]) and the fast mode of Claude Opus 5.5, Opus 5
-/// and Fable 5.2 (`@fast`, [`crate::usage::FAST_SUFFIX`]): the page gives their input and
-/// output, and says the caching multipliers apply on top, so their cache rates are the
-/// model's multipliers of the fast input (reads at 0.05× for Opus 5.5, 0.1× for Opus 5,
-/// 0.025× for Fable 5.2; writes at 1.25× and 2×). Codex's fast tiers stay without a
+/// Fable 5.2 and Mythos 5.2 (`@fast`, [`crate::usage::FAST_SUFFIX`]): the page gives their
+/// input and output, and says the caching multipliers apply on top, so their cache rates
+/// are the model's multipliers of the fast input (reads at 0.05× for Opus 5.5, 0.1× for
+/// Opus 5, 0.025× for Fable and Mythos 5.2; writes at 1.25× and 2×). Every other model the
+/// page lists and does not mark retired is here too, read the same day: Mythos 5.2 and
+/// 5.1, Fable and Mythos 5, Sonnet 5 and 4.6, Haiku 4.5, Opus 4.7, 4.6 and 4.5. Codex's fast tiers stay without a
 /// price: Codex names any service tier `@fast`, and OpenAI's Ultrafast tier
 /// (https://developers.openai.com/api/docs/pricing, read 2026-12-01) costs more than its
 /// Fast one, so one price could bill too little.
@@ -155,6 +157,116 @@ const STANDARD: &[(&str, Rates)] = &[
             cache_write: Some(20.0),
             cache_write_long: Some(32.0),
             output: 80.0,
+        },
+    ),
+    (
+        "claude-mythos-5-2@fast",
+        Rates {
+            input: 16.0,
+            cache_read: 0.4,
+            cache_write: Some(20.0),
+            cache_write_long: Some(32.0),
+            output: 80.0,
+        },
+    ),
+    (
+        "claude-mythos-5-2",
+        Rates {
+            input: 8.0,
+            cache_read: 0.2,
+            cache_write: Some(10.0),
+            cache_write_long: Some(16.0),
+            output: 40.0,
+        },
+    ),
+    (
+        "claude-mythos-5-1",
+        Rates {
+            input: 10.0,
+            cache_read: 0.25,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        },
+    ),
+    (
+        "claude-fable-5",
+        Rates {
+            input: 10.0,
+            cache_read: 1.0,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        },
+    ),
+    (
+        "claude-mythos-5",
+        Rates {
+            input: 10.0,
+            cache_read: 1.0,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        },
+    ),
+    (
+        "claude-sonnet-5",
+        Rates {
+            input: 2.0,
+            cache_read: 0.2,
+            cache_write: Some(2.5),
+            cache_write_long: Some(4.0),
+            output: 10.0,
+        },
+    ),
+    (
+        "claude-sonnet-4-6",
+        Rates {
+            input: 3.0,
+            cache_read: 0.3,
+            cache_write: Some(3.75),
+            cache_write_long: Some(6.0),
+            output: 15.0,
+        },
+    ),
+    (
+        "claude-haiku-4-5",
+        Rates {
+            input: 1.0,
+            cache_read: 0.1,
+            cache_write: Some(1.25),
+            cache_write_long: Some(2.0),
+            output: 5.0,
+        },
+    ),
+    (
+        "claude-opus-4-7",
+        Rates {
+            input: 5.0,
+            cache_read: 0.5,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
+        },
+    ),
+    (
+        "claude-opus-4-6",
+        Rates {
+            input: 5.0,
+            cache_read: 0.5,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
+        },
+    ),
+    (
+        "claude-opus-4-5",
+        Rates {
+            input: 5.0,
+            cache_read: 0.5,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
         },
     ),
     (
@@ -453,6 +565,24 @@ mod tests {
         near("claude-opus-5-5@fast", 64.4);
         near("claude-opus-5@fast", 81.0);
         near("claude-fable-5-2@fast", 128.4);
+        near("claude-mythos-5-2@fast", 128.4);
+        // Every model of the pricing page not retired (2026-12-01) has a price.
+        for model in [
+            "claude-mythos-5-2",
+            "claude-mythos-5-1",
+            "claude-fable-5",
+            "claude-mythos-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-opus-4-5",
+        ] {
+            assert!(Prices::table().price(model).is_some(), "{model}");
+        }
+        // Sonnet 5: 2 + 0.20 + 4 + 10.
+        near("claude-sonnet-5", 16.2);
     }
 
     #[test]
