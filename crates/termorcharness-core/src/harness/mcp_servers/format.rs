@@ -69,9 +69,7 @@ impl Entry {
     /// `server`, one value of `mcpServers`, checked; nothing resolved, nothing run.
     pub fn parse(name: &str, server: &Value) -> Result<Self, String> {
         if !termorcharness_mcp::valid_name(name) {
-            return Err(format!(
-                "nom de serveur invalide « {name} » (lettres, chiffres, - et _, 64 au plus)"
-            ));
+            return Err("nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)".into());
         }
         let object = server
             .as_object()
@@ -101,7 +99,7 @@ impl Entry {
             let transport = match declared_type.unwrap_or("http") {
                 "http" | "streamable-http" | "streamableHttp" => TransportKind::StreamableHttp,
                 "sse" => TransportKind::Sse,
-                other => return Err(format!("{name} : type inconnu « {other} »")),
+                _ => return Err(format!("{name} : type inconnu")),
             };
             Kind::Remote {
                 transport,
@@ -195,6 +193,29 @@ impl Entry {
                     .with_headers(headers)?
             }
         };
+        // A header or a variable given to the server is a secret whatever its source,
+        // written as it is or from a variable; so is the token of an authorization
+        // scheme (`Bearer`, `Basic`, `Token`, in any case), which a server may echo
+        // alone. Only those of `redact::SHORTEST_SECRET` bytes or more are masked.
+        let given = spec.headers.iter().chain(&spec.env).map(|(_, value)| value);
+        for value in given {
+            // Surrounding blanks never hide the scheme: ` BEARER tok` is a Bearer token.
+            let token = value
+                .trim()
+                .split_once(char::is_whitespace)
+                .and_then(|(scheme, token)| {
+                    ["bearer", "basic", "token"]
+                        .iter()
+                        .any(|known| scheme.eq_ignore_ascii_case(known))
+                        .then_some(token)
+                });
+            for secret in std::iter::once(value.as_str()).chain(token) {
+                let secret = secret.trim();
+                if !secret.is_empty() && !secrets.iter().any(|s| s == secret) {
+                    secrets.push(secret.to_owned());
+                }
+            }
+        }
         spec.secrets = secrets;
         Ok(spec)
     }
@@ -236,6 +257,16 @@ impl Entry {
             Kind::Remote { .. } => Vec::new(),
         }
     }
+}
+
+/// Why a file's JSON does not read, by position only: serde's own message may quote
+/// a value of the file, which may be a secret.
+pub fn json_error(error: &serde_json::Error) -> String {
+    format!(
+        "JSON illisible ligne {}, colonne {}",
+        error.line(),
+        error.column()
+    )
 }
 
 /// The JSON of a server added from the window: `config` checked as a declaration,
@@ -374,6 +405,27 @@ mod tests {
     }
 
     #[test]
+    fn a_scheme_after_blanks_still_gives_its_token() {
+        let entry = Entry::parse(
+            "x",
+            &json!({ "url": "https://h/mcp", "headers": { "Authorization": " BEARER tok-0123456789 " } }),
+        )
+        .unwrap();
+        let spec = entry.resolve(&vars(&[])).unwrap();
+        assert_eq!(spec.secrets, ["BEARER tok-0123456789", "tok-0123456789"]);
+    }
+
+    #[test]
+    fn a_url_with_credentials_is_refused_without_them() {
+        let entry = Entry::parse("x", &json!({ "url": "https://me:hunter2pass@h/mcp" })).unwrap();
+        let reason = entry.resolve(&vars(&[])).unwrap_err();
+        assert!(
+            reason.contains("identifiants") && !reason.contains("hunter2pass"),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn variables_resolve_into_secrets_and_a_missing_one_says_its_name() {
         let entry = Entry::parse(
             "api",
@@ -385,7 +437,11 @@ mod tests {
         assert_eq!(spec.url.as_deref(), Some("https://h/mcp?key=k-1234567"));
         assert_eq!(spec.headers[0].1, "Bearer t-abcdefgh");
         assert_eq!(spec.headers[1].1, "prod");
-        assert_eq!(spec.secrets, ["k-1234567", "t-abcdefgh"]);
+        // The variables' values, then every header value whole and a Bearer's token.
+        assert_eq!(
+            spec.secrets,
+            ["k-1234567", "t-abcdefgh", "Bearer t-abcdefgh", "prod"]
+        );
         let journal = spec.journal().to_string();
         assert!(!journal.contains("k-1234567") && !journal.contains("t-abcdefgh"));
         let error = entry.resolve(&vars(&[("KEY", "k")])).unwrap_err();

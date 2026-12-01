@@ -1,6 +1,5 @@
 //! What a run cost, read from its journal.
 use serde_json::Value;
-use std::collections::HashMap;
 use termorcharness_store::journal::Event;
 
 /// Figures read back from the journal, comparable across engines.
@@ -72,71 +71,8 @@ pub struct Metrics {
     pub workers: usize,
 }
 
-/// The prompt cache followed request by request (Codex `tokenUsage.last`,
-/// `engine.claude.request`, the direct API engines' `usage`), per conversation.
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct CacheTrace {
-    /// What each prompt repeats of the previous one, and what of it came from the cache.
-    pub resent: u64,
-    pub reused: u64,
-    /// Cache reads of each conversation's first request, by model when the event says.
-    pub carried: Vec<(Option<String>, u64)>,
-    pub breaks: u64,
-    pub first_request: Option<u64>,
-}
-
-impl CacheTrace {
-    fn carried_total(&self) -> u64 {
-        self.carried.iter().map(|(_, n)| n).sum()
-    }
-}
-
-/// `None` without per-request usage (older journals, engines that report per turn).
-pub(super) fn cache_trace(events: &[Event]) -> Option<CacheTrace> {
-    // Per conversation: the prompt size and cache read of its last request.
-    let mut previous: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut trace = CacheTrace::default();
-    let mut seen = false;
-    for event in events {
-        let (conversation, usage, model) = match event.kind.as_str() {
-            "engine.codex.usage" => (
-                &event.payload["threadId"],
-                &event.payload["tokenUsage"]["last"],
-                None,
-            ),
-            "engine.claude.request" => (
-                &event.payload["parent"],
-                &event.payload,
-                event.payload["model"].as_str(),
-            ),
-            "engine.openrouter.usage" | "engine.openai-compatible.usage" => {
-                (&Value::Null, &event.payload["usage"], None)
-            }
-            _ => continue,
-        };
-        let (Some(input), Some(cached)) = (
-            usage["inputTokens"].as_u64(),
-            usage["cachedInputTokens"].as_u64(),
-        ) else {
-            continue;
-        };
-        seen = true;
-        trace.first_request.get_or_insert(input);
-        let key = format!("{}|{conversation}", event.kind);
-        match previous.insert(key, (input, cached)) {
-            Some((before, before_cached)) => {
-                let repeated = before.min(input);
-                trace.resent += repeated;
-                trace.reused += cached.min(repeated);
-                if cached < before_cached {
-                    trace.breaks += 1;
-                }
-            }
-            None => trace.carried.push((model.map(str::to_owned), cached)),
-        }
-    }
-    seen.then_some(trace)
-}
+/// The prompt cache followed request by request, shared with real sessions' `cache.miss`.
+pub(super) use termorcharness_core::harness::usage_summary::cache::{cache_trace, CacheTrace};
 
 /// What a carried token would have cost more as a cache write than it did as a
 /// read, for `model`: at the write duration the run used, else the 5 minute one; a

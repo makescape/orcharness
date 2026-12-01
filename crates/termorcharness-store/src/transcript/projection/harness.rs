@@ -297,6 +297,8 @@ impl Turn {
             "task.native_memory" => native_memory(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The skills the engine got, and those left out with why.
             "skills.loaded" => vec![emit.notice(skills(p))],
+            // A request that sent its prompt again without the cache: tokens billed in full.
+            "cache.miss" => vec![emit.notice(cache_miss(p))],
             // The declared agents `delegate` may run, and those left out with why.
             "agents.loaded" => agents(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The user's answer about the project's skills and MCP servers.
@@ -411,6 +413,28 @@ pub(super) fn engine_change(p: &Value) -> String {
 /// ` (cut at 32768 bytes)` when the model did not get them whole. `(user)` is the
 /// user's own file, whose path says nothing of the project; `(user, Claude)` and
 /// `(user, Codex)` the one that agent reads natively, for that engine only.
+/// `cache.miss`, in French: how many tokens went without the cache, and the likely cause.
+pub(super) fn cache_miss(p: &Value) -> String {
+    let missed = p["missedTokens"].as_u64().unwrap_or(0).to_string();
+    // Thousands apart, as French writes them.
+    let mut grouped = String::new();
+    for (index, digit) in missed.chars().enumerate() {
+        if index > 0 && (missed.len() - index).is_multiple_of(3) {
+            grouped.push('\u{202f}');
+        }
+        grouped.push(digit);
+    }
+    let cause = match p["reason"].as_str() {
+        Some("model_changed") => "changement de modèle".to_owned(),
+        Some("idle") => format!(
+            "{} min sans requête",
+            p["idleMs"].as_i64().unwrap_or(0) / 60_000
+        ),
+        _ => "début du contexte modifié".to_owned(),
+    };
+    format!("Cache du prompt manqué : {grouped} jetons renvoyés sans cache ({cause})")
+}
+
 pub(super) fn rules(p: &Value) -> String {
     let files: Vec<&str> = p["files"]
         .as_array()
@@ -573,7 +597,19 @@ fn goal_status(p: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agents, declarations, engine_change, rules, skills};
+    use super::{agents, cache_miss, declarations, engine_change, rules, skills};
+
+    #[test]
+    fn a_cache_miss_notice_says_how_much_and_why() {
+        let p = json!({ "missedTokens": 23_000, "reason": "model_changed", "idleMs": 1000 });
+        assert_eq!(
+            cache_miss(&p),
+            "Cache du prompt manqué : 23\u{202f}000 jetons renvoyés sans cache (changement de modèle)"
+        );
+        let idle = json!({ "missedTokens": 1_500_000, "reason": "idle", "idleMs": 420_000 });
+        assert!(cache_miss(&idle)
+            .ends_with("1\u{202f}500\u{202f}000 jetons renvoyés sans cache (7 min sans requête)"));
+    }
 
     #[test]
     fn an_agents_notice_names_them_unless_only_termorcharness_s_are_there() {

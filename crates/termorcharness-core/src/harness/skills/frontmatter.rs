@@ -10,6 +10,9 @@
 pub(in crate::harness) struct Frontmatter {
     pub name: String,
     pub description: String,
+    /// `disable-model-invocation: true` (Claude Code's key): only the user's
+    /// `/skill:name` brings the skill, the model is never told of it.
+    pub disable_model_invocation: bool,
 }
 
 /// Bounds of the specification.
@@ -35,7 +38,12 @@ pub(in crate::harness) fn parse(text: &str, folder: &str) -> Result<Frontmatter,
             "description de plus de {DESCRIPTION_LIMIT} caractères"
         ));
     }
-    Ok(Frontmatter { name, description })
+    let disable_model_invocation = field("disable-model-invocation").as_deref() == Some("true");
+    Ok(Frontmatter {
+        name,
+        description,
+        disable_model_invocation,
+    })
 }
 
 /// The top-level keys of the front matter of `text` with their values, then the text

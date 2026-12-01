@@ -8,7 +8,7 @@ use crate::usage::TokenUsage;
 use std::sync::OnceLock;
 
 /// When the compiled prices below were read, journaled with every cost (`pricesAsOf`).
-pub const PRICES_AS_OF: &str = "2026-11-26";
+pub const PRICES_AS_OF: &str = "2026-12-01";
 
 /// Dollars per million tokens. `None`: the provider bills no such tokens, or the
 /// price is not known; tokens of that kind then leave the cost unknown.
@@ -74,8 +74,20 @@ pub(super) struct Prices {
 /// gpt-6.2-sol and gpt-6.2-astra from OpenAI's API pricing page and model pages,
 /// read 2026-11-26 (standard tier), with their long-context rate ([`LONG_CONTEXT`]).
 /// Not known for either: their cache writes (30 min and 12 h), whose tokens leave the
-/// cost unknown. Claude Haiku 5.5 is left out: its price depends on the size of each
-/// prompt, which was not read. Fast tiers are left out too.
+/// cost unknown.
+///
+/// Read 2026-12-01 on https://platform.claude.com/docs/en/about-claude/pricing (model
+/// pricing, fast mode pricing, prompt caching): Claude Haiku 5.5 (with its tier over
+/// 100 000 prompt tokens, [`LONG_CONTEXT`]) and the fast mode of Claude Opus 5.5, Opus 5
+/// Fable 5.2 and Mythos 5.2 (`@fast`, [`crate::usage::FAST_SUFFIX`]): the page gives their
+/// input and output, and says the caching multipliers apply on top, so their cache rates
+/// are the model's multipliers of the fast input (reads at 0.05× for Opus 5.5, 0.1× for
+/// Opus 5, 0.025× for Fable and Mythos 5.2; writes at 1.25× and 2×). Every other model the
+/// page lists and does not mark retired is here too, read the same day: Mythos 5.2 and
+/// 5.1, Fable and Mythos 5, Sonnet 5 and 4.6, Haiku 4.5, Opus 4.7, 4.6 and 4.5. Codex's fast tiers stay without a
+/// price: Codex names any service tier `@fast`, and OpenAI's Ultrafast tier
+/// (https://developers.openai.com/api/docs/pricing, read 2026-12-01) costs more than its
+/// Fast one, so one price could bill too little.
 const STANDARD: &[(&str, Rates)] = &[
     (
         "claude-opus-5-5",
@@ -102,6 +114,156 @@ const STANDARD: &[(&str, Rates)] = &[
         Rates {
             input: 5.0,
             cache_read: 0.50,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
+        },
+    ),
+    (
+        "claude-opus-5-5@fast",
+        Rates {
+            input: 8.0,
+            cache_read: 0.40,
+            cache_write: Some(10.0),
+            cache_write_long: Some(16.0),
+            output: 40.0,
+        },
+    ),
+    (
+        "claude-opus-5@fast",
+        Rates {
+            input: 10.0,
+            cache_read: 1.0,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        },
+    ),
+    (
+        "claude-haiku-5-5",
+        Rates {
+            input: 0.10,
+            cache_read: 0.01,
+            cache_write: Some(0.125),
+            cache_write_long: Some(0.20),
+            output: 0.50,
+        },
+    ),
+    (
+        "claude-fable-5-2@fast",
+        Rates {
+            input: 16.0,
+            cache_read: 0.40,
+            cache_write: Some(20.0),
+            cache_write_long: Some(32.0),
+            output: 80.0,
+        },
+    ),
+    (
+        "claude-mythos-5-2@fast",
+        Rates {
+            input: 16.0,
+            cache_read: 0.4,
+            cache_write: Some(20.0),
+            cache_write_long: Some(32.0),
+            output: 80.0,
+        },
+    ),
+    (
+        "claude-mythos-5-2",
+        Rates {
+            input: 8.0,
+            cache_read: 0.2,
+            cache_write: Some(10.0),
+            cache_write_long: Some(16.0),
+            output: 40.0,
+        },
+    ),
+    (
+        "claude-mythos-5-1",
+        Rates {
+            input: 10.0,
+            cache_read: 0.25,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        },
+    ),
+    (
+        "claude-fable-5",
+        Rates {
+            input: 10.0,
+            cache_read: 1.0,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        },
+    ),
+    (
+        "claude-mythos-5",
+        Rates {
+            input: 10.0,
+            cache_read: 1.0,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        },
+    ),
+    (
+        "claude-sonnet-5",
+        Rates {
+            input: 2.0,
+            cache_read: 0.2,
+            cache_write: Some(2.5),
+            cache_write_long: Some(4.0),
+            output: 10.0,
+        },
+    ),
+    (
+        "claude-sonnet-4-6",
+        Rates {
+            input: 3.0,
+            cache_read: 0.3,
+            cache_write: Some(3.75),
+            cache_write_long: Some(6.0),
+            output: 15.0,
+        },
+    ),
+    (
+        "claude-haiku-4-5",
+        Rates {
+            input: 1.0,
+            cache_read: 0.1,
+            cache_write: Some(1.25),
+            cache_write_long: Some(2.0),
+            output: 5.0,
+        },
+    ),
+    (
+        "claude-opus-4-7",
+        Rates {
+            input: 5.0,
+            cache_read: 0.5,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
+        },
+    ),
+    (
+        "claude-opus-4-6",
+        Rates {
+            input: 5.0,
+            cache_read: 0.5,
+            cache_write: Some(6.25),
+            cache_write_long: Some(10.0),
+            output: 25.0,
+        },
+    ),
+    (
+        "claude-opus-4-5",
+        Rates {
+            input: 5.0,
+            cache_read: 0.5,
             cache_write: Some(6.25),
             cache_write_long: Some(10.0),
             output: 25.0,
@@ -173,7 +335,22 @@ const STANDARD: &[(&str, Rates)] = &[
 /// request over 272K input tokens has its input and cache reads doubled and its
 /// output at 1.5×. The threshold is read as 272 000 tokens of the whole prompt,
 /// cache included, the reading that never bills too little.
+/// Claude Haiku 5.5 (same reading as its standard rates, 2026-12-01): a request whose
+/// prompt, cache reads and writes included, is over 100 000 tokens pays 5× every rate.
 const LONG_CONTEXT: &[(&str, Tier)] = &[
+    (
+        "claude-haiku-5-5",
+        Tier {
+            above: 100_000,
+            rates: Rates {
+                input: 0.50,
+                cache_read: 0.05,
+                cache_write: Some(0.625),
+                cache_write_long: Some(1.0),
+                output: 2.50,
+            },
+        },
+    ),
     (
         "gpt-6.2-sol",
         Tier {
@@ -200,6 +377,15 @@ const LONG_CONTEXT: &[(&str, Tier)] = &[
             },
         },
     ),
+];
+
+/// The dated Claude API IDs of a model the table names by its alias: before the 4.6
+/// generation an alias resolves to a pinned, dated snapshot, which an engine may report
+/// (model pages of https://platform.claude.com/docs/en/models, read 2026-12-01; later
+/// models have dateless IDs only).
+const DATED: &[(&str, &str)] = &[
+    ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+    ("claude-opus-4-5-20251101", "claude-opus-4-5"),
 ];
 
 impl Prices {
@@ -234,6 +420,10 @@ impl Prices {
     /// (`anthropic/claude-opus-5-5`, as an ACP agent names it).
     pub(super) fn price(&self, model: &str) -> Option<&Price> {
         let bare = model.rsplit('/').next().unwrap_or(model);
+        let bare = DATED
+            .iter()
+            .find(|(dated, _)| *dated == bare)
+            .map_or(bare, |(_, alias)| *alias);
         self.models
             .iter()
             .find(|(id, _)| id == bare)
@@ -363,11 +553,71 @@ mod tests {
     }
 
     #[test]
+    fn haiku_and_claude_fast_modes_have_a_price() {
+        let near = |model: &str, expected: f64| {
+            let got = cost(&usage(Some(model))).unwrap();
+            assert!((got - expected).abs() < 1e-9, "{model}: {got}");
+        };
+        // 1 M each of input, cache read, 1 h write and output: 0.10 + 0.01 + 0.20 + 0.50.
+        // The table's 3 M token prompt is over Haiku's 100 000: its tier, 5× each rate.
+        let haiku = Prices::table()
+            .cost(&usage(Some("claude-haiku-5-5")), 0)
+            .unwrap();
+        assert!(
+            (haiku.usd - 4.05).abs() < 1e-9 && haiku.estimated,
+            "{haiku:?}"
+        );
+        let short = Prices::table()
+            .cost(&request("claude-haiku-5-5", 50_000, 50_000, 10_000), 0)
+            .unwrap();
+        assert!(
+            (short.usd - (0.005 + 0.0005 + 0.005)).abs() < 1e-12,
+            "{short:?}"
+        );
+        assert!(!short.estimated);
+        // 8 + 0.40 + 16 + 40; 10 + 1 + 20 + 50; 16 + 0.40 + 32 + 80.
+        near("claude-opus-5-5@fast", 64.4);
+        near("claude-opus-5@fast", 81.0);
+        near("claude-fable-5-2@fast", 128.4);
+        near("claude-mythos-5-2@fast", 128.4);
+        // Every model of the pricing page not retired (2026-12-01) has a price.
+        for model in [
+            "claude-mythos-5-2",
+            "claude-mythos-5-1",
+            "claude-fable-5",
+            "claude-mythos-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-opus-4-5",
+        ] {
+            assert!(Prices::table().price(model).is_some(), "{model}");
+        }
+        // Their dated official IDs too, as an engine may report them: 1 + 0.10 + 2 + 5.
+        near("claude-haiku-4-5-20251001", 8.1);
+        near("claude-opus-4-5-20251101", 40.5);
+        for (dated, alias) in DATED {
+            assert_eq!(
+                Prices::table().price(dated),
+                Prices::table().price(alias),
+                "{dated}"
+            );
+            assert!(Prices::table()
+                .price(&format!("anthropic/{dated}"))
+                .is_some());
+        }
+        // Sonnet 5: 2 + 0.20 + 4 + 10.
+        near("claude-sonnet-5", 16.2);
+    }
+
+    #[test]
     fn an_unknown_price_is_never_guessed() {
         assert_eq!(cost(&usage(None)), None);
-        assert_eq!(cost(&usage(Some("claude-opus-5-5@fast"))), None);
+        assert_eq!(cost(&usage(Some("gpt-6.2-sol@fast"))), None);
+        assert_eq!(cost(&usage(Some("claude-sonnet-5-5@fast"))), None);
         assert_eq!(cost(&usage(Some("llama-local"))), None);
-        assert_eq!(cost(&usage(Some("claude-haiku-5-5"))), None);
         // OpenAI cache writes have no known price: such tokens leave the cost unknown,
         // under the long-context tier too.
         assert_eq!(cost(&usage(Some("gpt-6.1-sol"))), None);

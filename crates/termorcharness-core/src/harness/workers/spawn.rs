@@ -520,6 +520,7 @@ fn worker_identity(source: &dyn WorkerSource, engine: &str) -> Result<Identity, 
     Ok(Identity {
         account: source.account(engine)?,
         instance: source.instance(engine)?,
+        engine: Some(engine.to_owned()),
     })
 }
 

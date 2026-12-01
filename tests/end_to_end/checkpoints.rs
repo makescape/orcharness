@@ -216,6 +216,7 @@ fn a_fork_starts_from_a_checkpoint_with_a_recap_and_leaves_its_source_alone() {
     let identity = Identity {
         account: Some("travail-1".into()),
         instance: Some("claude-travail-1".into()),
+        engine: None,
     };
     let mode = termorcharness::permissions::PermissionMode::default();
     let mut source = harness

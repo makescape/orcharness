@@ -386,3 +386,174 @@ fn review_configuration_rejects_unknown_fields_and_unsafe_limits() {
     .validate()
     .is_err());
 }
+
+/// A reviewer whose engine plays one cell, then says it is ready.
+struct CellReviewer(String);
+impl AgentSource for CellReviewer {
+    fn home_engine(&self) -> &str {
+        "runtime-test"
+    }
+    fn engines(&self) -> Vec<String> {
+        vec!["codex".into()]
+    }
+    fn connect(
+        &self,
+        _: &str,
+        _: &Path,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Box<dyn Engine>, String> {
+        let actor = ScriptedEngine::new(vec![
+            EngineStep::UseTool {
+                id: "skills".into(),
+                name: "run_code".into(),
+                input: serde_json::json!({ "code": self.0 }),
+            },
+            EngineStep::Say {
+                text: r#"{"status":"ready","summary":"checked"}"#.into(),
+            },
+        ]);
+        Ok(Box::new(Other {
+            actor,
+            choices: Arc::default(),
+        }))
+    }
+}
+
+/// A declared reviewer that lists its skills loads those only in its kernel, as its
+/// instructions list them: `notes` is refused.
+#[test]
+fn a_declared_reviewer_loads_only_the_skills_it_lists() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let write = |path: &str, text: &str| {
+        let path = repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        ".termorcharness/agents/reviewer.md",
+        "---\nname: reviewer\ndescription: Reviews.\nmodel: codex:strong\nskills: [review]\n---\nREVIEW\n",
+    );
+    for name in ["review", "notes"] {
+        write(
+            &format!(".claude/skills/{name}/SKILL.md"),
+            &format!("---\nname: {name}\ndescription: The {name} skill.\n---\nDo it.\n"),
+        );
+    }
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "r",
+        ],
+    ] {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = h.create_task(&repo, "listed-review", "HEAD").unwrap();
+    enable(&h, &mut task);
+    let cell =
+        "for name in ['review', 'notes']:\n    try:\n        termorcharness.skill(name)\n        \
+                print('loaded', name)\n    except Exception:\n        print('refused', name)\n";
+    task.set_agents(Arc::new(CellReviewer(cell.into())));
+    h.settle_trust(&mut task).unwrap();
+    h.load_skills(&mut task).unwrap();
+    h.load_agents(&mut task).unwrap();
+    h.configure_review(
+        &task,
+        &ReviewConfig {
+            trigger: ReviewTrigger::Always,
+            reviewer: Reviewer::Agent {
+                name: "reviewer".into(),
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut actor = Runtime::new(r#"{"status":"ready","summary":"parent"}"#, &[]);
+    h.run_turn(&mut task, "Review", &mut actor).unwrap();
+    let events = h.journal().task_events(&task.id).unwrap();
+    let output: String = events
+        .iter()
+        .filter(|e| e.kind == "runtime.auxiliary_result")
+        .map(|e| e.payload.to_string())
+        .collect();
+    assert!(output.contains("loaded review"), "{output}");
+    assert!(
+        output.contains("refused notes") && !output.contains("loaded notes"),
+        "{output}"
+    );
+    h.close_task(task).unwrap();
+}
+
+/// A reviewer on Codex whose own user rules file does not read is refused with that
+/// error, as `delegate` refuses such a sub-agent, rather than reviewing with another file.
+#[test]
+fn a_reviewer_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
+    if python().is_none() || termorcharness::sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let codex = dir.path().join("codex/AGENTS.md");
+    std::fs::create_dir_all(&codex).unwrap();
+    let mut config = termorcharness::HarnessConfig::new(dir.path().join("data"));
+    config.native_user_rules = vec![termorcharness::harness::NativeUserRules {
+        audience: termorcharness::harness::Audience::Codex,
+        candidates: vec![codex],
+    }];
+    let h = termorcharness::Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = h.create_task(&repo, "rules-review", "HEAD").unwrap();
+    enable(&h, &mut task);
+    task.set_agents(Arc::new(CellReviewer("print(1)".into())));
+    h.configure_review(
+        &task,
+        &ReviewConfig {
+            trigger: ReviewTrigger::Always,
+            reviewer: Reviewer::Engine {
+                engine: "codex".into(),
+                model: None,
+                effort: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut actor = Runtime::new(r#"{"status":"ready","summary":"parent"}"#, &[]);
+    let error = h
+        .run_turn(&mut task, "Review", &mut actor)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("relecteur") && error.contains("illisibles"),
+        "{error}"
+    );
+    let events = h.journal().task_events(&task.id).unwrap();
+    assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
+    h.close_task(task).unwrap();
+}
