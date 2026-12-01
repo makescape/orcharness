@@ -56,8 +56,9 @@ fn resume_natively(harness: &Harness, task: &Task, engine_id: &str, engine: &mut
 
 /// The session of `engine` the journal says the task last ran in (the `sessionId` of its
 /// last `engine.<id>.init`), with the most its usage said that session cost
-/// (`sessionUsd`). None once the task changed engine after it: the turns run elsewhere
-/// are not in that session, the recap has them.
+/// (`sessionUsd`). None once the task changed engine after it (the turns run elsewhere
+/// are not in that session, the recap has them), or once a checkpoint was restored (the
+/// session holds turns whose files are gone, the recap says the folder went back).
 pub(crate) fn native_session(
     events: &[termorcharness_store::journal::Event],
     engine: &str,
@@ -68,7 +69,7 @@ pub(crate) fn native_session(
     );
     let mut found: Option<(String, Option<f64>)> = None;
     for event in events {
-        if event.kind == "task.engine_changed" {
+        if event.kind == "task.engine_changed" || event.kind == "checkpoint.restored" {
             found = None;
         } else if event.kind == init {
             if let Some(id) = event.payload["sessionId"].as_str() {

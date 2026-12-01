@@ -489,6 +489,13 @@ fn a_reopened_task_loads_the_last_session_of_its_engine_until_another_engine_ran
         session(&[init("A"), changed, init("C")]),
         Some(("C".into(), None))
     );
+    // A checkpoint restored since: the session holds turns whose files are gone.
+    let restored = event("checkpoint.restored", serde_json::json!({ "turn": 1 }));
+    assert_eq!(session(&[init("A"), usage(1.0), restored.clone()]), None);
+    assert_eq!(
+        session(&[init("A"), restored, init("D")]),
+        Some(("D".into(), None))
+    );
     // Another engine's sessions are not its own.
     assert_eq!(
         crate::engine_restart::native_session(&[init("A")], "codex"),
