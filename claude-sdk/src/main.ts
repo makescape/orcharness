@@ -62,7 +62,7 @@ async function initialize() {
     allowedTools: tools.filter(t => t.name !== 'run_code').map(t => `mcp__kernel__${t.name}`),
     permissionMode,
     mcpServers: { kernel: createSdkMcpServer({ name: 'kernel', version: '1', tools }) },
-    strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.persistent ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },
+    strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.harnessCompaction ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },
     includePartialMessages: true, persistSession: args.persistent,
     resume: args.values.get('--termorcharness-sdk-resume'),
     sessionId: args.values.get('--termorcharness-sdk-session'),

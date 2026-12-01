@@ -12,6 +12,13 @@ describe('SDK transport boundaries', () => {
     }
   })
 
+  test('keeps a session without turning off Claude Code compaction unless the harness compacts', () => {
+    const base = ['--termorcharness-sdk-cli', '/bin/claude', '--tools', '']
+    expect(argumentsFor(base)).toMatchObject({ persistent: true, harnessCompaction: false })
+    expect(argumentsFor([...base, '--no-session-persistence'])).toMatchObject({ persistent: false, harnessCompaction: false })
+    expect(argumentsFor([...base, '--termorcharness-sdk-harness-compaction'])).toMatchObject({ persistent: true, harnessCompaction: true })
+  })
+
   test('rejects native tools and unknown flags', () => {
     expect(() => argumentsFor(['--termorcharness-sdk-cli', '/bin/claude', '--tools', 'Bash'])).toThrow()
     expect(() => argumentsFor(['--termorcharness-sdk-cli', '/bin/claude', '--tools', '', '--settings', 'x'])).toThrow()

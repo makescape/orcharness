@@ -33,7 +33,7 @@ export function argumentsFor(args: string[]) {
   const values = new Map<string, string>()
   const switches = new Set(['-p', '--verbose', '--no-session-persistence', '--disable-slash-commands',
     '--include-partial-messages', '--strict-mcp-config', '--exclude-dynamic-system-prompt-sections',
-    '--setting-sources=', '--safe-mode'])
+    '--setting-sources=', '--safe-mode', '--termorcharness-sdk-harness-compaction'])
   const pairs = new Set(['--termorcharness-sdk-cli', '--output-format', '--input-format', '--model', '--effort',
     '--fast-mode', '--append-system-prompt', '--tools', '--mcp-config', '--permission-mode',
     '--permission-prompt-tool', '--allowedTools', '--termorcharness-sdk-resume', '--termorcharness-sdk-session'])
@@ -48,7 +48,9 @@ export function argumentsFor(args: string[]) {
     throw new Error('An absolute Claude Code executable is required')
   }
   if (values.get('--tools') !== '') throw new Error('Built-in tools must be disabled')
-  return { executable, values, persistent: !args.includes('--no-session-persistence') }
+  // A kept session is not one termorcharness compacts: only the harness's compaction turns Claude Code's off.
+  return { executable, values, persistent: !args.includes('--no-session-persistence'),
+    harnessCompaction: args.includes('--termorcharness-sdk-harness-compaction') }
 }
 
 /** A queue preserves user messages while a previous turn awaits tool results. */
