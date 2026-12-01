@@ -12,7 +12,7 @@
 //!   on the other to write. Confined like an engine: TCP out to 443, 53 and the
 //!   forwarded ports; it may start threads, being outside the PID namespace;
 //! - the forwarder, forked by the init inside the namespace: a CONNECT proxy on
-//!   127.0.0.1 (`HTTPS_PROXY` of the program) and one listener per forwarded port,
+//!   127.0.0.1 (`HTTPS_PROXY` of the program, TLS only) and one listener per forwarded port,
 //!   whose connections it asks the helper for, then copies both ways. One thread,
 //!   one `poll(2)` loop: nothing in the namespace may start a thread. Confined to no
 //!   file at all and no connection of its own.
@@ -506,6 +506,17 @@ pub(crate) fn connect_target(header: &[u8]) -> Result<String, &'static str> {
     Ok(host.to_owned())
 }
 
+/// Whether `bytes` open a TLS handshake record (type `0x16`, version 3.1 to 3.3, the
+/// record version every TLS 1.0 to 1.3 client hello carries); `None` until enough of
+/// them came. Port 443 is reached for HTTPS only, never another protocol.
+fn tls_start(bytes: &[u8]) -> Option<bool> {
+    match bytes {
+        [0x16, 0x03, 0x01..=0x03, ..] => Some(true),
+        [] | [0x16] | [0x16, 0x03] => None,
+        _ => Some(false),
+    }
+}
+
 /// Where the CONNECT request in `buffer` ends (after its empty line), `Ok(None)` while
 /// it may still come, `Err` once it cannot end within [`HEADER_LIMIT`] bytes, whatever
 /// the buffer already holds.
@@ -580,7 +591,11 @@ struct Link {
     /// Dropped once `down` is written.
     closing: bool,
     broken: bool,
-    /// Until it relays (its request read, the helper's answer): cut once passed.
+    /// Through the proxy, what the client sends stays here until it opens with a TLS
+    /// handshake ([`tls_start`]); anything else ends the link.
+    held: bool,
+    /// Until it relays (its request read, the helper's answer, the TLS start through
+    /// the proxy): cut once passed.
     deadline: Option<Instant>,
 }
 
@@ -597,6 +612,7 @@ impl Link {
             upstream_done: false,
             closing: false,
             broken: false,
+            held: proxied,
             deadline: Some(deadline),
         }
     }
@@ -613,7 +629,15 @@ impl Link {
     /// Half-closes each side whose other side ended and is written out; whether
     /// the link is over, which it is once its deadline passed before it relays.
     fn settle(&mut self, now: Instant) -> bool {
-        if self.upstream.is_some() {
+        if self.held && self.upstream.is_some() {
+            match tls_start(&self.up) {
+                Some(true) => self.held = false,
+                Some(false) => self.broken = true,
+                None if self.client_done => self.broken = true,
+                None => {}
+            }
+        }
+        if self.upstream.is_some() && !self.held {
             self.deadline = None;
         }
         if self.deadline.is_some_and(|deadline| now >= deadline) {
@@ -796,7 +820,7 @@ impl Forwarder {
                 if !link.upstream_done && link.down.len() < BUFFER {
                     events |= libc::POLLIN;
                 }
-                if !link.up.is_empty() {
+                if !link.up.is_empty() && !link.held {
                     events |= libc::POLLOUT;
                 }
                 add(upstream.as_raw_fd(), events, Owner::Upstream(*id));
@@ -981,7 +1005,7 @@ fn upstream(link: &mut Link, revents: libc::c_short) {
     let Some(upstream) = &mut link.upstream else {
         return;
     };
-    if revents & libc::POLLOUT != 0 && write_out(upstream, &mut link.up).is_err() {
+    if revents & libc::POLLOUT != 0 && !link.held && write_out(upstream, &mut link.up).is_err() {
         link.broken = true;
         return;
     }
@@ -1430,5 +1454,56 @@ mod tests {
         }
         assert!(spent < 20, "{spent} ticks in one second");
         assert_eq!(answer, "HTTP/1.1 405 Method Not Allowed");
+    }
+
+    #[test]
+    fn only_a_tls_handshake_opens_a_tunnel() {
+        assert_eq!(tls_start(b""), None);
+        assert_eq!(tls_start(b"\x16\x03"), None);
+        for hello in [
+            &b"\x16\x03\x01\x02\x00"[..],
+            b"\x16\x03\x03",
+            b"\x16\x03\x02x",
+        ] {
+            assert_eq!(tls_start(hello), Some(true), "{hello:?}");
+        }
+        for other in [
+            &b"GET / HTTP/1.1"[..],
+            b"\x16\x03\x04",
+            b"\x16\x02",
+            b"\x17\x03\x03",
+            b"SSH-2.0",
+        ] {
+            assert_eq!(tls_start(other), Some(false), "{other:?}");
+        }
+    }
+
+    /// Plain HTTP after CONNECT never reaches the server: the tunnel closes.
+    #[test]
+    fn plain_http_after_connect_is_closed_before_the_server() {
+        let (proxy, helper) = forwarder();
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = server.local_addr().unwrap();
+        let received = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut got = Vec::new();
+            let _ = stream.read_to_end(&mut got);
+            got
+        });
+        let mut client = proxied(proxy, "plain.example");
+        answer_with(&helper, address);
+        assert_eq!(status(&mut client), "HTTP/1.1 200 Connection established");
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: plain.example\r\n\r\n")
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+        assert_eq!(received.join().unwrap(), b"");
     }
 }
