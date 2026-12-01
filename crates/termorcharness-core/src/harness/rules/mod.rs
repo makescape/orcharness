@@ -239,7 +239,9 @@ mod tests {
     fn a_refresh_keeps_what_does_not_read_current() {
         use crate::harness::{HarnessConfig, Identity, NullSink};
         use crate::permissions::{Decision, PermissionMode, StaticApprover};
-        if termorcharness_kernel::find_python().is_none() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

@@ -422,7 +422,9 @@ mod tests {
     fn another_engine_s_kernel_drops_the_folder_given_even_after_its_link_moved() {
         use crate::harness::{HarnessConfig, Identity, NullSink};
         use crate::permissions::{Decision, PermissionMode, StaticApprover};
-        if termorcharness_kernel::find_python().is_none() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
