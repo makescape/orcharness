@@ -144,11 +144,11 @@ mod tests {
     #[test]
     fn a_repository_is_marked_and_files_stay_out() {
         let root = tree();
-        let listing = browse("~/Code/co", Some(root.path())).unwrap();
-        assert_eq!(names(&listing), ["termorcharness", "colis"]);
-        assert!(listing.entries[0].git);
-        assert!(!listing.entries[1].git);
-        assert!(listing.entries[0].path.ends_with("termorcharness"));
+        let listing = browse("~/Code/", Some(root.path())).unwrap();
+        assert_eq!(names(&listing), ["colis", "termorcharness"]);
+        assert!(!listing.entries[0].git);
+        assert!(listing.entries[1].git);
+        assert!(listing.entries[1].path.ends_with("termorcharness"));
     }
 
     #[test]
