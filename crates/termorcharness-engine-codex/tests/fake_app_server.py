@@ -6,6 +6,8 @@ FAKE_TURN=tool     turn: Codex approval request, one run_code call, a reply
 FAKE_TURN=hang     turn never completes (timeout test)
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
 FAKE_TURN=usage-limit  the weekly window is used up: a rate-limit update, then the turn fails
+FAKE_TURN=quota-warning  the weekly window reaches 85 % early in its week (twice the same update,
+                   the five-hour one at 40 %), then a reply
 FAKE_TURN=compaction  Codex compacts the thread (item and deprecated notification), then as `tool`
 FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (code FAKE_CODE, else a print), then a reply; FAKE_CALLS=7,2 makes 7 in the
                    first turn and 2 in the next ones (default 1). Each turn has its own id (`U<n>`)
@@ -225,6 +227,19 @@ def run_turn(thread_id, turn_id, prompt):
               "willRetry": False, "error": error}})
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "failed", "error": error, "items": []}}})
+        return
+    if mode == "quota-warning":
+        # A week that started a day ago: its first seventh.
+        reset = int(time.time()) + 6 * 86400
+        for _ in range(2):
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+                "limitId": "codex",
+                "primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": reset},
+                "secondary": {"usedPercent": 85, "windowDurationMins": 10080, "resetsAt": reset}}}})
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
+              "item": {"type": "agentMessage", "id": "m1", "text": "Fait."}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
     if mode == "fail_once" and turns_started == 1:
         error = {"message": "stream ended before the response completed", "codexErrorInfo": "other"}

@@ -137,6 +137,20 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
                 str_of(info, "status")
             ))]
         }
+        // A quota window of Codex past one of Claude Code's warning thresholds.
+        "engine.codex.rate_limits" => p["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|window| {
+                emit.notice(format!(
+                    "Quota {} utilisé à {} % (seuil d’alerte : {} %).",
+                    str_of(window, "limit"),
+                    flat_text(&window["usedPercent"]),
+                    flat_text(&window["threshold"])
+                ))
+            })
+            .collect(),
         // A relay after a refused turn (`quota_fallback` with a cause): what was decided,
         // as `relay key=value … · reason` for a window to say in its words.
         kind if kind.ends_with(".quota_fallback") && !p["cause"].is_null() => {
@@ -375,6 +389,32 @@ mod tests {
             &entries[3].content[0],
             Block::ToolResult { status, tool_use_id, .. } if status == "error" && tool_use_id == "i1"
         ));
+    }
+
+    #[test]
+    fn a_codex_quota_warning_is_a_notice_per_window_crossed() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        journal
+            .append(
+                "t",
+                Some(1),
+                "engine.codex.rate_limits",
+                json!({ "windows": [{
+                    "limit": "codex-secondary", "usedPercent": 85, "threshold": 75,
+                    "windowDurationMins": 10080, "resetsAt": 1_800_500_000,
+                }] }),
+            )
+            .unwrap();
+        let entries = project(&journal.task_events("t").unwrap());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].content[0],
+            Block::Notice {
+                kind: "engine.codex.rate_limits".into(),
+                text: "Quota codex-secondary utilisé à 85 % (seuil d’alerte : 75 %).".into()
+            }
+        );
     }
 
     #[test]

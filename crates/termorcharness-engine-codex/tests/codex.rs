@@ -1374,3 +1374,41 @@ fn a_call_pending_at_a_confirmed_interrupt_is_answered_as_aborted() {
         "Operation aborted"
     );
 }
+
+/// A quota window past one of Claude Code's warning thresholds is journaled once, as
+/// `engine.codex.rate_limits`, while the turn runs; the same update again says nothing more.
+#[test]
+fn a_quota_window_crossing_a_warning_threshold_is_journaled_once() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "quota-warning")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(&fake, 64);
+    let mut task = harness
+        .create_task(&repo, "codex-quota-warn", "HEAD")
+        .unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Travaille", &mut engine)
+        .unwrap();
+    let warnings: Vec<Value> = harness
+        .journal()
+        .events("codex-quota-warn", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "engine.codex.rate_limits")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let windows = warnings[0]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!(windows[0]["limit"], "codex-secondary");
+    assert_eq!(windows[0]["usedPercent"], 85);
+    assert_eq!(windows[0]["threshold"], 75);
+    assert_eq!(windows[0]["windowDurationMins"], 10080);
+}

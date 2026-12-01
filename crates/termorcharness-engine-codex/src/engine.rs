@@ -194,6 +194,9 @@ pub struct CodexEngine {
     stop_probe: termorcharness_core::engine::StopProbe,
     /// The last `account/rateLimits/updated` snapshot: names a used-up window.
     rate_limits: Option<Value>,
+    /// The warning threshold each quota window was last journaled past, by window
+    /// (`codex-secondary`), with the reset it was for ([`quota_threshold`]).
+    quota_warned: std::collections::HashMap<String, (Option<i64>, i64)>,
     /// Why the provider refused the failed turn ([`crate::refusal::classify`]).
     refusal: Option<termorcharness_core::refusal::Refusal>,
     /// The turn timeout, counted from `turn/start` or the last tool result sent back.
@@ -342,6 +345,7 @@ impl CodexEngine {
             turn_completed: false,
             stop_probe: Default::default(),
             rate_limits: None,
+            quota_warned: Default::default(),
             refusal: None,
             deadline: None,
             activity_window,
@@ -720,14 +724,51 @@ impl CodexEngine {
                     }
                 }
                 "account/rateLimits/updated" => {
-                    if let Some(limits) = params.get("rateLimits").filter(|l| !l.is_null()) {
-                        self.rate_limits = Some(limits.clone());
+                    let limits = params.get("rateLimits").filter(|l| !l.is_null()).cloned();
+                    let warning = limits.as_ref().and_then(|l| self.quota_warning(l));
+                    if limits.is_some() {
+                        self.rate_limits = limits;
                     }
-                    self.trace(method, params)
+                    warning.or_else(|| self.trace(method, params))
                 }
                 _ => self.trace(method, params),
             }),
         }
+    }
+
+    /// The windows of `limits` past a warning threshold they had not reached yet in their
+    /// current reset, as one `codex.rate_limits` event; named as the refusals name them
+    /// (`<limit>-<primary|secondary>`).
+    fn quota_warning(&mut self, limits: &Value) -> Option<EngineStep> {
+        let limit = limits["limitId"]
+            .as_str()
+            .or_else(|| limits["limitName"].as_str())
+            .unwrap_or("codex");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
+        let mut windows = Vec::new();
+        for slot in ["primary", "secondary"] {
+            let window = &limits[slot];
+            let Some(threshold) = quota_threshold(window, now) else {
+                continue;
+            };
+            let name = format!("{limit}-{slot}");
+            let reset = window["resetsAt"].as_i64();
+            let warned = self.quota_warned.get(&name).filter(|(at, _)| *at == reset);
+            if warned.is_some_and(|(_, past)| *past >= threshold) {
+                continue;
+            }
+            self.quota_warned.insert(name.clone(), (reset, threshold));
+            windows.push(json!({
+                "limit": name, "usedPercent": window["usedPercent"], "threshold": threshold,
+                "windowDurationMins": window["windowDurationMins"], "resetsAt": reset,
+            }));
+        }
+        (!windows.is_empty()).then(|| EngineStep::Event {
+            kind: "codex.rate_limits".into(),
+            payload: json!({ "windows": windows }),
+        })
     }
 
     /// Unhandled notification, journaled only when tracing.
@@ -773,6 +814,34 @@ const MODEL_ACTIVITY: &[&str] = &[
     "item/reasoning/summaryTextDelta",
     "item/reasoning/textDelta",
 ];
+
+/// Claude Code's early quota warnings (2.1.333, its `rateLimitType` table): a window of
+/// this many minutes warns at the first use, in percent, reached while no more than this
+/// share of the window has passed. Codex names its windows by length only: five hours and
+/// a week, as Claude Code's `five_hour` and `seven_day`.
+const QUOTA_WARNINGS: &[(i64, &[(i64, f64)])] = &[
+    (300, &[(90, 0.72)]),
+    (10_080, &[(75, 0.6), (50, 0.35), (25, 0.15)]),
+];
+
+/// The highest warning threshold a `RateLimitWindow` is past at `now` (Unix seconds), if
+/// any ([`QUOTA_WARNINGS`]). Without `resetsAt`, how much of the window has passed is
+/// unknown and only the use counts.
+fn quota_threshold(window: &Value, now: f64) -> Option<i64> {
+    let used = window["usedPercent"].as_f64()?;
+    let minutes = window["windowDurationMins"].as_i64()?;
+    let (_, thresholds) = QUOTA_WARNINGS
+        .iter()
+        .find(|(length, _)| *length == minutes)?;
+    let length = minutes as f64 * 60.0;
+    let passed = window["resetsAt"]
+        .as_f64()
+        .map(|reset| ((now - (reset - length)) / length).clamp(0.0, 1.0));
+    thresholds
+        .iter()
+        .find(|(at, share)| used >= *at as f64 && passed.is_none_or(|p| p <= *share))
+        .map(|(at, _)| *at)
+}
 
 /// Already journaled in another form, or pure progress.
 const IGNORED: &[&str] = &[
