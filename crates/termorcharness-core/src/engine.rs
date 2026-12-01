@@ -772,6 +772,12 @@ pub trait Engine: Send {
     fn prompt_accepted(&self) -> bool {
         true
     }
+    /// Whether the last `start_turn` failed because the engine refused the model or effort
+    /// it was set to ([`Self::set_model`]), before sending the message. Reset by each
+    /// `start_turn`.
+    fn model_refused(&self) -> bool {
+        false
+    }
     /// Whether the error `next` just returned left a session that a new turn continues
     /// from: a response cut by the model's output limit, an overloaded API. The harness then
     /// asks the engine to go on (`runtime.turn_continued`) instead of failing the task. Never

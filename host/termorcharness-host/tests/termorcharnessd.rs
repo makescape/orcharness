@@ -758,6 +758,87 @@ fn after_harness_stop_with_runtime_context_the_next_message_rebuilds_its_context
     );
 }
 
+/// With `runtime.context` on, a reopened session's engine gets no recap, yet still reads
+/// what removed features left behind: mail never delivered (named, never its text) and
+/// Python data saved by `rlm.state_save`.
+#[test]
+fn a_resumed_session_with_runtime_context_names_what_removed_features_left_pending() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    termorcharness_core::flags::write_file(
+        &data,
+        termorcharness_core::flags::Flag::RuntimeContext,
+        Some(true),
+    )
+    .unwrap();
+    let log = dir.path().join("codex.log");
+    let agent = agent(dir.path(), &python, "plain", &[("FAKE_LOG", &log)]);
+    let folder = folder(dir.path());
+    let task = "desk-context-left";
+    let _daemon = spawn(&data, &agent);
+    let (window, _updates) = window(&data);
+    window.call("subscribe", Value::Null).unwrap();
+    start(&window, task, &folder);
+    until("le premier tour ne s’est pas terminé", || {
+        turn_ends(&data, task).len() == 1 && state(&window, task).as_deref() == Some("idle")
+    });
+    window
+        .call("harness_close", json!({ "taskId": task }))
+        .unwrap();
+    until("la session n’est pas fermée", || {
+        state(&window, task).as_deref() == Some("closed")
+    });
+    // What an earlier version left: a question never read, Python data saved.
+    let journal =
+        termorcharness_store::journal::Journal::open(data.join("journal.sqlite3")).unwrap();
+    journal
+        .append(task, Some(1), "kernel.state_saved", json!({"name": "rows"}))
+        .unwrap();
+    journal
+        .append(
+            task,
+            None,
+            "mail.sent",
+            json!({"id": "q-1", "from": "w", "to": task, "kind": "question",
+                "text": "texte secret"}),
+        )
+        .unwrap();
+    drop(journal);
+    window
+        .call(
+            "harness_resume",
+            json!({"taskId": task, "engine": "codex", "consigne": "Continue.",
+                "attachments": []}),
+        )
+        .unwrap();
+    until("le tour repris ne s’est pas terminé", || {
+        turn_ends(&data, task).len() == 2
+    });
+    let starts: Vec<Value> = logged(&log, "received")
+        .into_iter()
+        .filter(|m| m["method"] == "thread/start")
+        .collect();
+    assert_eq!(
+        turn_ends(&data, task)[1].0,
+        "turn.finished",
+        "{:?}",
+        turn_ends(&data, task)
+    );
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    let notes = starts[1]["params"]["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        notes.contains("Conversation history is restored separately"),
+        "{notes}"
+    );
+    assert!(notes.contains("question q-1 from w"), "{notes}");
+    assert!(notes.contains("`rlm.state_save`"), "{notes}");
+    assert!(!notes.contains("texte secret"), "{notes}");
+}
+
 /// `harness_prepare` (30/11/2026): the task and its engine are set up before the first
 /// message, which `harness_start` then brings under the same id. Until then no turn
 /// exists, Codex got a thread and no `turn/start`, and no client lists the task (neither

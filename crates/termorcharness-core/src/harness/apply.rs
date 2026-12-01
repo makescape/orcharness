@@ -307,6 +307,9 @@ impl Harness {
                     ))
                 })
             };
+            // Files already applied before the stop: only their missing receipt is written,
+            // before the automatic-plan refusal below, even for a retired automatic plan.
+            // Nothing is applied here, and any new apply of such a plan stays refused.
             if matches(&images.after)? {
                 self.record(task_id, None, "task.changes_applied", json!({
                     "from": previous_from, "to": previous_to, "files": images.paths, "recovered": true,

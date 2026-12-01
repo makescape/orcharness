@@ -221,7 +221,8 @@ fn recap_after(head: &str, events: &[Event]) -> String {
 
 /// What removed features left behind and will never come: said, so the model does not
 /// wait for it or rely on it. Counted in the recap's budget, never the messages' text.
-fn left_behind(events: &[Event]) -> String {
+/// Also read by a session with `runtime.context`, whose engine gets no recap.
+pub fn left_behind(events: &[Event]) -> String {
     let mut notes = String::new();
     let mail = crate::harness::mail::undelivered_mail(events);
     if !mail.is_empty() {
@@ -422,6 +423,32 @@ mod tests {
         assert!(text.contains("`rlm.state_save`"), "{text}");
         let plain = recap(&events[..1]);
         assert!(!plain.contains("coordination mail") && !plain.contains("rlm.state_save"));
+    }
+
+    /// An answer of the coordinator journaled for this worker but never acknowledged
+    /// before the stop is named like any other undelivered message; one it read is not.
+    #[test]
+    fn a_reopened_recap_names_an_answer_never_acknowledged() {
+        let answer = |seq: i64, id: &str| {
+            event(
+                seq,
+                None,
+                "mail.sent",
+                json!({"id": id, "from": "c", "to": "t", "kind": "answer",
+                    "replyTo": "q-0", "text": "answer text"}),
+            )
+        };
+        let events = [
+            event(1, Some(1), "turn.started", json!({"consigne": "Go"})),
+            event(2, Some(1), "turn.finished", json!({})),
+            answer(3, "a-1"),
+            answer(4, "a-2"),
+            event(5, None, "mail.done", json!({"ids": ["a-2"]})),
+        ];
+        let text = recap(&events);
+        assert!(text.contains("answer a-1 from c"), "{text}");
+        assert!(!text.contains("a-2"), "{text}");
+        assert!(!text.contains("answer text"), "{text}");
     }
 
     #[test]
