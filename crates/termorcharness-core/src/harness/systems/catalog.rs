@@ -410,6 +410,23 @@ mod tests {
         assert!(!dir.path().join("systems/example").exists());
     }
 
+    #[test]
+    fn a_package_requiring_a_retired_flag_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let source = source.path().canonicalize().unwrap();
+        copy_example(&source);
+        let manifest_file = source.join("system.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_file).unwrap()).unwrap();
+        manifest["requires"] = serde_json::json!(["orchestration.systems", "orchestration.mail"]);
+        fs::write(&manifest_file, manifest.to_string()).unwrap();
+        let harness = open(dir.path(), true);
+        let error = harness.import_system(&source).unwrap_err().to_string();
+        assert!(error.contains("flag retiré"), "{error}");
+        assert!(harness.systems().unwrap().is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_as_the_package_root_or_inside_it_are_refused() {

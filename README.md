@@ -76,7 +76,7 @@ Use an explicit data directory when inspecting a development profile. `cargo run
 
 [`crates/termorcharness-core/src/flags.rs`](crates/termorcharness-core/src/flags.rs) defines 22 flags, each with a short description. All are Experimental (16) or Beta (6); five are on by default: `claude.sdk`, `engine.sandbox`, `kernel.jobs`, `kernel.python_env` and `web.access`. A flag never switches off the sandbox's floor, the permission policy or the tool checks.
 
-Each value comes from the last of these that sets it: the default, then `flags.json` in the data directory, then `TERMORCHARNESS_FLAGS` (comma-separated, `name=on`, `name=off`, or a bare `name` for on), then `--flag name=on` on the CLI. An unknown name or value is an error. `termorcharness flags` lists every flag with its value and source; `termorcharness flags set <flag> on|off|default` writes or removes it in `flags.json`.
+Each value comes from the last of these that sets it: the default, then `flags.json` in the data directory, then `TERMORCHARNESS_FLAGS` (comma-separated, `name=on`, `name=off`, or a bare `name` for on), then `--flag name=on` on the CLI. An unknown name or value is an error. The name of a deleted flag (`RETIRED_FLAGS`) in `flags.json` or `TERMORCHARNESS_FLAGS` is ignored with one log line and dropped at the next write of the file; on the CLI, or required by an orchestration package, it is refused (« flag retiré »). `termorcharness flags` lists every flag with its value and source; `termorcharness flags set <flag> on|off|default` writes or removes it in `flags.json`.
 
 ## Client integration
 
