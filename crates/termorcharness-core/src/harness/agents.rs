@@ -5,7 +5,7 @@
 //!
 //! A sub-agent is a declared agent by its name (`agent`, [`super::declared_agents`]), which
 //! brings its engine, model, instructions and skills, or a bare `engine`.
-use super::budget::{AgentUsage, Spend};
+use super::budget::AgentUsage;
 use super::cell::engine_output;
 use super::declared_agents::DeclaredAgents;
 use super::host::load_skill;
@@ -59,22 +59,6 @@ pub trait AgentSource: Send + Sync {
     /// The registry id of the task's own engine: a declared agent without one runs on it.
     fn home_engine(&self) -> &str;
 
-    fn supports_rlm(&self, _engine: &str) -> bool {
-        false
-    }
-
-    /// RLM uses only adapters that can stop their I/O by the shared deadline.
-    fn connect_rlm(
-        &self,
-        _engine: &str,
-        _worktree: &Path,
-        _notes: &str,
-        _rules: Option<&str>,
-        _deadline: AgentDeadline,
-    ) -> Result<Box<dyn Engine>, String> {
-        Err("this engine has no deadline-aware RLM adapter".into())
-    }
-
     /// The engines it can connect, by registry id; empty when it does not say, and a
     /// declared agent's engine is then not checked before `delegate`.
     fn engines(&self) -> Vec<String> {
@@ -115,12 +99,12 @@ impl AgentDeadline {
             return Err(reason);
         }
         if self.turn.interrupted() {
-            return Err("RLM subcall interrupted".into());
+            return Err("auxiliary call interrupted".into());
         }
         self.at
             .checked_duration_since(Instant::now())
             .filter(|duration| !duration.is_zero())
-            .ok_or_else(|| "RLM subcall deadline exceeded".into())
+            .ok_or_else(|| "auxiliary call deadline exceeded".into())
     }
 }
 
@@ -185,9 +169,8 @@ struct Run<'a> {
     search: Option<&'a WorktreeSearch>,
     /// The parent's interruption (`agents_stop`), reset when a `delegate` call starts.
     stop: &'a AtomicBool,
-    /// The same flag, for its engines' waits ([`Run::stop_probe`]); `None` for an RLM
-    /// query, whose deadline already watches the parent's interruption.
-    shared_stop: Option<Arc<AtomicBool>>,
+    /// The same flag, for its engines' waits ([`Run::stop_probe`]).
+    shared_stop: Arc<AtomicBool>,
     /// The parent turn's stop (`TurnControl::stop`): close, delete, a revoked system.
     control: super::TurnControl,
     /// The values of the task's secret files, masked in what the sub-agents' engines get.
@@ -196,14 +179,6 @@ struct Run<'a> {
     taint: Mutex<Vec<TaintSource>>,
     /// The last report of each sub-agent's engine, counted in the task's budget.
     usage: Mutex<Vec<AgentUsage>>,
-    meter: Option<LiveAgentMeter<'a>>,
-    deadline: Option<&'a AgentDeadline>,
-}
-
-struct LiveAgentMeter<'a> {
-    owner: &'a str,
-    spend: Mutex<&'a mut Spend>,
-    stopped: Mutex<Option<HarnessError>>,
 }
 
 impl Harness {
@@ -259,17 +234,11 @@ impl Harness {
             scratch: &task.scratch,
             search: task.search.as_ref(),
             stop: &task.agents_stop,
-            shared_stop: Some(Arc::clone(&task.agents_stop)),
+            shared_stop: Arc::clone(&task.agents_stop),
             control: task.turn_control.clone(),
             values: &values,
             taint: Mutex::default(),
             usage: Mutex::default(),
-            meter: self.pool_enabled().then(|| LiveAgentMeter {
-                owner: task.coordinator.as_deref().unwrap_or(&task.id),
-                spend: Mutex::new(&mut task.spend),
-                stopped: Mutex::default(),
-            }),
-            deadline: None,
         };
         let reports: Vec<Result<Report, HarnessError>> = std::thread::scope(|scope| {
             let threads: Vec<_> = specs
@@ -327,22 +296,13 @@ impl Harness {
         )?;
         let sources = run.taint.into_inner().unwrap_or_else(|p| p.into_inner());
         let usage = run.usage.into_inner().unwrap_or_else(|p| p.into_inner());
-        let metered = run.meter.map(|meter| {
-            meter
-                .stopped
-                .into_inner()
-                .unwrap_or_else(|p| p.into_inner())
-        });
-        let stopped = match metered {
-            Some(stopped) => stopped,
-            None => self.count_agents(
-                (&task.id, task.coordinator.as_deref().unwrap_or(&task.id)),
-                &mut task.spend,
-                turn,
-                tool_id,
-                &usage,
-            )?,
-        };
+        let stopped = self.count_agents(
+            (&task.id, task.coordinator.as_deref().unwrap_or(&task.id)),
+            &mut task.spend,
+            turn,
+            tool_id,
+            &usage,
+        )?;
         Ok((output, sources, stopped))
     }
 }
@@ -505,8 +465,7 @@ impl Run<'_> {
         let (control, stop) = (self.control.clone(), self.shared_stop.clone());
         crate::engine::StopProbe::new(move || {
             control.stopped().or_else(|| {
-                stop.as_ref()
-                    .is_some_and(|stop| stop.load(Ordering::SeqCst))
+                stop.load(Ordering::SeqCst)
                     .then(|| "interrompu par l'utilisateur".to_owned())
             })
         })
@@ -553,19 +512,17 @@ impl Run<'_> {
         let mut usage = None;
         let outcome = self.drive(&id, spec, launch, &mut kernel, &mut usage);
         // Stopped: its kernel is killed, not asked to finish what it runs.
-        if self.deadline.is_some() || self.stopped().is_some() {
+        if self.stopped().is_some() {
             kernel.terminate();
         } else {
             kernel.shutdown();
         }
         // Failed or not, what it used counts.
-        if self.meter.is_none() {
-            self.usage.lock().unwrap_or_else(|p| p.into_inner()).push((
-                id.clone(),
-                launch.engine.clone(),
-                usage,
-            ));
-        }
+        self.usage.lock().unwrap_or_else(|p| p.into_inner()).push((
+            id.clone(),
+            launch.engine.clone(),
+            usage,
+        ));
         let mut limited = false;
         let report = match outcome {
             Ok(text) => Report { ok: true, text },
@@ -615,35 +572,20 @@ impl Run<'_> {
         kernel: &mut KernelSupervisor,
         usage: &mut Option<Vec<TokenUsage>>,
     ) -> Result<String, Failure> {
-        if let Some(meter) = &self.meter {
-            self.harness.pool_left(meter.owner)?;
-        }
         let context = launch.context.as_deref();
         // Stopped already: no engine is started, no prompt sent.
         if let Some(reason) = self.stopped() {
             return Err(stopped_report(Vec::new(), &reason));
         }
-        let mut engine = match self.deadline {
-            Some(deadline) => self.source.connect_rlm(
+        let mut engine = self
+            .source
+            .connect(
                 &launch.engine,
                 &self.kernel.worktree,
                 &launch.notes,
                 context,
-                deadline.clone(),
-            ),
-            None => self.source.connect(
-                &launch.engine,
-                &self.kernel.worktree,
-                &launch.notes,
-                context,
-            ),
-        }
-        .map_err(Failure::Engine)?;
-        if self.deadline.is_some() && engine.uses_native_tools() {
-            return Err(Failure::Engine(
-                "RLM requires a read-only kernel engine".into(),
-            ));
-        }
+            )
+            .map_err(Failure::Engine)?;
         engine.set_model(&launch.choice)?;
         if engine.uses_native_tools() {
             engine.set_mode(crate::permissions::PermissionMode::Plan)?;
@@ -657,14 +599,9 @@ impl Run<'_> {
         engine
             .start_turn(&spec.prompt)
             .map_err(|error| ended(engine.as_mut(), error))?;
-        let mut measured = Spend::default();
-        let mut completed = false;
         let outcome = (|| {
             let (mut said, mut cells, mut last) = (Vec::new(), 0, None);
             loop {
-                if let Some(deadline) = self.deadline {
-                    deadline.remaining().map_err(Failure::Engine)?;
-                }
                 if let Some(reason) = self.stopped() {
                     return Err(stopped_report(std::mem::take(&mut said), &reason));
                 }
@@ -679,36 +616,13 @@ impl Run<'_> {
                         None => stop,
                     }));
                 }
-                let step = if let Some(meter) = &self.meter {
-                    if meter
-                        .stopped
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .is_some()
-                    {
-                        return Err(Failure::Engine("budget des sous-agents épuisé".into()));
-                    }
-                    let step =
-                        self.harness
-                            .next_budgeted(meter.owner, engine.as_mut(), last.take());
-                    // Its engine returned on the parent's stop (`StopProbe::check`), with the
-                    // reason it saw, whatever stop is requested now.
-                    if let Some(reason) = stop_probe.take_seen() {
-                        return Err(stopped_report(std::mem::take(&mut said), &reason));
-                    }
-                    step?
-                } else {
-                    let step = engine.next(last.take());
-                    if let Some(reason) = stop_probe.take_seen() {
-                        return Err(stopped_report(std::mem::take(&mut said), &reason));
-                    }
-                    step.map_err(|error| ended(engine.as_mut(), error))?
-                };
+                let step = engine.next(last.take());
+                if let Some(reason) = stop_probe.take_seen() {
+                    return Err(stopped_report(std::mem::take(&mut said), &reason));
+                }
+                let step = step.map_err(|error| ended(engine.as_mut(), error))?;
                 match step {
-                    EngineStep::Done => {
-                        completed = true;
-                        break;
-                    }
+                    EngineStep::Done => break,
                     EngineStep::Say { text } => {
                         self.record(
                             "agent.message",
@@ -729,17 +643,7 @@ impl Run<'_> {
                             self.tainted(source);
                         }
                     }
-                    EngineStep::Usage(report) => {
-                        if self.meter.is_some() {
-                            self.record_agent_usage(
-                                id,
-                                &launch.engine,
-                                Some(measured.report(&report)),
-                            )?;
-                        } else {
-                            *usage = Some(report);
-                        }
-                    }
+                    EngineStep::Usage(report) => *usage = Some(report),
                     EngineStep::NativePermission { id: call, .. }
                     | EngineStep::ToolPermission { id: call, .. } => {
                         cells += 1;
@@ -783,49 +687,7 @@ impl Run<'_> {
             said.pop()
                 .ok_or_else(|| Failure::Engine("le sous-agent n'a rien répondu".into()))
         })();
-        if self.meter.is_some() {
-            if !completed && engine.prompt_accepted() {
-                let receipt = engine.stop_with_usage("delegate stopped");
-                let metering = self.record_agent_usage(
-                    id,
-                    &launch.engine,
-                    Some(measured.report(&receipt.report)),
-                );
-                if !receipt.complete {
-                    self.record_agent_usage(id, &launch.engine, None)?;
-                }
-                metering?;
-            } else if completed && !measured.measured() {
-                self.record_agent_usage(id, &launch.engine, None)?;
-            }
-        }
         outcome
-    }
-
-    fn record_agent_usage(
-        &self,
-        id: &str,
-        engine: &str,
-        usage: Option<Vec<TokenUsage>>,
-    ) -> Result<(), Failure> {
-        let meter = self.meter.as_ref().expect("delegate has a live meter");
-        let mut spend = meter.spend.lock().unwrap_or_else(|p| p.into_inner());
-        let stop = self.harness.count_agents(
-            (self.task_id, meter.owner),
-            &mut spend,
-            self.turn,
-            self.tool_id,
-            &[(id.to_owned(), engine.to_owned(), usage)],
-        )?;
-        if let Some(stop) = stop {
-            meter
-                .stopped
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get_or_insert(stop);
-            return Err(Failure::Engine("budget des sous-agents épuisé".into()));
-        }
-        Ok(())
     }
 
     fn cell(
@@ -835,10 +697,6 @@ impl Run<'_> {
         kernel: &mut KernelSupervisor,
         code: &str,
     ) -> Result<Value, Failure> {
-        if let Some(deadline) = self.deadline {
-            let remaining = deadline.remaining().map_err(Failure::Engine)?;
-            kernel.config.startup_timeout = kernel.config.startup_timeout.min(remaining);
-        }
         let state_lost = kernel
             .ensure_started()
             .map_err(|e| Failure::Engine(e.to_string()))?
@@ -854,7 +712,6 @@ impl Run<'_> {
             search: self.search,
             skills,
             output: String::new(),
-            deadline: self.deadline,
             stopped: &|| self.stopped().is_some(),
         };
         let outcome = kernel
@@ -932,24 +789,17 @@ struct AgentHandler<'a> {
     search: Option<&'a WorktreeSearch>,
     skills: &'a Skills,
     output: String,
-    deadline: Option<&'a AgentDeadline>,
     /// The parent stopped or interrupted ([`Run::stopped`]): the cell is killed.
     stopped: &'a dyn Fn() -> bool,
 }
 
 impl ExecHandler for AgentHandler<'_> {
     fn wake_in(&self) -> Option<Duration> {
-        Some(match self.deadline {
-            Some(_) => Duration::from_millis(50),
-            None => crate::engine::STOP_POLL,
-        })
+        Some(crate::engine::STOP_POLL)
     }
 
     fn cancelled(&self) -> bool {
         (self.stopped)()
-            || self
-                .deadline
-                .is_some_and(|deadline| deadline.remaining().is_err())
     }
 
     fn on_output(&mut self, _stream: Stream, text: &str) {
@@ -1156,182 +1006,5 @@ mod tests {
         assert!(ok);
         assert!(text.starts_with("status: ok (4 ms)"));
         assert!(text.contains("=== codex · Revue (report) ==="));
-    }
-}
-
-/// Immutable inputs for a single read-only RLM child, split from the parent
-/// before the parent kernel and its per-cell secret watcher are borrowed.
-pub(super) struct QueryCell<'a> {
-    pub source: &'a dyn AgentSource,
-    pub kernel: KernelConfig,
-    pub scratch: &'a Path,
-    pub search: Option<&'a WorktreeSearch>,
-    pub control: super::TurnControl,
-    pub stop: &'a AtomicBool,
-    pub launches: QueryLaunches,
-    pub system: Option<&'a super::systems::BoundSystem>,
-}
-
-pub(super) struct QueryLaunches {
-    home: Launch,
-    declared: Vec<(String, Launch)>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct QueryRequest {
-    pub prompt: String,
-    pub context: Option<Value>,
-    pub agent: Option<String>,
-}
-
-impl QueryRequest {
-    pub fn parse(input: &Value) -> Result<Self, String> {
-        let query: Self = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
-        if query.prompt.trim().is_empty() || input.to_string().len() > 48 * 1024 {
-            return Err("RLM requires a prompt and accepts up to 48 KiB of input per query".into());
-        }
-        Ok(query)
-    }
-}
-
-pub(super) struct QueryResult {
-    pub value: Value,
-    pub sources: Vec<TaintSource>,
-    pub usages: Vec<AgentUsage>,
-    pub restored_place: bool,
-}
-
-impl QueryLaunches {
-    pub(super) fn new(task: &Task) -> Option<Self> {
-        let source = task.agents.as_deref()?;
-        if !matches!(
-            crate::permissions::Confinement::current(),
-            Some(crate::permissions::Confinement::Sandbox)
-        ) {
-            return None;
-        }
-        let home = |agent: Option<String>| AgentSpec {
-            engine: agent.is_none().then(|| source.home_engine().into()),
-            agent,
-            title: "RLM query".into(),
-            model: None,
-            prompt: String::new(),
-        };
-        Some(Self {
-            home: launch(task, &home(None)),
-            declared: task
-                .declared_agents
-                .agents
-                .iter()
-                .map(|agent| {
-                    (
-                        agent.name.clone(),
-                        launch(task, &home(Some(agent.name.clone()))),
-                    )
-                })
-                .collect(),
-        })
-    }
-}
-
-impl QueryCell<'_> {
-    fn resolve(&self, name: Option<&str>) -> Result<&Launch, String> {
-        if self.system.is_some_and(|system| !system.allows_agent(name)) {
-            return Err("RLM agent is outside the system allowlist".into());
-        }
-        let launch = match name {
-            None => &self.launches.home,
-            Some(name) => self
-                .launches
-                .declared
-                .iter()
-                .find(|(known, _)| known == name)
-                .map(|(_, launch)| launch)
-                .ok_or("unknown or unavailable declared RLM agent")?,
-        };
-        if !self.source.supports_rlm(&launch.engine) {
-            return Err("the selected engine has no deadline-aware RLM adapter".into());
-        }
-        Ok(launch)
-    }
-
-    pub(super) fn validate(&self, query: &QueryRequest) -> Result<(), String> {
-        self.resolve(query.agent.as_deref()).map(drop)
-    }
-
-    pub(super) fn run(
-        &self,
-        harness: &Harness,
-        (task, turn, id): (&str, u32, &str),
-        query: QueryRequest,
-        values: &SecretValues,
-    ) -> Result<QueryResult, HarnessError> {
-        let launch = self
-            .resolve(query.agent.as_deref())
-            .map_err(HarnessError::Stopped)?;
-        let deadline = AgentDeadline::with_timeout(Duration::from_secs(60), self.control.clone());
-        let prompt = match query.context {
-            Some(context) => format!(
-                "{}\n\nData for the analysis (JSON):\n{context}",
-                query.prompt
-            ),
-            None => query.prompt,
-        };
-        let spec = AgentSpec {
-            engine: None,
-            agent: query.agent,
-            title: "RLM query".into(),
-            prompt,
-            model: None,
-        };
-        let run = Run {
-            harness,
-            source: self.source,
-            task_id: task,
-            turn,
-            tool_id: id,
-            kernel: &self.kernel,
-            scratch: self.scratch,
-            search: self.search,
-            stop: self.stop,
-            shared_stop: None,
-            control: self.control.clone(),
-            values,
-            taint: Mutex::default(),
-            usage: Mutex::default(),
-            meter: None,
-            deadline: Some(&deadline),
-        };
-        let place_id = format!("{task}:{id}");
-        let (report, restored_place) =
-            harness.with_rlm_place(task, &launch.engine, &place_id, &deadline, || {
-                harness.record(
-                    task,
-                    Some(turn),
-                    "kernel.query_started",
-                    json!({"id": id, "engine": launch.engine}),
-                )?;
-                run.agent(1, &spec, launch)
-            });
-        let report = report.transpose()?.unwrap_or_else(|| Report {
-            ok: false,
-            text: deadline
-                .remaining()
-                .err()
-                .unwrap_or_else(|| "RLM engine place is unavailable".into()),
-        });
-        let text = values.sanitize(&report.text).text;
-        let max = 16 * 1024;
-        let end = (0..=max.min(text.len()))
-            .rev()
-            .find(|at| text.is_char_boundary(*at))
-            .unwrap_or_default();
-        Ok(QueryResult {
-            value: json!({"status": if report.ok { "ok" } else { "error" }, "text": &text[..end], "truncated": end < text.len()}),
-            sources: run.taint.into_inner().unwrap_or_else(|p| p.into_inner()),
-            usages: run.usage.into_inner().unwrap_or_else(|p| p.into_inner()),
-            restored_place,
-        })
     }
 }

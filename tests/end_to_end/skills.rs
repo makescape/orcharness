@@ -214,7 +214,7 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     let jobs = context
         .split("\n\n")
         .find(|paragraph| paragraph.starts_with("Run builds, test suites"));
-    // Background commands have no Windows backend yet (docs/agents/kernel-rlm.md): the
+    // Background commands have no Windows backend yet (docs/agents/kernel-jobs.md): the
     // task's own kernel is told of them everywhere else.
     assert_eq!(jobs.is_some(), cfg!(not(windows)), "{context}");
     let shown = context.replacen(

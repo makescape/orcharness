@@ -162,10 +162,6 @@ pub trait ExecHandler {
         Some(self.on_host_call(method, params))
     }
 
-    /// The namespace's JSON variables the kernel reported with the cell's final result
-    /// (helper `rlm_variables`): untrusted, as the cell can forge the frame.
-    fn on_variables(&mut self, _values: Value) {}
-
     /// A stopped execution may kill its kernel without waiting for Python to unwind.
     fn cancelled(&self) -> bool {
         false

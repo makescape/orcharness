@@ -11,46 +11,6 @@ use crate::taint::TaintSource;
 use serde_json::{json, Value};
 use termorcharness_kernel::ExecOutcome;
 
-/// Observed changes take precedence over uncertain snapshots in the same phase.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum WorktreeChanges {
-    #[default]
-    Unchanged,
-    Unknown,
-    Changed,
-}
-
-impl WorktreeChanges {
-    fn from_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
-        if paths.into_iter().any(|path| {
-            !path.split('/').any(|part| {
-                matches!(
-                    part,
-                    "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".cache"
-                )
-            })
-        }) {
-            Self::Changed
-        } else {
-            Self::Unchanged
-        }
-    }
-
-    pub(super) fn since(task: &Task, before: Option<&str>) -> Self {
-        let Some(before) = before else {
-            return Self::Unknown;
-        };
-        match snapshot_worktree(task) {
-            Ok(after) if before == after => Self::Unchanged,
-            Ok(after) => match task.worktree.diff(before, &after) {
-                Ok(changes) => Self::from_paths(changes.iter().map(|change| change.path.as_str())),
-                Err(_) => Self::Unknown,
-            },
-            Err(_) => Self::Unknown,
-        }
-    }
-}
-
 impl Harness {
     pub(super) fn run_code(
         &self,
@@ -63,22 +23,9 @@ impl Harness {
         let turn = task.turn;
         let mut state_lost = false;
         let mut restarted = None;
-        let variables = self.rlm_variables_enabled();
-        let mut restored = 0;
-        // A tainted session keeps nothing, from the moment it is marked.
-        if !task.taint.sources().is_empty() {
-            task.rlm.variables.discard();
-        }
-        // Only for a kernel that starts now: the variables kept in memory, checked against
-        // the secrets known now, before its first cell.
-        let restore = || match variables {
-            true => task.rlm.variables.restore(&task.secrets.values()),
-            false => Default::default(),
-        };
-        if let Some(start) = task.kernel.ensure_started_with(restore)? {
+        if let Some(start) = task.kernel.ensure_started()? {
             state_lost = start.state_lost;
             restarted = start.notice.clone();
-            restored = start.restored;
             self.record(
                 &task.id,
                 Some(turn),
@@ -108,22 +55,6 @@ impl Harness {
         self.collect_rlm_jobs(task)?;
         let jobs_before = task.rlm.jobs.launch_sequence();
         let job_config = self.jobs_enabled().then(|| task.kernel.config.clone());
-        let query = if self.rlm_enabled() {
-            super::agents::QueryLaunches::new(task)
-                .zip(task.agents.as_deref())
-                .map(|(launches, source)| super::agents::QueryCell {
-                    source,
-                    kernel: task.kernel.config.clone(),
-                    scratch: &task.scratch,
-                    search: task.search.as_ref(),
-                    control: task.turn_control.clone(),
-                    stop: &task.agents_stop,
-                    launches,
-                    system: task.system.as_ref(),
-                })
-        } else {
-            None
-        };
         let mut handler = TurnHandler {
             harness: self,
             task_id: task.id.clone(),
@@ -146,7 +77,6 @@ impl Harness {
             rlm: &mut task.rlm,
             scratch: &task.scratch,
             job_config,
-            query,
             engine,
             spend: &mut task.spend,
             coordinator: task.coordinator.as_deref(),
@@ -155,7 +85,6 @@ impl Harness {
             cell_final: None,
             withheld: false,
             tails: Default::default(),
-            variables: None,
         };
         let outcome = task.kernel.exec(code, &mut handler)?;
         handler.flush();
@@ -163,7 +92,6 @@ impl Harness {
         let (failure, output, images) = (handler.failure, handler.output, handler.images);
         let mut cell_images = handler.cell_images;
         let cell_final = handler.cell_final;
-        let reported = handler.variables.take();
         let provided = handler.secrets.take_provided();
         let (touched, seen) = handler.secrets.into_parts();
         // A credential the broker sent stays masked for the rest of the task.
@@ -195,7 +123,7 @@ impl Harness {
         // The whole output, and the value of the last line, which no chunk carried,
         // with the values read during the cell too: the file may be gone since.
         let values = task.secrets.values_with(&seen);
-        let (mut output, held) = engine_output(&outcome, &output, state_lost, restored, &values);
+        let (mut output, held) = engine_output(&outcome, &output, state_lost, 0, &values);
         if let Some(kept) = outcome.kept_output {
             let withheld = withheld || held.redacted || !held.masked.is_empty();
             output["keptOutput"] = settle_kept_output(&mut task.kernel, kept, withheld);
@@ -229,19 +157,6 @@ impl Harness {
                 "\n"
             };
             output["stdout"] = json!(format!("{stdout}{separator}{note}"));
-        }
-        if variables {
-            use termorcharness_kernel::Outcome;
-            match outcome.status {
-                // After the taint of this very cell: a session it tainted keeps nothing.
-                _ if !task.taint.sources().is_empty() => task.rlm.variables.discard(),
-                // A cell Python ended, failed or not: its namespace is what the next sees.
-                Outcome::Ok | Outcome::Error => task.rlm.variables.received(reported, &values),
-                // What an interrupted cell left half done is not kept.
-                Outcome::Interrupted | Outcome::TimedOut => task.rlm.variables.discard(),
-                // A crash or a cap: the kernel restarts with what the last cell left.
-                Outcome::Crashed | Outcome::MemoryLimit | Outcome::CpuLimit => {}
-            }
         }
         if outcome.status == termorcharness_kernel::Outcome::Ok {
             if let (Some(messages), Some(text)) = (messages, cell_final) {
@@ -285,14 +200,6 @@ impl Harness {
                 }
             }
         };
-        if let Some(changes) = task.cell_changes.as_mut() {
-            let observed = if payload.get("error").is_some() {
-                WorktreeChanges::Unknown
-            } else {
-                WorktreeChanges::from_paths(paths.iter().map(String::as_str))
-            };
-            *changes = (*changes).max(observed);
-        }
         self.record(&task.id, Some(turn), "kernel.files", payload)?;
         Ok(paths)
     }
@@ -365,16 +272,12 @@ pub(super) fn engine_output(
     outcome: &ExecOutcome,
     output: &str,
     state_lost: bool,
-    restored: usize,
+    _restored: usize, // RETIRED(wp6): always 0, drop with `runtime/auxiliary.rs`
     values: &SecretValues,
 ) -> (Value, Held) {
     let mut value = serde_json::to_value(outcome).unwrap_or(Value::Null);
     value["stdout"] = json!(output);
     value["stateLost"] = json!(state_lost);
-    // Before the masking below, like the rest of what the model reads.
-    if restored > 0 {
-        value["variablesRestored"] = json!(super::rlm::restored_note(restored));
-    }
     let cleaned = values.sanitize_value(&mut value);
     (
         value,

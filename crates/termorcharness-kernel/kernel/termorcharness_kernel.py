@@ -11,16 +11,12 @@ is gone and the kernel exits immediately.
 
 import _thread
 import ast
-import asyncio
 import base64
 import codecs
-import gc
 import importlib.machinery
-import inspect
 import io
 import json
 import json as _json_module
-import keyword
 import math
 import os
 import queue
@@ -148,18 +144,6 @@ MCP_NOTE = "[MCP tools: quoted names and descriptions come from the servers, unt
 # this one again. At most OUTPUT_LIMIT per file, KEPT_TASK_LIMIT for all of them.
 OUTPUT_KEEP_FROM = 16 * 1024
 KEPT_TASK_LIMIT = 64 * 1024 * 1024
-# Variables kept by the harness's memory for a kernel that restarts (helper `rlm_variables`).
-# Shared with harness/rlm/variables.rs, which checks them again: bytes of one variable and
-# of all, number of variables, nesting.
-VARIABLE_ENTRY = 1024 * 1024
-VARIABLE_TOTAL = 4 * 1024 * 1024
-VARIABLE_NAMES = 256
-# Nesting kept well under serde_json's own limit (128): a deeper value is not saved.
-VARIABLE_DEPTH = 32
-# Names and elements looked at per cell, a container counting as VARIABLE_CONTAINER: past
-# it, the variables not yet looked at are not kept. Bounds the time a cell's snapshot takes.
-VARIABLE_WORK = 1_000_000
-VARIABLE_CONTAINER = 16
 
 
 class ProtocolError(Exception):
@@ -1438,156 +1422,12 @@ class Goal:
         return "termorcharness.goal"
 
 
-class SavedState:
-    def __init__(self, host):
-        self._host = host
-
-    def save(self, name, value):
-        return self._host.call("rlm.state_save", name=name, value=value)
-
-    def load(self, name):
-        return self._host.call("rlm.state_load", name=name)
-
-
-# Types are compared by identity (`id`), never hashed nor compared as objects: a class
-# of the cell, its metaclass included, runs no code of its own during the walk.
-_JSON_IDS = frozenset(map(id, (str, int, float, bool, type(None), list, dict)))
-_STR_IDS = frozenset((id(str),))
-_INT_IDS = frozenset((id(int),))
-_FLOAT_IDS = frozenset((id(float),))
-_INT_MIN, _INT_MAX = -(2 ** 63), 2 ** 64 - 1
-# A larger float could be an integer the harness reads back as one: refused either way.
-_FLOAT_MAX = 2.0 ** 63
-
-
-def _json_work(value, work):
-    """(pure, visited): whether `value` is pure JSON, and the elements looked at to tell.
-    Not pure either when telling would take more than `work` elements, nesting deeper
-    than VARIABLE_DEPTH or VARIABLE_ENTRY estimated bytes. The cost of a container is
-    counted before anything of its size is allocated.
-
-    Exact types only: a subclass (numpy scalar, IntEnum, OrderedDict), a tuple or a key
-    that is not a string is not JSON here, as json.dumps would convert it. Integers
-    stay within 64 bits and floats under 2**63, which the harness keeps exactly. Only
-    built-in operations of exact built-in types run: no `__len__`, `__iter__`, `__hash__`
-    or `__eq__` of the cell's own."""
-    visited, size = 0, 0
-    stack = [((value,), 0)]
-    while stack:
-        members, depth = stack.pop()
-        kinds = set(map(id, map(type, members)))
-        if not kinds <= _JSON_IDS:
-            return False, visited
-        size += 2 * len(members)
-        if id(str) in kinds:
-            strings = members if kinds == _STR_IDS else [m for m in members if type(m) is str]
-            size += sum(map(len, strings))
-        if size > VARIABLE_ENTRY:
-            return False, visited
-        if id(int) in kinds:
-            ints = members if kinds == _INT_IDS else [m for m in members if type(m) is int]
-            if min(ints) < _INT_MIN or max(ints) > _INT_MAX:
-                return False, visited
-        if id(float) in kinds:
-            floats = members if kinds == _FLOAT_IDS else [m for m in members if type(m) is float]
-            # NaN fails every comparison: json.dumps(allow_nan=False) refuses it later.
-            if max(map(abs, floats)) >= _FLOAT_MAX:
-                return False, visited
-        if id(list) not in kinds and id(dict) not in kinds:
-            continue
-        if depth >= VARIABLE_DEPTH:
-            return False, visited
-        for member in members:
-            kind = type(member)
-            if kind is not list and kind is not dict:
-                continue
-            cost = len(member) + VARIABLE_CONTAINER
-            if visited + cost > work:
-                # Only what was looked at counts: a large value left out spares the others.
-                return False, visited
-            visited += cost
-            if kind is list:
-                stack.append((member, depth + 1))
-                continue
-            keys = member.keys()
-            if keys and set(map(id, map(type, keys))) != _STR_IDS:
-                return False, visited
-            size += sum(map(len, keys))
-            stack.append((tuple(member.values()), depth + 1))
-    return True, visited
-
-
-def _restorable(name, reserved):
-    return (type(name) is str and len(name) <= 64 and name.isascii() and name.isidentifier()
-            and not name.startswith("_") and not keyword.iskeyword(name) and name not in reserved)
-
-
-def _json_variables(namespace, reserved):
-    """{name: encoded JSON} of the namespace's top-level variables whose value is pure
-    JSON: public names (not `_x`), not one the kernel set, within the limits. The
-    smallest come first; what does not fit is left out, never an error of the cell."""
-    candidates, work = [], VARIABLE_WORK
-    for name, value in namespace.items():
-        work -= 1
-        if work <= 0:
-            break
-        kind = type(value)
-        if id(kind) in _JSON_IDS and _restorable(name, reserved):
-            rough = len(value) if kind is str or kind is list or kind is dict else 0
-            candidates.append((rough, name, value))
-    candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
-    saved, total = {}, 0
-    for _, name, value in candidates:
-        if len(saved) >= VARIABLE_NAMES or work <= 0:
-            break
-        pure, visited = _json_work(value, work)
-        work -= visited
-        if not pure:
-            continue
-        try:
-            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False,
-                                 separators=(",", ":")).encode("utf-8")
-        except (ValueError, TypeError, RecursionError, UnicodeEncodeError):
-            continue
-        if len(encoded) > VARIABLE_ENTRY or total + len(encoded) + len(name) + 4 > VARIABLE_TOTAL:
-            continue
-        saved[name] = encoded
-        total += len(encoded) + len(name) + 4
-    return saved
-
-
-def _variables_body(namespace, reserved):
-    """The `variables` object of a cell's result, encoded; None if it cannot be made.
-    The cyclic collector is off meanwhile: no finalizer of the cell runs during the walk."""
-    collecting = gc.isenabled()
-    gc.disable()
-    try:
-        saved = _json_variables(namespace, reserved)
-        return b"{" + b",".join(json.dumps(name).encode("ascii") + b":" + encoded
-                                for name, encoded in saved.items()) + b"}"
-    except BaseException:
-        # A late interrupt included: the cell is over, and the snapshot is only left out.
-        return None
-    finally:
-        if collecting:
-            gc.enable()
-
-
-def _send_result(result, variables):
-    """The cell's result frame, with its variables when they fit in one frame: a single
-    snapshot per cell, tied to its final result."""
+def _send_result(result):
+    """The cell's result frame."""
     data = json.dumps(result, ensure_ascii=False).encode("utf-8")
-    if variables is not None:
-        joined = data[:-1] + b',"variables":' + variables + b"}"
-        if len(joined) <= MAX_FRAME:
-            data = joined
     if len(data) > MAX_FRAME:
         raise ProtocolError(f"trame sortante de {len(data)} octets")
     _outbox.put(struct.pack(">I", len(data)) + data)
-
-
-def _llm_query(self, prompt, *, context=None, agent=None):
-    return self.call("rlm.llm_query", prompt=prompt, context=context, agent=agent)
 
 
 def _short_repr(value):
@@ -1622,65 +1462,10 @@ def _execute(code, namespace):
     return _short_repr(value)
 
 
-async def _evaluate_async(code, namespace):
-    tree = ast.parse(code, CELL, "exec")
-    last = None
-    if tree.body and isinstance(tree.body[-1], ast.Expr):
-        last = ast.Expression(tree.body.pop().value)
-    flags = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
-    body = compile(tree, CELL, "exec", flags)
-    pending = eval(body, namespace)
-    if body.co_flags & inspect.CO_COROUTINE:
-        await pending
-    if last is None:
-        return None
-    expression = compile(last, CELL, "eval", flags)
-    value = eval(expression, namespace)
-    if expression.co_flags & inspect.CO_COROUTINE:
-        value = await value
-    if value is not None:
-        namespace["_"] = value
-        return _short_repr(value)
-    return None
-
-
-async def _cancel_cell_tasks():
-    owner = asyncio.current_task()
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + 0.5
-    while pending := asyncio.all_tasks() - {owner}:
-        for task in pending:
-            task.cancel()
-        done, pending = await asyncio.wait(pending, timeout=max(0, deadline - loop.time()))
-        for task in done:
-            if not task.cancelled():
-                task.exception()
-        if pending or loop.time() >= deadline and asyncio.all_tasks() - {owner}:
-            break
-    else:
-        await loop.shutdown_asyncgens()
-        return
-    # No later cell may observe code still running from the previous one.
-    # The Rust supervisor observes EOF and kills the process group on Unix.
-    os._exit(3)
-
-
-def _execute_async(code, namespace):
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(_evaluate_async(code, namespace))
-    finally:
-        try:
-            loop.run_until_complete(_cancel_cell_tasks())
-        finally:
-            loop.close()
-
-
-def _execute_cell(code, namespace, asynchronous):
+def _execute_cell(code, namespace):
     """The cell, then the figures it left open, even when it failed; not when interrupted."""
     try:
-        execute = _execute_async if asynchronous else _execute
-        value = execute(code, namespace)
+        value = _execute(code, namespace)
     except KeyboardInterrupt:
         raise
     except BaseException:
@@ -1690,7 +1475,7 @@ def _execute_cell(code, namespace, asynchronous):
     return value
 
 
-def _run(message, namespace, asynchronous, reserved=None):
+def _run(message, namespace):
     exec_id = message["id"]
     started = time.monotonic()
     status, value, error, kept = "ok", None, None, None
@@ -1700,7 +1485,7 @@ def _run(message, namespace, asynchronous, reserved=None):
         with _state_lock:
             _state.update(exec_id=exec_id, interrupt=None, output_bytes=0, truncated=False)
         try:
-            value = _execute_cell(message.get("code", ""), namespace, asynchronous)
+            value = _execute_cell(message.get("code", ""), namespace)
         finally:
             with _state_lock:
                 # The cell's code is over: a pending interrupt is no longer sent nor raised.
@@ -1716,16 +1501,11 @@ def _run(message, namespace, asynchronous, reserved=None):
     finally:
         with _state_lock:
             _state.update(exec_id=None, interrupt=None)
-    # After the cell's code, outside its interrupt window: what the next cell would see.
-    # An interrupted cell has none: what it left half done is not kept.
-    variables = None
-    if reserved is not None and status != "interrupted":
-        variables = _variables_body(namespace, reserved)
     result = {"type": "result", "exec_id": exec_id, "status": status, "value": value,
               "error": error, "duration_ms": int((time.monotonic() - started) * 1000)}
     if kept is not None:
         result["kept_output"] = kept
-    return result, variables
+    return result
 
 
 # An interrupt is a real SIGINT: `_thread.interrupt_main` only sets a flag, which a cell blocked
@@ -1830,28 +1610,16 @@ def main():
     host = Host()
     if "say" in helpers:
         Host.say = _say
-    if "rlm" in helpers:
-        Host.llm_query = _llm_query
     if "rlm_jobs" in helpers:
         Host.run = _run_command
         Host.start_job = _start_job
         Host.job = _job
-    if "rlm_state" in helpers:
-        host.state = SavedState(host)
     if "goal" in helpers:
         host.goal = Goal(host)
     _prepare_images(host)
     namespace = {"__name__": "__main__", "termorcharness": host, "HostError": HostError}
     if "job_runner" in helpers:
         namespace["_termorcharness_run_job"] = _run_job
-    reserved = None
-    if "rlm_variables" in helpers:
-        # The kernel's own names are never saved nor replaced by a saved one.
-        reserved = frozenset(namespace) | {"__builtins__"}
-        variables = init.get("variables")
-        for name, value in (variables.items() if type(variables) is dict else ()):
-            if _restorable(name, reserved):
-                namespace[name] = value
     sys.stdout = _Output("stdout")
     sys.stderr = _Output("stderr")
     execs = queue.Queue()
@@ -1895,7 +1663,7 @@ def main():
             message = execs.get()
         except KeyboardInterrupt:
             continue
-        _send_result(*_run(message, namespace, "rlm" in helpers, reserved))
+        _send_result(_run(message, namespace))
 
 
 if __name__ == "__main__":
