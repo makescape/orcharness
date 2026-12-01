@@ -65,6 +65,7 @@ fn user_files(
     engine: RulesFor,
 ) -> Result<Vec<UserRules>, RulesError> {
     let mut found = Vec::new();
+    let mut unread = Vec::new();
     for native in natives {
         for candidate in &native.candidates {
             match read_user(Some(candidate)) {
@@ -74,7 +75,10 @@ fn user_files(
                 }
                 Ok(None) => {}
                 Err(error) if native.audience.reaches(engine) => return Err(error),
-                Err(_) => break,
+                Err(error) => {
+                    unread.push(UserRules::unread(&error, native.audience));
+                    break;
+                }
             }
         }
     }
@@ -83,13 +87,17 @@ fn user_files(
     let own = match read_user(own) {
         Ok(file) => file,
         Err(error) if shared.reaches(engine) => return Err(error),
-        Err(_) => None,
+        Err(error) => {
+            unread.push(UserRules::unread(&error, shared));
+            None
+        }
     };
     let mut files: Vec<UserRules> = own
         .map(|file| file.for_engines(shared))
         .into_iter()
         .collect();
     files.extend(found);
+    files.extend(unread);
     Ok(files)
 }
 
@@ -195,18 +203,30 @@ mod tests {
             candidates: vec![claude.clone()],
         }];
         assert!(user_files(None, &natives, RulesFor::Claude).is_err());
-        assert!(user_files(None, &natives, RulesFor::Codex)
-            .unwrap()
-            .is_empty());
-        assert!(user_files(None, &natives, RulesFor::Other)
-            .unwrap()
-            .is_empty());
+        // Read for Codex: the task starts, and a Claude sub-agent gets the error, never
+        // another file in place of the one Claude reads.
+        let codex = user_files(None, &natives, RulesFor::Codex).unwrap();
+        let rules = Rules::read(dir.path(), "", &codex);
+        assert!(rules.block(RulesFor::Claude).is_none());
+        assert!(rules.check(RulesFor::Codex).is_ok());
+        assert!(rules
+            .check(RulesFor::Claude)
+            .unwrap_err()
+            .contains("illisibles"));
+        assert!(user_files(None, &natives, RulesFor::Other).is_ok());
         // termorcharness's file broken: no stop for an engine with its own file.
         std::fs::remove_dir(&claude).unwrap();
         std::fs::write(&claude, "Claude rule.").unwrap();
         std::fs::create_dir_all(&own).unwrap();
         let read = user_files(Some(&own), &natives, RulesFor::Claude).unwrap();
-        assert_eq!(read.len(), 1);
+        let rules = Rules::read(dir.path(), "", &read);
+        assert!(rules
+            .block(RulesFor::Claude)
+            .unwrap()
+            .contains("Claude rule."));
+        assert!(rules.check(RulesFor::Claude).is_ok());
+        // A Codex sub-agent of that session would have read termorcharness's file: its error.
+        assert!(rules.check(RulesFor::Codex).is_err());
         assert!(user_files(Some(&own), &natives, RulesFor::Codex).is_err());
     }
 

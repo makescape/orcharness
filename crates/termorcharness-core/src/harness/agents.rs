@@ -196,6 +196,21 @@ impl Harness {
     ) -> Result<(Value, Vec<TaintSource>, Option<HarnessError>), HarnessError> {
         let source = task.agents.as_deref().expect("checked by the turn");
         let specs = parse(input, &task.declared_agents, source).and_then(|specs| {
+            // A sub-agent whose own user rules file does not read gets its error.
+            for spec in &specs {
+                let engine = spec
+                    .agent
+                    .as_deref()
+                    .and_then(|name| task.declared_agents.find(name))
+                    .map(|agent| agent.runs_on.engine.clone())
+                    .or_else(|| spec.engine.clone())
+                    .unwrap_or_default();
+                if !engine.is_empty() {
+                    task.rules
+                        .check(super::RulesFor::of(&engine))
+                        .map_err(|error| format!("delegate: {error}"))?;
+                }
+            }
             if let Some(system) = &task.system {
                 for spec in &specs {
                     if !system.allows_agent(spec.agent.as_deref()) {

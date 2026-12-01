@@ -510,3 +510,57 @@ fn a_cross_engine_sub_agent_reads_its_own_engine_s_skills_only() {
     );
     harness.close_task(task).unwrap();
 }
+
+/// A Claude session whose Codex rules file does not read starts, and a Codex
+/// sub-agent is refused with that error rather than given another file in its place.
+#[test]
+fn a_sub_agent_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let codex = dir.path().join("codex/AGENTS.md");
+    std::fs::create_dir_all(&codex).unwrap();
+    let own = dir.path().join("own/AGENTS.md");
+    write(dir.path(), "own/AGENTS.md", "Own rule.");
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.user_rules = Some(own);
+    config.native_user_rules = vec![termorcharness::harness::NativeUserRules {
+        audience: termorcharness::harness::Audience::Codex,
+        candidates: vec![codex],
+    }];
+    let harness = Harness::open(
+        config,
+        Scripted::new(Vec::new()),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let identity = termorcharness::harness::Identity {
+        engine: Some("claude".into()),
+        ..Default::default()
+    };
+    let mut task = harness
+        .create_task_as(&repo, "rules-sub", "HEAD", PermissionMode::Auto, identity)
+        .unwrap();
+    task.set_agents(Arc::new(Cells("print(1)".into())));
+    let delegate = json!({ "agents": [{ "engine": "codex", "title": "A", "prompt": "Lis" }] });
+    let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
+        id: "d1".into(),
+        name: "delegate".into(),
+        input: delegate,
+    }]);
+    harness.run_turn(&mut task, "Un", &mut engine).unwrap();
+    let events = harness.journal().task_events("rules-sub").unwrap();
+    let refused = events
+        .iter()
+        .find(|e| e.kind == "tool.result" && e.payload["toolId"] == "d1")
+        .unwrap();
+    assert_eq!(refused.payload["status"], "error");
+    assert!(
+        refused.payload["output"]
+            .as_str()
+            .unwrap()
+            .contains("illisibles"),
+        "{refused:?}"
+    );
+    assert!(!events.iter().any(|e| e.kind == "agent.started"));
+    harness.close_task(task).unwrap();
+}

@@ -154,6 +154,8 @@ pub struct Rules {
     pub bytes: usize,
     /// Whether a block was cut.
     pub truncated: bool,
+    /// The user's files that do not read, and the engines they are for.
+    unread: Vec<(Audience, String)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -169,6 +171,9 @@ pub struct UserRules {
     path: String,
     data: Vec<u8>,
     audience: Audience,
+    /// Why it does not read, for engines other than the one it was read for: theirs
+    /// say it rather than take another file in its place ([`Rules::check`]).
+    unread: Option<String>,
 }
 
 impl UserRules {
@@ -180,6 +185,16 @@ impl UserRules {
 
     pub(super) fn audience(&self) -> Audience {
         self.audience
+    }
+
+    /// A file of `audience` that does not read, kept as `error`.
+    pub(super) fn unread(error: &RulesError, audience: Audience) -> Self {
+        Self {
+            path: error.path.clone(),
+            data: Vec::new(),
+            audience,
+            unread: Some(error.to_string()),
+        }
     }
 }
 
@@ -205,6 +220,7 @@ pub fn read_user(path: Option<&Path>) -> Result<Option<UserRules>, RulesError> {
         path: path.display().to_string(),
         data,
         audience: Audience::All,
+        unread: None,
     }))
 }
 
@@ -219,8 +235,13 @@ impl Rules {
     /// user's files (read before, [`read_user`]). A file of the folder that cannot be
     /// read is left out and listed in `skipped`.
     pub fn read(root: &Path, dir: &str, users: &[UserRules]) -> Self {
+        let unread: Vec<(Audience, String)> = users
+            .iter()
+            .filter_map(|user| Some((user.audience, user.unread.clone()?)))
+            .collect();
         let mut reads: Vec<Read> = users
             .iter()
+            .filter(|user| user.unread.is_none())
             .map(|user| {
                 let mut read = read_of(user.path.clone(), Origin::User, &user.data);
                 read.file.audience = user.audience;
@@ -262,7 +283,23 @@ impl Rules {
                 include(at, path, &data, 0, &mut seen, &mut reads, &mut skipped);
             }
         }
-        Self::assemble(dir, reads, skipped)
+        Self {
+            unread,
+            ..Self::assemble(dir, reads, skipped)
+        }
+    }
+
+    /// Whether `engine` may have its rules: not when a user's file it reads does not
+    /// read, whose error it then gets (a sub-agent on another engine than the turn's).
+    pub fn check(&self, engine: RulesFor) -> Result<(), String> {
+        match self
+            .unread
+            .iter()
+            .find(|(audience, _)| audience.reaches(engine))
+        {
+            Some((_, error)) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 
     fn assemble(dir: &str, reads: Vec<Read>, skipped: Vec<Skipped>) -> Self {
@@ -291,6 +328,7 @@ impl Rules {
             skipped,
             bytes,
             truncated,
+            unread: Vec::new(),
         }
     }
 
