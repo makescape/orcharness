@@ -2957,6 +2957,30 @@ fn a_stop_during_set_permission_mode_makes_the_next_turn_send_its_mode_again() {
     assert_eq!(prompts(&fake), ["Écris"]);
 }
 
+/// Stops `control` once the fake read the turn's prompt (its `prompt_at` line), so the Stop
+/// reaches a running request, never Claude Code's start; returns when it did. A fake that
+/// never reads it fails the test at 20 s.
+fn stop_once_prompted(
+    fake: &Fake,
+    control: termorcharness_core::harness::TurnControl,
+) -> std::thread::JoinHandle<std::time::Instant> {
+    let log = fake.dir.path().join("fake.log");
+    std::thread::spawn(move || {
+        let waited = std::time::Instant::now();
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("prompt_at")
+        {
+            assert!(waited.elapsed() < Duration::from_secs(20), "no prompt read");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The model's first frame, so the request runs.
+        std::thread::sleep(Duration::from_millis(200));
+        control.stop("arrêté par l’utilisateur");
+        std::time::Instant::now()
+    })
+}
+
 /// An interrupt answered with an error (the bridge when `session.interrupt()` throws) does
 /// not end the drain: the stopped turn's result, which comes shortly after, is still read
 /// before the deadline, and Claude Code keeps its session.
@@ -2981,11 +3005,7 @@ fn a_failed_interrupt_still_drains_the_stopped_turn_until_its_result() {
         .unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let control = task.turn_control();
-    let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        control.stop("arrêté par l’utilisateur");
-    });
+    let stopper = stop_once_prompted(&fake, task.turn_control());
     let error = harness
         .run_turn(&mut task, "Réfléchis", &mut engine)
         .unwrap_err();
@@ -3055,12 +3075,7 @@ fn the_wait_after_a_stop_is_bounded_by_the_request_timeout_when_claude_never_ans
     let mut task = harness.create_task(&repo, "claude-mute", "HEAD").unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let control = task.turn_control();
-    let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        control.stop("arrêté par l’utilisateur");
-        std::time::Instant::now()
-    });
+    let stopper = stop_once_prompted(&fake, task.turn_control());
     let error = harness
         .run_turn(&mut task, "Réfléchis", &mut engine)
         .unwrap_err();
@@ -3069,6 +3084,7 @@ fn the_wait_after_a_stop_is_bounded_by_the_request_timeout_when_claude_never_ans
         matches!(error, termorcharness_core::HarnessError::Stopped(_)),
         "{error}"
     );
+    assert_eq!(fake.entry("interrupt"), "ignored");
     // `STOP_POLL`, then the 2 s deadline for everything, then the checkpoint.
     assert!(after < Duration::from_millis(4000), "{after:?}");
     let exit = engine.exited().expect("Claude Code stopped");
