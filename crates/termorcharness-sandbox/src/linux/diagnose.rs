@@ -64,11 +64,55 @@ pub(crate) struct Machine {
     pub container: Option<&'static str>,
     /// This executable (`/proc/self/exe`), the launcher an AppArmor profile would name.
     pub exe: Option<String>,
+    /// `/sys/kernel/security/apparmor` is there: a profile can be loaded from this machine
+    /// (not from a container, nor without securityfs).
+    pub apparmor_fs: bool,
+    /// The AppArmor script found near this executable, for a command that works as shown.
+    pub apparmor_script: Option<Script>,
     /// The reading did not end within [`READ_TIMEOUT`]: nothing above was read.
     pub timed_out: bool,
 }
 
 const CONTAINER_MARKERS: [&str; 2] = ["/.dockerenv", "/run/.containerenv"];
+
+/// `scripts/linux-apparmor-profile.sh`, where this executable can find it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Script {
+    /// A checkout built this executable: the script of `root`, for its `--dev` profile.
+    Checkout { script: String, root: String },
+    /// Shipped beside the executable or at the root of its package.
+    Beside(String),
+}
+
+const SCRIPT: &str = "linux-apparmor-profile.sh";
+
+impl Script {
+    /// From `exe` up: its folder and its package (`<package>/bin/<exe>`) for a shipped
+    /// script, then the checkout whose `target/<profile>` (or `target/<profile>/deps`) holds it.
+    fn find(exe: &Path) -> Option<Self> {
+        let text = |path: &Path| path.display().to_string();
+        let above = || exe.ancestors().skip(1);
+        if let Some(script) = above()
+            .take(2)
+            .map(|dir| dir.join(SCRIPT))
+            .find(|path| path.is_file())
+        {
+            return Some(Self::Beside(text(&script)));
+        }
+        above().take(4).find_map(|root| {
+            let script = root.join("scripts").join(SCRIPT);
+            (script.is_file() && root.join("Cargo.toml").is_file()).then(|| Self::Checkout {
+                script: text(&script),
+                root: text(root),
+            })
+        })
+    }
+}
+
+/// `text` as one word for a POSIX shell, whatever it holds (an apostrophe included).
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
 
 impl Machine {
     /// [`Self::read_now`] within [`READ_TIMEOUT`], on a thread left behind if it
@@ -99,6 +143,7 @@ impl Machine {
 
     fn read_now() -> Self {
         let read = read_small;
+        let exe = std::env::current_exe().ok();
         Self {
             release: read("/proc/sys/kernel/osrelease"),
             lsm: read("/sys/kernel/security/lsm"),
@@ -109,9 +154,9 @@ impl Machine {
             container: CONTAINER_MARKERS
                 .into_iter()
                 .find(|marker| Path::new(marker).exists()),
-            exe: std::env::current_exe()
-                .ok()
-                .map(|path| path.display().to_string()),
+            exe: exe.as_ref().map(|path| path.display().to_string()),
+            apparmor_fs: Path::new("/sys/kernel/security/apparmor").is_dir(),
+            apparmor_script: exe.as_deref().and_then(Script::find),
             timed_out: false,
         }
     }
@@ -433,12 +478,7 @@ pub(crate) fn userns_refusal(
     if Machine::sysctl(&machine.apparmor_restrict) == Some("1") {
         remedies.push(remedy(
             Breadth::Program,
-            format!(
-                "kernel.apparmor_restrict_unprivileged_userns = 1 : un profil AppArmor qui accorde \
-                 `userns,` au lanceur {launcher}, écrit dans /etc/apparmor.d et chargé par le \
-                 script scripts/linux-apparmor-profile.sh de termorcharness (sudo) : \
-                 `scripts/linux-apparmor-profile.sh --name termorcharness --path '{launcher}'`"
-            ),
+            apparmor_profile(machine, launcher),
         ));
         // Turns the restriction off for every program of the machine: last of all.
         remedies.push(remedy(
@@ -452,6 +492,39 @@ pub(crate) fn userns_refusal(
         seccomp_remedies(machine, NAMESPACE_CALLS, &mut remedies);
     }
     render(format!("{} : {error}", step.what()), machine, remedies)
+}
+
+/// The AppArmor remedy for `launcher`: a command only where it can work as shown.
+fn apparmor_profile(machine: &Machine, launcher: &str) -> String {
+    const OPENING: &str = "kernel.apparmor_restrict_unprivileged_userns = 1 : ";
+    if machine.container.is_some() || !machine.apparmor_fs {
+        return format!(
+            "{OPENING}AppArmor n'est pas visible ici (conteneur ou securityfs absent) : aucun \
+             profil ne peut être chargé depuis cette machine. Il se charge sur l'hôte, qui lance \
+             le conteneur sous ce profil (docs/agents/linux.md de termorcharness, conteneurs)"
+        );
+    }
+    match &machine.apparmor_script {
+        Some(Script::Checkout { script, root }) => format!(
+            "{OPENING}sur une machine de développement seulement, un profil AppArmor qui accorde \
+             `userns,` aux binaires compilés de ce dépôt (des dossiers que ton compte peut \
+             modifier : la restriction est affaiblie pour eux), chargé avec sudo : `{} --dev {}`",
+            quoted(script),
+            quoted(root)
+        ),
+        Some(Script::Beside(script)) => format!(
+            "{OPENING}un profil AppArmor qui accorde `userns,` au lanceur {launcher} seul, s'il \
+             appartient à root dans des dossiers de root, chargé avec sudo : `{} --path {}`",
+            quoted(script),
+            quoted(launcher)
+        ),
+        None => format!(
+            "{OPENING}un profil AppArmor qui accorde `userns,` au lanceur {launcher} seul, \
+             installé dans un dossier de root : celui que charge l'installateur de l'application \
+             (termorcli : scripts/install.sh), sinon scripts/linux-apparmor-profile.sh du dépôt \
+             termorcharness (--path)"
+        ),
+    }
 }
 
 /// The refusal of the bind by descriptor (`ns::bind`), tried once by the probe on a
@@ -844,21 +917,16 @@ mod tests {
         assert_remedies(
             &text,
             &[
-                "kernel.apparmor_restrict_unprivileged_userns = 1 : un profil AppArmor",
+                "kernel.apparmor_restrict_unprivileged_userns = 1 : AppArmor n'est pas visible ici (conteneur ou securityfs absent) : aucun profil ne peut être chargé depuis cette machine. Il se charge sur l'hôte",
                 "un filtre seccomp est actif (Seccomp: 2) : s'il refuse unshare (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID) et mount",
                 "un filtre seccomp est actif dans ce conteneur : en dernier recours seulement",
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours, ce sysctl à 0",
             ],
         );
-        assert!(
-            text.contains(&format!(
-                "`scripts/linux-apparmor-profile.sh --name termorcharness --path '{LAUNCHER}'`"
-            )),
-            "{text}"
-        );
         // Ubuntu 24.04 outside a container, failing at uid_map: AppArmor only.
         let mut noble = both.clone();
         noble.container = None;
+        noble.apparmor_fs = true;
         noble.status = machine("", 0).status;
         let noble = userns(Step::UidMap, libc::EPERM, &noble);
         assert_remedies(
@@ -867,6 +935,98 @@ mod tests {
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : un profil",
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours",
             ],
+        );
+    }
+
+    /// The AppArmor command names the script by an absolute path, quoted for any path,
+    /// and only where it can work: never from a container, `--dev` for a checkout.
+    #[test]
+    fn the_apparmor_remedy_gives_a_command_that_works_as_shown() {
+        let mut noble = machine("6.8.0-45-generic", 0);
+        noble.apparmor_restrict = Some("1\n".into());
+        noble.apparmor_fs = true;
+        let first = |machine: &Machine, launcher: &str| {
+            remedies(&userns_refusal(
+                Step::UidMap,
+                &errno(libc::EPERM),
+                machine,
+                launcher,
+            ))[0]
+                .clone()
+        };
+        let launcher = "/usr/local/lib/l'app/bin/termorcharnessd";
+        noble.apparmor_script = Some(Script::Beside(
+            "/usr/local/lib/l'app/linux-apparmor-profile.sh".into(),
+        ));
+        assert!(
+            first(&noble, launcher).ends_with(
+                "`'/usr/local/lib/l'\\''app/linux-apparmor-profile.sh' --path \
+                 '/usr/local/lib/l'\\''app/bin/termorcharnessd'`"
+            ),
+            "{}",
+            first(&noble, launcher)
+        );
+        noble.apparmor_script = Some(Script::Checkout {
+            script: "/home/u/src/termorcharness/scripts/linux-apparmor-profile.sh".into(),
+            root: "/home/u/src/termorcharness".into(),
+        });
+        let dev = first(
+            &noble,
+            "/home/u/src/termorcharness/target/debug/termorcharnessd",
+        );
+        assert!(
+            dev.contains("sur une machine de développement seulement"),
+            "{dev}"
+        );
+        assert!(
+            dev.ends_with(
+                "`'/home/u/src/termorcharness/scripts/linux-apparmor-profile.sh' --dev \
+                 '/home/u/src/termorcharness'`"
+            ),
+            "{dev}"
+        );
+        // No script found: no command, the installer or the repository's script named.
+        noble.apparmor_script = None;
+        let none = first(&noble, LAUNCHER);
+        assert!(!none.contains("`'"), "{none}");
+        assert!(none.contains("termorcli : scripts/install.sh"), "{none}");
+        // The sysctl is readable but AppArmor is not (securityfs hidden): no command at all.
+        noble.apparmor_fs = false;
+        noble.apparmor_script = Some(Script::Beside("/opt/x/linux-apparmor-profile.sh".into()));
+        assert!(first(&noble, LAUNCHER)
+            .contains("aucun profil ne peut être chargé depuis cette machine"));
+    }
+
+    #[test]
+    fn the_script_is_found_beside_the_executable_or_in_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug/deps")).unwrap();
+        std::fs::write(root.join("scripts").join(SCRIPT), "").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        let checkout = Some(Script::Checkout {
+            script: root.join("scripts").join(SCRIPT).display().to_string(),
+            root: root.display().to_string(),
+        });
+        assert_eq!(
+            Script::find(&root.join("target/debug/termorcharnessd")),
+            checkout
+        );
+        assert_eq!(
+            Script::find(&root.join("target/debug/deps/test-1a2b")),
+            checkout
+        );
+        let package = root.join("package");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join(SCRIPT), "").unwrap();
+        assert_eq!(
+            Script::find(&package.join("bin/termorcharnessd")),
+            Some(Script::Beside(package.join(SCRIPT).display().to_string()))
+        );
+        assert_eq!(
+            Script::find(Path::new("/nowhere/bin/termorcharnessd")),
+            None
         );
     }
 
