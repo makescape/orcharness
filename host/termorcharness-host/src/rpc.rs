@@ -165,19 +165,48 @@ pub(crate) fn request_identity(
         .as_str()
         .filter(|key| !key.is_empty() && key.len() <= 256)
         .ok_or("clé d’idempotence invalide : 1 à 256 octets attendus")?;
-    let mut request = params.clone();
-    request
-        .as_object_mut()
-        .ok_or("paramètres invalides")?
-        .remove("idempotencyKey");
-    let mut request_hash = Sha256::new();
-    request_hash.update(method.as_bytes());
-    request_hash.update([0]);
-    request_hash.update(serde_json::to_vec(&request).map_err(|error| error.to_string())?);
+    let request = params.as_object().ok_or("paramètres invalides")?;
+    let mut request_hash = Hashing(Sha256::new());
+    request_hash.0.update(method.as_bytes());
+    request_hash.0.update([0]);
+    // The request without its key, serialized straight into the hash: the same bytes as
+    // `to_vec` of a copy without it, so earlier digests still match, and no copy of a
+    // message's files or images is made.
+    serde_json::to_writer(&mut request_hash, &WithoutKey(request))
+        .map_err(|error| error.to_string())?;
     Ok(Some(RequestIdentity {
         key_digest: format!("{:x}", Sha256::digest(key.as_bytes())),
-        request_digest: format!("{:x}", request_hash.finalize()),
+        request_digest: format!("{:x}", request_hash.0.finalize()),
     }))
+}
+
+/// A request's fields but `idempotencyKey`, in their order ([`request_identity`]).
+struct WithoutKey<'a>(&'a serde_json::Map<String, Value>);
+
+impl Serialize for WithoutKey<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let fields = self.0.iter().filter(|(name, _)| *name != "idempotencyKey");
+        let mut map = serializer.serialize_map(Some(fields.clone().count()))?;
+        for (name, value) in fields {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
+/// Bytes written straight into a SHA-256.
+struct Hashing(Sha256);
+
+impl std::io::Write for Hashing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn previous_resume(
@@ -1106,6 +1135,30 @@ mod tests {
         );
         changed["idempotencyKey"] = json!("");
         assert!(request_identity("harness_send", &changed).is_err());
+    }
+
+    /// The digest of a keyed request is the one earlier hosts journaled (the request without
+    /// its key, serialized as a whole): a retry across an update is still recognized.
+    #[test]
+    fn a_keyed_request_digest_is_unchanged_by_hashing_it_in_one_pass() {
+        let params = json!({
+            "taskId": "c", "consigne": "Regarde", "attachments": [{"name":"a","content":"data:"}],
+            "images": [{"content":"data:image/png;base64,AAAA"}], "model": null,
+            "idempotencyKey": "client-key", "runtime": {"z": 1, "a": [1, 2]},
+        });
+        let mut request = params.clone();
+        request.as_object_mut().unwrap().remove("idempotencyKey");
+        let mut earlier = Sha256::new();
+        earlier.update(b"harness_send");
+        earlier.update([0]);
+        earlier.update(serde_json::to_vec(&request).unwrap());
+        assert_eq!(
+            request_identity("harness_send", &params)
+                .unwrap()
+                .unwrap()
+                .request_digest,
+            format!("{:x}", earlier.finalize())
+        );
     }
 
     #[test]
