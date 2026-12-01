@@ -142,7 +142,7 @@ fn run(plan: &Plan) -> Result<i32, String> {
     let (egress, helper) = match loopback {
         true => {
             let (egress, helper) = egress::start_helper(plan)?;
-            (Some(egress), Some(helper))
+            (Some(egress), Some(Helper(helper)))
         }
         false => (None, None),
     };
@@ -315,11 +315,32 @@ fn reap(program: libc::pid_t, mut status: PipeWriter) -> i32 {
     }
 }
 
+/// The egress helper, killed and reaped once dropped: on every return of the
+/// launcher after its fork, a setup that failed before the init included.
+struct Helper(libc::pid_t);
+
+impl Helper {
+    /// Reaped already: nothing left to do.
+    fn reaped(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        // SAFETY: plain syscalls on our own child, not reaped yet.
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+            libc::waitpid(self.0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 /// The launcher, once the init is started: passes signals on, waits, reaping the
 /// egress `helper` if it ends first, then ends the way the program ended.
 fn supervise(
     init: libc::pid_t,
-    mut helper: Option<libc::pid_t>,
+    mut helper: Option<Helper>,
     mut status: PipeReader,
     _alive: PipeWriter,
     placeholders: Option<Placeholders>,
@@ -332,21 +353,17 @@ fn supervise(
         if pid == init {
             break raw;
         }
-        if pid > 0 && Some(pid) == helper {
-            helper = None;
+        if pid > 0 && helper.as_ref().is_some_and(|helper| helper.0 == pid) {
+            if let Some(helper) = helper.take() {
+                helper.reaped();
+            }
             continue;
         }
         if pid < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
             return SETUP_FAILED;
         }
     };
-    if let Some(helper) = helper {
-        // SAFETY: plain syscalls on our own child, not reaped yet.
-        unsafe {
-            libc::kill(helper, libc::SIGKILL);
-            libc::waitpid(helper, std::ptr::null_mut(), 0);
-        }
-    }
+    drop(helper);
     let mut bytes = [0u8; 4];
     let raw = match status.read_exact(&mut bytes) {
         Ok(()) => libc::c_int::from_ne_bytes(bytes),

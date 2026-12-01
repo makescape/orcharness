@@ -892,6 +892,72 @@ fn an_interrupt_to_the_launchers_group_leaves_the_egress_helper_running() {
     server.join().unwrap();
 }
 
+/// A launch whose setup fails after the egress helper started (a protected path
+/// that cannot be bound) still reaps it: nothing is left for its parent's reaper.
+#[test]
+fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        termorcharness_sandbox::testing::skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir_all(&account).unwrap();
+    let python = python().unwrap();
+    let mut engine = termorcharness_sandbox::EngineSandbox::default()
+        .profile(&python, std::slice::from_ref(&account));
+    engine.services = Services::EngineLoopback;
+    let launch = sandboxed(&python, &["-I", "-c", "pass"], &engine, &account);
+    let mut args: Vec<String> = launch
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let end = args.iter().position(|a| a == "--").unwrap();
+    let missing = dir.path().join("missing").display().to_string();
+    args.splice(end..end, ["--protect".to_owned(), missing]);
+    let mut env = serde_json::Map::new();
+    for (key, value) in launch.get_envs() {
+        if let Some(value) = value {
+            env.insert(
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned().into(),
+            );
+        }
+    }
+    let spec = serde_json::json!({
+        "program": launch.get_program().to_string_lossy(),
+        "args": args,
+        "env": env,
+    });
+    // A subreaper of its own: an orphaned helper would come back to it as a child.
+    let reaper = "import ctypes, json, os, subprocess, sys, time\n\
+        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\n\
+        spec = json.loads(sys.argv[1])\n\
+        env = dict(os.environ, **spec['env'])\n\
+        code = subprocess.run([spec['program']] + spec['args'], env=env, \
+        stderr=subprocess.DEVNULL).returncode\n\
+        time.sleep(0.5)\n\
+        left = 0\n\
+        while True:\n    try:\n        pid, _ = os.waitpid(-1, os.WNOHANG)\n    \
+        except ChildProcessError:\n        break\n    if pid == 0:\n        left += 1\n        \
+        break\n    left += 1\n\
+        print(code, left)";
+    let output = Command::new(&python)
+        .args(["-I", "-c", reaper, &spec.to_string()])
+        .output()
+        .unwrap();
+    let answer = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        answer.trim(),
+        "125 0",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A program cannot signal what runs outside its sandbox, the harness included.
 #[test]
 fn a_child_cannot_signal_the_harness() {
