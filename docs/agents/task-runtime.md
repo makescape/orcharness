@@ -174,7 +174,8 @@ interrupted turn, restore, engine/rules change or divergent state forces reconst
 are explicitly ambiguous and are never replayed automatically. Stable engine notes, especially those of workers, survive
 a context change. A reopened task names what removed features left behind (coordination mail never delivered, by kind,
 id and sender only; Python data saved with `rlm.state_save`): in its recap, or with `runtime.context` in the engine notes
-that replace it.
+that replace it. Its kernel is new, but the variables the last turn left in it come back when it starts, and the first
+cell's result says which and which did not (`kernel-python.md`, "Variables kept across a restart").
 
 A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier) once the engine
 accepts it. In a session reopened on the same engine, the last one journaled is the model of every turn that names none,
