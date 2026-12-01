@@ -445,6 +445,7 @@ mod tests {
                         request_review: false,
                         consigne: "x".into(),
                         attachments: Vec::new(),
+                        images: Vec::new(),
                         model: None,
                         permission_mode: None,
                     },

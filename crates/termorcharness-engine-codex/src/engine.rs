@@ -16,6 +16,7 @@ use termorcharness_core::engine::{
     ToolResult, WebSearchSandbox,
 };
 use termorcharness_core::harness::AgentDeadline;
+use termorcharness_core::image::ToolImage;
 use termorcharness_core::permissions::PermissionMode;
 use termorcharness_core::usage::{self, TokenUsage, FAST_SUFFIX};
 
@@ -226,6 +227,8 @@ pub struct CodexEngine {
     last_request_tokens: Option<u64>,
     /// A step to give before reading the server again.
     queued: Option<EngineStep>,
+    /// Joined by the user to the next prompt ([`Engine::attach_images`]).
+    images: Vec<ToolImage>,
     pub account: auth::Account,
     /// Announced by app-server in `initialize`.
     pub version: Option<String>,
@@ -337,6 +340,7 @@ impl CodexEngine {
             absolute_token_usage: false,
             last_request_tokens: None,
             queued: None,
+            images: Vec::new(),
             cwd: None,
             web_search,
             turn_timeout,
@@ -868,6 +872,18 @@ fn delta(kind: DeltaKind, params: &Value) -> Option<EngineStep> {
     })
 }
 
+/// A user message as app-server's `UserInput` items: its text, then each image the user
+/// joined to it as an `image` with a base64 `data:` URL.
+fn user_input(text: &str, images: &[ToolImage]) -> Value {
+    let mut input = vec![json!({ "type": "text", "text": text })];
+    input.extend(
+        images
+            .iter()
+            .map(|image| json!({ "type": "image", "url": image.data_url() })),
+    );
+    Value::Array(input)
+}
+
 fn dynamic_response(success: bool, text: &str) -> Value {
     json!({ "success": success, "contentItems": [{ "type": "inputText", "text": text }] })
 }
@@ -1072,12 +1088,17 @@ impl Engine for CodexEngine {
         self.refusal.clone()
     }
 
+    fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+        self.images = images;
+        Ok(())
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.turn_completed = false;
         self.refusal = None;
+        let images = std::mem::take(&mut self.images);
         let thread = self.ensure_thread()?;
-        let mut params =
-            json!({ "threadId": thread, "input": [{ "type": "text", "text": consigne }] });
+        let mut params = json!({ "threadId": thread, "input": user_input(consigne, &images) });
         if self.web_search.is_some() {
             params["outputSchema"] = json!({
                 "type": "object",
@@ -1136,7 +1157,8 @@ impl Engine for CodexEngine {
         self.deadline = Some(Instant::now() + self.turn_timeout);
         self.turn_tokens.clear();
         self.last_request_tokens = None;
-        self.queued = None;
+        self.queued =
+            (!images.is_empty()).then(|| termorcharness_core::engine::user_images(&images));
         Ok(())
     }
 

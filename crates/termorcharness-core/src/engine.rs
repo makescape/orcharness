@@ -746,6 +746,21 @@ pub trait Engine: Send {
     fn set_mode(&mut self, _mode: PermissionMode) -> Result<(), EngineError> {
         Ok(())
     }
+    /// The images the user joined to the next prompt, checked at the RPC boundary
+    /// ([`ToolImage::from_data_url`]). The next [`Engine::start_turn`] or
+    /// [`Engine::continue_turn`] sends them with its text, takes them, and journals their
+    /// references only ([`user_images`]); a later call replaces any not sent yet, so the host
+    /// calls it before each of its turns, with no image too. An engine that cannot show an
+    /// image to its model refuses any.
+    fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+        if images.is_empty() {
+            Ok(())
+        } else {
+            Err(EngineError(
+                "ce moteur ne prend pas d’image jointe à un message".into(),
+            ))
+        }
+    }
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError>;
     /// Send a follow-up prompt within the current harness turn.
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
@@ -813,6 +828,16 @@ pub trait Engine: Send {
     /// engine without a process of its own.
     fn exited(&mut self) -> Option<EngineExit> {
         None
+    }
+}
+
+/// What the journal keeps of the images the user joined to a prompt
+/// ([`Engine::attach_images`]): `engine.user_images`, each by its sha256, size and label,
+/// never its bytes.
+pub fn user_images(images: &[ToolImage]) -> EngineStep {
+    EngineStep::Event {
+        kind: "user_images".into(),
+        payload: json!({ "images": images }),
     }
 }
 

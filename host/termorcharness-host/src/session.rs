@@ -1176,6 +1176,9 @@ fn run(
                 break;
             }
         }
+        // Taken before the consigne becomes the prompt; given to the engine with each turn,
+        // none too, so that images a turn never sent are not sent by the next one.
+        let images = std::mem::take(&mut turn.images);
         // The journal already holds `turn.failed`; the task stays usable.
         let prompt = run.and_then(|run| {
             if run {
@@ -1188,6 +1191,7 @@ fn run(
             Ok(None) => None,
             Ok(Some(prompt)) => {
                 let ran = engine.ready(harness, &mut task).and_then(|ready| {
+                    ready.attach_images(images).map_err(|e| e.to_string())?;
                     harness
                         .run_admitted_turn(&mut task, &prompt, ready, admission_id.as_deref())
                         .map_err(|e| e.to_string())
@@ -1493,6 +1497,7 @@ mod prepared_tests {
             request_review: false,
             consigne: consigne.into(),
             attachments: Vec::new(),
+            images: Vec::new(),
             model: None,
             permission_mode: None,
         }

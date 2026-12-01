@@ -88,7 +88,7 @@ impl Queue {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let root = self.dir.join("runtime-context").join(task);
-        if !turn.attachments.is_empty() {
+        if turn.has_files() {
             termorcharness_platform::private_dir(&root).map_err(|e| e.to_string())?;
         }
         let attachments = turn.persist_attachments(&root, &id)?;
@@ -117,7 +117,7 @@ impl Queue {
                     termorcharness_store::journal::JournalError::IdempotencyConflict
                 ))
             );
-        if discarded && !turn.attachments.is_empty() {
+        if discarded && turn.has_files() {
             let discarded = root.join("queued-turns").join(&id);
             if let Err(error) = std::fs::remove_dir_all(&discarded) {
                 eprintln!(
@@ -238,7 +238,7 @@ impl Queue {
             .as_str()
             .ok_or("admission sans consigne")?
             .into();
-        turn.attachments = Turn::recover_attachments(
+        (turn.attachments, turn.images) = Turn::recover_attachments(
             &self.dir.join("runtime-context").join(task),
             &p["attachments"],
         )?;

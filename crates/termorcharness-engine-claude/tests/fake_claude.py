@@ -193,8 +193,18 @@ def interrupted_result():
                     "output_tokens": output}})
 
 
+def prompt_text(content):
+    """The text of a user message: a string, or the text blocks of a content array (its
+    image blocks are only counted, as a model would not repeat their base64)."""
+    if isinstance(content, str):
+        return content
+    log({"user_images": sum(1 for block in content if block.get("type") == "image")})
+    return "\n".join(block["text"] for block in content if block.get("type") == "text")
+
+
 def start_turn(prompt, user_uuid):
     global prompt_id
+    prompt = prompt_text(prompt)
     with turn_lock:
         prompt_id = user_uuid
         interrupted.clear()

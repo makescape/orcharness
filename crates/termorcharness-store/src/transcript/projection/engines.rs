@@ -137,6 +137,16 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
                 str_of(info, "status")
             ))]
         }
+        // The images the user joined to the turn's message, by their labels.
+        "engine.user_images" => {
+            let labels: Vec<&str> = p["images"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|image| str_of(image, "label"))
+                .collect();
+            vec![emit.notice(format!("Images jointes : {}.", labels.join(", ")))]
+        }
         // A quota window of Codex past one of Claude Code's warning thresholds.
         "engine.codex.rate_limits" => p["windows"]
             .as_array()
@@ -389,6 +399,30 @@ mod tests {
             &entries[3].content[0],
             Block::ToolResult { status, tool_use_id, .. } if status == "error" && tool_use_id == "i1"
         ));
+    }
+
+    #[test]
+    fn the_images_joined_to_a_message_are_a_notice_of_their_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let image =
+            |label: &str| json!({ "sha256": "ab", "mimeType": "image/png", "label": label });
+        journal
+            .append(
+                "t",
+                Some(1),
+                "engine.user_images",
+                json!({ "images": [image("capture.png"), image("image 2")] }),
+            )
+            .unwrap();
+        let entries = project(&journal.task_events("t").unwrap());
+        assert_eq!(
+            entries[0].content[0],
+            Block::Notice {
+                kind: "engine.user_images".into(),
+                text: "Images jointes : capture.png, image 2.".into()
+            }
+        );
     }
 
     #[test]

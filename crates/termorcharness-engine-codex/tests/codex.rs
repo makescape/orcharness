@@ -1412,3 +1412,78 @@ fn a_quota_window_crossing_a_warning_threshold_is_journaled_once() {
     assert_eq!(windows[0]["threshold"], 75);
     assert_eq!(windows[0]["windowDurationMins"], 10080);
 }
+
+/// A complete PNG of `width` x `height` (structure only: no pixel is checked).
+fn png_of(width: u32, height: u32) -> Vec<u8> {
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], body: &[u8]| {
+        data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(kind);
+        data.extend_from_slice(body);
+        data.extend_from_slice(&[0; 4]);
+    };
+    let mut header = width.to_be_bytes().to_vec();
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &[0; 10]);
+    chunk(b"IEND", &[]);
+    data
+}
+
+/// An image the user joined to a message reaches `turn/start` as an `image` input after the
+/// text, as a data URL; the journal keeps its sha256, never its base64.
+#[test]
+fn a_user_image_reaches_turn_start_and_the_journal_keeps_only_its_hash() {
+    use termorcharness_core::engine::Engine;
+    use termorcharness_core::image::{encode_base64, ToolImage};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(&fake, 64);
+    let mut task = harness
+        .create_task(&repo, "codex-user-img", "HEAD")
+        .unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let data = encode_base64(&png_of(64, 48));
+    let url = format!("data:image/png;base64,{data}");
+    let image = ToolImage::from_data_url(&url, "capture.png").unwrap();
+    engine.attach_images(vec![image.clone()]).unwrap();
+    harness
+        .run_turn(&mut task, "Regarde la capture", &mut engine)
+        .unwrap();
+
+    let input = &fake.received("turn/start")["params"]["input"];
+    assert_eq!(
+        input,
+        &serde_json::json!([
+            { "type": "text", "text": "Regarde la capture" },
+            { "type": "image", "url": url },
+        ])
+    );
+    let events = harness.journal().events("codex-user-img", 0, 1000).unwrap();
+    let attached = events
+        .iter()
+        .find(|e| e.kind == "engine.user_images")
+        .expect("engine.user_images");
+    assert_eq!(attached.turn, Some(1));
+    assert_eq!(
+        attached.payload["images"][0]["sha256"],
+        image.sha256.as_str()
+    );
+    assert_eq!(attached.payload["images"][0]["label"], "capture.png");
+    assert!(events
+        .iter()
+        .all(|e| !e.payload.to_string().contains(&data)));
+
+    // Taken by that turn: the next one goes without it.
+    harness.run_turn(&mut task, "Encore", &mut engine).unwrap();
+    let turns = sent(&fake, "turn/start");
+    assert_eq!(turns[1]["params"]["input"].as_array().unwrap().len(), 1);
+}

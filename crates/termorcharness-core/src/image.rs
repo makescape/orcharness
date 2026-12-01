@@ -9,7 +9,7 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use termorcharness_protocol::{MAX_IMAGE_BYTES, MAX_IMAGE_EDGE};
+pub use termorcharness_protocol::{MAX_IMAGE_BYTES, MAX_IMAGE_EDGE};
 
 /// Images attached to the result of one cell.
 pub const MAX_IMAGES_PER_CELL: usize = 4;
@@ -115,6 +115,58 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
             format,
             data: data.into(),
         })
+    }
+
+    /// An image the user joined to a message, from a `data:` URL, checked once at the RPC
+    /// boundary against the same limits; the error is for the user, in French. The type the
+    /// URL claims must be one of the four formats, and the bytes decide which.
+    pub fn from_data_url(url: &str, label: &str) -> Result<Self, String> {
+        let label: String = label.chars().take(LABEL_LIMIT).collect();
+        let (head, payload) = url
+            .strip_prefix("data:")
+            .and_then(|rest| rest.split_once(','))
+            .ok_or_else(|| {
+                format!("image {label} illisible : une URL data: en base64 est attendue")
+            })?;
+        let mime = head.strip_suffix(";base64").ok_or_else(|| {
+            format!("image {label} illisible : une URL data: en base64 est attendue")
+        })?;
+        const KNOWN: [ImageFormat; 4] = [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::Gif,
+            ImageFormat::Webp,
+        ];
+        if !KNOWN.iter().any(|format| format.mime() == mime) {
+            return Err(format!(
+                "image {label} refusée : le type {mime:?} n’est pas pris en charge (PNG, JPEG, GIF ou WebP)"
+            ));
+        }
+        // Its base64 alone, before decoding: an oversized payload is refused unread.
+        if payload.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
+            return Err(format!(
+                "image {label} refusée : plus de {MAX_IMAGE_BYTES} octets"
+            ));
+        }
+        let data = decode_base64(payload)
+            .map_err(|_| format!("image {label} illisible : base64 invalide"))?;
+        if data.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "image {label} refusée : {} octets, au-delà de la limite de {MAX_IMAGE_BYTES} octets",
+                data.len()
+            ));
+        }
+        let (_, width, height) = sniff(&data).ok_or_else(|| {
+            format!(
+                "image {label} refusée : ce n’est pas une image PNG, JPEG, GIF ou WebP complète"
+            )
+        })?;
+        if width.max(height) > MAX_IMAGE_EDGE {
+            return Err(format!(
+                "image {label} refusée : {width}x{height} px, au-delà de {MAX_IMAGE_EDGE} px sur son plus grand côté"
+            ));
+        }
+        Self::check(data, &label).map_err(|error| format!("image {label} refusée : {error}"))
     }
 
     pub fn base64(&self) -> String {

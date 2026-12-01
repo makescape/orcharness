@@ -1,6 +1,6 @@
 //! The DTOs and input checks of the harness surface, shared by the embedded calls
 //! and the RPC of `termorcharness-server`. Inputs are checked here, at the border.
-use crate::attachments::{self, AttachmentInput, Turn};
+use crate::attachments::{self, AttachmentInput, ImageInput, Turn};
 use crate::session::TaskView;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -114,17 +114,19 @@ fn consigne(value: String) -> Result<String, String> {
     Ok(value)
 }
 
-/// A message may hold only files; the text is then left empty.
+/// A message may hold only files or images; the text is then left empty.
 pub fn turn(
     consigne: String,
     attachments: Vec<AttachmentInput>,
+    images: Vec<ImageInput>,
     model: Option<String>,
     effort: Option<String>,
     fast: Option<String>,
     permission_mode: Option<PermissionMode>,
 ) -> Result<Turn, String> {
     let attachments = attachments::decode(attachments)?;
-    let consigne = if attachments.is_empty() || !consigne.trim().is_empty() {
+    let images = attachments::decode_images(images)?;
+    let consigne = if (attachments.is_empty() && images.is_empty()) || !consigne.trim().is_empty() {
         self::consigne(consigne)?
     } else {
         String::new()
@@ -135,6 +137,7 @@ pub fn turn(
         request_review: false,
         consigne,
         attachments,
+        images,
         model: model_choice(model, effort, fast)?,
         permission_mode,
     })

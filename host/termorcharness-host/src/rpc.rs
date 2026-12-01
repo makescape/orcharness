@@ -6,7 +6,7 @@ use crate::api::{
     answer, checkpoint, digests, dir_path, file_path, folder, project_path, task_id, turn,
     JournalEventView,
 };
-use crate::attachments::{AttachmentInput, RequestIdentity, Turn};
+use crate::attachments::{AttachmentInput, ImageInput, RequestIdentity, Turn};
 use crate::engines::EngineChoice;
 use crate::logins::{account_id, email};
 use crate::workspace::Placement;
@@ -43,6 +43,9 @@ struct TurnFields {
     request_review: bool,
     consigne: String,
     attachments: Vec<AttachmentInput>,
+    /// Optional: an older client sends none.
+    #[serde(default)]
+    images: Vec<ImageInput>,
     model: Option<String>,
     effort: Option<String>,
     fast: Option<String>,
@@ -55,6 +58,7 @@ impl TurnFields {
         turn(
             self.consigne,
             self.attachments,
+            self.images,
             self.model,
             self.effort,
             self.fast,
@@ -1053,6 +1057,56 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(fields.permission_mode, Some(PermissionMode::Auto));
+    }
+
+    /// `images` is optional (an older client sends none) and checked once, here: a type that
+    /// is not an image, bytes that are not one, an oversized one or too many refuse the
+    /// message, in French, before anything is admitted.
+    #[test]
+    fn images_of_a_message_are_checked_at_the_rpc_boundary() {
+        let png = crate::attachments::tests::png_url(64, 48);
+        let send = |images: Value| {
+            dispatch(
+                &HarnessHost::unavailable("harness indisponible"),
+                "harness_send",
+                json!({"taskId":"desk-img", "consigne":"Regarde", "attachments":[], "images": images}),
+            )
+        };
+        let refused = |images: Value| send(images).unwrap_err();
+        let text = refused(json!([{ "content": "data:text/plain;base64,aGk=" }]));
+        assert_eq!(
+            text,
+            "image image 1 refusée : le type \"text/plain\" n’est pas pris en charge (PNG, JPEG, GIF ou WebP)"
+        );
+        let text =
+            refused(json!([{ "name": "faux.png", "content": "data:image/png;base64,aGk=" }]));
+        assert!(
+            text.starts_with("image faux.png refusée : ce n’est pas une image"),
+            "{text}"
+        );
+        let wide = crate::attachments::tests::png_url(4000, 10);
+        let text = refused(json!([{ "content": wide }]));
+        assert!(text.contains("4000x10 px, au-delà de 1568 px"), "{text}");
+        let heavy = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(termorcharness_core::image::MAX_IMAGE_BYTES / 3 * 4 + 8)
+        );
+        let text = refused(json!([{ "content": heavy }]));
+        assert!(text.contains("refusée : plus de"), "{text}");
+        let many: Vec<Value> = (0..11).map(|_| json!({ "content": png })).collect();
+        assert_eq!(refused(json!(many)), "10 images au plus par message");
+
+        // Valid, and without `images` at all: the turn is built and only then the missing
+        // harness answers.
+        let fields: TurnFields = args(json!({
+            "consigne": "", "attachments": [], "images": [{ "name": "capture.png", "content": png }],
+        }))
+        .unwrap();
+        let turn = fields.into_turn().unwrap();
+        assert_eq!((turn.consigne.as_str(), turn.images.len()), ("", 1));
+        assert_eq!(turn.images[0].label, "capture.png");
+        let fields: TurnFields = args(json!({ "consigne": "Bonjour", "attachments": [] })).unwrap();
+        assert!(fields.into_turn().unwrap().images.is_empty());
     }
 
     #[test]

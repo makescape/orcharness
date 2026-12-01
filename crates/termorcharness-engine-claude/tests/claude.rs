@@ -2425,3 +2425,81 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session() {
     assert_eq!(summary.messages, ["1 appels faits."]);
     harness.close_task(task).unwrap();
 }
+
+/// A complete PNG of `width` x `height` (structure only: no pixel is checked).
+fn png_of(width: u32, height: u32) -> Vec<u8> {
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], body: &[u8]| {
+        data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(kind);
+        data.extend_from_slice(body);
+        data.extend_from_slice(&[0; 4]);
+    };
+    let mut header = width.to_be_bytes().to_vec();
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &[0; 10]);
+    chunk(b"IEND", &[]);
+    data
+}
+
+/// An image the user joined to a message reaches Claude Code in the `user` frame, as a
+/// base64 `image` block before the text; the journal keeps its sha256, never its base64.
+#[test]
+fn a_user_image_reaches_claude_code_in_the_user_frame_and_the_journal_keeps_only_its_hash() {
+    use termorcharness_core::image::{encode_base64, ToolImage};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-user-img", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let data = encode_base64(&png_of(64, 48));
+    let image =
+        ToolImage::from_data_url(&format!("data:image/png;base64,{data}"), "capture.png").unwrap();
+    engine.attach_images(vec![image.clone()]).unwrap();
+    harness
+        .run_turn(&mut task, "Regarde la capture", &mut engine)
+        .unwrap();
+
+    let frames: Vec<Value> = fake
+        .log()
+        .into_iter()
+        .filter_map(|e| e.get("received").filter(|m| m["type"] == "user").cloned())
+        .collect();
+    assert_eq!(
+        frames[0]["message"]["content"],
+        serde_json::json!([
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } },
+            { "type": "text", "text": "Regarde la capture" },
+        ])
+    );
+    let events = harness
+        .journal()
+        .events("claude-user-img", 0, 1000)
+        .unwrap();
+    let attached = events
+        .iter()
+        .find(|e| e.kind == "engine.user_images")
+        .expect("engine.user_images");
+    assert_eq!(attached.turn, Some(1));
+    assert_eq!(
+        attached.payload["images"][0]["sha256"],
+        image.sha256.as_str()
+    );
+    let leaked: Vec<&str> = events
+        .iter()
+        .filter(|e| e.payload.to_string().contains(&data))
+        .map(|e| e.kind.as_str())
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}

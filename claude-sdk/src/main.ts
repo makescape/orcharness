@@ -2,7 +2,7 @@ import { query, createSdkMcpServer, tool, type Query, type SDKUserMessage } from
 import { z } from 'zod'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { createCanUseTool, type PermissionMode } from './permissions'
-import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, VERSION, type Message } from './protocol'
+import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, userMessage, VERSION, type Message } from './protocol'
 
 const args = argumentsFor(process.argv.slice(2))
 const input = new InputQueue<SDKUserMessage>()
@@ -170,7 +170,7 @@ reader.on('line', line => {
     } else if (frame.type === 'shutdown') {
       close(); reader.close()
     } else if (frame.type === 'user') {
-      const user = z.object({ role: z.literal('user'), content: z.string() }).parse(frame.message)
+      const user = userMessage.parse(frame.message)
       const uuid = z.custom<NonNullable<SDKUserMessage['uuid']>>(value => z.uuid().safeParse(value).success)
         .optional().parse(frame.uuid)
       input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '', uuid })

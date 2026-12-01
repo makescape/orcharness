@@ -199,6 +199,7 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
         request_review: false,
         consigne: "Calcule".into(),
         attachments: Vec::new(),
+        images: Vec::new(),
         model: None,
         permission_mode: None,
     };
