@@ -567,18 +567,38 @@ fn the_journal_never_holds_an_echoed_credential() {
     let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
     harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
     let events = harness.journal().task_events("mcp-echo").unwrap();
-    let results: Vec<&Value> = events
-        .iter()
-        .filter(|e| e.kind == "host.result")
-        .map(|e| &e.payload)
-        .collect();
-    assert!(results.len() >= 2, "{results:?}");
-    let text = journal_text(&harness, "mcp-echo");
+    let result = |method: &str, ok: bool| -> Vec<&Value> {
+        events
+            .iter()
+            .filter(|e| e.kind == "host.result")
+            .map(|e| &e.payload)
+            .filter(|p| p["method"] == method && p["ok"] == ok)
+            .collect()
+    };
+    let clean = |value: &Value| {
+        let text = value.to_string();
+        assert!(!text.contains(LITERAL) && !text.contains(SECRET), "{text}");
+        text
+    };
+    // The tool list, its name whole and its schema's key masked.
+    let listed = result("mcp.tools", true);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let tool = &listed[0]["result"]["echo"][0];
+    assert_eq!(tool["name"], "production_status");
     assert!(
-        text.contains("production_status") && text.contains("token"),
-        "{text}"
+        tool["inputSchema"]["properties"].get("***").is_some(),
+        "{tool}"
     );
-    assert!(!text.contains(LITERAL) && !text.contains(SECRET), "{text}");
+    clean(listed[0]);
+    // The isError result and the HTTP 500 error, each journaled, each masked.
+    let called = result("mcp.call", true);
+    assert_eq!(called.len(), 1, "{called:?}");
+    assert_eq!(called[0]["summary"]["isError"], true);
+    assert!(clean(called[0]).contains("token ***"));
+    let failed = result("mcp.call", false);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(clean(failed[0]).contains("500"));
+    clean(&json!(journal_text(&harness, "mcp-echo")));
     harness.close_task(task).unwrap();
 }
 
