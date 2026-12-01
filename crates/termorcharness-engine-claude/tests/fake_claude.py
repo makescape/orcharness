@@ -53,6 +53,7 @@ FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, 
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
+FAKE_REFUSE_EFFORT=1  `apply_flag_settings` that sets an effort is refused (other controls succeed)
 FAKE_CODE=...      code of the run_code call (default: an addition)
 """
 import json
@@ -497,6 +498,11 @@ def stream():
                     log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                                                 "params": {"protocolVersion": "2025-11-25"}})})
                 reply, stopped = {}, False
+                if (os.environ.get("FAKE_REFUSE_EFFORT") == "1" and request["subtype"] == "apply_flag_settings"
+                        and request["settings"].get("effortLevel") is not None):
+                    send({"type": "control_response", "response": {"subtype": "error", "request_id": request_id,
+                                                                   "error": "effort not available"}})
+                    return
                 if request["subtype"] == "interrupt":
                     mode = os.environ.get("FAKE_TURN")
                     if running.is_set() and mode == "stall_success":

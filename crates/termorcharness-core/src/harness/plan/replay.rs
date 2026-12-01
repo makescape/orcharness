@@ -611,38 +611,81 @@ mod tests {
     }
 
     /// The step an approved revision added is read back with its plan: its worker
-    /// keeps its node, so `wait` and `result` still find it by name.
+    /// keeps its node, so `wait` and `result` still find it by name. The journal is shaped
+    /// as an earlier version wrote it: a revision needed an automatic plan and the accepted
+    /// evidence of the step it follows.
     #[test]
     fn an_approved_revision_step_is_read_back_with_its_worker() {
-        let revision = json!({ "plan": "p1", "task": node("fix", &["a"]) });
+        let evidence = json!({ "node": "a", "checkpoint": "c1", "intentSeq": 2 });
+        let revision = json!({
+            "plan": "p1", "evidence": evidence, "task": node("fix", &["a"]),
+            "reason": "a missed a case", "scope": "fix it", "expectedEvidence": "tests pass"
+        });
         let events = [
             event(
                 1,
                 "co",
                 "plan.declared",
-                json!({ "plan": "p1", "nodes": [node("a", &[])] }),
+                json!({ "toolId": "t1", "plan": "p1", "nodes": [node("a", &[])],
+                    "automatic": { "base": "b0", "mode": "auto", "authority": "x",
+                        "routes": { "a": "codex" } } }),
             ),
             event(
                 2,
                 "co",
-                "plan.revision_proposed",
-                json!({ "proposalId": "r1", "proposal": { "revision": revision } }),
+                "plan.attempt_intent",
+                json!({ "plan": "p1", "node": "a", "attempt": 1 }),
             ),
             event(
                 3,
+                "co",
+                "worker.spawned",
+                json!({ "plan": "p1", "node": "a", "task": "w-a", "attempt": 1,
+                    "intentSeq": 2 }),
+            ),
+            event(
+                4,
+                "co",
+                "plan.node",
+                json!({ "plan": "p1", "node": "a", "task": "w-a", "state": "done",
+                    "accepted": { "attempt": 1, "intentSeq": 2, "turn": 1, "base": "b0",
+                        "commit": "c1" } }),
+            ),
+            event(
+                5,
+                "co",
+                "plan.revision_proposed",
+                json!({ "proposalId": "r1", "proposal": { "declarationSeq": 1,
+                    "project": "/r", "revision": revision, "route": "codex" } }),
+            ),
+            event(
+                6,
                 "co",
                 "plan.revised",
                 json!({ "plan": "p1", "proposalId": "r1", "cardId": "card-1" }),
             ),
             event(
-                4,
+                7,
+                "co",
+                "plan.attempt_intent",
+                json!({ "plan": "p1", "node": "fix", "attempt": 1 }),
+            ),
+            event(
+                8,
                 "co",
                 "worker.spawned",
-                json!({ "plan": "p1", "node": "fix", "task": "w-fix" }),
+                json!({ "plan": "p1", "node": "fix", "task": "w-fix", "attempt": 1,
+                    "intentSeq": 7 }),
             ),
         ];
         let plans = replayed(&events);
+        assert_eq!(plans.len(), 1);
         assert!(plans[0].retired);
+        let a = &plans[0].view.nodes[0];
+        assert_eq!(
+            (a.node.id.as_str(), a.task.as_deref(), &a.state),
+            ("a", Some("w-a"), &NodeState::Done)
+        );
         let fix = plans[0]
             .view
             .nodes

@@ -493,3 +493,89 @@ fn a_plan_of_a_removed_feature_is_never_advanced() {
         .unwrap();
     at.harness.close_task(task).unwrap();
 }
+
+/// `wait` never advises resuming a paused plan that only a removed feature could advance:
+/// `harness_plan_control` refuses that resume, so `wait` says to declare a new plan.
+#[test]
+fn wait_does_not_advise_resuming_a_paused_retired_plan() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "plan-retired-paused");
+    at.harness
+        .journal()
+        .append(
+            "plan-retired-paused",
+            Some(1),
+            "plan.declared",
+            json!({ "plan": "p1", "automatic": {}, "nodes": [
+                { "id": "a", "title": "a", "prompt": write("a.txt", "a\n") }
+            ]}),
+        )
+        .unwrap();
+    at.harness
+        .journal()
+        .append("plan-retired-paused", None, "plan.paused", json!({}))
+        .unwrap();
+    assert!(at
+        .harness
+        .set_plan_paused("plan-retired-paused", false)
+        .is_err());
+    let mut engine = ScriptedEngine::new(vec![tool("wait", "wait", json!({"timeout":1}))]);
+    at.harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap();
+    let said = answer(&at.harness, "plan-retired-paused", "wait");
+    assert!(said.contains("admissions are paused"), "{said}");
+    assert!(!said.contains("resume the plan"), "{said}");
+    assert!(said.contains("Declare a new plan"), "{said}");
+    at.harness.close_task(task).unwrap();
+}
+
+/// With a paused retired plan and an open ordinary one, `wait` names the plan a resume
+/// advances (the ordinary one) and says the retired one cannot be resumed.
+#[test]
+fn wait_names_the_plan_a_resume_advances_beside_a_retired_one() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "plan-mixed-paused");
+    let journal = at.harness.journal();
+    journal
+        .append(
+            "plan-mixed-paused",
+            Some(1),
+            "plan.declared",
+            json!({ "plan": "p1", "automatic": {}, "nodes": [
+                { "id": "a", "title": "a", "prompt": write("a.txt", "a\n") }
+            ]}),
+        )
+        .unwrap();
+    journal
+        .append("plan-mixed-paused", None, "plan.paused", json!({}))
+        .unwrap();
+    journal
+        .append(
+            "plan-mixed-paused",
+            Some(1),
+            "plan.declared",
+            json!({ "plan": "p2", "nodes": [
+                { "id": "b", "title": "b", "prompt": write("b.txt", "b\n") }
+            ]}),
+        )
+        .unwrap();
+    let mut engine = ScriptedEngine::new(vec![tool("wait", "wait", json!({"timeout":1}))]);
+    at.harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap();
+    let said = answer(&at.harness, "plan-mixed-paused", "wait");
+    assert!(said.contains("admissions are paused"), "{said}");
+    assert!(said.contains("Resuming advances plan p2 only"), "{said}");
+    assert!(
+        said.contains("plan p1 uses a removed orchestration feature")
+            && said.contains("cannot be resumed"),
+        "{said}"
+    );
+    assert!(!said.contains("resume the plan"), "{said}");
+    assert!(worker_tasks(&at.harness, "plan-mixed-paused").is_empty());
+    at.harness
+        .set_plan_paused("plan-mixed-paused", false)
+        .unwrap();
+    at.harness.close_task(task).unwrap();
+}

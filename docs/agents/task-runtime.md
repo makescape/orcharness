@@ -171,11 +171,21 @@ The masked journal remains the source of truth. `runtime-context/<task>/<hash-id
 session index, written atomically; no sensitive identity is copied into it. An invalid state refuses the turn. An
 interrupted turn, restore, engine/rules change or divergent state forces reconstruction. Calls without a known result
 are explicitly ambiguous and are never replayed automatically. Stable engine notes, especially those of workers, survive
-a context change.
+a context change. A reopened task names what removed features left behind (coordination mail never delivered, by kind,
+id and sender only; Python data saved with `rlm.state_save`): in its recap, or with `runtime.context` in the engine notes
+that replace it.
 
-A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier). A session reopened
-on the same engine sets its new engine to the last one before its first turn, so workers that inherit it get it too; a
-turn that names its own model replaces it. Another engine starts on its defaults.
+A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier) once the engine
+accepts it. In a session reopened on the same engine, the last one journaled is the model of every turn that names none,
+messages recovered from the durable queue included, so workers that inherit it get it too; a turn that names its own
+runs on it. `LiveEngine` in `engine_restart.rs` decides this alone, and a turn is sent once, never retried. A choice the
+engine refuses (a model gone from its catalog, an effort it does not expose) never stays the session's: the engine and
+the session go back to the defaults for model and effort, even after the engine accepted one of them, and
+`engine.<id>.model_not_restored` journals what was refused and what is kept (`kept`), which a reopened session reads as
+no choice. Refused when it is set, the journaled choice lets the turn run on the defaults, and a named one fails its
+turn. Refused when the turn starts (`Engine::model_refused`, an ACP agent's model option), it fails that turn, which
+says to choose another model; the next message without a model runs on the defaults. An ACP session already open keeps
+the last model it was set to, since ACP cannot unset one. Another engine starts on its defaults.
 
 Claude SDK can resume its persisted session, with its exact ID and provider root recorded. The native cache is marked
 incomplete before actions, then complete after checkpoint. Deleting the task removes its transcripts and subfolders with
