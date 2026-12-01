@@ -82,28 +82,6 @@ impl WorkerSource for HostWorkers {
         Ok(Some(self.bound_for(choice)?.id.to_string()))
     }
 
-    /// The quota relays the machine's policy lists for the worker's instance, with
-    /// `quota.fallback` on: approved with its route, the only ones a relay may use.
-    fn relays(&self, engine: &str) -> Result<Vec<String>, String> {
-        if !self
-            .flags
-            .on(termorcharness_core::flags::Flag::QuotaFallback)
-        {
-            return Ok(Vec::new());
-        }
-        let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
-        let bound = self.bound_for(choice)?;
-        Ok(match crate::fallback::policy::read(&self.data_dir) {
-            crate::fallback::PolicyRead::Policy(policy) => policy
-                .fallbacks_of(&bound.id)
-                .unwrap_or_default()
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            _ => Vec::new(),
-        })
-    }
-
     fn start(&self, task: Task, start: WorkerStart) -> Result<(), String> {
         let _work = crate::reset::gate::machine(&self.data_dir).enter()?;
         let choice = EngineChoice::parse_on(&start.engine, &self.data_dir)?;
@@ -206,22 +184,8 @@ impl WorkerSource for HostWorkers {
         }
     }
 
-    fn schedule_proposal(
-        &self,
-        task: &Task,
-        id: &str,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        crate::schedules::proposals::prepare(self, task, id, input)
-    }
-
     fn isolated_worker_engine(&self, engine: &str) -> bool {
         EngineChoice::parse_on(engine, &self.data_dir).is_ok_and(|choice| !choice.is_native())
-    }
-
-    fn publish_schedule(&self, proposal: &serde_json::Value) -> Result<(), String> {
-        let _work = crate::reset::gate::machine(&self.data_dir).enter()?;
-        crate::schedules::proposals::publish(self, proposal)
     }
 
     fn deliver(&self, task_id: &str) {

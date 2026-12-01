@@ -1,7 +1,7 @@
-//! `engine-fallbacks.json`: for an instance of this machine, the ordered instances it may
-//! fall back to when its quota is exhausted. Read again before every dispatch, so a change
-//! applies without a restart. An empty list is an explicit refusal: that instance never
-//! falls back. A file that does not read is no policy at all, never half of one.
+//! RETIRED(wp6): `engine-fallbacks.json`, read and written for the retired
+//! `harness_quota_fallbacks` handlers only: nothing falls back by it any more. For an
+//! instance of this machine, the ordered instances it listed as fallbacks. A file that
+//! does not read is no policy at all, never half of one.
 use crate::providers::InstanceId;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -26,11 +26,6 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// What the policy says of `instance`: `None` nothing, `Some([])` an explicit refusal.
-    pub fn fallbacks_of(&self, instance: &InstanceId) -> Option<&[InstanceId]> {
-        self.lists.get(instance).map(Vec::as_slice)
-    }
-
     /// The policy as its file writes it: instance, then its fallbacks in order.
     pub fn document(&self) -> BTreeMap<String, Vec<String>> {
         self.lists
@@ -42,17 +37,6 @@ impl Policy {
                 )
             })
             .collect()
-    }
-
-    #[cfg(test)]
-    pub fn of(lists: &[(&str, &[&str])]) -> Self {
-        let id = |s: &str| InstanceId::parse(s).unwrap();
-        Self {
-            lists: lists
-                .iter()
-                .map(|(from, to)| (id(from), to.iter().map(|t| id(t)).collect()))
-                .collect(),
-        }
     }
 }
 
@@ -90,10 +74,7 @@ fn unreadable(file: &Path, reason: &str) -> PolicyRead {
 }
 
 /// Whole or not at all. Ids must be instance ids; an instance may not list itself nor
-/// the same fallback twice. Whether an id exists on this machine is checked at each
-/// dispatch: an instance removed since is skipped with its reason, the rest still holds.
-/// A cycle (`a` → `b` → `a`) is allowed: one switch per dispatch at most, onto an
-/// instance whose usage was just read as open, so it never turns round.
+/// the same fallback twice.
 pub fn parse(data: &[u8]) -> Result<Policy, String> {
     let file: PolicyFile = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     let mut lists = BTreeMap::new();
@@ -138,9 +119,8 @@ pub fn view(data_dir: &Path) -> termorcharness_rpc::modules::QuotaFallbacks {
     }
 }
 
-/// Replaces the policy with `fallbacks`, checked whole by [`parse`] first: what the
-/// file holds afterwards is what the next dispatch reads. A file that did not read is
-/// kept beside the new one.
+/// Replaces the policy with `fallbacks`, checked whole by [`parse`] first. A file that did
+/// not read is kept beside the new one.
 pub fn save(data_dir: &Path, fallbacks: &BTreeMap<String, Vec<String>>) -> Result<(), String> {
     let body = serde_json::to_vec_pretty(&serde_json::json!({ "fallbacks": fallbacks }))
         .map_err(|e| e.to_string())?;

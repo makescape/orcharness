@@ -304,7 +304,7 @@ impl Machine {
         Ok(())
     }
 
-    /// Interruptible sleep, also used by the schedules and catalog runners.
+    /// Interruptible sleep, also used by the catalog runner.
     pub(crate) fn wait(&self, duration: Duration) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let (state, _) = self
