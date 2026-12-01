@@ -30,7 +30,7 @@ use seccompiler::BpfProgram;
 use std::ffi::OsString;
 use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -143,13 +143,14 @@ fn run(plan: &Plan) -> Result<i32, String> {
     let mut helpers = Vec::new();
     let mut egress = None;
     if loopback {
-        let (hosts, pid) = egress::start_helper(plan, egress::Lane::Hosts)?;
+        let (channel, pid) = egress::start_helper(plan, egress::Lane::Hosts)?;
         helpers.push(Helper(pid));
+        let hosts = egress::HelperEnd::new(channel, pid)?;
         let mut forwarded = None;
         if !plan.loopback_ports.is_empty() {
-            let (end, pid) = egress::start_helper(plan, egress::Lane::Loopback)?;
+            let (channel, pid) = egress::start_helper(plan, egress::Lane::Loopback)?;
             helpers.push(Helper(pid));
-            forwarded = Some(end);
+            forwarded = Some(egress::HelperEnd::new(channel, pid)?);
         }
         egress = Some((hosts, forwarded));
     }
@@ -199,8 +200,8 @@ fn run(plan: &Plan) -> Result<i32, String> {
         pid => {
             let mut gone = vec![alive_r.as_raw_fd(), status_w.as_raw_fd()];
             if let Some((hosts, forwarded)) = &egress {
-                gone.push(hosts.as_raw_fd());
-                gone.extend(forwarded.as_ref().map(AsRawFd::as_raw_fd));
+                gone.extend(hosts.fds());
+                gone.extend(forwarded.iter().flat_map(egress::HelperEnd::fds));
             }
             drop((alive_r, status_w, egress));
             let open: Vec<RawFd> = open.into_iter().filter(|fd| !gone.contains(fd)).collect();
@@ -218,7 +219,7 @@ fn init(
     filter: &BpfProgram,
     alive: PipeReader,
     status: PipeWriter,
-    egress: Option<(OwnedFd, Option<OwnedFd>)>,
+    egress: Option<(egress::HelperEnd, Option<egress::HelperEnd>)>,
 ) -> ! {
     // SAFETY: plain syscalls.
     unsafe {

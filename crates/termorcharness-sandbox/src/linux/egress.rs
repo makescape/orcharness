@@ -103,6 +103,41 @@ impl Lane {
     }
 }
 
+/// A lane's helper as the init sees it: its end of the pair, and a pidfd of the
+/// process, which says whether it still runs (it is the launcher's child, not the
+/// init's: `waitpid` is not the init's to call).
+pub(crate) struct HelperEnd {
+    channel: OwnedFd,
+    process: OwnedFd,
+}
+
+impl HelperEnd {
+    /// `channel` and a pidfd of `pid`: opened by the launcher right after the fork,
+    /// while `pid` is its unreaped child, so that it is that process for sure.
+    pub(crate) fn new(channel: OwnedFd, pid: libc::pid_t) -> Result<Self, String> {
+        Ok(HelperEnd {
+            channel,
+            process: pidfd(pid).map_err(|e| format!("pidfd de la sortie réseau : {e}"))?,
+        })
+    }
+
+    /// Its descriptors, for the launcher to close once the init has them.
+    pub(crate) fn fds(&self) -> [RawFd; 2] {
+        [self.channel.as_raw_fd(), self.process.as_raw_fd()]
+    }
+}
+
+/// A pidfd of `pid` (close-on-exec).
+fn pidfd(pid: libc::pid_t) -> std::io::Result<OwnedFd> {
+    // SAFETY: plain syscall returning a new descriptor, owned below.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor just opened and owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
 /// Forks the egress helper of `lane`, which serves until the launcher dies or the
 /// forwarder closes its end; returns that end (close-on-exec) and its pid, for the
 /// launcher to reap. Before the namespaces.
@@ -726,7 +761,10 @@ fn status_answer(status: &str, reason: &str) -> Vec<u8> {
 }
 
 /// Waits for the first message of a lane's helper: ready, or the reason it is not.
-fn helper_ready(helper: &OwnedFd) -> Result<(), String> {
+/// Ready means its [`READY`] read, its end of the pair not hung up and, given its
+/// `process` (a pidfd), that process still running: a helper that died once ready
+/// (killed for memory, say) is not.
+fn helper_ready(helper: &OwnedFd, process: Option<&OwnedFd>) -> Result<(), String> {
     let failed = |reason: &str| format!("sortie réseau du sandbox non démarrée : {reason}");
     if !readable(helper.as_raw_fd(), READY_TIMEOUT) {
         return Err(failed("pas de réponse"));
@@ -734,12 +772,34 @@ fn helper_ready(helper: &OwnedFd) -> Result<(), String> {
     let mut buffer = [0u8; 512];
     match receive(helper.as_raw_fd(), &mut buffer, libc::MSG_DONTWAIT) {
         Ok((read, _)) => match parse(&buffer[..read]) {
-            Some((READY, _, _)) => Ok(()),
+            Some((READY, _, _)) => {
+                let hung_up = revents(helper.as_raw_fd(), 0) & (libc::POLLHUP | libc::POLLERR);
+                // A pidfd is readable once its process ended.
+                let ended = process.is_some_and(|p| revents(p.as_raw_fd(), libc::POLLIN) != 0);
+                match hung_up != 0 || ended {
+                    true => Err(failed("arrêtée après s'être dite prête")),
+                    false => Ok(()),
+                }
+            }
             Some((NOT_READY, _, reason)) => Err(failed(&String::from_utf8_lossy(reason))),
             _ if read == 0 => Err(failed("arrêtée avant d'être prête")),
             _ => Err(failed("réponse inattendue")),
         },
         Err(e) => Err(failed(&e.to_string())),
+    }
+}
+
+/// What `fd` reports now for `events` (and for a hang-up or an error, always).
+fn revents(fd: RawFd, events: libc::c_short) -> libc::c_short {
+    let mut poll = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, no wait.
+    match unsafe { libc::poll(&mut poll, 1, 0) } {
+        1 => poll.revents,
+        _ => 0,
     }
 }
 
@@ -768,8 +828,8 @@ fn readable(fd: RawFd, limit: Duration) -> bool {
 /// forwarded ports' with `loopback` (their helper's ends); returns the proxy's port.
 /// Called by the init, before the program.
 pub(crate) fn start_forwarders(
-    hosts: OwnedFd,
-    loopback: Option<OwnedFd>,
+    hosts: HelperEnd,
+    loopback: Option<HelperEnd>,
     ports: &[u16],
 ) -> Result<u16, String> {
     let bind = |port: u16| {
@@ -784,11 +844,11 @@ pub(crate) fn start_forwarders(
     }
     // Each lane ready (its helper's workers started, its forwarder confined with its
     // listeners) before the program starts, or the launch fails.
-    helper_ready(&hosts)?;
-    start_forwarder(hosts, vec![(proxy, None)])?;
+    helper_ready(&hosts.channel, Some(&hosts.process))?;
+    start_forwarder(hosts.channel, vec![(proxy, None)])?;
     if let Some(loopback) = loopback {
-        helper_ready(&loopback)?;
-        start_forwarder(loopback, forwarded)?;
+        helper_ready(&loopback.channel, Some(&loopback.process))?;
+        start_forwarder(loopback.channel, forwarded)?;
     }
     Ok(proxy_port)
 }
@@ -1570,7 +1630,7 @@ mod tests {
                 }),
             )
         });
-        helper_ready(&hosts_end).unwrap();
+        helper_ready(&hosts_end, None).unwrap();
         for id in 0..HELPER_HELD as u64 {
             ask(&hosts_end, ASK_HOST, 1_000_000 + id, "unreachable.example");
         }
@@ -1594,7 +1654,7 @@ mod tests {
             let (answer, workers) = Lane::Loopback.helper(vec![target]);
             serve(&theirs, answer, workers)
         });
-        helper_ready(&loopback_end).unwrap();
+        helper_ready(&loopback_end, None).unwrap();
         let forwarded = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let forwarded_at = forwarded.local_addr().unwrap();
         let loopback = Forwarder::new(vec![(forwarded, Some(target))], loopback_end, LIMITS);
@@ -2417,7 +2477,7 @@ mod tests {
             std::process::exit(0);
         }
         drop(theirs);
-        let ready = helper_ready(&ours);
+        let ready = helper_ready(&ours, None);
         // SAFETY: plain syscalls on our own child.
         unsafe {
             libc::kill(child, libc::SIGKILL);
@@ -2436,10 +2496,69 @@ mod tests {
     fn a_lane_is_ready_only_once_its_helper_says_so() {
         let (ours, theirs) = socket_pair().unwrap();
         send(&theirs, &message(READY, 0, b""), None, 0).unwrap();
-        assert_eq!(helper_ready(&ours), Ok(()));
+        assert_eq!(helper_ready(&ours, None), Ok(()));
         drop(theirs);
-        assert!(helper_ready(&ours)
+        assert!(helper_ready(&ours, None)
             .unwrap_err()
             .contains("arrêtée avant d'être prête"));
+    }
+
+    /// A helper that said it is ready then ended is not ready: its process ended (its
+    /// pidfd), even while another copy of its end keeps the pair open; and its end
+    /// hung up, with no pidfd to read.
+    #[test]
+    fn a_helper_gone_after_its_ready_is_not_ready() {
+        for keep_its_end in [true, false] {
+            let (ours, theirs) = socket_pair().unwrap();
+            let child = super::super::run::fork_for_test();
+            if child == 0 {
+                quiet(&open_fds(), &[theirs.as_raw_fd()]);
+                let _ = send(&theirs, &message(READY, 0, b""), None, 0);
+                // SAFETY: plain syscall.
+                unsafe { libc::_exit(0) };
+            }
+            let process = pidfd(child).unwrap();
+            assert!(
+                readable(process.as_raw_fd(), Duration::from_secs(5)),
+                "still running"
+            );
+            let kept = keep_its_end.then_some(theirs);
+            if !keep_its_end {
+                // Another test's forked child may hold a copy of its end for a moment.
+                let hung_up = || revents(ours.as_raw_fd(), 0) & libc::POLLHUP != 0;
+                assert!(wait_for(hung_up), "its end never hung up");
+            }
+            let ready = match keep_its_end {
+                true => helper_ready(&ours, Some(&process)),
+                false => helper_ready(&ours, None),
+            };
+            // SAFETY: plain syscall on our own child, ended.
+            unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+            drop(kept);
+            let reason = ready.unwrap_err();
+            assert!(
+                reason.contains("arrêtée après s'être dite prête"),
+                "{reason}"
+            );
+        }
+        // Still running: ready.
+        let (ours, theirs) = socket_pair().unwrap();
+        let child = super::super::run::fork_for_test();
+        if child == 0 {
+            quiet(&open_fds(), &[theirs.as_raw_fd()]);
+            let _ = send(&theirs, &message(READY, 0, b""), None, 0);
+            std::thread::sleep(Duration::from_secs(30));
+            // SAFETY: plain syscall.
+            unsafe { libc::_exit(0) };
+        }
+        let process = pidfd(child).unwrap();
+        let ready = helper_ready(&ours, Some(&process));
+        // SAFETY: plain syscalls on our own child, verified by `fork_for_test`.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(ready, Ok(()));
+        drop(theirs);
     }
 }
