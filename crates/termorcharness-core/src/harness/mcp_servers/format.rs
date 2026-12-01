@@ -403,6 +403,16 @@ mod tests {
     }
 
     #[test]
+    fn a_url_with_credentials_is_refused_without_them() {
+        let entry = Entry::parse("x", &json!({ "url": "https://me:hunter2pass@h/mcp" })).unwrap();
+        let reason = entry.resolve(&vars(&[])).unwrap_err();
+        assert!(
+            reason.contains("identifiants") && !reason.contains("hunter2pass"),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn variables_resolve_into_secrets_and_a_missing_one_says_its_name() {
         let entry = Entry::parse(
             "api",
