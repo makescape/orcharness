@@ -1210,6 +1210,41 @@ fn a_natural_result_before_the_interrupt_receipt_keeps_its_outcome() {
     }
 }
 
+/// A 503 that ends the request while the turn timeout interrupts it belongs to the abandoned
+/// request: the turn fails on its timeout, never waits out that refusal to retry the turn.
+#[test]
+fn a_refusal_read_while_a_timed_out_turn_is_drained_is_not_retried() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stall_503"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-drain-503", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Attends", &mut engine)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("tour Claude de plus de 1 s"),
+        "{error}"
+    );
+    assert_eq!(prompts(&fake).len(), 1, "no retry of the abandoned turn");
+    let failed = last_payload(&harness, "claude-drain-503", "turn.failed");
+    assert!(failed.get("refusal").is_none(), "{failed}");
+    assert!(!kinds(&harness, "claude-drain-503").contains(&"runtime.turn_continued".to_owned()));
+}
+
 #[test]
 fn interrupt_rejects_retry_requests_and_waits_for_its_own_result() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

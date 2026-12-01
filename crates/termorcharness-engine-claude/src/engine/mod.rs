@@ -602,11 +602,14 @@ impl ClaudeEngine {
         let until = Instant::now() + self.config.request_timeout;
         match self.interrupt_request(reason, until) {
             Ok(true) => {
-                // The turn ends here: what the interrupted result says is not a failure to
-                // continue from.
+                // The turn ends here: what the drained result says (a failure, a 503 or a
+                // used-up window) is not a failure to continue from nor a refusal to wait out.
                 self.deadline = None;
                 self.failed = None;
                 self.continuable = false;
+                self.refusal = None;
+                self.rejected_window = None;
+                self.assistant_error = None;
             }
             Ok(false) => self.stop(reason, true),
             Err(error) => self.stop(&error.0, false),

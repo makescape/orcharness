@@ -35,7 +35,8 @@ FAKE_TURN=cut_tool  the first FAKE_CUTS prompts (default 1) stream a response cu
                    later prompts as `tool`; counted in `<FAKE_LOG>.cuts`, across processes
 FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests during interruption
 FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
-FAKE_TURN=stall_success / stall_auth a natural result arrives before the interrupt receipt
+FAKE_TURN=stall_success / stall_auth / stall_503 a natural result (a success, signed out, a 503) arrives
+                   before the interrupt receipt
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
 FAKE_TURN=compaction  Claude Code compacts its context once, fails a second time, then the turn goes on as `tool`
 FAKE_TURN=started_hang  the model starts answering (a text frame), then nothing more
@@ -250,7 +251,7 @@ def run_turn(prompt):
                   resumed=mode == "reasoning_resumable")
         result()
         return
-    if mode in ("stall_once", "ping_once", "stall_success", "stall_auth") and not stall_done:
+    if mode in ("stall_once", "ping_once", "stall_success", "stall_auth", "stall_503") and not stall_done:
         stall_done = True
         if mode == "ping_once":
             log({"pings_started_at": time.monotonic()})
@@ -517,6 +518,10 @@ def stream():
                     if running.is_set() and mode == "stall_auth":
                         assistant([{"type": "text", "text": "Please run /login"}], error="authentication_failed")
                         result(is_error=True, text="Please run /login")
+                    if running.is_set() and mode == "stall_503":
+                        text = "API Error: 503 Service Unavailable"
+                        assistant([{"type": "text", "text": text}], error="server_error")
+                        result(is_error=True, text=text)
                     if running.is_set() and mode == "reasoning_retry_tool":
                         send({"type": "result", "subtype": "success", "is_error": False,
                               "user_message_uuid": str(uuid.uuid4()), "session_id": "S1"})
