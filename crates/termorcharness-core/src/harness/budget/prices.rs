@@ -379,6 +379,15 @@ const LONG_CONTEXT: &[(&str, Tier)] = &[
     ),
 ];
 
+/// The dated Claude API IDs of a model the table names by its alias: before the 4.6
+/// generation an alias resolves to a pinned, dated snapshot, which an engine may report
+/// (model pages of https://platform.claude.com/docs/en/models, read 2026-12-01; later
+/// models have dateless IDs only).
+const DATED: &[(&str, &str)] = &[
+    ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+    ("claude-opus-4-5-20251101", "claude-opus-4-5"),
+];
+
 impl Prices {
     /// The compiled table, built once.
     pub(super) fn table() -> &'static Self {
@@ -411,6 +420,10 @@ impl Prices {
     /// (`anthropic/claude-opus-5-5`, as an ACP agent names it).
     pub(super) fn price(&self, model: &str) -> Option<&Price> {
         let bare = model.rsplit('/').next().unwrap_or(model);
+        let bare = DATED
+            .iter()
+            .find(|(dated, _)| *dated == bare)
+            .map_or(bare, |(_, alias)| *alias);
         self.models
             .iter()
             .find(|(id, _)| id == bare)
@@ -580,6 +593,19 @@ mod tests {
             "claude-opus-4-5",
         ] {
             assert!(Prices::table().price(model).is_some(), "{model}");
+        }
+        // Their dated official IDs too, as an engine may report them: 1 + 0.10 + 2 + 5.
+        near("claude-haiku-4-5-20251001", 8.1);
+        near("claude-opus-4-5-20251101", 40.5);
+        for (dated, alias) in DATED {
+            assert_eq!(
+                Prices::table().price(dated),
+                Prices::table().price(alias),
+                "{dated}"
+            );
+            assert!(Prices::table()
+                .price(&format!("anthropic/{dated}"))
+                .is_some());
         }
         // Sonnet 5: 2 + 0.20 + 4 + 10.
         near("claude-sonnet-5", 16.2);
