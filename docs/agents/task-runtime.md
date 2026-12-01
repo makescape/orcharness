@@ -188,16 +188,38 @@ turn. Refused when the turn starts (`Engine::model_refused`, an ACP agent's mode
 says to choose another model; the next message without a model runs on the defaults. An ACP session already open keeps
 the last model it was set to, since ACP cannot unset one. Another engine starts on its defaults.
 
-Claude SDK can resume its persisted session, with its exact ID and provider root recorded. The native cache is marked
-incomplete before actions, then complete after checkpoint. Deleting the task removes its transcripts and subfolders with
-that exact ID, then the index; a path outside recognized roots or a symbolic link is refused. Other sessions in the
-account are kept. A fork starts from the journal and does not reuse its parent's native ID.
+A task's Claude Code keeps its sessions by default since 01/12/2026 (parity gap 2), on both transports: the host sets
+`ClaudeConfig::persist_session` for a task's engine (`engines.rs`, `Connection::sessions`), so no
+`--no-session-persistence`, except on the CLI account, whose folder is the machine's `~/.claude`. Sub-agents, auxiliary
+sessions and web searches keep none. The session id is chosen before Claude Code starts (`--session-id`, the bridge's
+`--termorcharness-sdk-session`), journaled as `engine.claude.session` with the notes of its instructions and the folder of
+its transcripts (`caches`: `<CLAUDE_CONFIG_DIR>/projects`, in termorcharness's data folder). A reopened task or a
+restarted engine loads it back once, in the same task folder (`--resume`, the bridge's `--termorcharness-sdk-resume`),
+with those notes so its system prompt is the same and its cache still holds; the first prompt starts with
+`RESUMED_NOTE`, never a recap. Claude Code's `total_cost_usd` goes on from the earlier turns of a resumed session
+(measured on Claude Code 2.1.334 against a local mock API: 0.0041, then 0.0082 after `--resume`), so the journaled
+`sessionCostUsd` is where the next turn's cost counts from (`Engine::set_session_cost`). A session it no longer has makes
+Claude Code end at once ("No conversation found with session ID", `startup_failure_reason: resume_target_not_found`,
+same measurement): `restore_session` starts it and sees that, journals `engine.claude.resume` with `loaded: false`, and
+the engine goes on in a new session with the recap. Keeping a session no longer turns off Claude Code's own compaction:
+only `runtime.context`, which compacts itself, does (`--termorcharness-sdk-harness-compaction`).
+
+Deleting the task removes, for every journaled `engine.<id>.session` with `caches`, that session's transcript and
+subfolder under that root (`delete_native_sessions`, the checks of `runtime-context` caches below); a factory reset
+removes the whole account folders. With `runtime.context`, the Claude SDK also records its persisted session, with its
+exact ID and provider root, in the runtime index. The native cache is marked incomplete before actions, then complete
+after checkpoint. Deleting the task removes its transcripts and subfolders with that exact ID, then the index; a path
+outside recognized roots or a symbolic link is refused. Other sessions in the account are kept. A fork starts from the
+journal and does not reuse its parent's native ID.
 
 **Documented deviation from the plan for Codex 0.164.0**: `thread/resume` does not accept `experimentalRawEvents`. The
 real trial resumed the thread, then refused the first tool for lack of attestation. The driver therefore explicitly says
 it does not resume natively: after restart, the harness reconstructs a new ephemeral thread from the journal. The tool
 list check remains active. Do not claim native Codex resume until a new contract proves this attestation on a resumed
-thread.
+thread. Checked again on 01/12/2026 with Codex 0.171.0 against a local mock Responses API (no model): `thread/resume`
+of a non-ephemeral thread restores its history, developer instructions, dynamic tools and `prompt_cache_key`, but its
+turn emits no `rawResponseItem/completed` at all, and `ThreadResumeParams` still has no `experimentalRawEvents`;
+`tokenUsage.total` goes on from the earlier turns (12, then 24). Codex threads therefore stay `ephemeral`.
 
 ## Compaction
 
@@ -429,7 +451,7 @@ add up):
 | Interrupt (`harness_interrupt`) | cards refused, the interruption, `agents_stop`, SIGINT to the cell, workers stopped | nothing: the turn goes on | nothing | nothing | the cell's result, `status: interrupted` (the error the kernel gives, no further note); a sub-agent's cell is killed | waits for the turn's end, then runs on the same engine |
 | Stop (`harness_stop`, since 29/11/2026) | the stop of the admitted turn (`arrêté par l’utilisateur`), then everything Interrupt raises, through `harness_interrupt`'s own code; on a native session (`agy`), the interruption only | interrupted, session kept once confirmed (else stopped as a cap) | `turn/interrupt`, thread kept (with `runtime.context` on, the context is rebuilt in a new thread, as after any failed turn) | `session/cancel`, then stopped as a cap | never its result: Claude Code gets "Operation aborted", the others no answer; the turn ends after its checkpoint | the session stays open: runs as a normal turn, on Codex in the kept thread (or the rebuilt context), on Claude Code in the kept session, on an ACP agent (and a Claude Code whose interrupt was not confirmed) on an engine the host starts again from a summary |
 | Stop the turn (`Session::stop_turn`: a revoked system or trust, a stopped plan, a worker whose coordinator stopped, a reset) | the stop, with an interruption and a close by every caller except a stopped plan | interrupted, session kept once confirmed (else stopped as a cap) | `turn/interrupt`, thread kept | `session/cancel`, then stopped as a cap | no answer: the turn ends after its checkpoint | the session is closed; the task reopened starts its engine again from a summary |
-| Close (`harness_close`) | cards refused, the interruption; `Close` queued behind the turn | as an interruption | | | | reopened (`harness_resume`), a new engine from a summary |
+| Close (`harness_close`) | cards refused, the interruption; `Close` queued behind the turn | as an interruption | | | | reopened (`harness_resume`), a new engine in its own session (Claude Code, an ACP agent that loads sessions), else from a summary |
 | Delete (`harness_delete`) | the close, workers stopped, then the interruption and a look at the session's state every 100 ms, up to 20 s (`STOP_TIMEOUT`) counted after the close and the workers' stop | as a close | | | | none: the task is removed once its session's state is terminal; past 20 s without it the delete refuses with "la session finit son tour : réessaie dans un instant". Unchanged by this work: see the known defects |
 | Revoke a system (`harness_system_revoke`) | the stop, the interruption, cards refused, the close of every bound session | as a stop | as a stop | as a stop | as a stop | the task cannot run under the revoked system |
 | A message sent during a turn | refused by the host (`harness_send`: `la tâche travaille déjà`) until the turn has ended, its post-Stop cleanup above included, except a replay of a key already admitted, which gets its earlier success without a new turn; the console keeps it in its own queue (`message-queue.md`) and sends it once the turn ends, unless an interrupt or a Stop paused that queue (`stopped`); never injected into it | | | | | runs after the turn, as its own turn |

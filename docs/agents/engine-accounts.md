@@ -48,7 +48,8 @@ its own, otherwise the first in the registry).
 The **CLI account** (`cli`, "Compte du CLI" (CLI account), request of 06/11/2026, based on T3 Code) replaces the rule
 "escape does not borrow the login from `~/.claude`": Claude Code runs there with its default configuration, without
 `CLAUDE_CONFIG_DIR` and with the real HOME, with the same isolation flags as every termorcharness session
-(`--setting-sources=`, `--safe-mode`, `--strict-mcp-config`, `--tools ""`, `--no-session-persistence`,
+(`--setting-sources=`, `--safe-mode`, `--strict-mcp-config`, `--tools ""`, `--no-session-persistence` (the other accounts
+keep a task's sessions, [task-runtime.md](task-runtime.md#history-and-resume)),
 `--disable-slash-commands`, `CLAUDE*` and `ANTHROPIC*` variables removed). Listed only if `claude auth status` says
 it is signed in; termorcharness does not sign it in or out, writes nothing in `~/.claude`, and its menu only keeps
 "Actualiser" (Refresh).
