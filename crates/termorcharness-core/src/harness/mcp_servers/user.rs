@@ -2,6 +2,7 @@
 //! `mcpServers` format as a project's `.mcp.json`. The window changes one server at
 //! a time; anything else in the file (another key, an unknown field of a server)
 //! is kept as written. Private to the user, written whole or not at all.
+use super::format::Entry;
 use crate::harness::RulesFor;
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
@@ -36,7 +37,11 @@ pub fn read(data_dir: &Path) -> Result<Map<String, Value>, String> {
             )),
         },
         Ok(_) => Err(format!("{} : un objet JSON est attendu", file.display())),
-        Err(e) => Err(format!("{} : JSON illisible : {e}", file.display())),
+        Err(e) => Err(format!(
+            "{} : {}",
+            file.display(),
+            super::format::json_error(&e)
+        )),
     }
 }
 
@@ -130,9 +135,11 @@ pub fn native_mcp_files() -> Vec<NativeMcp> {
         .collect()
 }
 
-/// The servers of an agent's own file, each in the common format or why not; an
-/// absent file has none. One that does not read is an error.
-pub fn native_servers(native: &NativeMcp) -> Result<Vec<super::codex::Server>, String> {
+/// The servers of an agent's own file, each checked as any declared server is
+/// ([`Entry::parse`]) or why not; an absent file has none. One that does not read is
+/// an error. A reason names the file, the server, the field or the position, never
+/// any text of a value.
+pub fn native_servers(native: &NativeMcp) -> Result<Vec<(String, Result<Entry, String>)>, String> {
     let file = &native.file;
     let shown = |e: &dyn std::fmt::Display| format!("{} : {e}", file.display());
     let data = match std::fs::metadata(file) {
@@ -146,19 +153,19 @@ pub fn native_servers(native: &NativeMcp) -> Result<Vec<super::codex::Server>, S
     match native.engine {
         RulesFor::Codex => {
             let text = String::from_utf8(data).map_err(|_| shown(&"pas en UTF-8"))?;
-            Ok(super::codex::servers(&text))
+            Ok(super::codex::entries(&text))
         }
         _ => match serde_json::from_slice::<Value>(&data) {
             Ok(Value::Object(map)) => Ok(match map.get("mcpServers") {
                 Some(Value::Object(servers)) => servers
                     .iter()
-                    .map(|(name, server)| (name.clone(), Ok(server.clone())))
+                    .map(|(name, server)| (name.clone(), Entry::parse(name, server)))
                     .collect(),
                 None => Vec::new(),
                 Some(_) => return Err(shown(&"mcpServers n'est pas un objet")),
             }),
             Ok(_) => Err(shown(&"un objet JSON est attendu")),
-            Err(e) => Err(shown(&format!("JSON illisible : {e}"))),
+            Err(e) => Err(shown(&super::format::json_error(&e))),
         },
     }
 }

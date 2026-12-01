@@ -8,7 +8,12 @@
 //! Codex's keys: `command`, `args`, `env`, `env_vars` (variables passed through), `url`,
 //! `http_headers`, `env_http_headers` (a header from a variable), `bearer_token_env_var`
 //! and `enabled`. Others (timeouts, `cwd`, tool lists) are ignored: every call still
-//! goes through the policy. A reason never quotes a value: it may be a secret.
+//! goes through the policy. A reason names the line and the field, never any text of
+//! the file: a value may be a secret.
+//!
+//! [`entries`] is the whole of this source, so that another reader (a TOML library,
+//! `codex mcp list --json`) can take its place.
+use super::format::Entry;
 use serde_json::{json, Map, Value};
 
 /// A value as these tables write it.
@@ -21,18 +26,30 @@ enum Toml {
     Table(Vec<(String, String)>),
 }
 
-/// A server as read so far: its keys with their values, or why it is left out.
-type Found = (String, Result<Vec<(Vec<String>, Toml)>, String>);
+/// A key of a server, its value and its line.
+type Key = (Vec<String>, Toml, usize);
+/// A server as read so far: its keys, or why it is left out.
+type Found = (String, Result<Vec<Key>, String>);
 
-/// A server in the common format, or why not.
-pub type Server = (String, Result<Value, String>);
+/// Each server of Codex's `config.toml` `text` in its order, checked as any declared
+/// server is ([`Entry::parse`]), or why not, in French.
+pub(super) fn entries(text: &str) -> Vec<(String, Result<Entry, String>)> {
+    servers(text)
+        .into_iter()
+        .map(|(name, server)| {
+            let entry = server.and_then(|server| Entry::parse(&name, &server));
+            (name, entry)
+        })
+        .collect()
+}
 
-/// Each server of `text` in its order: its `mcpServers` value, or why not, in French.
-pub fn servers(text: &str) -> Vec<Server> {
+/// Each server of `text` in its order: its `mcpServers` value, or why not.
+fn servers(text: &str) -> Vec<(String, Result<Value, String>)> {
     let mut servers: Vec<Found> = Vec::new();
     let mut table: Vec<String> = Vec::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
+    let mut lines = text.lines().enumerate();
+    while let Some((index, line)) = lines.next() {
+        let number = index + 1;
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -48,7 +65,7 @@ pub fn servers(text: &str) -> Vec<Server> {
                         .and_then(|rest| keys(rest.trim_end_matches(']')).ok())
                         .and_then(|keys| keys.first().cloned())
                     {
-                        fail(&mut servers, &name, reason);
+                        fail(&mut servers, &name, format!("ligne {number} : {reason}"));
                     }
                     vec![String::new()]
                 }
@@ -68,7 +85,7 @@ pub fn servers(text: &str) -> Vec<Server> {
             Ok(parsed) => parsed,
             Err(reason) => {
                 if let Some(name) = table.get(1) {
-                    fail(&mut servers, name, reason);
+                    fail(&mut servers, name, format!("ligne {number} : {reason}"));
                 }
                 continue;
             }
@@ -81,13 +98,13 @@ pub fn servers(text: &str) -> Vec<Server> {
         };
         entry(&mut servers, &name);
         if let Some((_, Ok(keys))) = servers.iter_mut().find(|(n, _)| *n == name) {
-            keys.push((path[1..].to_vec(), value));
+            keys.push((path[1..].to_vec(), value, number));
         }
     }
     servers
         .into_iter()
         .map(|(name, keys)| {
-            let server = keys.and_then(|keys| common(&name, &keys));
+            let server = keys.and_then(|keys| common(&keys));
             (name, server)
         })
         .collect()
@@ -109,16 +126,17 @@ fn fail(servers: &mut Vec<Found>, name: &str, reason: String) {
 }
 
 /// The server's keys in the common format.
-fn common(name: &str, keys: &[(Vec<String>, Toml)]) -> Result<Value, String> {
+fn common(keys: &[Key]) -> Result<Value, String> {
     let mut server = Map::new();
     let mut env = Map::new();
     let mut headers = Map::new();
-    let text = |value: &Toml, key: &str| match value {
-        Toml::Text(text) => Ok(text.clone()),
-        _ => Err(format!("{name} : {key} attend une chaîne")),
-    };
-    for (path, value) in keys {
-        let key = path.join(".");
+    for (path, value, line) in keys {
+        // The field only: a key under `env` or a header may say more than its name.
+        let key = path.first().map_or("", String::as_str);
+        let text = |value: &Toml, key: &str| match value {
+            Toml::Text(text) => Ok(text.clone()),
+            _ => Err(format!("ligne {line} : {key} attend une chaîne")),
+        };
         match (
             path.iter()
                 .map(String::as_str)
@@ -127,10 +145,10 @@ fn common(name: &str, keys: &[(Vec<String>, Toml)]) -> Result<Value, String> {
             value,
         ) {
             (["command"], _) => {
-                server.insert("command".into(), json!(text(value, &key)?));
+                server.insert("command".into(), json!(text(value, key)?));
             }
             (["url"], _) => {
-                server.insert("url".into(), json!(text(value, &key)?));
+                server.insert("url".into(), json!(text(value, key)?));
             }
             (["args"], Toml::Array(args)) => {
                 server.insert("args".into(), json!(args));
@@ -144,7 +162,7 @@ fn common(name: &str, keys: &[(Vec<String>, Toml)]) -> Result<Value, String> {
                 env.extend(pairs.iter().map(|(k, v)| (k.clone(), json!(v))));
             }
             (["env", variable], _) => {
-                env.insert((*variable).to_owned(), json!(text(value, &key)?));
+                env.insert((*variable).to_owned(), json!(text(value, key)?));
             }
             (["env_vars"], Toml::Array(names)) => {
                 for variable in names {
@@ -155,7 +173,7 @@ fn common(name: &str, keys: &[(Vec<String>, Toml)]) -> Result<Value, String> {
                 headers.extend(pairs.iter().map(|(k, v)| (k.clone(), json!(v))));
             }
             (["http_headers", header], _) => {
-                headers.insert((*header).to_owned(), json!(text(value, &key)?));
+                headers.insert((*header).to_owned(), json!(text(value, key)?));
             }
             (["env_http_headers"], Toml::Table(pairs)) => {
                 for (header, variable) in pairs {
@@ -163,11 +181,11 @@ fn common(name: &str, keys: &[(Vec<String>, Toml)]) -> Result<Value, String> {
                 }
             }
             (["env_http_headers", header], _) => {
-                let variable = text(value, &key)?;
+                let variable = text(value, key)?;
                 headers.insert((*header).to_owned(), json!(format!("${{{variable}}}")));
             }
             (["bearer_token_env_var"], _) => {
-                let variable = text(value, &key)?;
+                let variable = text(value, key)?;
                 headers.insert(
                     "Authorization".into(),
                     json!(format!("Bearer ${{{variable}}}")),
@@ -177,7 +195,7 @@ fn common(name: &str, keys: &[(Vec<String>, Toml)]) -> Result<Value, String> {
                 ["command" | "url" | "args" | "enabled" | "env" | "env_vars" | "http_headers"
                 | "env_http_headers", ..],
                 _,
-            ) => return Err(format!("{name} : {key} écrit d'une façon non lue")),
+            ) => return Err(format!("ligne {line} : {key} écrit d'une façon non lue")),
             _ => {}
         }
     }
@@ -197,7 +215,7 @@ fn header(line: &str) -> Result<Vec<String>, String> {
     }
     let (inside, rest) = split_closing(&line[1..], ']')?;
     if !is_end(rest) {
-        return Err(format!("en-tête illisible : {line}"));
+        return Err("en-tête illisible".into());
     }
     keys(inside)
 }
@@ -235,7 +253,7 @@ fn keys(text: &str) -> Result<Vec<String>, String> {
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                     .unwrap_or(rest.len());
                 if end == 0 {
-                    return Err(format!("clé illisible : {text}"));
+                    return Err("clé illisible".into());
                 }
                 (rest[..end].to_owned(), &rest[end..])
             }
@@ -245,13 +263,16 @@ fn keys(text: &str) -> Result<Vec<String>, String> {
         match after.strip_prefix('.') {
             Some(next) => rest = next.trim_start(),
             None if after.is_empty() => return Ok(keys),
-            None => return Err(format!("clé illisible : {text}")),
+            None => return Err("clé illisible".into()),
         }
     }
 }
 
 /// A statement whole: an array may go on over the next lines.
-fn complete<'a>(line: &str, lines: &mut impl Iterator<Item = &'a str>) -> Result<String, String> {
+fn complete<'a>(
+    line: &str,
+    lines: &mut impl Iterator<Item = (usize, &'a str)>,
+) -> Result<String, String> {
     if line.contains("\"\"\"") || line.contains("'''") {
         // A multi-line string: skipped whole, its lines never read as tables.
         let mark = if line.contains("\"\"\"") {
@@ -260,7 +281,7 @@ fn complete<'a>(line: &str, lines: &mut impl Iterator<Item = &'a str>) -> Result
             "'''"
         };
         if line.matches(mark).count() < 2 {
-            for next in lines.by_ref() {
+            for (_, next) in lines.by_ref() {
                 if next.contains(mark) {
                     break;
                 }
@@ -271,7 +292,7 @@ fn complete<'a>(line: &str, lines: &mut impl Iterator<Item = &'a str>) -> Result
     let mut statement = line.to_owned();
     while open_brackets(&statement) > 0 {
         match lines.next() {
-            Some(next) => {
+            Some((_, next)) => {
                 statement.push('\n');
                 statement.push_str(next);
             }
@@ -439,6 +460,22 @@ mod tests {
             .find(|(n, _)| n == name)
             .map(|(_, s)| s)
             .unwrap_or_else(|| Err("absent".into()))
+    }
+
+    #[test]
+    fn a_reason_never_quotes_any_text_of_a_value() {
+        let text = "[mcp_servers.leak]\ncommand = \"x\"\nenv = { A \"secret-value-xyz\", B = \"y\" }\n\n[mcp_servers.typed]\ncommand = [\"secret-value-xyz\"]\n";
+        let found = entries(text);
+        assert_eq!(found.len(), 2);
+        for (name, entry) in &found {
+            let reason = entry.as_ref().unwrap_err();
+            assert!(reason.starts_with("ligne "), "{name}: {reason}");
+            assert!(!reason.contains("secret-value-xyz"), "{name}: {reason}");
+        }
+        assert!(found[0].1.as_ref().unwrap_err().starts_with("ligne 3 "));
+        // A server that reads goes through the common check too.
+        let checked = entries("[mcp_servers.ok]\nurl = \"https://x\"\n[mcp_servers.bad]\nurl = \"https://x\"\ncommand = \"y\"\n");
+        assert!(checked[0].1.is_ok());
     }
 
     #[test]

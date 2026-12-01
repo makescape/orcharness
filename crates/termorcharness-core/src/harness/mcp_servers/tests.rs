@@ -519,3 +519,53 @@ fn an_echoed_token_is_masked_in_an_error_result_and_an_http_error() {
         "{error}"
     );
 }
+
+/// A name of termorcharness's own file is its own, even off or not reading: the
+/// agent's server of that name never takes its place. A reason never quotes a value.
+#[test]
+fn a_name_of_the_user_file_is_reserved_even_when_its_entry_does_not_read() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let claude = dir.path().join("home/.claude.json");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::write(
+        &claude,
+        json!({ "mcpServers": {
+            "docs": { "type": "http", "url": "https://claude.example/docs" },
+            "off": { "type": "http", "url": "https://claude.example/off" },
+            "typo": { "type": "secret-value-xyz", "url": "https://claude.example/t" },
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("mcp.json"),
+        json!({ "mcpServers": {
+            "docs": { "type": "bogus", "url": "https://user.example/docs" },
+            "off": { "url": "https://user.example/off", "disabled": true },
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = HarnessConfig::new(&data);
+    config.declared_mcp = true;
+    config.native_mcp = vec![NativeMcp {
+        engine: RulesFor::Claude,
+        file: claude,
+    }];
+    let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-reserved", "HEAD").unwrap();
+    task.set_engine("claude");
+    assert!(!harness.attach_mcp(&mut task).unwrap());
+    assert!(urls(&task).is_empty());
+    let text = journal_text(&harness, "mcp-reserved");
+    assert!(
+        text.contains("type inconnu") && !text.contains("secret-value-xyz"),
+        "{text}"
+    );
+    harness.close_task(task).unwrap();
+}

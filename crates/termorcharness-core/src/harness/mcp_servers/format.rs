@@ -70,7 +70,7 @@ impl Entry {
     pub fn parse(name: &str, server: &Value) -> Result<Self, String> {
         if !termorcharness_mcp::valid_name(name) {
             return Err(format!(
-                "nom de serveur invalide « {name} » (lettres, chiffres, - et _, 64 au plus)"
+                "nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)"
             ));
         }
         let object = server
@@ -101,7 +101,7 @@ impl Entry {
             let transport = match declared_type.unwrap_or("http") {
                 "http" | "streamable-http" | "streamableHttp" => TransportKind::StreamableHttp,
                 "sse" => TransportKind::Sse,
-                other => return Err(format!("{name} : type inconnu « {other} »")),
+                _ => return Err(format!("{name} : type inconnu")),
             };
             Kind::Remote {
                 transport,
@@ -253,6 +253,16 @@ impl Entry {
     }
 }
 
+/// Why a file's JSON does not read, by position only: serde's own message may quote
+/// a value of the file, which may be a secret.
+pub fn json_error(error: &serde_json::Error) -> String {
+    format!(
+        "JSON illisible ligne {}, colonne {}",
+        error.line(),
+        error.column()
+    )
+}
+
 /// The JSON of a server added from the window: `config` checked as a declaration,
 /// with `disabled` dropped (an added server is on).
 pub fn added(name: &str, config: &Value) -> Result<Value, String> {
@@ -400,7 +410,11 @@ mod tests {
         assert_eq!(spec.url.as_deref(), Some("https://h/mcp?key=k-1234567"));
         assert_eq!(spec.headers[0].1, "Bearer t-abcdefgh");
         assert_eq!(spec.headers[1].1, "prod");
-        assert_eq!(spec.secrets, ["k-1234567", "t-abcdefgh"]);
+        // The variables' values, then every header value whole and a Bearer's token.
+        assert_eq!(
+            spec.secrets,
+            ["k-1234567", "t-abcdefgh", "Bearer t-abcdefgh", "prod"]
+        );
         let journal = spec.journal().to_string();
         assert!(!journal.contains("k-1234567") && !journal.contains("t-abcdefgh"));
         let error = entry.resolve(&vars(&[("KEY", "k")])).unwrap_err();
