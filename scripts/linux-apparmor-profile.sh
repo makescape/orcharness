@@ -1,51 +1,70 @@
 #!/bin/sh
-# Grants user namespaces to the harness executables only, on a Linux whose AppArmor restricts them
+# Grants user namespaces to one harness executable only, on a Linux whose AppArmor restricts them
 # (kernel.apparmor_restrict_unprivileged_userns = 1, Ubuntu 23.10 and later): writes an AppArmor
-# profile with `userns,` for each executable, in /etc/apparmor.d/<name>, and loads it. The
-# machine-wide sysctl stays as it is (docs/agents/linux.md).
+# profile with `userns,` in /etc/apparmor.d/<name> and loads it. The machine-wide sysctl stays as
+# it is (docs/agents/linux.md).
 #
-#   scripts/linux-apparmor-profile.sh --package <dir> --into <base> --name <prefix> [--pointer <file>] [--print] [--force]
-#   scripts/linux-apparmor-profile.sh --path <exe> [--path <exe>...] [--name <name>] [--print] [--force]
-#   scripts/linux-apparmor-profile.sh --dev <repo-root> [--print] [--force]
-#   scripts/linux-apparmor-profile.sh --remove --name <name>
+#   linux-apparmor-profile.sh --package <dir> --launcher <file> --into <base> [--name <prefix>] [--print] [--force]
+#   linux-apparmor-profile.sh --path <exe> [--name <prefix>] [--print] [--force]
+#   linux-apparmor-profile.sh --dev <repo-root> [--name <prefix>] [--print] [--force]
+#   linux-apparmor-profile.sh --prune --into <base> --keep <copy> [--name <prefix>]
+#   linux-apparmor-profile.sh --remove --name <name>
 #
-#   --package <dir>   an installed harness package (harness.json): copied as root into
-#                     <base>/<id>/<package folder>, root-owned and not writable by others, where <id> is
-#                     8 hex of the SHA-256 of its parent folder (one per installation); the profile
-#                     <prefix>-<id> names its launcher (`launch.program`) and nothing else; the older
-#                     packages of <base>/<id> are removed
-#   --pointer <file>  with --package: once loaded, writes the copy's path there (termorcli's harness/current)
-#   --path <exe>      an exact executable, root-owned in root-owned folders (none writable by group or
-#                     others); profile name: --name, else termorcharness-<8 hex of the path>
+#   --package <dir>   an installed harness package, read with the caller's rights (never run it as
+#                     root) and copied as root into a new folder <base>/<id>/<package folder>.XXXXXX,
+#                     where <id> is 16 hex of the SHA-256 of the package's real parent folder (one per
+#                     installation): folders 0755, files readable by all and writable by root only.
+#                     The profile covers the copy of --launcher (the program the caller starts, inside
+#                     the package) and nothing else. Prints the copy's path on stdout: the caller
+#                     points to it once this succeeded, then runs --prune
+#   --path <exe>      an exact executable, root-owned in root-owned folders (none writable by group or others)
 #   --dev <root>      DEVELOPER MACHINES ONLY: the build outputs of a checkout,
 #                     <root>/{,.claude/worktrees/*/}target/{debug,release}/**, which the user can replace:
-#                     this lifts the restriction for anything built there. Named termorcharness-dev-<8 hex>
-#   --remove          unloads and deletes /etc/apparmor.d/<name>
+#                     this lifts the restriction for anything built there
+#   --prune           removes the copies of <base>/<id> other than --keep (the one in use), and their profiles
+#   --remove          unloads the profile <name> and deletes its file; both are kept if it cannot be unloaded
+#   --name <prefix>   profile names are <prefix>-<16 hex of the SHA-256 of the covered real path>
+#                     (default termorcharness, termorcharness-dev for --dev; the full name for --remove)
 #   --print           only print the profile; nothing is copied, written or loaded
 #   --force           go on even when the restriction or AppArmor looks absent
 #
-# The profile is checked by apparmor_parser before anything is written, loaded from a temporary file
-# in /etc/apparmor.d, and moved to its name only once loaded: a failure leaves the previous file and
-# profile as they were. Every command run as root is an absolute path, root-owned (never one of PATH),
-# through sudo when not run as root. Run again with the same arguments: it replaces its own profile.
+# Everything done as root is one step, through sudo when not root. It rebuilds the profile from its
+# own arguments, attaches it to the real path (symbolic links resolved, the file and every folder
+# above it root-owned and not writable by group or others), works in root-owned folders only, checks
+# the profile with apparmor_parser, writes it as a dot file of /etc/apparmor.d (skipped at boot),
+# loads it from there and only then gives it its name: a refusal leaves the previous file and profile
+# as they were. The first line of a profile, `# covers: <path>`, names the file it covers, for anyone
+# to read.
+# shellcheck disable=SC2015 # `a && b || fail`: fail always exits, so it never runs after b
 set -eu
-# Every command, root or not, from the system folders: a folder of PATH the user can write never
-# chooses what runs here.
+# Every command from the system folders: a folder of PATH the user can write never chooses what runs.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+umask 022
 
 fail() { printf 'erreur : %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
+say() { printf '%s\n' "$1" >&2; }
+usage() { sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; }
 
-# A path from the command line: absolute, without a control character (a newline would end the
-# profile line, an escape sequence would hide in what is shown).
-check_path() {
-    case "$1" in
-        /*) ;;
-        *) fail "chemin relatif refusé : $1 (un chemin absolu est attendu)" ;;
+# A value from the command line: no control character (a newline would end the profile line, an
+# escape sequence would hide in what is shown).
+check_text() {
+    case "$2" in
+        *[[:cntrl:]]*) fail "caractère de contrôle refusé dans $1" ;;
     esac
+}
+
+check_absolute() {
+    check_text "$1" "$2"
+    case "$2" in
+        /*) ;;
+        *) fail "$1 : un chemin absolu est attendu ($2)" ;;
+    esac
+}
+
+check_prefix() {
     case "$1" in
-        *[[:cntrl:]]*) fail "caractère de contrôle refusé dans un chemin" ;;
+        *[!A-Za-z0-9._-]*|.*|'') fail "nom de profil invalide : $1 (lettres, chiffres, . _ -)" ;;
     esac
 }
 
@@ -54,222 +73,322 @@ literal() {
     printf '%s\n' "$1" | sed 's/[][\\*?{}^,"@]/\\&/g'
 }
 
-hash8() {
-    printf '%s' "$1" | sha256sum | cut -c1-8
+hash16() {
+    printf '%s' "$1" | sha256sum | cut -c1-16
 }
 
-# Whether `$1` and every folder above it are owned by root and writable by no one else: what the
-# user cannot replace. Symbolic links resolved: AppArmor attaches to the real path.
-owned_by_root() {
-    p=$(readlink -f -- "$1") || return 1
+# The real path of `$1` when it and every folder above it are owned by root and writable by no one
+# else (what no other account can replace); fails otherwise.
+root_real() {
+    real=$(realpath -e -- "$1") || return 1
+    p=$real
     while :; do
         # shellcheck disable=SC2046 # two words wanted: owner and octal mode
         set -- $(stat -c '%u %a' -- "$p") || return 1
         [ "$1" = 0 ] && [ $((0$2 & 022)) = 0 ] || return 1
-        [ "$p" = / ] && return 0
+        [ "$p" = / ] && break
         p=$(dirname -- "$p")
     done
+    printf '%s\n' "$real"
 }
 
-# A program run as root, from the system folders only: never resolved from the user's PATH.
-trusted() {
-    for dir in /usr/sbin /sbin /usr/bin /bin; do
-        if [ -f "$dir/$1" ] && [ -x "$dir/$1" ] && owned_by_root "$dir/$1"; then
-            printf '%s\n' "$dir/$1"
-            return 0
-        fi
-    done
-    fail "$1 introuvable dans /usr/sbin, /sbin, /usr/bin ou /bin (appartenant à root, non modifiable par d'autres)"
-}
-
-nl='
-'
-name="" paths="" globs="" print=0 force=0 dev="" package="" into="" pointer="" remove=0
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --name) [ $# -ge 2 ] || fail "--name attend un nom"; name="$2"; shift 2 ;;
-        --path) [ $# -ge 2 ] || fail "--path attend un chemin"; check_path "$2"; paths="$paths$2$nl"; shift 2 ;;
-        --package) [ $# -ge 2 ] || fail "--package attend un dossier"; check_path "$2"; package="$2"; shift 2 ;;
-        --into) [ $# -ge 2 ] || fail "--into attend un dossier"; check_path "$2"; into="${2%/}"; shift 2 ;;
-        --pointer) [ $# -ge 2 ] || fail "--pointer attend un fichier"; check_path "$2"; pointer="$2"; shift 2 ;;
-        --dev) [ $# -ge 2 ] || fail "--dev attend le dossier du dépôt"; check_path "$2"; dev="${2%/}"; shift 2 ;;
-        --remove) remove=1; shift ;;
-        --print) print=1; shift ;;
-        --force) force=1; shift ;;
-        -h|--help) usage; exit 0 ;;
-        *) fail "option inconnue : $1 (voir --help)" ;;
-    esac
-done
-
-modes=0
-for mode in "$paths" "$package" "$dev"; do
-    [ -z "$mode" ] || modes=$((modes + 1))
-done
-[ "$remove" = 1 ] && modes=$((modes + 1))
-[ "$modes" = 1 ] || fail "un seul de --package, --path, --dev ou --remove (voir --help)"
-
-copy=""
-if [ -n "$package" ]; then
-    [ -n "$into" ] || fail "--package attend --into <dossier de base>"
-    [ -n "$name" ] || fail "--package attend --name <préfixe du profil>"
-    package=$(readlink -f -- "$package") || fail "paquet introuvable : $package"
-    [ -f "$package/harness.json" ] || fail "$package/harness.json introuvable : pas un paquet du harness"
-    program=$(sed -n 's/.*"program"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$package/harness.json" | head -n 1)
-    case "$program" in
-        ''|/*|..|../*|*/..|*/../*) fail "$package/harness.json : programme de lancement invalide : $program" ;;
-    esac
-    [ -f "$package/$program" ] || fail "$package/$program introuvable"
-    id=$(hash8 "$(dirname -- "$package")")
-    name="$name-$id"
-    copy="$into/$id/$(basename -- "$package")"
-    check_path "$copy"
-    # The daemon is its own sandbox launcher (`--termorcharness-sandbox-launch`): the only
-    # executable that creates the namespaces.
-    paths="$copy/$program$nl"
-elif [ -n "$dev" ]; then
-    [ -n "$name" ] || name="termorcharness-dev-$(hash8 "$dev")"
-    globs="$(literal "$dev")/{,.claude/worktrees/*/}target/{debug,release}/**$nl"
-    {
-        echo "ATTENTION : --dev accorde les espaces de noms utilisateur à tout ce qui est compilé dans"
-        echo "  $dev/target et ses worktrees, des dossiers que ton compte peut modifier : la restriction"
-        echo "  d'Ubuntu est affaiblie pour ces fichiers. Réservé à une machine de développement."
-    } >&2
-elif [ -n "$paths" ]; then
-    [ -n "$name" ] || name="termorcharness-$(hash8 "$(printf '%s' "$paths" | head -n 1)")"
-fi
-case "$name" in
-    *[!A-Za-z0-9._-]*|.*|'') fail "nom de profil invalide : $name (lettres, chiffres, . _ -)" ;;
-esac
-target="/etc/apparmor.d/$name"
-
-# An exact path that the user can replace would carry the exception to any program put there.
-if [ -n "$paths" ] && [ -z "$package" ] && [ "$print" = 0 ]; then
-    printf '%s' "$paths" | while IFS= read -r exe; do
-        [ -f "$exe" ] || fail "$exe introuvable"
-        owned_by_root "$exe" || fail "$exe ou un dossier au-dessus n'appartient pas à root ou est modifiable par d'autres : le profil couvrirait tout programme mis à sa place. Installe le binaire dans un dossier de root (termorcli : scripts/install.sh), ou --dev sur une machine de développement"
-    done
-fi
-
-profile() {
+profile() { # name, attachment (AppArmor text), covered path (empty for --dev)
+    [ -z "$3" ] || printf '# covers: %s\n' "$3"
     printf '# Written by scripts/linux-apparmor-profile.sh of termorcharness: run it again rather than editing.\n'
-    printf '# Grants user namespaces to the harness executables only, under\n'
-    printf '# kernel.apparmor_restrict_unprivileged_userns = 1.\n\n'
+    printf '# Grants user namespaces under kernel.apparmor_restrict_unprivileged_userns = 1.\n\n'
     printf 'abi <abi/4.0>,\n'
-    printf 'include <tunables/global>\n'
-    n=0
-    {
-        printf '%s' "$paths" | while IFS= read -r exe; do literal "$exe"; done
-        printf '%s' "$globs"
-    } | while IFS= read -r attach; do
-        n=$((n + 1))
-        printf '\nprofile %s-%s "%s" flags=(unconfined) {\n' "$name" "$n" "$attach"
-        printf '  userns,\n\n'
-        printf '  include if exists <local/%s>\n' "$name"
-        printf '}\n'
-    done
+    printf 'include <tunables/global>\n\n'
+    printf 'profile %s "%s" flags=(unconfined) {\n' "$1" "$2"
+    printf '  userns,\n\n'
+    printf '  include if exists <local/%s>\n' "$1"
+    printf '}\n'
 }
 
-if [ "$print" = 1 ]; then
-    [ "$remove" = 1 ] && fail "--print ne s'applique pas à --remove"
-    [ -z "$paths" ] || [ -n "$package" ] || echo "(--print : propriétaire des chemins non vérifié)" >&2
-    profile
-    exit 0
-fi
+dev_glob() {
+    printf '%s/{,.claude/worktrees/*/}target/{debug,release}/**' "$(literal "$1")"
+}
 
-if [ "$force" = 0 ] && [ "$remove" = 0 ]; then
+# Whether the restriction is there and a profile can be loaded here; exits when not.
+check_machine() {
     restrict=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)
     if [ "$restrict" != 1 ]; then
-        echo "kernel.apparmor_restrict_unprivileged_userns est absent ou à 0 : les espaces de noms utilisateur ne sont pas restreints, aucun profil n'est nécessaire (--force pour l'écrire quand même)."
+        echo "kernel.apparmor_restrict_unprivileged_userns est absent ou à 0 : les espaces de noms utilisateur ne sont pas restreints, aucun profil n'est nécessaire (--force pour l'écrire quand même)." >&2
         exit 0
     fi
     if [ ! -d /sys/kernel/security/apparmor ]; then
-        echo "erreur : la restriction est active mais AppArmor n'est pas visible ici (securityfs absent, souvent un conteneur) : le profil ne peut pas être chargé depuis cette machine. Il se charge sur l'hôte ; voir les remèdes pour un conteneur dans docs/agents/linux.md de termorcharness." >&2
+        say "erreur : la restriction est active mais AppArmor n'est pas visible ici (securityfs absent, souvent un conteneur) : aucun profil ne peut être chargé depuis cette machine. Le remède vaut pour un harness lancé sur l'hôte seulement (docs/agents/linux.md de termorcharness)."
         exit 2
     fi
-fi
+}
 
-parser=$(trusted apparmor_parser)
-run_install=$(trusted install)
-run_mv=$(trusted mv)
-run_rm=$(trusted rm)
-if [ "$(id -u)" != 0 ]; then
-    sudo=$(trusted sudo)
-fi
-as_root() {
-    if [ "$(id -u)" = 0 ]; then
-        "$@"
-    else
-        "$sudo" "$@"
+# Without this second restriction, any unconfined process may switch to a profile by its name.
+warn_transitions() {
+    case "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_unconfined 2>/dev/null || true)" in
+        1) ;;
+        *) say "ATTENTION : kernel.apparmor_restrict_unprivileged_unconfined est à 0 ou absent : un processus non confiné, de n'importe quel compte, peut passer à ce profil par son nom (aa-exec -p <nom>) et obtenir les espaces de noms utilisateur sans être le harness. Pour l'empêcher, si ce noyau a ce réglage : sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=1, gardé dans /etc/sysctl.d. Ce script ne le change pas." ;;
+    esac
+}
+
+# The names of the loaded profiles (readable by root only on Ubuntu).
+is_loaded() {
+    list=$(sed 's/ ([^ ]*)$//' /sys/kernel/security/apparmor/profiles) \
+        || fail "liste des profils chargés illisible (/sys/kernel/security/apparmor/profiles)"
+    printf '%s\n' "$list" | grep -qxF -- "$1"
+}
+
+# Unloads the profile `$1` if it is loaded; fails when the kernel refuses.
+unload() {
+    if is_loaded "$1"; then
+        printf '%s' "$1" > /sys/kernel/security/apparmor/.remove || return 1
+        if is_loaded "$1"; then return 1; fi
     fi
 }
 
-if [ "$remove" = 1 ]; then
-    [ -n "$name" ] || fail "--remove attend --name <nom>"
-    if [ ! -e "$target" ]; then
-        echo "$target absent : rien à retirer."
-        exit 0
-    fi
-    as_root "$parser" -R -K "$target" || echo "    (profil $name déjà absent du noyau)"
-    as_root "$run_rm" -f -- "$target"
-    echo "Profil $name retiré."
-    exit 0
-fi
+# As root: writes, checks and loads the profile `$1` attached to `$2`, covering `$3`.
+load() {
+    root_real /etc/apparmor.d > /dev/null \
+        || fail "/etc/apparmor.d n'appartient pas à root ou est modifiable par d'autres"
+    staged=$(mktemp "/etc/apparmor.d/.$1.XXXXXX")
+    profile "$@" > "$staged"
+    chmod 0644 -- "$staged"
+    say "Profil AppArmor /etc/apparmor.d/$1 :"
+    sed 's/^/    /' "$staged" >&2
+    apparmor_parser -Q -K -T "$staged" || fail "profil refusé par apparmor_parser : rien n'a été chargé"
+    apparmor_parser -r -K "$staged" || fail "chargement refusé par apparmor_parser : /etc/apparmor.d/$1 est inchangé"
+    is_loaded "$1" || fail "$1 n'apparaît pas dans les profils chargés après son chargement"
+    mv -f -- "$staged" "/etc/apparmor.d/$1"
+    staged=""
+    say "Profil $1 chargé."
+}
 
-work=$(mktemp)
-staged="/etc/apparmor.d/.$name.new.$$"
-copied=""
+staged="" archive="" copy=""
+# shellcheck disable=SC2317 # run by the EXIT trap
 cleanup() {
-    rm -f "$work"
-    if [ -n "$staged" ] && [ -e "$staged" ]; then as_root "$run_rm" -f -- "$staged"; fi
-    if [ -n "$copied" ] && [ -e "$copied" ]; then as_root "$run_rm" -rf -- "$copied"; fi
+    [ -z "$staged" ] || rm -f -- "$staged"
+    [ -z "$archive" ] || rm -f -- "$archive"
+    [ -z "$copy" ] || rm -rf -- "$copy"
 }
-trap cleanup EXIT
-profile > "$work"
-# Checked by the parser before anything is written: no cache, nothing loaded.
-"$parser" -Q -K -T "$work" || fail "profil refusé par apparmor_parser : rien n'a été écrit"
 
-if [ -n "$package" ]; then
-    run_mkdir=$(trusted mkdir)
-    run_cp=$(trusted cp)
-    run_chown=$(trusted chown)
-    run_chmod=$(trusted chmod)
-    above="$into"
+# As root, from stdin: the tar of a package made with the caller's rights. Only regular files and
+# folders are accepted, so nothing extracted can point or write outside the new copy.
+copy_from_stdin() {
+    case "$label" in
+        ''|.*|*/*) fail "nom de paquet invalide : $label" ;;
+    esac
+    check_text "le nom du paquet" "$label"
+    case "$program" in
+        ''|/*|.|..|./*|../*|*/.|*/..|*/./*|*/../*) fail "programme invalide : $program" ;;
+    esac
+    check_text "le programme" "$program"
+    case "$id" in
+        *[!0-9a-f]*) fail "identifiant invalide : $id" ;;
+    esac
+    [ "${#id}" = 16 ] || fail "identifiant invalide : $id"
+    check_absolute --into "$into"
+    above=$into
     while [ ! -e "$above" ]; do above=$(dirname -- "$above"); done
-    owned_by_root "$above" || fail "$above appartient à un autre que root ou est modifiable par d'autres : choisis un --into sous un dossier de root"
-    echo "Copie de $package dans $copy (root, non modifiable par d'autres)"
-    as_root "$run_mkdir" -p -m 0755 -- "$into/$id"
-    copied="$into/$id/.$(basename -- "$package").new.$$"
-    as_root "$run_cp" -RP -- "$package" "$copied"
-    as_root "$run_chown" -R root:root -- "$copied"
-    as_root "$run_chmod" -R go-w -- "$copied"
-    if [ -e "$copy" ]; then
-        as_root "$run_mv" -T -- "$copy" "$copied.old"
-        as_root "$run_mv" -T -- "$copied" "$copy"
-        as_root "$run_rm" -rf -- "$copied.old"
-    else
-        as_root "$run_mv" -T -- "$copied" "$copy"
+    root_real "$above" > /dev/null \
+        || fail "$above appartient à un autre que root ou est modifiable par d'autres : choisis un --into sous un dossier de root"
+    mkdir -p -- "$into"
+    base=$(root_real "$into") || fail "$into n'appartient pas à root ou est modifiable par d'autres"
+    dir="$base/$id"
+    [ -d "$dir" ] || mkdir -m 0755 -- "$dir"
+    [ "$(root_real "$dir")" = "$dir" ] || fail "$dir n'appartient pas à root ou est modifiable par d'autres"
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    archive=$(mktemp "$dir/.archive.XXXXXX")
+    cat > "$archive"
+    tar -tf "$archive" > /dev/null || fail "archive du paquet illisible"
+    if tar -tvf "$archive" | cut -c1 | grep -qv '^[-d]$'; then
+        fail "le paquet ne doit contenir que des fichiers et des dossiers (ni lien, ni fichier spécial)"
     fi
-    copied=""
-    owned_by_root "$copy/$program" || fail "$copy/$program n'est pas protégé en écriture après la copie"
-fi
+    copy=$(mktemp -d "$dir/$label.XXXXXX")
+    say "Copie du paquet dans $copy (root, non modifiable par d'autres)"
+    tar -xf "$archive" -C "$copy" --no-same-owner --no-same-permissions
+    [ -z "$(find "$copy" ! -type f ! -type d -print)" ] || fail "la copie contient autre chose que des fichiers et des dossiers"
+    chown -R root:root -- "$copy"
+    find "$copy" -type d -exec chmod 0755 {} +
+    find "$copy" -type f -exec chmod a+rX,go-w,ug-s {} +
+    exe="$copy/$program"
+    [ -f "$exe" ] && [ -x "$exe" ] || fail "$program absent ou non exécutable dans la copie"
+    [ "$(root_real "$exe")" = "$exe" ] || fail "$exe n'est pas protégé en écriture après la copie"
+    load "$prefix-$(hash16 "$exe")" "$(literal "$exe")" "$exe"
+    printf '%s\n' "$copy"
+    copy=""
+}
 
-echo "Profil AppArmor $target :"
-sed 's/^/    /' "$work"
-as_root "$run_install" -o root -g root -m 0644 -- "$work" "$staged"
-# Loaded from the staged file (a dot file, skipped when the folder is loaded at boot): a refusal
-# leaves the previous file and the profile already loaded untouched.
-as_root "$parser" -r -K "$staged" || fail "chargement refusé par apparmor_parser : $target est inchangé"
-as_root "$run_mv" -f -- "$staged" "$target"
-staged=""
-echo "Profil $name chargé : seuls les exécutables ci-dessus peuvent créer des espaces de noms utilisateur."
-
-if [ -n "$package" ]; then
-    for old in "$into/$id"/*; do
-        [ "$old" = "$copy" ] || [ ! -e "$old" ] || as_root "$run_rm" -rf -- "$old"
+# As root: removes the copies of the installation of `--keep`, except it, and their profiles.
+prune() {
+    check_absolute --into "$into"
+    check_absolute --keep "$keep"
+    base=$(root_real "$into") || fail "$into n'appartient pas à root ou est modifiable par d'autres"
+    kept=$(root_real "$keep") || fail "$keep introuvable ou modifiable par d'autres"
+    dir=$(dirname -- "$kept")
+    id=$(basename -- "$dir")
+    case "$id" in
+        *[!0-9a-f]*) fail "$keep n'est pas une copie de $base/<id>/" ;;
+    esac
+    [ -d "$kept" ] && [ "${#id}" = 16 ] && [ "$(dirname -- "$dir")" = "$base" ] \
+        || fail "$keep n'est pas une copie de $base/<id>/"
+    status=0
+    for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [ -e "$entry" ] && [ "$entry" != "$kept" ] || continue
+        held=0
+        for file in /etc/apparmor.d/"$prefix"-*; do
+            [ -f "$file" ] || continue
+            case "$(sed -n '1s/^# covers: //p' "$file")" in
+                "$entry"/*)
+                    if unload "$(basename -- "$file")"; then
+                        rm -f -- "$file"
+                    else
+                        say "profil $(basename -- "$file") impossible à décharger : gardé, ainsi que $entry"
+                        held=1 status=1
+                    fi
+                    ;;
+            esac
+        done
+        if [ "$held" = 0 ]; then
+            rm -rf -- "$entry"
+            say "Ancienne copie retirée : $entry"
+        fi
     done
-    if [ -n "$pointer" ]; then
-        printf '%s\n' "$copy" > "$pointer.new.$$"
-        mv -f "$pointer.new.$$" "$pointer"
-        echo "$pointer désigne maintenant $copy"
+    return "$status"
+}
+
+remove() {
+    [ -n "$name" ] || fail "--remove attend --name <nom>"
+    check_prefix "$name"
+    unload "$name" || fail "le noyau refuse de décharger $name : /etc/apparmor.d/$name est gardé"
+    if [ -e "/etc/apparmor.d/$name" ]; then
+        rm -f -- "/etc/apparmor.d/$name"
+        say "Profil $name retiré."
+    else
+        say "Profil $name absent du noyau ou déchargé ; /etc/apparmor.d/$name était absent."
     fi
-fi
+}
+
+pick() {
+    [ -z "$mode" ] || fail "un seul de --package, --path, --dev, --prune ou --remove (voir --help)"
+    mode=$1
+}
+
+parse() {
+    mode="" target="" name="" launcher="" into="" keep="" label="" program="" id="" print=0 force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --package|--path|--dev|--copy-from-stdin)
+                [ $# -ge 2 ] || fail "$1 attend une valeur"; pick "${1#--}"; target="$2"; shift 2 ;;
+            --launcher) [ $# -ge 2 ] || fail "--launcher attend un fichier"; launcher="$2"; shift 2 ;;
+            --into) [ $# -ge 2 ] || fail "--into attend un dossier"; into="${2%/}"; shift 2 ;;
+            --keep) [ $# -ge 2 ] || fail "--keep attend un dossier"; keep="$2"; shift 2 ;;
+            --name) [ $# -ge 2 ] || fail "--name attend un nom"; name="$2"; shift 2 ;;
+            --program) [ $# -ge 2 ] || fail "--program attend un chemin"; program="$2"; shift 2 ;;
+            --id) [ $# -ge 2 ] || fail "--id attend un identifiant"; id="$2"; shift 2 ;;
+            --prune|--remove) pick "${1#--}"; shift ;;
+            --print) print=1; shift ;;
+            --force) force=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) fail "option inconnue : $1 (voir --help)" ;;
+        esac
+    done
+}
+
+main() {
+    self=$(realpath -e -- "$0")
+    parse "$@"
+    [ -n "$mode" ] || fail "un de --package, --path, --dev, --prune ou --remove est attendu (voir --help)"
+    prefix=${name:-termorcharness}
+    [ "$mode" = dev ] && [ -z "$name" ] && prefix=termorcharness-dev
+    [ "$mode" = remove ] || check_prefix "$prefix"
+    case "$print:$mode" in
+        1:prune|1:remove) fail "--print ne s'applique qu'à --package, --path et --dev" ;;
+    esac
+    root=0
+    [ "$(id -u)" != 0 ] || root=1
+
+    case "$mode" in
+        copy-from-stdin)
+            [ "$root" = 1 ] || fail "--copy-from-stdin est l'étape root de --package : lance --package"
+            label=$target
+            copy_from_stdin
+            return
+            ;;
+        package)
+            [ -n "$launcher" ] || fail "--package attend --launcher <programme lancé>"
+            [ -n "$into" ] || fail "--package attend --into <dossier de base>"
+            check_absolute --package "$target"
+            check_absolute --launcher "$launcher"
+            check_absolute --into "$into"
+            package=$(realpath -e -- "$target") && [ -d "$package" ] || fail "paquet introuvable : $target"
+            exe=$(realpath -e -- "$launcher") || fail "$launcher introuvable"
+            case "$exe" in
+                "$package"/*) ;;
+                *) fail "$launcher n'est pas dans le paquet $package" ;;
+            esac
+            [ -f "$exe" ] && [ -x "$exe" ] || fail "$launcher n'est pas un fichier exécutable"
+            program=${exe#"$package"/}
+            id=$(hash16 "$(dirname -- "$package")")
+            label=$(basename -- "$package")
+            if [ "$print" = 1 ]; then
+                covered="$into/$id/$label.XXXXXX/$program"
+                say "(--print : le suffixe XXXXXX de la copie est tiré au hasard à l'installation)"
+                profile "$prefix-$(hash16 "$covered")" "$(literal "$covered")" "$covered"
+                return
+            fi
+            # Read with the caller's rights: as root, a folder another account can change
+            # could make it copy files that account may not read.
+            [ "$root" = 0 ] || fail "--package se lance avec le compte qui possède le paquet, jamais en root : le paquet est lu avec ses droits"
+            [ "$force" = 1 ] || check_machine
+            warn_transitions
+            say "Copie de $package en root dans $into/$id/, puis profil pour son $program (sudo)"
+            tar -C "$package" -cf - . | sudo -- /bin/sh "$self" --copy-from-stdin "$label" \
+                --program "$program" --id "$id" --into "$into" --name "$prefix"
+            return
+            ;;
+        path)
+            check_absolute --path "$target"
+            if [ "$print" = 1 ]; then
+                exe=$(realpath -e -- "$target") || fail "$target introuvable"
+                profile "$prefix-$(hash16 "$exe")" "$(literal "$exe")" "$exe"
+                return
+            fi
+            exe=$(root_real "$target") \
+                || fail "$target introuvable, ou lui ou un dossier au-dessus n'appartient pas à root ou est modifiable par d'autres : le profil couvrirait tout programme mis à sa place. Installe le binaire dans un dossier de root (termorcli : scripts/install.sh), ou --dev sur une machine de développement"
+            [ -f "$exe" ] && [ -x "$exe" ] || fail "$exe n'est pas un fichier exécutable"
+            ;;
+        dev)
+            check_absolute --dev "$target"
+            dev=$(realpath -e -- "$target") || fail "$target introuvable"
+            if [ "$print" = 1 ]; then
+                profile "$prefix-$(hash16 "$dev")" "$(dev_glob "$dev")" ""
+                return
+            fi
+            say "ATTENTION : --dev accorde les espaces de noms utilisateur à tout ce qui est compilé dans $dev/target et ses worktrees, des dossiers que ton compte peut modifier : la restriction d'Ubuntu est affaiblie pour ces fichiers. Réservé à une machine de développement."
+            ;;
+        prune)
+            [ -n "$into" ] && [ -n "$keep" ] || fail "--prune attend --into <dossier de base> et --keep <copie gardée>"
+            ;;
+    esac
+
+    case "$mode" in
+        path|dev)
+            [ "$force" = 1 ] || check_machine
+            # Checked once: the root step after sudo goes on as with --force.
+            [ "$root:$force" = 1:1 ] || warn_transitions
+            [ "$root" = 1 ] || exec sudo -- /bin/sh "$self" "$@" --force
+            ;;
+    esac
+    [ "$root" = 1 ] || exec sudo -- /bin/sh "$self" "$@"
+
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    case "$mode" in
+        path) load "$prefix-$(hash16 "$exe")" "$(literal "$exe")" "$exe" ;;
+        dev) load "$prefix-$(hash16 "$dev")" "$(dev_glob "$dev")" "" ;;
+        prune) prune ;;
+        remove) remove ;;
+    esac
+}
+
+# Read whole before it runs: an edit of this file during the root step changes nothing.
+main "$@"; exit
