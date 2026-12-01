@@ -6,7 +6,7 @@
 > Code and Codex itself, it records what `termorcharness programs --json` says termorcharness would run.
 
 The separate [native orchestration campaign](termorcharness-orchestration.md)
-measures four termorcharness workflows through `termorcharnessd`, with exact Git delivery.
+measures two termorcharness workflows (solo and delegation) through `termorcharnessd`, with exact Git delivery.
 The external Codex CLI control can be selected independently with
 `--codex-baseline`.
 

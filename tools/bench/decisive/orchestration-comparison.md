@@ -38,9 +38,9 @@ actions, and whether a human had to intervene.
 
 ### termorcharness orchestration arms
 
-For the termorcharness campaign, preregister four separate arms on the same task and
-base commit: solo, the existing delegation workflow, automatic fixed plans,
-and plans that may add a step after a discovery. Record the effective flags and
+For the termorcharness campaign, preregister two separate arms on the same task and
+base commit: solo and the existing delegation workflow (the automatic-plan arms
+were removed on 01/12/2026 with the features they measured). Record the effective flags and
 verify that each assignment actually exercised its intended mode; an arm that
 cannot be enabled or a task that never delegates is not evidence for that mode.
 Include simple tasks, independent writes, and tasks with a deliberately late
@@ -94,24 +94,6 @@ happy-path demo and the existing solo-versus-workers benchmark against the same
 set of seeded faults. Report which faults each method detects, false alarms on
 clean runs, and evaluation cost.
 
-## Reproduce the termorcharness join check
-
-Run with Git supporting `merge-tree --write-tree`, a working native termorcharness
-sandbox and Python.
-
-```sh
-TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test --locked --bin termorcharness \
-  a_cli_plan_combines_disjoint_changes_and_blocks_a_conflicting_join -- --nocapture
-```
-
-The test drives the CLI's worker source with a fixed script. It checks clean
-combination, overlapping edits, and the same clean plan with automatic
-combination disabled on the join. It verifies the worker checkpoint
-and checks that the original checkout and the coordinator's checkout retain
-their original contents. On a conflict it checks the journal and verifies that
-no join worktree was created. If the sandbox reports a skip, it supplies no
-execution evidence.
-
 The existing [Harbor protocol](protocol.json) measures the termorcharness workers
 toggle. It does not register Orca or T3 Code arms.
 
@@ -123,7 +105,8 @@ toggle. It does not register Orca or T3 Code arms.
 | Orca 1.4.214, source archive SHA-256 `cb2e02e7a9b3f850a72d9f8ce18b1eeb7e3002178291fed3de7f4253e309a9f7` | Upstream `orchestration-task-dispatch-invariant.test.ts` and `worker-lifecycle-recovery.test.ts` | 8 tests passed. The selected tests cover dispatch state, capability revocation, and recovery when a worker or its start or stop receipt becomes uncertain. |
 | T3 Code, `24e77473` | Upstream `OrchestratorMcpToolkit.integration.test.ts` and `DelegatedCompletionDelivery.test.ts` | 52 tests passed. The selected tests cover the MCP surface and delivery of delegated results. |
 
-Each row uses that runtime's own probes. These runs establish observed
+The termorcharness row exercised plan combine, removed on 01/12/2026 with its CLI test; a join in termorcharness is now
+the coordinator's own integration. Each row uses that runtime's own probes. These runs establish observed
 capabilities and inform the common fixture above. A head-to-head result
 requires running that fixture through each runtime and checking the submitted
 tree, including the coordinator's final delivery.

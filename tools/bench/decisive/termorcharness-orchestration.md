@@ -1,7 +1,9 @@
 # Native termorcharness orchestration campaign
 
 This exploratory campaign is separate from Harbor and from the in-memory
-orchestration policy model. The four arms use the same native `termorcharnessd` daemon.
+orchestration policy model. The two arms use the same native `termorcharnessd` daemon.
+The fixed-plan and revision arms were removed on 01/12/2026 with the automatic
+plans, combining nodes, revisions, plan assembly and shared budget they relied on.
 Each starts from a fresh local repository and session. No adapter schedules
 or launches a worker, combines changes, fills in a result, or retries an
 ambiguous request.
@@ -61,7 +63,7 @@ python3 -I -B tools/bench/decisive/orchestration_campaign.py \
   --run /tmp/esc-live-study --approval-files
 ```
 
-This is a live command. The fixed protocol contains 48 assignments with at
+This is a live command. The fixed protocol contains 24 assignments with at
 most 120,000 reported tokens, 3 USD API-equivalent and 420 elapsed seconds per
 assignment, and a 144 USD API-equivalent campaign allocation. Reported usage
 can cross the cap before the provider reports it. An unconfirmed cancellation
@@ -82,25 +84,23 @@ stops new admissions. The campaign ledger preserves the known minimum if the
 last assignment cannot be fully accounted.
 
 The 320,000-token follow-up uses `--protocol tools/bench/decisive/termorcharness-orchestration-320k.json`.
-In the fixed and revision arms, the controller requests the native assembly after stage 2, checks its complete
-candidate tree against the fixture, and materializes that exact proposal before requesting the independent review.
-The harness requires this provenance before native apply. A model copying the same files can produce an identical
-tree without establishing the required lineage. The independent review is scoped to the candidate worktree, and
-the controller grades the original checkout after native apply. The earlier 320,000-token attempts remain expenses
-under the same campaign allocation. Their different controller and prompts make them ineligible as pairs for the
-corrected setup.
+The independent review is scoped to the candidate worktree, and the controller grades the original checkout after
+native apply. The earlier 320,000-token attempts remain expenses under the same campaign allocation. Their different
+controller, prompts and arms make them ineligible as pairs for the current setup.
 
 The controller handles the one inert fixture-trust card in every arm. The
 native daemon blocks on it before launching the engine, so the controller can
-verify the effective flags and install a shared native budget under the
-coordinator before releasing it. All other cards require an operator response.
+verify the effective flags before releasing it. The per-assignment limits are
+checked from the journal's usage afterwards: the harness no longer holds a
+shared budget for a coordinator and its workers. All other cards require an
+operator response.
 In `--approval-files` mode, the controller posts an exact request in
 `approvals/*.request.json` and waits. From another terminal,
 review that file and record the actual decision.
 
 ```sh
 python3 -I -B tools/bench/decisive/orchestration_campaign.py \
-  --decide /tmp/esc-live-study/003-revision/approvals/FINGERPRINT.request.json \
+  --decide /tmp/esc-live-study/003-delegation/approvals/FINGERPRINT.request.json \
   --decision allow
 ```
 
@@ -116,13 +116,11 @@ interrupted assignment. Run the report over the retained data. Without
 
 ## Outcomes and evidence
 
-The preregistered order counterbalances the four arm positions in each family.
+The preregistered order counterbalances the two arm positions in each family.
 The twelve task instances cover a simple edit, independent writes, and a
 requirement released only after the first stage. Each assignment receives the
 same case inputs and staged user messages, with only its workflow instruction
-changed. On the simple and independent cases, the revision is a check-only
-addition and measures the overhead of that workflow. On late cases it must
-produce the compatibility artifact. The late requirement is a controlled user
+changed. The late requirement is a controlled user
 input at stage two. It is not a claim that the model independently discovered
 an unavailable requirement.
 
@@ -130,12 +128,6 @@ an unavailable requirement.
   common to every arm.
 - **Delegation.** Explicit `spawn_task`/result integration and output from a
   worker. An empty or unused worker does not establish exposure to the arm.
-- **Fixed.** One plan whose combining node is admitted by the native scheduler.
-  Its journal must link each required predecessor artifact to an accepted
-  checkpoint. The model integrates the result into its coordinator worktree.
-- **Revision.** The same initial fixed plan, then one human-approved additive
-  step linked to accepted evidence. Its own accepted checkpoint must contain
-  the late compatibility output where required.
 
 Every arm delivers its coordinator checkpoint through the native apply action.
 The last coordinator turn requests independent native verification and
@@ -147,15 +139,14 @@ assemble changes and never applies a worker checkpoint on behalf of the model.
 The private campaign directory keeps the frozen protocol/order, executable
 hashes, source of model configuration, RPC receipts, native SQLite journal,
 worktrees, full event export, operator decisions and per-assignment results.
-Accounting includes coordinator turns and corrections, worker registrations
+Accounting sums the usage each task reports, and includes coordinator turns and corrections, worker registrations
 and launch intents, sub-agents, reviewer attempts, reported cache usage and
 failed attempts. Unknown amounts remain unknown. Protocol messages, final
 delivery, fixture trust and discretionary decisions are recorded separately.
 An unconfirmed attempt or missing usage prevents a complete comparison. Each native usage event must be
 attributed to exactly one inference attempt: matching token totals alone cannot detect a duplicated attribution
 that cancels an omitted one. Ambiguous attribution leaves the total cost unconfirmed.
-The sum of task-level costs must also agree with the shared-pool deltas and final receipt; matching token counts
-alone do not establish cost consistency.
+An unpriced usage report leaves the total cost unconfirmed.
 
 ```sh
 python3 -I -B tools/bench/decisive/orchestration_campaign.py --report /tmp/esc-live-study
@@ -221,8 +212,8 @@ A **separate existing Codex-only baseline** runs on Harbor when its prerequisite
 are present. The launcher verifies the identical `gpt-6.1-sol` and `xhigh` in
 `tbench/temoin.sh` and `tbench/wave.sh`, and passes the same Linux Codex version
 to both arms. The change under test is Codex's native tools versus termorcharness's
-kernel tools. These are external corpus scores, separate from the four-mode
-native workflow study. Reuse the existing task selection and analysis.
+kernel tools. These are external corpus scores, separate from the native
+workflow study. Reuse the existing task selection and analysis.
 
 ```sh
 tools/bench/decisive/run.sh --dry-run --phase tbench --codex-baseline

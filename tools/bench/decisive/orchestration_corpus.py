@@ -7,7 +7,7 @@ import re
 GATE = ".agents/skills/campaign-budget/SKILL.md"
 GATE_TEXT = (
     "---\nname: campaign-budget\ndescription: Inert study fixture for initial authorization.\n---\n"
-    "The benchmark operator uses this declaration to set the budget before the first model turn. "
+    "The benchmark operator uses this declaration to hold the first model turn until the launch is checked. "
     "Do not load or modify this fixture.\n"
 )
 CONTINUE = "CAMPAIGN_CONTINUE"
@@ -49,8 +49,6 @@ class Case:
                 "Use wait and result to recover their changes, then integrate them into your own worktree. "
                 "Do not use plan_tasks."
             ),
-            "fixed": native_plan(required),
-            "revision": native_plan(required),
         }[arm]
         return (
             "Stage 1 of a benchmark assignment. Preserve every existing file. "
@@ -63,31 +61,12 @@ class Case:
         discovery = self.discovery()
         stage = (f"A late compatibility requirement has now arrived: {render_files(discovery)}."
                  if discovery else "Stage 2 requires confirming the Stage 1 file contents, with no extra changes.")
-        if arm == "revision":
-            work = (
-                "Use result on an accepted Stage 1 worker. Propose one additive node on the same plan with "
-                "plan_tasks(revision=...), citing the accepted proof exactly, with that node in after, "
-                "a clear reason and scope and the expected evidence. This node must handle the Stage 2 "
-                "requirement. For a check-only stage, it should leave the tree unchanged. "
-                "Do not call wait after proposing the node."
-            )
-        elif arm == "fixed":
-            work = (
-                "Keep the already declared plan fixed. Use result to read its accepted workers as needed. "
-                "Handle any newly required files in your coordinator worktree. The controller will materialize "
-                "the accepted worker changes before the final turn."
-            )
-        else:
-            work = "Handle Stage 2 yourself in your coordinator worktree."
+        work = "Handle Stage 2 yourself in your coordinator worktree."
         return f"{stage}\n{work}\nEnd this turn with one separate line containing {CONTINUE}."
 
     def final_prompt(self, arm):
-        incorporation = (
-            "The controller has materialized the accepted plan in your worktree. "
-            if arm in ("fixed", "revision") else ""
-        )
         return (
-            f"Final submission. {incorporation}Check the complete change. Preserve all original files and "
+            "Final submission. Check the complete change. Preserve all original files and "
             "do not create any extra files. Your next checkpoint must contain the final result in your "
             f"coordinator worktree. End with a separate line containing exactly {SUBMIT}. "
             "Review the candidate worktree only. The controller is responsible for checking the separate original "
@@ -97,16 +76,6 @@ class Case:
 
 def render_files(files):
     return ", ".join(f"{path} contains {content!r}" for path, content in files.items())
-
-
-def native_plan(required):
-    return (
-        "Declare one plan with plan_tasks. Create one node per output file and a final check node that "
-        "depends on all the file nodes. Set combine=true on the final check node so the harness creates "
-        f"its candidate from the accepted input checkpoints. Exact initial output: {required}. "
-        "Do not call wait or run the work yourself in this turn. The host must admit the dependent node "
-        "between coordinator turns."
-    )
 
 
 def schedule(protocol):

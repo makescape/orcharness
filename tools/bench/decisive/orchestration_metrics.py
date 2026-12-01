@@ -1,6 +1,5 @@
 """Account for native task and worker attempts without promoting missing usage to zero."""
 from collections import Counter, defaultdict
-import math
 
 from orchestration_host import select
 
@@ -65,7 +64,7 @@ def inference_attempts(rows, starts, terminals, usage, incomplete):
     return sorted(attempts, key=lambda attempt: attempt["seq"])
 
 
-def accounting(rows, owner, model, pool=None):
+def accounting(rows, owner, model):
     registrations = [row for row in select(rows, "task.created")
                      if row["task"] == owner or (row["payload"].get("worker") or {}).get("coordinator") == owner]
     task_ids = {row["task"] for row in registrations}
@@ -81,20 +80,18 @@ def accounting(rows, owner, model, pool=None):
             terminals[turn] = row
         elif row["kind"] == "budget.usage":
             usage[turn].append(row)
-        elif row["kind"] in ("session.start_failed", "engine.execution_unconfirmed", "plan.held", "worker.stopped"):
+        elif row["kind"] in ("session.start_failed", "engine.execution_unconfirmed", "worker.stopped"):
             failures.append(row)
         elif row["kind"].startswith(("agent.", "sub_agent.", "runtime.auxiliary_", "runtime.continued",
                                      "runtime.turn_continued")):
             agent_attempts.append(row)
-    known_tokens, known_usd, cache_read = 0, 0.0, 0
-    unmeasured = select(rows, "budget.pool_unmeasured", owner)
-    incomplete = [f"unmeasured pool activity at journal seq {row['seq']}" for row in unmeasured]
-    for row in select(rows, "budget.pool_usage", owner):
-        delta = row["payload"]["delta"]
-        known_tokens += delta["tokens"]
-        known_usd += delta["knownUsd"]
-        if delta["usd"] is None:
-            incomplete.append(f"unpriced pool delta at journal seq {row['seq']}")
+    cache_read = 0
+    incomplete = []
+    reported = [report["payload"]["added"] for reports in usage.values() for report in reports]
+    known_tokens = sum(added["tokens"] for added in reported)
+    known_usd = sum(added["usd"] for added in reported if added["usd"] is not None)
+    if any(added["usd"] is None for added in reported):
+        incomplete.append("some task usage is unpriced")
     turns = []
     for key, row in starts.items():
         end = terminals.get(key)
@@ -123,22 +120,6 @@ def accounting(rows, owner, model, pool=None):
             incomplete.append(f"plan attempt at journal seq {row['seq']} has no registered worker")
     if not starts:
         incomplete.append("no model turns observed")
-    if pool is None:
-        incomplete.append("no final native budget receipt")
-    elif (
-        not pool.get("tokensComplete")
-        or not pool.get("usdComplete")
-        or pool.get("knownTokens") != known_tokens
-        or not math.isclose(pool.get("knownUsd", -1), known_usd, abs_tol=1e-8)
-    ):
-        incomplete.append("native budget receipt is incomplete or disagrees with recorded deltas")
-    local_tokens = sum(report["payload"]["added"]["tokens"] for reports in usage.values() for report in reports)
-    if local_tokens != known_tokens:
-        incomplete.append("task usage and shared pool tokens disagree")
-    local_costs = [report["payload"]["added"]["usd"] for reports in usage.values() for report in reports]
-    if (any(cost is None for cost in local_costs)
-            or not math.isclose(sum(cost for cost in local_costs if cost is not None), known_usd, abs_tol=1e-8)):
-        incomplete.append("task usage and shared pool cost disagree or are incomplete")
     attempts = inference_attempts(rows, starts, terminals, usage, incomplete)
     attributed = Counter((attempt["task"], attempt["turn"], seq)
                          for attempt in attempts for seq in attempt["usageSequences"])
@@ -161,53 +142,12 @@ def accounting(rows, owner, model, pool=None):
 def workflow_issues(rows, owner, arm, case, verify_file):
     declared = select(rows, "plan.declared", owner)
     workers = select(rows, "worker.spawned", owner)
-    revisions = select(rows, "plan.revised", owner)
-    accepted = {row["payload"]["node"]: row["payload"]["accepted"]["commit"]
-                for row in select(rows, "plan.node", owner) if row["payload"].get("accepted")}
     if arm == "solo":
         delegated = select(rows, "agent.started", owner)
-        return ["solo launched or planned delegated work"] if declared or workers or revisions or delegated else []
-    if arm == "delegation":
-        if declared or revisions or any(row["payload"].get("plan") for row in workers):
-            return ["delegation used a plan"]
-        checkpoints = {row["payload"].get("checkpoint") for row in select(rows, "turn.finished")
-                       if row["task"] in {worker["payload"]["task"] for worker in workers}}
-        return [f"no delegated worker produced {name}" for name, content in case.parts().items()
-                if not any(verify_file(commit, name, content) for commit in checkpoints)]
-    if len(declared) != 1 or not isinstance(declared[0]["payload"].get("automatic"), dict):
-        return ["missing a unique native automatic plan"]
-    plan_nodes = declared[0]["payload"]["nodes"]
-    combines = [node for node in plan_nodes if node.get("combine") and node.get("after")]
-    if len(combines) != 1:
-        return ["missing the required combining node"]
-    check = combines[0]
-    launched = [row for row in workers if row["payload"].get("node") == check["id"]]
-    if len(launched) != 1 or launched[0]["payload"].get("toolId") != "plan.auto-advance":
-        return ["the join was not admitted by the native scheduler"]
-    if check["id"] not in accepted or any(
-        not verify_file(accepted[check["id"]], name, content) for name, content in case.parts().items()
-    ):
-        return ["the combining checkpoint lacks the expected predecessor files"]
-    inputs = launched[0]["payload"].get("combine", {}).get("merged", [])
-    if not set(check["after"]).issubset({part["node"] for part in inputs}):
-        return ["the native join did not record all its inputs"]
-    if any(not any(
-        part.get("to") is not None
-        and accepted.get(part["node"]) == part["to"]
-        and verify_file(part["to"], name, content)
-        for part in inputs
-    ) for name, content in case.parts().items()):
-        return ["a required file had no accepted predecessor provenance"]
-    if arm == "fixed":
-        return ["the fixed plan was revised"] if revisions else []
-    proposals = {row["payload"]["proposalId"]: row["payload"]["proposal"]
-                 for row in select(rows, "plan.revision_proposed", owner)}
-    if len(revisions) != 1 or revisions[0]["payload"]["proposalId"] not in proposals:
-        return ["missing a unique approved additive revision"]
-    revision = proposals[revisions[0]["payload"]["proposalId"]]["revision"]
-    node = revision["task"]["id"]
-    if node not in accepted or any(
-        not verify_file(accepted[node], name, content) for name, content in case.discovery().items()
-    ):
-        return ["the additive worker did not produce its required evidence"]
-    return []
+        return ["solo launched or planned delegated work"] if declared or workers or delegated else []
+    if declared or any(row["payload"].get("plan") for row in workers):
+        return ["delegation used a plan"]
+    checkpoints = {row["payload"].get("checkpoint") for row in select(rows, "turn.finished")
+                   if row["task"] in {worker["payload"]["task"] for worker in workers}}
+    return [f"no delegated worker produced {name}" for name, content in case.parts().items()
+            if not any(verify_file(commit, name, content) for commit in checkpoints)]
