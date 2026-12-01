@@ -65,7 +65,7 @@ The diagram shows what each machine owns and where each identity is resolved.
  +--------------------------+   driver   +--------------------------+   env filtré   +--------------------+
  |  ENGINES (termorcharness-host)   | ---------> |  lancement du moteur     | -------------> |  moteur sandboxé   |
  |  drivers compilés,       |            |  home de l'instance      |  engine_env +  |  Claude Code,      |
- |  testés par contrat      |            |  + variables déclarées   |  masquage des  |  Codex, ACP noyau  |
+ |  testés par contrat      |            |  + variables déclarées   |  masquage des  |  Codex            |
  +--------------------------+            +--------------------------+  valeurs       +--------------------+
 
  journal de la tâche : task.created.instance, task.engine_changed {fromInstance, toInstance}  (append-only)
