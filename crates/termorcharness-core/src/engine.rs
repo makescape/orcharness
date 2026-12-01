@@ -777,10 +777,11 @@ pub trait Engine: Send {
     /// `last` answers the previous tool call or permission request, if any.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError>;
     /// The stop of the turn about to run, given before its first request. The engine
-    /// looks at it in its receive loop, every [`STOP_POLL`], only once it read that the
-    /// provider took this prompt ([`Engine::prompt_accepted`]), through
-    /// [`StopProbe::check`], and then returns that error at once, its pending tool
-    /// unanswered and its turn left for `stop_with_usage`. Nothing by default: such an
+    /// looks at it in its receive loop, every [`STOP_POLL`], through [`StopProbe::check`],
+    /// usually once it read that the provider took this prompt
+    /// ([`Engine::prompt_accepted`]); Claude Code looks from the start of the request and
+    /// interrupts it itself. It then returns that error at once, its turn left for
+    /// `stop_with_usage`. Nothing by default: such an
     /// engine sees a stop only between two steps.
     fn watch_stop(&mut self, _stop: StopProbe) {}
     /// Drivers with a bounded receive loop also check the guard while waiting.
