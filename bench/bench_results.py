@@ -61,8 +61,9 @@ def lean_totals(lines: list[dict]) -> dict:
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    """A trial killed at its time limit may leave its last line cut: that line alone is dropped."""
-    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    """A trial killed at its time limit may leave its last line cut: that line alone is dropped.
+    Split on "\n" only: `splitlines` also splits on U+2028, which JSON strings may hold raw."""
+    lines = [line for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
     records = [json.loads(line) for line in lines[:-1]]
     try:
         records += [json.loads(line) for line in lines[-1:]]
@@ -194,6 +195,9 @@ def report(runs: list[list[dict]]) -> str:
     # Same tasks, without an infrastructure error on either side: the fair comparison.
     shared = sorted(t for t in by[a] if t in by[b] and not by[a][t]["infra_error"] and not by[b][t]["infra_error"])
     excluded = sorted((set(by[a]) | set(by[b])) - set(shared))
+    if not shared:
+        raise ValueError(f"report: no task judged for both harnesses ({len(excluded)} excluded: "
+                         "infrastructure error or played by one side only)")
     stats = {h: summary([by[h][t] for t in shared]) for h in harnesses}
     out = [
         "# Banc de comparaison leanharness / termorcharness",
@@ -229,9 +233,17 @@ def report(runs: list[list[dict]]) -> str:
 
 
 def repro(first: list[dict], second: list[dict]) -> tuple[bool, str]:
-    """Two runs of the same harness agree when their successes differ by one task at most."""
-    a, b = (sum(1 for r in run if r["success"]) for run in (first, second))
-    return abs(a - b) <= 1, f"réussites : {a} puis {b} (écart {abs(a - b)}, tolérance 1)"
+    """Two runs of the same harness agree when, on the tasks both judged (no infrastructure
+    error), their successes differ by one task at most."""
+    harnesses = [{r["harness"] for r in run} for run in (first, second)]
+    if any(len(h) != 1 for h in harnesses) or harnesses[0] != harnesses[1]:
+        return False, f"harness : un seul et le même attendu des deux côtés, trouvé {harnesses}"
+    valid = [{r["task_id"]: r for r in run if not r["infra_error"]} for run in (first, second)]
+    common = sorted(set(valid[0]) & set(valid[1]))
+    if not common:
+        return False, "aucune tâche jugée dans les deux exécutions"
+    a, b = (sum(1 for t in common if run[t]["success"]) for run in valid)
+    return abs(a - b) <= 1, f"réussites sur {len(common)} tâches communes : {a} puis {b} (écart {abs(a - b)}, tolérance 1)"
 
 
 def main(argv: list[str]) -> int:
@@ -240,7 +252,12 @@ def main(argv: list[str]) -> int:
             print(json.dumps(line, ensure_ascii=False))
         return 0
     if len(argv) == 3 and argv[0] == "report":
-        sys.stdout.write(report([read_jsonl(Path(p)) for p in argv[1:]]))
+        try:
+            text = report([read_jsonl(Path(p)) for p in argv[1:]])
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 1
+        sys.stdout.write(text)
         return 0
     if len(argv) == 3 and argv[0] == "repro":
         ok, message = repro(read_jsonl(Path(argv[1])), read_jsonl(Path(argv[2])))

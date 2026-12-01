@@ -12,7 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const USAGE: &str = "usage: leanharness run (--task <text> | --task-file <file>) --workdir <dir> [options]
 
 options:
-  --max-turns <n>         turn limit (default 50)
+  --max-turns <n>         turn limit: requests to the model (default 50)
+  --max-tool-calls <n>    bash calls run at most; the next one is not run and the run stops
+                          (default: no limit)
   --model <id>            Claude model (default claude-opus-5-5)
   --max-tokens <n>        max output tokens per turn (default 8192)
   --temperature <f>       sampling temperature (default: API default)
@@ -76,6 +78,7 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
         journal: PathBuf::new(),
         model: "claude-opus-5-5".into(),
         max_turns: 50,
+        max_tool_calls: None,
         max_tokens: 8192,
         temperature: None,
         cache: true,
@@ -107,6 +110,7 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
             }
             "--workdir" => cfg.workdir = PathBuf::from(value),
             "--max-turns" => cfg.max_turns = num(value)? as u32,
+            "--max-tool-calls" => cfg.max_tool_calls = Some(num(value)? as u32),
             "--model" => cfg.model = value.clone(),
             "--max-tokens" => cfg.max_tokens = num(value)? as u32,
             "--temperature" => {
@@ -200,7 +204,7 @@ fn main() -> ExitCode {
             println!("{summary}");
             match stop.as_str() {
                 "end_turn" | "stop_sequence" => ExitCode::SUCCESS,
-                "max_turns" => ExitCode::from(3),
+                "max_turns" | "max_tool_calls" => ExitCode::from(3),
                 _ => ExitCode::FAILURE,
             }
         }

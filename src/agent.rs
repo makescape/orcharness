@@ -1,5 +1,5 @@
 //! The agent loop: call the model, run bash tool calls, send results back,
-//! until the model stops calling tools or the turn limit is reached.
+//! until the model stops calling tools or a turn or tool-call limit is reached.
 
 use crate::{api::Client, bash, context};
 use serde_json::{Value, json};
@@ -15,6 +15,8 @@ pub struct Config {
     pub journal: PathBuf,
     pub model: String,
     pub max_turns: u32,
+    /// Bash calls run at most; the call past it is not run and the run stops.
+    pub max_tool_calls: Option<u32>,
     pub max_tokens: u32,
     pub temperature: Option<f64>,
     pub cache: bool,
@@ -192,7 +194,7 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
     let mut totals = Totals::default();
     let mut stop = "max_turns".to_string();
 
-    while totals.turns < cfg.max_turns {
+    'turns: while totals.turns < cfg.max_turns {
         totals.turns += 1;
         let turn = totals.turns;
         let t0 = Instant::now();
@@ -238,6 +240,15 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         for (i, block) in blocks.iter().enumerate() {
             if block["type"] != "tool_use" {
                 continue;
+            }
+            // Same event and rule as termorcharness's --max-tool-calls: the call past the
+            // limit is not run and the run ends.
+            if cfg
+                .max_tool_calls
+                .is_some_and(|max| totals.tool_calls >= max)
+            {
+                stop = "max_tool_calls".into();
+                break 'turns;
             }
             totals.tool_calls += 1;
             // The last block of a reply cut by max_tokens may be a partial command.
@@ -298,6 +309,7 @@ mod tests {
             journal: std::env::temp_dir().join("unused.jsonl"),
             model: "m".into(),
             max_turns: 1,
+            max_tool_calls: None,
             max_tokens: 10,
             temperature: None,
             cache,

@@ -21,7 +21,8 @@ par défaut `./leanharness-<horodatage unix>-<pid>.jsonl`, ou dans le dossier te
 est dans le workdir. Son chemin est affiché sur stderr au démarrage.
 Le client API ne suit aucune redirection (la clé n'est envoyée qu'à l'hôte configuré).
 
-Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des processus), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`, `--no-cache`,
+Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des processus),
+`--max-tool-calls` (commandes bash exécutées au plus ; la suivante n'est pas exécutée et l'exécution s'arrête, code 3), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`, `--no-cache`,
 `--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` / `--max-timeout` (secondes),
 `--skills-dir` (défaut `<workdir>/skills`), `--base-url` (défaut `$ANTHROPIC_BASE_URL`).
 `cargo run -- run` sans argument affiche l'aide complète.
@@ -42,7 +43,7 @@ Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des p
   une ligne `tool` par commande (commande, code de sortie, timeout, durée ; `is_error` vrai si timeout ou code
   différent de 0), une ligne `summary` finale,
   aussi imprimée sur stdout.
-- Codes de sortie : 0 fin normale, 3 limite de tours atteinte, 2 usage invalide, 1 autre arrêt (erreur API, `max_tokens`, erreur d'E/S).
+- Codes de sortie : 0 fin normale, 3 limite de tours ou d'appels d'outil atteinte, 2 usage invalide, 1 autre arrêt (erreur API, `max_tokens`, erreur d'E/S).
 
 Vérifications : `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
 (les tests utilisent un serveur HTTP local qui imite l'API, jamais la vraie API).

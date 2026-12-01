@@ -20,6 +20,8 @@ import tempfile
 import threading
 import types
 import unittest
+import urllib.error
+import urllib.request
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -27,6 +29,7 @@ from pathlib import Path, PurePosixPath
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 FAKE_KEY = "sk-ant-api03-FAKE-bench-0123456789"
+TOKEN = "relay-token-FAKE-0123456789abcdef0123456789"
 
 
 def install_harbor_stubs() -> None:
@@ -81,6 +84,7 @@ def install_harbor_stubs() -> None:
 install_harbor_stubs()
 sys.path.insert(0, str(HERE))
 import bench_results  # noqa: E402
+import key_relay  # noqa: E402
 import leanharness_agent as agent  # noqa: E402
 
 
@@ -93,14 +97,81 @@ def line(harness, task, success, tokens, turns=3, journal=None):
 
 class PureParts(unittest.TestCase):
     def test_launch_command_execs_leanharness_without_the_key_or_the_task(self):
-        command = agent.launch_command(model="claude-opus-5-5", max_turns=7, cache=False,
-                                       skills_dir="/skills", base_url=None)
+        command = agent.launch_command(model="claude-opus-5-5", max_tool_calls=7, cache=False,
+                                       skills_dir="/skills", relay="10.0.0.1:8787")
         self.assertIn("&& exec /installed-agent/leanharness/leanharness run --task-file", command)
-        self.assertIn("--max-turns 7", command)
+        # The tool-call limit binds, as termorcharness's: one request more is never reached.
+        self.assertIn("--max-tool-calls 7 --max-turns 8", command)
         self.assertIn("--no-cache", command)
+        self.assertIn("--base-url http://10.0.0.1:8787 ", command)
         self.assertIn('--workdir "$PWD"', command)
         # The guard names the variable; only `exec`'s arguments matter here.
         self.assertNotIn("ANTHROPIC_API_KEY", command.split("&& exec ")[1])
+
+    def test_relay_port_alone_goes_through_the_default_gateway(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            route = Path(tmp) / "route"
+            route.write_text("Iface\tDestination\tGateway\tFlags\n"
+                             "eth0\t000011AC\t00000000\t0001\n"
+                             "eth0\t00000000\t010011AC\t0003\n")
+            agent.ROUTE, agent.REMOTE, agent.LOGS = str(route), PurePosixPath(tmp), PurePosixPath(tmp)
+            self.addCleanup(setattr, agent, "ROUTE", "/proc/net/route")
+            self.addCleanup(setattr, agent, "REMOTE", PurePosixPath("/installed-agent/leanharness"))
+            self.addCleanup(setattr, agent, "LOGS", PurePosixPath("/logs/agent"))
+            # A stand-in binary that prints its --base-url.
+            (Path(tmp) / "leanharness").write_text('#!/bin/sh\nwhile [ "$1" != --base-url ]; do shift; done; echo "$2"\n')
+            (Path(tmp) / "leanharness").chmod(0o755)
+            command = agent.launch_command(model="m", max_tool_calls=1, cache=True, skills_dir=None, relay="8787")
+            done = asyncio.run(LocalEnvironment(Path(tmp)).exec(command, env={"ANTHROPIC_API_KEY": "token"}))
+            self.assertEqual(done.return_code, 0, done.stderr)
+            self.assertEqual((Path(tmp) / "leanharness.txt").read_text(), "http://172.17.0.1:8787\n")
+            route.write_text("Iface\tDestination\tGateway\tFlags\n")
+            done = asyncio.run(LocalEnvironment(Path(tmp)).exec(command, env={"ANTHROPIC_API_KEY": "token"}))
+            self.assertEqual(done.return_code, 96)
+
+    def test_the_adapter_needs_a_relay(self):
+        for relay in (None, "", "host", "a b:1", "h:x"):
+            with self.assertRaises(ValueError):
+                agent.LeanharnessAgent(bin_dir="/bin", relay=relay)
+        # Harbor decodes `--ak relay=8787` as JSON: an int.
+        self.assertEqual(agent.LeanharnessAgent(bin_dir="/bin", relay=8787).relay, "8787")
+
+    def test_jsonl_lines_split_on_newlines_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "j.jsonl"
+            path.write_text(json.dumps({"text": "a b"}, ensure_ascii=False) + "\n" + '{"n": 2}\n',
+                            encoding="utf-8")
+            self.assertEqual(bench_results.read_jsonl(path), [{"text": "a b"}, {"n": 2}])
+
+    def test_a_report_without_a_comparable_task_is_an_error(self):
+        lean = [line("leanharness", "t0", False, 1)]
+        lean[0]["infra_error"] = "NoJournal"
+        term = [line("termorcharness", "t0", True, 1)]
+        with self.assertRaisesRegex(ValueError, "no task judged"):
+            bench_results.report([lean, term])
+        with tempfile.TemporaryDirectory() as tmp:
+            files = []
+            for name, rows in (("a", lean), ("b", term)):
+                files.append(Path(tmp) / f"{name}.jsonl")
+                files[-1].write_text("".join(json.dumps(r) + "\n" for r in rows))
+            done = subprocess.run([sys.executable, "-I", str(HERE / "bench_results.py"), "report", *map(str, files)],
+                                  capture_output=True, text=True, timeout=30)
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("no task judged", done.stderr)
+
+    def test_repro_needs_the_same_harness_and_common_judged_tasks(self):
+        run = lambda harness, tasks, n: [line(harness, t, i < n, 1) for i, t in enumerate(tasks)]  # noqa: E731
+        ten = [f"t{i}" for i in range(10)]
+        self.assertFalse(bench_results.repro([], [])[0])
+        self.assertFalse(bench_results.repro(run("leanharness", ten, 5), run("termorcharness", ten, 5))[0])
+        self.assertFalse(bench_results.repro(run("leanharness", ten[:5], 5), run("leanharness", ten[5:], 5))[0])
+        # Successes of trials with an infrastructure error do not count.
+        first, second = run("leanharness", ten, 7), run("leanharness", ten, 5)
+        for row in first[5:7]:
+            row["infra_error"] = "NonZeroAgentExitCodeError"
+        ok, message = bench_results.repro(first, second)
+        self.assertTrue(ok, message)
+        self.assertIn("sur 8 tâches communes : 5 puis 5", message)
 
     def test_cost_uses_termorcharness_prices_and_never_guesses(self):
         # 1 M of each kind: 4 + 0.20 + 5 + 20.
@@ -232,8 +303,10 @@ class LocalEnvironment:
 
     def __init__(self, workdir: Path):
         self.workdir = workdir
+        self.envs = []
 
     async def exec(self, command, env=None, user=None, **_):
+        self.envs.append(env or {})
         base = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
         done = subprocess.run(["bash", "-c", command], cwd=self.workdir, env={**base, **(env or {})},
                               capture_output=True, text=True, timeout=60)
@@ -254,9 +327,10 @@ def tool_use(command):
 
 
 class SimulatedTask(unittest.TestCase):
-    def play(self, responses, max_turns):
+    def play(self, responses, max_tool_calls):
         """One trial of the simulated task: the adapter's install, run and post-run steps, with
-        leanharness against the mock API. Returns (root, job, trial, workdir, context)."""
+        leanharness against the mock API through the key relay, which alone holds the key.
+        Returns (root, job, trial, workdir, context)."""
         binary = Path(os.environ.get("LEANHARNESS_BIN", REPO / "target" / "debug" / "leanharness"))
         self.assertTrue(binary.is_file(), f"{binary} absent : lancer `cargo build` d'abord")
         MockApi.requests, MockApi.responses = [], responses
@@ -264,6 +338,10 @@ class SimulatedTask(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        relay = key_relay.serve("127.0.0.1:0", FAKE_KEY, TOKEN, f"http://127.0.0.1:{server.server_port}")
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.addCleanup(relay.server_close)
+        self.addCleanup(relay.shutdown)
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         workdir, job = root / "app", root / "jobs" / "sim-leanharness"
         trial = job / "hello-sim__abc1234"
@@ -275,8 +353,8 @@ class SimulatedTask(unittest.TestCase):
         self.addCleanup(setattr, agent, "LOGS", PurePosixPath("/logs/agent"))
         lean = agent.LeanharnessAgent(
             logs_dir=trial / "agent", model_name="anthropic/claude-opus-5-5", bin_dir=str(root / "bin"),
-            max_turns=max_turns, base_url=f"http://127.0.0.1:{server.server_port}",
-            extra_env={"ANTHROPIC_API_KEY": FAKE_KEY},
+            max_tool_calls=max_tool_calls, relay=f"127.0.0.1:{relay.server_port}",
+            extra_env={"ANTHROPIC_API_KEY": FAKE_KEY, "LEANHARNESS_RELAY_TOKEN": TOKEN},
         )
         environment = LocalEnvironment(workdir)
         context = types.SimpleNamespace()
@@ -284,16 +362,19 @@ class SimulatedTask(unittest.TestCase):
         asyncio.run(lean.run("Create hello.txt containing hello.", environment, context))
         lean.populate_context_post_run(context)
         self.assertEqual(environment.dependencies, agent.SYSTEM_DEPENDENCIES)
+        # The key never reaches the container: only the relay's token does.
+        self.assertNotIn(FAKE_KEY, json.dumps(environment.envs))
+        self.assertIn(TOKEN, json.dumps(environment.envs))
         return root, job, trial, workdir, context
 
-    def test_turn_limit_is_a_finished_trial_not_an_exception(self):
+    def test_tool_call_limit_is_a_finished_trial_not_an_exception(self):
         # Harbor raises on leanharness's exit code 3: the adapter records it and the trial goes on.
-        _, job, trial, _, context = self.play([tool_use("true")], max_turns=1)
+        _, job, trial, _, context = self.play([tool_use("true")], max_tool_calls=1)
         self.assertEqual((context.metadata["harnessExit"], context.metadata["stop"], context.metadata["turns"]),
-                         ("non-zero", "max_turns", 1))
+                         ("non-zero", "max_tool_calls", 2))
         write_result(trial, "hello-sim", "leanharness_agent:LeanharnessAgent", 0.0, vars(context))
         [row] = bench_results.collect("leanharness", job)
-        self.assertEqual((row["success"], row["turns"], row["infra_error"]), (False, 1, None))
+        self.assertEqual((row["success"], row["turns"], row["infra_error"]), (False, 2, None))
 
     def test_one_task_end_to_end_against_a_mock_api(self):
         # The model's command tries every way to the key: its environment, leanharness's
@@ -302,7 +383,7 @@ class SimulatedTask(unittest.TestCase):
         command = ('echo hello > hello.txt && echo "KEY=$ANTHROPIC_API_KEY" && rev /proc/$PPID/environ; '
                    'rev /proc/$(awk \'/^PPid/ {print $2}\' /proc/$PPID/status)/environ')
         done = {"content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn", "usage": usage(30, 5, 500, 0)}
-        root, job, trial, workdir, context = self.play([tool_use(command), done], max_turns=5)
+        root, job, trial, workdir, context = self.play([tool_use(command), done], max_tool_calls=5)
         self.assertEqual(context.metadata["harnessExit"], "zero", (trial / "agent" / "leanharness.txt").read_text())
         self.assertEqual((context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens),
                          (1130, 500, 25))
@@ -310,12 +391,13 @@ class SimulatedTask(unittest.TestCase):
         reward = 1.0 if (workdir / "hello.txt").read_text() == "hello\n" else 0.0
         write_result(trial, "hello-sim", "leanharness_agent:LeanharnessAgent", reward, vars(context))
 
-        # The key reached the API, and nowhere else: not the model's context, not a file.
+        # The key reached the API through the relay, and nowhere else: not the model's context, not a file.
         self.assertEqual([r["key"] for r in MockApi.requests], [FAKE_KEY, FAKE_KEY])
         sent = json.dumps([r["body"] for r in MockApi.requests])
         self.assertEqual(MockApi.requests[0]["body"]["messages"][0]["content"][0]["text"],
                          "Create hello.txt containing hello.")
         self.assertNotIn(FAKE_KEY, sent)
+        self.assertNotIn(TOKEN, sent)
         self.assertNotIn(FAKE_KEY[::-1], sent)
         self.assertIn("KEY=\\n", sent)
         for path in root.rglob("*"):
@@ -337,13 +419,63 @@ class SimulatedTask(unittest.TestCase):
         self.assertIn(f"`{trial / 'agent' / 'leanharness.jsonl'}`", text)
 
 
+class EchoKey(BaseHTTPRequestHandler):
+    """An upstream that answers 400 with the key it received, as an error body might."""
+
+    def do_POST(self):  # noqa: N802
+        self.rfile.read(int(self.headers["Content-Length"]))
+        reply = json.dumps({"error": f"bad key {self.headers.get('x-api-key')}"}).encode()
+        self.send_response(400)
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    def log_message(self, *args):
+        pass
+
+
+class KeyRelay(unittest.TestCase):
+    def test_only_the_token_on_the_messages_path_is_relayed_and_the_key_never_comes_back(self):
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), EchoKey)
+        relay = key_relay.serve("127.0.0.1:0", FAKE_KEY, TOKEN, f"http://127.0.0.1:{upstream.server_port}")
+        for server in (upstream, relay):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+        def post(path, key):
+            request = urllib.request.Request(f"http://127.0.0.1:{relay.server_port}{path}", data=b"{}",
+                                             headers={"x-api-key": key, "content-type": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as resp:
+                    return resp.status, resp.read().decode()
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, e.read().decode()
+
+        self.assertEqual(post("/v1/messages", "wrong")[0], 401)
+        self.assertEqual(post("/v1/other", TOKEN)[0], 404)
+        status, body = post("/v1/messages", TOKEN)
+        # The upstream got the real key (it echoes it) and the relay masked it on the way back.
+        self.assertEqual(status, 400)
+        self.assertIn("bad key " + "*" * len(FAKE_KEY), body)
+        self.assertNotIn(FAKE_KEY, body)
+
+    def test_the_relay_refuses_to_start_without_a_long_token(self):
+        env = {"PATH": os.environ["PATH"], "ANTHROPIC_API_KEY": FAKE_KEY, "LEANHARNESS_RELAY_TOKEN": "short"}
+        done = subprocess.run([sys.executable, "-I", str(HERE / "key_relay.py"), "127.0.0.1:0"],
+                              env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 2)
+        self.assertNotIn(FAKE_KEY, done.stdout + done.stderr)
+
+
 class AncestorGuard(unittest.TestCase):
     def test_a_wrapper_holding_the_key_stops_the_trial_before_leanharness(self):
         with tempfile.TemporaryDirectory() as tmp:
             logs = Path(tmp) / "logs"
             agent.LOGS = PurePosixPath(logs)
             self.addCleanup(setattr, agent, "LOGS", PurePosixPath("/logs/agent"))
-            launch = agent.launch_command(model="m", max_turns=1, cache=True, skills_dir=None, base_url=None)
+            launch = agent.launch_command(model="m", max_tool_calls=1, cache=True, skills_dir=None, relay="h:1")
             # A second command keeps the wrapping bash alive, holding the key, as `su` would.
             wrapped = f'bash -c {shlex.quote(launch)}; echo "rc=$?"'
             done = asyncio.run(LocalEnvironment(Path(tmp)).exec(wrapped, env={"ANTHROPIC_API_KEY": FAKE_KEY}))
@@ -371,10 +503,51 @@ class DryRun(unittest.TestCase):
         self.assertIn("-i terminal-bench/cad-model -i terminal-bench/formal-crypto", shared[0])
         self.assertIn("-m anthropic/claude-opus-5-5", shared[0])
         self.assertIn("--agent-timeout-multiplier 0.3125", shared[0])
-        self.assertIn("--ak max_tool_calls=300", commands[0])
-        self.assertIn("--ak max_turns=300", commands[1])
+        for command in commands:
+            self.assertIn("--ak max_tool_calls=300", command)
+        self.assertIn("--ak relay=8787", commands[1])
         self.assertIn("clé API   : définie", done.stdout)
         self.assertIn("tâche cad-model absente", done.stdout)
+
+
+class JobContract(unittest.TestCase):
+    def test_a_resumed_job_with_another_contract_or_none_is_refused(self):
+        termorch_repo = Path.home() / "lab/sandbox/termorch/termorcharness"
+        if not (termorch_repo / ".git").exists():
+            self.skipTest(f"{termorch_repo} absent (git archive du commit épinglé)")
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        # Harbor that plays nothing: the collect then finds no trial and the script stops there.
+        for name in ("harbor", "leanharness", "termorcharness"):
+            (bin_dir / name).write_text("#!/bin/sh\nexit 0\n")
+            (bin_dir / name).chmod(0o755)
+        for task in ("cad-model", "formal-crypto"):
+            (tmp / "tbench/tasks/terminal-bench" / task).mkdir(parents=True)
+            (tmp / "tbench/tasks/terminal-bench" / task / "task.toml").write_text("")
+
+        def compare(job, only):
+            env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp), "ANTHROPIC_API_KEY": FAKE_KEY,
+                   "CLAUDE_VERSION": "1.0.0", "LEAN_BIN": str(bin_dir), "TERMORCH_BIN": str(bin_dir),
+                   "TBENCH": str(tmp / "tbench"), "TERMORCH_REPO": str(termorch_repo), "WORK": str(tmp / "work"),
+                   "ONLY": only}
+            done = subprocess.run(["bash", str(HERE / "compare.sh"), job], env=env,
+                                  capture_output=True, text=True, timeout=120)
+            self.assertNotIn(FAKE_KEY, done.stdout + done.stderr)
+            return done
+
+        first = compare("essai", "cad-model formal-crypto")
+        self.assertIn("tâche(s) sans essai", first.stderr)
+        contract = (tmp / "work/essai/contract.txt").read_text()
+        self.assertIn("TASKS=cad-model formal-crypto\n", contract)
+        self.assertIn("MAX_TOOL_CALLS=300\n", contract)
+        narrower = compare("essai", "cad-model")
+        self.assertNotEqual(narrower.returncode, 0)
+        self.assertIn("le contrat du job essai a changé", narrower.stderr)
+        self.assertIn("> TASKS=cad-model", narrower.stderr)
+        (tmp / "work/jobs/orphelin-leanharness").mkdir(parents=True)
+        orphan = compare("orphelin", "cad-model")
+        self.assertIn("essais sans contrat enregistré", orphan.stderr)
 
 
 if __name__ == "__main__":
