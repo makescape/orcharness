@@ -17,7 +17,9 @@ cargo run --release -- run --task "Crée hello.txt" --workdir /chemin/du/projet 
 ```
 
 Le journal est un nouveau fichier (jamais écrasé), obligatoirement hors du workdir ;
-par défaut `./leanharness-<horodatage unix>-<pid>.jsonl`.
+par défaut `./leanharness-<horodatage unix>-<pid>.jsonl`, ou dans le dossier temporaire quand le dossier courant
+est dans le workdir. Son chemin est affiché sur stderr au démarrage.
+Le client API ne suit aucune redirection (la clé n'est envoyée qu'à l'hôte configuré).
 
 Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`, `--no-cache`,
 `--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` / `--max-timeout` (secondes),
@@ -37,7 +39,8 @@ Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`
   séparé, proxy de secrets) ferme ce chemin.
   L'isolation réelle et le proxy de secrets arrivent avec le PRD 02.
 - Journal JSONL : une ligne `assistant` par tour (tokens entrée, sortie, cache lu et écrit, durée, raison d'arrêt),
-  une ligne `tool` par commande (commande, code de sortie, timeout, durée), une ligne `summary` finale,
+  une ligne `tool` par commande (commande, code de sortie, timeout, durée ; `is_error` vrai si timeout ou code
+  différent de 0), une ligne `summary` finale,
   aussi imprimée sur stdout.
 - Codes de sortie : 0 fin normale, 3 limite de tours atteinte, 2 usage invalide, 1 autre arrêt (erreur API, `max_tokens`, erreur d'E/S).
 

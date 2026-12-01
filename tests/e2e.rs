@@ -16,8 +16,25 @@ struct Captured {
     api_keys: Vec<String>,
 }
 
-/// Serve `responses` in order (the last one repeats) and record each request.
+/// Serve JSON `responses` with status 200, in order (the last one repeats),
+/// and record each request.
 fn mock(responses: Vec<Value>) -> (String, Arc<Mutex<Captured>>) {
+    serve(
+        responses
+            .iter()
+            .map(|r| {
+                let r = r.to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{r}",
+                    r.len()
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Serve raw HTTP `responses` in order (the last one repeats).
+fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Captured>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let captured = Arc::new(Mutex::new(Captured {
@@ -51,13 +68,9 @@ fn mock(responses: Vec<Value>) -> (String, Arc<Mutex<Captured>>) {
                 c.bodies.push(serde_json::from_slice(&body).unwrap());
                 c.api_keys.push(key);
             }
-            let resp = responses[i.min(responses.len() - 1)].to_string();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
-                resp.len()
-            )
-            .unwrap();
+            stream
+                .write_all(responses[i.min(responses.len() - 1)].as_bytes())
+                .unwrap();
         }
     });
     (url, captured)
@@ -237,6 +250,55 @@ fn stops_at_max_turns_and_truncates_output() {
     assert_eq!(summary["stop"], "max_turns");
     assert_eq!(summary["turns"], 2);
     assert_eq!(journal[1]["exit_code"], 7);
+    assert_eq!(journal[1]["is_error"], true);
+    assert_eq!(cap.bodies[1]["messages"][2]["content"][0]["is_error"], true);
+    assert_eq!(summary["tool_errors"], 2);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn redirect_is_not_followed_with_the_key() {
+    let dir = workdir("redirect");
+    let (target, target_cap) = mock(vec![end_turn()]);
+    let (url, _) = serve(vec![format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )]);
+    let (out, journal) = run(&url, &dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        target_cap.lock().unwrap().bodies.is_empty(),
+        "redirect followed"
+    );
+    assert!(journal[0]["error"].as_str().unwrap().contains("307"));
+    assert_eq!(journal.last().unwrap()["stop"], "api_error");
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn implicit_journal_leaves_workdir_dot() {
+    let dir = workdir("dot");
+    let (url, _) = mock(vec![end_turn()]);
+    let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+        .args(["run", "--task", "x", "--workdir", ".", "--base-url", &url])
+        .current_dir(&dir)
+        .env("ANTHROPIC_API_KEY", FAKE_KEY)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    let journal = PathBuf::from(
+        stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("journal: "))
+            .unwrap(),
+    );
+    assert!(journal.starts_with(std::env::temp_dir()) && !journal.starts_with(&dir));
+    assert!(
+        std::fs::read_to_string(&journal)
+            .unwrap()
+            .contains("\"summary\"")
+    );
+    std::fs::remove_file(journal).unwrap();
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 

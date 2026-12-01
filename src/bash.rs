@@ -74,7 +74,7 @@ pub fn run(command: &str, workdir: &Path, timeout: Duration) -> std::io::Result<
     } else {
         DRAIN_GRACE
     });
-    let mut text = buf.lock().unwrap().text();
+    let mut text = buf.lock().unwrap().finish();
     if timed_out {
         text.push_str(&format!("\n[timed out after {}s]", timeout.as_secs()));
     }
@@ -93,10 +93,14 @@ struct Capture {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     dropped: usize,
+    finished: bool,
 }
 
 impl Capture {
     fn push(&mut self, mut bytes: &[u8]) {
+        if self.finished {
+            return;
+        }
         let room = CAPTURE_HALF - self.head.len();
         let n = room.min(bytes.len());
         self.head.extend_from_slice(&bytes[..n]);
@@ -116,6 +120,18 @@ impl Capture {
         }
         bytes.extend(&self.tail);
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Return the text and free the buffers. A background process may still
+    /// hold the pipe: its reader keeps draining it (closing the pipe would
+    /// kill the process with SIGPIPE) but no longer stores anything.
+    fn finish(&mut self) -> String {
+        let text = self.text();
+        *self = Capture {
+            finished: true,
+            ..Capture::default()
+        };
+        text
     }
 }
 
@@ -208,6 +224,9 @@ mod tests {
         let text = c.text();
         assert!(text.starts_with("START") && text.ends_with("END"));
         assert!(text.contains("bytes dropped"));
+        assert_eq!(c.finish(), text);
+        c.push(b"late output from a background process");
+        assert!(c.head.is_empty() && c.tail.is_empty() && c.tail.capacity() == 0);
     }
 
     #[test]

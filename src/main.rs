@@ -21,7 +21,8 @@ options:
   --timeout <s>           default bash timeout in seconds (default 120)
   --max-timeout <s>       upper bound for a timeout asked by the model (default 600)
   --skills-dir <dir>      skills directory (default <workdir>/skills)
-  --journal <file>        new JSONL journal, outside the workdir (default ./leanharness-<unix time>-<pid>.jsonl)
+  --journal <file>        new JSONL journal, outside the workdir (default ./leanharness-<unix time>-<pid>.jsonl,
+                          or in the temp dir when . is inside the workdir)
   --base-url <url>        API base URL (default $ANTHROPIC_BASE_URL, else https://api.anthropic.com)
 
 The API key is read from ANTHROPIC_API_KEY only. The harness then re-executes
@@ -72,13 +73,7 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
         task: String::new(),
         workdir: PathBuf::new(),
         skills_dir: PathBuf::new(),
-        journal: PathBuf::from(format!(
-            "leanharness-{}-{}.jsonl",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            std::process::id()
-        )),
+        journal: PathBuf::new(),
         model: "claude-opus-5-5".into(),
         max_turns: 50,
         max_tokens: 8192,
@@ -90,6 +85,7 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
     };
     let mut base_url = std::env::var("ANTHROPIC_BASE_URL").ok();
     let mut skills_dir = None;
+    let mut journal = None;
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
         if flag == "--no-cache" {
@@ -114,7 +110,7 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
             "--timeout" => cfg.default_timeout = num(value)?,
             "--max-timeout" => cfg.max_timeout = num(value)?,
             "--skills-dir" => skills_dir = Some(PathBuf::from(value)),
-            "--journal" => cfg.journal = PathBuf::from(value),
+            "--journal" => journal = Some(PathBuf::from(value)),
             "--base-url" => base_url = Some(value.clone()),
             _ => return Err(format!("unknown option {flag}")),
         }
@@ -122,11 +118,41 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
     if cfg.task.is_empty() || cfg.workdir.as_os_str().is_empty() {
         return Err("--task and --workdir are required".into());
     }
+    if cfg.max_timeout == 0 {
+        return Err("--max-timeout must be at least 1".into());
+    }
     cfg.workdir = cfg
         .workdir
         .canonicalize()
         .map_err(|e| format!("--workdir {}: {e}", cfg.workdir.display()))?;
-    cfg.skills_dir = skills_dir.unwrap_or_else(|| cfg.workdir.join("skills"));
+    // Absolute: the index shows these paths to the model, whose bash runs in the workdir.
+    cfg.skills_dir = match skills_dir {
+        Some(dir) => std::path::absolute(&dir).map_err(|e| format!("--skills-dir: {e}"))?,
+        None => cfg.workdir.join("skills"),
+    };
+    cfg.journal = match journal {
+        Some(path) => path,
+        None => {
+            // Implicit journal: the current directory, or the temp dir when the
+            // current directory is inside the workdir.
+            let cwd = std::env::current_dir().map_err(|e| format!("current dir: {e}"))?;
+            let dir = if cwd
+                .canonicalize()
+                .is_ok_and(|c| c.starts_with(&cfg.workdir))
+            {
+                std::env::temp_dir()
+            } else {
+                cwd
+            };
+            dir.join(format!(
+                "leanharness-{}-{}.jsonl",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+                std::process::id()
+            ))
+        }
+    };
     let journal_dir = match cfg.journal.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -135,9 +161,11 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
         .canonicalize()
         .map_err(|e| format!("--journal {}: {e}", cfg.journal.display()))?;
     if journal_dir.starts_with(&cfg.workdir) {
-        return Err(
-            "--journal must be outside --workdir (the model could read or delete it)".into(),
-        );
+        return Err(format!(
+            "--journal must be outside --workdir (the model could read or delete it): {} is inside; \
+             pass --journal <file> outside the workdir",
+            cfg.journal.display()
+        ));
     }
     let base_url = base_url.unwrap_or_else(|| "https://api.anthropic.com".into());
     Ok((cfg, base_url))
@@ -159,6 +187,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    eprintln!("journal: {}", cfg.journal.display());
     let client = api::Client::new(&base_url, api_key.clone());
     match agent::run(&cfg, &client, &api_key) {
         Ok((stop, summary)) => {
@@ -173,5 +202,31 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(extra: &[&str]) -> Vec<String> {
+        let tmp = std::env::temp_dir();
+        let base = ["run", "--task", "t", "--workdir", tmp.to_str().unwrap()];
+        base.iter().chain(extra).map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn zero_max_timeout_is_refused() {
+        let err = parse(&args(&["--max-timeout", "0"])).err().unwrap();
+        assert!(err.contains("--max-timeout"));
+    }
+
+    #[test]
+    fn relative_skills_dir_becomes_absolute() {
+        let (cfg, _) = parse(&args(&["--skills-dir", "rel/skills"])).unwrap();
+        assert_eq!(
+            cfg.skills_dir,
+            std::env::current_dir().unwrap().join("rel/skills")
+        );
     }
 }

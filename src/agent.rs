@@ -39,10 +39,33 @@ struct Totals {
 struct Redactor(Vec<String>);
 
 impl Redactor {
+    /// Mask the raw secret and its JSON-escaped form, which an API error body
+    /// echoing the key would contain.
+    fn new(secret: &str) -> Self {
+        let escaped = serde_json::to_string(secret).unwrap_or_default();
+        let escaped = escaped.trim_matches('"').to_string();
+        let mut secrets = vec![secret.to_string()];
+        if escaped != secret {
+            secrets.push(escaped);
+        }
+        Redactor(secrets)
+    }
+
     fn apply(&self, text: &str) -> String {
         self.0
             .iter()
             .fold(text.to_string(), |acc, s| acc.replace(s, "[REDACTED]"))
+    }
+
+    /// Redact every string of `value` before it is serialized: JSON escaping
+    /// (quotes, backslashes) would hide the raw secret from `apply`.
+    fn apply_json(&self, value: &mut Value) {
+        match value {
+            Value::String(s) => *s = self.apply(s),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.apply_json(v)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.apply_json(v)),
+            _ => {}
+        }
     }
 }
 
@@ -52,8 +75,9 @@ struct Journal {
 }
 
 impl Journal {
-    fn write(&mut self, record: Value) -> std::io::Result<()> {
-        let line = self.redactor.apply(&record.to_string());
+    fn write(&mut self, mut record: Value) -> std::io::Result<()> {
+        self.redactor.apply_json(&mut record);
+        let line = record.to_string();
         writeln!(self.out, "{line}")?;
         self.out.flush()
     }
@@ -136,7 +160,7 @@ fn run_tool(cfg: &Config, input: &Value, redactor: &Redactor) -> (String, bool, 
             });
             (
                 format!("{text}\n[exit code: {code}]"),
-                out.timed_out,
+                out.timed_out || out.exit_code != Some(0),
                 record,
             )
         }
@@ -152,12 +176,12 @@ fn run_tool(cfg: &Config, input: &Value, redactor: &Redactor) -> (String, bool, 
 /// the totals; the summary is also the last journal line.
 pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Value), String> {
     let started = Instant::now();
-    let redactor = Redactor(vec![api_key.to_string()]);
+    let redactor = Redactor::new(api_key);
     let file = File::create_new(&cfg.journal)
         .map_err(|e| format!("cannot create journal {}: {e}", cfg.journal.display()))?;
     let mut journal = Journal {
         out: BufWriter::new(file),
-        redactor: Redactor(vec![api_key.to_string()]),
+        redactor: Redactor::new(api_key),
     };
     let io_err = |e: std::io::Error| format!("journal write failed: {e}");
 
@@ -312,6 +336,25 @@ mod tests {
     fn redactor_masks_secret() {
         let r = Redactor(vec!["sk-abc".into()]);
         assert_eq!(r.apply("key=sk-abc!"), "key=[REDACTED]!");
+    }
+
+    #[test]
+    fn journal_redacts_secret_needing_json_escape() {
+        let secret = "sk-\"q\\b";
+        let r = Redactor::new(secret);
+        // The second string is an API error body echoing the key, already escaped.
+        let echoed = format!("HTTP 400: {}", json!({"key": secret}));
+        let mut v = json!({"error": format!("bad key {secret}"), "list": [echoed]});
+        r.apply_json(&mut v);
+        let line = v.to_string();
+        assert!(!line.contains("sk-") && line.matches("[REDACTED]").count() == 2);
+    }
+
+    #[test]
+    fn nonzero_exit_is_an_error() {
+        let r = Redactor(vec![]);
+        let (out, is_error, _) = run_tool(&cfg(false), &json!({"command": "exit 4"}), &r);
+        assert!(is_error && out.ends_with("[exit code: 4]"));
     }
 
     #[test]

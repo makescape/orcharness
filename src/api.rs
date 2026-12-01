@@ -14,8 +14,11 @@ pub struct Client {
 
 impl Client {
     pub fn new(base_url: &str, api_key: String) -> Self {
+        // No redirects: ureq would resend `x-api-key` to whatever host the
+        // Location header names. A 3xx is returned and reported as an error.
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(600)))
             .build()
             .into();
