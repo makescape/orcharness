@@ -129,55 +129,77 @@ impl CacheMiss {
     }
 }
 
-/// The last request of a conversation: everything in its prompt should be cached.
+/// What resets every conversation of a task: its context changed on purpose (a
+/// compaction, a rebuilt or resumed context) or its engine is another process.
+pub const RESETS: [&str; 6] = [
+    "runtime.reconstructed",
+    "runtime.resumed",
+    "task.engine_exited",
+    "task.engine_restarted",
+    "task.engine_changed",
+    "task.reopened",
+];
+
+/// The last request of a conversation.
 struct Previous {
-    prompt: u64,
+    /// The prefix it left in the cache: what it read from it and what it wrote.
+    cached: u64,
     model: Option<String>,
     at: i64,
-    /// Some request of the conversation reported cache activity: a request reading
-    /// nothing is then a miss, not an engine that reports no cache at all.
-    reported: bool,
 }
 
 /// The misses of a real session, request by request, across the tasks of a harness.
 #[derive(Default)]
 pub struct CacheWatch {
     previous: HashMap<String, Previous>,
+    /// Each task's Claude Code session (`engine.claude.init`): another one is another
+    /// conversation, with its own cache.
+    sessions: HashMap<String, String>,
 }
 
 impl CacheWatch {
-    /// The miss `event` shows, if it is a request that missed more than
-    /// [`NOISE_FLOOR_TOKENS`] of the previous prompt of its conversation. A compaction
-    /// changes the context on purpose: the next request starts over.
+    /// Whether an event of `kind` concerns the watch.
+    pub fn watches(kind: &str) -> bool {
+        kind.starts_with("engine.") || kind.ends_with(".compacted") || RESETS.contains(&kind)
+    }
+
+    fn reset(&mut self, task: &str) {
+        let prefix = format!("{task}|");
+        self.previous.retain(|key, _| !key.starts_with(&prefix));
+    }
+
+    /// The miss `event` shows: a request that read from the cache more than
+    /// [`NOISE_FLOOR_TOKENS`] fewer tokens than the prefix the previous request of its
+    /// conversation (same task, Claude session or Codex thread, and parent) left there,
+    /// as far as its own prompt goes. A request after one that cached nothing never is.
     pub fn observe(&mut self, event: &Event) -> Option<CacheMiss> {
-        if event.kind.ends_with(".compacted") {
-            let prefix = format!("{}|", event.task_id);
-            self.previous.retain(|key, _| !key.starts_with(&prefix));
+        let task = event.task_id.as_str();
+        if event.kind.ends_with(".compacted") || RESETS.contains(&event.kind.as_str()) {
+            self.reset(task);
+            return None;
+        }
+        if event.kind == "engine.claude.init" {
+            let session = event.payload["sessionId"].as_str().unwrap_or_default();
+            if self.sessions.get(task).map(String::as_str) != Some(session) {
+                self.sessions.insert(task.to_owned(), session.to_owned());
+                self.reset(task);
+            }
             return None;
         }
         let request = request(event)?;
-        let key = format!("{}|{}", event.task_id, request.conversation);
-        let cache = request.cached + request.written > 0;
+        let session = match event.kind.as_str() {
+            "engine.claude.request" => self.sessions.get(task).map_or("", String::as_str),
+            _ => "",
+        };
+        let key = format!("{task}|{session}|{}", request.conversation);
         let next = Previous {
-            prompt: request.input,
+            cached: request.cached + request.written,
             model: request.model.map(str::to_owned),
             at: event.ts_ms,
-            reported: cache,
         };
-        if request.input == 0 {
-            return None;
-        }
-        let before = self.previous.insert(key.clone(), next)?;
-        if before.reported {
-            if let Some(now) = self.previous.get_mut(&key) {
-                now.reported = true;
-            }
-        }
-        if !cache && !before.reported {
-            return None;
-        }
+        let before = self.previous.insert(key, next)?;
         let missed = before
-            .prompt
+            .cached
             .min(request.input)
             .saturating_sub(request.cached);
         if missed <= NOISE_FLOOR_TOKENS {
@@ -261,7 +283,8 @@ mod tests {
             codex(CACHE_TTL_MS + 10_000, 32_000, 0),
         ]);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].missed_tokens, 31_000);
+        // What the previous request left in the cache, not its whole prompt.
+        assert_eq!(found[0].missed_tokens, 29_000);
         assert!(!found[0].model_changed);
         assert_eq!(found[0].payload()["reason"], "idle");
 
@@ -296,6 +319,51 @@ mod tests {
         assert_eq!(misses.len(), 1);
         assert_eq!(misses[0].payload["missedTokens"], 20_000);
         assert_eq!(misses[0].payload["reason"], "model_changed");
+    }
+
+    #[test]
+    fn only_a_drop_below_the_previous_cached_prefix_is_a_miss() {
+        // The same 12 000 tokens read again, 8 000 sent each time without the cache:
+        // the prefix was read whole, no miss.
+        assert!(misses(&[
+            claude(0, "m", 20_000, 12_000, 0),
+            claude(1, "m", 20_000, 12_000, 0),
+            codex(2, 20_000, 12_000),
+            codex(3, 20_000, 12_000),
+        ])
+        .is_empty());
+        // A first write after a request that left nothing in the cache: no miss.
+        assert!(misses(&[
+            claude(0, "m", 20_000, 0, 0),
+            claude(1, "m", 21_000, 0, 20_000)
+        ])
+        .is_empty());
+        // What was written is the prefix to read next: reading less of it is a miss.
+        let found = misses(&[
+            claude(0, "m", 20_000, 0, 20_000),
+            claude(1, "m", 21_000, 5_000, 16_000),
+        ]);
+        assert_eq!(found[0].missed_tokens, 15_000);
+        // Another Claude Code session, a restart or a rebuilt context: another conversation.
+        let init = |ts, id: &str| event(ts, "engine.claude.init", json!({ "sessionId": id }));
+        assert!(misses(&[
+            init(0, "s1"),
+            claude(1, "m", 20_000, 0, 20_000),
+            init(2, "s2"),
+            claude(3, "m", 20_000, 0, 20_000),
+            event(4, "task.engine_restarted", json!({})),
+            claude(5, "m", 20_000, 0, 20_000),
+            event(6, "runtime.reconstructed", json!({})),
+            codex(7, 20_000, 0),
+        ])
+        .is_empty());
+        assert!(!misses(&[
+            init(0, "s1"),
+            claude(1, "m", 20_000, 0, 20_000),
+            init(2, "s1"),
+            claude(3, "m", 20_000, 0, 20_000)
+        ])
+        .is_empty());
     }
 
     #[test]

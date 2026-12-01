@@ -262,7 +262,7 @@ impl Harness {
         self.transcripts.append(&self.journal, &event);
         self.sink.publish(&event);
         // A request of an engine that missed the prompt cache, as it happens.
-        if kind.starts_with("engine.") || kind == "runtime.compacted" {
+        if usage_summary::cache::CacheWatch::watches(kind) {
             let miss = self
                 .cache_watch
                 .lock()
