@@ -26,7 +26,7 @@ On 01/12/2026 three of them were deleted with their flags, RPC methods, code and
   kernel `init` frame `helpers` (`termorcharness-protocol`, `termorcharness-kernel`, `termorcharness_kernel.py`); `termorcharness-mcp/src/tls.rs`;
   `termorcharness-host` `lib.rs` (`VaultStore`), `secret_identities.rs`; CLI `secret set|remove|list` (`secrets.rs`).
 - providers: `engines.rs` (`DECLARATIVE`, `parse_on`), `engines/openrouter*.rs`, `engines/isolation.rs`,
-  `opencode_native/mod.rs`, `providers/*`, `workers.rs` (delegate, workers, plans), `activity.rs`, `activity/cost.rs`.
+  `engines.rs` (`engine_descriptors`), `providers/*`, `workers.rs` (delegate, workers, plans), `activity.rs`, `activity/cost.rs`.
 - rebase: `harness/mod.rs`, `config.rs`; every base reader through `task_base`/`Bases` (`apply.rs`,
   `checkpoints/*`, `resume/reopen.rs`, `workers/*`, `plan/run.rs`, host `changes.rs`, `rebase.rs`, `session.rs`,
   `sessions.rs`); the open session's search index follows the base (`follow_base`); CLI `task rebase`.

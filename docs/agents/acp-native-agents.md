@@ -3,8 +3,9 @@
 # Native ACP agents
 
 Status: **accepted** 01/12/2026, with the isolation exception granted by the user that day; milestone 1 in progress.
-This driver stands on its own: it neither builds on nor changes the existing OpenCode integrations (OpenCode is
-another third-party harness, out of scope here).
+This driver stands on its own: it neither builds on nor changes OpenCode's integration. OpenCode is a kernel engine
+(01/12/2026: its ACP agent under `run_code` and the engine sandbox, [acp-agents.md](acp-agents.md)); its former native
+driver is removed and was never this one.
 
 ## Goal
 
@@ -21,7 +22,7 @@ driver is also refused on Windows (`bridge/mod.rs:106`), the main development ma
 
 ## Non-goals
 
-- OpenCode, in any form: it is not an agent of this driver, and its integrations are neither reused nor migrated.
+- OpenCode, in any form: it is not an agent of this driver; it stays a kernel engine of the ACP driver.
 - Replacing the kernel-mode ACP driver: an agent whose tools can be removed and replaced by `run_code` should keep
   using it.
 - Reading, copying or refreshing an agent's credentials (OS keyring, OAuth tokens, token files), for any purpose,

@@ -148,8 +148,8 @@ timeout.
 
 **Unchanged.** The stall watchdog's mechanism (what restarts it, the recovery, `MAX_CONTINUED`), the restarts, the stop, the
 budget and the transports. Engines bounded by a sub-call's own deadline are not extended: a web search (Claude Code and
-Codex) and Codex's RLM sub-calls (`connect_until` with a deadline). Native OpenCode (`opencode_native/engine.rs`, its own
-900 s `TURN_TIMEOUT`) and the direct API engine keep their timeouts as they were.
+Codex) and Codex's RLM sub-calls (`connect_until` with a deadline). The direct API engine keeps its timeout as it was (native
+OpenCode's 900 s `TURN_TIMEOUT` went with its driver on 01/12/2026: OpenCode is an ACP agent, extended as above).
 
 **Limits.** The 300 s comes from pi, and the factor 4 is chosen; neither was measured here. Termorcharness sees the engine's
 notifications, not the provider's stream: while a model reasons and its engine reports no non-empty delta (Codex or an ACP

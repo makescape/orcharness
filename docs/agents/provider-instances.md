@@ -443,7 +443,7 @@ journal on the next turn through the restart mechanism. Tokens are accumulated p
 images produced by tools. Offline tests cover HTTP/SSE, HTTP refusal, missing end, cancellation, fragmented calls,
 unknown tools, unexpected results and token counting. These checks do not include a real billed call.
 
-OpenCode remains a separate ACP entry, under test. The Providers page separates "Agents" and "API providers".
+OpenCode remains a separate ACP entry, a kernel engine since 01/12/2026. The Providers page separates "Agents" and "API providers".
 Sources: [OpenRouter streaming](https://openrouter.ai/docs/api-reference/streaming),
 [OpenRouter tools](https://openrouter.ai/docs/guides/features/tool-calling).
 
@@ -478,31 +478,19 @@ RPC. It refuses an endpoint not declared by the engine and returns `source`, `fe
 only the standalone OpenRouter driver determines it using its text/tools filter. This read does not start an engine
 process or trigger a download.
 
-### Native OpenCode (09/11/2026)
+### OpenCode, a kernel engine (01/12/2026)
 
-At the user's explicit request, the app registry now exposes OpenCode as a native driver, without the ACP flag.
-Comparison reference: [T3 Code, OpenCode documentation](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-opencode.md)
-and its driver `packages/provider-opencode/src/server/v2`, as well as settings in the app installed on Mac.
-The local contract uses OpenCode 2.2.6 and an isolated fake HTTP provider, without paid inference.
-
-`termorcharness-host/src/opencode_native` starts `opencode serve` on loopback with a random password, or joins the configured
-URL without starting or stopping its server. The usual HOME/XDG profile and CLI providers are retained. This driver
-uses native tools: an explicit exception to the kernel and its isolation rule. Native permissions produce harness
-cards; Plan selects the Plan agent and refuses writes, Ask and Auto keep actions under approval, Full allows tools
-without a card. An answer for the turn or the task covers the same action on the same resources only (`bash ls` never
-covers another command); a request without a readable `resources` list is asked card by card. Native forms are tied to
-the task, shown in the thread and answered through the OpenCode protocol. An interruption must be confirmed by the
-server before the run is considered stopped; a server that does not answer never keeps the task from being
-interrupted, closed or deleted locally, and the turn is journaled as unconfirmed. A turn has 900 s of the engine's own
-time (reset after each card), then is abandoned, whatever it still sends: unlike Codex, Claude and ACP, whose turn timeout
-the model's activity extends, up to four times, since 29/11/2026 ([engine-restarts.md](engine-restarts.md#a-turn-timeout-that-activity-extends)).
-
-`opencode-native.json` stores activation, name, binary path, URL, secret references, variables and custom models.
-Secret values remain in the vault, never in IPC responses or this JSON. Changes are refused during an OpenCode turn.
-Native sessions are linked to tasks through private files under `native-opencode/sessions`: resume full history if
-profile and session match, explicit error if the server cannot be reached, new context if the native session was
-deleted. The private server registry can find an authenticated process after an unexpected stop; an external server
-never belongs to the app. Favorites, order and model visibility are kept in the console's local preferences.
+The native OpenCode driver of 09/11/2026 (`opencode serve` on the user's own profile and providers, its own tools
+behind harness cards, `opencode-native.json`, the `native-opencode/` folder, the `harness_opencode_*` methods and their
+types) is removed. OpenCode runs through its ACP agent ([acp-agents.md](acp-agents.md)) in the app as in the CLI: its
+model acts only through `run_code` in the isolated kernel, and its process runs under the engine sandbox (Linux: a
+network namespace of its own; macOS: the machine's loopback; refused on Windows, where `harness_engines` lists it
+`enabled: false` with its `unavailable` reason). Its login and providers are its own, in `acp/opencode/` of the data
+folder, signed in from its terminal (`terminalLogin` in its descriptor). A factory reset still removes the
+`opencode-native.json` and `native-opencode/` that driver left (`reset/ownership.rs`). A task journaled on it
+(`engine.opencode.isolation` `native`) refuses to reopen, whatever engine is asked, with a French message that says to
+start a new session (`sessions::refuse_native_opencode`): its conversation lived on that driver's server, and its tools
+acted outside the kernel.
 
 Isolation per session (12/11/2026): `TaskView.isolation` (`Isolation` in `termorcharness-rpc`) is `kernel` (actions only through
 `run_code` in the isolated kernel: its sandbox, mode cards, cell journal and taint apply) or `native` (the engine's
@@ -511,8 +499,8 @@ starts. Sole owner: `engines/isolation.rs` in `termorcharness-host`, from the re
 (`Launch::connect`, new, reopened, restarted or worker) checks it against `Engine::uses_native_tools`, refuses a
 mismatch, then journals `engine.<id>.isolation`. An older server sends no `isolation`: a client must not read its
 absence as `kernel`. A kernel session is never offered a native engine for `delegate`, `spawn_task` or `plan_tasks`
-(`EngineChoice::agent_engines`), and a native permission that may leave the machine (anything but `LOCAL_ACTIONS`:
-`shell`, `webfetch`, `websearch`, MCP tools…) is a taint exit (12/11/2026, `docs/agents/taint.md`). The driver also
-reports each tool event (`EngineStep::NativeTool`: path, command, `exit`): a native `read` or `shell` that names `.env`,
-or a result the redaction or known values change, taints the task, and in Full access a tainted exit is journaled
-(`nativeExit`) for `journal check`; observation only, OpenCode's permission rules are unchanged.
+(`EngineChoice::agent_engines`), and a native permission that may leave the machine is a taint exit (12/11/2026,
+`docs/agents/taint.md`). A native driver also reports each tool event (`EngineStep::NativeTool`: path, command,
+`exit`): a native `read` or `shell` that names `.env`, or a result the redaction or known values change, taints the
+task, and in Full access a tainted exit is journaled (`nativeExit`) for `journal check`; observation only. Since
+01/12/2026 the native engines are the native ACP agents (`agy`, [acp-native-agents.md](acp-native-agents.md)).

@@ -15,7 +15,7 @@ Termorcharness is a Rust harness that drives coding engines (Claude Code, the Co
 - The program of each engine you want to drive: Claude Code (`claude`), the Codex CLI (`codex`) or OpenCode (`opencode`). Which program is picked and which versions are known to work: [engine programs](docs/agents/engine-programs.md); how accounts are signed in: [engine accounts](docs/agents/engine-accounts.md).
 - For Claude with termorcharness's kernel (`claude@termorcharness`), the Claude SDK bridge as well: the `claude.sdk` flag is on by default and routes those turns through `termorcharness-claude-sdk`. A package carries it beside `termorcharnessd`; a source checkout builds it with `(cd claude-sdk && bun run build)` into `claude-sdk/dist/`, and the standalone CLI finds it through `TERMORCHARNESS_CLAUDE_SDK`, `runtime/claude-sdk/` in the data directory, or beside its own executable. Without it such a turn fails with an error naming where it looked; `claude.sdk=off` goes back to driving `claude -p` directly (`crates/termorcharness-engine-claude/src/sdk.rs`).
 - OpenRouter models need an OpenRouter key and go through the host (Codescape); the standalone CLI has no OpenRouter engine and rejects any engine name outside its list (`termorcharness --help`).
-- Platform limits under the engine sandbox (on by default): on Linux, the Claude CLI account and OpenCode's kernel ACP driver (CLI, bench) are refused ([Linux](docs/agents/linux.md)). OpenCode in the app (native driver) and `agy` run outside the engine sandbox, with the user's rights. Which engines start on Windows has not been verified on a Windows machine.
+- Platform limits under the engine sandbox (on by default): on Linux, the Claude CLI account is refused, and OpenCode runs in a network namespace of its own, refused where the kernel cannot give it one ([Linux](docs/agents/linux.md)); on macOS OpenCode gets the machine's loopback; on Windows OpenCode is refused. `agy` runs outside the engine sandbox, with the user's rights. Which engines start on Windows has not been verified on a Windows machine.
 - Python 3.11 or later for the kernel.
 - To build from source: stable Rust, Git, and [Bun](https://bun.sh) for the Claude bridge, the package script and the TypeScript tooling.
 
@@ -68,7 +68,7 @@ The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Appl
 | `cargo test -p termorcharness-rpc` | Verify the generated TypeScript contract. |
 | `TERMORCHARNESS_WRITE_CONTRACT=1 cargo test -p termorcharness-rpc typescript` | Regenerate the TypeScript contract. |
 
-The full workspace suite requires the pinned Claude Code and OpenCode binaries listed in [engine programs](docs/agents/engine-programs.md). Native stream tests use a local fake provider. CLI contract tests that allow skips fail when a required binary is missing if `TERMORCHARNESS_CONTRACT_REQUIRED=1` is set.
+The full workspace suite requires the pinned Claude Code and OpenCode binaries listed in [engine programs](docs/agents/engine-programs.md). OpenCode's contract tests use a local fake provider. CLI contract tests that allow skips fail when a required binary is missing if `TERMORCHARNESS_CONTRACT_REQUIRED=1` is set.
 
 Use an explicit data directory when inspecting a development profile. `cargo run -- status --data <directory>` shows the profile status. `cargo run -- api get "/v1/outcomes?since=24h" --data <directory>` reads recent failures from a running host.
 
@@ -86,7 +86,7 @@ Codescape pins the repository, version, and revision in [`harness.lock`](https:/
 
 ## Security
 
-[Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. In short, under a confining backend: the kernel is confined in Plan, Ask and Auto, and runs outside the sandbox in Full access; Codex and Claude Code run under their own sandbox profile unless `engine.sandbox` is turned off; native agents (OpenCode in the app, `agy`) do not. On an SSH machine without a sandbox backend, `termorcharness-server` falls back to `host`, where the kernel in every mode, the other children, the engine and stdio MCP servers run with the account's rights. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
+[Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. In short, under a confining backend: the kernel is confined in Plan, Ask and Auto, and runs outside the sandbox in Full access; Codex, Claude Code and OpenCode run under their own sandbox profile unless `engine.sandbox` is turned off (OpenCode is refused on Windows); the native agent `agy` does not. On an SSH machine without a sandbox backend, `termorcharness-server` falls back to `host`, where the kernel in every mode, the other children, the engine and stdio MCP servers run with the account's rights. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
 
 ## Repository layout
 
