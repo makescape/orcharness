@@ -41,10 +41,15 @@ these conditions:
   outside the isolated kernel (`isolation: native`).
 - A kernel session never starts it (`EngineChoice::agent_engines` already guarantees this).
 - The entry has a `gate` (`Entry::gate`, agy: `engines.agy`), and every entry on trial must have one (unit test in
-  `engines/acp_native.rs`). While the flag is off on the machine, `harness_engines` does not list it, and
-  `EngineChoice::require_open` refuses it, naming the flag, in `HarnessHost::engine_named` (every RPC call that names an
-  engine: `harness_start`, `harness_prepare`, catalogs) and in `engines::connect_ahead` (start, resume, restart,
-  sub-agents). No session delegates to a gated entry, flag on or off (`engines/isolation.rs`).
+  `engines/acp_native.rs`). A gated entry is not in `ENGINES` but in `GATED`, so nothing that reads the registry
+  without flags sees it: `EngineChoice::parse`, `all`, `descriptors`, `ENGINE_IDS`, the delegation lists. A host
+  adds back the gated entries its flags open when it starts (`engines::registry`, `EngineChoice::parse_open`,
+  `HarnessHost::engine`): listings, models, maintenance, start, resume, provider instances, engine places and
+  limits all resolve through it. `EngineChoice::parse_on` (sessions already bound, instances) reads the flags now.
+  While the flag is off, a name that resolves to it is refused as on standby, saying to set `engines.agy` in
+  `flags.json` or `TERMORCHARNESS_FLAGS` and restart: the window cannot set it (`harness_flag_set` refuses it).
+  `harness_activity` counts it only once the journal has work of it. No session delegates to a gated entry, flag on
+  or off. `tests/agy_standby.rs` walks every path with the flag off, a fake `agy` proving none runs it.
 - Like the other native engines, it runs outside the engine sandbox, on its user's own profile and login: its OS
   keyring login could not be reached from an engine sandbox profile anyway. Whether it can run under the sandbox
   is measured later (below).
