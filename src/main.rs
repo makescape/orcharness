@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: leanharness run --task <text> --workdir <dir> [options]
+const USAGE: &str = "usage: leanharness run (--task <text> | --task-file <file>) --workdir <dir> [options]
 
 options:
   --max-turns <n>         turn limit (default 50)
@@ -99,6 +99,12 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
         };
         match flag.as_str() {
             "--task" => cfg.task = value.clone(),
+            // Keeps the task out of the process list: a model's `pkill -f <word of the task>`
+            // would otherwise kill the harness.
+            "--task-file" => {
+                cfg.task = std::fs::read_to_string(value)
+                    .map_err(|e| format!("--task-file {value}: {e}"))?
+            }
             "--workdir" => cfg.workdir = PathBuf::from(value),
             "--max-turns" => cfg.max_turns = num(value)? as u32,
             "--model" => cfg.model = value.clone(),
@@ -116,7 +122,7 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
         }
     }
     if cfg.task.is_empty() || cfg.workdir.as_os_str().is_empty() {
-        return Err("--task and --workdir are required".into());
+        return Err("--task (or --task-file) and --workdir are required".into());
     }
     if cfg.max_timeout == 0 {
         return Err("--max-timeout must be at least 1".into());
@@ -219,6 +225,31 @@ mod tests {
     fn zero_max_timeout_is_refused() {
         let err = parse(&args(&["--max-timeout", "0"])).err().unwrap();
         assert!(err.contains("--max-timeout"));
+    }
+
+    #[test]
+    fn task_file_is_read_and_a_missing_one_refused() {
+        let file = std::env::temp_dir().join(format!("lh-task-{}.md", std::process::id()));
+        std::fs::write(&file, "Do X\nthen Y").unwrap();
+        let tmp = std::env::temp_dir();
+        let run = |task: &str| {
+            let a = [
+                "run",
+                "--task-file",
+                task,
+                "--workdir",
+                tmp.to_str().unwrap(),
+            ];
+            parse(&a.map(String::from))
+        };
+        assert_eq!(run(file.to_str().unwrap()).unwrap().0.task, "Do X\nthen Y");
+        std::fs::remove_file(&file).unwrap();
+        assert!(
+            run(file.to_str().unwrap())
+                .err()
+                .unwrap()
+                .contains("--task-file")
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ par défaut `./leanharness-<horodatage unix>-<pid>.jsonl`, ou dans le dossier te
 est dans le workdir. Son chemin est affiché sur stderr au démarrage.
 Le client API ne suit aucune redirection (la clé n'est envoyée qu'à l'hôte configuré).
 
-Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`, `--no-cache`,
+Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des processus), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`, `--no-cache`,
 `--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` / `--max-timeout` (secondes),
 `--skills-dir` (défaut `<workdir>/skills`), `--base-url` (défaut `$ANTHROPIC_BASE_URL`).
 `cargo run -- run` sans argument affiche l'aide complète.
@@ -46,6 +46,8 @@ Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`
 
 Vérifications : `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
 (les tests utilisent un serveur HTTP local qui imite l'API, jamais la vraie API).
+
+Banc de comparaison avec termorcharness sur Terminal-Bench (PRD 04) : [`bench/README.md`](bench/README.md).
 
 Les PRD sont dans `docs/prd/`, chacun se termine par un prompt prêt à coller dans `/speckit.specify`.
 Ordre : 00 → 01 → 02 → 04 (benchmark) ; 03 (déclencheurs) est optionnel pour la comparaison.
