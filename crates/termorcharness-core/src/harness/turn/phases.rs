@@ -25,14 +25,7 @@ impl Harness {
         } else {
             self.compact_runtime(task, engine)?
         };
-        // Claude Code's notes, with the message and never in an instruction: read and
-        // masked now, after the conversation was made again if it was.
-        let memory = self.native_memory_for_turn(task, engine, context.is_some())?;
         let prompt = noted.as_deref().unwrap_or(consigne);
-        let prompt = match memory.as_ref().and_then(|memory| memory.text.as_deref()) {
-            Some(notes) => format!("{notes}\n\n{prompt}"),
-            None => prompt.to_owned(),
-        };
         let prompt = context.map_or_else(
             || prompt.to_owned(),
             |context| format!("{context}\n\nCurrent user request:\n{prompt}"),
@@ -42,9 +35,6 @@ impl Harness {
         self.save_runtime(task, engine, false)?;
         engine.start_turn(&prompt)?;
         task.note = None;
-        if let Some(memory) = memory {
-            memory.sent(task);
-        }
         task.spend.start_turn();
         Ok(())
     }

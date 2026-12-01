@@ -97,9 +97,6 @@ fn capabilities(
     task: Option<&Task>,
 ) -> Result<Capabilities, String> {
     let mut capabilities = Capabilities::from_flags(&options.flags()?);
-    capabilities.ask = cfg!(feature = "orchestration")
-        && capabilities.mail
-        && task.is_some_and(|t| t.coordinator().is_some());
     capabilities.mcp = !options.mcp.is_empty() || task.is_some_and(Task::has_mcp);
     if sandbox::backend() == Some(sandbox::CONTAINER) {
         capabilities.container = Some(options.cell_timeout().as_secs());

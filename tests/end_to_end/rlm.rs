@@ -2,80 +2,8 @@ use crate::support::{cell, harness_with_flags, python, repo, tempdir, Collect};
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use termorcharness::engine::{
-    Engine, EngineError, EngineStep, ScriptedEngine, TokenUsage, ToolResult,
-};
-use termorcharness::harness::{AgentDeadline, AgentSource, Budget};
+use termorcharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
 use termorcharness::permissions::PermissionMode;
-
-#[test]
-fn awaits_keep_variables_and_cancel_suspended_tasks() {
-    let Some(_) = python() else { return };
-    let directory = tempdir();
-    let h = harness_with_flags(directory.path(), &["kernel.rlm"], Arc::default());
-    let root = repo(directory.path());
-    let mut t = h.create_task(&root, "async", "HEAD").unwrap();
-    let result = cell(
-        &h,
-        &mut t,
-        r#"
-import asyncio
-seen = []
-async def pending():
-    try:
-        await asyncio.sleep(300)
-    finally:
-        seen.append('cancelled')
-async def value():
-    await asyncio.sleep(0)
-    return 17
-background = asyncio.create_task(pending())
-await value()
-"#,
-    );
-    assert_eq!(result["value"], "17");
-    assert_eq!(
-        cell(&h, &mut t, "seen, background.cancelled()")["value"],
-        "(['cancelled'], True)"
-    );
-    h.close_task(t).unwrap();
-}
-
-#[test]
-fn json_state_reopens_at_a_checkpoint_and_is_invalidated_by_restore() {
-    let Some(_) = python() else { return };
-    let directory = tempdir();
-    let h = harness_with_flags(directory.path(), &["kernel.rlm_state"], Arc::default());
-    let root = repo(directory.path());
-    let mut t = h.create_task(&root, "state", "HEAD").unwrap();
-    let data = "termorcharness.state.save('rows', [{'count': 7}])";
-    assert_eq!(cell(&h, &mut t, data)["status"], "ok");
-    let refused = cell(
-        &h,
-        &mut t,
-        "termorcharness.state.save('large', 'x' * (1024 * 1024))",
-    );
-    assert!(refused["error"].as_str().unwrap().contains("1 MiB"));
-    h.close_task(t).unwrap();
-    let mut reopened = h.reopen_task("state").unwrap();
-    assert!(reopened
-        .recap
-        .contains("termorcharness.state.load(name): rows"));
-    assert_eq!(
-        cell(
-            &h,
-            &mut reopened.task,
-            "termorcharness.state.load('rows')[0]['count']"
-        )["value"],
-        "7"
-    );
-    h.restore_checkpoint(&mut reopened.task, "base").unwrap();
-    assert_eq!(
-        cell(&h, &mut reopened.task, "termorcharness.state.load('rows')")["status"],
-        "error"
-    );
-    h.close_task(reopened.task).unwrap();
-}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
@@ -443,157 +371,12 @@ fn jobs_off_leave_no_command_helper() {
     h.close_task(t).unwrap();
 }
 
-struct Child(Arc<Mutex<Vec<String>>>, bool);
-impl AgentSource for Child {
-    fn home_engine(&self) -> &str {
-        "codex"
-    }
-    fn connect(
-        &self,
-        _: &str,
-        _: &Path,
-        _: &str,
-        _: Option<&str>,
-    ) -> Result<Box<dyn Engine>, String> {
-        Err("RLM must use the bounded connection".into())
-    }
-    fn supports_rlm(&self, engine: &str) -> bool {
-        engine == "codex"
-    }
-    fn connect_rlm(
-        &self,
-        _: &str,
-        _: &Path,
-        _: &str,
-        _: Option<&str>,
-        deadline: AgentDeadline,
-    ) -> Result<Box<dyn Engine>, String> {
-        assert!(deadline.remaining()? <= std::time::Duration::from_secs(60));
-        self.0.lock().unwrap().push("connected".into());
-        if self.1 {
-            return Ok(Box::new(ScriptedEngine::new(vec![
-                EngineStep::Usage(vec![TokenUsage {
-                    input: 25,
-                    output: 5,
-                    ..Default::default()
-                }]),
-                EngineStep::Say {
-                    text: "measured result".into(),
-                },
-            ])));
-        }
-        Ok(Box::new(ScriptedEngine::new(vec![EngineStep::UseTool {
-            id: "denied".into(),
-            name: "delegate".into(),
-            input: json!({}),
-        }])))
-    }
-}
-
-#[test]
-fn rlm_requires_budget_uses_bounded_source_and_refuses_unmeasured_followups() {
-    let Some(_) = python() else { return };
-    let directory = tempdir();
-    let log = Arc::<Collect>::default();
-    let h = harness_with_flags(directory.path(), &["kernel.rlm"], log);
-    let root = repo(directory.path());
-    let mut t = h.create_task(&root, "child", "HEAD").unwrap();
-    h.set_mode(&mut t, PermissionMode::Plan).unwrap();
-    h.set_engine_limit("codex", Some(1)).unwrap();
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    t.set_agents(Arc::new(Child(Arc::clone(&calls), false)));
-    assert!(
-        cell(&h, &mut t, "termorcharness.llm_query('Analyze')")["error"]
-            .as_str()
-            .unwrap()
-            .contains("token budget")
-    );
-    h.set_budget(
-        &mut t,
-        Budget {
-            tokens: Some(5000),
-            usd: None,
-        },
-    )
-    .unwrap();
-    let result = cell(
-        &h,
-        &mut t,
-        "termorcharness.llm_query('Analyze', context={'selected': [1, 2]})",
-    );
-    assert_eq!(result["status"], "ok", "{result}");
-    assert!(
-        result["value"]
-            .as_str()
-            .unwrap()
-            .contains("not available to a sub-agent"),
-        "{result}"
-    );
-    assert!(
-        cell(&h, &mut t, "termorcharness.llm_query('Again')")["error"]
-            .as_str()
-            .unwrap()
-            .contains("unknown usage")
-    );
-    assert_eq!(calls.lock().unwrap().len(), 1);
-    h.close_task(t).unwrap();
-}
-
-struct CodexParent(ScriptedEngine);
-impl Engine for CodexParent {
-    fn name(&self) -> &str {
-        "codex"
-    }
-    fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
-        self.0.start_turn(prompt)
-    }
-    fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
-        self.0.next(last)
-    }
-}
-
-#[test]
-fn a_measured_query_can_use_and_return_the_only_engine_place() {
-    let Some(_) = python() else { return };
-    let directory = tempdir();
-    let h = harness_with_flags(directory.path(), &["kernel.rlm"], Arc::default());
-    let root = repo(directory.path());
-    let mut t = h.create_task(&root, "one-place", "HEAD").unwrap();
-    h.set_engine_limit("codex", Some(1)).unwrap();
-    h.set_budget(
-        &mut t,
-        Budget {
-            tokens: Some(5000),
-            usd: None,
-        },
-    )
-    .unwrap();
-    t.set_agents(Arc::new(Child(Arc::default(), true)));
-    let mut parent = CodexParent(ScriptedEngine::from_cells(&[
-        "termorcharness.llm_query('Measure this')",
-    ]));
-    h.run_turn(&mut t, "Analyze", &mut parent).unwrap();
-    let events = h.journal().task_events(&t.id).unwrap();
-    assert!(events.iter().any(|event| event.kind == "kernel.result"
-        && event.payload["outcome"]["value"]
-            .as_str()
-            .is_some_and(|value| value.contains("measured result"))));
-    assert!(events.iter().any(|event| event.kind == "budget.usage"
-        && event.payload["source"] == "agent"
-        && event.payload["added"]["tokens"] == 30));
-    assert!(h
-        .engine_places()
-        .iter()
-        .all(|place| place.running.is_empty()));
-    h.close_task(t).unwrap();
-}
-
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_large_combined_output_is_drained_and_reported_as_truncated() {
     let Some(_) = python() else { return };
     let directory = tempdir();
-    let h = harness_with_flags(directory.path(), &["kernel.rlm"], Arc::default());
+    let h = harness_with_flags(directory.path(), &["kernel.jobs"], Arc::default());
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "job-output", "HEAD").unwrap();
     assert_eq!(
@@ -612,12 +395,12 @@ job.id
         &h,
         &mut t,
         r#"
-import asyncio
+import time
 for _ in range(60):
     status = job.status()['status']
     if status != 'running':
         break
-    await asyncio.sleep(0.05)
+    time.sleep(0.05)
 status, job.tail()['truncated']
 "#,
     );
@@ -630,7 +413,7 @@ status, job.tail()['truncated']
 fn job_timeout_kills_descendants_and_masks_split_output() {
     let Some(_) = python() else { return };
     let directory = tempdir();
-    let h = harness_with_flags(directory.path(), &["kernel.rlm"], Arc::default());
+    let h = harness_with_flags(directory.path(), &["kernel.jobs"], Arc::default());
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "timeout", "HEAD").unwrap();
     let secret = "fixture-alpha-31-value";
@@ -655,7 +438,7 @@ job.id
     let result = cell(
         &h,
         &mut t,
-        "import asyncio\nawait asyncio.sleep(1.2)\njob.status(), job.tail()",
+        "import time\ntime.sleep(1.2)\njob.status(), job.tail()",
     );
     let value = result["value"].as_str().unwrap();
     assert!(value.contains("timed_out"), "{result}");
@@ -672,7 +455,7 @@ job.id
     h.close_task(t).unwrap();
 }
 
-// Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-rlm.md).
+// Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn job_wakes_are_on_by_default_deduplicated_and_can_be_turned_off() {
@@ -727,23 +510,13 @@ fn job_wakes_are_on_by_default_deduplicated_and_can_be_turned_off() {
 }
 
 #[test]
-fn interrupted_job_is_recovered_once_and_corrupt_saved_data_is_reported() {
+fn interrupted_job_is_recovered_once() {
     let Some(_) = python() else { return };
     let directory = tempdir();
-    let h = harness_with_flags(
-        directory.path(),
-        &["kernel.rlm", "kernel.rlm_state"],
-        Arc::default(),
-    );
+    let h = harness_with_flags(directory.path(), &["kernel.jobs"], Arc::default());
     let root = repo(directory.path());
-    let mut t = h.create_task(&root, "recover", "HEAD").unwrap();
-    cell(&h, &mut t, "termorcharness.state.save('rows', [2, 3])");
+    let t = h.create_task(&root, "recover", "HEAD").unwrap();
     h.close_task(t).unwrap();
-    std::fs::write(
-        directory.path().join("data/scratch/recover/rlm-state.json"),
-        b"{broken",
-    )
-    .unwrap();
     h.journal()
         .append(
             "recover",
@@ -753,7 +526,6 @@ fn interrupted_job_is_recovered_once_and_corrupt_saved_data_is_reported() {
         )
         .unwrap();
     let reopened = h.reopen_task("recover").unwrap();
-    assert!(reopened.recap.contains("unreadable or invalid"));
     h.close_task(reopened.task).unwrap();
     let reopened = h.reopen_task("recover").unwrap();
     let events = h.journal().task_events("recover").unwrap();
@@ -764,214 +536,4 @@ fn interrupted_job_is_recovered_once_and_corrupt_saved_data_is_reported() {
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].payload["status"], "interrupted");
     h.close_task(reopened.task).unwrap();
-}
-
-const VARIABLES: &[&str] = &["kernel.rlm_variables"];
-const CRASH: &str = "import os\nos._exit(1)";
-const KEY: &str = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
-
-/// Plays `cells` in one turn and returns what the model read of each result.
-fn read_turn(
-    h: &termorcharness::Harness,
-    task: &mut termorcharness::Task,
-    cells: &[&str],
-) -> Vec<String> {
-    let (mut engine, read) = crate::secret_values::Recording::new(cells);
-    h.run_turn(task, "Calcule", &mut engine).unwrap();
-    let read = read.lock().unwrap().clone();
-    read
-}
-
-fn harness_with(dir: &Path, flags: &[&str], cell_timeout: u64) -> termorcharness::Harness {
-    use termorcharness::permissions::{Decision, StaticApprover};
-    let data = dir.join("data");
-    let mut config = termorcharness::HarnessConfig::new(&data);
-    let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
-    config.flags = termorcharness::flags::Flags::load(&data, None, &flags).unwrap();
-    config.exec_timeout = std::time::Duration::from_secs(cell_timeout);
-    termorcharness::Harness::open(
-        config,
-        Arc::new(StaticApprover(Decision::Allow)),
-        Arc::new(Collect::default()),
-    )
-    .unwrap()
-}
-
-#[test]
-fn a_restarted_kernel_gets_the_json_variables_back_and_is_told_how_many() {
-    let Some(_) = python() else { return };
-    let directory = tempdir();
-    let h = harness_with_flags(directory.path(), VARIABLES, Arc::default());
-    let root = repo(directory.path());
-    let mut t = h.create_task(&root, "restart", "HEAD").unwrap();
-    let define = format!(
-        r#"
-import json
-rows = [{{'city': 'Lyon', 'sales': 3, 'share': 0.25, 'ok': True, 'note': None}}]
-total = 8
-deleted = 'soon gone'
-changed = [1]
-obj = object()
-pair = (1, 2)
-keyed = {{1: 'a'}}
-nan = float('nan')
-huge = 2 ** 70
-large_float = 1e30
-deep = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
-_private = 1
-def helper():
-    return 1
-key = {KEY:?}
-pem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1c2Vjb25kIGxpbmUgb2YgYSBrZXk\n-----END RSA PRIVATE KEY-----\n'
-class Meta(type):
-    def __hash__(cls):
-        raise RuntimeError('a hook of the cell ran')
-    def __eq__(cls, other):
-        raise RuntimeError('a hook of the cell ran')
-class Odd(metaclass=Meta):
-    pass
-odd = [Odd()]
-"#
-    );
-    let check =
-        "[name for name in ('rows', 'total', 'deleted', 'changed', 'obj', 'pair', 'keyed', \
-                 'nan', 'huge', 'large_float', 'deep', '_private', 'helper', 'key', 'pem', 'odd', \
-                 'json') if name in globals()], rows[0]['share'], total";
-    let read = read_turn(
-        &h,
-        &mut t,
-        &[
-            &define,
-            "del deleted\nchanged = object()\n1 / 0",
-            CRASH,
-            check,
-        ],
-    );
-    assert!(read[0].starts_with("status: ok"), "{}", read[0]);
-    assert!(read[1].starts_with("status: error"), "{}", read[1]);
-    let last = read.last().unwrap();
-    assert!(last.contains("(['rows', 'total'], 0.25, 8)"), "{last}");
-    assert!(
-        last.contains("NOTE: 2 JSON variable(s) of earlier cells were set again"),
-        "{last}"
-    );
-    assert!(!last.contains("WARNING"), "{last}");
-    assert!(
-        !read
-            .iter()
-            .any(|text| text.contains("a hook of the cell ran")),
-        "{read:?}"
-    );
-    let events = h.journal().task_events("restart").unwrap();
-    let started = events
-        .iter()
-        .rev()
-        .find(|e| e.kind == "kernel.started")
-        .unwrap();
-    assert_eq!(started.payload["restored"], 2);
-    h.close_task(t).unwrap();
-
-    // Closed, then reopened: nothing comes back, nothing was written.
-    let mut reopened = h.reopen_task("restart").unwrap();
-    assert!(reopened
-        .recap
-        .contains("variables, imports and files kept in memory by earlier cells are gone"));
-    let after = cell(&h, &mut reopened.task, "'rows' in globals()");
-    assert_eq!(after["value"], "False");
-    assert!(!directory
-        .path()
-        .join("data/scratch/restart/rlm-state.json")
-        .exists());
-    h.close_task(reopened.task).unwrap();
-}
-
-#[test]
-fn a_missing_snapshot_keeps_the_last_and_an_interrupted_cell_drops_it() {
-    let Some(_) = python() else { return };
-    let directory = tempdir();
-    let h = harness_with(directory.path(), VARIABLES, 1);
-    let root = repo(directory.path());
-    let mut t = h.create_task(&root, "missing", "HEAD").unwrap();
-    // The second cell breaks the kernel's walk: no snapshot comes with its result.
-    let read = read_turn(
-        &h,
-        &mut t,
-        &[
-            "kept = 1",
-            "import sys\nsys.modules['__main__']._json_variables = None\nlater = 2",
-            CRASH,
-            "'kept' in globals(), 'later' in globals()",
-        ],
-    );
-    assert!(read[1].starts_with("status: ok"), "{read:?}");
-    assert!(read.last().unwrap().contains("(True, False)"), "{read:?}");
-    let read = read_turn(
-        &h,
-        &mut t,
-        &["import time\ntime.sleep(30)", CRASH, "'kept' in globals()"],
-    );
-    assert!(read[0].starts_with("status: interrupted"), "{}", read[0]);
-    let last = read.last().unwrap();
-    assert!(last.contains("False"), "{last}");
-    assert!(last.contains("WARNING: the kernel restarted"), "{last}");
-    h.close_task(t).unwrap();
-}
-
-#[test]
-fn a_tainted_session_keeps_no_variable() {
-    let Some(_) = python() else { return };
-    let directory = tempdir();
-    let h = harness_with_flags(directory.path(), VARIABLES, Arc::default());
-    let root = repo(directory.path());
-    let mut t = h.create_task(&root, "tainted", "HEAD").unwrap();
-    let read = read_turn(
-        &h,
-        &mut t,
-        &[
-            "early = 1",
-            &format!("late = 2\nprint({KEY:?})"),
-            CRASH,
-            "'early' in globals(), 'late' in globals()",
-        ],
-    );
-    assert!(!t.taint().is_empty());
-    let last = read.last().unwrap();
-    assert!(last.contains("(False, False)"), "{last}");
-    assert!(last.contains("WARNING"), "{last}");
-    h.close_task(t).unwrap();
-}
-
-#[test]
-fn a_restore_drops_the_variables_and_the_flag_off_changes_nothing() {
-    let Some(_) = python() else { return };
-    let directory = tempdir();
-    let h = harness_with_flags(directory.path(), VARIABLES, Arc::default());
-    let root = repo(directory.path());
-    let mut t = h.create_task(&root, "restored", "HEAD").unwrap();
-    cell(&h, &mut t, "kept = [1]");
-    h.restore_checkpoint(&mut t, "base").unwrap();
-    assert_eq!(cell(&h, &mut t, "'kept' in globals()")["value"], "False");
-    h.close_task(t).unwrap();
-
-    let directory = tempdir();
-    let h = harness_with_flags(directory.path(), &["kernel.rlm_state"], Arc::default());
-    let root = repo(directory.path());
-    let mut t = h.create_task(&root, "off", "HEAD").unwrap();
-    let read = read_turn(
-        &h,
-        &mut t,
-        &[
-            "kept = [1]\ntermorcharness.state.save('rows', [1])",
-            CRASH,
-            "'kept' in globals()",
-        ],
-    );
-    let last = read.last().unwrap();
-    assert!(last.contains("False") && last.contains("WARNING"), "{last}");
-    h.close_task(t).unwrap();
-    // The explicit state's file is the one it always was.
-    let path = directory.path().join("data/scratch/off/rlm-state.json");
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let keys: Vec<_> = saved.as_object().unwrap().keys().cloned().collect();
-    assert_eq!(keys, ["checkpoint", "epoch", "task", "values", "version"]);
 }

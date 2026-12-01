@@ -15,32 +15,6 @@ impl AgentSource for ReviewAgents {
     fn home_engine(&self) -> &str {
         self.home
     }
-    fn supports_rlm(&self, engine: &str) -> bool {
-        engine == "codex" && self.codex.sandbox.is_some()
-    }
-
-    fn connect_rlm(
-        &self,
-        engine: &str,
-        worktree: &Path,
-        notes: &str,
-        rules: Option<&str>,
-        deadline: termorcharness::harness::AgentDeadline,
-    ) -> Result<Box<dyn Engine>, String> {
-        if !self.supports_rlm(engine) {
-            return Err("ce moteur ne prend pas en charge les sous-appels RLM bornés".into());
-        }
-        let mut config = self.codex.clone();
-        config.mode = Mode::Termorcharness;
-        config.capabilities = Capabilities::default();
-        config.extra_instructions = Some(notes.into());
-        config.rules = rules.map(str::to_owned);
-        let timeout = deadline.remaining()?;
-        let mut engine = CodexEngine::connect_until(config, timeout, Some(deadline))
-            .map_err(|e| e.to_string())?;
-        engine.set_cwd(worktree.into());
-        Ok(Box::new(engine))
-    }
 
     fn engines(&self) -> Vec<String> {
         if self.claude.is_some() {
@@ -93,7 +67,7 @@ pub(crate) fn configure(
     task: &mut Task,
 ) -> Result<(), String> {
     let review = options.review_config.is_some() || options.request_review;
-    if !review && !harness.rlm_enabled() {
+    if !review {
         return Ok(());
     }
     if review
@@ -116,17 +90,7 @@ pub(crate) fn configure(
                 Some(claude::sdk::program(&options.data_dir()).map_err(|e| e.to_string())?);
         }
     }
-    let mut codex = options.codex()?;
-    if harness.rlm_enabled() {
-        codex.sandbox = options.engine_sandbox(Some(&task.worktree.path))?;
-        if !options.kind()?.is_claude() {
-            task.set_model(&termorcharness::engine::ModelChoice {
-                model: codex.model.clone(),
-                effort: codex.reasoning_effort.clone(),
-                fast: None,
-            });
-        }
-    }
+    let codex = options.codex()?;
     let source = ReviewAgents {
         claude,
         codex,

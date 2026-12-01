@@ -35,6 +35,12 @@ impl Harness {
                 "une tâche lancée sur place ne se rouvre pas".into(),
             ));
         }
+        // Workers in another project are retired: such a worker stays closed (fail closed).
+        if !p["worker"]["project"].is_null() {
+            return Err(HarnessError::Reopen(
+                "un worker lancé dans un autre projet ne se rouvre plus".into(),
+            ));
+        }
         let field = |name: &str| {
             p[name].as_str().filter(|v| !v.is_empty()).ok_or_else(|| {
                 HarnessError::Reopen(format!("task.created sans {name} pour {task_id}"))
@@ -84,7 +90,7 @@ impl Harness {
         }
         // Journaled as given to the engine: the journal says what the model was told.
         self.recover_rlm_jobs(task_id, &events)?;
-        let mut recap = recap(&events);
+        let recap = recap(&events);
         self.record(
             task_id,
             None,
@@ -106,23 +112,11 @@ impl Harness {
         task.taint = crate::harness::taint::Taint::journaled(&events);
         // Its budget and what it spent go on from where they were.
         task.spend = crate::harness::budget::Spend::journaled(&events);
-        task.rlm.query_unmeasured = super::super::rlm::unknown_query_usage(&events);
         // A worker stays one, so it never starts workers of its own.
         task.coordinator = super::super::workers::journaled_coordinator(p);
-        task.worker_project = super::super::worker_projects::project_id(&p["worker"]);
-        if task.worker_project.is_some() {
-            self.set_mode(&mut task, mode)?;
-        }
-        if self.pool_enabled() || self.plan_auto_advance_enabled() {
-            self.recover_pool_measurement(&task, &self.journal.task_events(task_id)?)?;
-        }
         self.guard_skills(&mut task);
         // Resolved again, against what the engine of the session last got.
         self.take_skills(&mut task, journaled_skills(&events), false)?;
-        if let Some(note) = self.recover_rlm_state(&mut task, &events)? {
-            recap.push_str("\n\n");
-            recap.push_str(&note);
-        }
         Ok(Reopened { task, recap })
     }
 }

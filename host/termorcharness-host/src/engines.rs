@@ -505,7 +505,7 @@ impl Serialize for Entry {
             view.serialize_field("native", &true)?;
         }
         view.serialize_field("trial", &self.trial)?;
-        // Where a session on it acts, before one is started; an older window ignores it.
+        // Where a session on it acts, before one is started; a client may ignore it.
         view.serialize_field("isolation", &self.isolation())?;
         // Where its instances billed to the API may send requests, and their key's variable.
         view.serialize_field("apiEndpoints", self.instances.endpoints)?;
@@ -786,7 +786,7 @@ pub(crate) fn connect_with_ask(
     rules: Option<String>,
     delegates: bool,
     workers: bool,
-    ask: bool,
+    _ask: bool, // RETIRED(wp6): `ask_coordinator` is gone; drop with `engine_restart.rs`
     mcp: bool,
     program: Option<Choice>,
     ahead: bool,
@@ -795,9 +795,6 @@ pub(crate) fn connect_with_ask(
     let capabilities = Capabilities {
         agents: delegates,
         workers,
-        ask: ask
-            && cfg!(feature = "orchestration")
-            && flags.on(termorcharness_core::flags::Flag::OrchestrationMail),
         mcp,
         // A kernel-isolated session is never offered a native engine.
         agent_engines: choice.agent_engines(),
@@ -1069,40 +1066,6 @@ impl Agents {
 impl AgentSource for Agents {
     fn home_engine(&self) -> &str {
         self.engine.id()
-    }
-
-    fn supports_rlm(&self, engine: &str) -> bool {
-        engine == "codex" && self.engine.agent_engines().contains(&engine)
-    }
-
-    fn connect_rlm(
-        &self,
-        engine: &str,
-        worktree: &Path,
-        notes: &str,
-        rules: Option<&str>,
-        deadline: termorcharness_core::harness::AgentDeadline,
-    ) -> Result<Box<dyn Engine>, String> {
-        if !self.supports_rlm(engine) {
-            return Err("ce moteur ne prend pas en charge les sous-appels RLM bornés".into());
-        }
-        let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
-        let identity = self.identity_for(choice)?;
-        let program = choice.program(&self.data_dir);
-        let sandbox = engine_sandbox(&self.data_dir, &self.flags, Some(worktree))
-            .map_err(|error| error.to_string())?
-            .ok_or("un sous-appel RLM exige le confinement du moteur")?;
-        let mut config = codex_identity_config(&self.data_dir, &identity, program.as_ref())?;
-        config.mode = CodexMode::Termorcharness;
-        config.capabilities = Capabilities::default();
-        config.sandbox = Some(sandbox);
-        config.extra_instructions = Some(notes.into());
-        config.rules = rules.map(str::to_owned);
-        let timeout = deadline.remaining()?;
-        let mut engine = CodexEngine::connect_until(config, timeout, Some(deadline))
-            .map_err(|error| error.to_string())?;
-        engine.set_cwd(worktree.into());
-        Ok(Box::new(engine))
     }
 
     fn engines(&self) -> Vec<String> {

@@ -246,7 +246,7 @@ impl TurnControl {
 
     /// The stop for good ([`Self::stop`]), as before the admitted turn's stop existed.
     /// Everything outside the turn loop reads this one (host calls of a cell, sub-agents,
-    /// `wait`, the line for an engine's place, web, mail, plans, background commands, the
+    /// `wait`, the line for an engine's place, web, plans, background commands, the
     /// kernel's cancellation): a user's Stop never raises it, so they behave under it
     /// exactly as under the interruption that comes with it.
     pub(super) fn stopped(&self) -> Option<String> {
@@ -292,7 +292,6 @@ pub struct Task {
     pub(super) search: Option<WorktreeSearch>,
     /// Tree of the worktree after the last cell, for `kernel.files`.
     pub(super) last_tree: Option<String>,
-    pub(super) cell_changes: Option<super::cell::WorktreeChanges>,
     /// MCP servers of the task, connected on first use; `None` without `--mcp`.
     pub(super) mcp: Option<termorcharness_mcp::Hub>,
     /// Where sub-agents come from; `None` leaves the task without `delegate`.
@@ -309,15 +308,13 @@ pub struct Task {
     pub(super) workers: Option<Arc<dyn WorkerSource>>,
     /// The task that started this one as a worker, from its `task.created`.
     pub(super) coordinator: Option<String>,
+    /// RETIRED(wp6): never set (workers in another project are refused); read by
+    /// `turn/tools.rs` and `worker_projects.rs` until they go.
     pub(super) worker_project: Option<String>,
     pub(super) system: Option<BoundSystem>,
     pub(super) system_ready: bool,
     /// The project rules as the engine last got them.
     pub(super) rules: Rules,
-    /// Claude Code's memory index (`claude.native_memory`): what was last journaled of
-    /// it, and the engine and block last given it. Kept apart from every instruction:
-    /// it reaches the model only with a message of a Claude turn ([`super::native_memory`]).
-    pub(super) native_memory: super::native_memory::Delivery,
     /// Whether the user said « not now » to the project's declarations in this session.
     pub(super) trust: super::trust::TaskTrust,
     /// The skills as the engine last got them.
@@ -364,6 +361,7 @@ impl Task {
         self.system.as_ref().map(|system| &system.binding)
     }
 
+    /// RETIRED(wp6): schedules are gone; kept for the host's schedule proposals only.
     pub fn system_schedule_drafts(&self) -> Option<&str> {
         if !self.system_ready {
             return None;
@@ -375,6 +373,7 @@ impl Task {
         self.mode
     }
 
+    /// RETIRED(wp6): always false now; kept for `engine_restart.rs` only.
     pub fn is_cross_project_worker(&self) -> bool {
         self.worker_project.is_some()
     }
@@ -385,11 +384,9 @@ impl Task {
         &self.rules
     }
 
-    /// A new engine process or session for this task: Claude Code's notes, if any, go
-    /// again with its first message (the host calls it before each connection).
-    pub fn engine_session_changed(&mut self) {
-        self.native_memory.forget();
-    }
+    /// RETIRED(wp6): did nothing once Claude Code's notes were no longer relayed; kept
+    /// for `engine_restart.rs` only.
+    pub fn engine_session_changed(&mut self) {}
 
     /// The skills of the task: the user's, and the project's the user trusted.
     pub fn skills(&self) -> &Skills {
@@ -431,11 +428,8 @@ impl Task {
             kernel,
             python,
             helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
-            helpers.iter().any(|helper| helper == "rlm").then_some("You can use top-level `await`. Keep large data in Python, and call `termorcharness.llm_query(prompt, context=selected_data, agent=None)` to analyze selected data in a read-only sub-agent when a supported engine and token budget are available. Its result stays in Python until returned or printed."),
             helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
             helpers.iter().any(|helper| helper == "web").then_some(super::web::INSTRUCTIONS),
-            helpers.iter().any(|helper| helper == "rlm_state").then_some("Use `termorcharness.state.save(name, value)` for explicit JSON data saved on a successful checkpoint; reload with `termorcharness.state.load(name)`."),
-            helpers.iter().any(|helper| helper == "rlm_variables").then_some("If the kernel restarts within this session, top-level variables holding plain JSON (numbers, strings, booleans, None, lists and string-keyed dicts of them) are set again in the new one, within limits; objects, imports, functions and open files are not. Nothing is kept once the session is closed."),
             helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `termorcharness.goal.get()` returns it (or `None`); `termorcharness.goal.complete(summary)` claims it done, `termorcharness.goal.block(reason)` says only the user can lift what stops it."),
             self.system
                 .as_ref()
@@ -451,6 +445,7 @@ impl Task {
         ])
     }
 
+    /// RETIRED(wp6): schedules are gone; kept for `engine_restart.rs` only.
     pub fn schedule_draft_context(&self) -> Option<String> {
         let drafts: serde_json::Value =
             serde_json::from_str(self.system_schedule_drafts()?).ok()?;
@@ -858,6 +853,15 @@ impl Harness {
         // The folder of the session under the task's, and the user's rules read before.
         (dir, user): (&str, Vec<UserRules>),
     ) -> Result<Task, HarnessError> {
+        // Workers in another project are retired: refused, never started half way.
+        if worker
+            .as_ref()
+            .is_some_and(|worker| !worker["project"].is_null())
+        {
+            return Err(HarnessError::System(
+                "les workers dans un autre projet ne sont plus pris en charge".into(),
+            ));
+        }
         let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         if system.is_some() && sandbox::host_reason().is_some() {
             return Err(HarnessError::System(
@@ -906,7 +910,6 @@ impl Harness {
         task.coordinator = worker
             .as_ref()
             .and_then(super::workers::journaled_coordinator_of);
-        task.worker_project = worker.as_ref().and_then(super::worker_projects::project_id);
         task.rules = rules;
         task.system = system;
         if !self.config.budget.is_empty() {
@@ -921,41 +924,16 @@ impl Harness {
     /// its Python state; earlier answers no longer hold, as with a new policy.
     pub fn set_mode(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
         self.check_task_system(task)?;
-        let mode = self.worker_project_mode(task, self.system_mode(task, mode)?)?;
-        #[cfg(feature = "orchestration")]
-        if self.plan_auto_advance_enabled()
-            && task.workers.is_some()
-            && mode != task.mode
-            && mode.narrowest(task.mode) == mode
-        {
-            let id = task.id.clone();
-            return self.with_plan_lock(&id, || self.set_mode_locked(task, mode));
-        }
-        self.set_mode_locked(task, mode)
-    }
-
-    fn set_mode_locked(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
-        self.check_task_system(task)?;
-        let mode = self.worker_project_mode(task, self.system_mode(task, mode)?)?;
+        let mode = self.system_mode(task, mode)?;
         if mode == task.mode {
             return Ok(());
         }
-        #[cfg(feature = "orchestration")]
-        let narrowed = mode.narrowest(task.mode) == mode;
         let restarted =
             mode.sandboxed() != task.mode.sandboxed() || mode.read_only() != task.mode.read_only();
         let mut note = mode.change_note(Confinement::current());
         if restarted {
             note.push_str(
-                if self.rlm_variables_enabled()
-                    && !task.rlm.variables.is_empty()
-                    && task.taint.sources().is_empty()
-                {
-                    " The kernel restarted: the JSON variables of earlier cells are set again before \
-                     the next cell; imports, functions and other objects of earlier cells are gone."
-                } else {
-                    " The kernel restarted: variables and imports of earlier cells are gone."
-                },
+                " The kernel restarted: variables and imports of earlier cells are gone.",
             );
             self.stop_rlm_jobs(task)?;
         }
@@ -973,16 +951,6 @@ impl Harness {
         self.grants().forget(&task.id);
         task.mode = mode;
         task.note = Some(note);
-        #[cfg(feature = "orchestration")]
-        if narrowed && self.plan_auto_advance_enabled() {
-            if let Some(source) = &task.workers {
-                self.stop_workers(
-                    &task.id,
-                    source.as_ref(),
-                    "les permissions du coordinateur ont été réduites",
-                )?;
-            }
-        }
         Ok(())
     }
 
@@ -1024,17 +992,8 @@ impl Harness {
         if self.explicit_messages_enabled() {
             helpers.push("say".into());
         }
-        if self.rlm_enabled() {
-            helpers.push("rlm".into());
-        }
         if self.jobs_enabled() {
             helpers.push("rlm_jobs".into());
-        }
-        if self.rlm_state_enabled() {
-            helpers.push("rlm_state".into());
-        }
-        if self.rlm_variables_enabled() {
-            helpers.push("rlm_variables".into());
         }
         if self.goal_enabled() {
             helpers.push("goal".into());
@@ -1091,7 +1050,6 @@ impl Harness {
             note: None,
             search,
             last_tree: None,
-            cell_changes: None,
             mcp: (!self.config.mcp_servers.is_empty())
                 .then(|| self.hub(self.config.mcp_servers.clone(), mcp_timeout(&self.config))),
             agents: None,
@@ -1105,7 +1063,6 @@ impl Harness {
             system: None,
             system_ready: false,
             rules: Rules::default(),
-            native_memory: Default::default(),
             trust: Default::default(),
             skills: Skills::default(),
             declared_agents: DeclaredAgents::default(),

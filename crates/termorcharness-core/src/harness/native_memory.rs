@@ -17,10 +17,11 @@
 //! Claude Code shortens with a hash) or outside ASCII (which it counts in UTF-16 after
 //! NFC): no memory. The rule is Claude Code's, collisions included: `/work/example_a`
 //! and `/work/example-a` share one key, there as here.
+//!
+//! Retired: no turn reads or relays the index any more. What is left only keeps the
+//! re-exports of `harness/mod.rs` and the host compiling until WP6 deletes the file.
+#![allow(dead_code)] // RETIRED(wp6)
 use super::fs::read_package_file;
-use super::{Harness, HarnessError, Task};
-use crate::engine::Engine;
-use crate::flags::Flag;
 use crate::secret_values::SecretValues;
 use crate::taint::TaintSource;
 use serde_json::{json, Value};
@@ -319,115 +320,3 @@ pub fn project_key(opened: &Path) -> Option<String> {
             .collect(),
     )
 }
-
-/// What the task last journaled of the index and gave its engine; never in an
-/// instruction, a process argument, a sub-agent's or an auxiliary engine's.
-#[derive(Debug, Default)]
-pub(super) struct Delivery {
-    /// The last `task.native_memory`, to journal a new state once.
-    journaled: Option<Value>,
-    /// The engine (its address) and the digest of the block it was given.
-    given: Option<(usize, String)>,
-}
-
-impl Delivery {
-    /// Its engine starts over: the notes go again with the next message.
-    pub(super) fn forget(&mut self) {
-        self.given = None;
-    }
-}
-
-/// What a Claude turn sends ahead of its message, and records once it is sent.
-pub(super) struct Pending {
-    pub(super) text: Option<String>,
-    given: Option<(usize, String)>,
-}
-
-impl Pending {
-    pub(super) fn sent(self, task: &mut Task) {
-        task.native_memory.given = self.given;
-    }
-}
-
-fn digest(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-impl Harness {
-    /// At a turn's first message, for Claude in termorcharness mode only, with the flag and
-    /// a source set by the host: the index read now, masked with the values known now
-    /// (after the host made the provider's known), its new state journaled, what it
-    /// took out tainting the task. `rebuilt`: the engine's conversation was just made
-    /// again (a checkpoint restored or compacted), which forgets what it was given.
-    pub(super) fn native_memory_for_turn(
-        &self,
-        task: &mut Task,
-        engine: &dyn Engine,
-        rebuilt: bool,
-    ) -> Result<Option<Pending>, HarnessError> {
-        let claude = engine.id() == "claude" && engine.takes_rules() && !engine.uses_native_tools();
-        if !claude || !self.config.flags.on(Flag::ClaudeNativeMemory) {
-            return Ok(None);
-        }
-        let Some(source) = self.config.native_memory.as_ref() else {
-            return Ok(None);
-        };
-        if rebuilt {
-            task.native_memory.forget();
-        }
-        let dir = &task.rules.dir;
-        let opened = match dir.is_empty() {
-            true => task.worktree.repo.clone(),
-            false => task.worktree.repo.join(dir),
-        };
-        let memory = NativeMemory::read(source, &opened, &self.config.data_dir);
-        let values = task.secrets.values();
-        let block = memory.block(&values);
-        let truncated = block.as_ref().is_some_and(|(_, cut, _)| *cut);
-        let mut journal = memory.journal(truncated);
-        let same = |earlier: &Value| {
-            ["state", "path", "sha256", "reason"]
-                .iter()
-                .all(|key| earlier[key] == journal[key])
-        };
-        if !task.native_memory.journaled.as_ref().is_some_and(same) {
-            journal["first"] = json!(task.native_memory.journaled.is_none());
-            self.record(
-                &task.id,
-                Some(task.turn),
-                "task.native_memory",
-                journal.clone(),
-            )?;
-            task.native_memory.journaled = Some(journal);
-        }
-        let address = engine as *const dyn Engine as *const () as usize;
-        let here = task
-            .native_memory
-            .given
-            .as_ref()
-            .filter(|(at, _)| *at == address)
-            .map(|(_, sig)| sig.clone());
-        let Some((block, _, sources)) = block else {
-            // Told once that the notes it had are gone; nothing for an engine that had none.
-            return Ok(Some(Pending {
-                text: here.map(|_| REMOVED.to_owned()),
-                given: None,
-            }));
-        };
-        let id = task.id.clone();
-        for source in sources {
-            self.taint(&id, task.turn, &mut task.taint, source, "native_memory")?;
-        }
-        let sig = digest(&block);
-        Ok(Some(Pending {
-            text: (here.as_deref() != Some(sig.as_str())).then_some(block),
-            given: Some((address, sig)),
-        }))
-    }
-}
-
-#[cfg(test)]
-mod tests;

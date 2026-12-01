@@ -131,7 +131,7 @@ fn a_long_benchmark_objective_reaches_every_goal_turn_in_full() {
     h.close_task(task).unwrap();
 }
 
-// Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-rlm.md).
+// Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
 #[cfg(not(windows))]
 #[test]
 fn a_claim_is_accepted_only_once_the_checks_pass() {
@@ -175,7 +175,7 @@ fn a_claim_is_accepted_only_once_the_checks_pass() {
     h.close_task(t).unwrap();
 }
 
-// Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-rlm.md).
+// Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
 #[cfg(not(windows))]
 #[test]
 fn a_claim_on_an_unchanged_worktree_is_not_checked_again_and_three_block_the_goal() {
@@ -219,7 +219,7 @@ fn three_turns_without_action_block_the_goal_with_the_last_answer() {
     h.close_task(t).unwrap();
 }
 
-// Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-rlm.md).
+// Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
 #[cfg(not(windows))]
 #[test]
 fn a_turn_that_only_started_a_command_waits_for_it() {
