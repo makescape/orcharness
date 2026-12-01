@@ -803,6 +803,12 @@ fn revents(fd: RawFd, events: libc::c_short) -> libc::c_short {
     }
 }
 
+/// [`readable`] with the lanes' own wait, for the init's tests.
+#[cfg(test)]
+pub(super) fn readable_for_test(fd: RawFd) -> bool {
+    readable(fd, READY_TIMEOUT)
+}
+
 /// Whether `fd` has something to read (or its end) within `limit`.
 fn readable(fd: RawFd, limit: Duration) -> bool {
     let mut poll = libc::pollfd {
@@ -817,6 +823,8 @@ fn readable(fd: RawFd, limit: Duration) -> bool {
         match unsafe { libc::poll(&mut poll, 1, wait) } {
             1 => return true,
             0 => return false,
+            // A stop for the launch (`run::stop_requested`): nothing more is waited for.
+            _ if super::run::stop_requested().is_some() => return false,
             _ if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted => {}
             _ => return false,
         }

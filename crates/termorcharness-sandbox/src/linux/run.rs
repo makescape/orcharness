@@ -233,27 +233,47 @@ fn init(
         std::process::exit(SETUP_FAILED);
     }
     drop(alive);
+    // Before anything waits (the egress lanes): a stop received from now on ends the
+    // launch before the program, never lost on a PID 1 without a handler.
+    forward_signals(0);
     if let Err(reason) = ns::mount_proc() {
         eprintln!("termorcharness-sandbox-launch : {reason}");
         std::process::exit(SETUP_FAILED);
     }
     let proxy = egress.map(|(hosts, forwarded)| {
-        egress::start_forwarders(hosts, forwarded, &plan.loopback_ports).unwrap_or_else(|reason| {
+        let started = egress::start_forwarders(hosts, forwarded, &plan.loopback_ports);
+        stopped_before_the_program(&status);
+        started.unwrap_or_else(|reason| {
             eprintln!("termorcharness-sandbox-launch : {reason}");
             std::process::exit(SETUP_FAILED)
         })
     });
+    // The forwarded signals held across the fork: none lost between the last check
+    // and the program's pid known, none run by the child's copy of the handler.
+    let forwarded = signal_set(&FORWARDED);
+    // SAFETY: plain syscall on a valid set.
+    unsafe { libc::sigprocmask(libc::SIG_BLOCK, &forwarded, std::ptr::null_mut()) };
+    stopped_before_the_program(&status);
     // SAFETY: the init has a single thread.
     let program = match unsafe { libc::fork() } {
         -1 => std::process::exit(SETUP_FAILED),
         0 => {
             drop(status);
+            // SAFETY: plain syscalls: the program's signals as before the init's.
+            unsafe {
+                for signal in FORWARDED {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                libc::sigprocmask(libc::SIG_UNBLOCK, &forwarded, std::ptr::null_mut());
+            }
             std::process::exit(start(plan, filter, proxy));
         }
         program => program,
     };
+    FORWARD_TO.store(program, Ordering::Relaxed);
+    // SAFETY: plain syscall; a signal held meanwhile now reaches the program.
+    unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &forwarded, std::ptr::null_mut()) };
     quiet(&open_fds(), &[status.as_raw_fd()]);
-    forward_signals(program);
     std::process::exit(reap(program, status))
 }
 
@@ -476,12 +496,46 @@ pub(super) fn open_fds() -> Vec<RawFd> {
 }
 
 static FORWARD_TO: AtomicI32 = AtomicI32::new(0);
+/// A stop the init got before its program ran ([`STOPS`]), 0 for none.
+static STOP: AtomicI32 = AtomicI32::new(0);
+/// The forwarded signals that end a launch not started yet.
+const STOPS: [libc::c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
 
 extern "C" fn forward(signal: libc::c_int) {
     let pid = FORWARD_TO.load(Ordering::Relaxed);
     if pid > 0 {
         // SAFETY: kill is async-signal-safe.
         unsafe { libc::kill(pid, signal) };
+    } else if STOPS.contains(&signal) {
+        STOP.store(signal, Ordering::Relaxed);
+    }
+}
+
+/// The stop the init got before its program ran, if any: what it waits on gives up.
+pub(super) fn stop_requested() -> Option<libc::c_int> {
+    let signal = STOP.load(Ordering::Relaxed);
+    (signal != 0).then_some(signal)
+}
+
+/// Ends the init, its program never started, when a stop came: the launcher then
+/// ends as if the program had been killed by it.
+fn stopped_before_the_program(status: &PipeWriter) {
+    if let Some(signal) = stop_requested() {
+        // A wait status of a process killed by `signal`.
+        let _ = (&*status).write_all(&signal.to_ne_bytes());
+        std::process::exit(128 + signal);
+    }
+}
+
+fn signal_set(signals: &[libc::c_int]) -> libc::sigset_t {
+    // SAFETY: an empty set filled with valid signal numbers.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in signals {
+            libc::sigaddset(&mut set, *signal);
+        }
+        set
     }
 }
 
@@ -542,5 +596,42 @@ mod tests {
             unsafe { libc::_exit(7) };
         }
         assert_eq!(code(wait_child(ordinary).unwrap()), 7);
+    }
+
+    /// A stop sent to the init while it waits for its egress lanes is not lost: the
+    /// wait gives up at once and the stop is there to end the launch. In a forked
+    /// child, standing for the init: the handlers are per process.
+    #[test]
+    fn a_stop_during_the_lanes_wait_ends_it_at_once() {
+        let child = fork_for_test();
+        if child == 0 {
+            forward_signals(0);
+            // SAFETY: plain syscalls in the child.
+            let init = unsafe { libc::getpid() };
+            let sender = unsafe { libc::fork() };
+            if sender < 0 {
+                unsafe { libc::_exit(2) };
+            }
+            if sender == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                unsafe {
+                    libc::kill(init, libc::SIGTERM);
+                    libc::_exit(0);
+                }
+            }
+            // A lane that never answers.
+            let (never, _kept) = std::io::pipe().unwrap();
+            let started = std::time::Instant::now();
+            let ready = super::super::egress::readable_for_test(never.as_raw_fd());
+            let quick = started.elapsed() < std::time::Duration::from_secs(3);
+            let code = match (ready, quick, stop_requested()) {
+                (false, true, Some(libc::SIGTERM)) => 0,
+                _ => 1,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        let raw = wait_child(child).unwrap();
+        assert!(libc::WIFEXITED(raw), "killed by its stop: {raw}");
+        assert_eq!(libc::WEXITSTATUS(raw), 0);
     }
 }
