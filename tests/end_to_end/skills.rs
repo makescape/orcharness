@@ -372,3 +372,47 @@ fn without_trust_no_skill_of_the_project_is_listed_nor_loaded() {
     assert_eq!(names, ["notes"]);
     harness.close_task(task).unwrap();
 }
+
+/// What the engine got of each turn.
+struct Heard(ScriptedEngine, Vec<String>);
+
+impl Engine for Heard {
+    fn name(&self) -> &str {
+        "heard"
+    }
+
+    fn start_turn(&mut self, consigne: &str) -> Result<(), termorcharness::engine::EngineError> {
+        self.1.push(consigne.to_owned());
+        self.0.start_turn(consigne)
+    }
+
+    fn next(
+        &mut self,
+        last: Option<termorcharness::engine::ToolResult>,
+    ) -> Result<EngineStep, termorcharness::engine::EngineError> {
+        self.0.next(last)
+    }
+}
+
+#[test]
+fn a_skill_command_reaches_the_engine_with_the_skill_md() {
+    let dir = tempdir();
+    let (repo, user) = setup(dir.path());
+    let harness = open(dir.path(), &user, Scripted::new(Vec::new()));
+    let mut task = harness.create_task(&repo, "skills-cmd", "HEAD").unwrap();
+    let mut engine = Heard(ScriptedEngine::new(Vec::new()), Vec::new());
+    harness
+        .run_turn(&mut task, "/skill:notes x", &mut engine)
+        .unwrap();
+    let sent = engine.1.last().unwrap();
+    assert!(sent.contains("<skill name=\"notes\""), "{sent}");
+    assert!(
+        sent.contains("# notes") && sent.ends_with("</skill>\n\nx"),
+        "{sent}"
+    );
+    // The journal keeps the message as the user wrote it.
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let started = events.iter().find(|e| e.kind == "turn.started").unwrap();
+    assert_eq!(started.payload["consigne"], "/skill:notes x");
+    harness.close_task(task).unwrap();
+}

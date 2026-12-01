@@ -1,5 +1,6 @@
 //! User-facing messages explicitly sent by the root kernel.
 use super::Harness;
+use super::Skills;
 use crate::flags::Flag;
 use crate::secret_values::SecretValues;
 
@@ -37,4 +38,66 @@ pub(in crate::harness) struct ExplicitMessages {
 
 pub(super) fn masked_message(text: &str, values: &SecretValues) -> String {
     values.sanitize(text).text
+}
+
+/// The user's message as its engine gets it: `/skill:name args` becomes the skill's
+/// instructions, then `args` ([`Skills::expand`]); any other message, or a skill the
+/// task does not have, goes as written. The journal keeps the message as written.
+pub(super) fn expand_skill_command(skills: &Skills, consigne: &str) -> String {
+    let Some(command) = consigne.strip_prefix("/skill:") else {
+        return consigne.to_owned();
+    };
+    let (name, args) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    skills
+        .expand(name, args)
+        .unwrap_or_else(|| consigne.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::Declarations;
+    use std::path::Path;
+
+    fn write(root: &Path, name: &str, header: &str) {
+        let path = root.join(format!(".claude/skills/{name}/SKILL.md"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = format!(
+            "---\nname: {name}\ndescription: Does {name}.\n{header}---\n# {name}\n\nStep one of {name}.\n"
+        );
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_skill_command_reaches_the_engine_as_the_skill_s_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "review", "");
+        write(root, "deploy", "disable-model-invocation: true\n");
+        let skills = Skills::resolve(root, &Declarations::read(root).items, None);
+
+        let sent = expand_skill_command(&skills, "/skill:review x");
+        assert!(sent.starts_with("<skill name=\"review\" path=\".claude/skills/review\">"));
+        assert!(sent.contains("Step one of review.") && !sent.contains("description:"));
+        assert!(sent.ends_with("</skill>\n\nx"), "{sent}");
+        assert!(expand_skill_command(&skills, "/skill:review").ends_with("</skill>"));
+        // A skill the task does not have, or no command: as written.
+        assert_eq!(
+            expand_skill_command(&skills, "/skill:other x"),
+            "/skill:other x"
+        );
+        assert_eq!(expand_skill_command(&skills, "review x"), "review x");
+
+        // Hidden from the model, which can neither see nor load it; the user's command brings it.
+        let block = skills.block().unwrap();
+        assert!(block.contains("name=\"review\"") && !block.contains("deploy"));
+        assert!(skills.open("deploy").unwrap_err().contains("review"));
+        assert!(expand_skill_command(&skills, "/skill:deploy now").contains("Step one of deploy."));
+        assert_eq!(
+            skills.journal()["skills"][0]["disable_model_invocation"],
+            true
+        );
+    }
 }
