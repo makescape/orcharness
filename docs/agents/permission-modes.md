@@ -192,8 +192,9 @@ nested: the flag still applies only to termorcharness mode.
     `Services::EngineLoopback`. Decision: refuse at startup through `loopback_unsandboxable` in
     `termorcharness-engine-acp` (before the launcher), which names the missing prerequisite and says to turn off the flag
     to use it, with the kernel remaining isolated; never silently launch outside the sandbox. On Linux it runs in its own
-    network namespace since 01/12/2026 (measured with OpenCode 2.2.6, see [Linux](linux.md)). On Windows, whose refusal
-    no setting lifts, `harness_engines` lists OpenCode `enabled: false` with its `unavailable` reason,
-    whatever its own settings say (`engines::mark_loopback_refusal`).
+    network namespace since 01/12/2026 (measured with OpenCode 2.2.6, see [Linux](linux.md)). `harness_engines` lists
+    OpenCode `enabled: false` with its `unavailable` reason, whatever its own settings say
+    (`engines::loopback_refusal`): on Windows, whose refusal no setting lifts, and on Linux while
+    `engine.sandbox` is on and the probe fails, saying to turn the flag off.
 - Neither the managed Python environment (DEV-ESC-83, owned by the kernel) nor value masking (DEV-ESC-84, on the
   harness side) uses the engine profile.

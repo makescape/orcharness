@@ -511,40 +511,55 @@ pub fn descriptors() -> &'static [Entry] {
 
 impl crate::HarnessHost {
     /// The registry as `harness_engines` gives it: each entry with its settings on this
-    /// machine (declarative instances, API drivers), then the refusal of a loopback no
-    /// setting lifts.
+    /// machine (declarative instances, API drivers), then the refusal of a confined
+    /// loopback this machine makes.
     pub fn engine_descriptors(&self) -> Result<serde_json::Value, String> {
         let mut result = serde_json::to_value(descriptors()).map_err(|e| e.to_string())?;
-        let data = &self.ready_ref()?.data_dir;
-        crate::providers::declarative::describe(data, &mut result)?;
-        crate::providers::drivers::describe(data, &mut result)?;
+        let ready = self.ready_ref()?;
+        crate::providers::declarative::describe(&ready.data_dir, &mut result)?;
+        crate::providers::drivers::describe(&ready.data_dir, &mut result)?;
         // Last: no setting above lifts it.
-        mark_loopback_refusal(&mut result, lasting_loopback_refusal())?;
+        let refusal = loopback_refusal(
+            cfg!(windows),
+            ready
+                .flags
+                .on(termorcharness_core::flags::Flag::EngineSandbox),
+            termorcharness_sandbox::loopback_status,
+        );
+        mark_loopback_refusal(&mut result, refusal)?;
         Ok(result)
     }
 }
 
-/// The refusal of a confined loopback that no setting lifts on this machine: an
-/// AppContainer's (Windows), whose loopback exemption needs an administrator and opens
-/// every local service. Elsewhere a failed probe refuses an agent with a local server
-/// only under `engine.sandbox`, when it starts (`loopback_unsandboxable`).
-pub(crate) fn lasting_loopback_refusal() -> Result<(), &'static str> {
-    if cfg!(windows) {
-        termorcharness_sandbox::loopback_status()
+/// Why an agent with a local server cannot start on this machine, read from `status`
+/// (`loopback_status`), and whether turning `engine.sandbox` off would lift it. On
+/// Windows nothing lifts it: an AppContainer's loopback exemption needs an administrator
+/// and opens every local service. Elsewhere a failed probe (a Linux kernel whose
+/// launcher cannot give a network namespace) refuses it only under `engine.sandbox`,
+/// as its start does (`loopback_unsandboxable`).
+pub(crate) fn loopback_refusal(
+    windows: bool,
+    engine_sandbox: bool,
+    status: impl FnOnce() -> Result<(), &'static str>,
+) -> Option<(&'static str, bool)> {
+    if windows {
+        status().err().map(|missing| (missing, false))
+    } else if engine_sandbox {
+        status().err().map(|missing| (missing, true))
     } else {
-        Ok(())
+        None
     }
 }
 
 /// Marks, in the registry the window reads (`harness_engines`), each engine whose agent
 /// talks to a server of its own on the loopback (`AcpAgent::loopback`, OpenCode, found
-/// by id) `enabled: false` with its `unavailable` reason
-/// when `loopback` is refused, whatever its own settings said before.
+/// by id) `enabled: false` with its `unavailable` reason when [`loopback_refusal`] gives
+/// one, whatever its own settings said before, and what to do when a flag lifts it.
 pub(crate) fn mark_loopback_refusal(
     engines: &mut serde_json::Value,
-    loopback: Result<(), &str>,
+    refusal: Option<(&str, bool)>,
 ) -> Result<(), String> {
-    let Err(missing) = loopback else {
+    let Some((missing, lifted_by_flag)) = refusal else {
         return Ok(());
     };
     for entry in engines
@@ -557,10 +572,17 @@ pub(crate) fn mark_loopback_refusal(
         if needs_loopback {
             let name = entry["name"].as_str().unwrap_or("cet agent").to_owned();
             entry["enabled"] = serde_json::Value::Bool(false);
-            entry["unavailable"] = serde_json::Value::String(format!(
+            let mut reason = format!(
                 "{name} indisponible sur cette machine : son serveur local demande une boucle \
                  locale confinée, refusée ici ({missing})"
-            ));
+            );
+            if lifted_by_flag {
+                reason.push_str(
+                    ". Pour l’utiliser ici, coupe le flag engine.sandbox (Réglages → Sandbox \
+                     dit comment) : le kernel reste isolé",
+                );
+            }
+            entry["unavailable"] = serde_json::Value::String(reason);
         }
     }
     Ok(())
@@ -1259,9 +1281,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Where the sandbox cannot confine a loopback for good (an AppContainer), OpenCode
-    /// is listed off with its reason whatever its settings say; the
-    /// other engines are left as they are, and nothing changes where it can.
+    /// Where the sandbox cannot confine a loopback, OpenCode is listed off with its reason
+    /// whatever its settings say: on Windows for good, on Linux (a probe that failed) while
+    /// `engine.sandbox` is on, with what lifts it. The other engines are left as they are,
+    /// and nothing changes where the loopback is confined or the flag is off.
     #[test]
     fn an_agent_with_a_local_server_is_unavailable_where_its_loopback_is_refused() {
         let listed = || {
@@ -1270,19 +1293,45 @@ mod tests {
                 { "id": "codex", "name": "Codex", "enabled": true },
             ])
         };
-        let mut refused = listed();
-        mark_loopback_refusal(&mut refused, Err("Windows : boucle locale refusée")).unwrap();
-        assert_eq!(refused[0]["enabled"], false);
-        let reason = refused[0]["unavailable"].as_str().unwrap();
+        let refused = |reason: &'static str| move || -> Result<(), &'static str> { Err(reason) };
+        let never = || -> Result<(), &'static str> { panic!("not probed") };
+        let marked = |refusal| {
+            let mut engines = listed();
+            mark_loopback_refusal(&mut engines, refusal).unwrap();
+            assert_eq!(engines[1], listed()[1]);
+            engines[0].clone()
+        };
+        // Windows: nothing lifts it, whatever the flag.
+        for sandbox in [true, false] {
+            let windows = marked(loopback_refusal(
+                true,
+                sandbox,
+                refused("Windows : refusée"),
+            ));
+            assert_eq!(windows["enabled"], false);
+            let reason = windows["unavailable"].as_str().unwrap();
+            assert!(reason.starts_with("OpenCode indisponible") && reason.contains("Windows"));
+            assert!(!reason.contains("engine.sandbox"), "{reason}");
+        }
+        // Linux, the probe forced to fail: off under the sandbox, saying what lifts it.
+        let linux = marked(loopback_refusal(
+            false,
+            true,
+            refused("espace réseau refusé"),
+        ));
+        assert_eq!(linux["enabled"], false);
+        let reason = linux["unavailable"].as_str().unwrap();
         assert!(
-            reason.starts_with("OpenCode indisponible") && reason.contains("Windows"),
+            reason.contains("espace réseau refusé")
+                && reason.contains("coupe le flag engine.sandbox"),
             "{reason}"
         );
-        assert_eq!(refused[1], listed()[1]);
-        let mut confined = listed();
-        mark_loopback_refusal(&mut confined, Ok(())).unwrap();
-        assert_eq!(confined, listed());
-        assert_eq!(lasting_loopback_refusal().is_ok(), !cfg!(windows));
+        // Without the sandbox it starts unconfined: not probed, left as it was.
+        assert_eq!(loopback_refusal(false, false, never), None);
+        assert_eq!(
+            marked(loopback_refusal(false, true, || Ok(()))),
+            listed()[0]
+        );
     }
 
     #[test]
