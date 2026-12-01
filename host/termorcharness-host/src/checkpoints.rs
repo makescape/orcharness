@@ -275,16 +275,6 @@ mod tests {
         wait_for("une carte du tour du fork", || !waiting().is_empty());
         let refused = host.restore_checkpoint("desk-fork-1", "base").unwrap_err();
         assert!(refused.contains("travaille encore"), "{refused}");
-        #[cfg(feature = "orchestration")]
-        {
-            let error = crate::rpc::dispatch(
-                &host,
-                "harness_plan_assembly",
-                serde_json::json!({"taskId":"desk-fork-1","action":"reconcile"}),
-            )
-            .unwrap_err();
-            assert!(error.contains("travaille encore"), "{error}");
-        }
         let refused = host
             .fork_task("desk-fork-1", "base", "desk-fork-2")
             .unwrap_err();
@@ -300,20 +290,6 @@ mod tests {
             state(&host, "desk-fork-1") == Some(TaskState::Idle)
         });
         assert!(worktree.join("hello.txt").exists(), "le tour a écrit");
-        #[cfg(feature = "orchestration")]
-        {
-            for task in ["desk-fork-1", "desk-source-1"] {
-                assert_eq!(
-                    crate::rpc::dispatch(
-                        &host,
-                        "harness_plan_assembly",
-                        serde_json::json!({"taskId":task,"action":"reconcile"})
-                    )
-                    .unwrap(),
-                    serde_json::json!("nothing_pending")
-                );
-            }
-        }
 
         let prompt = first_prompt(&log);
         assert!(

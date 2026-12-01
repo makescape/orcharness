@@ -69,10 +69,6 @@ pub struct Changes {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub apply_recovery: Option<ApplyRecovery>,
-    /// An assembly intent without a durable outcome; reconcile before proceeding.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub assembly_recovery: Option<ApplyRecovery>,
     pub files: Vec<FileChange>,
     pub truncated: bool,
 }

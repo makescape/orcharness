@@ -1,7 +1,7 @@
 //! The experimental modules as a window reaches them (phase 2 of the module roadmap):
 //! the flags that turn them on, and each module's settings file read and replaced whole.
-//! The rule of a module stays in its own directory ([`crate::fallback`],
-//! [`crate::schedules`], [`crate::secret_identities`], [`crate::providers`],
+//! The rule of a module stays in its own directory ([`crate::secret_identities`],
+//! [`crate::providers`],
 //! `termorcharness-core`'s `publish` and `rebase`); here are only the calls by the names of the
 //! console, the check of the flag before anything is read, and how a settings file is
 //! written: whole or not at all, a file that did not read kept beside it.
@@ -19,14 +19,10 @@ use termorcharness_rpc::modules::{FlagSet, FlagView};
 
 /// The flags a window may set. `engine.sandbox` stays a choice made on the machine itself.
 const SETTABLE: &[Flag] = &[
-    Flag::QuotaFallback,
-    Flag::QuotaWait,
     Flag::SecretsBroker,
     Flag::ProvidersDeclarative,
-    Flag::Schedules,
     Flag::ChangesPublish,
     Flag::ChangesRebase,
-    Flag::PlanCombine,
     Flag::ClaudeAutoClassifier,
     Flag::WebAccess,
 ];
@@ -155,10 +151,6 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
     match method {
         "harness_flags" => json(host.flags()?),
         "harness_flag_set" => json(host.set_flag(args(params)?)?),
-        "harness_quota_fallbacks" => json(host.quota_fallbacks()?),
-        "harness_quota_fallbacks_save" => json(host.save_quota_fallbacks(args(params)?)?),
-        "harness_schedules" => json(host.schedules()?),
-        "harness_schedules_save" => json(host.save_schedules(args(params)?)?),
         "harness_secret_identities" => json(host.secret_identities()?),
         "harness_secret_identities_save" => json(host.save_secret_identities(args(params)?)?),
         "harness_secret_value_set" => json(host.set_secret_value(args(params)?)?),
@@ -215,26 +207,9 @@ mod tests {
     fn every_module_call_is_refused_while_its_flag_is_off_and_reads_no_file() {
         let (dir, host) = host_with(&[]);
         // Files that would be refused if they were read: the flag is said instead.
-        for file in [
-            "engine-fallbacks.json",
-            "schedules.json",
-            "secret-identities.json",
-        ] {
-            std::fs::write(dir.path().join(file), "{ not json").unwrap();
-        }
+        let file = "secret-identities.json";
+        std::fs::write(dir.path().join(file), "{ not json").unwrap();
         let cases = [
-            ("harness_quota_fallbacks", json!({}), "quota.fallback"),
-            (
-                "harness_quota_fallbacks_save",
-                json!({ "fallbacks": {} }),
-                "quota.fallback",
-            ),
-            ("harness_schedules", json!({}), "schedules"),
-            (
-                "harness_schedules_save",
-                json!({ "schedules": [] }),
-                "schedules",
-            ),
             ("harness_secret_identities", json!({}), "secrets.broker"),
             (
                 "harness_secret_identities_save",
@@ -262,126 +237,9 @@ mod tests {
             assert!(refused.contains(flag), "{method}: {refused}");
         }
         // Nothing was replaced, set aside or created.
-        for file in [
-            "engine-fallbacks.json",
-            "schedules.json",
-            "secret-identities.json",
-        ] {
-            assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b"{ not json");
-            assert!(!dir.path().join(format!("{file}.illisible")).exists());
-        }
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b"{ not json");
+        assert!(!dir.path().join(format!("{file}.illisible")).exists());
         assert!(!dir.path().join("providers.json").exists());
-    }
-
-    #[test]
-    fn the_fallback_policy_is_read_and_replaced_whole() {
-        let (dir, host) = host_with(&["quota.fallback"]);
-        let read = call(&host, "harness_quota_fallbacks", json!({})).unwrap();
-        assert_eq!(read["state"], "absent");
-        assert_eq!(read["maxFallbacks"], 8);
-        let saved = call(
-            &host,
-            "harness_quota_fallbacks_save",
-            json!({ "fallbacks": { "claude": ["claude-travail-1", "codex"], "codex": [] } }),
-        )
-        .unwrap();
-        assert_eq!(saved["state"], "ready");
-        assert_eq!(
-            saved["fallbacks"]["claude"],
-            json!(["claude-travail-1", "codex"])
-        );
-        // What the next dispatch reads is what was saved, an explicit refusal included.
-        let file = dir.path().join("engine-fallbacks.json");
-        let kept = std::fs::read(&file).unwrap();
-        // An instance listing itself: refused whole, the file untouched.
-        let refused = call(
-            &host,
-            "harness_quota_fallbacks_save",
-            json!({ "fallbacks": { "claude": ["claude"] } }),
-        )
-        .unwrap_err();
-        assert!(refused.contains("lui-même"), "{refused}");
-        assert_eq!(std::fs::read(&file).unwrap(), kept);
-        // A file broken by hand is said refused, then kept beside its replacement.
-        std::fs::write(&file, "{ not json").unwrap();
-        let read = call(&host, "harness_quota_fallbacks", json!({})).unwrap();
-        assert_eq!(read["state"], "refused");
-        assert!(read["reason"].as_str().unwrap().contains("illisible"));
-        call(
-            &host,
-            "harness_quota_fallbacks_save",
-            json!({ "fallbacks": {} }),
-        )
-        .unwrap();
-        assert_eq!(
-            std::fs::read(dir.path().join("engine-fallbacks.json.illisible")).unwrap(),
-            b"{ not json"
-        );
-    }
-
-    fn schedule(id: &str, mode: &str) -> Value {
-        // Absolute on the system under test: a project path is refused otherwise.
-        let project = if cfg!(windows) {
-            r"C:\tmp\project"
-        } else {
-            "/tmp/project"
-        };
-        json!({
-            "id": id, "enabled": true, "rule": { "times": ["02:30"], "days": ["mon"] },
-            "project": project, "prompt": "Review", "engine": "codex", "mode": mode,
-        })
-    }
-
-    #[test]
-    fn schedules_are_read_and_replaced_whole_never_wider_than_auto() {
-        let (dir, host) = host_with(&["schedules"]);
-        let read = call(&host, "harness_schedules", json!({})).unwrap();
-        assert_eq!(read["state"], "absent");
-        assert_eq!(
-            (
-                &read["maxSchedules"],
-                &read["minEveryMinutes"],
-                &read["maxFailures"]
-            ),
-            (&json!(32), &json!(15), &json!(3))
-        );
-        let saved = call(
-            &host,
-            "harness_schedules_save",
-            json!({ "schedules": [schedule("nightly", "auto")] }),
-        )
-        .unwrap();
-        assert_eq!(saved["state"], "ready");
-        assert_eq!(saved["schedules"][0]["entry"]["id"], "nightly");
-        assert_eq!(
-            saved["schedules"][0]["entry"]["rule"]["times"],
-            json!(["02:30"])
-        );
-        // Not seen by the loop yet: no run is invented.
-        assert_eq!(saved["schedules"][0]["run"], Value::Null);
-        let file = dir.path().join("schedules.json");
-        let kept = std::fs::read(&file).unwrap();
-        // Full access is refused when the file is read: it is never written either.
-        let refused = call(
-            &host,
-            "harness_schedules_save",
-            json!({ "schedules": [schedule("nightly", "full")] }),
-        )
-        .unwrap_err();
-        assert!(
-            refused.contains("full") || refused.contains("mode"),
-            "{refused}"
-        );
-        // A field the file does not know never reaches it.
-        let mut extra = schedule("other", "ask");
-        extra["webhook"] = json!("https://example.com");
-        assert!(call(
-            &host,
-            "harness_schedules_save",
-            json!({ "schedules": [extra] })
-        )
-        .is_err());
-        assert_eq!(std::fs::read(&file).unwrap(), kept);
     }
 
     #[test]
@@ -548,10 +406,10 @@ mod tests {
     fn a_module_whose_flag_is_off_says_which_flag_to_turn_on() {
         let dir = tempfile::tempdir().unwrap();
         let off = Flags::load(dir.path(), None, &[]).unwrap();
-        let refused = require(&off, Flag::Schedules, "planifications").unwrap_err();
-        assert!(refused.contains("flag schedules"), "{refused}");
-        let on = Flags::load(dir.path(), Some("schedules=on"), &[]).unwrap();
-        assert!(require(&on, Flag::Schedules, "planifications").is_ok());
+        let refused = require(&off, Flag::ChangesRebase, "reprise").unwrap_err();
+        assert!(refused.contains("flag changes.rebase"), "{refused}");
+        let on = Flags::load(dir.path(), Some("changes.rebase=on"), &[]).unwrap();
+        assert!(require(&on, Flag::ChangesRebase, "reprise").is_ok());
     }
 
     #[test]
@@ -564,7 +422,7 @@ mod tests {
         };
         assert!(!of(&listed, "engine.sandbox").settable);
         for (name, default, stage) in [
-            ("schedules", false, "experimental"),
+            ("changes.rebase", false, "experimental"),
             ("web.access", true, "beta"),
         ] {
             let before = of(&listed, name);
@@ -582,7 +440,7 @@ mod tests {
         }
         let reopened = HarnessHost::open(dir.path().to_path_buf());
         let listed = reopened.flags().unwrap();
-        for (name, on) in [("schedules", true), ("web.access", false)] {
+        for (name, on) in [("changes.rebase", true), ("web.access", false)] {
             let active = of(&listed, name);
             assert!(
                 active.on == on && active.next == on && active.source == "file",

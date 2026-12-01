@@ -1,33 +1,6 @@
 //! A task as the window lists it, a fork of one, and the files joined to a consigne.
 use serde::{Deserialize, Serialize};
 
-/// Request an assembly proposal, apply that exact proposal, or reconcile an
-/// interrupted operation. All three run between turns and reserve the task.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum PlanAssemblyAction {
-    Propose {
-        plan: String,
-    },
-    Materialize {
-        #[cfg_attr(test, ts(type = "unknown"))]
-        proposal: serde_json::Value,
-    },
-    Reconcile,
-}
-
-/// A proposal and its bounded diff for review before materialization.
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct PlanAssemblyProposalView {
-    #[cfg_attr(test, ts(type = "unknown"))]
-    pub proposal: serde_json::Value,
-    pub files: Vec<crate::changes::FileChange>,
-    pub truncated: bool,
-}
-
 /// Life of a desktop task, as the window shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

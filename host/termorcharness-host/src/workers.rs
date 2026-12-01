@@ -47,13 +47,6 @@ impl HostWorkers {
     }
 }
 
-/// RETIRED(wp6): the plan auto-advance admission check is gone from [`HostWorkers`]; this
-/// keeps `Session::blocks_plan_admission` (`session.rs`, WP2) linked until WP6 deletes both.
-#[allow(dead_code)] // RETIRED(wp6)
-fn retired_plan_admission(session: &Session) -> bool {
-    session.blocks_plan_admission()
-}
-
 impl WorkerSource for HostWorkers {
     fn home_engine(&self) -> String {
         self.home
@@ -150,14 +143,6 @@ impl WorkerSource for HostWorkers {
                 None => WorkerState::Closed,
             },
         }
-    }
-
-    fn isolated_worker_engine(&self, engine: &str) -> bool {
-        EngineChoice::parse_on(engine, &self.data_dir).is_ok_and(|choice| !choice.is_native())
-    }
-
-    fn deliver(&self, task_id: &str) {
-        self.postman.notify(task_id);
     }
 
     fn stop(&self, task_id: &str) {

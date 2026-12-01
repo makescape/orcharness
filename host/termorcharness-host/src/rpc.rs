@@ -1,7 +1,7 @@
 //! The harness surface, one call by its method name (`termorcharness_rpc::METHODS`): for
-//! `termorcharness-server` and `termorcharnessd` as one line of JSON, and for the window's own harness
-//! through its one Tauri command `harness_call`. The console sends the same names and
-//! fields wherever the harness runs. `subscribe` belongs to the connection, not here.
+//! `termorcharness-server` and `termorcharnessd` as one line of JSON, and for a client that
+//! embeds the harness through its one call `harness_call`. A client sends the same names
+//! and fields wherever the harness runs. `subscribe` belongs to the connection, not here.
 use crate::api::{
     answer, checkpoint, digests, dir_path, file_path, folder, project_path, task_id, turn,
     JournalEventView,
@@ -167,15 +167,15 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 task_id: String,
                 repo: String,
                 engine: String,
-                /// Absent from an older window: the default account.
+                /// Absent (termorcli omits it): the default account.
                 #[serde(default)]
                 account: Option<String>,
-                /// The provider instance, which wins over `account`; absent from an older window.
+                /// The provider instance, which wins over `account`; termorcli omits it.
                 #[serde(default)]
                 instance: Option<String>,
                 placement: Placement,
                 permission_mode: PermissionMode,
-                /// Workers on (mode dev `workers`); absent from an older window.
+                /// Workers on (mode dev `workers`); termorcli omits it.
                 #[serde(default)]
                 workers: bool,
                 system: Option<String>,
@@ -236,17 +236,6 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
         }
-        "harness_plan_assembly" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Call {
-                task_id: String,
-                #[serde(flatten)]
-                action: crate::assembly::AssemblyAction,
-            }
-            let call: Call = args(params)?;
-            json(host.plan_assembly(&task_id(&call.task_id)?, call.action)?)
-        }
         "harness_restore_checkpoint" => {
             let call: CheckpointCall = args(params)?;
             json(host.restore_checkpoint(&task_id(&call.task_id)?, &checkpoint(&call.checkpoint)?)?)
@@ -300,27 +289,20 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let instance = instance_id(call.instance.as_deref())?;
             let turn = call.turn.into_turn()?;
             if let Some(identity) = identity {
-                host.resume_with_quota_fallback_keyed(
+                host.resume_keyed(
                     task.clone(),
                     engine,
                     account,
                     instance,
                     turn,
                     call.workers,
-                    &identity,
+                    Some(&identity),
                 )?;
                 let (response, _) = previous_resume(host, &task, &identity)?
                     .ok_or("admission de reprise absente du journal")?;
                 Ok(response)
             } else {
-                json(host.resume_with_quota_fallback(
-                    task,
-                    engine,
-                    account,
-                    instance,
-                    turn,
-                    call.workers,
-                )?)
+                json(host.resume(task, engine, account, instance, turn, call.workers)?)
             }
         }
         "harness_send" => {
@@ -346,10 +328,8 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             }
             let turn = call.turn.into_turn()?;
             match identity {
-                Some(identity) => {
-                    json(host.send_with_quota_fallback_keyed(&task, turn, &identity)?)
-                }
-                None => json(host.send_with_quota_fallback(&task, turn)?),
+                Some(identity) => json(host.send_keyed(&task, turn, &identity)?),
+                None => json(host.send(&task, turn)?),
             }
         }
         "harness_interrupt" => {
@@ -791,19 +771,6 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
     }
 }
 
-/// A legacy account command, as the generic one with its engine in the parameters. The
-/// former names and their engine are in the method table (`termorcharness_rpc::methods`).
-fn legacy_accounts(method: &str, params: Value) -> Option<(&'static str, Value)> {
-    let (generic, legacy) = termorcharness_rpc::methods::by_legacy_name(method)?;
-    let (engine, generic) = (legacy.engine, generic.name);
-    let mut params = match params {
-        Value::Object(fields) => fields,
-        _ => serde_json::Map::new(),
-    };
-    params.insert("engine".into(), Value::from(engine));
-    Some((generic, Value::Object(params)))
-}
-
 /// The accounts of an engine that has several (`has_accounts`), named by its id.
 fn engine_accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
@@ -918,69 +885,6 @@ pub(crate) fn dispatch_client(
     }
 }
 
-fn worker_review(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
-    match method {
-        "harness_review_remark" => {
-            use termorcharness_core::harness::review_loop::Anchor;
-            use termorcharness_rpc::orchestration_review::{ReviewAnchor, ReviewRemark};
-            let call: ReviewRemark = args(params)?;
-            let anchor = match call.anchor {
-                ReviewAnchor::Message { seq } => Anchor::Message { seq },
-                ReviewAnchor::Diff {
-                    checkpoint,
-                    path,
-                    line,
-                } => Anchor::Diff {
-                    checkpoint,
-                    path,
-                    line,
-                },
-            };
-            host.ready_ref()?
-                .harness
-                .add_worker_remark(&task_id(&call.task_id)?, anchor, &call.text)
-                .map_err(|error| error.to_string())
-        }
-        _ => unreachable!("dispatch only passes worker review methods"),
-    }
-}
-
-fn budgets(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
-    let ready = host.ready_ref()?;
-    let pool = match method {
-        "harness_budget_pool" => {
-            let call: TaskCall = args(params)?;
-            ready.harness.coordinator_pool(&task_id(&call.task_id)?)
-        }
-        "harness_budget_set" => {
-            let call: termorcharness_rpc::budget::BudgetSet = args(params)?;
-            if !call.shared {
-                return Err("Choisis le budget partagé du coordinateur".into());
-            }
-            let task = task_id(&call.task_id)?;
-            let _sessions = host.sessions()?;
-            host.refuse_held(&task)?;
-            ready.harness.set_coordinator_pool(
-                &task,
-                termorcharness_core::harness::Budget {
-                    tokens: call.tokens,
-                    usd: call.usd,
-                },
-            )
-        }
-        _ => unreachable!("dispatch only passes budget methods"),
-    }
-    .map_err(|error| error.to_string())?;
-    json(termorcharness_rpc::budget::PoolView {
-        tokens: pool.budget.tokens,
-        usd: pool.budget.usd,
-        known_tokens: pool.known_tokens,
-        known_usd: pool.known_usd,
-        tokens_complete: pool.tokens_complete,
-        usd_complete: pool.usd_complete,
-    })
-}
-
 fn systems(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "harness_system_import" => {
@@ -1000,44 +904,6 @@ fn systems(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Str
     }
 }
 
-fn worker_projects(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
-    match method {
-        "harness_worker_projects" => json(
-            host.ready_ref()?
-                .harness
-                .worker_projects()
-                .map_err(|error| error.to_string())?,
-        ),
-        "harness_worker_project_allow" => {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Allow {
-                path: String,
-                mode: String,
-            }
-            let call: Allow = args(params)?;
-            let mode = termorcharness_core::permissions::PermissionMode::parse(&call.mode)
-                .ok_or_else(|| "Mode de permission inconnu".to_owned())?;
-            let path = dir_path(&call.path)?;
-            json(
-                host.ready_ref()?
-                    .harness
-                    .allow_worker_project(std::path::Path::new(&path), mode)
-                    .map_err(|error| error.to_string())?,
-            )
-        }
-        "harness_worker_project_revoke" => {
-            let call: termorcharness_rpc::systems::SystemRef = args(params)?;
-            host.ready_ref()?
-                .harness
-                .revoke_worker_project(&call.id)
-                .map_err(|error| error.to_string())?;
-            Ok(Value::Null)
-        }
-        _ => unreachable!("dispatch only passes worker project methods"),
-    }
-}
-
 pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     // Reads may own SQLite statements or start account helpers too: drain them
     // before closing the journal. Reset alone reserves admission exclusively.
@@ -1051,15 +917,10 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
     };
     match method {
         "harness_factory_reset" => factory_reset(host, method, params),
-        "harness_budget_pool" | "harness_budget_set" => budgets(host, method, params),
-        "harness_review_remark" => worker_review(host, method, params),
         "harness_system_import"
         | "harness_systems"
         | "harness_system_inspect"
         | "harness_system_revoke" => systems(host, method, params),
-        "harness_worker_projects"
-        | "harness_worker_project_allow"
-        | "harness_worker_project_revoke" => worker_projects(host, method, params),
         "harness_status"
         | "harness_kernels"
         | "harness_activity"
@@ -1101,7 +962,6 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_delete"
         | "harness_answer"
         | "harness_apply_changes"
-        | "harness_plan_assembly"
         | "harness_restore_checkpoint"
         | "harness_fork_task" => sessions(host, method, params),
         "harness_account"
@@ -1141,10 +1001,6 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         // change published or replayed on its project (`modules`).
         "harness_flags"
         | "harness_flag_set"
-        | "harness_quota_fallbacks"
-        | "harness_quota_fallbacks_save"
-        | "harness_schedules"
-        | "harness_schedules_save"
         | "harness_secret_identities"
         | "harness_secret_identities_save"
         | "harness_secret_value_set"
@@ -1152,10 +1008,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_provider_endpoint_add"
         | "harness_publish_changes"
         | "harness_rebase_task" => crate::modules::rpc(host, method, params),
-        other => match legacy_accounts(other, params) {
-            Some((generic, params)) => engine_accounts(host, generic, params),
-            None => Err(format!("méthode inconnue : {other}")),
-        },
+        other => Err(format!("méthode inconnue : {other}")),
     }
 }
 
@@ -1444,27 +1297,27 @@ Body.
         assert!(relative.is_err());
     }
 
-    /// The generic commands name the engine; those of an older window, which named
-    /// Claude in the method, still reach the same accounts.
+    /// The commands name the engine; the former names that put Claude in the method are
+    /// unknown.
     #[test]
-    fn engine_accounts_answer_by_engine_and_by_their_former_names() {
+    fn engine_accounts_answer_by_engine() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().join("data"));
         let add = json!({ "engine": "claude", "name": "Travail" });
         let created = dispatch(&host, "harness_engine_account_add", add).unwrap();
         let id = created["id"].as_str().unwrap().to_owned();
-        let rename = json!({ "account": id, "name": "Équipe" });
-        let renamed = dispatch(&host, "harness_claude_account_rename", rename).unwrap();
+        let rename = json!({ "engine": "claude", "account": id, "name": "Équipe" });
+        let renamed = dispatch(&host, "harness_engine_account_rename", rename).unwrap();
         assert_eq!(
             (renamed["id"].as_str(), &renamed["label"]),
             (Some(id.as_str()), &json!("Équipe"))
         );
-        let older = dispatch(
+        let former = dispatch(
             &host,
             "harness_claude_account_add",
             json!({ "name": "Perso" }),
         );
-        assert_eq!(older.unwrap()["label"], "Perso");
+        assert!(former.unwrap_err().contains("méthode inconnue"));
         // An engine with a single account, an unknown one, or none named.
         let opencode = dispatch(
             &host,
@@ -1507,21 +1360,62 @@ Body.
         assert_eq!(instances[0]["availability"]["state"], "ready");
     }
 
+    /// What termorcli calls: each method is in the table and reaches a handler, whatever
+    /// its parameters (a refusal of them is not « méthode inconnue »).
     #[test]
-    fn a_former_account_command_reads_as_the_generic_one_for_its_engine() {
-        let (method, params) = legacy_accounts("harness_claude_accounts", Value::Null).unwrap();
-        assert_eq!(
-            (method, params),
-            ("harness_engine_accounts", json!({ "engine": "claude" }))
-        );
-        let call = json!({ "account": "travail-1" });
-        let (method, params) = legacy_accounts("harness_claude_account_remove", call).unwrap();
-        assert_eq!(method, "harness_engine_account_remove");
-        assert_eq!(
-            params,
-            json!({ "engine": "claude", "account": "travail-1" })
-        );
-        assert!(legacy_accounts("harness_engine_accounts", json!({})).is_none());
+    fn every_method_termorcli_calls_is_served() {
+        const TERMORCLI: [&str; 26] = [
+            "harness_status",
+            "harness_engines",
+            "harness_provider_instances",
+            "harness_provider_instance_add",
+            "harness_account",
+            "harness_models",
+            "harness_folder_kind",
+            "harness_catalog",
+            "harness_start",
+            "harness_prepare",
+            "harness_resume",
+            "harness_send",
+            "harness_stop",
+            "harness_interrupt",
+            "harness_answer",
+            "harness_close",
+            "harness_delete",
+            "harness_apply_changes",
+            "harness_journal",
+            "harness_transcript",
+            "harness_changes",
+            "harness_login",
+            "harness_login_url",
+            "harness_login_code",
+            "harness_login_cancel",
+            "harness_engine_login_terminal",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        for name in TERMORCLI {
+            assert!(
+                termorcharness_rpc::methods::find(name).is_some(),
+                "{name} absente de METHODS"
+            );
+            // Invalid parameters: refused before any work, never as an unknown method.
+            if let Err(error) = dispatch(&host, name, json!({ "taskId": 7 })) {
+                assert!(!error.contains("méthode inconnue"), "{name}: {error}");
+            }
+        }
+        for removed in [
+            "harness_claude_accounts",
+            "harness_review_remark",
+            "harness_budget_pool",
+            "harness_worker_projects",
+            "harness_plan_assembly",
+            "harness_schedules",
+            "harness_quota_fallbacks",
+        ] {
+            let error = dispatch(&host, removed, json!({})).unwrap_err();
+            assert!(error.contains("méthode inconnue"), "{removed}: {error}");
+        }
     }
 
     /// What the window's own commands checked before they all went through here.
@@ -1536,7 +1430,7 @@ Body.
         let task = journal(json!({ "limit": 5, "taskId": long })).unwrap_err();
         assert!(task.starts_with("identifiant de tâche invalide"), "{task}");
         assert!(journal(json!({ "limit": 5, "taskId": "cli-1" })).is_ok());
-        // `folders: null` reads as none, as `Option` did in the Tauri command.
+        // `folders: null` reads as none, as an absent `Option`.
         let mcp = dispatch(&host, "harness_mcp_servers", json!({ "folders": null }));
         assert_eq!(mcp.unwrap()["servers"], json!([]));
         // A bad account is refused even beside an instance.
@@ -1709,13 +1603,6 @@ Body.
             let served = handlers.iter().any(|handler| handler.contains(&arm));
             assert!(served, "{name} routée, sans branche qui la serve");
         }
-        // A former name is never routed as such: it reaches its generic method.
-        for method in termorcharness_rpc::METHODS {
-            if let Some(legacy) = method.legacy {
-                assert!(!routed.contains(legacy.name), "{}", legacy.name);
-                assert!(legacy_accounts(legacy.name, Value::Null).is_some());
-            }
-        }
     }
 
     /// The window adds, changes and removes an instance by the same names over the RPC;
@@ -1875,36 +1762,6 @@ Body.
             .as_str()
             .unwrap()
             .contains("Réconcilier"));
-        journal
-            .append(
-                "desk-plan",
-                Some(1),
-                "plan.revision_held",
-                json!({"proposalId":"r1", "plan":"p1", "node":"b", "reason":"budget incomplet"}),
-            )
-            .unwrap();
-        let held = call("harness_plan_state", json!({"taskId":"desk-plan"}));
-        assert!(held["holds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(
-                |entry| entry["state"] == "revision_held" && entry["reason"] == "budget incomplet"
-            ));
-        journal
-            .append(
-                "desk-plan",
-                Some(1),
-                "plan.revised",
-                json!({"proposalId":"r1", "plan":"p1"}),
-            )
-            .unwrap();
-        let resolved = call("harness_plan_state", json!({"taskId":"desk-plan"}));
-        assert!(!resolved["holds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["state"] == "revision_held"));
         journal
             .append(
                 "desk-plan",

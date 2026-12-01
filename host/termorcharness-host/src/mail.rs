@@ -14,8 +14,6 @@ pub(crate) struct Postman {
     machine: Weak<Machine>,
     held: Arc<Mutex<HashMap<String, Hold>>>,
     scheduled: Mutex<HashSet<String>>,
-    /// RETIRED(wp6): the quota relay is gone; nothing signals here any more.
-    relays: crate::fallback::relay::Signals,
 }
 
 impl Postman {
@@ -31,14 +29,7 @@ impl Postman {
             machine: Arc::downgrade(machine),
             held,
             scheduled: Mutex::default(),
-            relays: crate::fallback::relay::Signals::default(),
         })
-    }
-
-    /// RETIRED(wp6): the quota relay is gone; kept while its module still reads it.
-    #[allow(dead_code)]
-    pub(crate) fn relays(&self) -> &crate::fallback::relay::Signals {
-        &self.relays
     }
 
     pub(crate) fn turn_ended(self: &Arc<Self>, task: &str, failed: bool) {

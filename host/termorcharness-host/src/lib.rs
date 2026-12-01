@@ -1,7 +1,6 @@
-//! The harness as a host: in the Tauri main process as the reference schema puts it
-//! in `docs/`, in `termorcharnessd` beside the window, or in
-//! `termorcharness-server` on a machine reached over SSH. Commands in, events out; neither
-//! side of it knows about Tauri.
+//! The harness as a host: in a client's own process, in `termorcharnessd` beside it, or in
+//! `termorcharness-server` on a machine reached over SSH. Commands in, events out; it
+//! knows nothing of the client's interface.
 //!
 //! - [`hub`]: the channel and the projection of committed journal events
 //! - [`approver`]: permission cards answered in the window, refused by default
@@ -23,7 +22,6 @@
 //! - [`trust`]: the user's trust in what a project declares, read and revoked from « Réglages »
 //! - [`mcp`]: the machine's and its projects' MCP servers, for « Réglages → MCP »
 //! - [`places`]: how many turns of each engine run at once, for « Exécution et file »
-//! - [`schedules`]: ordinary tasks started at the times of `schedules.json` (flag `schedules`)
 //! - [`reset`]: factory reset admission, durable recovery, quarantine and purge
 //! - [`secret_identities`]: the values of the secret broker's identities, in the machine's vault
 //! - [`api`]: the DTOs and input checks of that surface
@@ -57,7 +55,6 @@ pub mod accounts;
 pub mod activity;
 pub mod api;
 pub mod approver;
-mod assembly;
 pub mod attachments;
 pub mod browse;
 pub mod changes;
@@ -68,7 +65,6 @@ pub mod engine_restart;
 pub mod engine_setup;
 pub mod engines;
 pub mod explorer;
-pub mod fallback;
 pub mod files;
 pub mod hub;
 pub mod install;
@@ -81,11 +77,9 @@ pub mod places;
 mod prepare;
 pub mod programs;
 pub mod providers;
-pub mod quota_wait;
 pub mod rebase;
 pub mod reset;
 pub mod rpc;
-pub mod schedules;
 pub mod secret_identities;
 pub mod session;
 mod systems;
@@ -179,8 +173,6 @@ impl HarnessHost {
         // every engine, and the file each agent reads natively for that engine.
         config.user_rules = termorcharness_core::harness::user_rules_path();
         config.native_user_rules = termorcharness_core::harness::native_user_rules();
-        // Claude Code's own memory index, read for Claude only once `claude.native_memory` is on.
-        config.native_memory = termorcharness_core::harness::native_memory_source();
         // MCP servers of `mcp.json` in the data directory and of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
         config.user_skills = termorcharness_core::harness::user_skills_path();

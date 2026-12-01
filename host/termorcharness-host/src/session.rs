@@ -33,12 +33,6 @@ enum Command {
     Restore(String, Sender<Restored>),
     /// Replayed on the project's current commit between two turns (`changes.rebase`).
     Rebase(bool, Sender<Rebase>),
-    /// RETIRED(wp6): automatic-plan assembly is gone; kept while its host module names it.
-    #[cfg(feature = "orchestration")]
-    Assembly(
-        crate::assembly::AssemblyAction,
-        Sender<Result<serde_json::Value, String>>,
-    ),
     /// Ask the goal loop what comes next (a goal was set or resumed).
     Goal,
     Close,
@@ -596,21 +590,6 @@ impl Session {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    /// RETIRED(wp6): `quota.wait` is gone; no request ever waits for its quota.
-    pub(crate) fn quota_due(&self, _now: std::time::Instant) -> bool {
-        false
-    }
-
-    /// RETIRED(wp6): `quota.wait` is gone; no request ever waits for its quota.
-    pub(crate) fn quota_waits(&self) -> bool {
-        false
-    }
-
-    /// RETIRED(wp6): `quota.wait` is gone; nothing is ever woken.
-    pub(crate) fn claim_quota_wake(&self, _now: std::time::Instant) -> Result<bool, String> {
-        Ok(false)
-    }
-
     fn enqueue(
         &self,
         turn: Turn,
@@ -727,22 +706,6 @@ impl Session {
             .is_some_and(|control| control.stop_admitted(reason))
     }
 
-    /// Rechecked under the host's sessions lock immediately before an
-    /// automatic worker can enter the host.
-    pub(crate) fn blocks_plan_admission(&self) -> bool {
-        let closing = self
-            .shared
-            .admission
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .closing;
-        closing
-            || self
-                .turn_control()
-                .as_ref()
-                .is_some_and(|control| control.blocks_admission())
-    }
-
     fn turn_control(&self) -> MutexGuard<'_, Option<termorcharness_core::harness::TurnControl>> {
         self.shared
             .turn_control
@@ -791,19 +754,6 @@ impl Session {
         self.commands
             .send(Command::Rebase(with_conflicts, answer))
             .map_err(|_| "la tâche est terminée".to_string())?;
-        Ok(answered)
-    }
-
-    /// RETIRED(wp6): automatic-plan assembly is gone; kept while its host module calls it.
-    #[cfg(feature = "orchestration")]
-    pub(crate) fn assembly(
-        &self,
-        action: crate::assembly::AssemblyAction,
-    ) -> Result<Receiver<Result<serde_json::Value, String>>, String> {
-        let (answer, answered) = mpsc::channel();
-        self.commands
-            .send(Command::Assembly(action, answer))
-            .map_err(|_| "la tâche est terminée".to_owned())?;
         Ok(answered)
     }
 
@@ -1168,12 +1118,6 @@ fn run(
                 let _ = answer.send(rebased);
                 continue;
             }
-            #[cfg(feature = "orchestration")]
-            Ok(Command::Assembly(action, answer)) => {
-                let result = crate::assembly::execute(harness, &mut task, action);
-                let _ = answer.send(result);
-                continue;
-            }
             Ok(Command::Goal) => {
                 goal_wait = None;
                 goal_step(harness, &mut task, &mut goal_prompt, &mut goal_wait);
@@ -1376,21 +1320,6 @@ mod tests {
         }
     }
 
-    #[cfg(all(not(windows), not(feature = "server")))]
-    #[test]
-    fn closing_a_session_with_job_wakes_blocks_worker_admission_immediately() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = super::Session::reset_fixture(dir.path().into(), "coordinator", None);
-        session.shared.admission.lock().unwrap().job_wakes = true;
-        assert!(!session.blocks_plan_admission());
-        session.close();
-        assert!(session.blocks_plan_admission());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !session.join_if_finished().unwrap() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-    }
     use super::*;
 
     #[test]

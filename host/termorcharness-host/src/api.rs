@@ -1,4 +1,4 @@
-//! The DTOs and input checks of the harness surface, shared by the Tauri commands
+//! The DTOs and input checks of the harness surface, shared by the embedded calls
 //! and the RPC of `termorcharness-server`. Inputs are checked here, at the border.
 use crate::attachments::{self, AttachmentInput, Turn};
 use crate::session::TaskView;
@@ -25,12 +25,6 @@ pub struct StatusView {
     pub plan_control_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub systems_protocol: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pool_protocol: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_review_protocol: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_projects_protocol: Option<u32>,
     /// `harness_goal_set`, `harness_goal_control`, `harness_goal_get` (`runtime.goal`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_protocol: Option<u32>,

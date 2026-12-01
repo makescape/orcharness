@@ -22,10 +22,7 @@ export type Event<T> = { event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `termorcharnessd` and `termorcharness-server`. */
-export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_worker_projects" | "harness_worker_project_allow" | "harness_worker_project_revoke" | "harness_budget_pool" | "harness_budget_set" | "harness_review_remark" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_opencode_questions" | "harness_opencode_question_reply" | "harness_opencode_settings" | "harness_opencode_settings_save" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_start" | "harness_prepare" | "harness_resume" | "harness_send" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_interrupt" | "harness_stop" | "harness_close" | "harness_delete" | "harness_answer" | "harness_apply_changes" | "harness_plan_assembly" | "harness_restore_checkpoint" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_quota_fallbacks" | "harness_quota_fallbacks_save" | "harness_schedules" | "harness_schedules_save" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
-
-/** The former name an older window may still send for a method of `METHODS`. */
-export type LegacyHarnessMethod = "harness_claude_accounts" | "harness_claude_account_add" | "harness_claude_account_rename" | "harness_claude_account_remove";
+export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_opencode_questions" | "harness_opencode_question_reply" | "harness_opencode_settings" | "harness_opencode_settings_save" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_start" | "harness_prepare" | "harness_resume" | "harness_send" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_interrupt" | "harness_stop" | "harness_close" | "harness_delete" | "harness_answer" | "harness_apply_changes" | "harness_restore_checkpoint" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** Served by the connection or the daemon itself, never by `harness_call`. */
 export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown";
@@ -54,14 +51,6 @@ export type SystemImport = { path: string, };
 export type SystemRef = { id: string, };
 
 export type SystemView = { id: string, version: string, digest: string, name: string, importedAtMs: number, revoked: boolean, };
-
-export type BudgetSet = { taskId: string, tokens: number | null, usd: number | null, shared: boolean, };
-
-export type PoolView = { tokens: number | null, usd: number | null, knownTokens: number, knownUsd: number, tokensComplete: boolean, usdComplete: boolean, };
-
-export type ReviewAnchor = { "kind": "message", seq: number, } | { "kind": "diff", checkpoint: string, path: string, line: number, };
-
-export type ReviewRemark = { taskId: string, anchor: ReviewAnchor, text: string, };
 
 /**
  * Life of a desktop task, as the window shows it.
@@ -147,17 +136,6 @@ export type GoalControl = { taskId: string, action: GoalAction, };
 export type GoalAction = "pause" | "resume" | "clear";
 
 export type PlanAction = "pause" | "resume" | "stop";
-
-/**
- * Request an assembly proposal, apply that exact proposal, or reconcile an
- * interrupted operation. All three run between turns and reserve the task.
- */
-export type PlanAssemblyAction = { "action": "propose", plan: string, } | { "action": "materialize", proposal: unknown, } | { "action": "reconcile" };
-
-/**
- * A proposal and its bounded diff for review before materialization.
- */
-export type PlanAssemblyProposalView = { proposal: unknown, files: Array<FileChange>, truncated: boolean, };
 
 export type PlanHold = { plan: string, node: string, state: string, reason: string, action: string, };
 
@@ -280,11 +258,7 @@ checkpoint: string | null,
 /**
  * The last checkpoint brought into the repository, if any.
  */
-applied: string | null, applyRecovery?: ApplyRecovery,
-/**
- * An assembly intent without a durable outcome; reconcile before proceeding.
- */
-assemblyRecovery?: ApplyRecovery, files: Array<FileChange>, truncated: boolean, };
+applied: string | null, applyRecovery?: ApplyRecovery, files: Array<FileChange>, truncated: boolean, };
 
 // ---------- accounts ----------
 
@@ -431,83 +405,6 @@ settable: boolean, };
  * `harness_flag_set`: `on` absent or `null` puts the flag back to its default.
  */
 export type FlagSet = { name: string, on?: boolean | null, };
-
-/**
- * `engine-fallbacks.json` (`harness_quota_fallbacks`): for an instance, the ordered
- * instances it may fall back to. An empty list is an explicit refusal.
- */
-export type QuotaFallbacks = { file: string, state: ModuleFileState, reason: string | null, fallbacks: { [key in string]: Array<string> }, maxFallbacks: number, };
-
-/**
- * `harness_quota_fallbacks_save`: the whole policy, replacing the file.
- */
-export type QuotaFallbacksSave = { fallbacks: { [key in string]: Array<string> }, };
-
-/**
- * When a schedule fires: `times` (local `HH:MM`) or `everyMinutes`, on `days`
- * (`mon`..`sun`, every day when absent).
- */
-export type ScheduleRule = { times?: Array<string> | null, everyMinutes?: number | null, days?: Array<string> | null, };
-
-export type ScheduleApproval = { coordinator: string, commonDir: string | null, directoryIdentity?: string | null, system: string | null, systemDigest: string | null, };
-
-/**
- * One schedule as `schedules.json` writes it.
- */
-export type ScheduleEntry = { id: string, enabled: boolean, rule: ScheduleRule,
-/**
- * Absolute path of the project's folder on the machine.
- */
-project: string, prompt: string, engine: string, instance?: string | null,
-/**
- * `plan`, `ask` or `auto`: never wider.
- */
-mode: string, model?: string | null, effort?: string | null, approval?: ScheduleApproval | null, };
-
-/**
- * What the host kept of a schedule's runs (`schedules-state.json`).
- */
-export type ScheduleRun = {
-/**
- * When the host first saw the entry as it is: no slot before it fires.
- */
-sinceMs: number, lastSlotMs: number | null, lastTask: string | null,
-/**
- * Starts that failed in a row.
- */
-failures: number,
-/**
- * Why the host stopped this schedule; changing its entry starts it again.
- */
-disabled: string | null,
-/**
- * A run still being admitted or requiring reconciliation.
- */
-starting?: string,
-/**
- * Why admission cannot be reconciled automatically.
- */
-startReason?: string, };
-
-export type ScheduleView = { entry: ScheduleEntry,
-/**
- * `None` until the host has seen the entry (within a tick of 30 s), or after it changed.
- */
-run: ScheduleRun | null, };
-
-/**
- * `schedules.json` and its runs (`harness_schedules`).
- */
-export type Schedules = { file: string, state: ModuleFileState, reason: string | null, schedules: Array<ScheduleView>, maxSchedules: number, minEveryMinutes: number, maxEveryMinutes: number,
-/**
- * Failed starts in a row after which the host stops a schedule.
- */
-maxFailures: number, };
-
-/**
- * `harness_schedules_save`: every schedule, replacing the file.
- */
-export type SchedulesSave = { schedules: Array<ScheduleEntry>, };
 
 /**
  * One identity of the secret broker as `secret-identities.json` writes it: never a value.

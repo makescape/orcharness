@@ -433,34 +433,33 @@ mod tests {
         .unwrap()
     }
     #[test]
-    fn mail_is_listed_only_when_offered() {
-        for mail in [false, true] {
-            let mut engine = engine();
-            let caps = Capabilities {
-                workers: true,
-                mail,
-                ..Default::default()
-            };
-            // Rebuild with the same provider and models, only changing capabilities.
-            engine = Direct::new(
-                engine.service.clone(),
-                engine.key.clone(),
-                engine.models.clone(),
-                caps,
-                None,
-                None,
-            )
-            .unwrap();
-            let body = engine.request_body();
-            assert_eq!(
-                body["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["function"]["name"] == "send_task"),
-                mail
-            );
-            assert_eq!(engine.capabilities.offers("send_task"), mail);
+    fn a_coordinator_gets_the_worker_tools_and_no_removed_one() {
+        let engine = engine();
+        let caps = Capabilities {
+            workers: true,
+            ..Default::default()
+        };
+        // Rebuilt with the same provider and models, only changing capabilities.
+        let engine = Direct::new(
+            engine.service.clone(),
+            engine.key.clone(),
+            engine.models.clone(),
+            caps,
+            None,
+            None,
+        )
+        .unwrap();
+        let body = engine.request_body();
+        let names: Vec<_> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(names.iter().any(|name| name == "spawn_task"));
+        for removed in ["send_task", "answer", "ask_coordinator"] {
+            assert!(!names.iter().any(|name| name == removed), "{removed}");
+            assert!(!engine.capabilities.offers(removed), "{removed}");
         }
     }
 

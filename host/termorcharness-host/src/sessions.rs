@@ -94,9 +94,6 @@ pub(crate) enum Hold {
     Apply,
     /// Publishing this task's checkpoint while Git and the remote are busy.
     Publish,
-    /// RETIRED(wp6): automatic-plan assembly is gone; kept while its host module holds it.
-    #[cfg(feature = "orchestration")]
-    Assembly,
 }
 
 impl Hold {
@@ -117,10 +114,6 @@ impl Hold {
             ),
             Self::Publish => format!(
                 "la tâche {task_id} est en cours de publication : réessaie dans un instant"
-            ),
-            #[cfg(feature = "orchestration")]
-            Self::Assembly => format!(
-                "l’assemblage de la tâche {task_id} est en cours : réessaie dans un instant"
             ),
         }
     }
@@ -1066,32 +1059,6 @@ fn engine_account(engine: EngineChoice, account: Option<AccountId>) -> AccountId
         return AccountId::default();
     }
     account.unwrap_or_default()
-}
-
-/// The instance [`HarnessHost::resume`] binds, resolved as it does: named, else the
-/// journal's on this engine, else its account's.
-/// RETIRED(wp6): only the retired quota fallback reads it.
-#[allow(dead_code)]
-pub(crate) fn resume_target(
-    harness: &termorcharness_core::harness::Harness,
-    task_id: &str,
-    engine: EngineChoice,
-    account: &Option<AccountId>,
-    instance: &Option<InstanceId>,
-) -> Result<InstanceId, String> {
-    if let Some(instance) = instance {
-        return Ok(instance.clone());
-    }
-    if account.is_none() {
-        if let Some(journaled) = resume_instance(harness, task_id, engine)? {
-            return Ok(journaled);
-        }
-    }
-    let account = resume_account(harness, task_id, engine, account.clone())?;
-    Ok(providers::instance_of(
-        engine,
-        &engine_account(engine, account),
-    ))
 }
 
 /// The instance the journal names for a reopened task on `engine`, when that engine ran

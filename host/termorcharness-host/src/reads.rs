@@ -94,11 +94,6 @@ impl HarnessHost {
                     systems_protocol: (cfg!(feature = "orchestration")
                         && ready.flags.on(Flag::OrchestrationSystems))
                     .then_some(1),
-                    pool_protocol: ready.harness.pool_enabled().then_some(1),
-                    worker_review_protocol: ready.harness.review_loop_enabled().then_some(1),
-                    worker_projects_protocol: (cfg!(feature = "orchestration")
-                        && ready.flags.on(Flag::CrossProjectWorkers))
-                    .then_some(1),
                     goal_protocol: ready.harness.goal_enabled().then_some(1),
                     prepare_protocol: Some(1),
                     rpc_protocol: termorcharness_rpc::PROTOCOL_VERSION,
@@ -119,9 +114,6 @@ impl HarnessHost {
                 idempotency_protocol: None,
                 plan_control_protocol: None,
                 systems_protocol: None,
-                pool_protocol: None,
-                worker_review_protocol: None,
-                worker_projects_protocol: None,
                 goal_protocol: None,
                 prepare_protocol: None,
                 rpc_protocol: termorcharness_rpc::PROTOCOL_VERSION,
@@ -231,13 +223,7 @@ impl HarnessHost {
             .filter(|session| !session.unclaimed())
             .map(Session::view)
             .collect();
-        let mut cards = ready.approver.waiting();
-        cards.extend(
-            ready
-                .harness
-                .pending_plan_revision_cards()
-                .map_err(|error| error.to_string())?,
-        );
+        let cards = ready.approver.waiting();
         Ok(api::Snapshot { tasks, cards })
     }
 

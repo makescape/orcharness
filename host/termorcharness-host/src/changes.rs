@@ -142,8 +142,6 @@ fn empty(state: ChangesState, repo: String, base: String, applied: Option<String
         checkpoint: None,
         applied,
         apply_recovery: None,
-        // RETIRED(wp6): the automatic-plan assembly is removed; never set.
-        assembly_recovery: None,
         files: Vec::new(),
         truncated: false,
     }
@@ -225,8 +223,6 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
         checkpoint,
         applied,
         apply_recovery: recovery,
-        // RETIRED(wp6): the automatic-plan assembly is removed; never set.
-        assembly_recovery: None,
         files,
         truncated,
     })
