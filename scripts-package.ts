@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import { checkBridge, METADATA, rustProtocol } from './claude-sdk/scripts/bridge-metadata'
 
 const root = import.meta.dir
 const args = process.argv.slice(2)
@@ -64,6 +65,11 @@ if (sdkManifest.harnessVersion !== version) throw new Error(`le pont Claude SDK 
 if (sdkManifest.target !== target) throw new Error(`le pont Claude SDK de ${sdkDir} vise ${sdkManifest.target}, pas ${target} : reconstruis-le (cd claude-sdk && bun run build)`)
 const sdk = join(sdkDir, sdkManifest.executable)
 if (sha256(sdk) !== sdkManifest.sha256) throw new Error(`${sdk} ne correspond pas à son manifest.json : reconstruis-le`)
+// Never a bridge of another protocol than this harness's: the host would pass it over.
+const protocol = rustProtocol(readFileSync(join(root, 'crates/termorcharness-engine-claude/src/sdk.rs'), 'utf8'))
+const bridgeMetadata = join(sdkDir, METADATA)
+if (!existsSync(bridgeMetadata)) throw new Error(`${bridgeMetadata} absent : reconstruis le pont (cd claude-sdk && bun run build)`)
+checkBridge(JSON.parse(readFileSync(bridgeMetadata, 'utf8')), sdkManifest.executable, protocol)
 
 const id = 'termorcharness'
 const out = resolve(option('--out') ?? join(root, 'dist', 'packages'))
@@ -82,6 +88,14 @@ for (const [source, path] of [[termorcharnessd, program], [sdk, `bin/termorcharn
   copyFileSync(source, destination)
   chmodSync(destination, 0o755)
   files[path] = { sha256: sha256(destination), executable: true }
+}
+// Beside the bridge, as the host reads it (`sdk.rs`).
+{
+  const destination = join(staging, 'bin', METADATA)
+  const metadata = JSON.parse(readFileSync(bridgeMetadata, 'utf8'))
+  writeFileSync(destination, `${JSON.stringify({ ...metadata, executable: `termorcharness-claude-sdk${suffix}` }, null, 2)}\n`)
+  chmodSync(destination, 0o644)
+  files[`bin/${METADATA}`] = { sha256: sha256(destination), executable: false }
 }
 // Apache-2.0, section 4: whoever receives the package receives the licence and the notice;
 // and the MIT text of the models.dev catalog, which `termorcharnessd` embeds.

@@ -8,8 +8,9 @@ use std::process::Command;
 /// Claude Code's compaction off. A bridge of another protocol is passed over ([`program`]).
 pub const PROTOCOL_VERSION: u64 = 2;
 
-/// The bridge's answer to this flag says the protocol it speaks; an older one refuses it.
-const PROTOCOL_PROBE: &str = "--termorcharness-sdk-protocol";
+/// Written beside the bridge by its build (`claude-sdk/scripts/build.ts`) and shipped with
+/// it (`scripts-package.ts`): the protocol it speaks, read without running anything.
+pub const METADATA: &str = "bridge.json";
 
 /// Embedded at compilation: an installed application never reads a project manifest.
 pub fn version() -> std::io::Result<String> {
@@ -53,8 +54,10 @@ pub fn program(data: &Path) -> std::io::Result<PathBuf> {
     choose(&candidates)
 }
 
-/// The first bridge found that speaks [`PROTOCOL_VERSION`]: one left by an older version in
-/// the data folder is passed over for the one shipped with the application.
+/// The first bridge found whose metadata ([`METADATA`] beside it) names it and says it
+/// speaks [`PROTOCOL_VERSION`]: one left by an older version in the data folder, which has
+/// none or another protocol, is passed over for the one shipped with the application.
+/// Nothing is run to find out.
 fn choose(candidates: &[PathBuf]) -> std::io::Result<PathBuf> {
     let found: Vec<&PathBuf> = candidates
         .iter()
@@ -71,82 +74,21 @@ fn choose(candidates: &[PathBuf]) -> std::io::Result<PathBuf> {
             let found: Vec<_> = found.iter().map(|p| p.display().to_string()).collect();
             std::io::Error::other(format!(
                 "Claude Agent SDK indisponible : aucun pont termorcharness-claude-sdk du protocole \
-                 {PROTOCOL_VERSION} (trouvés : {}). Réinstaller termorcharness, ou désactiver le \
-                 flag claude.sdk (claude.sdk=off).",
+                 {PROTOCOL_VERSION} (trouvés : {}, chacun avec son {METADATA}). Réinstaller \
+                 termorcharness, ou désactiver le flag claude.sdk (claude.sdk=off).",
                 found.join(", ")
             ))
         })
 }
 
-/// The protocol `bridge` says it speaks, asked once per file (path, size, modification).
+/// The protocol the metadata beside `bridge` gives it, when it names that very file.
 fn speaks(bridge: &Path) -> Option<u64> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    type Seen = HashMap<(PathBuf, u64, Option<std::time::SystemTime>), Option<u64>>;
-    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-    let meta = std::fs::metadata(bridge).ok()?;
-    let key = (bridge.to_path_buf(), meta.len(), meta.modified().ok());
-    if let Some(known) = SEEN
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .get(&key)
-    {
-        return *known;
-    }
-    let version = probe(bridge);
-    SEEN.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(key, version);
-    version
-}
-
-/// Runs `bridge --termorcharness-sdk-protocol`, with no environment and no input, for 5 s at
-/// most: it starts no Claude Code and reads nothing.
-fn probe(bridge: &Path) -> Option<u64> {
-    use std::io::Read;
-    use std::process::Stdio;
-    let mut command = Command::new(bridge);
-    command
-        .arg(PROTOCOL_PROBE)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // A bridge just written can be busy for a moment (ETXTBSY) while another thread forks.
-    let mut attempts = 0;
-    let mut child = loop {
-        match command.spawn() {
-            Ok(child) => break child,
-            Err(error) if error.raw_os_error() == Some(26) && attempts < 5 => {
-                attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(_) => return None,
-        }
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    if !status.success() {
-        return None;
-    }
-    let answer: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
-    answer["bridgeVersion"].as_u64()
+    let text = std::fs::read_to_string(bridge.parent()?.join(METADATA)).ok()?;
+    let metadata: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let named = bridge.file_name()?.to_str()?;
+    (metadata["executable"].as_str() == Some(named))
+        .then(|| metadata["protocolVersion"].as_u64())
+        .flatten()
 }
 
 /// Says where the bridge was looked for and the two ways out; the caller never falls back to
@@ -222,32 +164,32 @@ mod tests {
     }
 
     /// A bridge left by an older version first in line (the data folder's) is passed over
-    /// for the one that speaks this protocol; none that does is refused, saying so.
-    #[cfg(unix)]
+    /// for the one whose metadata says this protocol; none that does is refused, saying so.
+    /// Nothing runs: the bridges here are not even executable.
     #[test]
     fn an_older_bridge_is_passed_over_for_the_one_shipped() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let script = |name: &str, body: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bridge = |folder: &str, metadata: Option<serde_json::Value>| {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("termorcharness-claude-sdk");
+            std::fs::write(&path, "not run").unwrap();
+            if let Some(metadata) = metadata {
+                std::fs::write(folder.join(METADATA), metadata.to_string()).unwrap();
+            }
             path
         };
-        // Protocol 1 refused the probe as an unknown argument.
-        let old = script("old", "echo 'Unsupported SDK bridge argument' >&2; exit 1");
-        let other = script("other", "echo '{\"bridgeVersion\":1}'");
-        let shipped = script(
-            "shipped",
-            &format!(
-                "[ \"$1\" = {PROTOCOL_PROBE} ] && echo '{{\"bridgeVersion\":{PROTOCOL_VERSION}}}'"
-            ),
+        let named = |protocol: u64| serde_json::json!({ "executable": "termorcharness-claude-sdk", "protocolVersion": protocol });
+        let none = bridge("none", None);
+        let older = bridge("older", Some(named(1)));
+        let other = bridge(
+            "other",
+            Some(serde_json::json!({ "executable": "x", "protocolVersion": PROTOCOL_VERSION })),
         );
-        assert_eq!(
-            choose(&[old.clone(), other.clone(), shipped.clone()]).unwrap(),
-            shipped
-        );
-        let refused = choose(&[old, other]).unwrap_err().to_string();
+        let shipped = bridge("shipped", Some(named(PROTOCOL_VERSION)));
+        let all = [none.clone(), older.clone(), other.clone(), shipped.clone()];
+        assert_eq!(choose(&all).unwrap(), shipped);
+        let refused = choose(&[none, older, other]).unwrap_err().to_string();
         assert!(refused.contains("protocole"), "{refused}");
     }
 }

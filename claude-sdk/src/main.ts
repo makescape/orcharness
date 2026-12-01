@@ -4,13 +4,6 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { createCanUseTool, type PermissionMode } from './permissions'
 import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, userMessage, VERSION, type Message } from './protocol'
 
-// The protocol it speaks, asked by the host before it picks a bridge: an older bridge left in the data
-// folder refuses this flag, and the host passes it over for the one shipped with it.
-export const PROTOCOL_PROBE = '--termorcharness-sdk-protocol'
-if (process.argv[2] === PROTOCOL_PROBE) {
-  process.stdout.write(`${JSON.stringify({ bridgeVersion: VERSION, sdkVersion: SDK_VERSION })}\n`)
-  process.exit(0)
-}
 const args = argumentsFor(process.argv.slice(2))
 const input = new InputQueue<SDKUserMessage>()
 let session: Query | undefined

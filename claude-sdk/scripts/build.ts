@@ -2,6 +2,7 @@
 import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
+import { METADATA } from './bridge-metadata'
 
 const root = resolve(import.meta.dir, '..')
 const installed = Bun.spawnSync(['bun', 'install', '--frozen-lockfile'], { cwd: root, stdio: ['inherit', 'inherit', 'inherit'] })
@@ -29,9 +30,13 @@ for (const target of targets) {
     const sha256 = createHash('sha256').update(await readFile(join(staging, executable))).digest('hex')
     const manifest = { format: 1, harnessVersion: version, sdkVersion: SDK_VERSION, protocolVersion: VERSION, target: target.triple, executable, sha256 }
     await writeFile(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
+    // Read by the host to choose a bridge without running one, and shipped beside it.
+    const metadata = { format: 1, executable, protocolVersion: VERSION, sdkVersion: SDK_VERSION }
+    await writeFile(join(staging, METADATA), JSON.stringify(metadata, null, 2) + '\n')
     await mkdir(out, { recursive: true })
     // Publish the manifest last: an interrupted replacement fails checksum validation.
     await rename(join(staging, executable), join(out, executable))
+    await rename(join(staging, METADATA), join(out, METADATA))
     await rename(join(staging, 'manifest.json'), join(out, 'manifest.json'))
   } finally {
     await rm(staging, { recursive: true, force: true })
