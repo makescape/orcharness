@@ -205,19 +205,30 @@ same measurement): `restore_session` starts it and sees that, journals `engine.c
 the engine goes on in a new session with the recap. Keeping a session no longer turns off Claude Code's own compaction:
 only `runtime.context`, which compacts itself, does (`--termorcharness-sdk-harness-compaction`). A resumed session gets
 that setting before Claude Code starts on it (`enable_runtime` before `restore_session`). The bridge speaks protocol 2
-since: before choosing a bridge, the host asks each one found (`--termorcharness-sdk-protocol`, no environment, 5 s at
-most) and takes the first that answers 2, so an older bridge left in `runtime/claude-sdk` is passed over for the one
-shipped with the application (`sdk::choose`).
+since. Its build writes `bridge.json` beside it (`claude-sdk/scripts/build.ts`: `executable`, `protocolVersion`,
+`sdkVersion`), the package ships it as `bin/bridge.json` and refuses a bridge whose protocol differs from
+`PROTOCOL_VERSION` in `sdk.rs` (`scripts-package.ts`, `claude-sdk/scripts/bridge-metadata.ts`). The host reads that
+file, never running a bridge to choose it, and takes the first bridge found whose metadata names it and says protocol 2
+(`sdk::choose`): an older bridge left in `runtime/claude-sdk`, without metadata or of another protocol, is passed over
+for the one shipped with the application. Whatever installs a bridge in `runtime/claude-sdk` must copy its
+`bridge.json` with it.
 
 What ends every native session of the task before it (`native_session`, `ENDS_SESSIONS`): a checkpoint restored, a
 rebase, a change of permission mode, a change of engine or account. A session journaled before one of them is never
 loaded again, even journaled anew after it. On an open task a restore or a rebase also ends the running engine
 (`LiveEngine::end_conversation`, every engine): its conversation holds turns whose files are gone or moved, so the next
 turn starts a new engine, in a new session, from `renewed_recap`, which says the folder was restored or rebased. A mode
-change only ends native resume: the reopened task starts from the recap, with the notes of its current mode. The cost
+change only ends native resume: the reopened task starts from the recap, with the notes of its current mode. A task
+reopened by `harness_resume` with another `permissionMode` than the journal's changes mode before its engine starts
+(`Spec::reopen_mode`), so the launch that reopens it already starts from the recap with the new mode's notes. The cost
 baseline is journaled with the session id (`sessionUsd` of `engine.<id>.session`, `Engine::session_cost`), so a resume
-finds it even when the engine ended before its next usage. Under `runtime.context`, an engine already on another
-session than the indexed one (Claude Code after a refused load) gets its context rebuilt, as an ACP agent does.
+finds it even when the engine ended before its next usage. Under `runtime.context`, the runtime loop restores only the
+session `native_session` chooses: an indexed session it rejects (a secret, a restore, a rebase, a mode or engine
+change) is rebuilt, never loaded, and a rebase also ends the index's coherence. An engine already on another session
+than the indexed one (Claude Code after a refused load) gets its context rebuilt, as an ACP agent does. The session id
+is journaled before the first prompt leaves (`start_runtime_turn`): Claude Code's id before its process starts, an
+engine's session opened without a prompt (`Engine::warm`, an ACP agent's `session/new`) before `session/prompt`, so a
+crash right after the send still names what the engine kept.
 
 **Secrets.** Claude Code keeps a user's message as written in its transcript, where the journal masks a known value or
 a token format. A task one of whose messages held such a value (`secretInMessage` in `turn.started`), or that is tainted
