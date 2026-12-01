@@ -1285,6 +1285,53 @@ fn a_stalled_request_is_interrupted_and_the_turn_continues() {
     assert_eq!(continued[0]["cause"], "failure");
 }
 
+/// Claude Code's own retries of a failing API (`api_retry`) are journaled and are progress:
+/// the stall watchdog, shorter than the retries, never fires while they come.
+#[test]
+fn api_retries_are_journaled_and_keep_the_stall_watchdog_quiet() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "api_retry"),
+        ("FAKE_FOR", "2.5"),
+    ]) else {
+        return;
+    };
+    fake.config.stall_timeout = Duration::from_secs(1);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-retry", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!(summary.executed, 1);
+    assert!(!fake.received("interrupt"));
+    let events = harness.journal().events("claude-retry", 0, 1000).unwrap();
+    assert!(!events.iter().any(|e| e.kind == "runtime.turn_continued"));
+    let retries: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.kind == "engine.claude.api_retry")
+        .map(|e| &e.payload)
+        .collect();
+    assert!(retries.len() >= 5, "{retries:?}");
+    assert_eq!(
+        (
+            &retries[0]["attempt"],
+            &retries[0]["errorStatus"],
+            &retries[0]["error"]
+        ),
+        (
+            &Value::from(1),
+            &Value::from(529),
+            &Value::from("overloaded")
+        )
+    );
+}
+
 #[test]
 fn the_hard_turn_deadline_takes_priority_over_the_stall_watchdog() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

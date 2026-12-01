@@ -50,6 +50,8 @@ FAKE_TURN=other_session  for FAKE_FOR seconds, every 0.1 s, a main-thread text d
                    session (`S2`, no prompt echo), then nothing more
 FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, then a cut by the
                    output limit before any answer; the retry hangs until interrupted
+FAKE_TURN=api_retry  for FAKE_FOR seconds (default 2.5), an `api_retry` every 0.3 s (529, overloaded) and
+                   nothing else, then the turn goes on as `tool`
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
@@ -256,6 +258,16 @@ def run_turn(prompt):
                 send({"type": "stream_event", "event": {"type": "ping"},
                       "parent_tool_use_id": None, "session_id": "S1", "uuid": str(uuid.uuid4())})
         return  # the request hangs: only an interrupt ends the turn
+    if mode == "api_retry":
+        # As Claude Code's own retries of an overloaded API: system frames, no model output.
+        until, attempt = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5")), 0
+        while time.monotonic() < until and not interrupted.is_set():
+            attempt += 1
+            send({"type": "system", "subtype": "api_retry", "attempt": attempt, "max_retries": 10,
+                  "retry_delay_ms": 300, "error_status": 529, "error": "overloaded",
+                  "session_id": "S1", "uuid": str(uuid.uuid4())})
+            time.sleep(0.3)
+        log({"retries_ended_at": time.monotonic()})
     if mode == "ping_once":
         assistant([{"type": "text", "text": "Answer after the pings."}])
         result()
