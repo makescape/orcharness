@@ -64,6 +64,11 @@ const CANCEL: u8 = b'C';
 const CONNECTED: u8 = 0;
 const REFUSED: u8 = 1;
 const FAILED: u8 = 2;
+/// The helper's first message: its workers started, or why not (then it ends).
+const READY: u8 = 3;
+const NOT_READY: u8 = 4;
+/// How long the init waits for a lane to say it is ready.
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
 const BAD_REQUEST: &str = "400 Bad Request";
@@ -194,9 +199,9 @@ fn workers(
     done: &Done,
     wake: &Arc<PipeWriter>,
     answer: &Arc<Answer>,
-) -> bool {
+) -> std::io::Result<()> {
     let jobs = Arc::new(Mutex::new(jobs));
-    (0..count).all(|_| {
+    (0..count).try_for_each(|_| {
         let (jobs, done, wake, answer) = (jobs.clone(), done.clone(), wake.clone(), answer.clone());
         std::thread::Builder::new()
             .spawn(move || loop {
@@ -214,7 +219,7 @@ fn workers(
                 }
                 let _ = (&*wake).write(&[1]);
             })
-            .is_ok()
+            .map(drop)
     })
 }
 
@@ -226,18 +231,30 @@ fn workers(
 /// [`HELPER_HELD`] requests held, it reads no more until the forwarder takes answers,
 /// which it always does. Threads are allowed here: the helper is outside the PID
 /// namespace.
+///
+/// Its first message says whether it is ready ([`READY`], its workers started) or
+/// why not ([`NOT_READY`], then it ends): the init reads it ([`helper_ready`]) before
+/// the program starts.
 fn serve(socket: &OwnedFd, answer: Arc<Answer>, count: usize) {
     let (done_tx, done) = mpsc::channel();
     let (jobs, jobs_rx) = mpsc::channel::<Job>();
     // A byte per answer made, so that `poll` wakes for it.
-    let Ok((wake_r, wake_w)) = std::io::pipe() else {
-        return;
+    let started = std::io::pipe().and_then(|(wake_r, wake_w)| {
+        nonblocking(wake_r.as_raw_fd())?;
+        nonblocking(wake_w.as_raw_fd())?;
+        let wake_w = Arc::new(wake_w);
+        workers(count, jobs_rx, &done_tx, &wake_w, &answer)?;
+        Ok(wake_r)
+    });
+    let wake_r = match started {
+        Ok(wake_r) => wake_r,
+        Err(e) => {
+            let reason = format!("workers non démarrés : {e}");
+            let _ = send(socket, &message(NOT_READY, 0, reason.as_bytes()), None, 0);
+            return;
+        }
     };
-    if nonblocking(wake_r.as_raw_fd()).is_err() || nonblocking(wake_w.as_raw_fd()).is_err() {
-        return;
-    }
-    let wake_w = Arc::new(wake_w);
-    if !workers(count, jobs_rx, &done_tx, &wake_w, &answer) {
+    if send(socket, &message(READY, 0, b""), None, 0).is_err() {
         return;
     }
     drop(done_tx);
@@ -708,6 +725,44 @@ fn status_answer(status: &str, reason: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Waits for the first message of a lane's helper: ready, or the reason it is not.
+fn helper_ready(helper: &OwnedFd) -> Result<(), String> {
+    let failed = |reason: &str| format!("sortie réseau du sandbox non démarrée : {reason}");
+    if !readable(helper.as_raw_fd(), READY_TIMEOUT) {
+        return Err(failed("pas de réponse"));
+    }
+    let mut buffer = [0u8; 512];
+    match receive(helper.as_raw_fd(), &mut buffer, libc::MSG_DONTWAIT) {
+        Ok((read, _)) => match parse(&buffer[..read]) {
+            Some((READY, _, _)) => Ok(()),
+            Some((NOT_READY, _, reason)) => Err(failed(&String::from_utf8_lossy(reason))),
+            _ if read == 0 => Err(failed("arrêtée avant d'être prête")),
+            _ => Err(failed("réponse inattendue")),
+        },
+        Err(e) => Err(failed(&e.to_string())),
+    }
+}
+
+/// Whether `fd` has something to read (or its end) within `limit`.
+fn readable(fd: RawFd, limit: Duration) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline = after(limit);
+    loop {
+        let wait = (until(deadline).as_millis() as libc::c_int).max(0);
+        // SAFETY: one valid pollfd.
+        match unsafe { libc::poll(&mut poll, 1, wait) } {
+            1 => return true,
+            0 => return false,
+            _ if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted => {}
+            _ => return false,
+        }
+    }
+}
+
 /// Binds, in the namespace, the proxy on an ephemeral port of 127.0.0.1 and each
 /// forwarded port, then forks one forwarder per [`Lane`]: the proxy's with `hosts`, the
 /// forwarded ports' with `loopback` (their helper's ends); returns the proxy's port.
@@ -727,24 +782,33 @@ pub(crate) fn start_forwarders(
     for port in ports {
         forwarded.push((bind(*port)?, Some(*port)));
     }
+    // Each lane ready (its helper's workers started, its forwarder confined with its
+    // listeners) before the program starts, or the launch fails.
+    helper_ready(&hosts)?;
     start_forwarder(hosts, vec![(proxy, None)])?;
     if let Some(loopback) = loopback {
+        helper_ready(&loopback)?;
         start_forwarder(loopback, forwarded)?;
     }
     Ok(proxy_port)
 }
 
-/// Forks a forwarder owning `listeners` and `helper`, its helper's end.
+/// Forks a forwarder owning `listeners` and `helper`, its helper's end; returns once
+/// it is confined and about to serve, or why it is not.
 fn start_forwarder(
     helper: OwnedFd,
     listeners: Vec<(TcpListener, Option<u16>)>,
 ) -> Result<(), String> {
+    let failed = |reason: &str| format!("relais réseau du sandbox non démarré : {reason}");
+    let (ready_r, mut ready_w) = std::io::pipe().map_err(|e| failed(&e.to_string()))?;
     // SAFETY: the init has a single thread.
     match unsafe { libc::fork() } {
-        -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
+        -1 => Err(failed(&std::io::Error::last_os_error().to_string())),
         0 => {
+            drop(ready_r);
             let mut keep: Vec<RawFd> = listeners.iter().map(|(l, _)| l.as_raw_fd()).collect();
             keep.push(helper.as_raw_fd());
+            keep.push(ready_w.as_raw_fd());
             quiet(&open_fds(), &keep);
             // No file but the devices, no bind nor connect: it only accepts.
             let nothing = Plan {
@@ -756,9 +820,23 @@ fn start_forwarder(
                 eprintln!("termorcharness-sandbox-launch : relais réseau : {reason}");
                 std::process::exit(SETUP_FAILED);
             }
-            Forwarder::new(listeners, helper, LIMITS).run()
+            let forwarder = Forwarder::new(listeners, helper, LIMITS);
+            if ready_w.write_all(&[1]).is_err() {
+                std::process::exit(SETUP_FAILED);
+            }
+            drop(ready_w);
+            forwarder.run()
         }
-        _ => Ok(()),
+        _ => {
+            drop(ready_w);
+            let mut byte = [0u8; 1];
+            match readable(ready_r.as_raw_fd(), READY_TIMEOUT)
+                && (&ready_r).read(&mut byte).is_ok_and(|read| read == 1)
+            {
+                true => Ok(()),
+                false => Err(failed("arrêté avant d'être prêt")),
+            }
+        }
     }
 }
 
@@ -1492,6 +1570,7 @@ mod tests {
                 }),
             )
         });
+        helper_ready(&hosts_end).unwrap();
         for id in 0..HELPER_HELD as u64 {
             ask(&hosts_end, ASK_HOST, 1_000_000 + id, "unreachable.example");
         }
@@ -1515,6 +1594,7 @@ mod tests {
             let (answer, workers) = Lane::Loopback.helper(vec![target]);
             serve(&theirs, answer, workers)
         });
+        helper_ready(&loopback_end).unwrap();
         let forwarded = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let forwarded_at = forwarded.local_addr().unwrap();
         let loopback = Forwarder::new(vec![(forwarded, Some(target))], loopback_end, LIMITS);
@@ -1615,19 +1695,19 @@ mod tests {
     }
 
     /// Waits up to `limit` for one message on `socket`.
+    /// A helper's [`READY`] is skipped: its answers are what the tests read.
     fn wait_message(socket: &OwnedFd, limit: Duration) -> Option<(Vec<u8>, Option<OwnedFd>)> {
-        let mut poll = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd.
-        if unsafe { libc::poll(&mut poll, 1, limit.as_millis() as libc::c_int) } != 1 {
-            return None;
+        let deadline = after(limit);
+        loop {
+            if !readable(socket.as_raw_fd(), until(deadline)) {
+                return None;
+            }
+            let mut buffer = [0u8; 1024];
+            let (read, fd) = receive(socket.as_raw_fd(), &mut buffer, 0).ok()?;
+            if read == 0 || buffer[0] != READY {
+                return Some((buffer[..read].to_vec(), fd));
+            }
         }
-        let mut buffer = [0u8; 1024];
-        let (read, fd) = receive(socket.as_raw_fd(), &mut buffer, 0).ok()?;
-        Some((buffer[..read].to_vec(), fd))
     }
 
     /// A slow name holds back none of the other requests, whose answers come first.
@@ -2295,5 +2375,60 @@ mod tests {
         .unwrap();
         wait_message(&ours, Duration::from_secs(2)).expect("no answer");
         assert_eq!(*seen.lock().unwrap(), Some(deadline));
+    }
+
+    /// A helper whose workers cannot start (no thread left to this user: a full
+    /// `RLIMIT_NPROC`) says why as its first message, and the init's wait reads it as
+    /// a failed lane, in French.
+    #[test]
+    fn a_helper_whose_workers_cannot_start_fails_its_lane() {
+        if exempt_from_the_inflight_limit() {
+            return crate::testing::skip(
+                "CAP_SYS_RESOURCE ou CAP_SYS_ADMIN en vigueur : RLIMIT_NPROC non appliqué",
+            );
+        }
+        let (ours, theirs) = socket_pair().unwrap();
+        // SAFETY: the child only lowers its limit and runs the helper.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            quiet(&open_fds(), &[theirs.as_raw_fd()]);
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: plain syscall.
+            unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) };
+            serve(
+                &theirs,
+                Arc::new(|_: &Job| Err((FAILED, "jamais".into()))),
+                2,
+            );
+            std::process::exit(0);
+        }
+        drop(theirs);
+        let ready = helper_ready(&ours);
+        // SAFETY: plain syscalls on our own child.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        let reason = ready.unwrap_err();
+        assert!(
+            reason.starts_with("sortie réseau du sandbox non démarrée : workers non démarrés"),
+            "{reason}"
+        );
+    }
+
+    /// A lane is ready only on its helper's [`READY`]: an end with nothing said, or
+    /// silence, is a failed lane.
+    #[test]
+    fn a_lane_is_ready_only_once_its_helper_says_so() {
+        let (ours, theirs) = socket_pair().unwrap();
+        send(&theirs, &message(READY, 0, b""), None, 0).unwrap();
+        assert_eq!(helper_ready(&ours), Ok(()));
+        drop(theirs);
+        assert!(helper_ready(&ours)
+            .unwrap_err()
+            .contains("arrêtée avant d'être prête"));
     }
 }
