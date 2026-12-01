@@ -419,7 +419,7 @@ add up):
 | Close (`harness_close`) | cards refused, the interruption; `Close` queued behind the turn | as an interruption | | | | reopened (`harness_resume`), a new engine from a summary |
 | Delete (`harness_delete`) | the close, workers stopped, then the interruption and a look at the session's state every 100 ms, up to 20 s (`STOP_TIMEOUT`) counted after the close and the workers' stop | as a close | | | | none: the task is removed once its session's state is terminal; past 20 s without it the delete refuses with "la session finit son tour : réessaie dans un instant". Unchanged by this work: see the known defects |
 | Revoke a system (`harness_system_revoke`) | the stop, the interruption, cards refused, the close of every bound session | as a stop | as a stop | as a stop | as a stop | the task cannot run under the revoked system |
-| A message sent during a turn | refused by the host (`harness_send`: `la tâche travaille déjà`) until the turn has ended, its post-Stop cleanup above included; the console keeps it in its own queue (`message-queue.md`) and sends it then; never injected into it | | | | | runs after the turn, as its own turn |
+| A message sent during a turn | refused by the host (`harness_send`: `la tâche travaille déjà`) until the turn has ended, its post-Stop cleanup above included, except a replay of a key already admitted, which gets its earlier success without a new turn; the console keeps it in its own queue (`message-queue.md`) and sends it once the turn ends, unless an interrupt or a Stop paused that queue (`stopped`); never injected into it | | | | | runs after the turn, as its own turn |
 
 **The user's Stop (`harness_stop`).** `{ "taskId": string }`, answered `true` when a turn was admitted (and is now
 asked to stop) or the interruption reached something (a cell, an OpenCode turn), `false` otherwise, as
@@ -520,8 +520,8 @@ failure, not as interrupted, and the stop goes with its admission: what follows 
 `harness_interrupt` there.
 What was queued behind it:
 - a message the host already holds (`Command::Turn`: a recovered turn of the durable queue, a mail wake) runs after
-  it, as its own turn; a user's message sent meanwhile was refused (`la tâche travaille déjà`) and the console sends it
-  again once the turn has ended;
+  it, as its own turn; a user's message sent meanwhile was refused (`la tâche travaille déjà`) and stays in the
+  console's queue, which the Stop's interrupt paused (`stopped`, `message-queue.md`) until the user resumes it;
 - the goal loop pauses on a turn failed as `interrupted` (`tour interrompu`), as after any stopped turn;
 - background commands, of this turn or an earlier one, keep running: they read the stop for good only; with job wakes
   on, their end can start a turn by itself (known limit below).
