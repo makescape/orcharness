@@ -16,6 +16,7 @@ use termorcharness_core::engine::{
     ToolResult, WebSearchSandbox,
 };
 use termorcharness_core::harness::AgentDeadline;
+use termorcharness_core::image::ToolImage;
 use termorcharness_core::permissions::PermissionMode;
 use termorcharness_core::usage::{self, TokenUsage, FAST_SUFFIX};
 
@@ -194,6 +195,9 @@ pub struct CodexEngine {
     stop_probe: termorcharness_core::engine::StopProbe,
     /// The last `account/rateLimits/updated` snapshot: names a used-up window.
     rate_limits: Option<Value>,
+    /// The warning threshold each quota window was last journaled past, by window
+    /// (`codex-secondary`), with the reset it was for ([`quota_threshold`]).
+    quota_warned: std::collections::HashMap<String, (Option<i64>, i64)>,
     /// Why the provider refused the failed turn ([`crate::refusal::classify`]).
     refusal: Option<termorcharness_core::refusal::Refusal>,
     /// The turn timeout, counted from `turn/start` or the last tool result sent back.
@@ -223,6 +227,8 @@ pub struct CodexEngine {
     last_request_tokens: Option<u64>,
     /// A step to give before reading the server again.
     queued: Option<EngineStep>,
+    /// Joined by the user to the next prompt ([`Engine::attach_images`]).
+    images: Vec<ToolImage>,
     pub account: auth::Account,
     /// Announced by app-server in `initialize`.
     pub version: Option<String>,
@@ -334,6 +340,7 @@ impl CodexEngine {
             absolute_token_usage: false,
             last_request_tokens: None,
             queued: None,
+            images: Vec::new(),
             cwd: None,
             web_search,
             turn_timeout,
@@ -342,6 +349,7 @@ impl CodexEngine {
             turn_completed: false,
             stop_probe: Default::default(),
             rate_limits: None,
+            quota_warned: Default::default(),
             refusal: None,
             deadline: None,
             activity_window,
@@ -720,14 +728,51 @@ impl CodexEngine {
                     }
                 }
                 "account/rateLimits/updated" => {
-                    if let Some(limits) = params.get("rateLimits").filter(|l| !l.is_null()) {
-                        self.rate_limits = Some(limits.clone());
+                    let limits = params.get("rateLimits").filter(|l| !l.is_null()).cloned();
+                    let warning = limits.as_ref().and_then(|l| self.quota_warning(l));
+                    if limits.is_some() {
+                        self.rate_limits = limits;
                     }
-                    self.trace(method, params)
+                    warning.or_else(|| self.trace(method, params))
                 }
                 _ => self.trace(method, params),
             }),
         }
+    }
+
+    /// The windows of `limits` past a warning threshold they had not reached yet in their
+    /// current reset, as one `codex.rate_limits` event; named as the refusals name them
+    /// (`<limit>-<primary|secondary>`).
+    fn quota_warning(&mut self, limits: &Value) -> Option<EngineStep> {
+        let limit = limits["limitId"]
+            .as_str()
+            .or_else(|| limits["limitName"].as_str())
+            .unwrap_or("codex");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
+        let mut windows = Vec::new();
+        for slot in ["primary", "secondary"] {
+            let window = &limits[slot];
+            let Some(threshold) = quota_threshold(window, now) else {
+                continue;
+            };
+            let name = format!("{limit}-{slot}");
+            let reset = window["resetsAt"].as_i64();
+            let warned = self.quota_warned.get(&name).filter(|(at, _)| *at == reset);
+            if warned.is_some_and(|(_, past)| *past >= threshold) {
+                continue;
+            }
+            self.quota_warned.insert(name.clone(), (reset, threshold));
+            windows.push(json!({
+                "limit": name, "usedPercent": window["usedPercent"], "threshold": threshold,
+                "windowDurationMins": window["windowDurationMins"], "resetsAt": reset,
+            }));
+        }
+        (!windows.is_empty()).then(|| EngineStep::Event {
+            kind: "codex.rate_limits".into(),
+            payload: json!({ "windows": windows }),
+        })
     }
 
     /// Unhandled notification, journaled only when tracing.
@@ -774,6 +819,34 @@ const MODEL_ACTIVITY: &[&str] = &[
     "item/reasoning/textDelta",
 ];
 
+/// Claude Code's early quota warnings (2.1.333, its `rateLimitType` table): a window of
+/// this many minutes warns at the first use, in percent, reached while no more than this
+/// share of the window has passed. Codex names its windows by length only: five hours and
+/// a week, as Claude Code's `five_hour` and `seven_day`.
+const QUOTA_WARNINGS: &[(i64, &[(i64, f64)])] = &[
+    (300, &[(90, 0.72)]),
+    (10_080, &[(75, 0.6), (50, 0.35), (25, 0.15)]),
+];
+
+/// The highest warning threshold a `RateLimitWindow` is past at `now` (Unix seconds), if
+/// any ([`QUOTA_WARNINGS`]). Without `resetsAt`, how much of the window has passed is
+/// unknown and only the use counts.
+fn quota_threshold(window: &Value, now: f64) -> Option<i64> {
+    let used = window["usedPercent"].as_f64()?;
+    let minutes = window["windowDurationMins"].as_i64()?;
+    let (_, thresholds) = QUOTA_WARNINGS
+        .iter()
+        .find(|(length, _)| *length == minutes)?;
+    let length = minutes as f64 * 60.0;
+    let passed = window["resetsAt"]
+        .as_f64()
+        .map(|reset| ((now - (reset - length)) / length).clamp(0.0, 1.0));
+    thresholds
+        .iter()
+        .find(|(at, share)| used >= *at as f64 && passed.is_none_or(|p| p <= *share))
+        .map(|(at, _)| *at)
+}
+
 /// Already journaled in another form, or pure progress.
 const IGNORED: &[&str] = &[
     "item/started",
@@ -797,6 +870,18 @@ fn delta(kind: DeltaKind, params: &Value) -> Option<EngineStep> {
         kind,
         text: text.to_owned(),
     })
+}
+
+/// A user message as app-server's `UserInput` items: its text, then each image the user
+/// joined to it as an `image` with a base64 `data:` URL.
+fn user_input(text: &str, images: &[ToolImage]) -> Value {
+    let mut input = vec![json!({ "type": "text", "text": text })];
+    input.extend(
+        images
+            .iter()
+            .map(|image| json!({ "type": "image", "url": image.data_url() })),
+    );
+    Value::Array(input)
 }
 
 fn dynamic_response(success: bool, text: &str) -> Value {
@@ -939,11 +1024,18 @@ impl Engine for CodexEngine {
                 Duration::from_secs(2),
             );
             // Requests may already be queued when the crossing is detected. They
-            // are never answered here: that would let the model continue.
+            // are never answered here: that would let the model continue. The tool calls
+            // among them are answered as aborted once the interrupt is confirmed.
+            let mut calls = Vec::new();
             while let Some(remaining) = limit.checked_duration_since(Instant::now()) {
                 let (method, params) = match self.server.next_message(remaining) {
                     Ok(Some(Message::Notification { method, params })) => (method, params),
-                    Ok(Some(Message::Request { .. })) => continue,
+                    Ok(Some(Message::Request { id, method, .. })) => {
+                        if method == "item/tool/call" {
+                            calls.push(id);
+                        }
+                        continue;
+                    }
                     Ok(None) | Err(_) => break,
                 };
                 match method.as_str() {
@@ -957,6 +1049,14 @@ impl Engine for CodexEngine {
                         self.turn_completed =
                             params.pointer("/turn/status").and_then(Value::as_str)
                                 == Some("completed");
+                        // The turn is over: a call it left waiting can no longer let the
+                        // model go on, and an answer keeps the thread free of a dangling
+                        // call (the same text Claude gets, `engine/mcp.rs`).
+                        for id in self.pending_call.take().into_iter().chain(calls.drain(..)) {
+                            let _ = self
+                                .server
+                                .respond(&id, dynamic_response(false, "Operation aborted"));
+                        }
                         break;
                     }
                     _ => {}
@@ -995,12 +1095,17 @@ impl Engine for CodexEngine {
         self.refusal.clone()
     }
 
+    fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+        self.images = images;
+        Ok(())
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.turn_completed = false;
         self.refusal = None;
+        let images = std::mem::take(&mut self.images);
         let thread = self.ensure_thread()?;
-        let mut params =
-            json!({ "threadId": thread, "input": [{ "type": "text", "text": consigne }] });
+        let mut params = json!({ "threadId": thread, "input": user_input(consigne, &images) });
         if self.web_search.is_some() {
             params["outputSchema"] = json!({
                 "type": "object",
@@ -1059,7 +1164,8 @@ impl Engine for CodexEngine {
         self.deadline = Some(Instant::now() + self.turn_timeout);
         self.turn_tokens.clear();
         self.last_request_tokens = None;
-        self.queued = None;
+        self.queued =
+            (!images.is_empty()).then(|| termorcharness_core::engine::user_images(&images));
         Ok(())
     }
 

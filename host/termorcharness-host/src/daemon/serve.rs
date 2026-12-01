@@ -253,8 +253,7 @@ impl Daemon {
         params: Value,
         client: &crate::reset::gate::Client,
     ) -> Result<(Value, super::gate::Reservation<'_>), String> {
-        let request =
-            serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))?;
+        let request = serde_json::from_value(params).map_err(crate::rpc::invalid_params)?;
         let (report, reservation) = self.host.reset_from_daemon(request, client, |deadline| {
             // The host has admitted reset, persisted its manifest and cancelled
             // helpers. Both gates and host shutdown share the remaining 30 s.

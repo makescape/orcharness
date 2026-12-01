@@ -6,7 +6,7 @@ use crate::api::{
     answer, checkpoint, digests, dir_path, file_path, folder, project_path, task_id, turn,
     JournalEventView,
 };
-use crate::attachments::{AttachmentInput, RequestIdentity, Turn};
+use crate::attachments::{AttachmentInput, ImageInput, RequestIdentity, Turn};
 use crate::engines::EngineChoice;
 use crate::logins::{account_id, email};
 use crate::workspace::Placement;
@@ -42,7 +42,11 @@ struct TurnFields {
     #[serde(default)]
     request_review: bool,
     consigne: String,
+    #[serde(deserialize_with = "attachment_list")]
     attachments: Vec<AttachmentInput>,
+    /// Optional: an older client sends none.
+    #[serde(default, deserialize_with = "image_list")]
+    images: Vec<ImageInput>,
     model: Option<String>,
     effort: Option<String>,
     fast: Option<String>,
@@ -55,6 +59,7 @@ impl TurnFields {
         turn(
             self.consigne,
             self.attachments,
+            self.images,
             self.model,
             self.effort,
             self.fast,
@@ -81,7 +86,122 @@ fn refuse_plan(mode: Option<PermissionMode>) -> Result<(), String> {
 const REMOTE: bool = termorcharness_sandbox::HOST_BUILD;
 
 fn args<T: DeserializeOwned>(params: Value) -> Result<T, String> {
-    serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))
+    serde_json::from_value(params).map_err(invalid_params)
+}
+
+/// What a client is told of parameters that do not parse: the kind of error and what was
+/// expected, never what it sent. Serde quotes the value it could not read (a string, an
+/// unknown variant or field between backticks, a number); none of it is kept.
+pub(crate) fn invalid_params(error: serde_json::Error) -> String {
+    let text = error.to_string();
+    // What Serde expected comes last and names our types; the client's value comes before.
+    let expected = || {
+        text.rsplit_once(", expected ")
+            .map(|(_, expected)| expected.replace('`', ""))
+            .unwrap_or_default()
+    };
+    let detail = if let Some(rest) = text.strip_prefix("invalid type: ") {
+        // Serde's own word for what it got (`string`, `map`…), never the value.
+        let got = rest.split([' ', ',']).next().unwrap_or_default();
+        format!("type invalide ({got} au lieu de : {})", expected())
+    } else if text.starts_with("invalid value: ") {
+        format!("valeur invalide (attendu : {})", expected())
+    } else if text.starts_with("unknown variant ") {
+        format!("variante inconnue (attendu : {})", expected())
+    } else if text.starts_with("unknown field ") {
+        format!("champ inconnu (attendu : {})", expected())
+    } else if text.starts_with("invalid length ") {
+        format!("longueur invalide (attendu : {})", expected())
+    } else if let Some(field) = text.strip_prefix("missing field `") {
+        // A field of ours, by its name.
+        format!("champ manquant : {}", field.trim_end_matches('`'))
+    } else if text.contains(['`', '"']) {
+        "illisibles".to_owned()
+    } else {
+        // Our own messages (`image_list`, `attachment_list`), which quote nothing.
+        text
+    };
+    format!("paramètres invalides : {detail}")
+}
+
+/// The elements of a list of objects (`images`, `attachments`), each checked by itself so that
+/// an error names the element and the property, and never what the client sent.
+fn objects<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    field: &str,
+) -> Result<Vec<serde_json::Map<String, Value>>, D::Error> {
+    use serde::de::Error;
+    let Value::Array(items) = Value::deserialize(deserializer)? else {
+        return Err(D::Error::custom(format!(
+            "{field} : une liste est attendue"
+        )));
+    };
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Value::Object(object) => Ok(object),
+            _ => Err(D::Error::custom(format!(
+                "{field}[{index}] : un objet {{ name, content }} est attendu"
+            ))),
+        })
+        .collect()
+}
+
+/// A string property of an element of [`objects`]; `None` when absent or null.
+fn text<E: serde::de::Error>(
+    object: &mut serde_json::Map<String, Value>,
+    at: &str,
+    property: &str,
+) -> Result<Option<String>, E> {
+    match object.remove(property) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(E::custom(format!(
+            "{at}.{property} : une chaîne est attendue"
+        ))),
+    }
+}
+
+/// `attachments` as a list of `{ name, content }`, both strings.
+fn attachment_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<AttachmentInput>, D::Error> {
+    use serde::de::Error;
+    objects(deserializer, "attachments")?
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut object)| {
+            let at = format!("attachments[{index}]");
+            let missing = |property: &str| {
+                D::Error::custom(format!("{at}.{property} : une chaîne est attendue"))
+            };
+            Ok(AttachmentInput {
+                name: text(&mut object, &at, "name")?.ok_or_else(|| missing("name"))?,
+                content: text(&mut object, &at, "content")?.ok_or_else(|| missing("content"))?,
+            })
+        })
+        .collect()
+}
+
+/// `images` as a list of `{ name?, content }`, strings.
+fn image_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ImageInput>, D::Error> {
+    use serde::de::Error;
+    objects(deserializer, "images")?
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut object)| {
+            let at = format!("images[{index}]");
+            Ok(ImageInput {
+                name: text(&mut object, &at, "name")?,
+                content: text(&mut object, &at, "content")?.ok_or_else(|| {
+                    D::Error::custom(format!("{at}.content : une chaîne est attendue"))
+                })?,
+            })
+        })
+        .collect()
 }
 
 fn json(value: impl Serialize) -> Result<Value, String> {
@@ -102,19 +222,48 @@ pub(crate) fn request_identity(
         .as_str()
         .filter(|key| !key.is_empty() && key.len() <= 256)
         .ok_or("clé d’idempotence invalide : 1 à 256 octets attendus")?;
-    let mut request = params.clone();
-    request
-        .as_object_mut()
-        .ok_or("paramètres invalides")?
-        .remove("idempotencyKey");
-    let mut request_hash = Sha256::new();
-    request_hash.update(method.as_bytes());
-    request_hash.update([0]);
-    request_hash.update(serde_json::to_vec(&request).map_err(|error| error.to_string())?);
+    let request = params.as_object().ok_or("paramètres invalides")?;
+    let mut request_hash = Hashing(Sha256::new());
+    request_hash.0.update(method.as_bytes());
+    request_hash.0.update([0]);
+    // The request without its key, serialized straight into the hash: the same bytes as
+    // `to_vec` of a copy without it, so earlier digests still match, and no copy of a
+    // message's files or images is made.
+    serde_json::to_writer(&mut request_hash, &WithoutKey(request))
+        .map_err(|error| error.to_string())?;
     Ok(Some(RequestIdentity {
         key_digest: format!("{:x}", Sha256::digest(key.as_bytes())),
-        request_digest: format!("{:x}", request_hash.finalize()),
+        request_digest: format!("{:x}", request_hash.0.finalize()),
     }))
+}
+
+/// A request's fields but `idempotencyKey`, in their order ([`request_identity`]).
+struct WithoutKey<'a>(&'a serde_json::Map<String, Value>);
+
+impl Serialize for WithoutKey<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let fields = self.0.iter().filter(|(name, _)| *name != "idempotencyKey");
+        let mut map = serializer.serialize_map(Some(fields.clone().count()))?;
+        for (name, value) in fields {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
+/// Bytes written straight into a SHA-256.
+struct Hashing(Sha256);
+
+impl std::io::Write for Hashing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn previous_resume(
@@ -208,14 +357,14 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_prepare" => {
             let call: termorcharness_rpc::session::Prepare = args(params)?;
             let mode: PermissionMode = serde_json::from_value(Value::String(call.permission_mode))
-                .map_err(|e| format!("paramètres invalides : {e}"))?;
-            let placement: Placement = serde_json::from_value(Value::String(call.placement))
-                .map_err(|e| format!("paramètres invalides : {e}"))?;
+                .map_err(invalid_params)?;
+            let placement: Placement =
+                serde_json::from_value(Value::String(call.placement)).map_err(invalid_params)?;
             let runtime = call
                 .runtime
                 .map(serde_json::from_value)
                 .transpose()
-                .map_err(|e| format!("paramètres invalides : {e}"))?;
+                .map_err(invalid_params)?;
             refuse_plan(Some(mode))?;
             json(host.prepare(
                 task_id(&call.task_id)?,
@@ -1045,6 +1194,30 @@ mod tests {
         assert!(request_identity("harness_send", &changed).is_err());
     }
 
+    /// The digest of a keyed request is the one earlier hosts journaled (the request without
+    /// its key, serialized as a whole): a retry across an update is still recognized.
+    #[test]
+    fn a_keyed_request_digest_is_unchanged_by_hashing_it_in_one_pass() {
+        let params = json!({
+            "taskId": "c", "consigne": "Regarde", "attachments": [{"name":"a","content":"data:"}],
+            "images": [{"content":"data:image/png;base64,AAAA"}], "model": null,
+            "idempotencyKey": "client-key", "runtime": {"z": 1, "a": [1, 2]},
+        });
+        let mut request = params.clone();
+        request.as_object_mut().unwrap().remove("idempotencyKey");
+        let mut earlier = Sha256::new();
+        earlier.update(b"harness_send");
+        earlier.update([0]);
+        earlier.update(serde_json::to_vec(&request).unwrap());
+        assert_eq!(
+            request_identity("harness_send", &params)
+                .unwrap()
+                .unwrap()
+                .request_digest,
+            format!("{:x}", earlier.finalize())
+        );
+    }
+
     #[test]
     fn turn_fields_read_the_names_of_the_console() {
         let fields: TurnFields = args(json!({
@@ -1053,6 +1226,159 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(fields.permission_mode, Some(PermissionMode::Auto));
+    }
+
+    /// `images` is optional (an older client sends none) and checked once, here: a type that
+    /// is not an image, bytes that are not one, an oversized one or too many refuse the
+    /// message, in French, before anything is admitted.
+    #[test]
+    fn images_of_a_message_are_checked_at_the_rpc_boundary() {
+        let png = crate::attachments::tests::png_url(64, 48);
+        let send = |images: Value| {
+            dispatch(
+                &HarnessHost::unavailable("harness indisponible"),
+                "harness_send",
+                json!({"taskId":"desk-img", "consigne":"Regarde", "attachments":[], "images": images}),
+            )
+        };
+        let refused = |images: Value| send(images).unwrap_err();
+        let text = refused(json!([{ "content": "data:text/plain;base64,aGk=" }]));
+        assert_eq!(
+            text,
+            "images[0] refusée : type non pris en charge (PNG, JPEG, GIF ou WebP attendu)"
+        );
+        let text =
+            refused(json!([{ "name": "faux.png", "content": "data:image/png;base64,aGk=" }]));
+        assert!(
+            text.starts_with("images[0] refusée : ce n’est pas une image"),
+            "{text}"
+        );
+        let wide = crate::attachments::tests::png_url(4000, 10);
+        let text = refused(json!([{ "content": wide }]));
+        assert!(text.contains("4000x10 px, au-delà de 1568 px"), "{text}");
+        let heavy = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(termorcharness_core::image::MAX_IMAGE_BYTES / 3 * 4 + 8)
+        );
+        let text = refused(json!([{ "content": heavy }]));
+        assert!(text.contains("refusée : plus de"), "{text}");
+        let many: Vec<Value> = (0..11).map(|_| json!({ "content": png })).collect();
+        assert_eq!(refused(json!(many)), "10 images au plus par message");
+
+        // Valid, and without `images` at all: the turn is built and only then the missing
+        // harness answers.
+        let fields: TurnFields = args(json!({
+            "consigne": "", "attachments": [], "images": [{ "name": "capture.png", "content": png }],
+        }))
+        .unwrap();
+        let turn = fields.into_turn().unwrap();
+        assert_eq!((turn.consigne.as_str(), turn.images.len()), ("", 1));
+        assert_eq!(turn.images[0].label, "capture.png");
+        let fields: TurnFields = args(json!({ "consigne": "Bonjour", "attachments": [] })).unwrap();
+        assert!(fields.into_turn().unwrap().images.is_empty());
+    }
+
+    /// An RPC error never sends back what the client sent: whatever the field and however
+    /// Serde would quote it, the error says what was expected and where, never the value.
+    /// `images` and `attachments` name the element and the property; a client's MIME type is
+    /// never repeated.
+    #[test]
+    fn an_rpc_error_never_echoes_client_data() {
+        let secret = "SECRETBYTES".repeat(100);
+        let payload = format!("data:image/png;base64,{secret}");
+        let send = |params: Value| {
+            dispatch(
+                &HarnessHost::unavailable("harness indisponible"),
+                "harness_send",
+                params,
+            )
+            .unwrap_err()
+        };
+        let base = || json!({"taskId":"desk-img", "consigne":"Regarde", "attachments":[]});
+        let with = |field: &str, value: Value| {
+            let mut params = base();
+            params[field] = value;
+            send(params)
+        };
+        for (field, value) in [
+            ("permissionMode", json!(payload)),
+            ("permissionMode", json!("x".repeat(5000))),
+            ("model", json!([payload])),
+            ("model", json!({ payload.as_str(): 1 })),
+            ("runtime", json!({ payload.as_str(): 1 })),
+            ("consigne", json!(7)),
+            ("images", json!(payload)),
+            ("images", json!([payload])),
+            ("images", json!([{ "content": 7, "name": payload }])),
+            (
+                "images",
+                json!([{ "content": format!("data:{secret};base64,AAAA") }]),
+            ),
+            (
+                "images",
+                json!([{ "content": "data:text/plain;base64,aGk=" }]),
+            ),
+            ("attachments", json!(payload)),
+            (
+                "attachments",
+                json!([{ "name": "a", "content": [payload] }]),
+            ),
+            // Swapped: both strings, so only decoding sees it.
+            (
+                "attachments",
+                json!([{ "name": payload, "content": "a.txt" }]),
+            ),
+            ("model", json!(payload)),
+            ("effort", json!(format!("{secret} high"))),
+        ] {
+            let error = with(field, value);
+            assert!(!error.contains("SECRET"), "{field}: {error}");
+            assert!(!error.contains("xxxxx"), "{field}: {error}");
+            assert!(!error.contains("text/plain"), "{field}: {error}");
+            assert!(!error.contains('`'), "{field}: {error}");
+            assert!(error.len() < 300, "{field}: {error}");
+        }
+        assert_eq!(
+            with("permissionMode", json!(payload)),
+            "paramètres invalides : variante inconnue (attendu : one of plan, ask, auto, full)"
+        );
+        assert_eq!(
+            with("consigne", json!(7)),
+            "paramètres invalides : type invalide (integer au lieu de : a string)"
+        );
+        assert_eq!(
+            with("images", json!("x")),
+            "paramètres invalides : images : une liste est attendue"
+        );
+        assert_eq!(
+            with(
+                "images",
+                json!([{ "content": "data:image/png;base64,iVBORw0KGgo=" }, { "content": 7 }])
+            ),
+            "paramètres invalides : images[1].content : une chaîne est attendue"
+        );
+        assert_eq!(
+            with(
+                "attachments",
+                json!([{ "name": payload, "content": "a.txt" }])
+            ),
+            "attachments[0].content : une URL data: en base64 est attendue"
+        );
+        assert_eq!(
+            with("model", json!(payload)),
+            "model : nom invalide (lettres, chiffres et ._:-[] seulement, 80 caractères au plus)"
+        );
+        assert_eq!(
+            with("attachments", json!([{ "content": "data:" }])),
+            "paramètres invalides : attachments[0].name : une chaîne est attendue"
+        );
+        assert_eq!(
+            with(
+                "images",
+                json!([{ "content": "data:text/plain;base64,aGk=" }])
+            ),
+            "images[0] refusée : type non pris en charge (PNG, JPEG, GIF ou WebP attendu)"
+        );
     }
 
     #[test]

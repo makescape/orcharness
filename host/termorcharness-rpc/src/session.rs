@@ -86,6 +86,21 @@ pub struct AttachmentInput {
     pub content: String,
 }
 
+/// An image joined to a message (`images` of `harness_start`, `harness_resume` and
+/// `harness_send`, optional): shown to the model with its text, never written to the task
+/// folder. `content` is a `data:image/png|jpeg|gif|webp;base64,` URL; the host checks the
+/// bytes (complete image, 1568 px on its longest side and 2 MiB at most, 10 per message) and
+/// refuses the message otherwise. An engine that cannot show images refuses its turn.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ImageInput {
+    /// What the journal and the model call it; absent: `image <n>`.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub name: Option<String>,
+    pub content: String,
+}
+
 /// Optional request key for `harness_send` and `harness_resume`.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

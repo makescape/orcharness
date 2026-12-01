@@ -473,8 +473,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
         #[serde(default)]
         confirmed: bool,
     }
-    let call: Call =
-        serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))?;
+    let call: Call = serde_json::from_value(params).map_err(crate::rpc::invalid_params)?;
     let engine = EngineChoice::parse(&call.engine)?;
     match method {
         "harness_engine_update" => {
