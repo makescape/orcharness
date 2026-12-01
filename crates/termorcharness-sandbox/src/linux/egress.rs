@@ -2149,6 +2149,8 @@ mod tests {
             unsafe { libc::_exit(0) };
         }
         drop(theirs);
+        // Its READY read first: what is queued afterwards is answers only.
+        helper_ready(&ours, None).unwrap();
         let count = 40u64;
         for id in 0..count {
             ask(&ours, ASK_HOST, id, "host.example");
