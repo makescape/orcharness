@@ -2291,12 +2291,27 @@ fn last_payload(harness: &Harness, task: &str, kind: &str) -> Value {
         .payload
 }
 
-/// The `mcp_response`s the fake read with an error result saying the call was aborted.
+/// The `mcp_response`s the fake read with an error result saying the call was aborted, once
+/// it checked that no request got two answers (`request_id`).
 fn aborted_answers(fake: &Fake) -> usize {
-    fake.log()
+    let log = fake.log();
+    let answers: Vec<&Value> = log
         .iter()
-        .filter(|e| {
-            let result = &e["received"]["response"]["response"]["mcp_response"]["result"];
+        .map(|e| &e["received"]["response"])
+        .filter(|response| !response["response"]["mcp_response"].is_null())
+        .collect();
+    let mut ids = std::collections::HashSet::new();
+    for response in &answers {
+        assert!(
+            ids.insert(response["request_id"].to_string()),
+            "{} answered twice",
+            response["request_id"]
+        );
+    }
+    answers
+        .iter()
+        .filter(|response| {
+            let result = &response["response"]["mcp_response"]["result"];
             result["isError"] == true && result["content"][0]["text"] == "Operation aborted"
         })
         .count()
