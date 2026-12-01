@@ -162,7 +162,8 @@ struct Setup {
 impl Setup {
     /// `None` once skipped. The Claude script reads its switches from files of the test
     /// folder, since the engine's environment is cleared: `resume_fail` (refuse every
-    /// `--resume`) and `crash_once` (the next `-p` process dies during its turn).
+    /// `--resume`), `text_turns` (turns that only write text, no cell to approve) and
+    /// `crash_once` (the next `-p` process dies during its turn).
     fn new() -> Option<Self> {
         backend_or_skip()?;
         let Some(python) = termorcharness_kernel::find_python() else {
@@ -185,6 +186,7 @@ impl Setup {
                 "#!/bin/sh\n\
                  if [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\n\
                  [ -f '{root}/resume_fail' ] && export FAKE_RESUME_FAIL=1\n\
+                 [ -f '{root}/text_turns' ] && export FAKE_TURN=stream FAKE_FOR=0.2\n\
                  if [ \"$1\" = -p ] && [ -f '{root}/crash_once' ]; then\n\
                  rm '{root}/crash_once'; export FAKE_TURN=crash\n\
                  fi\n\
@@ -528,4 +530,184 @@ fn a_claude_task_that_changed_engine_resumes_from_its_recap() {
     assert_eq!(setup.launches().len(), 2);
     started_from_the_recap(&setup, None);
     assert!(second.kinds("engine.claude.resume").is_empty());
+}
+
+fn send(daemon: &Daemon, consigne: &str) {
+    daemon.call(
+        "harness_send",
+        json!({ "taskId": TASK, "consigne": consigne, "attachments": [],
+                "model": null, "effort": null, "fast": null }),
+    );
+}
+
+/// The session ids journaled for Claude Code, in order.
+fn sessions(daemon: &Daemon) -> Vec<String> {
+    daemon
+        .kinds("engine.claude.session")
+        .iter()
+        .map(|p| p["sessionId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A checkpoint restored while the task is open ends Claude Code's conversation: the next
+/// turn runs in a new session from a recap that says the folder went back, and the old
+/// session, with the turns of the files that are gone, is never journaled again nor loaded
+/// when the task is reopened.
+#[test]
+fn a_hot_restore_ends_the_session_and_the_reopened_task_never_loads_it() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let daemon = first_turn(&setup);
+    daemon.finished(1);
+    send(&daemon, "Deuxième tour");
+    daemon.finished(2);
+    let old = journaled_session(&daemon);
+    let first = daemon.kinds("checkpoint.created")[0]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    daemon.call(
+        "harness_restore_checkpoint",
+        json!({ "taskId": TASK, "checkpoint": first }),
+    );
+    send(&daemon, "Après la restauration");
+    daemon.finished(3);
+    let launches = setup.launches();
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    let renewed = flag(&launches[1], "--session-id").unwrap();
+    assert_ne!(renewed, old);
+    assert_eq!(flag(&launches[1], "--resume"), None);
+    let system = flag(&launches[1], "--append-system-prompt").unwrap();
+    assert!(
+        system.contains("restored to a checkpoint or rebased"),
+        "{system}"
+    );
+    assert_eq!(sessions(&daemon), [old.clone(), renewed.clone()]);
+    daemon.close();
+    let second = Daemon::start(&setup);
+    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.finished(4);
+    let launches = setup.launches();
+    assert_eq!(flag(&launches[2], "--resume"), Some(renewed));
+}
+
+/// The permission mode changed after the session was opened (Full, then Ask): the reopened
+/// task starts from the recap, with the notes of the mode it is in now.
+#[test]
+fn a_mode_change_ends_native_resume() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let first = first_turn(&setup);
+    first.finished(1);
+    first.close();
+    let full = "Nobody approves your commands";
+    let launches = setup.launches();
+    assert!(flag(&launches[0], "--append-system-prompt")
+        .unwrap()
+        .contains(full));
+    setup.switch("text_turns");
+    let second = Daemon::start(&setup);
+    let mut ask = turn("claude", "En mode Ask");
+    ask["permissionMode"] = json!("ask");
+    second.call("harness_resume", ask);
+    second.finished(2);
+    assert_eq!(second.kinds("task.mode_changed").len(), 1);
+    second.close();
+    let third = Daemon::start(&setup);
+    third.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    third.finished(3);
+    let launches = setup.launches();
+    assert_eq!(launches.len(), 3, "{launches:?}");
+    started_from_the_recap(&setup, None);
+    let system = flag(&launches[2], "--append-system-prompt").unwrap();
+    assert!(!system.contains(full), "{system}");
+}
+
+/// A message holding a value the journal masks (a token format) bars native resume: the
+/// transcripts, which keep it unmasked, are removed when the task closes, and the reopened
+/// task starts from the recap.
+#[test]
+fn a_secret_in_a_message_removes_the_transcripts_at_close_and_bars_resume() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let first = first_turn(&setup);
+    first.finished(1);
+    send(
+        &first,
+        "Le jeton est ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    );
+    first.finished(2);
+    assert_eq!(first.kinds("turn.started")[1]["secretInMessage"], true);
+    assert_eq!(setup.transcripts().len(), 1);
+    // Closed for good (its session thread ended, `task.closed`): nothing of it is kept.
+    first.call("harness_close", json!({ "taskId": TASK }));
+    let deadline = Instant::now() + WAIT;
+    while first.kinds("task.closed").is_empty() {
+        assert!(Instant::now() < deadline, "tâche jamais fermée");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(setup.transcripts().is_empty(), "{:?}", setup.transcripts());
+    first.end();
+    let second = Daemon::start(&setup);
+    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.finished(3);
+    assert_eq!(setup.launches().len(), 2);
+    started_from_the_recap(&setup, None);
+}
+
+/// The resumed process dies during its turn, before any usage of it is journaled: the
+/// restarted engine still finds the session's cost baseline (journaled with its id) and
+/// the next turn costs its own 0.01 only.
+#[test]
+fn a_crash_before_the_next_usage_keeps_the_cost_baseline() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let first = first_turn(&setup);
+    first.finished(1);
+    let session = journaled_session(&first);
+    first.close();
+    setup.switch("crash_once");
+    let second = Daemon::start(&setup);
+    second.call("harness_resume", turn("claude", "Tour qui plante"));
+    second.ended(2);
+    assert_eq!(second.kinds("turn.failed").len(), 1);
+    send(&second, "MARQUEUR-SUITE");
+    second.ended(3);
+    assert_eq!(second.kinds("turn.finished").len(), 2);
+    assert_eq!(second.kinds("task.engine_restarted")[0]["resume"], "native");
+    let launches = setup.launches();
+    assert_eq!(flag(launches.last().unwrap(), "--resume"), Some(session));
+    let (costs, _) = charged(&second);
+    assert_eq!(costs, [json!(0.01), json!(0.01)]);
+}
+
+/// The app quit before the close of such a task ended: its transcripts go when it reopens.
+#[test]
+fn a_barred_task_left_open_loses_its_transcripts_when_it_reopens() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let first = first_turn(&setup);
+    first.finished(1);
+    let old = journaled_session(&first);
+    send(
+        &first,
+        "Le jeton est ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    );
+    first.finished(2);
+    first.close();
+    let second = Daemon::start(&setup);
+    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.finished(3);
+    let kept = setup.transcripts();
+    assert!(
+        kept.iter()
+            .all(|path| !path.ends_with(format!("{old}.jsonl"))),
+        "{kept:?}"
+    );
+    started_from_the_recap(&setup, None);
 }

@@ -1006,7 +1006,7 @@ fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
     // A task's sessions are kept, so that it goes on in its own when reopened or restarted:
     // in termorcharness's folder of the account (`CLAUDE_CONFIG_DIR`), removed with the task.
     // Never in the machine's `~/.claude`, the CLI login's own folder.
-    config.persist_session = at.sessions && !config.account.is_cli();
+    config.persist_session = at.sessions;
     config.capabilities = at.capabilities;
     config.sandbox = at.sandbox.clone();
     config.extra_instructions = at.notes.clone();

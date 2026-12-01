@@ -60,6 +60,14 @@ fn resume_natively(
         (None, left) => Some(left.to_owned()),
     };
     engine.set_loaded_notes(notes);
+    // Settled before the engine starts on its session: the SDK bridge reads whether
+    // termorcharness compacts (`runtime.context`) once, as it starts.
+    if task.runtime_options().context && engine.supports_runtime() {
+        if let Err(error) = engine.enable_runtime(&task.id) {
+            eprintln!("[termorcharness] reprise native refusée : {error}");
+            return false;
+        }
+    }
     if let Err(error) = engine.restore_session(&native.id) {
         eprintln!("[termorcharness] reprise native refusée : {error}");
         return false;
@@ -330,6 +338,9 @@ pub(crate) struct LiveEngine {
     ended: Option<EngineExit>,
     budget: RestartBudget,
     models: Models,
+    /// The folder went back or moved under an open task ([`Self::end_conversation`]): the
+    /// next turn starts a new engine from the recap, which is no restart.
+    renew: bool,
 }
 
 impl LiveEngine {
@@ -344,6 +355,12 @@ impl LiveEngine {
         ahead: bool,
     ) -> Result<Self, String> {
         let reopened = recap.is_some();
+        if reopened {
+            // Its close may not have ended (the app quit first): what it barred goes now.
+            if let Err(error) = harness.forget_barred_sessions(&task.id) {
+                eprintln!("[termorcharness] transcriptions non supprimées : {error}");
+            }
+        }
         // A session loaded again needs an engine that has started nothing yet.
         let mut engine = launch.connect(harness, task, recap, ahead && !reopened)?;
         // A reopened session goes on with the model and effort last chosen on this
@@ -361,6 +378,7 @@ impl LiveEngine {
             launch,
             engine: Some(engine),
             ended: None,
+            renew: false,
             budget: RestartBudget::default(),
             models: Models {
                 id,
@@ -394,6 +412,9 @@ impl LiveEngine {
         if let Some(exit) = self.engine.as_mut().and_then(|engine| engine.exited()) {
             self.ended(harness, task, None, exit);
         }
+        if self.engine.is_none() && self.renew {
+            self.renewed(harness, task)?;
+        }
         if self.engine.is_none() {
             self.restart(harness, task)?;
         }
@@ -401,6 +422,41 @@ impl LiveEngine {
             .engine
             .as_deref_mut()
             .expect("an engine runs or the restart failed"))
+    }
+
+    /// A checkpoint restored or a rebase on the open task: the conversation the engine holds
+    /// has turns whose files are gone or moved. The engine ends now, with its native
+    /// session, which the journal never offers again (`native_session`); the next turn
+    /// starts a new one from the recap.
+    pub fn end_conversation(&mut self) {
+        self.engine = None;
+        self.ended = None;
+        self.renew = true;
+    }
+
+    /// The engine after [`Self::end_conversation`]: a new session from the recap that says
+    /// why, on the session's model. A failure is said and tried again at the next message.
+    fn renewed(&mut self, harness: &Harness, task: &mut Task) -> Result<(), String> {
+        let events = harness
+            .journal()
+            .task_events(&task.id)
+            .map_err(|e| e.to_string())?;
+        let recap = termorcharness_core::harness::renewed_recap(&events);
+        self.models.applied = None;
+        let mut engine = self
+            .launch
+            .connect(harness, task, Some(recap), false)
+            .map_err(|error| {
+                format!(
+                    "{} n’a pas pu repartir après la restauration du dossier ({error}). Le \
+                     prochain message réessaie.",
+                    self.launch.engine.name()
+                )
+            })?;
+        self.models.apply_session(harness, task, engine.as_mut())?;
+        self.engine = Some(engine);
+        self.renew = false;
+        Ok(())
     }
 
     /// The model of the next turn, after [`Self::ready`] ([`Models::choose`]). Kept for

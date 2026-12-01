@@ -339,6 +339,59 @@ fn a_task_restored_to_a_checkpoint_resumes_from_its_recap() {
     );
 }
 
+/// A checkpoint restored while the task is open ends the agent's session: the next turn
+/// opens a new one with the recap, and the session from before the restore is never loaded
+/// back, even when the agent names the new one as it did the old (`S1`, the scripted agent).
+#[test]
+fn a_hot_restore_ends_the_agent_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "") else {
+        return;
+    };
+    let repo = repository(dir.path());
+    let first = Daemon::start(&data, &program);
+    let mut start = turn("Écris hello.txt");
+    for (key, value) in [
+        ("repo", json!(repo)),
+        ("engine", json!("opencode")),
+        ("placement", json!("worktree")),
+        ("permissionMode", json!("full")),
+        ("system", Value::Null),
+        ("systemDigest", Value::Null),
+    ] {
+        start[key] = value;
+    }
+    first.call("harness_start", start);
+    first.finished(1);
+    let checkpoint = first.kinds("checkpoint.created")[0]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    first.call(
+        "harness_restore_checkpoint",
+        json!({ "taskId": TASK, "checkpoint": checkpoint }),
+    );
+    first.call(
+        "harness_send",
+        json!({ "taskId": TASK, "consigne": "Après la restauration", "attachments": [],
+                "model": null, "effort": null, "fast": null }),
+    );
+    first.finished(2);
+    assert_eq!(received(&log, "session/new").len(), 2);
+    let second = received(&log, "session/prompt")[1]["prompt"].to_string();
+    assert!(
+        second.contains("restored to a checkpoint or rebased"),
+        "{second}"
+    );
+    first.call("harness_close", json!({ "taskId": TASK }));
+    first.end();
+    let reopened = Daemon::start(&data, &program);
+    reopened.call("harness_resume", turn("MARQUEUR-SUITE"));
+    reopened.finished(3);
+    assert!(received(&log, "session/load").is_empty());
+    assert_eq!(received(&log, "session/new").len(), 3);
+}
+
 /// Until `count` turns of the task ended, finished or failed.
 fn ended(daemon: &Daemon, count: usize) {
     let deadline = Instant::now() + WAIT;

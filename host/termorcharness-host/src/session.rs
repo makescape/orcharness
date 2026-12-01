@@ -1105,6 +1105,10 @@ fn run(
                 let restored = harness
                     .restore_checkpoint(&mut task, &checkpoint)
                     .map_err(|e| e.to_string());
+                // The engine's conversation holds turns whose files are gone.
+                if restored.is_ok() {
+                    engine.end_conversation();
+                }
                 let _ = answer.send(restored);
                 continue;
             }
@@ -1112,6 +1116,10 @@ fn run(
                 let rebased = harness
                     .rebase_checkpoint(&mut task, with_conflicts)
                     .map_err(|e| e.to_string());
+                // The files its conversation worked on moved under it.
+                if rebased.is_ok() {
+                    engine.end_conversation();
+                }
                 let _ = answer.send(rebased);
                 continue;
             }
