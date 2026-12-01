@@ -10,8 +10,9 @@ another third-party harness, out of scope here).
 
 One driver that runs any CLI agent speaking the Agent Client Protocol (v1, JSON-RPC over stdio) as a termorcharness
 engine **with its own tools**, the way T3 Code's `acpRegistry` driver does. Each agent is a descriptor plus a contract
-test, never driver code of its own. First agent: Google Antigravity CLI (`agy acp`). Candidates afterwards: Gemini
-CLI, Cursor agent, any other ACP agent whose terms allow it.
+test, never driver code of its own. First agent: Google Antigravity CLI (`agy acp`). Candidates afterwards: Cursor
+agent, any other ACP agent whose terms allow it. Gemini CLI is out of scope (01/12/2026): Google stopped serving
+consumer subscriptions on it on 18/06/2026 and points users to Antigravity CLI.
 
 Why native and not the kernel driver: the kernel driver needs the agent to (a) accept our `kernel` MCP server over
 stdio in `session/new` and (b) let us remove every built-in tool. Neither is documented for `agy`, and removing all of
