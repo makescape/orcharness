@@ -3,7 +3,7 @@
 //! instances keep their keys and their own `enabled`; while the driver is off, the
 //! window does not offer it (`enabled: false` in `harness_engines`) and no engine starts
 //! on it ([`super::Bound::identity`]). Drivers with a program of their own are turned off
-//! by their connections, or by their settings (native OpenCode), never here.
+//! by their connections, never here.
 //!
 //! An unreadable file counts every API driver as off, with its reason: never an engine
 //! started on a driver the user may have switched off.
