@@ -37,6 +37,9 @@ const ENTRIES: &[&str] = &[
     "instances",
     "acp",
     "secrets",
+    // Locks of plan declarations (core `plan::run`) and plan commands (`sessions`).
+    "plan-locks",
+    "plan-control-locks",
     "providers.json",
     "provider-identities.json",
     "secret-identities.json",
