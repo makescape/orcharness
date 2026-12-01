@@ -67,14 +67,14 @@ stale selections. It advertises `systemsProtocol: 1` only when the capability
 is enabled. An older host therefore cannot silently start a system session
 with provider defaults.
 
-A system can disable completion-triggered wake, while questions still use
-the mailbox delivery path. The host rejects native engines and machines
+A system can disable the wake a finished background command brings (`kernel.jobs`).
+Coordination mail is removed: no question reaches a coordinator by mailbox. The host rejects native engines and machines
 without isolation for bound sessions. Package MCP uses the existing call policy.
 Package server declarations cannot reference machine variables in URLs, headers,
 commands, arguments, or environment values. Configure authenticated servers in
 the user's MCP settings, where the destination and credential binding are under
 the user's control. An existing server name keeps its configuration.
 
-Before a direct or mailbox turn, a bound worker also reads the coordinator’s
+Before each turn, a bound worker also reads the coordinator’s
 current journaled mode. A narrower coordinator mode applies even when the
 worker was reopened independently.

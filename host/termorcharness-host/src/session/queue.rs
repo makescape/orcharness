@@ -5,6 +5,27 @@ use crate::attachments::RequestIdentity;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+/// The staged files and images of an admission whose turn is journaled (`turn.started`, or
+/// its failure): recovery never reads them again, and they leave the disk now rather than
+/// with the task. An id that is not an admission's (hex) names nothing.
+pub(crate) fn release(data_dir: &std::path::Path, task: &str, id: &str) {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let staged = data_dir
+        .join("runtime-context")
+        .join(task)
+        .join("queued-turns")
+        .join(id);
+    if let Err(error) = std::fs::remove_dir_all(&staged) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "[termorcharness] pièces jointes d’une admission jouée non retirées : {error}"
+            );
+        }
+    }
+}
+
 pub(crate) struct Queue {
     pub harness: Arc<Harness>,
     pub dir: PathBuf,
@@ -22,6 +43,18 @@ impl Queue {
     ) -> Result<Vec<(Turn, String)>, String> {
         self.accept_keyed(task, &first, identity, Some(response))?;
         self.recover(task)
+    }
+
+    /// An unkeyed resume request is not journaled before the turns recovered ahead of it,
+    /// so its mode bounds them here: none runs with more rights than the resume chose.
+    pub fn reopen(&self, task: &str, first: Turn) -> Result<Vec<(Turn, Option<String>)>, String> {
+        let mut pending: Vec<_> = self
+            .recover_under(task, first.permission_mode)?
+            .into_iter()
+            .map(|(turn, id)| (turn, Some(id)))
+            .collect();
+        pending.push((first, None));
+        Ok(pending)
     }
 
     /// Look up a caller's request without re-enqueueing its turn.
@@ -76,7 +109,7 @@ impl Queue {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let root = self.dir.join("runtime-context").join(task);
-        if !turn.attachments.is_empty() {
+        if turn.has_files() {
             termorcharness_platform::private_dir(&root).map_err(|e| e.to_string())?;
         }
         let attachments = turn.persist_attachments(&root, &id)?;
@@ -105,7 +138,7 @@ impl Queue {
                     termorcharness_store::journal::JournalError::IdempotencyConflict
                 ))
             );
-        if discarded && !turn.attachments.is_empty() {
+        if discarded && turn.has_files() {
             let discarded = root.join("queued-turns").join(&id);
             if let Err(error) = std::fs::remove_dir_all(&discarded) {
                 eprintln!(
@@ -121,6 +154,16 @@ impl Queue {
     }
 
     pub fn recover(&self, task: &str) -> Result<Vec<(Turn, String)>, String> {
+        self.recover_under(task, None)
+    }
+
+    /// `resume`: a mode that bounds every recovered turn, as a later request in the
+    /// journal would ([`Self::reopen`]).
+    fn recover_under(
+        &self,
+        task: &str,
+        resume: Option<PermissionMode>,
+    ) -> Result<Vec<(Turn, String)>, String> {
         let events = self
             .harness
             .journal()
@@ -146,7 +189,7 @@ impl Queue {
             .unwrap_or_default();
         // The reverse scan records restrictions that must already be in force
         // when replay reaches this request. Later pending grants never widen it.
-        let mut ceiling = None;
+        let mut ceiling = resume;
         let mut newer_model = false;
         let mut later_choices = HashMap::new();
         for event in events.iter().rev() {
@@ -185,15 +228,20 @@ impl Queue {
                 .as_str()
                 .ok_or("admission sans identifiant")?;
             if consumed.contains(id) {
+                // Started or failed before a crash, its journal entry committed: what it
+                // staged is never read again.
+                release(&self.dir, task, id);
                 continue;
             }
             let (ceiling, newer_model) = later_choices[&event.seq];
             let mut turn = match self.restore_turn(task, p, newer_model) {
                 Ok(turn) => turn,
                 Err(reason) => {
+                    // Its failure committed first; only then its staged bytes go.
                     self.harness
                         .fail_queued_turn(task, id, &reason)
                         .map_err(|e| e.to_string())?;
+                    release(&self.dir, task, id);
                     continue;
                 }
             };
@@ -216,7 +264,7 @@ impl Queue {
             .as_str()
             .ok_or("admission sans consigne")?
             .into();
-        turn.attachments = Turn::recover_attachments(
+        (turn.attachments, turn.images) = Turn::recover_attachments(
             &self.dir.join("runtime-context").join(task),
             &p["attachments"],
         )?;

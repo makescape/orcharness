@@ -242,10 +242,8 @@ impl Harness {
             let statuses = self.worker_statuses(&records, source.as_ref())?;
             let mut text: Vec<String> = statuses.iter().map(WorkerStatus::line).collect();
             text.extend(plans.iter().map(crate::harness::PlanView::lines));
-            if self.plan_is_paused(&task.id)? {
-                text.push(
-                    "Plan admissions are paused by the user; resume the plan to continue.".into(),
-                );
+            if let Some(note) = self.paused_plan_note(&task.id)? {
+                text.push(note);
             }
             text.push(INTERRUPTED.to_owned());
             return Ok(WorkerReply::from((text.join("\n"), Vec::new())));
@@ -267,10 +265,8 @@ impl Harness {
         let (statuses, mut reply) = waited?;
         let mut text: Vec<String> = statuses.iter().map(WorkerStatus::line).collect();
         text.extend(plans.iter().map(crate::harness::PlanView::lines));
-        if self.plan_is_paused(&task.id)? {
-            text.push(
-                "Plan admissions are paused by the user; resume the plan to continue.".into(),
-            );
+        if let Some(note) = self.paused_plan_note(&task.id)? {
+            text.push(note);
         }
         if !reply.text.is_empty() {
             text.push(reply.text);

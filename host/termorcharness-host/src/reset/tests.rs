@@ -444,6 +444,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         request_review: false,
         consigne: "test".into(),
         attachments: Vec::new(),
+        images: Vec::new(),
         model: None,
         permission_mode: None,
     };
@@ -457,6 +458,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         request_review: false,
         consigne: "test".into(),
         attachments: Vec::new(),
+        images: Vec::new(),
         model: None,
         permission_mode: None,
     };
@@ -1307,4 +1309,31 @@ fn a_read_only_parent_still_opens_and_only_refuses_a_reset() {
     let error = refused.unwrap_err();
     assert!(error.contains("n’est pas modifiable"), "{error}");
     assert!(data.exists());
+}
+
+/// Plan declarations and plan commands leave their lock directories at the root: they
+/// are termorcharness's own, so a reset after using a plan goes through.
+#[cfg(feature = "orchestration")]
+#[test]
+fn a_reset_after_plan_commands_owns_their_lock_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let host = HarnessHost::open(data.clone());
+    let journal = host.ready_ref().unwrap().harness.journal();
+    journal
+        .append("desk-plan", None, "task.created", serde_json::json!({}))
+        .unwrap();
+    journal
+        .append(
+            "desk-plan",
+            Some(1),
+            "plan.declared",
+            serde_json::json!({"plan":"p1","nodes":[{"id":"a","title":"a","prompt":"work"}]}),
+        )
+        .unwrap();
+    host.plan_control("desk-plan", termorcharness_rpc::session::PlanAction::Pause)
+        .unwrap();
+    assert!(data.join("plan-locks").is_dir() && data.join("plan-control-locks").is_dir());
+    host.reset_with(request(&data), &Fake::default()).unwrap();
+    assert!(!data.exists());
 }

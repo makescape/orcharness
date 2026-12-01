@@ -17,7 +17,7 @@ pub(crate) use openrouter::{compatible as compatible_engine, Target as ApiTarget
 
 pub(crate) use acp::config as acp_config;
 #[cfg(all(test, unix))]
-pub(crate) use acp::{scripted, unsandboxed};
+pub(crate) use acp::{scripted, scripted_with, unsandboxed};
 
 use crate::programs::{self, Choice, Machine, Managed, ProgramSpec};
 use serde::ser::{SerializeStruct, Serializer};
@@ -60,8 +60,8 @@ pub use termorcharness_engine_claude::accounts::AccountId;
 ///   at the same instant as before.
 /// - Origin: no reason is written in this repository; the value was already in the snapshot
 ///   imported when it was extracted (commit 9e2372e, 11/11/2026). The CLI has the same default.
-/// - At expiry: Claude Code is interrupted then stopped as a cap ("tour Claude de plus de
-///   900 s : interrompu"), an ACP agent is cancelled and stopped as a cap, Codex gets
+/// - At expiry: Claude Code is interrupted ("tour Claude de plus de 900 s : interrompu"),
+///   its session kept once the interrupt is confirmed, else stopped as a cap; an ACP agent is cancelled and stopped as a cap, Codex gets
 ///   `turn/interrupt` and keeps its thread.
 ///   The turn fails; the host starts a stopped engine again at the next message, without
 ///   counting a crash ([`termorcharness_core::engine_exit::RestartBudget`]).
@@ -942,8 +942,22 @@ fn connect_codex(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     Ok(Box::new(engine))
 }
 
-fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
+/// Lifetime of Claude Code's prompt-cache writes on this machine, as the CLI's
+/// `--claude-cache-ttl` sets it: `5m` or `1h`. Unset, Claude Code keeps its own choice (one
+/// hour on a subscription). One hour pays a write twice the input price instead of 1.25
+/// times, and keeps the cache across a pause of up to an hour (a card left waiting).
+pub const CLAUDE_CACHE_TTL_ENV: &str = "TERMORCHARNESS_CLAUDE_CACHE_TTL";
+
+/// The Claude Code configuration of a session, before its engine connects.
+fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
     let mut config = claude_identity_config(at.data_dir, at.identity)?;
+    config.prompt_cache_ttl = match std::env::var(CLAUDE_CACHE_TTL_ENV) {
+        Ok(value) if !value.is_empty() => Some(
+            termorcharness_engine_claude::CacheTtl::parse(&value)
+                .map_err(|error| format!("{CLAUDE_CACHE_TTL_ENV} : {error}"))?,
+        ),
+        _ => None,
+    };
     config.refusal_fallback = at
         .flags
         .on(termorcharness_core::flags::Flag::ClaudeRefusalFallback);
@@ -959,9 +973,14 @@ fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     }
     config.mode = ClaudeMode::Termorcharness;
     config.capabilities = at.capabilities;
-    config.sandbox = at.sandbox;
-    config.extra_instructions = at.notes;
-    config.rules = at.rules;
+    config.sandbox = at.sandbox.clone();
+    config.extra_instructions = at.notes.clone();
+    config.rules = at.rules.clone();
+    Ok(config)
+}
+
+fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
+    let config = claude_config(&at)?;
     let worktree = at.worktree.to_path_buf();
     // Prepared ahead: Claude Code starts while its sign-in is checked, not after.
     let engine = if at.ahead {
@@ -1292,6 +1311,53 @@ mod tests {
             "moteur api non branché au harness (codex ou claude ou openrouter ou opencode ou agy)"
         );
         assert!(EngineChoice::parse("").is_err());
+    }
+
+    /// The host sets the lifetime of Claude Code's cache writes from
+    /// `TERMORCHARNESS_CLAUDE_CACHE_TTL`, as the CLI does from `--claude-cache-ttl`; unset,
+    /// Claude Code keeps its own; a wrong value is refused in French.
+    #[test]
+    fn the_claude_cache_ttl_of_the_machine_reaches_claude_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = EngineIdentity {
+            home: Some(dir.path().join("home")),
+            ..EngineIdentity::default()
+        };
+        // `claude -p`: the SDK bridge is not built for unit tests.
+        let flags = Flags::load(dir.path(), None, &["claude.sdk=off".to_owned()]).unwrap();
+        let at = Connection {
+            flags: &flags,
+            identity: &identity,
+            data_dir: dir.path(),
+            capabilities: Capabilities::default(),
+            sandbox: None,
+            worktree: dir.path(),
+            notes: None,
+            rules: None,
+            program: None,
+            ahead: false,
+        };
+        let ttl = |at: &Connection<'_>| {
+            let mut config = claude_config(at)?;
+            config.program = vec!["claude".into()];
+            let command = config
+                .agent_command(dir.path(), Duration::from_secs(1))
+                .unwrap();
+            Ok::<_, String>(
+                command
+                    .get_envs()
+                    .find(|(key, _)| *key == "CLAUDE_CODE_PROMPT_CACHE_TTL")
+                    .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned())),
+            )
+        };
+        std::env::remove_var(CLAUDE_CACHE_TTL_ENV);
+        assert_eq!(ttl(&at).unwrap(), None);
+        std::env::set_var(CLAUDE_CACHE_TTL_ENV, "1h");
+        assert_eq!(ttl(&at).unwrap().as_deref(), Some("1h"));
+        std::env::set_var(CLAUDE_CACHE_TTL_ENV, "2h");
+        let refused = ttl(&at).unwrap_err();
+        assert!(refused.contains("durée de cache inconnue"), "{refused}");
+        std::env::remove_var(CLAUDE_CACHE_TTL_ENV);
     }
 
     #[test]

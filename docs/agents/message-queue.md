@@ -8,10 +8,18 @@ method and parameters with the same key returns the admitted result without disp
 key for different parameters is refused. The key and complete request are hashed before the journal receives them.
 Admission is atomic across journal connections, and attachments are persisted before acceptance. Keyed admissions
 survive restarts even when coordinator mail is off. A turn already marked started is not replayed automatically;
-an admitted turn that never started is recovered on reopening.
+an admitted turn that never started is recovered on reopening. A keyed send with a new key while the task runs a turn is
+refused (`la tâche travaille déjà`), as an unkeyed one is: the client keeps it. A replay of a key already admitted (a
+client that lost the answer) gets its earlier success, without a new turn. The host holds no user message of its own:
+the turn ends only after a stopped engine's cleanup, up to Claude Code's request timeout (30 s) after a Stop
+([task-runtime.md](task-runtime.md#stopping-a-turn)), and every new send meanwhile is refused. The console then sends
+it once the turn ends, unless the interrupt a Stop raises paused its queue (`stopped`, below).
 When concurrent callers stage attachments for the same key, the losing directory is removed only after the journal
 confirms a duplicate or a different request already admitted under that key. Other admission failures leave staged
 bytes in place because the outcome might be uncertain; those files are not automatically garbage-collected.
+Once the turn of an admission is journaled (started, or failed), its staged files and images are deleted
+(`queue::release`): recovery never reads them again. Recovery does the same, after the journal commit, for an
+admission it finds consumed (a crash during its turn) or declares failed.
 New attachment references record the byte length and SHA-256 digest. Recovery rejects an altered or truncated file
 and journals the failed admission instead of sending different content to an engine. References from older journals,
 which have neither field, remain readable; a reference containing only one integrity field is refused.

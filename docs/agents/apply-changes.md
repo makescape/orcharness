@@ -64,7 +64,8 @@ files to both stored trees and reports `before`, `after` or `uncertain`, the che
 This read does not apply the patch or write a receipt; the next apply request reconciles under the project lock.
 
 Automatic plans were removed on 01/12/2026. Applying the changes of a coordinator or worker whose journal declared
-one is refused: their acceptance evidence is no longer checked, so they are never applied.
+one is refused: their acceptance evidence is no longer checked, so they are never applied. A receipt is still completed
+for changes already applied before a stop, even for such a plan, while any new apply stays refused.
 
 Attachment paths are excluded from new snapshots by host-owned Git pathspecs, including the Unicode long-s aliases
 that case-insensitive APFS resolves to the reserved directory. The exclusions are fixed before Git starts and do not

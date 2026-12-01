@@ -416,15 +416,7 @@ impl Session {
                 .into_iter()
                 .map(|(turn, id)| (turn, Some(id)))
                 .collect(),
-            (Some(queue), Origin::Reopen) => {
-                let mut pending: Vec<_> = queue
-                    .recover(&spec.task_id)?
-                    .into_iter()
-                    .map(|(turn, id)| (turn, Some(id)))
-                    .collect();
-                pending.push((first, None));
-                pending
-            }
+            (Some(queue), Origin::Reopen) => queue.reopen(&spec.task_id, first)?,
             _ => vec![(first, None)],
         };
         let (commands, inbox) = mpsc::channel();
@@ -565,8 +557,10 @@ impl Session {
         Ok(view.clone())
     }
 
-    /// Human and automatic turns share this admission lock. An unkeyed human turn is
-    /// refused while the task runs; a keyed one goes through the durable queue.
+    /// Human and automatic turns share this admission lock. A human turn is refused
+    /// while the task runs, keyed or not: the client holds it until the turn ends. A
+    /// keyed one is journaled in the durable queue once admitted, and its repeat is
+    /// answered as admitted, even during the turn it started.
     pub fn send(&self, turn: Turn) -> Result<(), String> {
         self.enqueue(turn, false, None)
     }
@@ -998,7 +992,7 @@ fn run(
     // engine up in its first turn: nothing is started before it there.
     let unused_after = warm.map(|warm| {
         if let Some(choice) = &warm.model {
-            if let Err(error) = engine.set_model(choice) {
+            if let Err(error) = engine.prepare_model(choice) {
                 eprintln!(
                     "[termorcharness] modèle de {} non appliqué d’avance : {error}",
                     task.id
@@ -1149,16 +1143,8 @@ fn run(
         let chosen = settled
             .and_then(|()| review::configure(harness, &task, &mut turn))
             .and_then(|()| engine.ready(harness, &mut task).map(drop))
-            .and_then(|()| match turn.model.take() {
-                // Kept by the task too: its workers and sub-agents on this engine
-                // run on the same model and effort unless they name another.
-                Some(choice) => {
-                    engine.set_model(&choice)?;
-                    task.set_model(&choice);
-                    Ok(())
-                }
-                None => Ok(()),
-            });
+            // Journaled when the turn names one: a reopened session goes on with it.
+            .and_then(|()| engine.choose_model(harness, &mut task, turn.model.take()));
         // `/goal …` (`runtime.goal`): the goal's first turn replaces this one; a control
         // runs none.
         let run = chosen.and_then(|()| goal_message(harness, &mut task, &mut turn));
@@ -1171,6 +1157,9 @@ fn run(
                 break;
             }
         }
+        // Taken before the consigne becomes the prompt; given to the engine with each turn,
+        // none too, so that images a turn never sent are not sent by the next one.
+        let images = std::mem::take(&mut turn.images);
         // The journal already holds `turn.failed`; the task stays usable.
         let prompt = run.and_then(|run| {
             if run {
@@ -1181,15 +1170,10 @@ fn run(
         });
         let error = match prompt {
             Ok(None) => None,
-            Ok(Some(prompt)) => {
-                let ran = engine.ready(harness, &mut task).and_then(|ready| {
-                    harness
-                        .run_admitted_turn(&mut task, &prompt, ready, admission_id.as_deref())
-                        .map_err(|e| e.to_string())
-                });
-                ran.err()
-                    .map(|error| engine.failed_turn(harness, &task, error))
-            }
+            Ok(Some(prompt)) => engine
+                .run_turn(harness, &mut task, &prompt, images, admission_id.as_deref())
+                .err()
+                .map(|error| engine.failed_turn(harness, &task, error)),
             Err(error) => Some(error),
         };
         // The turn is over: a stop from now on finds none, and the goal loop below is not cut.
@@ -1205,6 +1189,10 @@ fn run(
             },
             (_, error) => error,
         };
+        // Its turn is journaled, started or failed: its staged bytes are no longer needed.
+        if let Some(id) = admission_id.as_deref() {
+            queue::release(&spec.data_dir, &task.id, id);
+        }
         let failed = error.is_some();
         shared.end_turn(error);
         if let Some(postman) = &spec.postman {
@@ -1225,6 +1213,30 @@ fn run(
         return;
     }
     shared.set(TaskState::Closed, error);
+}
+
+/// The turn of `prompt` with the images the user joined to it ([`Engine::attach_images`]):
+/// given to the engine first, none too, and taken back when the turn fails, whether it failed
+/// before its engine sent them (a stop, a budget, a folder gone) or after.
+///
+/// [`Engine::attach_images`]: termorcharness_core::engine::Engine::attach_images
+pub(crate) fn run_with_images(
+    harness: &Harness,
+    task: &mut Task,
+    engine: &mut dyn termorcharness_core::engine::Engine,
+    prompt: &str,
+    images: Vec<termorcharness_core::image::ToolImage>,
+    admission_id: Option<&str>,
+) -> Result<(), String> {
+    engine.attach_images(images).map_err(|e| e.to_string())?;
+    let ran = harness
+        .run_admitted_turn(task, prompt, engine, admission_id)
+        .map(drop)
+        .map_err(|e| e.to_string());
+    if ran.is_err() {
+        let _ = engine.attach_images(Vec::new());
+    }
+    ran
 }
 
 /// A message `/goal …` with `runtime.goal` on: `Ok(true)` runs the turn, whose consigne is
@@ -1321,6 +1333,86 @@ mod tests {
     }
 
     use super::*;
+
+    /// The images of a turn that failed before its engine sent them are taken back: the
+    /// engine never keeps them for a later turn, whoever calls it next.
+    #[test]
+    fn images_of_a_turn_that_failed_before_its_engine_are_released() {
+        use termorcharness_core::engine::{Engine, EngineError, EngineStep, ToolResult};
+        use termorcharness_core::image::ToolImage;
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        struct Recording(Arc<Mutex<Vec<usize>>>);
+        impl Engine for Recording {
+            fn name(&self) -> &str {
+                "recording"
+            }
+            fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+                self.0.lock().unwrap().push(images.len());
+                Ok(())
+            }
+            fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
+                panic!("a stopped turn reached its engine")
+            }
+            fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+                Ok(EngineStep::Done)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let harness = Harness::open(
+            termorcharness_core::HarnessConfig::new(dir.path().join("data")),
+            Arc::new(termorcharness_core::permissions::StaticApprover(
+                termorcharness_core::permissions::Decision::Allow,
+            )),
+            Arc::new(termorcharness_core::NullSink),
+        )
+        .unwrap();
+        let mut task = harness.create_task(&repo, "desk-img", "HEAD").unwrap();
+        // Stopped before it began: the turn fails before its engine is given the message.
+        task.turn_control().stop("arrêté");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Recording(Arc::clone(&calls));
+        let image =
+            ToolImage::from_data_url(&crate::attachments::tests::png_url(64, 48), "capture.png")
+                .unwrap();
+        assert!(run_with_images(
+            &harness,
+            &mut task,
+            &mut engine,
+            "Regarde",
+            vec![image],
+            None
+        )
+        .is_err());
+        assert_eq!(*calls.lock().unwrap(), [1, 0]);
+        harness.close_task(task).unwrap();
+    }
 
     #[test]
     fn the_engine_hears_of_a_missing_repository_and_of_full_access() {
@@ -1488,6 +1580,7 @@ mod prepared_tests {
             request_review: false,
             consigne: consigne.into(),
             attachments: Vec::new(),
+            images: Vec::new(),
             model: None,
             permission_mode: None,
         }

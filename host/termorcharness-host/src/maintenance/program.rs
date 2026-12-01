@@ -33,7 +33,7 @@ fn with_cli(
     data_dir: &Path,
 ) -> Result<Option<Program>, String> {
     with_cli_reading(engine, choice, cli, data_dir, |path| {
-        crate::programs::version::read(path, &data_dir.join("programs"))
+        crate::programs::version::read_engine(engine.id(), path, &data_dir.join("programs"), false)
     })
 }
 
@@ -58,7 +58,12 @@ fn with_cli_reading(
 
 #[cfg(all(test, unix))]
 fn read(engine: EngineChoice, path: &Path, data_dir: &Path) -> Result<Program, String> {
-    let version = crate::programs::version::read(path, &data_dir.join("programs"))?;
+    let version = crate::programs::version::read_engine(
+        engine.id(),
+        path,
+        &data_dir.join("programs"),
+        false,
+    )?;
     Ok(describe(engine, path, data_dir, version))
 }
 

@@ -124,7 +124,7 @@ a pin automatically.
   hung until its time limit without a single model call (an invalid message uuid). It was never published as a signed release;
   `v0.2.1` holds the fix. The smoke test catches it now: with the 0.2.0 `client_uuid` put back, the Claude turn fails with the
   bridge's `Invalid input` (checked on 28/11/2026). This is why a real turn per engine through the package is required.
-- Until 29/11/2026 this page described the updater of a previous desktop app (Tauri, `apps/desktop`). That app and
-  its folder are gone; Codescape replaced it.
+- Until 29/11/2026 this page described the updater of a previous desktop app. That app is gone; Codescape replaced
+  it.
 - 01/12/2026: the signed release repository (`makescape/codeharness-releases`) and `scripts-release.ts` were deleted; no
   signed catalog is published any more, so Codescape and inser no longer receive harness updates from it.

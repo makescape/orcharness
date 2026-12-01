@@ -6,6 +6,7 @@ is logged to FAKE_LOG (none if unset), one JSON object per line.
 FAKE_NAME, FAKE_VERSION  agentInfo answered to `initialize`
 FAKE_SYSTEM_PROMPT=1     declares sessionCapabilities.systemPrompt
 FAKE_MODELS=1            declares a model option and a `plan` mode in `session/new`
+FAKE_REFUSE_MODEL=m      `session/set_config_option` and `session/set_model` refuse the model m
 FAKE_TURN=tool           permission for run_code, one run_code through MCP, a reply, usage
 FAKE_TURN=client         an edit and a command of its own, through fs/* and terminal/*
 FAKE_TURN=own            a tool of its own that edits without termorcharness
@@ -299,6 +300,9 @@ def handle(message):
                                         "type": "select", "currentValue": "m1", "options": [
                 {"value": "m1", "name": "Model one"}, {"value": "m2", "name": "Model two"}]}]
         send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method in ("session/set_config_option", "session/set_model") and os.environ.get(
+            "FAKE_REFUSE_MODEL") and os.environ["FAKE_REFUSE_MODEL"] in (params.get("value"), params.get("modelId")):
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "model not available"}})
     elif method in ("session/set_mode", "session/set_config_option", "session/set_model"):
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/prompt":

@@ -216,6 +216,40 @@ fn keyed_send_is_admitted_once() {
     assert_eq!(queued.len(), 1);
 }
 
+/// While a turn runs, a keyed send under a new key is refused like an unkeyed one, and
+/// nothing is journaled for it; the repeat of the admitted key still succeeds.
+#[test]
+fn a_new_keyed_send_during_a_turn_is_refused_without_admission() {
+    let f = Fixture::new();
+    let send = |text: &str, identity: &RequestIdentity| {
+        let mut turn = Turn::mail();
+        turn.consigne = text.into();
+        f.machine
+            .sessions
+            .lock()
+            .unwrap()
+            .get("c")
+            .unwrap()
+            .send_keyed(turn, identity)
+    };
+    let first = identity();
+    send("first", &first).unwrap();
+    assert_eq!(
+        send("second", &identity()).unwrap_err(),
+        "la tâche travaille déjà"
+    );
+    send("first", &first).unwrap();
+    let queued = f
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "turn.queued_by_user")
+        .count();
+    assert_eq!(queued, 1);
+}
+
 #[test]
 fn keyed_rpc_send_retries_return_the_original_result_and_reject_conflicts() {
     let f = Fixture::new();
@@ -431,6 +465,37 @@ fn keyed_rpc_admission_storage_failure_preserves_staged_attachments() {
         .all(|event| event.kind != "turn.queued_by_user"));
 }
 
+/// A worker of the removed cross-project feature never reopens: its resume is refused
+/// before the journal records an engine change or admits the request.
+#[test]
+fn a_cross_project_worker_resume_is_refused_before_anything_is_journaled() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = crate::HarnessHost::open(dir.path().join("data"));
+    let journal = host.ready_ref().unwrap().harness.journal();
+    journal
+        .append(
+            "desk-far",
+            None,
+            "task.created",
+            json!({"repo":"/r", "worker":{"coordinator":"desk-co", "project":{"id":"p"}}}),
+        )
+        .unwrap();
+    let request = json!({
+        "taskId":"desk-far", "engine":"codex", "workers":false,
+        "consigne":"hello", "attachments":[], "model":null, "effort":null,
+        "fast":null, "permissionMode":null, "idempotencyKey":"resume-far"
+    });
+    let error = crate::rpc::dispatch(&host, "harness_resume", request).unwrap_err();
+    assert!(error.contains("autre projet"), "{error}");
+    let kinds: Vec<_> = journal
+        .task_events("desk-far")
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(kinds, ["task.created"]);
+}
+
 #[test]
 fn keyed_rpc_resume_returns_the_saved_response_after_a_lost_ack_and_restart() {
     let f = Fixture::new();
@@ -600,6 +665,150 @@ fn a_keyed_request_survives_a_crash_with_attachments_and_stable_admission() {
     );
 }
 
+/// Images of a keyed request wait in the durable queue as files, and the journal keeps their
+/// sha256 only: never their base64, which would grow it by megabytes per message.
+#[test]
+fn a_keyed_request_with_images_survives_a_crash_and_the_journal_keeps_no_base64() {
+    let f = Fixture::new();
+    let url = crate::attachments::tests::png_url(64, 48);
+    let data = url.split_once(',').unwrap().1.to_owned();
+    let mut turn = Turn::mail();
+    turn.consigne = "Regarde".into();
+    turn.images = crate::attachments::decode_images(vec![crate::attachments::ImageInput {
+        name: Some("capture.png".into()),
+        content: url,
+    }])
+    .unwrap();
+    let sha256 = turn.images[0].sha256.clone();
+    f.machine
+        .sessions
+        .lock()
+        .unwrap()
+        .get("c")
+        .unwrap()
+        .send_keyed(turn, &identity())
+        .unwrap();
+    let events = f.harness.journal().task_events("c").unwrap();
+    let accepted = events
+        .iter()
+        .find(|e| e.kind == "turn.queued_by_user")
+        .expect("send succeeded without durable acceptance");
+    assert_eq!(accepted.payload["attachments"][0]["image"], true);
+    assert_eq!(
+        accepted.payload["attachments"][0]["sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert!(events
+        .iter()
+        .all(|e| !e.payload.to_string().contains(&data)));
+    f.machine.sessions.lock().unwrap().remove("c");
+    let queue = queue::Queue {
+        harness: reopened_harness(&f._dir.path().join("data")),
+        dir: f._dir.path().join("data"),
+    };
+    let (turn, id) = queue.recover("c").unwrap().remove(0);
+    assert!(turn.attachments.is_empty());
+    assert_eq!(turn.images.len(), 1);
+    // Recoverable: its staged bytes stay.
+    let staged = f
+        ._dir
+        .path()
+        .join("data/runtime-context/c/queued-turns")
+        .join(&id);
+    assert!(staged.join("image-0").is_file());
+    // The daemon then crashed during that turn: the next recovery finds it consumed
+    // (`turn.started` committed) and deletes what it staged.
+    queue
+        .harness
+        .journal()
+        .append("c", Some(1), "turn.started", json!({"admissionId": id}))
+        .unwrap();
+    assert!(queue.recover("c").unwrap().is_empty());
+    assert!(!staged.exists());
+    assert_eq!(
+        (
+            turn.images[0].sha256.as_str(),
+            turn.images[0].label.as_str()
+        ),
+        (sha256.as_str(), "capture.png")
+    );
+}
+
+/// An admission recovery cannot restore (its staged file altered) is declared failed in
+/// the journal first, and only then are its staged bytes deleted: when that journal write
+/// fails, the bytes stay for the next recovery, which deletes them once it succeeds.
+#[test]
+fn recovery_deletes_the_staged_bytes_of_an_admission_it_declares_failed() {
+    let f = Fixture::new();
+    let mut turn = Turn::mail();
+    turn.consigne = "Regarde".into();
+    turn.images = crate::attachments::decode_images(vec![crate::attachments::ImageInput {
+        name: Some("capture.png".into()),
+        content: crate::attachments::tests::png_url(64, 48),
+    }])
+    .unwrap();
+    f.machine
+        .sessions
+        .lock()
+        .unwrap()
+        .get("c")
+        .unwrap()
+        .send_keyed(turn, &identity())
+        .unwrap();
+    f.machine.sessions.lock().unwrap().remove("c");
+    let data = f._dir.path().join("data");
+    let queue = queue::Queue {
+        harness: reopened_harness(&data),
+        dir: data.clone(),
+    };
+    let id = queue
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "turn.queued_by_user")
+        .unwrap()
+        .payload["admissionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let staged = data.join("runtime-context/c/queued-turns").join(&id);
+    std::fs::write(staged.join("image-0"), b"altered").unwrap();
+    // The journal refuses the failure's entry: nothing is deleted.
+    let sqlite = rusqlite::Connection::open(data.join("journal.sqlite3")).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TRIGGER refuse_admission_failed BEFORE INSERT ON events \
+             WHEN NEW.kind = 'turn.admission_failed' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+    assert!(queue.recover("c").is_err());
+    assert!(staged.join("image-0").is_file());
+    assert!(!queue
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "turn.admission_failed"));
+    sqlite
+        .execute_batch("DROP TRIGGER refuse_admission_failed;")
+        .unwrap();
+    assert!(queue.recover("c").unwrap().is_empty());
+    assert!(queue
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "turn.admission_failed" && e.payload["admissionId"] == id.as_str()));
+    assert!(!staged.exists());
+}
+
 #[test]
 fn a_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_once() {
     let f = Fixture::new();
@@ -676,6 +885,40 @@ fn a_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_once(
     assert!(
         queue.recover("c").unwrap().is_empty(),
         "resume duplicated after consumption"
+    );
+}
+
+/// An unkeyed resume (termorcli sends none) is not journaled before the recovered
+/// turns: its mode still bounds them, so an older Full request runs read-only.
+#[test]
+fn an_unkeyed_resume_in_plan_mode_bounds_the_turns_recovered_before_it() {
+    let f = Fixture::new();
+    let queue = queue::Queue {
+        harness: Arc::clone(&f.harness),
+        dir: f._dir.path().join("data"),
+    };
+    let mut older = Turn::mail();
+    older.consigne = "Older request with every right".into();
+    older.permission_mode = Some(PermissionMode::Full);
+    let older_id = accept(&queue, "c", &older);
+    let mut unmoded = Turn::mail();
+    unmoded.consigne = "Older request in the task's mode".into();
+    let unmoded_id = accept(&queue, "c", &unmoded);
+    let mut resume = Turn::mail();
+    resume.consigne = "Resume, read only".into();
+    resume.permission_mode = Some(PermissionMode::Plan);
+    let initial = queue.reopen("c", resume).unwrap();
+    let modes: Vec<_> = initial
+        .iter()
+        .map(|(turn, id)| (id.clone(), turn.permission_mode))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            (Some(older_id), Some(PermissionMode::Plan)),
+            (Some(unmoded_id), Some(PermissionMode::Plan)),
+            (None, Some(PermissionMode::Plan)),
+        ]
     );
 }
 
