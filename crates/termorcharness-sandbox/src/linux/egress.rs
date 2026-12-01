@@ -22,9 +22,7 @@ use super::run::{open_fds, quiet, SETUP_FAILED};
 use crate::Services;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
-};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
@@ -150,11 +148,8 @@ fn answer(request: &[u8], ports: &[u16]) -> Result<TcpStream, (u8, String)> {
                 .ok()
                 .filter(|port| ports.contains(port))
                 .ok_or_else(|| refused(format!("port local {text} non transmis")))?;
-            let local = [
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-            ];
-            connect(&local.map(|ip| SocketAddr::new(ip, port)))
+            // The address it was declared for, never another service on `::1`.
+            connect(&[SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)])
         }
         _ => Err(refused("demande inconnue".into())),
     }
@@ -706,6 +701,7 @@ fn write_out(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     #[test]
     fn only_connect_to_port_443_passes_the_proxy() {
@@ -780,6 +776,24 @@ mod tests {
         ] {
             assert!(!local(remote.parse().unwrap()), "{remote}");
         }
+    }
+
+    /// A forwarded port of 127.0.0.1 never lands on another service listening on `::1`.
+    #[test]
+    fn a_forwarded_port_reaches_127_0_0_1_only() {
+        let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+            return crate::testing::skip("pas d'IPv6 sur la boucle locale");
+        };
+        let port = v6.local_addr().unwrap().port();
+        if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return crate::testing::skip("port pris aussi sur 127.0.0.1");
+        }
+        let request = [&[ASK_LOOPBACK][..], port.to_string().as_bytes()].concat();
+        assert!(answer(&request, &[port]).is_err());
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let request = [&[ASK_LOOPBACK][..], port.to_string().as_bytes()].concat();
+        assert!(answer(&request, &[port]).is_ok());
     }
 
     #[test]
