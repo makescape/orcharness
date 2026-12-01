@@ -33,7 +33,7 @@ use std::net::{
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `NO_PROXY` of the program: its own server, reached directly.
 pub(crate) const NO_PROXY: &str = "127.0.0.1,localhost,::1";
@@ -168,7 +168,7 @@ struct Job {
     kind: u8,
     text: String,
     /// When its link's own deadline passes in the forwarder.
-    deadline: Instant,
+    deadline: Monotonic,
     /// Set when the forwarder forgets its link ([`CANCEL`]).
     cancelled: Arc<AtomicBool>,
 }
@@ -176,7 +176,7 @@ struct Job {
 impl Job {
     /// Its link is gone, or will be before an answer can reach it.
     fn over(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+        self.cancelled.load(Ordering::Relaxed) || monotonic_now() >= self.deadline
     }
 }
 
@@ -340,7 +340,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>, count: usize) {
                 id,
                 kind,
                 text: text.to_owned(),
-                deadline: instant(u64::from_le_bytes(*deadline)),
+                deadline: u64::from_le_bytes(*deadline),
                 cancelled,
             };
             if jobs.send(job).is_err() {
@@ -374,17 +374,16 @@ fn message(first: u8, id: u64, text: &[u8]) -> Vec<u8> {
 }
 
 /// A request for link `id`, answered by `deadline` (its link's) at the latest.
-fn request(kind: u8, id: u64, deadline: Instant, text: &[u8]) -> Vec<u8> {
-    message(
-        kind,
-        id,
-        &[&monotonic(deadline).to_le_bytes()[..], text].concat(),
-    )
+fn request(kind: u8, id: u64, deadline: Monotonic, text: &[u8]) -> Vec<u8> {
+    message(kind, id, &[&deadline.to_le_bytes()[..], text].concat())
 }
 
-/// `CLOCK_MONOTONIC` now, in nanoseconds: one clock for the forwarder and the helper,
-/// whatever their namespaces (the launcher makes no time namespace).
-fn monotonic_now() -> u64 {
+/// An instant on `CLOCK_MONOTONIC`, in nanoseconds: one clock for the forwarder and
+/// the helper whatever their namespaces (the launcher makes no time namespace), carried
+/// as is from one to the other, never converted on the way.
+type Monotonic = u64;
+
+fn monotonic_now() -> Monotonic {
     // SAFETY: a zeroed timespec, filled by the call.
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
     // SAFETY: plain syscall writing `now`.
@@ -392,26 +391,14 @@ fn monotonic_now() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
-/// `at` on `CLOCK_MONOTONIC`, in nanoseconds: the same instant in another process.
-fn monotonic(at: Instant) -> u64 {
-    let now = Instant::now();
-    let base = monotonic_now();
-    match at.checked_duration_since(now) {
-        Some(ahead) => base.saturating_add(ahead.as_nanos() as u64),
-        None => base.saturating_sub(now.duration_since(at).as_nanos() as u64),
-    }
+/// `wait` from now on.
+fn after(wait: Duration) -> Monotonic {
+    monotonic_now().saturating_add(wait.as_nanos() as u64)
 }
 
-/// The [`Instant`] of `at`, nanoseconds on `CLOCK_MONOTONIC`.
-fn instant(at: u64) -> Instant {
-    let now = Instant::now();
-    let base = monotonic_now();
-    match at.checked_sub(base) {
-        Some(ahead) => now + Duration::from_nanos(ahead),
-        None => now
-            .checked_sub(Duration::from_nanos(base - at))
-            .unwrap_or(now),
-    }
+/// What is left until `deadline`, zero once passed.
+fn until(deadline: Monotonic) -> Duration {
+    Duration::from_nanos(deadline.saturating_sub(monotonic_now()))
 }
 
 fn parse(message: &[u8]) -> Option<(u8, u64, &[u8])> {
@@ -458,7 +445,7 @@ fn answer(job: &Job, ports: &[u16]) -> Result<TcpStream, (u8, String)> {
 fn connect(addresses: &[SocketAddr], job: &Job) -> Result<TcpStream, (u8, String)> {
     let mut last = String::from("demande abandonnée");
     for address in addresses {
-        let left = job.deadline.saturating_duration_since(Instant::now());
+        let left = until(job.deadline);
         if job.over() || left.is_zero() {
             break;
         }
@@ -796,11 +783,11 @@ struct Link {
     held: bool,
     /// Until it relays (its request read, the helper's answer, the TLS start through
     /// the proxy): cut once passed.
-    deadline: Option<Instant>,
+    deadline: Option<Monotonic>,
 }
 
 impl Link {
-    fn new(client: TcpStream, proxied: bool, deadline: Instant) -> Self {
+    fn new(client: TcpStream, proxied: bool, deadline: Monotonic) -> Self {
         Link {
             client,
             upstream: None,
@@ -828,7 +815,7 @@ impl Link {
 
     /// Half-closes each side whose other side ended and is written out; whether
     /// the link is over, which it is once its deadline passed before it relays.
-    fn settle(&mut self, now: Instant) -> bool {
+    fn settle(&mut self, now: Monotonic) -> bool {
         if self.held && self.upstream.is_some() {
             match tls_start(&self.up) {
                 Some(true) => self.held = false,
@@ -926,8 +913,10 @@ impl Forwarder {
 
     /// How long `poll` may sleep: until the next deadline, or the next try at
     /// `accept` while out of descriptors; `-1` for ever.
-    fn timeout(&self, now: Instant) -> libc::c_int {
-        let retry = self.starved.then(|| now + STARVED_RETRY);
+    fn timeout(&self, now: Monotonic) -> libc::c_int {
+        let retry = self
+            .starved
+            .then(|| now.saturating_add(STARVED_RETRY.as_nanos() as u64));
         let until = self
             .links
             .values()
@@ -935,15 +924,15 @@ impl Forwarder {
             .chain(retry)
             .min();
         until.map_or(-1, |until| {
-            let wait = until.saturating_duration_since(now).as_millis() + 1;
-            wait.min(libc::c_int::MAX as u128) as libc::c_int
+            let wait = until.saturating_sub(now) / 1_000_000 + 1;
+            wait.min(libc::c_int::MAX as u64) as libc::c_int
         })
     }
 
     fn run(mut self) -> ! {
         loop {
             let (mut polled, owners) = self.interests();
-            let timeout = self.timeout(Instant::now());
+            let timeout = self.timeout(monotonic_now());
             // SAFETY: a valid array of pollfd, its length given.
             let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as _, timeout) };
             if ready == 0 {
@@ -961,7 +950,7 @@ impl Forwarder {
                 }
             }
             let mut over = Vec::new();
-            let now = Instant::now();
+            let now = monotonic_now();
             self.links.retain(|id, link| {
                 let done = link.settle(now);
                 if done {
@@ -1076,7 +1065,7 @@ impl Forwarder {
             }
             let id = self.next;
             self.next += 1;
-            let deadline = Instant::now() + self.limits.setup;
+            let deadline = after(self.limits.setup);
             self.links
                 .insert(id, Link::new(client, port.is_none(), deadline));
             if let Some(port) = port {
@@ -1095,9 +1084,7 @@ impl Forwarder {
             link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
             return;
         }
-        let deadline = link
-            .deadline
-            .unwrap_or_else(|| Instant::now() + self.limits.setup);
+        let deadline = link.deadline.unwrap_or_else(|| after(self.limits.setup));
         self.outbox
             .push_back((Some(id), request(kind, id, deadline, text.as_bytes())));
         self.pending.insert(id);
@@ -1290,6 +1277,7 @@ fn write_out(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// [`serve`] with the hosts' helper's workers.
     fn serve_hosts(socket: &OwnedFd, answer: Arc<Answer>) {
@@ -1448,19 +1436,14 @@ mod tests {
             id: 0,
             kind,
             text: text.into(),
-            deadline: Instant::now() + Duration::from_secs(60),
+            deadline: after(Duration::from_secs(60)),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Sends the helper a request with a minute to go.
     fn ask(socket: &OwnedFd, kind: u8, id: u64, text: &str) {
-        let bytes = request(
-            kind,
-            id,
-            Instant::now() + Duration::from_secs(60),
-            text.as_bytes(),
-        );
+        let bytes = request(kind, id, after(Duration::from_secs(60)), text.as_bytes());
         send(socket, &bytes, None, 0).unwrap();
     }
 
@@ -1592,7 +1575,7 @@ mod tests {
         let bytes = request(
             ASK_HOST,
             7,
-            Instant::now() + Duration::from_millis(200),
+            after(Duration::from_millis(200)),
             b"unreachable.example",
         );
         send(&helper, &bytes, None, 0).unwrap();
@@ -1601,7 +1584,7 @@ mod tests {
         assert_eq!(answered(&answer), Some((FAILED, 7)));
         // A connection attempt is cut at the deadline too (TEST-NET, never routed).
         let mut late = job(ASK_HOST, "192.0.2.1");
-        late.deadline = Instant::now() + Duration::from_millis(300);
+        late.deadline = after(Duration::from_millis(300));
         let started = Instant::now();
         assert!(connect(&["192.0.2.1:443".parse().unwrap()], &late).is_err());
         assert!(
@@ -2164,7 +2147,7 @@ mod tests {
         let bytes = request(
             ASK_HOST,
             9,
-            Instant::now() + Duration::from_millis(200),
+            after(Duration::from_millis(200)),
             b"host.example",
         );
         send(&ours, &bytes, None, 0).unwrap();
@@ -2194,9 +2177,9 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let upstream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let mut link = Link::new(client, false, Instant::now() + Duration::from_millis(50));
+        let mut link = Link::new(client, false, after(Duration::from_millis(50)));
         link.upstream = Some(upstream);
-        assert!(link.settle(Instant::now() + Duration::from_secs(1)));
+        assert!(link.settle(after(Duration::from_secs(1))));
     }
 
     /// A connection that completes after its request was cancelled is not sent: the
@@ -2284,5 +2267,33 @@ mod tests {
                 Some((CANCEL, id))
             );
         }
+    }
+
+    /// A link's deadline reaches the helper's worker unchanged: one `CLOCK_MONOTONIC`
+    /// value end to end, no conversion that a pause between two clock reads would shift.
+    #[test]
+    fn a_deadline_crosses_the_pair_unchanged() {
+        let (ours, theirs) = socket_pair().unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            serve_hosts(
+                &theirs,
+                Arc::new(move |job: &Job| {
+                    *record.lock().unwrap() = Some(job.deadline);
+                    Err((FAILED, "vu".into()))
+                }),
+            )
+        });
+        let deadline = after(Duration::from_secs(60));
+        send(
+            &ours,
+            &request(ASK_HOST, 4, deadline, b"host.example"),
+            None,
+            0,
+        )
+        .unwrap();
+        wait_message(&ours, Duration::from_secs(2)).expect("no answer");
+        assert_eq!(*seen.lock().unwrap(), Some(deadline));
     }
 }
