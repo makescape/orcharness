@@ -417,6 +417,21 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
         .iter()
         .all(|p| p["isolation"] == "kernel"));
     let requests = requests.lock().unwrap();
+    // Under the daemon's own configuration: termorcharness's kernel tools only, `run_code`
+    // and `delegate` (the task delegates on a confined host).
+    for request in requests.iter().filter(|r| r["tools"].is_array()) {
+        let mut tools: Vec<&str> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        tools.sort_unstable();
+        assert!(
+            tools.is_empty() || tools == ["kernel_delegate", "kernel_run_code"],
+            "{tools:?}"
+        );
+    }
     let last = requests
         .iter()
         .rev()

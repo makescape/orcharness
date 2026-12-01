@@ -483,7 +483,8 @@ process or trigger a download.
 The native OpenCode driver of 09/11/2026 (`opencode serve` on the user's own profile and providers, its own tools
 behind harness cards, `opencode-native.json`, the `native-opencode/` folder, the `harness_opencode_*` methods and their
 types) is removed. OpenCode runs through its ACP agent ([acp-agents.md](acp-agents.md)) in the app as in the CLI: its
-model acts only through `run_code` in the isolated kernel, and its process runs under the engine sandbox (Linux: a
+model is given termorcharness kernel tools only (`run_code`, and `delegate` when the task delegates), run in the
+isolated kernel, and its process runs under the engine sandbox (Linux: a
 network namespace of its own; macOS: the machine's loopback; refused on Windows, where `harness_engines` lists it
 `enabled: false` with its `unavailable` reason). Its login and providers are its own, in `acp/opencode/` of the data
 folder, signed in from its terminal (`terminalLogin` in its descriptor). A factory reset still removes the

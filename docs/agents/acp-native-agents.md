@@ -4,7 +4,8 @@
 
 Status: **accepted** 01/12/2026, with the isolation exception granted by the user that day; milestone 1 in progress.
 This driver stands on its own: it neither builds on nor changes OpenCode's integration. OpenCode is a kernel engine
-(01/12/2026: its ACP agent under `run_code` and the engine sandbox, [acp-agents.md](acp-agents.md)); its former native
+(01/12/2026: its ACP agent on termorcharness kernel tools only, `run_code` and `delegate` when the task delegates,
+under the engine sandbox, [acp-agents.md](acp-agents.md)); its former native
 driver is removed and was never this one.
 
 ## Goal

@@ -433,8 +433,15 @@ fn opencode_answers_initialize_as_the_validated_version_and_lists_its_models() {
 /// OpenCode, comes with no tool at all.
 #[test]
 fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
-    let Some(opencode) = OpenCode::new(json!({})) else {
+    let Some(mut opencode) = OpenCode::new(json!({})) else {
         return;
+    };
+    // As the daemon connects it on a confined host: the task delegates to the kernel
+    // engines, nothing else of the flags' defaults offered.
+    opencode.config.capabilities = Capabilities {
+        agents: true,
+        agent_engines: &["codex", "claude", "openrouter", "opencode"],
+        ..Capabilities::from_flags(&termorcharness_core::flags::Flags::default())
     };
     let repo = repo(opencode.dir.path(), None);
     let (harness, cards) = opencode.harness();
@@ -459,8 +466,9 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
 
     let tool_sets = opencode.provider.tool_sets();
     assert!(!tool_sets.is_empty());
+    // termorcharness's kernel tools only: `run_code`, and `delegate` since the task delegates.
     for tools in &tool_sets {
-        assert_eq!(tools, &names(&["kernel_run_code"]));
+        assert_eq!(tools, &names(&["kernel_delegate", "kernel_run_code"]));
     }
     let requests = opencode.provider.requests();
     let title = requests
