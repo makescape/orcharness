@@ -296,6 +296,7 @@ impl AcpConfig {
         let mut command = Command::new(program);
         command.args(args);
         self.prepare(&mut command, None)?;
+        self.apply_vault_env(&mut command)?;
         Ok(command)
     }
 
@@ -385,14 +386,18 @@ impl AcpConfig {
             .program
             .first()
             .ok_or_else(|| io::Error::other("programme de l’agent ACP vide"))?;
-        std::fs::create_dir_all(&self.work_dir)?;
-        termorcharness_platform::restrict_dir(&self.work_dir)?;
-        let mut env = vec![(
-            OsString::from("PATH"),
-            termorcharness_platform::shell_path::login_path(),
-        )];
-        env.extend((self.agent.env)(&self.work_dir)?);
-        env.extend(self.env.iter().cloned());
+        let mut command = Command::new(program);
+        self.prepare(&mut command, None)?;
+        let env: Vec<_> = command
+            .get_envs()
+            .filter(|(name, _)| {
+                !crate::PROXY_ENV
+                    .into_iter()
+                    .chain(["TERM", "COLORTERM", "LANG"])
+                    .any(|excluded| crate::same_env_name(name, excluded.as_ref()))
+            })
+            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+            .collect();
         let script = login_script_text(
             self.agent.name,
             &self.work_dir,

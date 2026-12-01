@@ -199,20 +199,11 @@ impl OpenCode {
         termorcharness_sandbox::testing::backend_or_skip()?;
         let dir = tempfile::tempdir().unwrap();
         let program = opencode::program(&dir.path().join("data"));
-        // Even `--version` runs in the temporary folders, never the user's.
-        let home = dir.path().join("version-home");
-        std::fs::create_dir_all(&home).unwrap();
-        let Some(output) = Command::new(&program)
-            .arg("--version")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &home)
-            .env("XDG_DATA_HOME", &home)
-            .env("XDG_STATE_HOME", &home)
-            .env("XDG_CACHE_HOME", &home)
-            .env("TMPDIR", &home)
-            .output()
+        let mut config = AcpConfig::new(&OPENCODE, &dir.path().join("data"));
+        config.program = vec![program.clone(), "acp".into()];
+        let Some(output) = config
+            .side_command(&["--version"])
+            .and_then(|mut command| command.output())
             .ok()
             .filter(|o| o.status.success())
         else {
@@ -231,8 +222,6 @@ impl OpenCode {
             return None;
         }
         let provider = Provider::start();
-        let mut config = AcpConfig::new(&OPENCODE, &dir.path().join("data"));
-        config.program = vec![program, "acp".into()];
         config.accepted_versions = vec![expected_version()];
         config.request_timeout = Duration::from_secs(60);
         // The catalog of models.dev is not fetched: the fake provider is the only one.
@@ -665,6 +654,24 @@ fn assert_no_service(work_dir: &Path) {
 /// service behind, which `auth` and `models` start without `--standalone`.
 #[test]
 fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
+    if !termorcharness_engine_acp::loopback_confinable() {
+        skip("le sandbox du moteur ne peut pas isoler la boucle locale");
+        return;
+    }
+    const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+    if std::env::var(TOKEN).as_deref() != Ok("dummy") {
+        // Put it in the harness process, not in the agent command's explicit environment.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_commands_of_the_settings_are_standalone_and_leave_no_service",
+            ])
+            .env(TOKEN, "dummy")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let Some(opencode) = OpenCode::new(json!({})) else {
         return;
     };

@@ -108,8 +108,10 @@ pub fn check(agent: &AcpAgent, accepted: &[String], answer: &Value) -> Result<()
 }
 
 /// The agent started, its tree held, `initialize` checked. Started one at a time.
-fn start(config: &AcpConfig) -> Result<(AgentProcess, tree::Tree, Value), String> {
-    let mut command = config.command().map_err(|e| e.to_string())?;
+fn start(
+    config: &AcpConfig,
+    mut command: std::process::Command,
+) -> Result<(AgentProcess, tree::Tree, Value), String> {
     tree::prepare(&mut command);
     let (sender, receiver) = rpc::channel();
     let _one_at_a_time = crate::starting();
@@ -131,7 +133,8 @@ pub fn models(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
     let config = native(config.clone());
     let cwd = config.work_dir.join("catalog");
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
-    let (mut process, _tree, _) = start(&config)?;
+    let command = config.command().map_err(|e| e.to_string())?;
+    let (mut process, _tree, _) = start(&config, command)?;
     let answer = process
         .request(
             "session/new",
@@ -170,6 +173,7 @@ struct Session {
 
 pub struct NativeAcpEngine {
     config: AcpConfig,
+    withheld_env: Vec<String>,
     name: String,
     tree: tree::Tree,
     process: Option<AgentProcess>,
@@ -213,10 +217,13 @@ impl NativeAcpEngine {
         turn_timeout: Duration,
     ) -> Result<Self, EngineError> {
         let config = native(config);
-        let (process, tree, init) = start(&config).map_err(EngineError)?;
+        let command = config.command().map_err(err)?;
+        let withheld_env = crate::withheld_env(&command);
+        let (process, tree, init) = start(&config, command).map_err(EngineError)?;
         Ok(Self {
             name: format!("termorcharness-{}", config.agent.id),
             config,
+            withheld_env,
             tree,
             process: Some(process),
             init,
@@ -418,7 +425,7 @@ impl Engine for NativeAcpEngine {
     }
 
     fn withheld_env(&self) -> Vec<String> {
-        termorcharness_core::engine_env::withheld()
+        self.withheld_env.clone()
     }
 
     fn uses_native_tools(&self) -> bool {

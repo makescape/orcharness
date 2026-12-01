@@ -31,10 +31,11 @@ pub mod setup;
 
 pub use termorcharness_sandbox::EngineSandbox;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+use termorcharness_core::engine_env;
 
 /// The ACP version termorcharness speaks (`protocolVersion` of `initialize`).
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -235,6 +236,7 @@ impl AcpConfig {
             }
         };
         self.prepare(&mut command, sandbox_tmp.as_deref())?;
+        self.apply_vault_env(&mut command)?;
         Ok(command)
     }
 
@@ -243,55 +245,8 @@ impl AcpConfig {
     fn prepare(&self, command: &mut Command, sandbox_tmp: Option<&Path>) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.work_dir)?;
         termorcharness_platform::restrict_dir(&self.work_dir)?;
-        // A program installed by npm needs `node` from the login shell's PATH.
-        command
-            .env_clear()
-            .current_dir(&self.work_dir)
-            .env("PATH", termorcharness_platform::shell_path::login_path());
-        for name in [
-            "LANG",
-            "LC_ALL",
-            "LC_ADDRESS",
-            "LC_COLLATE",
-            "LC_CTYPE",
-            "LC_IDENTIFICATION",
-            "LC_MEASUREMENT",
-            "LC_MESSAGES",
-            "LC_MONETARY",
-            "LC_NAME",
-            "LC_NUMERIC",
-            "LC_PAPER",
-            "LC_TELEPHONE",
-            "LC_TIME",
-            "TZ",
-            "TERM",
-            "COLORTERM",
-            // A network that needs a proxy or its own certificate authority.
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-            "SSL_CERT_FILE",
-            "SSL_CERT_DIR",
-            #[cfg(target_os = "macos")]
-            "__CF_USER_TEXT_ENCODING",
-            #[cfg(windows)]
-            "SystemRoot",
-            #[cfg(windows)]
-            "windir",
-            #[cfg(windows)]
-            "ComSpec",
-            #[cfg(windows)]
-            "PATHEXT",
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
+        apply_inherited_env(command);
+        command.current_dir(&self.work_dir);
         if let Some(tmp) = sandbox_tmp {
             command.env("TMPDIR", tmp);
             termorcharness_sandbox::set_home(command, &self.work_dir, tmp);
@@ -302,11 +257,102 @@ impl AcpConfig {
         for (key, value) in &self.env {
             command.env(key, value);
         }
-        self.secret_env
-            .apply(command, &["OPENROUTER_API_KEY"])
-            .map_err(std::io::Error::other)?;
         Ok(())
     }
+
+    fn apply_vault_env(&self, command: &mut Command) -> std::io::Result<()> {
+        self.secret_env
+            .apply(command, &["OPENROUTER_API_KEY"])
+            .map_err(std::io::Error::other)
+    }
+}
+
+// Their values may contain credentials, so the interactive login script never stores them.
+const PROXY_ENV: [&str; 8] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// Starts an ACP command from an empty environment and adds only shared launch variables.
+/// Callers add the agent's profile or private probe folders afterwards.
+pub fn apply_inherited_env(command: &mut Command) {
+    // A program installed by npm needs `node` from the login shell's PATH.
+    command
+        .env_clear()
+        .env("PATH", termorcharness_platform::shell_path::login_path());
+    for name in [
+        "LANG",
+        "LC_ALL",
+        "LC_ADDRESS",
+        "LC_COLLATE",
+        "LC_CTYPE",
+        "LC_IDENTIFICATION",
+        "LC_MEASUREMENT",
+        "LC_MESSAGES",
+        "LC_MONETARY",
+        "LC_NAME",
+        "LC_NUMERIC",
+        "LC_PAPER",
+        "LC_TELEPHONE",
+        "LC_TIME",
+        "TZ",
+        "TERM",
+        "COLORTERM",
+        // A network that needs a proxy or its own certificate authority.
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_OPTIONS",
+        #[cfg(target_os = "macos")]
+        "__CF_USER_TEXT_ENCODING",
+        #[cfg(windows)]
+        "SystemRoot",
+        #[cfg(windows)]
+        "windir",
+        #[cfg(windows)]
+        "ComSpec",
+        #[cfg(windows)]
+        "PATHEXT",
+    ]
+    .into_iter()
+    .chain(PROXY_ENV)
+    {
+        if let Some(value) =
+            std::env::var_os(name).filter(|value| engine_env::passes(name.as_ref(), value))
+        {
+            command.env(name, value);
+        }
+    }
+}
+
+fn same_env_name(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Report the launcher variables tracked by the journal using the environment sent at spawn.
+fn withheld_env(command: &Command) -> Vec<String> {
+    let mut names: Vec<_> = std::env::vars_os()
+        .filter(|(name, value)| {
+            (same_env_name(name, OsStr::new("NODE_OPTIONS")) || !engine_env::passes(name, value))
+                && !command
+                    .get_envs()
+                    .any(|(key, set)| same_env_name(key, name) && set == Some(value.as_os_str()))
+        })
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
     Some(AcpEngine {
         name: format!("termorcharness-{}", config.agent.id),
         config,
+        withheld_env: Vec::new(),
         process: Some(process),
         bridge,
         init,

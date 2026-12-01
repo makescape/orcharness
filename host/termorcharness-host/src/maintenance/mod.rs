@@ -196,9 +196,9 @@ impl HarnessHost {
         let latest_version = LATEST.of(&sources, wait);
         let installed = match installed {
             Some(version) => Some(version.to_owned()),
-            None if owner != Owner::Missing && !wait.is_zero() => {
-                program.as_deref().and_then(run::installed_version)
-            }
+            None if owner != Owner::Missing && !wait.is_zero() => program
+                .as_deref()
+                .and_then(|path| run::installed_version(engine.id(), path)),
             None => None,
         };
         let os = Os::current();
@@ -325,7 +325,7 @@ impl HarnessHost {
         let product = products::of(engine.id());
         let sources = latest::sources(&owner, &product, latest::machine_claude_channel);
         let latest = LATEST.of(&sources, latest::LATEST_TIMEOUT);
-        let installed = run::installed_version(program);
+        let installed = run::installed_version(engine.id(), program);
         let (target, blocked) = target_of(
             engine,
             &owner,
@@ -352,6 +352,13 @@ impl HarnessHost {
             engine: engine.id(),
             program: program.to_path_buf(),
             action,
+            native_acp: matches!(
+                owner,
+                Owner::Native {
+                    native: products::NativeInstaller::OpenCode,
+                    ..
+                }
+            ),
             sources,
             updates: std::sync::Arc::clone(&ready.updates),
             running,
@@ -417,6 +424,7 @@ struct Job {
     engine: &'static str,
     program: PathBuf,
     action: UpdateAction,
+    native_acp: bool,
     sources: Vec<latest::Source>,
     updates: std::sync::Arc<Updates>,
     running: run::Running,
@@ -424,10 +432,10 @@ struct Job {
 
 impl Job {
     fn run(self, timeout: Duration) -> UpdateOutcome {
-        let before = run::installed_version(&self.program);
-        let (ok, output, error) = run::run_update(&self.action, timeout);
+        let before = run::installed_version(self.engine, &self.program);
+        let (ok, output, error) = run::run_update(&self.action, timeout, self.native_acp);
         LATEST.forget(&self.sources);
-        let after = run::installed_version(&self.program);
+        let after = run::installed_version(self.engine, &self.program);
         let outcome = UpdateOutcome {
             ok,
             before,

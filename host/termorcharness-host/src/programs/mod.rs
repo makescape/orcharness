@@ -173,7 +173,7 @@ pub fn choose(
 ) -> Choice {
     let scratch = scratch(data_dir);
     choose_reading(engine, name, spec, data_dir, |path| {
-        version::read(path, &scratch)
+        version::read_engine(engine, path, &scratch, false)
     })
 }
 

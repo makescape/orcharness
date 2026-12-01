@@ -160,12 +160,18 @@ nested: the flag still applies only to termorcharness mode.
     `NODE_REDIRECT_WARNINGS` (module search, loaded data and caches, a parent Node channel); `BUN_OPTIONS` (arguments added
     to every Bun executable, including `--preload`) and `BUN_BE_BUN` (turns an executable compiled by Bun, Claude Code or
     OpenCode, into the Bun CLI); `LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`.
-  - Kept: `BUN_INSTALL`, `PNPM_HOME`, `npm_config_*` (read by installers, not launchers: pnpm's shim uses its own folder,
-    Bun's link points to the script or native binary; `BUN_INSTALL` only changes the Codex launcher indication
-    `CODEX_MANAGED_BY_BUN`), `NODE_EXTRA_CA_CERTS` (Node only warns if it cannot read it).
-  - Journal: `turn.started.engineEnvWithheld` gives excluded names, never a value (`Engine::withheld_env`, empty for an
-    engine without a process); absent when nothing is excluded. A sub-agent (`delegate`) is filtered the same way;
-    `agent.started` does not repeat the names, those of the turn that launched it apply to it.
+  - The Codex and Claude Code engine launchers retain `BUN_INSTALL`, `PNPM_HOME` and `npm_config_*`. These are
+    installer settings; `BUN_INSTALL` only changes Codex's `CODEX_MANAGED_BY_BUN` indication.
+  - ACP sessions, side commands, login scripts and host maintenance probes start from an empty environment. The
+    shared allowlist in `termorcharness-engine-acp` includes the login shell's PATH, locale and terminal settings,
+    platform startup variables, proxies, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS` and safe `NODE_OPTIONS`
+    as checked by `engine_env::passes`. Commands add the agent's profile or private probe folders explicitly.
+    Login scripts take their terminal type and language from the terminal and omit proxy credentials and vault values
+    from the generated file.
+  - Journal: `turn.started.engineEnvWithheld` reports names of withheld launcher variables, never values
+    (`Engine::withheld_env`). ACP records which tracked host values the prepared session command withheld, including
+    `NODE_OPTIONS` when the command excludes it. The field is absent when no tracked variable is excluded.
+    A sub-agent (`delegate`) uses the same filter. `agent.started` carries no separate list.
   Tests: offline unit tests (`engine_env`, `program_support` with pnpm 11 layout); real installations, ignored by default
   because they require the network and all three installers (in a temporary folder, never the user's installations):
   `TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test -p termorcharness-engine-codex --test installers -- --ignored` and
@@ -174,7 +180,7 @@ nested: the flag still applies only to termorcharness mode.
   under the sandbox (`initialize` replied, without a model turn), with and without
   `NODE_OPTIONS=--require <file under /var/folders>`; previously, npm and Bun Codex failed with this `NODE_OPTIONS`, and
   pnpm installations always failed. npm and Bun Claude Code is a native binary: it did not already read `NODE_OPTIONS`.
-  OpenCode (ACP agent) receives the same filtering; its contract was not rerun. Linux (Landlock) and Windows: not measured.
+  Those installer measurements were on macOS only.
 - **Login and quotas**: `claude auth login`, `claude auth status`, `get_usage` and the catalog (`initialize`) read by the
   app use a configuration without an engine profile, as before: the flag does not change them. The CLI (`status`,
   `usecase`, `bench`) launches its engines with the profile, now by default; `--in-place` adds the task folder to reads,
