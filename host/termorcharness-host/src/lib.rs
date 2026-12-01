@@ -175,6 +175,7 @@ impl HarnessHost {
         config.native_user_rules = termorcharness_core::harness::native_user_rules();
         // MCP servers of `mcp.json` in the data directory and of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
+        config.native_mcp = termorcharness_core::harness::native_mcp_files();
         config.user_skills = termorcharness_core::harness::user_skills_path();
         config.native_user_skills = termorcharness_core::harness::native_user_skills();
         // The user's declared agents, for `delegate(agent=…)` (DEV-ESC-70).

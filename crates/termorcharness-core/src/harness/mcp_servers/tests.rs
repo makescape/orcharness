@@ -342,3 +342,99 @@ fn a_probe_lists_tools_or_says_why_without_a_secret() {
     assert!(error.contains("NOPE"), "{error}");
     assert!(harness.probe_mcp_server("absent").is_err());
 }
+
+/// The servers Claude Code and Codex keep themselves reach a task on that engine only,
+/// after termorcharness's own of the same name; their literal tokens are never journaled.
+#[test]
+fn an_agent_s_own_servers_reach_its_engine_only_and_never_win_a_name() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let literal = "literal-claude-token-42";
+    let (claude, codex) = (
+        dir.path().join("home/.claude.json"),
+        dir.path().join("codex/config.toml"),
+    );
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    std::fs::write(
+        &claude,
+        json!({ "projects": {}, "mcpServers": {
+            "docs": { "type": "http", "url": "https://claude.example/mcp",
+                "headers": { "Authorization": format!("Bearer {literal}") } },
+            "web": { "type": "http", "url": "https://claude.example/web" },
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &codex,
+        "model = \"gpt-6.2-sol\"\n[mcp_servers.cdx]\nurl = \"https://codex.example/mcp\"\nbearer_token_env_var = \"TOKEN\"\n",
+    )
+    .unwrap();
+    let mut config = HarnessConfig::new(&data);
+    config.declared_mcp = true;
+    config.mcp_variables = McpVariables(Some(BTreeMap::from([(
+        "TOKEN".to_owned(),
+        SECRET.to_owned(),
+    )])));
+    config.native_mcp = vec![
+        NativeMcp {
+            engine: RulesFor::Claude,
+            file: claude,
+        },
+        NativeMcp {
+            engine: RulesFor::Codex,
+            file: codex,
+        },
+    ];
+    let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+    harness
+        .add_mcp_server("web", &json!({ "url": "https://user.example/mcp" }))
+        .unwrap();
+
+    let mut task = harness.create_task(&repo, "mcp-native", "HEAD").unwrap();
+    task.set_engine("claude");
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let mut on_claude = urls(&task);
+    on_claude.sort();
+    assert_eq!(
+        on_claude,
+        [
+            "docs=https://claude.example/mcp",
+            "web=https://user.example/mcp"
+        ]
+    );
+    task.set_engine("codex");
+    harness.refresh_mcp(&mut task).unwrap();
+    let mut on_codex = urls(&task);
+    on_codex.sort();
+    assert_eq!(
+        on_codex,
+        [
+            "cdx=https://codex.example/mcp",
+            "web=https://user.example/mcp"
+        ]
+    );
+    assert_eq!(
+        task.mcp.as_ref().unwrap().servers()[1].headers[0].1,
+        format!("Bearer {SECRET}")
+    );
+    task.set_engine("opencode");
+    harness.refresh_mcp(&mut task).unwrap();
+    assert_eq!(urls(&task), ["web=https://user.example/mcp"]);
+
+    let events = harness.journal().task_events("mcp-native").unwrap();
+    let sources: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.kind == "mcp.servers")
+        .flat_map(|e| e.payload["servers"].as_array().unwrap())
+        .map(|s| &s["source"])
+        .collect();
+    assert!(sources.contains(&&json!("claude")) && sources.contains(&&json!("codex")));
+    let text = journal_text(&harness, "mcp-native");
+    assert!(!text.contains(literal) && !text.contains(SECRET), "{text}");
+    harness.close_task(task).unwrap();
+}

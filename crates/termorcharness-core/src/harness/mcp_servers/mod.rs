@@ -2,7 +2,10 @@
 //! directory, by a project in its `.mcp.json` (or `mcpServers` of
 //! `.claude/settings.json`), the latter only once the user trusted it as it is
 //! ([`Harness::trusted_declarations`], each file read again and its digest checked).
-//! A project's server replaces the user's of the same name.
+//! A project's server replaces the user's of the same name. The session's agent's own
+//! servers come too (Claude Code's `mcpServers` of `.claude.json`, Codex's
+//! `[mcp_servers]` of `config.toml`, [`user::native_servers`]), for that engine only,
+//! after termorcharness's own of the same name.
 //!
 //! - [`format`]: one server of the common `mcpServers` format, and its `${VAR}`
 //! - [`user`]: the user's file, changed one server at a time from the window
@@ -12,19 +15,21 @@
 //! servers, and the model calls them from the kernel by `termorcharness.mcp`, each call
 //! checked by the policy (a card by default) and journaled. Values of variables
 //! are secrets: neither the journal nor the window ever gets one.
+mod codex;
 mod format;
 mod user;
 mod view;
 
 use super::fs::read_beneath;
 use super::trust::{mcp_server_digest, DeclarationKind};
-use super::{Harness, HarnessError, Task};
+use super::{Harness, HarnessError, RulesFor, Task};
 use format::Entry;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 use termorcharness_mcp::{Hub, ServerSpec};
+pub use user::{native_mcp_files, NativeMcp};
 use view::{tool, variables_of, view};
 pub use view::{
     McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
@@ -62,6 +67,14 @@ fn project_server(root: &Path, source: &str, name: &str) -> Result<Value, String
         .and_then(|servers| servers.get(name))
         .cloned()
         .ok_or_else(|| format!("{source} ne déclare plus {name}"))
+}
+
+/// The `source` of an agent's own servers in `mcp.servers`.
+fn native_source(engine: RulesFor) -> &'static str {
+    match engine {
+        RulesFor::Claude => "claude",
+        _ => "codex",
+    }
 }
 
 pub(super) fn parse_system(
@@ -293,6 +306,27 @@ impl Harness {
             }
             Err(reason) => skip("", "user", reason),
         }
+        // The servers the session's agent has itself, termorcharness's own winning on a name.
+        for native in &self.config.native_mcp {
+            if native.engine != task.engine {
+                continue;
+            }
+            let source = native_source(native.engine);
+            match user::native_servers(native) {
+                Ok(servers) => {
+                    for (name, server) in servers {
+                        if entries.iter().any(|(_, entry)| entry.name == name) {
+                            continue;
+                        }
+                        match server.and_then(|server| Entry::parse(&name, &server)) {
+                            Ok(entry) => entries.push((source.into(), entry)),
+                            Err(reason) => skip(&name, source, reason),
+                        }
+                    }
+                }
+                Err(reason) => skip("", source, reason),
+            }
+        }
         for declared in self.trusted_declarations(task)? {
             if declared.kind != DeclarationKind::Mcp {
                 continue;
@@ -347,7 +381,19 @@ impl Harness {
         let mut servers: Vec<Found> = Vec::new();
         for (source, entry) in entries {
             match entry.resolve(&values) {
-                Ok(spec) => servers.push(Found { source, spec }),
+                Ok(mut spec) => {
+                    // An agent's file writes its tokens as they are: each header and
+                    // variable value is a secret, masked wherever the server is named.
+                    if source == native_source(RulesFor::Claude)
+                        || source == native_source(RulesFor::Codex)
+                    {
+                        let literal = spec.headers.iter().chain(&spec.env).map(|(_, v)| v);
+                        let literal: Vec<String> =
+                            literal.filter(|v| !v.is_empty()).cloned().collect();
+                        spec.secrets.extend(literal);
+                    }
+                    servers.push(Found { source, spec })
+                }
                 Err(reason) => skip(&entry.name, &source, reason),
             }
         }
