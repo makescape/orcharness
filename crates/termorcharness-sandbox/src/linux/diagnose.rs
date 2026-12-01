@@ -434,8 +434,9 @@ pub(crate) fn userns_refusal(
             Breadth::Program,
             format!(
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : un profil AppArmor qui accorde \
-                 `userns,` au lanceur {launcher} (un fichier dans /etc/apparmor.d, chargé par \
-                 `sudo apparmor_parser -r`)"
+                 `userns,` au lanceur {launcher}, écrit dans /etc/apparmor.d et chargé par le \
+                 script scripts/linux-apparmor-profile.sh de termorcharness (sudo) : \
+                 `scripts/linux-apparmor-profile.sh --name termorcharness --path '{launcher}'`"
             ),
         ));
         // Turns the restriction off for every program of the machine: last of all.
@@ -823,7 +824,12 @@ mod tests {
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours, ce sysctl à 0",
             ],
         );
-        assert!(text.contains(LAUNCHER), "{text}");
+        assert!(
+            text.contains(&format!(
+                "`scripts/linux-apparmor-profile.sh --name termorcharness --path '{LAUNCHER}'`"
+            )),
+            "{text}"
+        );
         // Ubuntu 24.04 outside a container, failing at uid_map: AppArmor only.
         let mut noble = both.clone();
         noble.container = None;

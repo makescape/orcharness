@@ -49,7 +49,7 @@ In every case the whole Linux backend is refused: no kernel, engine or MCP serve
 
 | Reading (and the failed step it must match) | Remedy it makes relevant | Breadth |
 |---|---|---|
-| `kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and later), any namespace step | An AppArmor profile granting `userns,` to the launcher (path in the message), loaded with `apparmor_parser -r` | program |
+| `kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and later), any namespace step | An AppArmor profile granting `userns,` to the launcher only, written and loaded by [`scripts/linux-apparmor-profile.sh`](../../scripts/linux-apparmor-profile.sh) (the message gives the exact command for the running executable) | program |
 | `Seccomp: 2`, Landlock query failed | Allow `landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`: in a container, a profile derived from its own; outside, the systemd unit's `SystemCallFilter=` | program |
 | `Seccomp: 2`, `unshare` or private-mount step | Allow `unshare` (`CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_NEWPID`) and `mount` (the launcher uses no `clone` with namespace flags, no `pivot_root`): container profile, or the unit's `RestrictNamespaces=` and `SystemCallFilter=` | program |
 | `lsm` list read without `landlock`, Landlock query failed | Enable it (`lsm=` on the kernel command line; under WSL2 `kernelCommandLine` in `.wslconfig`) if built in (`CONFIG_SECURITY_LANDLOCK`, `/boot/config-<version>`), otherwise a kernel that has it | machine setting |
@@ -62,15 +62,19 @@ In every case the whole Linux backend is refused: no kernel, engine or MCP serve
 | `kernel.apparmor_restrict_unprivileged_userns = 1`, any namespace step, after the profile above | Last resort: that sysctl at 0, which lifts the restriction for the whole machine | protection off, whole machine |
 | `/proc` of the namespace refused (separate message, `ns::PROC_HELP`) | `--security-opt systempaths=unconfined` | protection off |
 
-A profile for the AppArmor remedy (path to adapt), in `/etc/apparmor.d/termorcharness`:
+The AppArmor remedy is [`scripts/linux-apparmor-profile.sh`](../../scripts/linux-apparmor-profile.sh): it writes
+`/etc/apparmor.d/<name>` with one `profile <name>-<n> "<glob>" flags=(unconfined) { userns, }` per `--path`, loads it
+with `apparmor_parser -r` (through `sudo` when not root), and does nothing when the restriction or AppArmor is absent
+(unless `--force`). Run again, it rewrites the same file. It refuses a relative path, quotes, newlines and braces in a
+path; `--print` only prints the profile. For the binaries a checkout builds (its worktrees under `.claude/worktrees`
+included), once per machine:
 
 ```
-abi <abi/4.0>,
-include <tunables/global>
-profile termorcharness /opt/termorcharness/termorcharness flags=(unconfined) {
-  userns,
-}
+scripts/linux-apparmor-profile.sh --dev "$PWD"
 ```
+
+termorcli's installer runs it for an installed harness (`--name termorcli-harness --path '<home>/harness/*/bin/*'`).
+The sysctl at 0 stays the last resort: it lifts the restriction for every program of the machine.
 
 Cannot start today, from the kernel each ships by default (not run on those systems): Debian 12 (6.1), RHEL 9 and its
 rebuilds (5.14), Ubuntu 22.04 GA (5.15), WSL2 on its 6.6 kernel, WSL1, and Ubuntu 24.04 without the AppArmor profile or
