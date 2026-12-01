@@ -350,37 +350,31 @@ pub fn local_ports(work_dir: &Path) -> Vec<u16> {
     ports
 }
 
-/// The port of `url` when its host is the loopback (`127.0.0.1`, `localhost`, `[::1]`),
-/// the scheme's own when it names none.
+/// The port of `url` when its host is `127.0.0.1` or `localhost`, the scheme's own when it
+/// names none. The launcher forwards a port to the namespace's `127.0.0.1` alone: a
+/// provider on `[::1]` or another loopback address (`127.0.0.2`) is not forwarded, since
+/// that port of `127.0.0.1` may be another service; it stays unreachable under the Linux
+/// engine sandbox. Port 0, or one that does not read as a port, is no port.
 fn loopback_port(url: &str) -> Option<u16> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     let authority = authority.rsplit('@').next()?;
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(bracketed) => {
-            let (host, after) = bracketed.split_once(']')?;
-            (host, after.strip_prefix(':'))
-        }
-        None => match authority.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        },
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
     };
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !loopback {
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
         return None;
     }
-    match port {
-        Some(port) => port.parse().ok(),
+    let port = match port {
+        Some(port) => port.parse().ok()?,
         None => match scheme.to_ascii_lowercase().as_str() {
-            "http" => Some(80),
-            "https" => Some(443),
-            _ => None,
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
         },
-    }
+    };
+    (port != 0).then_some(port)
 }
 
 /// Its folders under `work_dir`, the agent's folder of the data directory: `HOME`,
@@ -684,15 +678,21 @@ mod tests {
         let document = json!({ "providers": {
             "ollama": provider("http://localhost:11434/v1"),
             "lmstudio": provider("http://127.0.0.1:1234/v1"),
-            "v6": provider("http://[::1]:8080"),
             "plain": provider("http://127.0.0.1/v1"),
             "again": provider("http://127.0.0.1:1234/other"),
             "remote": provider("https://api.example.com:8443/v1"),
             "lan": provider("http://192.168.1.2:11434"),
             "none": { "settings": {} },
+            // Forwarded to the namespace's 127.0.0.1 alone: another loopback form is not.
+            "v6": provider("http://[::1]:8080"),
+            "other-loopback": provider("http://127.0.0.2:8081"),
+            // Never a port the launcher would refuse, which would block the start.
+            "zero": provider("http://127.0.0.1:0/v1"),
+            "garbled": provider("http://localhost:11434x/v1"),
+            "too-big": provider("http://localhost:70000"),
         } });
         std::fs::write(folder.join("opencode.json"), document.to_string()).unwrap();
-        assert_eq!(local_ports(dir.path()), [80, 1234, 8080, 11434]);
+        assert_eq!(local_ports(dir.path()), [80, 1234, 11434]);
         std::fs::write(folder.join("opencode.json"), "{ // jsonc").unwrap();
         assert!(local_ports(dir.path()).is_empty());
     }
