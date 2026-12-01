@@ -52,7 +52,8 @@ FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, 
                    output limit before any answer; the retry hangs until interrupted
 FAKE_TURN=steer    the model starts (thinking), waits (10 s at most) for a second `user` frame read
                    while the turn runs, as Claude Code queues it into the running turn, then answers
-                   both, and its result lists both prompts (`user_message_uuids`)
+                   both, and its result lists both prompts (`user_message_uuids`).
+                   FAKE_STEER=die: the process dies (code 3) on reading that second frame
 FAKE_MODE_FAIL=1   the first `set_permission_mode` is answered with an error
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
@@ -567,6 +568,8 @@ def stream():
         elif kind == "user" and os.environ.get("FAKE_TURN") == "steer" and running.is_set():
             steers.append((prompt_text(message["message"]["content"]), message.get("uuid")))
             log({"steered": steers[-1][0]})
+            if os.environ.get("FAKE_STEER") == "die":
+                os._exit(3)
             steered.set()
         elif kind == "user":
             threading.Thread(target=start_turn, args=(message["message"]["content"], message.get("uuid")),

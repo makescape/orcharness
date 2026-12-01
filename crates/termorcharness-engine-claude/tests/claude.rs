@@ -2616,3 +2616,68 @@ fn images_of_a_prompt_that_failed_before_its_frame_are_not_sent_by_the_next_one(
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0]["message"]["content"], "Sans image");
 }
+
+/// A message steered into a Claude turn counts as delivered only once Claude Code
+/// acknowledges it: when its process dies first, nothing is journaled as steered and the
+/// message, text and images, runs as the next turn.
+#[test]
+fn an_unacknowledged_steered_message_runs_next_when_claude_code_dies() {
+    use termorcharness_core::engine::UserMessage;
+    use termorcharness_core::image::{encode_base64, ToolImage};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "steer"),
+        ("FAKE_STEER", "die"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-steer-die", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let image = ToolImage::from_data_url(
+        &format!("data:image/png;base64,{}", encode_base64(&png_of(64, 48))),
+        "capture.png",
+    )
+    .unwrap();
+    let sent = UserMessage {
+        text: "Et vérifie aussi le README".into(),
+        images: vec![image],
+    };
+    let sender = {
+        let (control, sent) = (control.clone(), sent.clone());
+        std::thread::spawn(move || {
+            let mut message = sent;
+            for _ in 0..200 {
+                match control.steer(message) {
+                    Ok(()) => return true,
+                    Err(back) => message = back,
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        })
+    };
+    assert!(harness
+        .run_turn(&mut task, "Relis le code", &mut engine)
+        .is_err());
+    assert!(sender.join().unwrap());
+    drop(admitted);
+    assert_eq!(control.take_unsteered(), [sent]);
+    assert!(!harness
+        .journal()
+        .events("claude-steer-die", 0, 1000)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "engine.steered"));
+}
