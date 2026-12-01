@@ -140,19 +140,28 @@ impl Turn {
             .ok_or("références des pièces jointes illisibles")?;
         let mut attachments = Vec::new();
         let mut images = Vec::new();
-        let mut total = 0;
-        if refs.len() > MAX_FILES + MAX_IMAGES_PER_TURN {
+        // The limits of admission, each part on its own (`decode`, `decode_images`).
+        let image_refs = refs.iter().filter(|r| r["image"] == true).count();
+        if refs.len() - image_refs > MAX_FILES || image_refs > MAX_IMAGES_PER_TURN {
             return Err("trop de pièces jointes en attente".into());
         }
+        let mut total = 0;
         for reference in refs {
             let path = reference["path"]
                 .as_str()
                 .ok_or("pièce jointe sans référence")?;
             let name = reference["name"].as_str().ok_or("pièce jointe sans nom")?;
-            let (bytes, cut) =
-                termorcharness_core::harness::read_beneath(root, path, MAX_BYTES as u64)
-                    .map_err(|e| format!("pièce jointe en attente {path} : {e}"))?;
-            total += bytes.len();
+            let image = reference["image"] == true;
+            let limit = if image {
+                termorcharness_core::image::MAX_IMAGE_BYTES
+            } else {
+                MAX_BYTES
+            };
+            let (bytes, cut) = termorcharness_core::harness::read_beneath(root, path, limit as u64)
+                .map_err(|e| format!("pièce jointe en attente {path} : {e}"))?;
+            if !image {
+                total += bytes.len();
+            }
             if cut || total > MAX_BYTES {
                 return Err("pièces jointes en attente trop grandes".into());
             }
@@ -170,7 +179,7 @@ impl Turn {
                 }
                 _ => return Err(format!("vérification de pièce jointe incomplète : {path}")),
             }
-            if reference["image"] == true {
+            if image {
                 images.push(
                     ToolImage::check(bytes, name)
                         .map_err(|e| format!("image en attente illisible : {e}"))?,
@@ -559,6 +568,37 @@ pub(crate) mod tests {
             "data:image/png;base64,{}",
             termorcharness_core::image::encode_base64(&data)
         )
+    }
+
+    /// A keyed admission is recovered under the limits it was admitted with: its files
+    /// within theirs, its images within theirs, never summed under the files' limit.
+    #[test]
+    fn a_recovered_admission_counts_files_and_images_as_admission_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = Turn::mail();
+        staged.attachments = vec![Attachment {
+            name: "big.bin".into(),
+            bytes: vec![7; MAX_BYTES - 1024 * 1024],
+        }];
+        // A PNG of 1.5 MiB: structure only, its IDAT padded.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], body: &[u8]| {
+            png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            png.extend_from_slice(kind);
+            png.extend_from_slice(body);
+            png.extend_from_slice(&[0; 4]);
+        };
+        let mut header = 64u32.to_be_bytes().to_vec();
+        header.extend_from_slice(&48u32.to_be_bytes());
+        header.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(b"IHDR", &header);
+        chunk(b"IDAT", &vec![0; 1536 * 1024]);
+        chunk(b"IEND", &[]);
+        staged.images = vec![ToolImage::check(png, "capture.png").unwrap()];
+        let refs = staged.persist_attachments(dir.path(), "admission").unwrap();
+        let (files, images) = Turn::recover_attachments(dir.path(), &refs).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(images.len(), 1);
     }
 
     #[test]
