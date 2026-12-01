@@ -221,7 +221,8 @@ fn recap_after(head: &str, events: &[Event]) -> String {
 
 /// What removed features left behind and will never come: said, so the model does not
 /// wait for it or rely on it. Counted in the recap's budget, never the messages' text.
-fn left_behind(events: &[Event]) -> String {
+/// Also read by a session with `runtime.context`, whose engine gets no recap.
+pub fn left_behind(events: &[Event]) -> String {
     let mut notes = String::new();
     let mail = crate::harness::mail::undelivered_mail(events);
     if !mail.is_empty() {

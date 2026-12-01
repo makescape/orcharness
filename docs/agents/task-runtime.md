@@ -171,7 +171,9 @@ The masked journal remains the source of truth. `runtime-context/<task>/<hash-id
 session index, written atomically; no sensitive identity is copied into it. An invalid state refuses the turn. An
 interrupted turn, restore, engine/rules change or divergent state forces reconstruction. Calls without a known result
 are explicitly ambiguous and are never replayed automatically. Stable engine notes, especially those of workers, survive
-a context change.
+a context change. A reopened task names what removed features left behind (coordination mail never delivered, by kind,
+id and sender only; Python data saved with `rlm.state_save`): in its recap, or with `runtime.context` in the engine notes
+that replace it.
 
 A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier). A session reopened
 on the same engine sets its new engine to the last one before its first turn, so workers that inherit it get it too; a

@@ -87,13 +87,24 @@ impl Launch {
                 eprintln!("[termorcharness] programme du moteur non journalisé : {error}");
             }
         }
-        let recap = if self
-            .flags
-            .on(termorcharness_core::flags::Flag::RuntimeContext)
-        {
-            recap.map(|_| "Conversation history is restored separately. The Python kernel may be new: inspect its state before relying on earlier variables. Never replay past actions to recreate variables.".to_owned())
-        } else {
-            recap
+        // `runtime.context` restores the history itself, which never holds what removed
+        // features left behind: the engine reads that here, as it would in the recap.
+        let recap = match recap {
+            Some(_)
+                if self
+                    .flags
+                    .on(termorcharness_core::flags::Flag::RuntimeContext) =>
+            {
+                let events = harness
+                    .journal()
+                    .task_events(&task.id)
+                    .map_err(|e| e.to_string())?;
+                Some(format!(
+                    "Conversation history is restored separately. The Python kernel may be new: inspect its state before relying on earlier variables. Never replay past actions to recreate variables.{}",
+                    termorcharness_core::harness::left_behind(&events)
+                ))
+            }
+            recap => recap,
         };
         let notes = match (&self.worker_notes, recap) {
             (Some(notes), Some(recap)) => Some(format!("{notes}\n\n{recap}")),
