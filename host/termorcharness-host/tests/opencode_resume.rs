@@ -300,7 +300,7 @@ fn a_closed_task_resumes_in_its_scripted_agent_session_through_the_daemon() {
     let prompts = received("session/prompt");
     let second = prompts[1]["prompt"].to_string();
     assert!(second.contains("MARQUEUR-SUITE"), "{second}");
-    assert!(second.contains("This task was reopened"), "{second}");
+    assert!(second.contains("This conversation was resumed"), "{second}");
     assert!(!second.contains("Turn 1 request"), "{second}");
     // The journaled 0.50 is where the loaded session counts from: 1.00 charges 0.50.
     let added: Vec<Value> = daemon

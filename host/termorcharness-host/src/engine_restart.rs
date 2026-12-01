@@ -2,12 +2,12 @@
 //!
 //! An engine's process may quit between two turns or during one: a crash, a kill, an
 //! update of its program, the machine asleep, out of memory. The turn it was in fails
-//! with the cause; the next one starts a new engine, its program chosen again, from a
-//! recap of the journal. No engine takes its conversation back natively then: termorcharness
-//! starts Codex threads `ephemeral`, Claude Code with `--no-session-persistence`, and
-//! an ACP agent in a new session. The kernel stays: only the engine is new. A reopened task
-//! is different: an engine that keeps its sessions ([`Engine::loads_sessions`], an ACP
-//! agent declaring `loadSession`) loads its own back (`termorcharness_core::harness::native_session`).
+//! with the cause; the next one starts a new engine, its program chosen again. An engine
+//! that keeps its sessions ([`Engine::loads_sessions`]: an ACP agent declaring
+//! `loadSession`, Claude Code) loads its own back, as a reopened task does
+//! (`termorcharness_core::harness::native_session`); otherwise, or when it refuses, the new
+//! engine starts from a recap of the journal. Codex threads stay `ephemeral`: a resumed
+//! thread cannot have its tool list checked. The kernel stays: only the engine is new.
 //! At most [`MAX_RESTARTS`] in [`RESTART_WINDOW`]; a stop for a cap does not count. The
 //! same code runs in the app, `termorcharnessd` and `termorcharness-server`, and for workers.
 use crate::engines::{self, EngineChoice};
@@ -28,35 +28,50 @@ use termorcharness_core::{Harness, Task};
 /// one begun between the two checks.
 const UPDATE_WAIT: Duration = crate::maintenance::UPDATE_TIMEOUT;
 
-/// A reopened task on an engine that keeps its sessions goes on in its own: the one it
-/// last opened (`native_session`), its journaled cost as where the next one counts from.
-/// None, or one refused, leaves the recap the engine was connected with.
-fn resume_natively(harness: &Harness, task: &Task, engine_id: &str, engine: &mut dyn Engine) {
+/// A reopened task, or an engine started again, on an engine that keeps its sessions goes
+/// on in its own: the one it last opened (`native_session`), with the notes its
+/// instructions were built with (what removed features left behind added) and its
+/// journaled cost as where the next one counts from. One attempt; none, or one refused,
+/// leaves the recap the engine was connected with. Says whether it loaded.
+fn resume_natively(
+    harness: &Harness,
+    task: &Task,
+    engine_id: &str,
+    engine: &mut dyn Engine,
+) -> bool {
     let events = match harness.journal().task_events(&task.id) {
         Ok(events) => events,
         Err(error) => {
             eprintln!("[termorcharness] reprise native non lue : {error}");
-            return;
+            return false;
         }
     };
-    let Some((session, cost)) = native_session(&events, engine_id) else {
-        return;
+    let Some(native) = native_session(&events, engine_id) else {
+        return false;
     };
     // Given before the load, whichever component loads: the only one it gets.
-    if let Some(usd) = cost {
+    if let Some(usd) = native.cost {
         engine.set_session_cost(usd);
     }
-    if let Err(error) = engine.restore_session(&session) {
+    let left = termorcharness_core::harness::left_behind(&events);
+    let notes = match (native.notes, left.trim()) {
+        (notes, "") => notes,
+        (Some(notes), left) => Some(format!("{notes}\n\n{left}")),
+        (None, left) => Some(left.to_owned()),
+    };
+    engine.set_loaded_notes(notes);
+    if let Err(error) = engine.restore_session(&native.id) {
         eprintln!("[termorcharness] reprise native refusée : {error}");
-        return;
+        return false;
     }
     if let Err(error) = harness.record_engine_session(&task.id, engine) {
         eprintln!("[termorcharness] session non journalisée : {error}");
     }
-    let fact = serde_json::json!({ "sessionId": session, "sessionUsd": cost });
+    let fact = serde_json::json!({ "sessionId": native.id, "sessionUsd": native.cost });
     if let Err(error) = harness.record_engine_fact(&task.id, engine_id, "resume", fact) {
         eprintln!("[termorcharness] reprise native non journalisée : {error}");
     }
+    true
 }
 
 /// What starting the engine of a session takes, kept to start it again.
@@ -150,6 +165,7 @@ impl Launch {
             task.has_mcp(),
             program,
             ahead,
+            true,
         )?;
         // Where its model acts, checked against the engine itself, then journaled at every
         // start beside its program (`engine.<id>.isolation`): a mismatch refuses the
@@ -328,7 +344,8 @@ impl LiveEngine {
         ahead: bool,
     ) -> Result<Self, String> {
         let reopened = recap.is_some();
-        let mut engine = launch.connect(harness, task, recap, ahead)?;
+        // A session loaded again needs an engine that has started nothing yet.
+        let mut engine = launch.connect(harness, task, recap, ahead && !reopened)?;
         // A reopened session goes on with the model and effort last chosen on this
         // engine, set with its first turn that names none.
         let events = harness
@@ -452,6 +469,7 @@ impl LiveEngine {
         let summary = exit.summary();
         // Stopped by termorcharness (a cap, a refusal): the turn's error already says why.
         let by_termorcharness = exit.code.is_none() && exit.signal.is_none();
+        let loads = self.engine.as_ref().is_some_and(|e| e.loads_sessions());
         self.ended(harness, task, Some(task.turn()), exit);
         if by_termorcharness {
             return if self.launch.engine.is_native() {
@@ -460,9 +478,15 @@ impl LiveEngine {
                 error
             };
         }
+        let resume = if loads {
+            "dans sa conversation, ou avec un résumé des tours précédents s’il ne peut pas la \
+             reprendre"
+        } else {
+            "avec un résumé des tours précédents"
+        };
         format!(
             "{} s’est arrêté pendant le tour ({summary}). Le prochain message le relance, \
-             avec un résumé des tours précédents.",
+             {resume}.",
             self.launch.engine.name()
         )
     }
@@ -503,13 +527,16 @@ impl LiveEngine {
             .launch
             .connect(harness, task, Some(recap.clone()), false)
             .and_then(|mut engine| {
+                let native =
+                    engine.loads_sessions() && resume_natively(harness, task, id, engine.as_mut());
                 self.models
                     .apply_session(harness, task, engine.as_mut())
-                    .map(|()| engine)
+                    .map(|()| (engine, native))
             });
         match started {
-            Ok(engine) => {
-                if let Err(error) = harness.record_engine_restart(&task.id, id, &restart, &recap) {
+            Ok((engine, native)) => {
+                let recap = (!native).then_some(recap.as_str());
+                if let Err(error) = harness.record_engine_restart(&task.id, id, &restart, recap) {
                     eprintln!("[termorcharness] relance du moteur non journalisée : {error}");
                 }
                 self.engine = Some(engine);

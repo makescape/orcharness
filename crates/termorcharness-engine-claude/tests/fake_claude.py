@@ -69,15 +69,27 @@ FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the cli
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_REFUSE_EFFORT=1  `apply_flag_settings` that sets an effort is refused (other controls succeed)
 FAKE_CODE=...      code of the run_code call (default: an addition)
+FAKE_RESUME_FAIL=1 `--resume` ends at once as Claude Code does for a session it does not have,
+                   even when its transcript exists
+
+Sessions, as Claude Code keeps them: without `--no-session-persistence`, the session
+(`--session-id`, else `S1`) is a transcript `$CLAUDE_CONFIG_DIR/projects/<cwd key>/<id>.jsonl`
+holding each prompt and the running cost. `--resume <id>` goes on in it: its prompts are logged
+(`resumed`) and its cost goes on from its total, as Claude Code's `total_cost_usd` does; without
+it, the process ends at once (`No conversation found with session ID`), and `--session-id` of a
+transcript that exists ends it too (`already in use`).
 """
 import json
 import os
+import re
 import sys
 import threading
 import time
 import uuid
 
 LOG = os.environ["FAKE_LOG"]
+SESSION = "S1"
+TRANSCRIPT = None
 lock = threading.Lock()
 waiting = {}
 # A turn runs from the user message to its result; `interrupt` ends it.
@@ -140,7 +152,7 @@ def request(read, write):
 def assistant(content, error=None, api=None, resumed=False):
     if interrupted.is_set():
         raise Interrupted
-    message = {"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
+    message = {"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION,
                "message": {"role": "assistant", "content": content, **(api or {})}}
     if error:
         message["error"] = error
@@ -151,7 +163,7 @@ def assistant(content, error=None, api=None, resumed=False):
 
 def reasoning_cut(api, reasoning="", resumable=None, assistant_output=128000):
     def event(e):
-        send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+        send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": SESSION,
               "uuid": str(uuid.uuid4())})
 
     event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
@@ -173,6 +185,51 @@ def reasoning_cut(api, reasoning="", resumable=None, assistant_output=128000):
 session_cost = [0.0]
 
 
+def transcript_path(session):
+    home = os.environ.get("CLAUDE_CONFIG_DIR")
+    if not home:
+        return None
+    return os.path.join(home, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()), f"{session}.jsonl")
+
+
+def keep(entry):
+    if TRANSCRIPT:
+        os.makedirs(os.path.dirname(TRANSCRIPT), exist_ok=True)
+        with lock, open(TRANSCRIPT, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+def startup_failure(error, reason):
+    """Claude Code refusing to start a session: its error, a failed result, exit 1."""
+    log({"startup_failure": error})
+    sys.stderr.write(error + "\n")
+    send({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 0,
+          "session_id": SESSION, "total_cost_usd": 0, "errors": [error],
+          "startup_failure_reason": reason})
+    sys.exit(1)
+
+
+def open_session(args):
+    """The session of this process, kept as Claude Code keeps it (see the module's doc)."""
+    global SESSION, TRANSCRIPT
+    value = lambda flag: args[args.index(flag) + 1] if flag in args else None
+    resume, requested = value("--resume"), value("--session-id")
+    SESSION = resume or requested or "S1"
+    if "--no-session-persistence" in args:
+        return
+    TRANSCRIPT = transcript_path(SESSION)
+    exists = TRANSCRIPT is not None and os.path.exists(TRANSCRIPT)
+    if resume:
+        if not exists or os.environ.get("FAKE_RESUME_FAIL") == "1":
+            startup_failure(f"No conversation found with session ID: {resume}", "resume_target_not_found")
+        entries = [json.loads(line) for line in open(TRANSCRIPT)]
+        costs = [e["cost"] for e in entries if "cost" in e]
+        session_cost[0] = costs[-1] if costs else 0.0
+        log({"resumed": resume, "history": [e["prompt"] for e in entries if "prompt" in e]})
+    elif exists:
+        startup_failure(f"Error: Session ID {SESSION} is already in use.", "session_id_in_use")
+
+
 def result(is_error=False, text="done", denials=None):
     with turn_lock:
         if not running.is_set():
@@ -180,7 +237,8 @@ def result(is_error=False, text="done", denials=None):
         running.clear()
     # Like Claude Code: total_cost_usd is the running total of the session, 0.01 per turn here.
     session_cost[0] = round(session_cost[0] + 0.01, 6)
-    send({"type": "result", "subtype": "success", "is_error": is_error, "result": text, "session_id": "S1",
+    keep({"cost": session_cost[0]})
+    send({"type": "result", "subtype": "success", "is_error": is_error, "result": text, "session_id": SESSION,
           "user_message_uuid": prompt_id,
           "permission_denials": denials or [],
           "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0],
@@ -203,7 +261,7 @@ def interrupt():
 def interrupted_result():
     output = 128000 if os.environ.get("FAKE_TURN") == "reasoning_retry_tool" else int(
         os.environ.get("FAKE_ABORT_OUTPUT", "0"))
-    send({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": "S1",
+    send({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": SESSION,
           "user_message_uuid": prompt_id, "terminal_reason": "aborted_streaming",
           "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0], "errors": [],
           "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
@@ -222,6 +280,7 @@ def prompt_text(content):
 def start_turn(prompt, user_uuid):
     global prompt_id
     prompt = prompt_text(prompt)
+    keep({"prompt": prompt})
     with turn_lock:
         prompt_id = user_uuid
         interrupted.clear()
@@ -248,7 +307,7 @@ def run_turn(prompt):
 
 
 def send_init(tools):
-    send({"type": "system", "subtype": "init", "session_id": "S1", "tools": tools, "model": "claude-fake",
+    send({"type": "system", "subtype": "init", "session_id": SESSION, "tools": tools, "model": "claude-fake",
           "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": permission_mode,
           "capabilities": ["interrupt_receipt_v1"],
           "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
@@ -259,7 +318,7 @@ def run_mode(prompt, mode, web):
         api = {**request(0, 0), "model": "claude-sonnet-5"}
         assistant([{"type": "tool_use", "name": "WebSearch", "id": "web-1",
                     "input": {"query": prompt}}], api=api)
-        send({"type": "user", "parent_tool_use_id": None, "session_id": "S1",
+        send({"type": "user", "parent_tool_use_id": None, "session_id": SESSION,
               "message": {"role": "user", "content": [
                   {"type": "tool_result", "tool_use_id": "web-1", "content": "A public result."}]}})
         hits = [{"title": "Claude result", "url": "https://example.test/claude", "snippet": "A result"}]
@@ -296,7 +355,7 @@ def run_mode(prompt, mode, web):
             log({"pings_started_at": time.monotonic()})
             while not interrupted.wait(0.04):
                 send({"type": "stream_event", "event": {"type": "ping"},
-                      "parent_tool_use_id": None, "session_id": "S1", "uuid": str(uuid.uuid4())})
+                      "parent_tool_use_id": None, "session_id": SESSION, "uuid": str(uuid.uuid4())})
         return  # the request hangs: only an interrupt ends the turn
     if mode == "api_retry":
         # As Claude Code's own retries of an overloaded API: system frames, no model output.
@@ -305,7 +364,7 @@ def run_mode(prompt, mode, web):
             attempt += 1
             send({"type": "system", "subtype": "api_retry", "attempt": attempt, "max_retries": 10,
                   "retry_delay_ms": 300, "error_status": 529, "error": "overloaded",
-                  "session_id": "S1", "uuid": str(uuid.uuid4())})
+                  "session_id": SESSION, "uuid": str(uuid.uuid4())})
             time.sleep(0.3)
         log({"retries_ended_at": time.monotonic()})
     if mode == "ping_once":
@@ -333,7 +392,7 @@ def run_mode(prompt, mode, web):
         api = {**request(0, 0), "model": "claude-opus-5-5"}
 
         def event(e):
-            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": SESSION,
                   "uuid": str(uuid.uuid4())})
 
         event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
@@ -363,19 +422,19 @@ def run_mode(prompt, mode, web):
     if mode == "refusal_fallback":
         send({"type": "system", "subtype": "model_refusal_fallback", "original_model": "claude-opus-5-5",
               "fallback_model": "claude-opus-5", "api_refusal_category": "bio", "api_refusal_explanation": None,
-              "scope": "session", "session_id": "S1", "uuid": "u-fallback"})
+              "scope": "session", "session_id": SESSION, "uuid": "u-fallback"})
     if mode == "compaction":
         # Frames as the Agent SDK types them (`SDKStatusMessage`, `SDKCompactBoundaryMessage`).
         send({"type": "system", "subtype": "status", "status": "compacting", "permissionMode": permission_mode,
-              "session_id": "S1", "uuid": str(uuid.uuid4())})
-        send({"type": "system", "subtype": "compact_boundary", "session_id": "S1", "uuid": str(uuid.uuid4()),
+              "session_id": SESSION, "uuid": str(uuid.uuid4())})
+        send({"type": "system", "subtype": "compact_boundary", "session_id": SESSION, "uuid": str(uuid.uuid4()),
               "compact_metadata": {"trigger": "auto", "pre_tokens": 181000, "post_tokens": 42000,
                                    "duration_ms": 9100}})
         send({"type": "system", "subtype": "status", "status": None, "compact_result": "success",
-              "permissionMode": permission_mode, "session_id": "S1", "uuid": str(uuid.uuid4())})
+              "permissionMode": permission_mode, "session_id": SESSION, "uuid": str(uuid.uuid4())})
         send({"type": "system", "subtype": "status", "status": None, "compact_result": "failed",
               "compact_error": "Conversation too long to summarize", "permissionMode": permission_mode,
-              "session_id": "S1", "uuid": str(uuid.uuid4())})
+              "session_id": SESSION, "uuid": str(uuid.uuid4())})
     if mode == "hang":
         return
     if mode == "other_session":
@@ -394,13 +453,13 @@ def run_mode(prompt, mode, web):
             if interrupted.is_set():
                 raise Interrupted
             send({"type": "stream_event", "event": event, "parent_tool_use_id": parent,
-                  "session_id": "S1", "uuid": str(uuid.uuid4())})
+                  "session_id": SESSION, "uuid": str(uuid.uuid4())})
 
         if mode == "noise":
             while time.monotonic() < until:
                 frame({"type": "ping"})
                 send({"type": "keep_alive"})
-                send({"type": "system", "subtype": "status", "status": None, "session_id": "S1",
+                send({"type": "system", "subtype": "status", "status": None, "session_id": SESSION,
                       "uuid": str(uuid.uuid4())})
                 frame({"type": "content_block_delta", "index": 0,
                        "delta": {"type": "text_delta", "text": "sub-agent"}}, parent="tu-sub")
@@ -430,7 +489,7 @@ def run_mode(prompt, mode, web):
         def event(e):
             if interrupted.is_set():
                 raise Interrupted
-            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": "S1",
+            send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": SESSION,
                   "uuid": str(uuid.uuid4())})
 
         event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
@@ -472,8 +531,8 @@ def run_mode(prompt, mode, web):
                 for _ in range(2):
                     send({"type": "system", "subtype": "permission_denied", "tool_use_id": tool_id,
                           "tool_name": name, "decision_reason_type": "classifier", "message": reason,
-                          "session_id": "S1", "uuid": str(uuid.uuid4())})
-            send({"type": "user", "parent_tool_use_id": None, "session_id": "S1",
+                          "session_id": SESSION, "uuid": str(uuid.uuid4())})
+            send({"type": "user", "parent_tool_use_id": None, "session_id": SESSION,
                   "message": {"role": "user", "content": [
                       {"type": "tool_result", "tool_use_id": tool_id, "is_error": True,
                        "content": reason}]}})
@@ -497,10 +556,10 @@ def run_mode(prompt, mode, web):
         return
     if mode == "native":
         send({"type": "system", "subtype": "model_refusal_no_fallback", "original_model": "claude-fake",
-              "api_refusal_category": "cyber", "api_refusal_explanation": None, "session_id": "S1",
+              "api_refusal_category": "cyber", "api_refusal_explanation": None, "session_id": SESSION,
               "content": "refused", "uuid": "u1"})
         assistant([{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}}])
-        send({"type": "user", "parent_tool_use_id": None, "session_id": "S1", "message": {"role": "user", "content": [
+        send({"type": "user", "parent_tool_use_id": None, "session_id": SESSION, "message": {"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": "tu1", "is_error": False, "content": "a.txt"}]}})
         assistant([{"type": "text", "text": f"Consigne « {prompt} » : a.txt"}])
         result()
@@ -584,7 +643,7 @@ def stream():
                         result(is_error=True, text=text)
                     if running.is_set() and mode == "reasoning_retry_tool":
                         send({"type": "result", "subtype": "success", "is_error": False,
-                              "user_message_uuid": str(uuid.uuid4()), "session_id": "S1"})
+                              "user_message_uuid": str(uuid.uuid4()), "session_id": SESSION})
                         log({"obsolete_mcp": mcp({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
                             "name": "run_code", "arguments": {"code": "raise AssertionError('obsolete retry ran')"},
                             "_meta": {"claudecode/toolUseId": "obsolete"}}})})
@@ -613,7 +672,7 @@ def stream():
                              observe_interrupt=False)})
                     if os.environ.get("FAKE_LATE"):
                         time.sleep(float(os.environ["FAKE_LATE"]))
-                        send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
+                        send({"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION,
                               "message": {"role": "assistant", "model": "claude-fake",
                                           "content": [{"type": "text", "text": "Late answer of the stopped turn."}]}})
                     interrupted_result()
@@ -643,6 +702,7 @@ def main():
         return
     # `-p` from termorcharness; the Agent SDK (bridge) starts the CLI in stream-json without it.
     if "-p" in args or "--input-format" in args:
+        open_session(args)
         if os.environ.get("FAKE_LIFETIME"):
             threading.Timer(float(os.environ["FAKE_LIFETIME"]), lambda: os._exit(7)).start()
         stream()

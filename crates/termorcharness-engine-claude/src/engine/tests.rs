@@ -18,6 +18,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
     let account = auth::Status::default();
     Some(ClaudeEngine {
         config,
+        native: Default::default(),
         process: Some(process),
         cwd: None,
         web_search: None,

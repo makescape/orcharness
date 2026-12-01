@@ -129,8 +129,22 @@ enum PendingCall {
     },
 }
 
+/// Its session loaded again ([`Engine::restore_session`]), at most once per engine.
+#[derive(Default)]
+struct NativeResume {
+    /// A load was tried: a refused one is never tried again by this engine.
+    tried: bool,
+    /// Loaded: its first prompt says so ([`termorcharness_core::engine::RESUMED_NOTE`]).
+    pending_note: bool,
+    /// The notes of the session to load ([`Engine::set_loaded_notes`]), `Some` once given.
+    notes: Option<Option<String>>,
+    /// A refused load, journaled with the next turn (`engine.claude.resume`, `loaded: false`).
+    said: Vec<EngineStep>,
+}
+
 pub struct ClaudeEngine {
     config: ClaudeConfig,
+    native: NativeResume,
     process: Option<ClaudeProcess>,
     cwd: Option<PathBuf>,
     web_search: Option<termorcharness_core::engine::WebSearchSandbox>,
@@ -203,6 +217,16 @@ pub struct ClaudeEngine {
     /// Joined by the user to the next prompt.
     input: input::UserInput,
     pub account: auth::Status,
+}
+
+/// A new id for a session Claude Code keeps (`--session-id`, the SDK's `sessionId`): known
+/// before it starts, so the task journals it before anything of its first turn can fail.
+fn reserve_session(config: &mut ClaudeConfig) -> Option<String> {
+    if !config.persist_session || config.resume_session.is_some() {
+        return config.resume_session.clone();
+    }
+    let id = config.requested_session.get_or_insert_with(client_uuid);
+    Some(id.clone())
 }
 
 fn err(error: impl std::fmt::Display) -> EngineError {
@@ -320,11 +344,9 @@ impl ClaudeEngine {
         cwd: PathBuf,
     ) -> Result<Self, EngineError> {
         termorcharness_sandbox::require().map_err(err)?;
-        // What `warm` leaves to the first turn is left to it here too.
-        let started = match config.persist_session {
-            true => None,
-            false => launch(&config, &cwd, None, turn_timeout, &Default::default()).ok(),
-        };
+        let mut config = config;
+        reserve_session(&mut config);
+        let started = launch(&config, &cwd, None, turn_timeout, &Default::default()).ok();
         let Some((process, initialized)) = started else {
             let mut engine = Self::connect(config, turn_timeout)?;
             engine.set_cwd(cwd);
@@ -341,9 +363,11 @@ impl ClaudeEngine {
         Ok(engine)
     }
 
-    fn new(config: ClaudeConfig, turn_timeout: Duration, account: auth::Status) -> Self {
+    fn new(mut config: ClaudeConfig, turn_timeout: Duration, account: auth::Status) -> Self {
+        let session_id = reserve_session(&mut config);
         Self {
             config,
+            native: NativeResume::default(),
             process: None,
             cwd: None,
             web_search: None,
@@ -360,7 +384,7 @@ impl ClaudeEngine {
             prompt_accepted: false,
             pending_call: None,
             steps: VecDeque::new(),
-            session_id: None,
+            session_id,
             prompt_id: None,
             session_cost_usd: None,
             context_read: false,
@@ -398,6 +422,10 @@ impl ClaudeEngine {
             ));
         }
         let search = termorcharness_core::engine::WebSearchSandbox::new(worktree)?;
+        // One search, never kept: its command line says `--no-session-persistence`.
+        config.persist_session = false;
+        config.requested_session = None;
+        config.resume_session = None;
         config.sandbox = Some(search.profile_paths());
         config.mode = Mode::Termorcharness;
         config.sdk_bridge = None;
@@ -795,20 +823,14 @@ impl Engine for ClaudeEngine {
     }
     fn enable_runtime(&mut self, task_id: &str) -> Result<(), EngineError> {
         self.config.persist_session = true;
+        self.config.harness_compaction = true;
         let _ = task_id;
         Ok(())
     }
     fn reserve_runtime_session(&mut self) -> Result<(), EngineError> {
-        if !self.config.persist_session || self.session_id.is_some() {
-            return Ok(());
+        if self.session_id.is_none() {
+            self.session_id = reserve_session(&mut self.config);
         }
-        if let Some(id) = &self.config.resume_session {
-            self.session_id = Some(id.clone());
-            return Ok(());
-        }
-        let id = client_uuid();
-        self.config.requested_session = Some(id.clone());
-        self.session_id = Some(id);
         Ok(())
     }
     fn runtime_cache_paths(&self) -> Vec<PathBuf> {
@@ -819,12 +841,65 @@ impl Engine for ClaudeEngine {
     fn runtime_session(&self) -> Option<String> {
         self.session_id.clone()
     }
+    /// Claude Code started now on `session` (`--resume`), with the notes that session was
+    /// opened with: a session it no longer has, or a start it refuses, comes back here
+    /// (Claude Code ends at once, `No conversation found`), and this engine goes on with a
+    /// new session and the notes it was connected with (a recap). Once per engine.
     fn restore_session(&mut self, session: &str) -> Result<(), EngineError> {
         if self.process.is_some() {
             return Err(EngineError("Claude est déjà démarré".into()));
         }
-        self.config.resume_session = Some(session.to_owned());
-        Ok(())
+        if !self.loads_sessions() {
+            return Err(EngineError("reprise native indisponible".into()));
+        }
+        if std::mem::replace(&mut self.native.tried, true) {
+            return Err(EngineError(
+                "Claude : reprise de session déjà tentée pour cette tâche".into(),
+            ));
+        }
+        let cwd = self
+            .cwd
+            .clone()
+            .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
+        let mut config = self.config.clone();
+        config.resume_session = Some(session.to_owned());
+        config.requested_session = None;
+        if let Some(notes) = self.native.notes.take() {
+            config.extra_instructions = notes;
+        }
+        match launch(&config, &cwd, None, self.turn_timeout, &self.stop_probe) {
+            Ok((process, _)) => {
+                self.config = config;
+                self.process = Some(process);
+                self.session_id = Some(session.to_owned());
+                self.native.pending_note = true;
+                Ok(())
+            }
+            Err((error, _)) => {
+                self.session_cost_usd = None;
+                self.native.said.push(EngineStep::Event {
+                    kind: "claude.resume".into(),
+                    payload: json!({ "sessionId": session, "loaded": false, "error": error.0 }),
+                });
+                Err(error)
+            }
+        }
+    }
+    /// Its sessions are kept (`persist_session`) where termorcharness keeps the account's
+    /// files: never for a web search.
+    fn loads_sessions(&self) -> bool {
+        self.config.persist_session && self.web_search.is_none()
+    }
+    fn set_session_cost(&mut self, usd: f64) {
+        if usd.is_finite() && usd >= 0.0 {
+            self.session_cost_usd = Some(self.session_cost_usd.map_or(usd, |known| known.max(usd)));
+        }
+    }
+    fn session_notes(&self) -> Option<String> {
+        self.config.extra_instructions.clone()
+    }
+    fn set_loaded_notes(&mut self, notes: Option<String>) {
+        self.native.notes = Some(notes);
     }
     fn reset_context(&mut self) -> Result<(), EngineError> {
         if self.pending_call.is_some() {
@@ -832,9 +907,10 @@ impl Engine for ClaudeEngine {
         }
         self.process = None;
         self.applied_permission_mode = Some(ClaudePermissionMode::Default);
-        self.session_id = None;
         self.config.resume_session = None;
         self.config.requested_session = None;
+        self.session_id = None;
+        self.native.pending_note = false;
         self.requests.clear();
         self.session_cost_usd = None;
         self.steps.clear();
@@ -932,7 +1008,7 @@ impl Engine for ClaudeEngine {
     /// Claude Code's process and its `initialize` exchange, which the first turn otherwise
     /// pays: several seconds on a cold machine. No message is sent, so no model is asked.
     fn warm(&mut self) -> Result<(), EngineError> {
-        if self.stopped.is_some() || self.web_search.is_some() || self.config.persist_session {
+        if self.stopped.is_some() || self.web_search.is_some() {
             return Ok(());
         }
         self.ensure_process().map(drop)
@@ -963,7 +1039,16 @@ impl Engine for ClaudeEngine {
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.thinking_resumptions = 0;
-        self.continue_turn(consigne)
+        // A session loaded again goes on with its history; only the kernel may be new.
+        let resumed = std::mem::take(&mut self.native.pending_note).then(|| {
+            format!(
+                "{}\n\n{consigne}",
+                termorcharness_core::engine::RESUMED_NOTE
+            )
+        });
+        self.continue_turn(resumed.as_deref().unwrap_or(consigne))?;
+        self.steps.extend(self.native.said.drain(..));
+        Ok(())
     }
 
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {

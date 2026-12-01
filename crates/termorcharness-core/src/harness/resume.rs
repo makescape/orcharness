@@ -6,7 +6,7 @@ mod native;
 mod recap;
 mod reopen;
 
-pub use native::native_session;
+pub use native::{native_session, NativeSession};
 pub(super) use recap::fork_recap;
 pub use recap::{left_behind, recap, restart_recap};
 pub(super) use reopen::{journaled_account, journaled_instance, journaled_mode};

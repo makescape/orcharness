@@ -41,6 +41,9 @@ fn populated(data: &Path) -> HarnessHost {
     for folder in [
         "claude-home",
         "claude-accounts/work",
+        // Where Claude Code keeps a task's sessions: they go with the account's folder.
+        "claude-home/projects/-data-worktrees-task",
+        "claude-accounts/work/projects/-data-worktrees-task",
         "runtime/python-env/hash/lib",
         "transcripts",
         "worktrees",

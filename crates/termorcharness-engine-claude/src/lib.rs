@@ -175,9 +175,16 @@ pub fn native_settings() -> serde_json::Value {
 pub struct ClaudeConfig {
     /// The public Agent SDK bridge; absent keeps the historical CLI transport.
     pub sdk_bridge: Option<PathBuf>,
+    /// Claude Code keeps the session in `config_dir` (without `--no-session-persistence`),
+    /// so that a reopened task or a restarted engine goes on in it (`--resume`).
     pub persist_session: bool,
+    /// The session to go on in (`--resume`, the SDK's `resume`).
     pub resume_session: Option<String>,
+    /// The id of the new session (`--session-id`, the SDK's `sessionId`).
     pub requested_session: Option<String>,
+    /// termorcharness compacts the context itself (`runtime.context`): Claude Code's own
+    /// automatic compaction is off. Never only because the session is kept.
+    pub harness_compaction: bool,
     /// Program and leading args; the Claude Code binary normally, a fake in tests.
     pub program: Vec<OsString>,
     /// Where Claude Code keeps this account: `CLAUDE_CONFIG_DIR`, or `~/.claude`
@@ -414,6 +421,7 @@ impl ClaudeConfig {
             persist_session: false,
             resume_session: None,
             requested_session: None,
+            harness_compaction: false,
             program: vec![default_program()],
             work_dir: config_dir.clone(),
             config_dir,
@@ -619,13 +627,28 @@ impl ClaudeConfig {
         if !self.persist_session {
             command.arg("--no-session-persistence");
         }
-        if self.sdk_bridge.is_some() {
-            if let Some(session) = &self.requested_session {
-                command.arg("--termorcharness-sdk-session").arg(session);
-            }
-            if let Some(session) = &self.resume_session {
-                command.arg("--termorcharness-sdk-resume").arg(session);
-            }
+        let (session, resume) = match self.sdk_bridge {
+            Some(_) => (
+                "--termorcharness-sdk-session",
+                "--termorcharness-sdk-resume",
+            ),
+            None => ("--session-id", "--resume"),
+        };
+        if let Some(id) = self
+            .resume_session
+            .as_ref()
+            .filter(|_| self.persist_session)
+        {
+            command.arg(resume).arg(id);
+        } else if let Some(id) = self
+            .requested_session
+            .as_ref()
+            .filter(|_| self.persist_session)
+        {
+            command.arg(session).arg(id);
+        }
+        if self.sdk_bridge.is_some() && self.harness_compaction {
+            command.arg("--termorcharness-sdk-harness-compaction");
         }
         if self.mode == Mode::Termorcharness {
             // Text as it is written, for the window: `stream_event`.

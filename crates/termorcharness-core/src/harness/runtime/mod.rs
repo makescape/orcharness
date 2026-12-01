@@ -21,6 +21,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 
+/// Removes `session`'s own files under the folder where its engine keeps them (`path`,
+/// Claude Code's `projects`), with the checks the runtime's caches get.
+pub(super) fn delete_session_files(
+    data: &std::path::Path,
+    task_id: &str,
+    path: PathBuf,
+    session: String,
+) -> std::io::Result<()> {
+    context::delete_cache(data, task_id, &context::Cache { path, session })
+}
+
 pub fn runtime_session_key(task_id: &str) -> String {
     format!("termorcharness-task-{}", digest(task_id))
 }
@@ -152,8 +163,9 @@ impl Harness {
             if let Some(state) = coherent {
                 // Its journaled cost is where the loaded session counts from.
                 let journaled = self.journal.task_events(&task.id)?;
-                if let Some((_, Some(usd))) = super::native_session(&journaled, engine.id())
-                    .filter(|(session, _)| *session == state.session)
+                if let Some(usd) = super::native_session(&journaled, engine.id())
+                    .filter(|found| found.id == state.session)
+                    .and_then(|found| found.cost)
                 {
                     engine.set_session_cost(usd);
                 }

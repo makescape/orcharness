@@ -1,0 +1,531 @@
+//! A Claude Code task goes on in its own conversation through the daemon: closed, then
+//! `harness_resume` on a new `termorcharnessd`, or its engine dead and started again, Claude
+//! Code gets `--resume` with the session the task journaled, never a recap. It starts from
+//! the recap after an engine switch, a checkpoint restore, or a session Claude Code refuses;
+//! deleting the task removes the transcripts it kept. The scripted Claude Code
+//! (`fake_claude.py`, `claude -p`) keeps its sessions as Claude Code does, so no model runs.
+#![cfg(unix)]
+use serde_json::{json, Value};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use termorcharness_core::flags::{write_file, Flag};
+use termorcharness_host::daemon::client::{Client, CALL_LIMIT};
+use termorcharness_host::daemon::local;
+use termorcharness_sandbox::testing::{backend_or_skip, skip};
+
+const TERMORCHARNESSD: &str = env!("CARGO_BIN_EXE_termorcharnessd");
+const FAKE_CLAUDE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/termorcharness-engine-claude/tests/fake_claude.py"
+);
+const FAKE_CODEX: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/daemon_codex.py"
+);
+const TASK: &str = "desk-claude-resume";
+const WAIT: Duration = Duration::from_secs(180);
+/// The head of the recap a reopened task's engine reads (`resume/recap.rs`).
+const RECAP: &str = "below is what the journal kept of it";
+
+/// The daemon's stdin, closed to end it as a window that goes away does.
+#[derive(Clone)]
+struct Input(Arc<Mutex<Option<ChildStdin>>>);
+
+impl Write for Input {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self.0.lock().unwrap().as_mut() {
+            Some(input) => input.write(bytes),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.0.lock().unwrap().as_mut() {
+            Some(input) => input.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `termorcharnessd --stdio`, its Claude Code and Codex the scripted ones.
+struct Daemon {
+    child: Child,
+    input: Input,
+    client: Arc<Client>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn start(setup: &Setup) -> Self {
+        let mut child = Command::new(TERMORCHARNESSD)
+            .arg(local::STDIO_ARG)
+            .arg("--data")
+            .arg(&setup.data)
+            .env("TERMORCHARNESS_CLAUDE", &setup.claude)
+            .env("TERMORCHARNESS_CODEX", &setup.codex)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = Input(Arc::new(Mutex::new(child.stdin.take())));
+        let client = Arc::new(Client::new(input.clone(), local::PEER));
+        let output = child.stdout.take().unwrap();
+        let reader = Arc::clone(&client);
+        std::thread::spawn(move || reader.read(output, |_| {}));
+        Self {
+            child,
+            input,
+            client,
+        }
+    }
+
+    fn call(&self, method: &str, params: Value) -> Value {
+        self.client
+            .call(method, params, CALL_LIMIT)
+            .unwrap_or_else(|error| panic!("{method} : {error}"))
+    }
+
+    fn events(&self) -> Vec<Value> {
+        let mut events = self.call("harness_journal", json!({ "limit": 500, "taskId": TASK }));
+        let mut events = std::mem::take(events.as_array_mut().unwrap());
+        events.sort_by_key(|e| e["seq"].as_i64());
+        events
+    }
+
+    fn kinds(&self, kind: &str) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter(|e| e["kind"] == kind)
+            .map(|e| e["payload"].clone())
+            .collect()
+    }
+
+    /// Until `count` turns of the task ended, finished or failed.
+    fn ended(&self, count: usize) {
+        let deadline = Instant::now() + WAIT;
+        while self
+            .events()
+            .iter()
+            .filter(|e| e["kind"] == "turn.finished" || e["kind"] == "turn.failed")
+            .count()
+            < count
+        {
+            assert!(Instant::now() < deadline, "tour {count} jamais fini");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Until `count` turns of the task finished; a failed one fails the test.
+    fn finished(&self, count: usize) {
+        self.ended(count);
+        let failed = self.kinds("turn.failed");
+        assert!(failed.is_empty(), "tour en échec : {failed:?}");
+    }
+
+    /// Ends by its standard input, as when its window goes away.
+    fn end(mut self) {
+        self.input.0.lock().unwrap().take();
+        let deadline = Instant::now() + WAIT;
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "termorcharnessd ne s’arrête pas");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Closes the task and ends the daemon, as when the app quits.
+    fn close(self) {
+        self.call("harness_close", json!({ "taskId": TASK }));
+        self.end();
+    }
+}
+
+/// A data folder, a project, and the scripted Claude Code and Codex the daemon runs.
+struct Setup {
+    dir: tempfile::TempDir,
+    data: PathBuf,
+    repo: PathBuf,
+    claude: PathBuf,
+    codex: PathBuf,
+}
+
+impl Setup {
+    /// `None` once skipped. The Claude script reads its switches from files of the test
+    /// folder, since the engine's environment is cleared: `resume_fail` (refuse every
+    /// `--resume`) and `crash_once` (the next `-p` process dies during its turn).
+    fn new() -> Option<Self> {
+        backend_or_skip()?;
+        let Some(python) = termorcharness_kernel::find_python() else {
+            skip("le faux Claude Code est un script Python 3, introuvable ici");
+            return None;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+        // The scripts live in this repository, which the engine profile does not read.
+        write_file(&data, Flag::EngineSandbox, Some(false)).unwrap();
+        // `claude -p`: the SDK bridge is not built for tests.
+        write_file(&data, Flag::ClaudeSdk, Some(false)).unwrap();
+        let root = dir.path();
+        let claude = root.join("claude");
+        executable(
+            &claude,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\n\
+                 [ -f '{root}/resume_fail' ] && export FAKE_RESUME_FAIL=1\n\
+                 if [ \"$1\" = -p ] && [ -f '{root}/crash_once' ]; then\n\
+                 rm '{root}/crash_once'; export FAKE_TURN=crash\n\
+                 fi\n\
+                 FAKE_LOG='{root}/claude.log' FAKE_SIGNED_IN=1 FAKE_TURN=${{FAKE_TURN:-tool}} \
+                 FAKE_CLAUDE_VERSION='{version}' exec '{python}' '{FAKE_CLAUDE}' \"$@\"\n",
+                version = termorcharness_engine_claude::CLAUDE_VERSION,
+                root = root.display(),
+                python = python.display(),
+            ),
+        );
+        let codex = root.join("codex");
+        executable(
+            &codex,
+            format!(
+                "#!/bin/sh\nexec '{}' '{FAKE_CODEX}' FAKE_VERSION={} FAKE_TURN=tool 'FAKE_LOG={}' \"$@\"\n",
+                python.display(),
+                termorcharness_engine_codex::CODEX_VERSION,
+                root.join("codex.log").display()
+            ),
+        );
+        let repo = repository(root);
+        Some(Self {
+            data,
+            repo,
+            claude,
+            codex,
+            dir,
+        })
+    }
+
+    fn switch(&self, name: &str) {
+        std::fs::write(self.dir.path().join(name), "").unwrap();
+    }
+
+    fn log(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.path().join("claude.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// argv of every `claude -p` process, in order.
+    fn launches(&self) -> Vec<Vec<String>> {
+        self.log()
+            .iter()
+            .filter_map(|e| e["argv"].as_array())
+            .map(|a| a.iter().map(|s| s.as_str().unwrap().to_owned()).collect())
+            .filter(|a: &Vec<String>| a.first().map(String::as_str) == Some("-p"))
+            .collect()
+    }
+
+    /// The user messages Claude Code received, in order.
+    fn prompts(&self) -> Vec<String> {
+        self.log()
+            .iter()
+            .filter(|e| e["received"]["type"] == "user")
+            .filter_map(|e| {
+                e["received"]["message"]["content"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// The transcripts Claude Code kept in termorcharness's folder of the account.
+    fn transcripts(&self) -> Vec<PathBuf> {
+        let projects = self.data.join("claude-home/projects");
+        let Ok(folders) = std::fs::read_dir(projects) else {
+            return Vec::new();
+        };
+        folders
+            .flatten()
+            .flat_map(|folder| std::fs::read_dir(folder.path()).unwrap().flatten())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+            .collect()
+    }
+}
+
+fn executable(path: &Path, script: String) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn repository(dir: &Path) -> PathBuf {
+    let repo = dir.join("projet");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    repo
+}
+
+fn turn(engine: &str, consigne: &str) -> Value {
+    json!({ "taskId": TASK, "engine": engine, "consigne": consigne, "attachments": [],
+            "model": null, "effort": null, "fast": null })
+}
+
+/// The first turn, on Claude Code, in a new daemon.
+fn first_turn(setup: &Setup) -> Daemon {
+    let daemon = Daemon::start(setup);
+    let mut start = turn("claude", "Écris hello.txt");
+    for (key, value) in [
+        ("repo", json!(setup.repo)),
+        ("placement", json!("worktree")),
+        ("permissionMode", json!("full")),
+        ("system", Value::Null),
+        ("systemDigest", Value::Null),
+    ] {
+        start[key] = value;
+    }
+    daemon.call("harness_start", start);
+    daemon
+}
+
+fn flag(argv: &[String], name: &str) -> Option<String> {
+    argv.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+/// The session the task journaled for Claude Code (`engine.claude.session`), once.
+fn journaled_session(daemon: &Daemon) -> String {
+    let sessions = daemon.kinds("engine.claude.session");
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    sessions[0]["sessionId"].as_str().unwrap().to_owned()
+}
+
+/// What each turn cost, as the journal counts it (`costUsd` of `engine.claude.usage`), and
+/// the tokens the budget charged for it.
+fn charged(daemon: &Daemon) -> (Vec<Value>, Vec<Value>) {
+    let costs = daemon
+        .kinds("engine.claude.usage")
+        .iter()
+        .map(|u| u["costUsd"].clone())
+        .collect();
+    let tokens = daemon
+        .kinds("budget.usage")
+        .iter()
+        .map(|u| u["added"]["tokens"].clone())
+        .collect();
+    (costs, tokens)
+}
+
+/// Closed, its daemon gone, then reopened on a new daemon: Claude Code goes on in the session
+/// the task journaled (`--resume`), its system prompt the one that session was opened with,
+/// with a short note and no recap; its earlier cost is not charged again. Deleting the task
+/// then removes the transcript Claude Code kept.
+#[test]
+fn a_closed_claude_task_resumes_in_its_own_session_through_the_daemon() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let first = first_turn(&setup);
+    first.finished(1);
+    let session = journaled_session(&first);
+    first.close();
+    let second = Daemon::start(&setup);
+    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.finished(2);
+
+    let launches = setup.launches();
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    assert_eq!(flag(&launches[0], "--session-id"), Some(session.clone()));
+    assert!(!launches[0].iter().any(|a| a == "--no-session-persistence"));
+    assert_eq!(flag(&launches[1], "--resume"), Some(session.clone()));
+    // The same system prompt as the session's first process: its cache still holds.
+    let system = |argv: &[String]| flag(argv, "--append-system-prompt").unwrap();
+    assert_eq!(system(&launches[1]), system(&launches[0]));
+    assert!(!system(&launches[1]).contains(RECAP));
+    let prompts = setup.prompts();
+    assert!(
+        prompts[1].starts_with(termorcharness_core::engine::RESUMED_NOTE)
+            && prompts[1].ends_with("MARQUEUR-SUITE"),
+        "{prompts:?}"
+    );
+    assert!(!prompts[1].contains(RECAP), "{prompts:?}");
+    let resumed = setup
+        .log()
+        .into_iter()
+        .find(|e| e.get("resumed").is_some())
+        .unwrap();
+    assert_eq!(resumed["history"], json!(["Écris hello.txt"]));
+    let resume = &second.kinds("engine.claude.resume")[0];
+    assert_eq!(resume["sessionId"], json!(session));
+    assert_eq!(resume["sessionUsd"], 0.01);
+    // Claude Code's total goes on from 0.01: the resumed turn costs its own 0.01 only, and
+    // the budget charges it the tokens of its own requests.
+    let (costs, tokens) = charged(&second);
+    assert_eq!(costs, [json!(0.01), json!(0.01)]);
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens[0], tokens[1]);
+    assert_eq!(journaled_session(&second), session);
+
+    let kept = setup.transcripts();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].ends_with(format!("{session}.jsonl")), "{kept:?}");
+    second.call("harness_delete", json!({ "taskId": TASK }));
+    assert!(setup.transcripts().is_empty(), "{:?}", setup.transcripts());
+}
+
+/// Its engine dead during a turn, the next message starts Claude Code again in the same
+/// session (`task.engine_restarted` with `resume: "native"`), never from a recap.
+#[test]
+fn a_restarted_claude_engine_goes_on_in_its_own_session() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    setup.switch("crash_once");
+    let daemon = first_turn(&setup);
+    daemon.ended(1);
+    assert_eq!(daemon.kinds("turn.failed").len(), 1);
+    let session = journaled_session(&daemon);
+    daemon.call(
+        "harness_send",
+        json!({ "taskId": TASK, "consigne": "MARQUEUR-SUITE", "attachments": [],
+                "model": null, "effort": null, "fast": null }),
+    );
+    daemon.ended(2);
+    assert_eq!(daemon.kinds("turn.finished").len(), 1);
+    let restarted = &daemon.kinds("task.engine_restarted")[0];
+    assert_eq!(restarted["resume"], "native");
+    assert!(restarted.get("recap").is_none(), "{restarted}");
+    let launches = setup.launches();
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    assert_eq!(flag(&launches[1], "--resume"), Some(session));
+    let prompts = setup.prompts();
+    assert!(
+        prompts[1].starts_with(termorcharness_core::engine::RESUMED_NOTE),
+        "{prompts:?}"
+    );
+}
+
+/// Asserts the last Claude Code process started a new session from the recap: no
+/// `--resume`, a new `--session-id`, the recap in its instructions.
+fn started_from_the_recap(setup: &Setup, refused: Option<&str>) {
+    let launches = setup.launches();
+    let last = launches.last().unwrap();
+    assert_eq!(flag(last, "--resume"), None, "{launches:?}");
+    let fresh = flag(last, "--session-id").unwrap();
+    assert_ne!(Some(fresh.as_str()), refused);
+    let system = flag(last, "--append-system-prompt").unwrap();
+    assert!(
+        system.contains(RECAP) && system.contains("Écris hello.txt"),
+        "{system}"
+    );
+    let prompt = setup.prompts().pop().unwrap();
+    assert!(
+        !prompt.contains(termorcharness_core::engine::RESUMED_NOTE),
+        "{prompt}"
+    );
+}
+
+/// Claude Code no longer has the session (it ends at once on `--resume`): one attempt, then a
+/// new session from the recap, the refusal journaled.
+#[test]
+fn a_session_claude_code_refuses_falls_back_to_the_recap() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let first = first_turn(&setup);
+    first.finished(1);
+    let session = journaled_session(&first);
+    first.close();
+    setup.switch("resume_fail");
+    let second = Daemon::start(&setup);
+    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.finished(2);
+    let launches = setup.launches();
+    assert_eq!(launches.len(), 3, "{launches:?}");
+    assert_eq!(flag(&launches[1], "--resume"), Some(session.clone()));
+    started_from_the_recap(&setup, Some(&session));
+    let refusal = &second.kinds("engine.claude.resume")[0];
+    assert_eq!(refusal["sessionId"], json!(session));
+    assert_eq!(refusal["loaded"], false);
+    // The new session is the task's from now on.
+    assert_eq!(second.kinds("engine.claude.session").len(), 2);
+}
+
+/// Its folder restored to a checkpoint before it is reopened, the task is not resumed in its
+/// session (it holds turns whose files are gone): the recap says the folder went back.
+#[test]
+fn a_claude_task_restored_to_a_checkpoint_resumes_from_its_recap() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let first = first_turn(&setup);
+    first.finished(1);
+    first.close();
+    let second = Daemon::start(&setup);
+    let created = &second.kinds("checkpoint.created")[0];
+    let start = created["parent"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    second.call(
+        "harness_restore_checkpoint",
+        json!({ "taskId": TASK, "checkpoint": start }),
+    );
+    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.finished(2);
+    assert_eq!(setup.launches().len(), 2);
+    started_from_the_recap(&setup, None);
+    assert!(second.kinds("engine.claude.resume").is_empty());
+}
+
+/// A task that ran on Codex after its Claude session goes back to Claude Code from the recap:
+/// that session misses the turns Codex ran.
+#[test]
+fn a_claude_task_that_changed_engine_resumes_from_its_recap() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let first = first_turn(&setup);
+    first.finished(1);
+    first.close();
+    let codex = Daemon::start(&setup);
+    codex.call("harness_resume", turn("codex", "Tour sur Codex"));
+    codex.finished(2);
+    codex.close();
+    let second = Daemon::start(&setup);
+    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.finished(3);
+    assert_eq!(setup.launches().len(), 2);
+    started_from_the_recap(&setup, None);
+    assert!(second.kinds("engine.claude.resume").is_empty());
+}

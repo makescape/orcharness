@@ -27,18 +27,24 @@ impl Harness {
         Ok(super::restart_recap(&events))
     }
 
-    /// `task.engine_restarted`: a new engine runs, which got `recap`.
+    /// `task.engine_restarted`: a new engine runs, which got `recap`, or none when it loaded
+    /// its own session again (`resume: "native"`).
     pub fn record_engine_restart(
         &self,
         task_id: &str,
         engine: &str,
         restart: &Restart,
-        recap: &str,
+        recap: Option<&str>,
     ) -> Result<(), HarnessError> {
         let mut payload = serde_json::to_value(restart).unwrap_or_else(|_| json!({}));
         payload["engine"] = json!(engine);
-        payload["resume"] = json!("recap");
-        payload["recap"] = json!(recap);
+        match recap {
+            Some(recap) => {
+                payload["resume"] = json!("recap");
+                payload["recap"] = json!(recap);
+            }
+            None => payload["resume"] = json!("native"),
+        }
         self.record(task_id, None, "task.engine_restarted", payload)
             .map(drop)
     }

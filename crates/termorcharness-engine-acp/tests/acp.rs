@@ -331,7 +331,10 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
         .map(|p| p["text"].as_str().unwrap())
         .collect();
     assert_eq!(texts.len(), 2, "{prompt}");
-    assert!(texts[0].starts_with("This task was reopened"), "{prompt}");
+    assert!(
+        texts[0].starts_with("This conversation was resumed"),
+        "{prompt}"
+    );
     assert_eq!(texts[1], "Calcule");
     let journal = serde_json::to_string(
         &harness
@@ -391,7 +394,7 @@ fn a_session_the_agent_no_longer_has_starts_a_new_one_with_the_instructions() {
     );
     let prompt = fake.received("session/prompt")[0]["prompt"].to_string();
     assert!(
-        prompt.contains("termorcharness") && !prompt.contains("This task was reopened"),
+        prompt.contains("termorcharness") && !prompt.contains("This conversation was resumed"),
         "{prompt}"
     );
     let usage = events(&harness, "acp-gone", "budget.usage");
