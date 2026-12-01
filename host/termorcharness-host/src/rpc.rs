@@ -42,9 +42,10 @@ struct TurnFields {
     #[serde(default)]
     request_review: bool,
     consigne: String,
+    #[serde(deserialize_with = "attachment_list")]
     attachments: Vec<AttachmentInput>,
     /// Optional: an older client sends none.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "image_list")]
     images: Vec<ImageInput>,
     model: Option<String>,
     effort: Option<String>,
@@ -85,7 +86,65 @@ fn refuse_plan(mode: Option<PermissionMode>) -> Result<(), String> {
 const REMOTE: bool = termorcharness_sandbox::HOST_BUILD;
 
 fn args<T: DeserializeOwned>(params: Value) -> Result<T, String> {
-    serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))
+    serde_json::from_value(params).map_err(invalid_params)
+}
+
+/// What a client is told of parameters that do not parse, without what it sent: a string
+/// Serde quotes (a value of the wrong type, an unknown variant) is cut to its first
+/// characters, so an error never carries a file or an image back.
+pub(crate) fn invalid_params(error: serde_json::Error) -> String {
+    const KEPT: usize = 40;
+    let text = error.to_string();
+    let mut out = String::with_capacity(text.len().min(512));
+    let mut quoted: Option<usize> = None;
+    for c in text.chars() {
+        match (c, quoted) {
+            ('"', None) => {
+                quoted = Some(0);
+                out.push(c);
+            }
+            ('"', Some(_)) => {
+                quoted = None;
+                out.push(c);
+            }
+            (_, Some(n)) if n < KEPT => {
+                quoted = Some(n + 1);
+                out.push(c);
+            }
+            (_, Some(n)) => {
+                if n == KEPT {
+                    out.push('…');
+                }
+                quoted = Some(n + 1);
+            }
+            (_, None) => out.push(c),
+        }
+    }
+    format!("paramètres invalides : {out}")
+}
+
+/// `attachments` as a list of `{ name, content }`; anything else gets a fixed message,
+/// never the data it holds.
+fn attachment_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<AttachmentInput>, D::Error> {
+    Vec::<AttachmentInput>::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom(
+            "pièces jointes illisibles : une liste d’objets { name, content } est attendue",
+        )
+    })
+}
+
+/// `images` as a list of `{ name?, content }`; anything else gets a fixed message, never
+/// the data it holds.
+fn image_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ImageInput>, D::Error> {
+    Vec::<ImageInput>::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom(
+            "images illisibles : une liste d’objets { name, content } est attendue",
+        )
+    })
 }
 
 fn json(value: impl Serialize) -> Result<Value, String> {
@@ -212,14 +271,14 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_prepare" => {
             let call: termorcharness_rpc::session::Prepare = args(params)?;
             let mode: PermissionMode = serde_json::from_value(Value::String(call.permission_mode))
-                .map_err(|e| format!("paramètres invalides : {e}"))?;
-            let placement: Placement = serde_json::from_value(Value::String(call.placement))
-                .map_err(|e| format!("paramètres invalides : {e}"))?;
+                .map_err(invalid_params)?;
+            let placement: Placement =
+                serde_json::from_value(Value::String(call.placement)).map_err(invalid_params)?;
             let runtime = call
                 .runtime
                 .map(serde_json::from_value)
                 .transpose()
-                .map_err(|e| format!("paramètres invalides : {e}"))?;
+                .map_err(invalid_params)?;
             refuse_plan(Some(mode))?;
             json(host.prepare(
                 task_id(&call.task_id)?,
@@ -1107,6 +1166,51 @@ mod tests {
         assert_eq!(turn.images[0].label, "capture.png");
         let fields: TurnFields = args(json!({ "consigne": "Bonjour", "attachments": [] })).unwrap();
         assert!(fields.into_turn().unwrap().images.is_empty());
+    }
+
+    /// An RPC error never sends back the bytes of an image or a file: a malformed `images` or
+    /// `attachments` gets a fixed message, a long value of any other field is not echoed, and
+    /// a long claimed type is not repeated.
+    #[test]
+    fn an_rpc_error_never_echoes_image_or_file_data() {
+        let payload = format!("data:image/png;base64,{}", "SECRETBYTES".repeat(100));
+        let send = |params: Value| {
+            dispatch(
+                &HarnessHost::unavailable("harness indisponible"),
+                "harness_send",
+                params,
+            )
+            .unwrap_err()
+        };
+        let base = || json!({"taskId":"desk-img", "consigne":"Regarde", "attachments":[]});
+        for (field, value) in [
+            ("images", json!(payload)),
+            ("images", json!([payload])),
+            ("images", json!([{ "content": 7, "name": payload }])),
+            ("attachments", json!(payload)),
+            (
+                "attachments",
+                json!([{ "name": "a", "content": [payload] }]),
+            ),
+            ("model", json!([payload])),
+        ] {
+            let mut params = base();
+            params[field] = value;
+            let error = send(params);
+            assert!(!error.contains("SECRETBYTES"), "{field}: {error}");
+            assert!(error.len() < 300, "{field}: {error}");
+        }
+        let mut params = base();
+        params["images"] =
+            json!([{ "content": format!("data:{};base64,AAAA", "SECRETBYTES".repeat(100)) }]);
+        let error = send(params);
+        assert!(!error.contains("SECRETBYTES"), "{error}");
+        let mut params = base();
+        params["images"] = json!("x");
+        assert_eq!(
+            send(params),
+            "paramètres invalides : images illisibles : une liste d’objets { name, content } est attendue"
+        );
     }
 
     #[test]

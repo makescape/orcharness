@@ -138,8 +138,14 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
             ImageFormat::Webp,
         ];
         if !KNOWN.iter().any(|format| format.mime() == mime) {
+            // Named only when short: a client's long head is never sent back.
+            let claimed = if mime.chars().count() <= 40 {
+                format!("le type {mime:?}")
+            } else {
+                "ce type".to_owned()
+            };
             return Err(format!(
-                "image {label} refusée : le type {mime:?} n’est pas pris en charge (PNG, JPEG, GIF ou WebP)"
+                "image {label} refusée : {claimed} n’est pas pris en charge (PNG, JPEG, GIF ou WebP)"
             ));
         }
         // Its base64 alone, before decoding: an oversized payload is refused unread.
