@@ -191,7 +191,8 @@ the last model it was set to, since ACP cannot unset one. Another engine starts 
 A task's Claude Code keeps its sessions by default since 01/12/2026 (parity gap 2), on both transports: the host sets
 `ClaudeConfig::persist_session` for a task's engine (`engines.rs`, `Connection::sessions`), so no
 `--no-session-persistence`, except on the CLI account, whose folder is the machine's `~/.claude`. Sub-agents, auxiliary
-sessions and web searches keep none. The session id is chosen before Claude Code starts (`--session-id`, the bridge's
+sessions and web searches keep none, and the CLI account never does, whatever asks (`runtime.context` included:
+`ClaudeConfig::keeps_sessions`). The session id is chosen before Claude Code starts (`--session-id`, the bridge's
 `--termorcharness-sdk-session`), journaled as `engine.claude.session` with the notes of its instructions and the folder of
 its transcripts (`caches`: `<CLAUDE_CONFIG_DIR>/projects`, in termorcharness's data folder). A reopened task or a
 restarted engine loads it back once, in the same task folder (`--resume`, the bridge's `--termorcharness-sdk-resume`),
@@ -202,7 +203,27 @@ with those notes so its system prompt is the same and its cache still holds; the
 Claude Code end at once ("No conversation found with session ID", `startup_failure_reason: resume_target_not_found`,
 same measurement): `restore_session` starts it and sees that, journals `engine.claude.resume` with `loaded: false`, and
 the engine goes on in a new session with the recap. Keeping a session no longer turns off Claude Code's own compaction:
-only `runtime.context`, which compacts itself, does (`--termorcharness-sdk-harness-compaction`).
+only `runtime.context`, which compacts itself, does (`--termorcharness-sdk-harness-compaction`). A resumed session gets
+that setting before Claude Code starts on it (`enable_runtime` before `restore_session`). The bridge speaks protocol 2
+since: before choosing a bridge, the host asks each one found (`--termorcharness-sdk-protocol`, no environment, 5 s at
+most) and takes the first that answers 2, so an older bridge left in `runtime/claude-sdk` is passed over for the one
+shipped with the application (`sdk::choose`).
+
+What ends every native session of the task before it (`native_session`, `ENDS_SESSIONS`): a checkpoint restored, a
+rebase, a change of permission mode, a change of engine or account. A session journaled before one of them is never
+loaded again, even journaled anew after it. On an open task a restore or a rebase also ends the running engine
+(`LiveEngine::end_conversation`, every engine): its conversation holds turns whose files are gone or moved, so the next
+turn starts a new engine, in a new session, from `renewed_recap`, which says the folder was restored or rebased. A mode
+change only ends native resume: the reopened task starts from the recap, with the notes of its current mode. The cost
+baseline is journaled with the session id (`sessionUsd` of `engine.<id>.session`, `Engine::session_cost`), so a resume
+finds it even when the engine ended before its next usage. Under `runtime.context`, an engine already on another
+session than the indexed one (Claude Code after a refused load) gets its context rebuilt, as an ACP agent does.
+
+**Secrets.** Claude Code keeps a user's message as written in its transcript, where the journal masks a known value or
+a token format. A task one of whose messages held such a value (`secretInMessage` in `turn.started`), or that is tainted
+(`task.tainted`), never resumes natively (`native_resume_barred`): it reopens from the recap, and its transcripts are
+removed when it closes (`Harness::forget_barred_sessions` in `close_task`), or when it reopens if the app quit before
+its close ended. Cell outputs are masked before they reach the engine, as before.
 
 Deleting the task removes, for every journaled `engine.<id>.session` with `caches`, that session's transcript and
 subfolder under that root (`delete_native_sessions`, the checks of `runtime-context` caches below); a factory reset

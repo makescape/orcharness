@@ -115,8 +115,9 @@ memory.
    and image limits. Do not blindly reuse displayable JSONL as a replayable native payload.
 2. **Native Claude resume.** Done on 01/12/2026: private persistence in the account's folder under the data folder,
    the session ID journaled with the task, deleted with it (and by a factory reset), never on the CLI account; a fork
-   does not reuse it; a refused resume switches to the recap. Not settled: retention of the transcripts of a task kept
-   for a long time, and backups of the data folder, which hold them unredacted.
+   does not reuse it; a refused resume switches to the recap. A task whose message held a masked value, or that is
+   tainted, never resumes natively and loses its transcripts when it closes. Not settled: retention of the transcripts of
+   a task kept for a long time, and backups of the data folder, which hold them unredacted.
 3. **Our own compaction.** Choose thresholds based on measured context, keep recent exchanges and summarize objectives,
    decisions, evidence, errors and remaining work. Save the new context before switching. Disable native compaction only
    when this path is reliable. Use documented controls and native branch/resume operations; do not manually rewrite

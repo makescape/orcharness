@@ -31,8 +31,8 @@ replayed: the next user message restarts it. If stopped by termorcharness (cap, 
 **Resume.** Since 01/12/2026 (parity gap 2) a restarted engine goes on in its own conversation when it keeps its
 sessions (`Engine::loads_sessions`): Claude Code and an ACP agent that declares `loadSession` (OpenCode). The new engine is
 connected with `restart_recap` in its notes, as before, then `resume_natively` (`engine_restart.rs`) loads the session the
-journal names (`native_session`: the last `engine.<id>.session`, none after `task.engine_changed` or
-`checkpoint.restored`), with the notes that session was opened with and its journaled cost: one attempt. Loaded, the
+journal names (`native_session`: the last `engine.<id>.session`, none after a change of engine, account or permission mode, a
+checkpoint restore or a rebase, nor for a task that saw a secret; [task-runtime.md](task-runtime.md#history-and-resume)), with the notes that session was opened with and its journaled cost: one attempt. Loaded, the
 recap is never used, `engine.<id>.resume` is journaled, and the first prompt starts with `RESUMED_NOTE`
 (`termorcharness-core`, `engine.rs`: the conversation is restored, the Python kernel may be new). A session the engine
 refuses or no longer has leaves the engine on the recap, in a new session. Codex threads stay `ephemeral` and a Codex
