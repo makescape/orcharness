@@ -18,6 +18,16 @@ static KERNEL_ENGINE_IDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         .collect()
 });
 
+/// What a native session may start: every engine but the native ACP agents on trial, which
+/// no session delegates to yet (`docs/agents/acp-native-agents.md`, milestone 1).
+static NATIVE_SESSION_ENGINE_IDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    ENGINES
+        .iter()
+        .filter(|entry| !(entry.native && entry.trial))
+        .map(|entry| entry.id)
+        .collect()
+});
+
 /// What a session on a declarative instance may start (`providers.declarative`, on
 /// since it started): every kernel engine, and its own driver on its own instance, as
 /// an OpenRouter session starts OpenRouter's. No other session is offered that driver.
@@ -54,7 +64,7 @@ impl EngineChoice {
         }
         match self.isolation() {
             Isolation::Kernel => KERNEL_ENGINE_IDS.as_slice(),
-            Isolation::Native => ENGINE_IDS.as_slice(),
+            Isolation::Native => NATIVE_SESSION_ENGINE_IDS.as_slice(),
         }
     }
 
@@ -97,10 +107,10 @@ mod tests {
     use crate::engines::ENGINE_IDS;
 
     #[test]
-    fn only_the_native_opencode_driver_acts_outside_the_kernel() {
+    fn only_the_native_drivers_act_outside_the_kernel() {
         for id in ENGINE_IDS.iter() {
             let engine = EngineChoice::parse(id).unwrap();
-            let expected = if *id == "opencode" {
+            let expected = if ["opencode", "agy"].contains(id) {
                 Isolation::Native
             } else {
                 Isolation::Kernel

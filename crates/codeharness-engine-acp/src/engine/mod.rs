@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-mod turn;
+pub(crate) mod turn;
 
 fn err(error: impl std::fmt::Display) -> EngineError {
     EngineError(error.to_string())

@@ -37,6 +37,7 @@ pub(super) fn entry() -> Entry {
             tokens: "/usage/totalTokens",
         },
         native: false,
+        trial: false,
         driver: Driver::Api { connect, models },
         program: None,
     }
@@ -108,6 +109,7 @@ pub(super) fn compatible_entry() -> Entry {
             tokens: "/usage/totalTokens",
         },
         native: false,
+        trial: false,
         driver: Driver::Api {
             connect: declarative::connect,
             models: declarative::models,

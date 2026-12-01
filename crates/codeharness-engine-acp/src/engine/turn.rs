@@ -18,7 +18,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 /// prompt cannot be told apart: the ceiling bounds that. Everything else extends nothing: tool
 /// calls (their ids can repeat) and their progress, usage, mode, command and plan updates,
 /// requests, another session's updates, and any notification not listed here.
-fn model_activity(update: &Value) -> bool {
+pub(crate) fn model_activity(update: &Value) -> bool {
     matches!(
         update["sessionUpdate"].as_str(),
         Some("agent_message_chunk" | "agent_thought_chunk")
@@ -279,7 +279,7 @@ impl AcpEngine {
 /// The `usage` of an ACP turn, for the budget. ACP does not say whether its input
 /// includes what was read from the cache, nor its output the reasoning: both are
 /// counted apart, the larger reading, rather than too little.
-fn turn_tokens(usage: &Value, model: Option<String>) -> TokenUsage {
+pub(crate) fn turn_tokens(usage: &Value, model: Option<String>) -> TokenUsage {
     let field = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     TokenUsage {
         model,

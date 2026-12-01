@@ -35,6 +35,7 @@ pub(super) fn entry(agent: &'static AcpAgent) -> Entry {
             tokens: "/usage/totalTokens",
         },
         native: false,
+        trial: true,
         driver: Driver::Acp(agent),
         // An agent codeharness sets up has its program chosen like Codex's (DEV-ESC-82).
         program: agent.setup.map(|setup| ProgramSpec {

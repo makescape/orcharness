@@ -18,6 +18,14 @@ thiserror.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+# The Job Object that holds a native agent's process tree (`native/tree.rs`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+] }
+
 [dev-dependencies]
 codeharness-sandbox.workspace = true
 tempfile.workspace = true
