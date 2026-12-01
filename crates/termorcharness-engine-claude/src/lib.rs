@@ -444,6 +444,13 @@ impl ClaudeConfig {
         }
     }
 
+    /// Claude Code keeps its session on disk: asked for (`persist_session`, by the host or
+    /// `runtime.context`), and never on the CLI account, whose folder is the machine's
+    /// `~/.claude`, outside what termorcharness removes.
+    pub fn keeps_sessions(&self) -> bool {
+        self.persist_session && !self.account.is_cli()
+    }
+
     /// Auto always requests a sandboxed kernel. Only a sandbox backend can confine it.
     pub fn configure_auto_classifier(&mut self, flags: &Flags, confinement: Option<Confinement>) {
         self.auto_may_skip_classifier =
@@ -624,7 +631,7 @@ impl ClaudeConfig {
             "stream-json",
             "--disable-slash-commands",
         ]);
-        if !self.persist_session {
+        if !self.keeps_sessions() {
             command.arg("--no-session-persistence");
         }
         let (session, resume) = match self.sdk_bridge {
@@ -637,13 +644,13 @@ impl ClaudeConfig {
         if let Some(id) = self
             .resume_session
             .as_ref()
-            .filter(|_| self.persist_session)
+            .filter(|_| self.keeps_sessions())
         {
             command.arg(resume).arg(id);
         } else if let Some(id) = self
             .requested_session
             .as_ref()
-            .filter(|_| self.persist_session)
+            .filter(|_| self.keeps_sessions())
         {
             command.arg(session).arg(id);
         }
@@ -996,6 +1003,37 @@ mod tests {
             "the real home stays"
         );
         assert!(envs.contains(&("ANTHROPIC_API_KEY_TERMORCHARNESS_TEST".into(), None)));
+    }
+
+    /// The CLI account never keeps a session in the user's `~/.claude`, whatever asks for
+    /// it: the host, or `runtime.context` through the SDK bridge (`enable_runtime`).
+    #[test]
+    fn the_cli_account_never_keeps_a_session_even_under_the_runtime_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::for_account(dir.path(), &accounts::AccountId::cli());
+        config.program = vec!["/bin/sh".into()];
+        config.sdk_bridge = Some(dir.path().join("termorcharness-claude-sdk"));
+        config.persist_session = true;
+        config.harness_compaction = true;
+        config.requested_session = Some("11111111-2222-4333-a444-555555555555".into());
+        config.resume_session = Some("66666666-2222-4333-a444-555555555555".into());
+        assert!(!config.keeps_sessions());
+        let args: Vec<String> = config
+            .agent_command(dir.path(), Duration::from_secs(1))
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|a| a == "--no-session-persistence"),
+            "{args:?}"
+        );
+        for flag in [
+            "--termorcharness-sdk-session",
+            "--termorcharness-sdk-resume",
+        ] {
+            assert!(!args.iter().any(|a| a == flag), "{flag} : {args:?}");
+        }
     }
 
     /// Native Claude Code on the CLI's login leaves the user's settings and MCP

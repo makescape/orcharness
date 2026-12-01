@@ -2,7 +2,8 @@ import { EventEmitter } from 'node:events'
 import { z } from 'zod'
 import packageJson from '../package.json'
 
-export const VERSION = 1
+// 2: `--termorcharness-sdk-harness-compaction`, and a kept session no longer turns compaction off.
+export const VERSION = 2
 export const SDK_VERSION = z.string().regex(/^\d+\.\d+\.\d+$/)
   .parse(packageJson.dependencies['@anthropic-ai/claude-agent-sdk'])
 

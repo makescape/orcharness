@@ -181,3 +181,9 @@ test('output the host never read in time is a failure, not a clean exit', async 
   expect(result.whole).toBe(false)
   expect(result.code).toBe(1)
 }, 15_000)
+
+test('the bridge says the protocol it speaks without starting anything', async () => {
+  const child = Bun.spawn([process.execPath, main, '--termorcharness-sdk-protocol'], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
+  expect(await child.exited).toBe(0)
+  expect(JSON.parse(await new Response(child.stdout).text())).toMatchObject({ bridgeVersion: 2 })
+})

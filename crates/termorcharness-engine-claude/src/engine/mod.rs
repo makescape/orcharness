@@ -222,7 +222,7 @@ pub struct ClaudeEngine {
 /// A new id for a session Claude Code keeps (`--session-id`, the SDK's `sessionId`): known
 /// before it starts, so the task journals it before anything of its first turn can fail.
 fn reserve_session(config: &mut ClaudeConfig) -> Option<String> {
-    if !config.persist_session || config.resume_session.is_some() {
+    if !config.keeps_sessions() || config.resume_session.is_some() {
         return config.resume_session.clone();
     }
     let id = config.requested_session.get_or_insert_with(client_uuid);
@@ -885,10 +885,13 @@ impl Engine for ClaudeEngine {
             }
         }
     }
-    /// Its sessions are kept (`persist_session`) where termorcharness keeps the account's
-    /// files: never for a web search.
+    /// Its sessions are kept ([`ClaudeConfig::keeps_sessions`]) where termorcharness keeps the
+    /// account's files: never for a web search nor on the CLI account.
     fn loads_sessions(&self) -> bool {
-        self.config.persist_session && self.web_search.is_none()
+        self.config.keeps_sessions() && self.web_search.is_none()
+    }
+    fn session_cost(&self) -> Option<f64> {
+        self.session_cost_usd
     }
     fn set_session_cost(&mut self, usd: f64) {
         if usd.is_finite() && usd >= 0.0 {
