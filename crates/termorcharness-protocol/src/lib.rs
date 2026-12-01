@@ -61,6 +61,9 @@ pub enum ToKernel {
         id: u64,
         path: String,
         limit: u64,
+        /// How long the harness waits for it: a snapshot that took longer is not
+        /// tried again by the kernel until a name is bound to another object.
+        budget_ms: u64,
     },
     /// Right after `ready`: load the snapshot the harness copied to `path`, only if its
     /// bytes hash to `sha256`. Answered by [`FromKernel::Restored`].
@@ -90,6 +93,9 @@ pub enum SkipReason {
     Unpicklable,
     /// Over what was left of the snapshot's cap.
     TooLarge,
+    /// An object of a library whose reducer copies it whole in memory (torch…), of no
+    /// cheap size: not pickled, so that the snapshot cannot exhaust the kernel's memory.
+    SizeUnknown,
     /// Saved, but loading it failed (a library changed, a device is gone).
     LoadFailed,
 }
@@ -155,6 +161,9 @@ pub enum FromKernel {
         sha256: String,
         #[serde(default)]
         failed: bool,
+        /// Not tried: the same namespace as a snapshot that went past `budget_ms`.
+        #[serde(default)]
+        slow: bool,
     },
     /// The answer to [`ToKernel::Restore`]. `refused`: the file did not match its
     /// hash, or was larger than the limit; nothing was loaded.

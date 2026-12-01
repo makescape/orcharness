@@ -1539,11 +1539,13 @@ class _CappedFile:
         self.used = 0
 
     def write(self, chunk):
-        if self.used + len(chunk) > self.limit:
+        # Protocol 5 hands an array's buffer over as a `PickleBuffer`, which has no len().
+        size = memoryview(chunk).nbytes
+        if self.used + size > self.limit:
             raise _TooLarge
         self.file.write(chunk)
-        self.used += len(chunk)
-        return len(chunk)
+        self.used += size
+        return size
 
     def left(self):
         return self.limit - self.used
@@ -1562,24 +1564,59 @@ def _defined_in_cell(value):
             and globals().get(getattr(value, "__qualname__", "")) is not value)
 
 
-def _size_hint(value):
+# Libraries whose reducers copy an object whole in memory before pickle writes a byte:
+# one of their objects whose size is not cheap to know is not pickled at all.
+COPYING_REDUCERS = ("torch", "tensorflow", "jax", "jaxlib")
+# A container's items looked at for a size, one level deep, up to this many.
+SIZED_ITEMS = 10000
+# The namespace of the last snapshot that went past the harness's time: not tried again
+# until a name is bound to another object.
+_slow_snapshot = None
+
+
+def _own_size(value):
     """What a value plainly takes when it is cheap to know (bytes, strings, arrays,
-    DataFrames), so that one over the cap is skipped before any pickling."""
+    DataFrames); None for an object of a copying library whose size is not; else 0."""
     try:
         if isinstance(value, (bytes, bytearray, str)):
             return len(value)
         nbytes = getattr(value, "nbytes", None)
         if isinstance(nbytes, int):
             return nbytes
-        if type(value).__module__.startswith("pandas") and hasattr(value, "memory_usage"):
+        module = type(value).__module__ or ""
+        if module.startswith("pandas") and hasattr(value, "memory_usage"):
             usage = value.memory_usage(index=True, deep=False)
             return int(usage.sum() if hasattr(usage, "sum") else usage)
+        if module.split(".")[0] in COPYING_REDUCERS:
+            return None
     except Exception:
         pass
     return 0
 
 
+def _size_hint(value):
+    """`_own_size`, or for a dict, list or tuple the sum of its items' (a `state_dict`
+    of tensors): None when one of them cannot be bounded."""
+    size = _own_size(value)
+    if size != 0 or not isinstance(value, (dict, list, tuple)) or len(value) > SIZED_ITEMS:
+        return size
+    total = 0
+    for item in (value.values() if isinstance(value, dict) else value):
+        part = _own_size(item)
+        if part is None:
+            return None
+        total += part
+    return total
+
+
 def _snapshot(message, namespace):
+    global _slow_snapshot
+    names = [(name, value) for name, value in list(namespace.items()) if _state_name(name)]
+    key = tuple((name, id(value)) for name, value in names)
+    if key == _slow_snapshot:
+        return {"failed": True, "slow": True}
+    started = time.monotonic()
+    _slow_snapshot = key
     path = message["path"]
     try:
         os.unlink(path)
@@ -1590,14 +1627,16 @@ def _snapshot(message, namespace):
     with os.fdopen(fd, "w+b") as file:
         out = _CappedFile(file, int(message["limit"]))
         out.write(STATE_MAGIC)
-        for name, value in list(namespace.items()):
-            if not _state_name(name):
-                continue
+        for name, value in names:
             module = isinstance(value, types.ModuleType)
             if not module and _defined_in_cell(value):
                 skipped.append({"name": name, "reason": "defined_in_cell"})
                 continue
-            if not module and _size_hint(value) > out.left():
+            size = None if module else _size_hint(value)
+            if not module and size is None:
+                skipped.append({"name": name, "reason": "size_unknown"})
+                continue
+            if not module and size > out.left():
                 skipped.append({"name": name, "reason": "too_large"})
                 continue
             encoded = name.encode("utf-8")
@@ -1628,6 +1667,11 @@ def _snapshot(message, namespace):
         digest = hashlib.sha256()
         while chunk := file.read(STATE_CHUNK):
             digest.update(chunk)
+    # Within the harness's time: tried again at the next one whatever happens. An
+    # interrupt or a slow snapshot leaves the key set.
+    budget = message.get("budget_ms")
+    if budget is None or time.monotonic() - started <= int(budget) / 1000:
+        _slow_snapshot = None
     return {"saved": sorted(saved)[:STATE_NAMES], "skipped": skipped[:STATE_NAMES],
             "bytes": out.used, "sha256": digest.hexdigest()}
 

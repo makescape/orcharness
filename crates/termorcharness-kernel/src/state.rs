@@ -154,6 +154,7 @@ impl Restored {
                     SkipReason::DefinedInCell => "defined in a cell",
                     SkipReason::Unpicklable => "cannot be pickled",
                     SkipReason::TooLarge => "over the size cap",
+                    SkipReason::SizeUnknown => "its size cannot be bounded",
                     SkipReason::LoadFailed => "failed to load",
                 };
                 format!("{} ({why})", skip.name)
@@ -277,6 +278,7 @@ impl KernelState {
             id,
             path: exchange.to_string_lossy().into_owned(),
             limit: STATE_LIMIT,
+            budget_ms: config.exec_timeout.as_millis() as u64,
         });
         let answer = match asked {
             Ok(()) => kernel.state_answer(id, config.exec_timeout, config.interrupt_grace),
@@ -326,8 +328,11 @@ impl KernelState {
                     Err(Keep::Failed) => saved.error = Some("failed"),
                 }
             }
+            // The same namespace as one that went past its time: not tried again.
+            Answer::Frame(FromKernel::Saved { slow: true, .. }) | Answer::TimedOut => {
+                saved.error = Some("timed_out")
+            }
             Answer::Frame(_) => saved.error = Some("failed"),
-            Answer::TimedOut => saved.error = Some("timed_out"),
             Answer::Dead => {
                 // The kernel is gone with its variables: so is their snapshot.
                 self.discard();
@@ -355,20 +360,23 @@ impl KernelState {
         if holds_secret(&payload) {
             return Err(Keep::Secret);
         }
-        if self.stored_sha256().as_deref() == Some(header.sha256.as_str()) {
+        // The same bytes and the same names left out: the stored file says it already.
+        if self.stored_header().is_some_and(|stored| {
+            stored.sha256 == header.sha256 && stored.skipped == header.skipped
+        }) {
             return Ok(());
         }
         Ok(self.write(header, &payload)?)
     }
 
-    /// The hash the stored snapshot's header gives, if it reads.
-    fn stored_sha256(&self) -> Option<String> {
+    /// The stored snapshot's header, if it reads.
+    fn stored_header(&self) -> Option<Header> {
         let mut line = Vec::new();
         BufReader::new(File::open(self.dir.join(SNAPSHOT)).ok()?)
             .take(HEADER_LIMIT)
             .read_until(b'\n', &mut line)
             .ok()?;
-        Some(serde_json::from_slice::<Header>(&line).ok()?.sha256)
+        serde_json::from_slice(&line).ok()
     }
 
     fn write(&self, header: &Header, payload: &[u8]) -> io::Result<()> {
@@ -513,37 +521,57 @@ enum Answer {
 }
 
 impl Kernel {
-    /// The answer `id` to a snapshot or a restore.
+    /// The answer `id` to a snapshot or a restore; a dead kernel is killed (reaped).
     fn state_answer(&mut self, id: u64, timeout: Duration, grace: Duration) -> Answer {
-        let mut deadline = Instant::now() + timeout;
-        let mut interrupted = false;
-        loop {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(wait) {
-                Ok(Event::Frame(
-                    answer @ (FromKernel::Saved { id: got, .. }
-                    | FromKernel::Restored { id: got, .. }),
-                )) if got == id => return Answer::Frame(answer),
-                // A CPU cap flagged for the cell that just ended: not this kernel's end.
-                Ok(
-                    Event::Frame(_)
-                    | Event::Limit {
-                        breach: Breach::Cpu { .. },
-                        ..
-                    },
-                ) => {}
-                Ok(Event::Limit { .. } | Event::Closed(_))
-                | Err(RecvTimeoutError::Disconnected) => {
-                    self.kill();
-                    return Answer::Dead;
-                }
-                Err(RecvTimeoutError::Timeout) if !interrupted && !grace.is_zero() => {
-                    interrupted = true;
-                    let _ = self.send(&ToKernel::Interrupt { id });
-                    deadline = Instant::now() + grace;
-                }
-                Err(RecvTimeoutError::Timeout) => return Answer::TimedOut,
+        let writer = std::sync::Arc::clone(&self.writer);
+        let interrupt = || {
+            if let Ok(mut writer) = writer.lock() {
+                let _ =
+                    termorcharness_protocol::write_frame(&mut *writer, &ToKernel::Interrupt { id });
             }
+        };
+        let answer = next_answer(&self.events, id, timeout, grace, interrupt);
+        if matches!(answer, Answer::Dead) {
+            self.kill();
+        }
+        answer
+    }
+}
+
+/// Waits on the kernel's events for the answer `id`: past `timeout`, `interrupt` once,
+/// then `grace` more.
+fn next_answer(
+    events: &std::sync::mpsc::Receiver<Event>,
+    id: u64,
+    timeout: Duration,
+    grace: Duration,
+    interrupt: impl Fn(),
+) -> Answer {
+    let mut deadline = Instant::now() + timeout;
+    let mut interrupted = false;
+    loop {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match events.recv_timeout(wait) {
+            Ok(Event::Frame(
+                answer @ (FromKernel::Saved { id: got, .. } | FromKernel::Restored { id: got, .. }),
+            )) if got == id => return Answer::Frame(answer),
+            // A CPU cap flagged for the cell that just ended: not this kernel's end.
+            Ok(
+                Event::Frame(_)
+                | Event::Limit {
+                    breach: Breach::Cpu { .. },
+                    ..
+                },
+            ) => {}
+            Ok(Event::Limit { .. } | Event::Closed(_)) | Err(RecvTimeoutError::Disconnected) => {
+                return Answer::Dead
+            }
+            Err(RecvTimeoutError::Timeout) if !interrupted && !grace.is_zero() => {
+                interrupted = true;
+                interrupt();
+                deadline = Instant::now() + grace;
+            }
+            Err(RecvTimeoutError::Timeout) => return Answer::TimedOut,
         }
     }
 }
@@ -614,6 +642,70 @@ mod tests {
         std::fs::write(state.dir.join(SNAPSHOT), &file).unwrap();
         assert!(state.keep(&exchange, &header(b"values"), &none).is_ok());
         assert_eq!(snapshot(&state.dir), file);
+        // The same bytes, other names left out: the header is written again.
+        let mut other = header(b"values");
+        other.skipped = vec![StateSkip {
+            name: "big".into(),
+            reason: SkipReason::TooLarge,
+        }];
+        assert!(state.keep(&exchange, &other, &none).is_ok());
+        assert_eq!(state.stored_header().unwrap().skipped, other.skipped);
+    }
+
+    /// While the harness waits on a snapshot, a CPU cap flagged for the cell that just
+    /// ended is not the kernel's end; a memory cap, which stopped it, is.
+    #[test]
+    fn a_cpu_flag_of_the_last_cell_does_not_end_the_snapshot() {
+        let saved = |id| {
+            Event::Frame(FromKernel::Saved {
+                id,
+                saved: Vec::new(),
+                skipped: Vec::new(),
+                bytes: 0,
+                sha256: String::new(),
+                failed: false,
+                slow: false,
+            })
+        };
+        let (sent, events) = std::sync::mpsc::channel();
+        let cpu = Breach::Cpu {
+            limit_ms: 1,
+            used_ms: 2,
+        };
+        sent.send(Event::Limit {
+            exec_id: 3,
+            breach: cpu,
+        })
+        .unwrap();
+        sent.send(saved(6)).unwrap();
+        sent.send(saved(7)).unwrap();
+        let wait = Duration::from_secs(5);
+        assert!(matches!(
+            next_answer(&events, 7, wait, wait, || {}),
+            Answer::Frame(FromKernel::Saved { id: 7, .. })
+        ));
+        let memory = Breach::Memory {
+            limit_bytes: 1,
+            used_bytes: 2,
+        };
+        sent.send(Event::Limit {
+            exec_id: 0,
+            breach: memory,
+        })
+        .unwrap();
+        assert!(matches!(
+            next_answer(&events, 8, wait, wait, || {}),
+            Answer::Dead
+        ));
+        // No answer: interrupted once, then given up, the kernel left alone.
+        let interrupts = std::cell::Cell::new(0);
+        let short = Duration::from_millis(20);
+        assert!(matches!(
+            next_answer(&events, 9, short, short, || interrupts
+                .set(interrupts.get() + 1)),
+            Answer::TimedOut
+        ));
+        assert_eq!(interrupts.get(), 1);
     }
 
     /// A FIFO planted where the kernel's file should be neither blocks the harness

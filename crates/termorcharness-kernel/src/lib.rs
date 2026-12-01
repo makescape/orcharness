@@ -508,12 +508,61 @@ except ValueError:
 else:
     raise AssertionError('a damaged snapshot was loaded')
 assert not os.path.exists(marker)
+
+def roundtrip(ns, limit=1 << 20):
+    saved = _snapshot({'path': path, 'limit': limit, 'budget_ms': 60000}, ns)
+    fresh = {}
+    if saved.get('saved'):
+        size = os.path.getsize(path)
+        assert _restore({'path': path, 'sha256': saved['sha256'], 'limit': size}, fresh)['failed'] == []
+    return saved, fresh
+
+# Protocol 5 hands a large buffer over as a PickleBuffer, which has no len().
+saved, fresh = roundtrip({'buffer': pickle.PickleBuffer(bytearray(b'b' * 100 * 1024))})
+assert saved['saved'] == ['buffer'] and saved['skipped'] == [], saved
+assert bytes(fresh['buffer']) == b'b' * 100 * 1024
+
+# A copying library's object of no cheap size, alone or in a dict, is never reduced.
+class Module:
+    reduced = 0
+    def __reduce__(self):
+        Module.reduced += 1
+        return (dict, ())
+Module.__module__ = 'torch.nn.modules.module'
+class Sized(Counted):
+    nbytes = 600
+saved, _ = roundtrip({'model': Module(), 'state_dict': {'w': Module()},
+                      'parts': {0: Sized(), 1: Sized()}}, limit=1000)
+assert saved['skipped'] == [{'name': 'model', 'reason': 'size_unknown'},
+                            {'name': 'state_dict', 'reason': 'size_unknown'},
+                            {'name': 'parts', 'reason': 'too_large'}], saved
+assert Module.reduced == 0 and Counted.pickled == 0
+
+# Past the harness's time, the same namespace is not tried again; a name bound anew is.
+ns = {'x': 1}
+first = _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': -1}, ns)
+assert 'failed' not in first, first
+assert _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns) == {'failed': True, 'slow': True}
+ns['x'] = 2
+assert 'failed' not in _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns)
+
+try:
+    import numpy, pandas
+except ImportError:
+    print('pandas absent: DataFrame case not run')
+else:
+    frame = pandas.DataFrame({'a': numpy.arange(100_000), 'b': numpy.ones(100_000)})
+    saved, fresh = roundtrip({'frame': frame}, limit=64 << 20)
+    assert saved['saved'] == ['frame'], saved
+    assert fresh['frame'].equals(frame)
+    print('pandas', pandas.__version__, 'DataFrame restored')
 "#,
                 concat!(env!("CARGO_MANIFEST_DIR"), "/kernel"),
                 &dir.path().to_string_lossy(),
             ])
             .output()
             .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
         assert!(
             output.status.success(),
             "{}",
