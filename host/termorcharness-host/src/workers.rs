@@ -47,6 +47,13 @@ impl HostWorkers {
     }
 }
 
+/// RETIRED(wp6): the plan auto-advance admission check is gone from [`HostWorkers`]; this
+/// keeps `Session::blocks_plan_admission` (`session.rs`, WP2) linked until WP6 deletes both.
+#[allow(dead_code)] // RETIRED(wp6)
+fn retired_plan_admission(session: &Session) -> bool {
+    session.blocks_plan_admission()
+}
+
 impl WorkerSource for HostWorkers {
     fn home_engine(&self) -> String {
         self.home
@@ -98,45 +105,6 @@ impl WorkerSource for HostWorkers {
             permission_mode: None,
         };
         let mut sessions = self.sessions();
-        if self.harness.plan_auto_advance_enabled() {
-            let events = self
-                .harness
-                .journal()
-                .task_events(&task_id)
-                .map_err(|error| error.to_string())?;
-            let created = events
-                .iter()
-                .find(|event| event.kind == "task.created")
-                .ok_or("travailleur non enregistré")?;
-            if created.payload["worker"]["attempt"] == 1 {
-                if sessions
-                    .get(&start.coordinator)
-                    .is_none_or(Session::blocks_plan_admission)
-                {
-                    return Err("le coordinateur est arrêté ou fermé : admission suspendue".into());
-                }
-                if sessions.contains_key(&task_id)
-                    || created.payload["instance"].as_str() != Some(bound.id.to_string().as_str())
-                    || created.payload["account"].as_str()
-                        != choice
-                            .has_accounts()
-                            .then(|| bound.account.to_string())
-                            .as_deref()
-                {
-                    return Err("la session ou l’instance autorisée du travailleur a changé".into());
-                }
-                if let Some(system) = task.system_binding() {
-                    if self
-                        .harness
-                        .inspect_system(&system.id)
-                        .map_err(|error| error.to_string())?
-                        .revoked
-                    {
-                        return Err("le système d’orchestration a été révoqué".into());
-                    }
-                }
-            }
-        }
         crate::maintenance::refuse_during(&self.updates, choice.id())?;
         let session = Session::spawn(
             Arc::clone(&self.harness),
