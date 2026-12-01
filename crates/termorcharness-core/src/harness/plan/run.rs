@@ -102,9 +102,38 @@ struct Declare {
     tasks: Vec<PlanNode>,
 }
 
+/// Only plans of a removed feature are left open: resuming would move none of them.
+fn only_retired_open(plans: &[ReplayedPlan]) -> bool {
+    let open = |retired: bool| {
+        plans
+            .iter()
+            .any(|plan| plan.retired == retired && !plan.view.finished())
+    };
+    open(true) && !open(false)
+}
+
 impl Harness {
     pub fn plan_is_paused(&self, task_id: &str) -> Result<bool, HarnessError> {
         Ok(plan_paused(&self.events_of(task_id)?))
+    }
+
+    /// What `wait` tells the model of paused plan admissions: to resume the plan, unless
+    /// only retired plans are open, whose resume [`Self::set_plan_paused`] refuses.
+    pub(in crate::harness) fn paused_plan_note(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<&'static str>, HarnessError> {
+        let events = self.events_of(task_id)?;
+        if !plan_paused(&events) {
+            return Ok(None);
+        }
+        Ok(Some(if only_retired_open(&replayed(&events)) {
+            "Plan admissions are paused by the user, and the plans still open use a removed \
+             orchestration feature: they never advance again and cannot be resumed. Declare a \
+             new plan for their remaining steps."
+        } else {
+            "Plan admissions are paused by the user; resume the plan to continue."
+        }))
     }
 
     /// Pause or resume admissions for a coordinator. The event is written while
@@ -120,12 +149,7 @@ impl Harness {
             return Err(HarnessError::Plan("aucun plan pour cette tâche".into()));
         }
         // Resuming would announce a plan that moves on while only retired ones are left.
-        let open = |retired: bool| {
-            plans
-                .iter()
-                .any(|plan| plan.retired == retired && !plan.view.finished())
-        };
-        if !paused && open(true) && !open(false) {
+        if !paused && only_retired_open(&plans) {
             return Err(HarnessError::Plan(RETIRED_PLAN.into()));
         }
         if plan_paused(&events) != paused {

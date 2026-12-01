@@ -493,3 +493,39 @@ fn a_plan_of_a_removed_feature_is_never_advanced() {
         .unwrap();
     at.harness.close_task(task).unwrap();
 }
+
+/// `wait` never advises resuming a paused plan that only a removed feature could advance:
+/// `harness_plan_control` refuses that resume, so `wait` says to declare a new plan.
+#[test]
+fn wait_does_not_advise_resuming_a_paused_retired_plan() {
+    let Some(at) = setup() else { return };
+    let mut task = coordinator(&at, "plan-retired-paused");
+    at.harness
+        .journal()
+        .append(
+            "plan-retired-paused",
+            Some(1),
+            "plan.declared",
+            json!({ "plan": "p1", "automatic": {}, "nodes": [
+                { "id": "a", "title": "a", "prompt": write("a.txt", "a\n") }
+            ]}),
+        )
+        .unwrap();
+    at.harness
+        .journal()
+        .append("plan-retired-paused", None, "plan.paused", json!({}))
+        .unwrap();
+    assert!(at
+        .harness
+        .set_plan_paused("plan-retired-paused", false)
+        .is_err());
+    let mut engine = ScriptedEngine::new(vec![tool("wait", "wait", json!({"timeout":1}))]);
+    at.harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap();
+    let said = answer(&at.harness, "plan-retired-paused", "wait");
+    assert!(said.contains("admissions are paused"), "{said}");
+    assert!(!said.contains("resume the plan"), "{said}");
+    assert!(said.contains("Declare a new plan"), "{said}");
+    at.harness.close_task(task).unwrap();
+}
