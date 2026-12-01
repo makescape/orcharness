@@ -433,7 +433,7 @@ fn the_key_of_an_instance_is_masked_at_every_start_of_its_engine() {
     // A restart reads the vault again: the new key is masked, the old one still is.
     drop(
         launch
-            .connect(&harness, &mut task, Some("recap".into()))
+            .connect(&harness, &mut task, Some("recap".into()), false)
             .unwrap(),
     );
     assert!(!leaked(ROTATED) && !leaked(KEY));
