@@ -362,7 +362,7 @@ mod tests {
 
     fn read(path: &Path) -> Result<Option<String>, String> {
         let dir = path.parent().unwrap().join("scratch");
-        version::read(path, &dir)
+        version::read_engine("codex", path, &dir, false)
     }
 
     #[test]

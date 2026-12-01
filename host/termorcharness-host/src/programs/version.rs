@@ -28,34 +28,21 @@ fn key(program: &Path, acp: bool) -> Option<Key> {
         .then(|| (real, meta.len(), meta.modified().ok(), acp))
 }
 
-/// The version `program` prints; `Ok(None)` when it prints none. `scratch` is a private
-/// folder of termorcharness's, its home for the call.
-pub fn read(program: &Path, scratch: &Path) -> Result<Option<String>, String> {
-    read_version(program, scratch, false, false)
-}
-
 pub(crate) fn is_acp(engine: &str) -> bool {
     termorcharness_engine_acp::agent(engine).is_some()
         || termorcharness_engine_acp::native::agent(engine).is_some()
 }
 
-/// Reads a version with the launch policy of the engine it belongs to.
+/// Reads the version with the engine's launch policy; `Ok(None)` when it prints none.
+/// `scratch` is a private folder of termorcharness's, its home for the call.
 pub(crate) fn read_engine(
     engine: &str,
     program: &Path,
     scratch: &Path,
     fresh: bool,
 ) -> Result<Option<String>, String> {
-    read_version(program, scratch, fresh, is_acp(engine))
-}
-
-fn read_version(
-    program: &Path,
-    scratch: &Path,
-    fresh: bool,
-    acp: bool,
-) -> Result<Option<String>, String> {
     let started = Instant::now();
+    let acp = is_acp(engine);
     let key = key(program, acp);
     if !fresh {
         if let Some(key) = &key {
@@ -141,6 +128,11 @@ pub fn parse(printed: &str) -> Option<String> {
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn read(program: &Path, scratch: &Path) -> Result<Option<String>, String> {
+        read_engine("codex", program, scratch, false)
+    }
+
     #[test]
     fn the_version_is_the_first_word_that_reads_as_one() {
         assert_eq!(parse("codex-cli 0.164.0\n").as_deref(), Some("0.164.0"));
@@ -199,14 +191,14 @@ pub(crate) mod tests {
         std::fs::write(&payload, "1.2.4").unwrap();
         assert_eq!(read(&program, &scratch).unwrap().as_deref(), Some("1.2.3"));
         assert_eq!(
-            read_version(&program, &scratch, true, false)
+            read_engine("codex", &program, &scratch, true)
                 .unwrap()
                 .as_deref(),
             Some("1.2.4")
         );
         assert_eq!(read(&program, &scratch).unwrap().as_deref(), Some("1.2.4"));
         std::fs::remove_file(&payload).unwrap();
-        assert!(read_version(&program, &scratch, true, false).is_err());
+        assert!(read_engine("codex", &program, &scratch, true).is_err());
         assert!(read(&program, &scratch).is_err());
     }
 

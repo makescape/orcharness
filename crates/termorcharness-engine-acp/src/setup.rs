@@ -3,13 +3,14 @@
 //! providers (list, sign in from a terminal, sign out). Every command runs with the
 //! agent's own environment, the one of its sessions ([`AcpConfig::side_command`]): its
 //! folders in the data directory, never the user's, and no variable of an engine or of
-//! termorcharness. No secret crosses termorcharness: a key is typed in the agent's own terminal prompt.
+//! termorcharness. The provider key is typed in the agent's own terminal prompt.
 use crate::AcpConfig;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// A command of the agent outside a session (`--version`, `auth list`…) that does not end
@@ -156,7 +157,7 @@ pub use termorcharness_platform::terminal::shell_quote;
 fn text(value: &OsStr) -> io::Result<&str> {
     value
         .to_str()
-        .ok_or_else(|| io::Error::other(format!("valeur non UTF-8 : {value:?}")))
+        .ok_or_else(|| io::Error::other("valeur non UTF-8 dans le script de connexion"))
 }
 
 /// The text of the login script: `env -i` leaves nothing of the terminal's environment
@@ -171,7 +172,7 @@ pub fn login_script_text(
     let mut lines = vec![
         "#!/bin/sh".to_owned(),
         format!("# termorcharness : connexion d’un fournisseur de {agent}."),
-        format!("# La clé se tape ici, dans {agent} : termorcharness ne la voit jamais. Ce fichier ne contient aucun secret."),
+        format!("# La clé se tape ici, dans {agent} : termorcharness ne la voit jamais."),
         format!("cd {} || exit 1", shell_quote(text(cwd.as_os_str())?)),
         "/usr/bin/env -i \\".to_owned(),
         "  TERM=\"${TERM:-xterm-256color}\" \\".to_owned(),
@@ -379,7 +380,7 @@ impl AcpConfig {
     }
 
     /// Writes the script a terminal runs to sign a provider in (`login` of its entry),
-    /// private and without secret, in the agent's folder.
+    /// private from creation because proxy URLs may contain credentials. Vault values stay out.
     pub fn login_script(&self) -> io::Result<LoginScript> {
         let setup = self.setup().map_err(io::Error::other)?;
         let program = self
@@ -391,9 +392,8 @@ impl AcpConfig {
         let env: Vec<_> = command
             .get_envs()
             .filter(|(name, _)| {
-                !crate::PROXY_ENV
+                !["TERM", "COLORTERM", "LANG"]
                     .into_iter()
-                    .chain(["TERM", "COLORTERM", "LANG"])
                     .any(|excluded| crate::same_env_name(name, excluded.as_ref()))
             })
             .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
@@ -412,14 +412,31 @@ impl AcpConfig {
             "login.sh"
         };
         let path = self.work_dir.join(name);
-        let staged = self.work_dir.join(format!("{name}.part"));
-        std::fs::write(&staged, script)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let staged = self
+            .work_dir
+            .join(format!("{name}.{}-{next}.part", std::process::id()));
+        let mut file = termorcharness_platform::private_file(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+        )
+        .open(&staged)?;
+        let written = (|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            }
+            #[cfg(windows)]
+            termorcharness_platform::restrict_file(&staged)?;
+            file.write_all(script.as_bytes())
+        })();
+        drop(file);
+        let published = written.and_then(|()| std::fs::rename(&staged, &path));
+        if published.is_err() {
+            let _ = std::fs::remove_file(&staged);
         }
-        std::fs::rename(&staged, &path)?;
+        published?;
         let command = format!("sh {}", shell_quote(text(path.as_os_str())?));
         Ok(LoginScript { path, command })
     }
@@ -596,8 +613,30 @@ mod tests {
     #[test]
     fn the_login_script_is_private_and_runs_the_login_of_the_entry() {
         use std::os::unix::fs::PermissionsExt;
+        use termorcharness_core::engine_env::{SecretEnv, SecretValue};
+        const PROXY: &str = "http://test-user:p'ass@proxy.invalid:8080";
+        const CA: &str = "/test/private ca.pem";
+        if std::env::var("HTTPS_PROXY").as_deref() != Ok(PROXY)
+            || std::env::var("CURL_CA_BUNDLE").as_deref() != Ok(CA)
+        {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "setup::tests::the_login_script_is_private_and_runs_the_login_of_the_entry",
+                ])
+                .env("HTTPS_PROXY", PROXY)
+                .env("CURL_CA_BUNDLE", CA)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        let config = AcpConfig::new(&AGENT, dir.path());
+        let mut config = AcpConfig::new(&AGENT, dir.path());
+        config.secret_env = SecretEnv::new(vec![(
+            "OPENROUTER_API_KEY".into(),
+            SecretValue::new("dummy-vault-token".into()),
+        )]);
         let script = config.login_script().unwrap();
         assert!(script.path.starts_with(dir.path().join("acp/essai")));
         let mode = std::fs::metadata(&script.path)
@@ -606,8 +645,11 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o700);
         let text = std::fs::read_to_string(&script.path).unwrap();
-        assert!(text.contains("'/bin/echo' 'login'"), "{text}");
-        assert!(text.contains("/usr/bin/env -i"), "{text}");
+        assert!(text.contains("'/bin/echo' 'login'"));
+        assert!(text.contains("/usr/bin/env -i"));
+        assert!(text.contains(&shell_quote(&format!("HTTPS_PROXY={PROXY}"))));
+        assert!(text.contains(&shell_quote(&format!("CURL_CA_BUNDLE={CA}"))));
+        assert!(!text.contains("OPENROUTER_API_KEY") && !text.contains("dummy-vault-token"));
         assert!(script.command.starts_with("sh '"), "{}", script.command);
         // Written again, the same file.
         assert_eq!(config.login_script().unwrap().path, script.path);

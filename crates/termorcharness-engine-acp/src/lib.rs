@@ -267,18 +267,6 @@ impl AcpConfig {
     }
 }
 
-// Their values may contain credentials, so the interactive login script never stores them.
-const PROXY_ENV: [&str; 8] = [
-    "HTTPS_PROXY",
-    "https_proxy",
-    "HTTP_PROXY",
-    "http_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-];
-
 /// Starts an ACP command from an empty environment and adds only shared launch variables.
 /// Callers add the agent's profile or private probe folders afterwards.
 pub fn apply_inherited_env(command: &mut Command) {
@@ -305,9 +293,18 @@ pub fn apply_inherited_env(command: &mut Command) {
         "TERM",
         "COLORTERM",
         // A network that needs a proxy or its own certificate authority.
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
         "NODE_EXTRA_CA_CERTS",
+        "CURL_CA_BUNDLE",
         "NODE_OPTIONS",
         #[cfg(target_os = "macos")]
         "__CF_USER_TEXT_ENCODING",
@@ -319,10 +316,7 @@ pub fn apply_inherited_env(command: &mut Command) {
         "ComSpec",
         #[cfg(windows)]
         "PATHEXT",
-    ]
-    .into_iter()
-    .chain(PROXY_ENV)
-    {
+    ] {
         if let Some(value) =
             std::env::var_os(name).filter(|value| engine_env::passes(name.as_ref(), value))
         {

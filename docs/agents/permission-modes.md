@@ -162,12 +162,12 @@ nested: the flag still applies only to termorcharness mode.
     OpenCode, into the Bun CLI); `LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`.
   - The Codex and Claude Code engine launchers retain `BUN_INSTALL`, `PNPM_HOME` and `npm_config_*`. These are
     installer settings; `BUN_INSTALL` only changes Codex's `CODEX_MANAGED_BY_BUN` indication.
-  - ACP sessions, side commands, login scripts and host maintenance probes start from an empty environment. The
+  - ACP sessions, side commands, login scripts and host version and maintenance probes start from an empty environment. The
     shared allowlist in `termorcharness-engine-acp` includes the login shell's PATH, locale and terminal settings,
-    platform startup variables, proxies, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS` and safe `NODE_OPTIONS`
+    platform startup variables, proxies, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE` and safe `NODE_OPTIONS`
     as checked by `engine_env::passes`. Commands add the agent's profile or private probe folders explicitly.
-    Login scripts take their terminal type and language from the terminal and omit proxy credentials and vault values
-    from the generated file.
+    Login scripts take `TERM`, `COLORTERM` and `LANG` from the terminal and retain the allowlisted proxy and CA variables.
+    The script is private from creation because proxy URLs may contain credentials. Vault values stay out of the file.
   - Journal: `turn.started.engineEnvWithheld` reports names of withheld launcher variables, never values
     (`Engine::withheld_env`). ACP records which tracked host values the prepared session command withheld, including
     `NODE_OPTIONS` when the command excludes it. The field is absent when no tracked variable is excluded.
