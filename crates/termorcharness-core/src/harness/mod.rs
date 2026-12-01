@@ -110,6 +110,7 @@ pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]
 pub use plan::{
     recap_line, replay as replay_plans, worker_node_state, NodeState, NodeView, PlanNode, PlanView,
+    RETIRED_PLAN,
 };
 pub use publish::{GhProgram, PublishRequest, PublishTools, Published, PullRequest, SecretScan};
 pub use python::{KernelPython, PythonEnvOutcome, PythonSource};

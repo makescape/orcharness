@@ -154,8 +154,27 @@ impl HarnessHost {
             .journal()
             .task_events(task_id)
             .map_err(|e| e.to_string())?;
+        let retired = ready
+            .harness
+            .retired_plans_of(task_id)
+            .map_err(|error| error.to_string())?;
         let mut holds = Vec::new();
         for plan in plans {
+            // Never advanced again: resuming it changes nothing, only a new plan does.
+            if retired.contains(&plan.id) {
+                for node in plan.nodes {
+                    if node.state != termorcharness_core::harness::NodeState::Done {
+                        holds.push(termorcharness_rpc::session::PlanHold {
+                            plan: plan.id.clone(),
+                            node: node.node.id,
+                            state: "retired".into(),
+                            reason: termorcharness_core::harness::RETIRED_PLAN.into(),
+                            action: "Déclarer un nouveau plan pour les étapes restantes".into(),
+                        });
+                    }
+                }
+                continue;
+            }
             for node in plan.nodes {
                 let (state, reason, action) = match node.state {
                     termorcharness_core::harness::NodeState::Uncertain => (

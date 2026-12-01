@@ -92,6 +92,10 @@ pub(super) fn coordinator_file_lock(
     Ok(file)
 }
 
+/// Why a plan of a removed feature (automatic, combining or revised) stays where it is.
+pub const RETIRED_PLAN: &str =
+    "ce plan utilise une fonction d’orchestration retirée : il n’avance plus, déclare un nouveau plan pour les étapes restantes";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Declare {
@@ -111,8 +115,18 @@ impl Harness {
         let _file_lock =
             coordinator_file_lock(&self.config.data_dir, task_id).map_err(HarnessError::Plan)?;
         let events = self.events_of(task_id)?;
-        if replay(&events).is_empty() {
+        let plans = replayed(&events);
+        if plans.is_empty() {
             return Err(HarnessError::Plan("aucun plan pour cette tâche".into()));
+        }
+        // Resuming would announce a plan that moves on while only retired ones are left.
+        let open = |retired: bool| {
+            plans
+                .iter()
+                .any(|plan| plan.retired == retired && !plan.view.finished())
+        };
+        if !paused && open(true) && !open(false) {
+            return Err(HarnessError::Plan(RETIRED_PLAN.into()));
         }
         if plan_paused(&events) != paused {
             self.record(
