@@ -2,15 +2,12 @@
 
 # Codeharness
 
-[![CI](https://github.com/makescape/codeharness/actions/workflows/harness.yml/badge.svg?branch=main)](https://github.com/makescape/codeharness/actions/workflows/harness.yml)
-[![macOS package](https://github.com/makescape/codeharness/actions/workflows/package.yml/badge.svg?branch=main)](https://github.com/makescape/codeharness/actions/workflows/package.yml)
-
 Codeharness is a Rust harness that drives coding engines (Claude Code, the Codex CLI, Agent Client Protocol agents such as OpenCode, and OpenRouter models) through one task loop. A task in a Git repository with a commit gets its own worktree; a plain folder is worked in place, and a folder once worked in place stays so even after it becomes a repository with a commit ([session placement](docs/agents/session-placement.md)). In a kernel session (the default, `<engine>@codeharness`) the model runs code through one tool, `run_code` (beside it, delegation and worker tools where those are on), and what it writes runs in a Python kernel. Where a confining backend exists (Seatbelt, Landlock, AppContainer), that kernel is confined in the Plan, Ask and Auto permission modes and not in Full access; on an SSH host that falls back to the `host` backend there is no confinement in any mode. A native session (an engine's own tools, native OpenCode for instance) does not go through that kernel: its tools act outside the kernel, under what the engine itself enforces ([SECURITY.md](SECURITY.md) says what is and is not covered there). The task's events are recorded in a SQLite journal (live text deltas are shown while the model writes and are not journaled: [streaming](docs/agents/streaming.md)). It is the execution backend of the desktop app [Codescape](https://github.com/makescape/codescape), and part of it can be run on its own through the `codeharness` CLI.
 
 ## Platforms
 
-- **macOS on Apple Silicon**: the only packaged target ([package workflow](.github/workflows/package.yml)), sandboxed with Seatbelt.
-- **Linux**: the backend builds and its sandbox (Landlock and user namespaces) is tested in CI, but there is no package. The kernel must have Landlock ABI 4 (Linux 6.7) and allow unprivileged user namespaces; see [Linux](docs/agents/linux.md) for the requirements and for what to do when the sandbox cannot start.
+- **macOS on Apple Silicon**: the only packaged target (`scripts-package.ts`), sandboxed with Seatbelt.
+- **Linux**: the backend builds and its sandbox (Landlock and user namespaces) has its own tests (`crates/codeharness-sandbox/tests/linux.rs`), but there is no package. The kernel must have Landlock ABI 4 (Linux 6.7) and allow unprivileged user namespaces; see [Linux](docs/agents/linux.md) for the requirements and for what to do when the sandbox cannot start.
 - **Windows**: there is a backend (AppContainer), but it has not been verified on a Windows machine ([Windows](docs/agents/windows.md)).
 
 ## Requirements
@@ -26,10 +23,10 @@ Codeharness is a Rust harness that drives coding engines (Claude Code, the Codex
 
 ### Install in Codescape
 
-1. Open a successful [package build](https://github.com/makescape/codeharness/actions/workflows/package.yml) and download the artifact for Apple Silicon. Downloading requires read access to this repository.
-2. In Codescape (its interface is in French), open **Réglages → Extensions → Choisir un paquet…** and select the `codeharness-*.tar.gz` from the artifact. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-codeharness)
+1. Build an archive on an Apple Silicon Mac (below).
+2. In Codescape (its interface is in French), open **Réglages → Extensions → Choisir un paquet…** and select the `codeharness-*.tar.gz` it printed. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-codeharness)
 
-GitHub Actions builds an archive on pushes to `develop` and `main`. To build one locally, clone the repository and run:
+There is no CI: archives are built locally. To build one, clone the repository and run:
 
 ```sh
 git clone https://github.com/makescape/codeharness.git
@@ -71,7 +68,7 @@ The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Appl
 | `cargo test -p codeharness-rpc` | Verify the generated TypeScript contract. |
 | `CODEHARNESS_WRITE_CONTRACT=1 cargo test -p codeharness-rpc typescript` | Regenerate the TypeScript contract. |
 
-The full workspace suite requires the pinned Claude Code and OpenCode binaries installed by [CI](.github/workflows/harness.yml). Native stream tests use a local fake provider. CLI contract tests that allow skips fail when a required binary is missing if `CODEHARNESS_CONTRACT_REQUIRED=1` is set.
+The full workspace suite requires the pinned Claude Code and OpenCode binaries listed in [engine programs](docs/agents/engine-programs.md). Native stream tests use a local fake provider. CLI contract tests that allow skips fail when a required binary is missing if `CODEHARNESS_CONTRACT_REQUIRED=1` is set.
 
 Use an explicit data directory when inspecting a development profile. `cargo run -- status --data <directory>` shows the profile status. `cargo run -- api get "/v1/outcomes?since=24h" --data <directory>` reads recent failures from a running host.
 

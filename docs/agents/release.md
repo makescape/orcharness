@@ -44,27 +44,18 @@ The package is built for the machine that builds it: there is no cross-compilati
 
 ## Targets
 
-Only macOS on Apple Silicon (`aarch64-apple-darwin`) is packaged today: `.github/workflows/package.yml` runs on
-`macos-15`. Linux and Windows have backends in the code (`linux.md`, `windows.md`) but no package and no packaging
-job. The Linux workflow job below runs a list of critical tests, not a package.
+Only macOS on Apple Silicon (`aarch64-apple-darwin`) is packaged today, built locally on such a Mac. Linux and
+Windows have backends in the code (`linux.md`, `windows.md`) but no package.
 
-## Workflows
+## Continuous integration
 
-| Workflow | When | What |
-|---|---|---|
-| `package.yml` | push to `main` or `develop`, manual | Builds the bridge and the archive on `macos-15`, runs the package smoke test on it, then uploads the archive as a workflow artifact. A red test means no artifact. |
-| `harness.yml` | push to `main`, manual; pull requests run only `cargo deny` | On `macos-latest`: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` with the pinned Claude Code and OpenCode installed. On `ubuntu-latest`: the Linux sandbox and a list of critical-path tests. `cargo deny` (advisories, bans, sources) against `deny.toml`. |
-| `contracts.yml` | pull request or push to `main` touching `crates/`, `claude-sdk/`, the compatibility manifest, `Cargo.toml` or `Cargo.lock`; manual | The contract tests of the pinned Codex and Claude Code, and the check that the embedded manifest agrees with the pins. |
-| `contract-drift.yml` | nightly, manual | The latest released engines against the contract tests (below). |
-
-The published archive is built by Codescape's release workflow from the tag, not taken from a `package.yml` artifact
-(according to Codescape's runbook; that workflow is not in this repository).
+There is none: the GitHub Actions workflows were removed on 01/12/2026 (GitHub Actions is refused for this account).
+Every check below, and the validation in `AGENTS.md`, runs locally. The published archive is built by Codescape's
+release workflow from the tag (according to Codescape's runbook; that workflow is not in this repository).
 
 ## Package smoke test
 
-`.github/workflows/package.yml` builds the installable archive, then runs
-`host/codeharness-host/tests/package_smoke.rs` on it before uploading it.
-Locally:
+`host/codeharness-host/tests/package_smoke.rs` checks a built archive. Run it after building:
 
 ```sh
 (cd claude-sdk && bun install --frozen-lockfile && bun run build)
@@ -75,8 +66,7 @@ CODEHARNESS_PACKAGE="$archive" CODEHARNESS_CONTRACT_REQUIRED=1 cargo test -p cod
 `CODEHARNESS_PACKAGE` names the archive or a package folder; without it the test is skipped, and
 `CODEHARNESS_CONTRACT_REQUIRED=1` turns any skip (no package, no sandbox, no Python 3) into a failure.
 
-What runs: the test file is `#![cfg(unix)]`, so on Windows it compiles to zero tests; in CI it runs only on the
-`macos-15` runner of `package.yml`. On macOS or Linux, with a package, it runs three tests against scripted agents
+What runs: the test file is `#![cfg(unix)]`, so on Windows it compiles to zero tests. On macOS or Linux, with a package, it runs three tests against scripted agents
 (`fake_claude.py`, `daemon_codex.py`: no model call, no account), each daemon started as Codescape starts it
 (`--codeharnessd --data <folder>`) in a throwaway folder, with `engine.sandbox` and `kernel.python_env` off in its
 data (the scripted agents live in the checkout, which the engine profile denies); the kernel stays in the machine's
@@ -102,8 +92,8 @@ sandbox. What each asserts:
   kill wait, both pids were sampled, and neither is alive after. It does not check why the cycle failed: an early,
   unrelated failure after both pids are written passes too.
 
-What it does not prove: the real Claude Code and Codex releases (the contract tests and
-`contract-drift.yml` cover those), a sign-in, a model answer, the engine sandbox, the Python environment download,
+What it does not prove: the real Claude Code and Codex releases (the contract tests cover
+those), a sign-in, a model answer, the engine sandbox, the Python environment download,
 Codescape's installer, catalog signature and upgrade path, or any target but the runner's.
 
 A green smoke test, green contracts and green SDK checks are not enough. Before a release, run one real turn per
@@ -113,17 +103,20 @@ bridge.
 
 ## Contract drift
 
-`.github/workflows/contract-drift.yml` runs nightly (03:17 UTC) and on `workflow_dispatch`, never on push or PR: on `macos-latest` it installs the latest released Codex, Claude Code and OpenCode and runs each engine's contract tests against it through `CODEHARNESS_<ENGINE>` and `CODEHARNESS_<ENGINE>_CONTRACT_VERSION` with `CODEHARNESS_CONTRACT_REQUIRED=1` (`scripts-contract-drift.ts` resolves versions and writes the job summary). An engine whose latest release is its pinned version is reported and not rerun.
-A red job means that release breaks codeharness's contract (or could not be installed): its summary gives the pinned and latest versions, the release date and the failing tests. The pin stays; nothing is changed automatically.
-Read the job summary, not the job's colour. A job is green without having tested anything when the latest release is the pinned one (or older) and no candidate was given: every step after the resolution is skipped and the summary says « À jour » or « Non relancé ». A failed resolution, installation or preparatory step turns the job red, and the summary says « Inconnu », « Échec » or « Non exécuté ». Only a summary that says « Réussi » means the contract ran against that version with no test skipped (`CODEHARNESS_CONTRACT_REQUIRED=1`).
-Even then it is evidence for that version on macOS only: to adopt it, follow the revalidation order in [engine programs](engine-programs.md) (embedded compatibility manifest first, then the version constant and its package checksums in this repository), then rerun the workflow that runs the pinned version: `contracts.yml` for Codex and Claude Code, `harness.yml` for OpenCode (it installs the pinned `OPENCODE_VERSION` and runs the workspace tests; `contracts.yml` does not touch OpenCode). `contract-drift` takes an explicit candidate for Codex and Claude Code only.
+To check a newer Codex, Claude Code or OpenCode release against the contract, install it and run its engine's
+contract tests with `CODEHARNESS_<ENGINE>` pointing at the program, `CODEHARNESS_<ENGINE>_CONTRACT_VERSION` set to
+its exact version and `CODEHARNESS_CONTRACT_REQUIRED=1`:
 
-For a reported regression or candidate release, run `contract-drift` manually with an exact
-`codex_version` or `claude_version` (or both). An explicit candidate is tested even if the channel
-has moved on or it is already pinned. The Claude job runs both the CLI and the bundled SDK bridge
-contracts. For a Codex or Claude Code pin change, `contracts.yml` runs on the pull request and verifies that the embedded
-manifest agrees with the tested pins. The workflows provide evidence for a release and leave the pins
-and the public manifest under the normal release process.
+```sh
+cargo test -p codeharness-engine-codex --test contract
+cargo test -p codeharness-engine-claude --test contract --test sdk_contract   # bridge built first
+cargo test -p codeharness-engine-acp --test opencode
+```
+
+The tests are `#![cfg(unix)]`. A pass is evidence for that version on that platform only: to adopt it, follow the
+revalidation order in [engine programs](engine-programs.md) (embedded compatibility manifest first, then the version
+constant and its package checksums in this repository), then rerun the contract tests at the new pin. Nothing changes
+a pin automatically.
 
 ## History
 

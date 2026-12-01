@@ -53,7 +53,7 @@ profile creation goes through the registry and waits up to 30 s on a mutex. A pr
 refuses every task on Windows (fail closed): wrong in that direction it is worse than today, wrong in the other it
 is today. None of these outcomes can be observed without a Windows machine, and an in-process check of the
 AppContainer API alone catches nothing on Windows 11, where it always exists. To write it: on a Windows 11 machine,
-with a per-user and a per-machine install, then in the CI job below.
+with a per-user and a per-machine install.
 Behind `sandbox.windows_guard` (below, B) the host only reads and reports the known preconditions this page records;
 no probe launches anything.
 A trial launch that only reports and refuses nothing, written, reviewed twice and withdrawn, exists behind its own
@@ -335,15 +335,9 @@ would stay a report until it is shown never to fail where kernels start, and onl
 
 ### CI
 
-The `windows` job of `.github/workflows/harness.yml` (`windows-latest`, same triggers as `critical-paths`: push to
-`main` and manual runs) runs clippy for `codeharness-sandbox`, `codeharness-kernel` and `codeharness-platform`, builds
-the launcher and points `CODEHARNESS_SANDBOX_LAUNCHER` at it, then tests those three crates, `tests/fail_closed.rs`,
-`tests/windows_kernel.rs`, `tests/windows_kernel_release.rs` and `kernel_limits::` of `tests/end_to_end/`, with the
-runner's `TEMP` and `TMP` moved out of `C:SERS`. Written on 29/11/2026 from the Linux job and never run: GitHub
-Actions is refused for this account (billing). Only its YAML was checked, and `cargo clippy --target
-x86_64-pc-windows-msvc` for the three crates from macOS; not verified on a Windows machine.
-The tests of `sandbox.windows_guard` are in `tests/appcontainer.rs`, which the sandbox step already runs, and need
-only git, which the runner has: the job was not changed for them, and has run them no more than the rest.
+There is none. A `windows` job written on 29/11/2026 was never run (GitHub Actions is refused for this account) and
+was removed with the other workflows on 01/12/2026. The Windows crates and tests named on this page run locally on a
+Windows machine; `tests/appcontainer.rs` holds the tests of `sandbox.windows_guard`.
 - **The kernel runs Python in UTF-8 mode** (`-X utf8`, and `PYTHONUTF8=1` for what it starts): `LANG` gives Unix that default, while Windows read the ANSI code page (cp1252) and `open(f).read()` mangled a UTF-8 file's accents. `-I` ignores `PYTHON*` variables, hence the option.
 - **Claude Code's memory key** on Windows is `C--Users-me-x` for `C:\Users\me\x`: `project_key` drops the verbatim prefix (`\?\`) a canonical path carries, which made the native memory skip every Windows project.
 - Excluded on Windows with their reason, besides those above: a cut output kept for a later cell, and its masking (the kernel says `unsupported` there, `KeptStatus`), and the tool-call limit's background command (`/bin/sh`, no background backend).

@@ -247,7 +247,7 @@ could not run their sandbox: the Landlock syscall returned `ENOSYS`. This does
 not establish the behavior of a native x86_64 Linux machine. The separate
 `codeharness-git` suite passed 59 tests in that container with Git 2.43 after fixing
 its marker search for Git versions without `grep --end-of-options`.
-Windows critical-path CI is configured but has not been executed for this
+Windows critical-path tests had not been executed for this
 working tree. On 16 November 2026, `cargo check --locked -p codeharness-platform -p
 codeharness-git --tests --target x86_64-pc-windows-msvc` and the same check for
 `codeharness-sandbox` passed on macOS against the working tree. These checks compile

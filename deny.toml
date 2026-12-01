@@ -1,6 +1,5 @@
 # cargo-deny configuration for the Codeharness workspace.
-# CI runs `cargo deny check advisories bans sources` (harness.yml, job `dependencies`).
-# Locally: `cargo deny check advisories bans sources`.
+# Run locally: `cargo deny check advisories bans sources`.
 
 [graph]
 # Every feature, so optional crates (the `server` and `acp` builds) are audited too.
@@ -21,7 +20,7 @@ ignore = [
 
 [licenses]
 # Not enforced yet: the workspace is Apache-2.0 (LICENSE), but the maintainers have not
-# chosen an allow-list for its dependencies. CI does not run this section.
+# chosen an allow-list for its dependencies. Leave this section out of the check.
 version = 2
 allow = []
 private = { ignore = true }

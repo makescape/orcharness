@@ -121,7 +121,7 @@ cargo run -p codeharness-host --example validate-engine -- codex /chemin/vers/co
 `CODEHARNESS_CODEX_CONTRACT_VERSION`, `CODEHARNESS_CLAUDE_CONTRACT_VERSION` or `CODEHARNESS_OPENCODE_CONTRACT_VERSION`.
 Without the variable, the Codex and OpenCode contracts skip a version that is not the pinned one. The Claude contract
 requires no version: it checks the one the program reports (Claude Code updates itself, and codeharness runs the machine's
-current one), so CI checks the pinned version only because that is the one it installs. It prints
+current one), so a run checks the pinned version only when that is the one installed. It prints
 `CONTRAT Claude Code <version> vérifié, pas la version validée <pin>` when that is not `CLAUDE_VERSION`, which such a
 run does not validate. Claude runs without a connected account; OpenCode
 only contacts its local fake provider and runs in temporary directories. No paid provider is called.
