@@ -946,10 +946,11 @@ impl Forwarder {
         let mut polled = Vec::new();
         let mut owners = Vec::new();
         // A socket with nothing awaited is left out (a negative descriptor): a hang-up
-        // it reports would wake the loop for nothing.
-        let mut add = |fd: RawFd, events: libc::c_short, owner: Owner| {
+        // it reports would wake the loop for nothing. A client waiting for the helper
+        // stays in (`watched`): its hang-up or reset is what is awaited.
+        let mut add = |fd: RawFd, events: libc::c_short, owner: Owner, watched: bool| {
             polled.push(libc::pollfd {
-                fd: if events == 0 { -1 } else { fd },
+                fd: if events == 0 && !watched { -1 } else { fd },
                 events,
                 revents: 0,
             });
@@ -960,14 +961,14 @@ impl Forwarder {
         let accepting = !self.starved && self.waiting() < self.limits.pending;
         for (index, (listener, _)) in self.listeners.iter().enumerate() {
             let events = if accepting { libc::POLLIN } else { 0 };
-            add(listener.as_raw_fd(), events, Owner::Listener(index));
+            add(listener.as_raw_fd(), events, Owner::Listener(index), false);
         }
         if let Some(helper) = &self.helper {
             let mut events = libc::POLLIN;
             if !self.outbox.is_empty() {
                 events |= libc::POLLOUT;
             }
-            add(helper.as_raw_fd(), events, Owner::Helper);
+            add(helper.as_raw_fd(), events, Owner::Helper, false);
         }
         for (id, link) in &self.links {
             let mut events = 0;
@@ -978,7 +979,15 @@ impl Forwarder {
             if !link.down.is_empty() {
                 events |= libc::POLLOUT;
             }
-            add(link.client.as_raw_fd(), events, Owner::Client(*id));
+            // Waiting for the helper: a client that leaves (its reset, its hang-up, its
+            // end of stream through the proxy, whose request is complete) frees its place
+            // and cancels its request at once.
+            let waiting =
+                link.header.is_none() && link.upstream.is_none() && !link.closing && !link.broken;
+            if waiting && link.proxied {
+                events |= libc::POLLRDHUP;
+            }
+            add(link.client.as_raw_fd(), events, Owner::Client(*id), waiting);
             if let Some(upstream) = &link.upstream {
                 let mut events = 0;
                 // Nothing of the server reaches the client before its ClientHello passed.
@@ -988,7 +997,7 @@ impl Forwarder {
                 if !link.up.is_empty() && !link.held {
                     events |= libc::POLLOUT;
                 }
-                add(upstream.as_raw_fd(), events, Owner::Upstream(*id));
+                add(upstream.as_raw_fd(), events, Owner::Upstream(*id), false);
             }
         }
         (polled, owners)
@@ -1150,7 +1159,8 @@ impl Forwarder {
             link.broken = true;
             return;
         }
-        if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+        let gone = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
+        if revents & (libc::POLLIN | gone) == 0 {
             return;
         }
         let Some(header) = &mut link.header else {
@@ -1160,7 +1170,7 @@ impl Forwarder {
                     Ok(false) => {}
                     Err(_) => link.broken = true,
                 }
-            } else if revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            } else if revents & gone != 0 {
                 link.broken = true;
             }
             return;
@@ -2072,5 +2082,51 @@ mod tests {
             (answered(&answer), fd.is_some()),
             (Some((CONNECTED, 2)), true)
         );
+    }
+
+    /// Closes `stream` with a reset (`SO_LINGER` 0).
+    fn reset(stream: TcpStream) {
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: a linger option on an open socket.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+    }
+
+    /// A client that resets its connection while its request waits for the helper is
+    /// dropped at once, its request cancelled: through the proxy and a forwarded port.
+    #[test]
+    fn a_client_that_leaves_while_its_request_waits_is_cancelled() {
+        let (ours, helper) = socket_pair().unwrap();
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let forwarded = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (proxy_at, forwarded_at) =
+            (proxy.local_addr().unwrap(), forwarded.local_addr().unwrap());
+        let forwarder = Forwarder::new(vec![(proxy, None), (forwarded, Some(9))], ours, LIMITS);
+        std::thread::spawn(move || forwarder.run());
+        for through_proxy in [true, false] {
+            let client = match through_proxy {
+                true => proxied(proxy_at, "slow.example"),
+                false => TcpStream::connect(forwarded_at).unwrap(),
+            };
+            let (asked, _) = wait_message(&helper, Duration::from_secs(2)).expect("no request");
+            let (_, id, _) = parse(&asked).unwrap();
+            reset(client);
+            let (cancel, _) =
+                wait_message(&helper, Duration::from_secs(1)).expect("not cancelled at once");
+            assert_eq!(
+                parse(&cancel).map(|(kind, id, _)| (kind, id)),
+                Some((CANCEL, id))
+            );
+        }
     }
 }
