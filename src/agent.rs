@@ -1,0 +1,330 @@
+//! The agent loop: call the model, run bash tool calls, send results back,
+//! until the model stops calling tools or the turn limit is reached.
+
+use crate::{api::Client, bash, context};
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub struct Config {
+    pub task: String,
+    pub workdir: PathBuf,
+    pub skills_dir: PathBuf,
+    pub journal: PathBuf,
+    pub model: String,
+    pub max_turns: u32,
+    pub max_tokens: u32,
+    pub temperature: Option<f64>,
+    pub cache: bool,
+    pub max_output_bytes: usize,
+    pub default_timeout: u64,
+    pub max_timeout: u64,
+}
+
+#[derive(Default)]
+struct Totals {
+    turns: u32,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    tool_calls: u32,
+    tool_errors: u32,
+}
+
+/// Replaces every known secret value with a marker before text reaches the
+/// model or the journal.
+struct Redactor(Vec<String>);
+
+impl Redactor {
+    fn apply(&self, text: &str) -> String {
+        self.0
+            .iter()
+            .fold(text.to_string(), |acc, s| acc.replace(s, "[REDACTED]"))
+    }
+}
+
+struct Journal {
+    out: BufWriter<File>,
+    redactor: Redactor,
+}
+
+impl Journal {
+    fn write(&mut self, record: Value) -> std::io::Result<()> {
+        let line = self.redactor.apply(&record.to_string());
+        writeln!(self.out, "{line}")?;
+        self.out.flush()
+    }
+}
+
+fn tool_definition(cfg: &Config) -> Value {
+    json!({
+        "name": "bash",
+        "description": format!(
+            "Run a bash command in the working directory and return its output \
+             (stdout and stderr merged) and exit code. Each call starts a fresh shell: \
+             chain steps with && in one command. Background processes keep running \
+             after the call: redirect their output to a file. Output longer than {} bytes is cut \
+             in the middle (head and tail kept).",
+            cfg.max_output_bytes
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Bash command to run."},
+                "timeout": {
+                    "type": "integer",
+                    "description": format!(
+                        "Timeout in seconds (default {}, max {}).",
+                        cfg.default_timeout, cfg.max_timeout
+                    )
+                }
+            },
+            "required": ["command"]
+        }
+    })
+}
+
+/// Build one request. The prefix (tools, system) is byte-identical on every
+/// turn; cache breakpoints sit on the system block and the newest message.
+fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Value {
+    let mut system = json!([{"type": "text", "text": system}]);
+    let mut messages = messages.to_vec();
+    if cfg.cache {
+        let ephemeral = json!({"type": "ephemeral"});
+        system[0]["cache_control"] = ephemeral.clone();
+        if let Some(Value::Array(blocks)) = messages.last_mut().map(|m| &mut m["content"])
+            && let Some(block) = blocks.last_mut()
+        {
+            block["cache_control"] = ephemeral;
+        }
+    }
+    let mut body = json!({
+        "model": cfg.model,
+        "max_tokens": cfg.max_tokens,
+        "system": system,
+        "tools": [tool],
+        "messages": messages,
+    });
+    if let Some(t) = cfg.temperature {
+        body["temperature"] = json!(t);
+    }
+    body
+}
+
+fn run_tool(cfg: &Config, input: &Value, redactor: &Redactor) -> (String, bool, Value) {
+    let Some(command) = input["command"].as_str() else {
+        let msg = "error: missing string field `command`".to_string();
+        return (msg, true, json!({"error": "missing command"}));
+    };
+    let secs = input["timeout"]
+        .as_u64()
+        .unwrap_or(cfg.default_timeout)
+        .clamp(1, cfg.max_timeout);
+    match bash::run(command, &cfg.workdir, Duration::from_secs(secs)) {
+        Ok(out) => {
+            let text = bash::truncate(&redactor.apply(&out.text), cfg.max_output_bytes);
+            let code = out.exit_code.map_or("none".into(), |c| c.to_string());
+            let record = json!({
+                "command": command,
+                "exit_code": out.exit_code,
+                "timed_out": out.timed_out,
+                "duration_ms": out.duration.as_millis() as u64,
+                "output_bytes": out.text.len(),
+            });
+            (
+                format!("{text}\n[exit code: {code}]"),
+                out.timed_out,
+                record,
+            )
+        }
+        Err(e) => (
+            format!("error: could not start bash: {e}"),
+            true,
+            json!({"command": command, "error": e.to_string()}),
+        ),
+    }
+}
+
+/// Run the task. Returns the stop reason ("end_turn", "max_turns", ...) and
+/// the totals; the summary is also the last journal line.
+pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Value), String> {
+    let started = Instant::now();
+    let redactor = Redactor(vec![api_key.to_string()]);
+    let file = File::create_new(&cfg.journal)
+        .map_err(|e| format!("cannot create journal {}: {e}", cfg.journal.display()))?;
+    let mut journal = Journal {
+        out: BufWriter::new(file),
+        redactor: Redactor(vec![api_key.to_string()]),
+    };
+    let io_err = |e: std::io::Error| format!("journal write failed: {e}");
+
+    let system = context::system_prompt(&cfg.workdir, &cfg.skills_dir);
+    let tool = tool_definition(cfg);
+    let mut messages =
+        vec![json!({"role": "user", "content": [{"type": "text", "text": cfg.task}]})];
+    let mut totals = Totals::default();
+    let mut stop = "max_turns".to_string();
+
+    while totals.turns < cfg.max_turns {
+        totals.turns += 1;
+        let turn = totals.turns;
+        let t0 = Instant::now();
+        let resp = match client.messages(&request(cfg, &tool, &system, &messages)) {
+            Ok(resp) => resp,
+            Err(e) => {
+                journal
+                    .write(json!({"turn": turn, "role": "error", "error": e}))
+                    .map_err(io_err)?;
+                stop = "api_error".into();
+                break;
+            }
+        };
+        let usage = &resp["usage"];
+        let tokens = |k: &str| usage[k].as_u64().unwrap_or(0);
+        totals.input_tokens += tokens("input_tokens");
+        totals.output_tokens += tokens("output_tokens");
+        totals.cache_read_tokens += tokens("cache_read_input_tokens");
+        totals.cache_write_tokens += tokens("cache_creation_input_tokens");
+        let stop_reason = resp["stop_reason"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
+        let content = resp["content"].clone();
+        let blocks = content.as_array().cloned().unwrap_or_default();
+        let text: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+        journal
+            .write(json!({
+                "turn": turn,
+                "role": "assistant",
+                "stop_reason": stop_reason,
+                "input_tokens": tokens("input_tokens"),
+                "output_tokens": tokens("output_tokens"),
+                "cache_read_tokens": tokens("cache_read_input_tokens"),
+                "cache_write_tokens": tokens("cache_creation_input_tokens"),
+                "duration_ms": t0.elapsed().as_millis() as u64,
+                "text": text.join("\n"),
+            }))
+            .map_err(io_err)?;
+        messages.push(json!({"role": "assistant", "content": content}));
+
+        let mut results = Vec::new();
+        for (i, block) in blocks.iter().enumerate() {
+            if block["type"] != "tool_use" {
+                continue;
+            }
+            totals.tool_calls += 1;
+            // The last block of a reply cut by max_tokens may be a partial command.
+            let cut = stop_reason == "max_tokens" && i + 1 == blocks.len();
+            let (output, is_error, mut record) = if cut {
+                let msg = "error: not run, the reply was cut by max_tokens; send a shorter command";
+                (msg.to_string(), true, json!({"error": "cut by max_tokens"}))
+            } else if block["name"] == "bash" {
+                run_tool(cfg, &block["input"], &redactor)
+            } else {
+                let msg = format!("error: unknown tool {}; only `bash` exists", block["name"]);
+                (msg, true, json!({"error": "unknown tool"}))
+            };
+            totals.tool_errors += is_error as u32;
+            record["turn"] = json!(turn);
+            record["role"] = json!("tool");
+            record["is_error"] = json!(is_error);
+            journal.write(record).map_err(io_err)?;
+            results.push(json!({
+                "type": "tool_result",
+                "tool_use_id": block["id"],
+                "content": output,
+                "is_error": is_error,
+            }));
+        }
+        if results.is_empty() {
+            stop = stop_reason;
+            break;
+        }
+        messages.push(json!({"role": "user", "content": results}));
+    }
+
+    let summary = json!({
+            "role": "summary",
+            "stop": stop,
+            "turns": totals.turns,
+            "input_tokens": totals.input_tokens,
+            "output_tokens": totals.output_tokens,
+            "cache_read_tokens": totals.cache_read_tokens,
+            "cache_write_tokens": totals.cache_write_tokens,
+            "tool_calls": totals.tool_calls,
+            "tool_errors": totals.tool_errors,
+            "duration_s": started.elapsed().as_secs_f64(),
+    });
+    journal.write(summary.clone()).map_err(io_err)?;
+    Ok((stop, summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(cache: bool) -> Config {
+        Config {
+            task: "t".into(),
+            workdir: std::env::temp_dir(),
+            skills_dir: std::env::temp_dir(),
+            journal: std::env::temp_dir().join("unused.jsonl"),
+            model: "m".into(),
+            max_turns: 1,
+            max_tokens: 10,
+            temperature: None,
+            cache,
+            max_output_bytes: 100,
+            default_timeout: 5,
+            max_timeout: 10,
+        }
+    }
+
+    #[test]
+    fn cache_breakpoints_on_system_and_last_message_only() {
+        let c = cfg(true);
+        let msgs = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "a"}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "b"}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "c"}]}),
+        ];
+        let body = request(&c, &tool_definition(&c), "sys", &msgs);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert!(
+            body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+
+        let body = request(&cfg(false), &tool_definition(&c), "sys", &msgs);
+        assert!(!body.to_string().contains("cache_control"));
+    }
+
+    #[test]
+    fn redactor_masks_secret() {
+        let r = Redactor(vec!["sk-abc".into()]);
+        assert_eq!(r.apply("key=sk-abc!"), "key=[REDACTED]!");
+    }
+
+    #[test]
+    fn tool_rejects_missing_command_and_clamps_timeout() {
+        let r = Redactor(vec![]);
+        let (out, is_error, _) = run_tool(&cfg(false), &json!({}), &r);
+        assert!(is_error && out.contains("command"));
+        let (out, is_error, rec) = run_tool(
+            &cfg(false),
+            &json!({"command": "echo hi", "timeout": 0}),
+            &r,
+        );
+        assert!(!is_error && out.contains("hi") && out.ends_with("[exit code: 0]"));
+        assert_eq!(rec["exit_code"], 0);
+    }
+}

@@ -1,0 +1,177 @@
+mod agent;
+mod api;
+mod bash;
+mod context;
+
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const USAGE: &str = "usage: leanharness run --task <text> --workdir <dir> [options]
+
+options:
+  --max-turns <n>         turn limit (default 50)
+  --model <id>            Claude model (default claude-opus-5-5)
+  --max-tokens <n>        max output tokens per turn (default 8192)
+  --temperature <f>       sampling temperature (default: API default)
+  --no-cache              disable prompt caching
+  --max-output-bytes <n>  bash output kept per call, head + tail (default 16000)
+  --timeout <s>           default bash timeout in seconds (default 120)
+  --max-timeout <s>       upper bound for a timeout asked by the model (default 600)
+  --skills-dir <dir>      skills directory (default <workdir>/skills)
+  --journal <file>        new JSONL journal, outside the workdir (default ./leanharness-<unix time>-<pid>.jsonl)
+  --base-url <url>        API base URL (default $ANTHROPIC_BASE_URL, else https://api.anthropic.com)
+
+The API key is read from ANTHROPIC_API_KEY only. The harness then re-executes
+itself without it in its environment (the key goes through a pipe), so bash can
+read it neither from its own environment nor from /proc/<harness pid>/environ.
+Known gap until PRD 02 (separate user or namespace): bash runs as the same user,
+so it can still read the environment of the process that launched the harness.";
+
+const KEY_VAR: &str = "ANTHROPIC_API_KEY";
+const KEY_ON_STDIN: &str = "LEANHARNESS_KEY_ON_STDIN";
+
+/// Take the API key out of this process's environment: the sandboxed shell
+/// runs as the same user and could read /proc/<pid>/environ. The first call
+/// re-executes the binary with the key on a stdin pipe; the second reads it.
+fn read_api_key() -> Result<String, String> {
+    if std::env::var_os(KEY_ON_STDIN).is_some() {
+        let mut key = String::new();
+        std::io::stdin()
+            .read_to_string(&mut key)
+            .map_err(|e| format!("reading the API key pipe: {e}"))?;
+        return Ok(key);
+    }
+    let key = std::env::var(KEY_VAR)
+        .ok()
+        .filter(|k| !k.is_empty())
+        .ok_or("ANTHROPIC_API_KEY is not set")?;
+    let (reader, mut writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+    writer
+        .write_all(key.as_bytes())
+        .map_err(|e| format!("pipe: {e}"))?;
+    drop(writer);
+    let mut args = std::env::args_os();
+    let err = Command::new("/proc/self/exe")
+        .arg0(args.next().unwrap_or_default())
+        .args(args)
+        .env_remove(KEY_VAR)
+        .env(KEY_ON_STDIN, "1")
+        .stdin(reader)
+        .exec();
+    Err(format!("re-exec without the key failed: {err}"))
+}
+
+fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
+    if args.first().map(String::as_str) != Some("run") {
+        return Err("expected the `run` subcommand".into());
+    }
+    let mut cfg = agent::Config {
+        task: String::new(),
+        workdir: PathBuf::new(),
+        skills_dir: PathBuf::new(),
+        journal: PathBuf::from(format!(
+            "leanharness-{}-{}.jsonl",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            std::process::id()
+        )),
+        model: "claude-opus-5-5".into(),
+        max_turns: 50,
+        max_tokens: 8192,
+        temperature: None,
+        cache: true,
+        max_output_bytes: 16_000,
+        default_timeout: 120,
+        max_timeout: 600,
+    };
+    let mut base_url = std::env::var("ANTHROPIC_BASE_URL").ok();
+    let mut skills_dir = None;
+    let mut it = args[1..].iter();
+    while let Some(flag) = it.next() {
+        if flag == "--no-cache" {
+            cfg.cache = false;
+            continue;
+        }
+        let value = it.next().ok_or(format!("missing value for {flag}"))?;
+        let num = |v: &str| {
+            v.parse::<u64>()
+                .map_err(|_| format!("{flag}: not a number"))
+        };
+        match flag.as_str() {
+            "--task" => cfg.task = value.clone(),
+            "--workdir" => cfg.workdir = PathBuf::from(value),
+            "--max-turns" => cfg.max_turns = num(value)? as u32,
+            "--model" => cfg.model = value.clone(),
+            "--max-tokens" => cfg.max_tokens = num(value)? as u32,
+            "--temperature" => {
+                cfg.temperature = Some(value.parse().map_err(|_| "--temperature: not a number")?)
+            }
+            "--max-output-bytes" => cfg.max_output_bytes = num(value)? as usize,
+            "--timeout" => cfg.default_timeout = num(value)?,
+            "--max-timeout" => cfg.max_timeout = num(value)?,
+            "--skills-dir" => skills_dir = Some(PathBuf::from(value)),
+            "--journal" => cfg.journal = PathBuf::from(value),
+            "--base-url" => base_url = Some(value.clone()),
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    if cfg.task.is_empty() || cfg.workdir.as_os_str().is_empty() {
+        return Err("--task and --workdir are required".into());
+    }
+    cfg.workdir = cfg
+        .workdir
+        .canonicalize()
+        .map_err(|e| format!("--workdir {}: {e}", cfg.workdir.display()))?;
+    cfg.skills_dir = skills_dir.unwrap_or_else(|| cfg.workdir.join("skills"));
+    let journal_dir = match cfg.journal.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let journal_dir = journal_dir
+        .canonicalize()
+        .map_err(|e| format!("--journal {}: {e}", cfg.journal.display()))?;
+    if journal_dir.starts_with(&cfg.workdir) {
+        return Err(
+            "--journal must be outside --workdir (the model could read or delete it)".into(),
+        );
+    }
+    let base_url = base_url.unwrap_or_else(|| "https://api.anthropic.com".into());
+    Ok((cfg, base_url))
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (cfg, base_url) = match parse(&args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let api_key = match read_api_key() {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let client = api::Client::new(&base_url, api_key.clone());
+    match agent::run(&cfg, &client, &api_key) {
+        Ok((stop, summary)) => {
+            println!("{summary}");
+            match stop.as_str() {
+                "end_turn" | "stop_sequence" => ExitCode::SUCCESS,
+                "max_turns" => ExitCode::from(3),
+                _ => ExitCode::FAILURE,
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
