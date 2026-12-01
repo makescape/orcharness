@@ -465,6 +465,37 @@ fn keyed_rpc_admission_storage_failure_preserves_staged_attachments() {
         .all(|event| event.kind != "turn.queued_by_user"));
 }
 
+/// A worker of the removed cross-project feature never reopens: its resume is refused
+/// before the journal records an engine change or admits the request.
+#[test]
+fn a_cross_project_worker_resume_is_refused_before_anything_is_journaled() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = crate::HarnessHost::open(dir.path().join("data"));
+    let journal = host.ready_ref().unwrap().harness.journal();
+    journal
+        .append(
+            "desk-far",
+            None,
+            "task.created",
+            json!({"repo":"/r", "worker":{"coordinator":"desk-co", "project":{"id":"p"}}}),
+        )
+        .unwrap();
+    let request = json!({
+        "taskId":"desk-far", "engine":"codex", "workers":false,
+        "consigne":"hello", "attachments":[], "model":null, "effort":null,
+        "fast":null, "permissionMode":null, "idempotencyKey":"resume-far"
+    });
+    let error = crate::rpc::dispatch(&host, "harness_resume", request).unwrap_err();
+    assert!(error.contains("autre projet"), "{error}");
+    let kinds: Vec<_> = journal
+        .task_events("desk-far")
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(kinds, ["task.created"]);
+}
+
 #[test]
 fn keyed_rpc_resume_returns_the_saved_response_after_a_lost_ack_and_restart() {
     let f = Fixture::new();
