@@ -1,7 +1,7 @@
-//! The one `git merge-tree --write-tree` both the rebase (`rebase.rs`) and the
-//! combination of a plan's workers (`combine.rs`) run: the Git version it needs,
-//! the merge drivers it neutralises, and how its answer is read. Each caller
-//! chooses where Git runs (the project, or a worktree) and what an answer means.
+//! The one `git merge-tree --write-tree` the rebase (`rebase.rs`) runs: the Git
+//! version it needs, the merge drivers it neutralises, and how its answer is read.
+//! The caller chooses where Git runs (the project, or a worktree) and what an
+//! answer means.
 //!
 //! The merge always starts from a base the caller chose. Git 2.40 and newer take
 //! it as `--merge-base`. Git 2.38 and 2.39 (Apple's Git on many Macs) have
@@ -25,7 +25,7 @@ pub(crate) const MERGE_TREE_MIN_GIT: (u32, u32) = (2, 38);
 /// The first Git whose `merge-tree --write-tree` takes `--merge-base` (2.40, March 2023).
 pub(crate) const MERGE_BASE_MIN_GIT: (u32, u32) = (2, 40);
 /// Set to `synthetic`, every merge takes the 2.38 path whatever the Git: how the
-/// rebase and combine suites are run once on that path with a newer Git.
+/// rebase suite is run once on that path with a newer Git.
 pub const FORCE_SYNTHETIC_ENV: &str = "TERMORCHARNESS_GIT_MERGE_BASE";
 
 /// How the chosen merge base reaches Git.
@@ -127,9 +127,8 @@ pub(crate) struct WrittenTree {
     pub tree: String,
     /// The conflicting paths, each once, in git's order.
     pub paths: Vec<String>,
-    /// The whole command line and git's messages, for the caller's error.
+    /// The whole command line, for the caller's error.
     pub args: Vec<OsString>,
-    pub stderr: Vec<u8>,
 }
 
 /// The three-way merge of `ours` and `theirs` (commits) from `base`:
@@ -223,7 +222,6 @@ fn merge_tree(
         tree,
         paths,
         args,
-        stderr: output.stderr,
     })
 }
 

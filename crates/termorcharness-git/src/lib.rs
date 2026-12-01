@@ -9,7 +9,6 @@
 
 mod apply;
 mod checkpoint;
-mod combine;
 mod command;
 mod fork;
 mod merge_tree;
@@ -22,10 +21,9 @@ mod worktree;
 
 pub use apply::{
     apply_changes, matches_apply_image, pin_apply_commits, pin_apply_images, prepare_apply,
-    validate_apply_images, ApplyError, ApplyImages, AssemblyDeltaState,
+    validate_apply_images, ApplyError, ApplyImages,
 };
 pub use checkpoint::{read_history, Checkpoint, FileChange};
-pub use combine::{Change, Combination, CombineError, COMBINE_MIN_GIT};
 pub use command::forget_separate;
 pub(crate) use command::resolved;
 pub use fork::export_tree;

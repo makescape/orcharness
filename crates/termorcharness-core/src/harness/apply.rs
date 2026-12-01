@@ -208,101 +208,23 @@ pub fn last_applied(events: &[Event]) -> Option<&str> {
 }
 
 impl Harness {
-    /// Checks the immutable automatic-plan evidence before a candidate leaves its worktree.
+    /// Automatic plans are removed: a candidate of an automatic plan, from one of its
+    /// workers or its coordinator, never leaves its worktree again, whatever the flags.
+    /// RETIRED(wp6): `task_id`, `repo` and `commit` are no longer read.
     pub(super) fn validate_automatic_candidate(
         &self,
         events: &[Event],
         p: &serde_json::Value,
-        task_id: &str,
-        repo: &Path,
-        commit: &str,
+        _task_id: &str,
+        _repo: &Path,
+        _commit: &str,
     ) -> Result<(), String> {
-        #[cfg(not(feature = "orchestration"))]
-        let _ = task_id;
-        let refused = |reason: &str| reason.to_owned();
         let automatic_worker = !p["worker"]["intentSeq"].is_null();
-        #[cfg(not(feature = "orchestration"))]
-        if automatic_worker
-            || events.iter().any(|event| {
-                event.kind == "plan.declared" && event.payload.get("automatic").is_some()
-            })
-        {
-            return Err(refused(
-                "la vérification du plan automatique nécessite la fonctionnalité d’orchestration",
-            ));
-        }
-        #[cfg(not(feature = "orchestration"))]
-        let automatic_coordinator = false;
-        #[cfg(feature = "orchestration")]
-        let automatic_coordinator = if p["worker"].is_object() {
-            false
-        } else {
-            super::plan::automatic_candidate_ready(events)?
-        };
-        // Automatic plan workers may deliver only the exact checkpoint
-        // accepted by their coordinator.
-        #[cfg(feature = "orchestration")]
-        if automatic_worker {
-            let intent = p["worker"]["intentSeq"]
-                .as_i64()
-                .ok_or_else(|| refused("identité de tentative invalide"))?;
-            let coordinator = p["worker"]["coordinator"]
-                .as_str()
-                .ok_or_else(|| refused("coordinateur du candidat absent"))?;
-            let plan = p["worker"]["plan"]
-                .as_str()
-                .ok_or_else(|| refused("plan du candidat absent"))?;
-            let node = p["worker"]["node"]
-                .as_str()
-                .ok_or_else(|| refused("étape du candidat absente"))?;
-            let accepted = super::plan::automatic_worker_accepted(
-                &self
-                    .journal
-                    .task_events(coordinator)
-                    .map_err(|error| error.to_string())?,
-                plan,
-                node,
-                task_id,
-                intent,
-                commit,
-            );
-            if !accepted {
-                return Err(refused(
-                    "le checkpoint du candidat n'a pas été accepté par le coordinateur",
-                ));
-            }
-        }
-        // Both a worker and its coordinator must offer the exact tree that
-        // passed native verification, even if the flag was later disabled.
+        let automatic_coordinator = events
+            .iter()
+            .any(|event| event.kind == "plan.declared" && event.payload.get("automatic").is_some());
         if automatic_worker || automatic_coordinator {
-            let tree = read_history(
-                repo,
-                None,
-                &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
-            )
-            .map_err(|error| error.to_string())?;
-            let verified = events
-                .iter()
-                .rev()
-                .find(|event| event.kind == "verification.finished")
-                .is_some_and(|event| {
-                    event.payload["status"] == "verified"
-                        && event.payload["treeUnchanged"] == true
-                        && event.payload["tree"]
-                            .as_str()
-                            .is_some_and(|checked| checked.trim() == tree.trim())
-                });
-            if !verified {
-                return Err(refused(
-                    "le candidat accepté n'a pas été vérifié sur cet arbre exact",
-                ));
-            }
-        }
-        // A verified tree alone does not prove that it descends from the
-        // accepted inputs or that verification followed materialization.
-        #[cfg(feature = "orchestration")]
-        if automatic_coordinator {
-            super::plan::validate_assembly_lineage(events, repo, commit)?;
+            return Err("les plans automatiques ont été retirés : ce candidat ne peut plus quitter sa copie de travail".into());
         }
         Ok(())
     }
@@ -612,9 +534,8 @@ mod tests {
         assert_eq!(receipts[0].payload["recovered"], true);
     }
 
-    #[cfg(not(feature = "orchestration"))]
     #[test]
-    fn automatic_candidates_are_held_when_orchestration_is_unavailable() {
+    fn automatic_candidates_never_leave_their_worktree() {
         let (_dir, harness, repo, _from, _to) = interrupted_apply();
         harness
             .record(
@@ -630,7 +551,7 @@ mod tests {
             .apply_changes("task")
             .unwrap_err()
             .to_string()
-            .contains("orchestration"));
+            .contains("plans automatiques"));
         assert_eq!(
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
             "before\n"
@@ -646,7 +567,7 @@ mod tests {
                 "task.created",
                 json!({
                     "repo":repo, "base":from, "checkpointRef":reference, "inPlace":false,
-                    "worker":{"intentSeq":1}
+                    "worker":{"coordinator":"task", "plan":"p1", "node":"a", "intentSeq":1}
                 }),
             )
             .unwrap();
@@ -654,292 +575,7 @@ mod tests {
             .apply_changes("worker")
             .unwrap_err()
             .to_string()
-            .contains("orchestration"));
-        assert_eq!(
-            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-            "before\n"
-        );
-    }
-
-    #[cfg(feature = "orchestration")]
-    #[test]
-    fn an_automatic_join_applies_only_its_accepted_verified_tree() {
-        let (_dir, harness, repo, from, to) = interrupted_apply();
-        let task_events = harness.journal.task_events("task").unwrap();
-        let reference = task_events[0].payload["checkpointRef"].as_str().unwrap();
-        harness.record("coordinator", None, "plan.declared", json!({
-            "plan":"p1", "automatic":{}, "nodes":[{"id":"join","title":"join","prompt":"join"}]
-        })).unwrap();
-        let intent = harness
-            .record(
-                "coordinator",
-                None,
-                "plan.attempt_intent",
-                json!({
-                    "plan":"p1", "node":"join", "attempt":1
-                }),
-            )
-            .unwrap()
-            .seq;
-        harness
-            .record(
-                "coordinator",
-                None,
-                "worker.spawned",
-                json!({
-                    "plan":"p1", "node":"join", "task":"join", "attempt":1, "intentSeq":intent
-                }),
-            )
-            .unwrap();
-        harness.record("join", None, "task.created", json!({
-            "repo": repo, "base": from, "checkpointRef": reference, "inPlace": false,
-            "worker": {"coordinator":"coordinator", "plan":"p1", "node":"join", "intentSeq":intent, "combine":{}}
-        })).unwrap();
-        assert!(harness
-            .apply_changes("join")
-            .unwrap_err()
-            .to_string()
-            .contains("accepté"));
-        harness
-            .record(
-                "coordinator",
-                None,
-                "plan.node",
-                json!({
-                    "plan":"p1", "node":"join", "task":"join", "state":"done",
-                    "accepted":{"attempt":2,"intentSeq":intent,"turn":1,"base":from,"commit":to}
-                }),
-            )
-            .unwrap();
-        assert!(harness
-            .apply_changes("join")
-            .unwrap_err()
-            .to_string()
-            .contains("accepté"));
-        harness
-            .record(
-                "coordinator",
-                None,
-                "plan.node",
-                json!({
-                    "plan":"p1", "node":"join", "task":"join", "state":"done",
-                    "accepted":{"attempt":1,"intentSeq":intent,"turn":1,"base":from,"commit":to}
-                }),
-            )
-            .unwrap();
-        harness
-            .record(
-                "coordinator",
-                None,
-                "plan.node",
-                json!({
-                    "plan":"p1", "node":"join", "task":"join", "state":"done",
-                    "accepted":{"attempt":1,"intentSeq":intent,"turn":2,"base":from,"commit":from}
-                }),
-            )
-            .unwrap();
-        let coordinator_events = harness.journal.task_events("coordinator").unwrap();
-        assert!(!super::super::plan::automatic_worker_accepted(
-            &coordinator_events,
-            "p1",
-            "join",
-            "join",
-            intent,
-            &from
-        ));
-        harness
-            .record(
-                "join",
-                Some(1),
-                "verification.finished",
-                json!({
-                    "status":"verified", "treeUnchanged":true, "tree":"incorrect"
-                }),
-            )
-            .unwrap();
-        assert!(harness
-            .apply_changes("join")
-            .unwrap_err()
-            .to_string()
-            .contains("arbre exact"));
-        let tree = read_history(&repo, None, &["rev-parse", &format!("{to}^{{tree}}")]).unwrap();
-        harness
-            .record(
-                "join",
-                Some(2),
-                "verification.finished",
-                json!({
-                    "status":"verified", "treeUnchanged":false, "tree":tree.trim()
-                }),
-            )
-            .unwrap();
-        assert!(harness
-            .apply_changes("join")
-            .unwrap_err()
-            .to_string()
-            .contains("arbre exact"));
-        assert_eq!(
-            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-            "before\n"
-        );
-        harness
-            .record(
-                "join",
-                Some(2),
-                "verification.finished",
-                json!({
-                    "status":"verified", "treeUnchanged":true, "tree":tree.trim()
-                }),
-            )
-            .unwrap();
-        assert_eq!(harness.apply_changes("join").unwrap().commit, to);
-        assert_eq!(
-            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-            "after\n"
-        );
-    }
-
-    #[cfg(feature = "orchestration")]
-    #[test]
-    fn an_automatic_coordinator_refuses_an_invalid_journaled_graph() {
-        for nodes in [
-            json!([]),
-            json!([{"id":"a","title":"A","prompt":"a","after":["missing"]}]),
-            json!([{"id":"a","title":"A","prompt":"a","after":["b"]},
-                   {"id":"b","title":"B","prompt":"b","after":["a"]}]),
-            json!([{"id":"a","title":"A","prompt":"a"},
-                   {"id":"a","title":"B","prompt":"b"}]),
-            json!("unreadable"),
-        ] {
-            let (_dir, harness, repo, _from, _to) = interrupted_apply();
-            harness
-                .record(
-                    "task",
-                    None,
-                    "plan.declared",
-                    json!({
-                        "plan":"p1", "automatic":{}, "nodes":nodes
-                    }),
-                )
-                .unwrap();
-            let error = harness.apply_changes("task").unwrap_err().to_string();
-            assert!(
-                error.contains("plan")
-                    && (error.contains("invalide") || error.contains("illisible")),
-                "{error}"
-            );
-            assert_eq!(
-                std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-                "before\n"
-            );
-        }
-        let (_dir, harness, repo, _from, _to) = interrupted_apply();
-        for _ in 0..2 {
-            harness
-                .record(
-                    "task",
-                    None,
-                    "plan.declared",
-                    json!({
-                        "plan":"p1", "automatic":{}, "nodes":[{"id":"a","title":"A","prompt":"a"}]
-                    }),
-                )
-                .unwrap();
-        }
-        assert!(harness
-            .apply_changes("task")
-            .unwrap_err()
-            .to_string()
-            .contains("dupliqué"));
-        assert_eq!(
-            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-            "before\n"
-        );
-    }
-
-    #[cfg(feature = "orchestration")]
-    #[test]
-    fn an_automatic_coordinator_waits_for_durable_assembly_lineage() {
-        let (_dir, harness, repo, from, to) = interrupted_apply();
-        harness
-            .record(
-                "task",
-                None,
-                "plan.declared",
-                json!({
-                    "plan":"p1", "automatic":{}, "nodes":[{"id":"a","title":"a","prompt":"do a"}]
-                }),
-            )
-            .unwrap();
-        assert!(harness
-            .apply_changes("task")
-            .unwrap_err()
-            .to_string()
-            .contains("checkpoint accepté"));
-        assert_eq!(
-            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-            "before\n"
-        );
-
-        let intent = harness
-            .record(
-                "task",
-                None,
-                "plan.attempt_intent",
-                json!({"plan":"p1","node":"a","attempt":1}),
-            )
-            .unwrap();
-        harness
-            .record(
-                "task",
-                None,
-                "worker.spawned",
-                json!({"plan":"p1","node":"a","task":"worker","attempt":1,"intentSeq":intent.seq}),
-            )
-            .unwrap();
-        harness
-            .record(
-                "task",
-                None,
-                "plan.node",
-                json!({
-                    "plan":"p1","node":"a","task":"worker","state":"done",
-                    "accepted":{"attempt":1,"intentSeq":intent.seq,"turn":1,"base":from,"commit":to}
-                }),
-            )
-            .unwrap();
-        harness
-            .record(
-                "task",
-                Some(1),
-                "verification.finished",
-                json!({"status":"verified","treeUnchanged":true,"tree":"wrong"}),
-            )
-            .unwrap();
-        assert!(harness
-            .apply_changes("task")
-            .unwrap_err()
-            .to_string()
-            .contains("arbre exact"));
-        assert_eq!(
-            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-            "before\n"
-        );
-
-        let tree = read_history(&repo, None, &["rev-parse", &format!("{to}^{{tree}}")]).unwrap();
-        harness
-            .record(
-                "task",
-                Some(2),
-                "verification.finished",
-                json!({"status":"verified","treeUnchanged":true,"tree":tree.trim()}),
-            )
-            .unwrap();
-        assert!(harness
-            .apply_changes("task")
-            .unwrap_err()
-            .to_string()
-            .contains("filiation"));
+            .contains("plans automatiques"));
         assert_eq!(
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
             "before\n"

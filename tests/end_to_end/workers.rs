@@ -18,14 +18,9 @@ use termorcharness::{Harness, HarnessConfig, Task};
 pub(crate) struct Gate {
     state: Mutex<(Vec<Card>, HashMap<String, Answer>)>,
     answered: Condvar,
-    durable_revisions: AtomicBool,
 }
 
 impl Gate {
-    pub(crate) fn use_durable_revisions(&self) {
-        self.durable_revisions.store(true, Ordering::SeqCst);
-    }
-
     pub(crate) fn cards(&self) -> Vec<Card> {
         self.state.lock().unwrap().0.clone()
     }
@@ -63,10 +58,6 @@ fn deny(reason: &str) -> Answer {
 }
 
 impl Approver for Gate {
-    fn supports_durable_revision_cards(&self) -> bool {
-        self.durable_revisions.load(Ordering::SeqCst)
-    }
-
     fn decide(&self, card: &Card) -> Answer {
         let mut state = self.state.lock().unwrap();
         state.0.push(card.clone());
@@ -135,75 +126,9 @@ impl Engine for Hang {
     }
 }
 
-/// A worker whose account's weekly quota runs out after it wrote half its work: one
-/// cell that writes `partial.txt`, then the provider refuses the turn (a `quota` refusal).
-struct QuotaRefused {
-    wrote: bool,
-    refused: bool,
-}
-
-impl Engine for QuotaRefused {
-    fn name(&self) -> &str {
-        "scripted"
-    }
-
-    fn start_turn(&mut self, _consigne: &str) -> Result<(), EngineError> {
-        Ok(())
-    }
-
-    fn next(&mut self, _last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
-        if !self.wrote {
-            self.wrote = true;
-            return Ok(EngineStep::UseTool {
-                id: "half".into(),
-                name: "run_code".into(),
-                input: json!({ "code": write("partial.txt", "moitié\n") }),
-            });
-        }
-        self.refused = true;
-        Err(EngineError("You've hit your weekly limit".into()))
-    }
-
-    fn refusal(&self) -> Option<termorcharness::refusal::Refusal> {
-        self.refused
-            .then(|| termorcharness::refusal::Refusal::Quota {
-                limit: Some("seven_day".into()),
-                resets_at_ms: None,
-            })
-    }
-}
-
-/// A successful worker held until the test explicitly releases its completion.
-struct CompleteOnRelease(Arc<AtomicBool>);
-
-impl Engine for CompleteOnRelease {
-    fn name(&self) -> &str {
-        "scripted"
-    }
-
-    fn start_turn(&mut self, _consigne: &str) -> Result<(), EngineError> {
-        Ok(())
-    }
-
-    fn next(&mut self, _last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
-        while !self.0.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Ok(EngineStep::Done)
-    }
-}
-
 /// The cells of a worker: its prompt is them, one per `|`, up to a blank line (what a
 /// plan adds after it).
 fn worker_engine(prompt: &str) -> ScriptedEngine {
-    if prompt == "report-60-tokens" {
-        return ScriptedEngine::new(vec![EngineStep::Usage(vec![
-            termorcharness::usage::TokenUsage {
-                input: 60,
-                ..Default::default()
-            },
-        ])]);
-    }
     let cells = prompt
         .split(
             "
@@ -253,11 +178,6 @@ impl WorkerSource for Workers {
         std::thread::spawn(move || {
             let mut engine: Box<dyn Engine> = match prompt.as_str() {
                 "hang" => Box::new(Hang(release)),
-                "complete-on-release" => Box::new(CompleteOnRelease(release)),
-                "quota-refused" => Box::new(QuotaRefused {
-                    wrote: false,
-                    refused: false,
-                }),
                 _ => Box::new(worker_engine(&prompt)),
             };
             let _ = harness.run_turn(&mut task, &prompt, engine.as_mut());
@@ -620,58 +540,6 @@ fn interrupting_the_coordinator_stops_its_workers_and_keeps_their_worktrees() {
     // Nothing more to stop.
     let again = at.harness.stop_workers("coord-3", at.workers.as_ref(), "x");
     assert!(again.unwrap().is_empty());
-    at.harness.close_task(task).unwrap();
-}
-
-#[test]
-fn narrowing_coordinator_permissions_stops_active_workers() {
-    let Some(at) = setup_with(|config| {
-        config.flags =
-            termorcharness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
-                .unwrap();
-    }) else {
-        return;
-    };
-    let mut task = coordinator(&at, "coord-mode");
-    let sleeper = format!(
-        "{}|import time\nfor _ in range(1200): time.sleep(0.05)",
-        write("avant.txt", "x\n")
-    );
-    let mut engine = ScriptedEngine::new(vec![tool(
-        "spawn",
-        "spawn_task",
-        json!({"title":"Long", "prompt":sleeper}),
-    )]);
-    at.harness
-        .run_turn(&mut task, "Lance", &mut engine)
-        .unwrap();
-    let decisions = kinds(&at.harness, "coord-mode", "orchestration.decision");
-    assert!(decisions
-        .iter()
-        .any(|decision| decision["decision"] == "workers"
-            && decision["signal"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty())
-            && decision["scope"]["assignment"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty())
-            && decision["expectedEvidence"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty())));
-    eventually("the worker's long cell", || {
-        kinds(&at.harness, "coord-mode-w1", "kernel.exec").len() == 2
-    });
-    at.harness
-        .set_mode(&mut task, PermissionMode::Plan)
-        .unwrap();
-    eventually("worker closed", || {
-        at.workers.state("coord-mode-w1") == WorkerState::Closed
-    });
-    assert_eq!(
-        kinds(&at.harness, "coord-mode", "worker.stopped")[0]["task"],
-        "coord-mode-w1"
-    );
-    assert!(at.data.join("worktrees/coord-mode-w1/avant.txt").exists());
     at.harness.close_task(task).unwrap();
 }
 

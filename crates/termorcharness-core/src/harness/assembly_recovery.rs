@@ -1,4 +1,6 @@
-//! Guard mutations while an interrupted assembly has no durable outcome.
+//! Guard mutations of a task whose journal holds an interrupted assembly of an
+//! automatic plan. The assembly was removed with automatic plans, so nothing can
+//! reconcile such an intent any more: the task stays held, fail closed.
 use super::HarnessError;
 use termorcharness_store::journal::Event;
 
@@ -15,7 +17,7 @@ pub(super) fn ensure_resolved(events: &[Event]) -> Result<(), HarnessError> {
     }
 }
 
-pub(super) fn pending(events: &[Event]) -> Result<Option<&Event>, HarnessError> {
+fn pending(events: &[Event]) -> Result<Option<&Event>, HarnessError> {
     let mut pending = None;
     let mut completed = std::collections::HashMap::new();
     for event in events {
@@ -43,7 +45,7 @@ pub(super) fn pending(events: &[Event]) -> Result<Option<&Event>, HarnessError> 
 }
 
 fn held() -> HarnessError {
-    HarnessError::Apply("assemblage interrompu ou journal incohérent : réconcilier les images avant toute modification".into())
+    HarnessError::Apply("assemblage interrompu d’un plan automatique, fonction retirée, ou journal incohérent : cette tâche ne peut plus être modifiée".into())
 }
 
 #[cfg(test)]

@@ -148,10 +148,6 @@ impl TurnHandler<'_> {
 
         let query = input(params, "query", 4000)?;
         let max = limit(params, "max_results", 8, 50)?;
-        let owner = self.coordinator.unwrap_or(&self.task_id);
-        self.harness
-            .pool_left(owner)
-            .map_err(|error| error.to_string())?;
         if let Some(crossing) = self.spend.exceeded() {
             return Err(crossing.describe());
         }

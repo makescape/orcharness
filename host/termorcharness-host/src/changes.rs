@@ -142,6 +142,7 @@ fn empty(state: ChangesState, repo: String, base: String, applied: Option<String
         checkpoint: None,
         applied,
         apply_recovery: None,
+        // RETIRED(wp6): the automatic-plan assembly is removed; never set.
         assembly_recovery: None,
         files: Vec::new(),
         truncated: false,
@@ -185,25 +186,10 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
                 .map(str::to_owned),
         }),
     };
-    // A read must not mutate the worktree while an assembly may still be in
-    // progress. Only explicit reconciliation classifies the actual images.
-    let assembly_recovery =
-        termorcharness_core::harness::assembly_recovery_needed(&events).then(|| ApplyRecovery {
-            state: "uncertain".into(),
-            reason: "L’état de l’assemblage est incertain ou son journal est incohérent.".into(),
-            action: "Réconcilier l’assemblage avant de continuer.".into(),
-            checkpoint: events
-                .iter()
-                .rev()
-                .find(|event| event.kind == "plan.assembly_intent")
-                .and_then(|event| event.payload["proposal"]["candidate"].as_str())
-                .map(str::to_owned),
-        });
     // git would fail on it at every read: `cannot change to …`.
     if matches!(std::fs::metadata(&repo), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         let mut changes = empty(ChangesState::FolderMissing, repo, base, applied);
         changes.apply_recovery = recovery;
-        changes.assembly_recovery = assembly_recovery;
         return Ok(changes);
     }
     // A task without a worktree has its history in termorcharness's data, not in its folder.
@@ -219,7 +205,6 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
     let Some(commit) = checkpoint.clone() else {
         let mut changes = empty(ChangesState::Ready, repo, base, applied);
         changes.apply_recovery = recovery;
-        changes.assembly_recovery = assembly_recovery;
         return Ok(changes);
     };
     let diff = read(&[
@@ -240,7 +225,8 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
         checkpoint,
         applied,
         apply_recovery: recovery,
-        assembly_recovery,
+        // RETIRED(wp6): the automatic-plan assembly is removed; never set.
+        assembly_recovery: None,
         files,
         truncated,
     })
@@ -511,57 +497,6 @@ Binary files /dev/null and b/logo.png differ
         assert!(recovery.action.contains("journal"));
         assert_eq!(recovery.checkpoint.as_deref(), Some("candidate"));
         assert!(changes.applied.is_none());
-    }
-
-    #[test]
-    fn changes_exposes_an_unresolved_or_inconsistent_assembly() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
-        journal.append("desk-assembly", None, "task.created", serde_json::json!({
-            "repo":dir.path().join("missing"), "base":"abc", "checkpointRef":"refs/termorcharness/checkpoints/desk-assembly"
-        })).unwrap();
-        assert!(task_changes(&journal, "desk-assembly")
-            .unwrap()
-            .assembly_recovery
-            .is_none());
-        let intent = journal
-            .append(
-                "desk-assembly",
-                None,
-                "plan.assembly_intent",
-                serde_json::json!({"proposal":{"candidate":"abc"}}),
-            )
-            .unwrap();
-        let recovery = task_changes(&journal, "desk-assembly")
-            .unwrap()
-            .assembly_recovery
-            .unwrap();
-        assert_eq!(recovery.state, "uncertain");
-        assert_eq!(recovery.checkpoint.as_deref(), Some("abc"));
-        journal
-            .append(
-                "desk-assembly",
-                None,
-                "plan.assembly_materialized",
-                serde_json::json!({"intentSeq":intent.seq}),
-            )
-            .unwrap();
-        assert!(task_changes(&journal, "desk-assembly")
-            .unwrap()
-            .assembly_recovery
-            .is_none());
-        journal
-            .append(
-                "desk-assembly",
-                None,
-                "plan.assembly_aborted",
-                serde_json::json!({"intentSeq":intent.seq}),
-            )
-            .unwrap();
-        assert!(task_changes(&journal, "desk-assembly")
-            .unwrap()
-            .assembly_recovery
-            .is_some());
     }
 
     #[test]

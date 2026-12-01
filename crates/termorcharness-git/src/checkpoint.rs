@@ -127,7 +127,7 @@ impl Worktree {
     /// Snapshots the whole worktree (tracked + untracked, minus ignored) with a
     /// private index, then advances the checkpoint ref with compare-and-swap.
     pub fn checkpoint(&self, message: &str, scratch: &Path) -> Result<Checkpoint, GitError> {
-        let frozen = self.freeze(message, &scratch.join("checkpoint.index"), false)?;
+        let frozen = self.freeze(message, &scratch.join("checkpoint.index"))?;
         let changes = self.diff(&self.base, &frozen.tree)?;
         if frozen.unchanged {
             return Ok(Checkpoint {
@@ -164,122 +164,22 @@ impl Worktree {
     /// itself when nothing changed since. `scratch` holds the private index; the
     /// commit stays reachable while a worktree is detached on it.
     pub fn freeze_now(&self, message: &str, scratch: &Path) -> Result<String, GitError> {
-        Ok(self
-            .freeze(message, &scratch.join("freeze.index"), false)?
-            .commit)
-    }
-
-    /// Freeze only a fully readable, stable tree. Unlike a regular checkpoint,
-    /// unreadable files and dirty submodules must never retain stale entries.
-    pub fn freeze_strict_now(&self, message: &str, scratch: &Path) -> Result<String, GitError> {
-        Ok(self
-            .freeze(message, &scratch.join("freeze-strict.index"), true)?
-            .commit)
-    }
-
-    /// The current checkpoint ref, for recording the expected value in an
-    /// assembly intent. An absent ref is represented by an empty string.
-    pub fn assembly_checkpoint_ref(&self) -> String {
-        self.last_checkpoint().unwrap_or_default()
-    }
-
-    /// Publish a verified assembly tree as the task checkpoint, using CAS.
-    /// Images and expected ref must already be durable in an intent. A retry
-    /// after the ref moved to this exact candidate is harmless.
-    pub fn checkpoint_assembly(
-        &self,
-        before: &str,
-        candidate: &str,
-        expected_ref: &str,
-    ) -> Result<Checkpoint, crate::ApplyError> {
-        if self.assembly_delta_state(before, candidate)? != crate::AssemblyDeltaState::After {
-            return Err(crate::ApplyError::Conflict(
-                "le dossier ne correspond pas à la postimage d’assemblage".into(),
-            ));
-        }
-        let current = self.assembly_checkpoint_ref();
-        if current != candidate {
-            if current != expected_ref {
-                return Err(crate::ApplyError::Conflict(
-                    "le checkpoint a changé pendant l’assemblage".into(),
-                ));
-            }
-            git(
-                &self.path,
-                [
-                    "update-ref",
-                    "-m",
-                    "termorcharness assembly",
-                    &self.checkpoint_ref,
-                    candidate,
-                    expected_ref,
-                ],
-                &[],
-            )?;
-        }
-        let lineage = git(
-            &self.path,
-            ["rev-list", "--parents", "-n", "1", candidate],
-            &[],
-        )?;
-        let parent = lineage
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or(candidate)
-            .to_owned();
-        Ok(Checkpoint {
-            commit: candidate.to_owned(),
-            parent,
-            unchanged: current == candidate,
-            changes: self.diff(&self.base, candidate)?,
-        })
-    }
-
-    /// Keep an exact plan input reachable independently of a worker's moving checkpoint ref.
-    pub fn pin_plan_commit(&self, coordinator: &str, commit: &str) -> Result<(), GitError> {
-        crate::validate_task_id(coordinator)?;
-        if !matches!(commit.len(), 40 | 64)
-            || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || self.commit_of(commit)? != commit
-        {
-            return Err(GitError::Failed {
-                command: "pin plan commit".into(),
-                stderr: "commit de plan invalide".into(),
-            });
-        }
-        let reference = format!("refs/termorcharness/plans/{coordinator}/{commit}");
-        git(
-            &self.path,
-            [
-                "update-ref",
-                "--no-deref",
-                "-m",
-                "termorcharness plan",
-                &reference,
-                commit,
-            ],
-            &[],
-        )?;
-        Ok(())
+        Ok(self.freeze(message, &scratch.join("freeze.index"))?.commit)
     }
 
     /// The tree of the worktree, and a commit of it on the last checkpoint unless it
     /// is that checkpoint's tree.
-    fn freeze(&self, message: &str, index: &Path, strict: bool) -> Result<Frozen, GitError> {
+    fn freeze(&self, message: &str, index: &Path) -> Result<Frozen, GitError> {
         let _ = std::fs::remove_file(index);
         let previous = self.last_checkpoint();
         let parent = previous.clone().unwrap_or_else(|| self.base.clone());
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
         let result = (|| {
-            // Start from the latest tracked tree: files introduced by an
-            // assembly may also match an ignore rule, but remain tracked.
+            // Start from the latest tracked tree: a tracked file may also match
+            // an ignore rule, and stays tracked.
             git(&self.path, ["read-tree", &parent], &env)?;
-            if strict {
-                self.snapshot_strict(index)
-            } else {
-                add_all(&self.path, &env)?;
-                git(&self.path, ["write-tree"], &env)
-            }
+            add_all(&self.path, &env)?;
+            git(&self.path, ["write-tree"], &env)
         })();
         let _ = std::fs::remove_file(index);
         let tree = result?;
@@ -423,10 +323,6 @@ mod tests {
         if std::fs::read(&file).is_err() {
             let error = worktree.snapshot_strict(&index).unwrap_err();
             assert!(error.to_string().contains("illisible"), "{error}");
-            let error = worktree
-                .freeze_strict_now("before assembly", dir.path())
-                .unwrap_err();
-            assert!(error.to_string().contains("illisible"), "{error}");
         }
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(worktree.snapshot_strict(&index).is_ok());
@@ -476,11 +372,6 @@ mod tests {
         std::fs::write(worktree.path.join("nested/README.md"), "dirty\n").unwrap();
         assert!(worktree
             .snapshot_strict(&index)
-            .unwrap_err()
-            .to_string()
-            .contains("sous-module"));
-        assert!(worktree
-            .freeze_strict_now("before assembly", dir.path())
             .unwrap_err()
             .to_string()
             .contains("sous-module"));

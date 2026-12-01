@@ -1,4 +1,4 @@
-//! A single auxiliary inference with no kernel, using RLM's subcall budget path.
+//! A single auxiliary inference with no kernel, counted as a sub-agent of the turn.
 use crate::engine::{Engine, EngineError, EngineStep, TokenUsage};
 use crate::harness::budget::Spend;
 use crate::harness::host::TurnHandler;
@@ -46,7 +46,6 @@ impl TurnHandler<'_> {
             if interrupted() {
                 return Err(EngineError("web search interrupted".into()).into());
             }
-            self.harness.pool_left(&owner)?;
             started = true;
             engine.start_turn(prompt)?;
             loop {
@@ -55,9 +54,7 @@ impl TurnHandler<'_> {
                     if interrupted() {
                         return Err(EngineError("web search interrupted".into()));
                     }
-                    self.harness
-                        .pool_running(&owner)
-                        .map_err(|error| EngineError(error.to_string()))
+                    Ok(())
                 })?;
                 match step {
                     EngineStep::Usage(report) => report_usage(&report)?,

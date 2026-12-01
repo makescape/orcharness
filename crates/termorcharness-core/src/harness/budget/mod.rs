@@ -14,54 +14,77 @@
 //! again until the budget is raised ([`Harness::set_budget`]). A model without a
 //! price is said once (`budget.unpriced`), and the budget in dollars then no longer
 //! applies to the task: only its tokens count.
-mod pool;
 mod prices;
 mod spend;
 
-pub use pool::PoolView;
 pub use prices::{cost, price, Cost, Price, Rates, Tier, PRICES_AS_OF};
 pub use spend::{Budget, Crossing, Limit, Spend, WARNING_RATIO};
 
 use super::{Harness, HarnessError, Task};
-use crate::engine::{Engine, EngineError, EngineStep, ToolResult};
+use crate::engine::{Engine, EngineStep, ToolResult};
 use crate::usage::TokenUsage;
+use serde::Serialize;
 use serde_json::{json, Value};
+
+/// RETIRED(wp6): the shared budget of a coordinator is removed; kept for its re-export
+/// and the RPC reply until the surface sweep.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolView {
+    pub budget: Budget,
+    pub known_tokens: u64,
+    pub known_usd: f64,
+    pub tokens_complete: bool,
+    pub usd_complete: bool,
+}
 
 /// What one sub-agent of a `delegate` call used: its id, its engine (`launch.engine`, as
 /// in `agent.started`), and its usage, `None` when its engine reported nothing.
 pub(super) type AgentUsage = (String, String, Option<Vec<TokenUsage>>);
 
 impl Harness {
-    /// Check admission before sending a result, then watch the same pool while
-    /// a driver waits for its next step. Preserve the harness error category.
+    /// RETIRED(wp6): without the shared budget this is `engine.next`; the surface
+    /// sweep replaces its callers.
     pub(super) fn next_budgeted(
         &self,
-        owner: &str,
+        _owner: &str,
         engine: &mut dyn Engine,
         last: Option<ToolResult>,
     ) -> Result<EngineStep, HarnessError> {
-        if !self.pool_enabled() {
-            return Ok(engine.next(last)?);
-        }
-        if let Some(estimate) = last
-            .as_ref()
-            .and_then(|result| engine.continuation_tokens(result))
-        {
-            self.pool_left_for(owner, Some(estimate))?;
-        }
-        let mut stopped = None;
-        let step = engine.next_guarded(last, &mut || match self.pool_running(owner) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let reason = error.to_string();
-                stopped = Some(error);
-                Err(EngineError(reason))
-            }
-        });
-        match stopped {
-            Some(error) => Err(error),
-            None => Ok(step?),
-        }
+        Ok(engine.next(last)?)
+    }
+
+    /// RETIRED(wp6): the shared budget is removed; always off.
+    pub fn pool_enabled(&self) -> bool {
+        false
+    }
+
+    /// RETIRED(wp6): the shared budget is removed; nothing is ever held by it.
+    pub(in crate::harness) fn pool_left(&self, _coordinator: &str) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
+    /// RETIRED(wp6): the shared budget is removed; nothing to recover on reopen.
+    pub(in crate::harness) fn recover_pool_measurement(
+        &self,
+        _task: &Task,
+        _events: &[termorcharness_store::journal::Event],
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
+    /// RETIRED(wp6): the shared budget is removed; its RPC method is refused.
+    pub fn coordinator_pool(&self, _task: &str) -> Result<PoolView, HarnessError> {
+        Err(pool_removed())
+    }
+
+    /// RETIRED(wp6): the shared budget is removed; its RPC method is refused.
+    pub fn set_coordinator_pool(
+        &self,
+        _task: &str,
+        _budget: Budget,
+    ) -> Result<PoolView, HarnessError> {
+        Err(pool_removed())
     }
 
     /// Sets the budget of `task` from its next report on, journaled (`budget.set`) and
@@ -81,7 +104,6 @@ impl Harness {
 
     /// A budget wholly spent refuses the next turn before its engine starts.
     pub(super) fn budget_left(&self, task: &Task) -> Result<(), HarnessError> {
-        self.pool_left(task.coordinator().unwrap_or(&task.id))?;
         match task.spend.exceeded() {
             Some(crossing) => Err(HarnessError::Budget(crossing.describe())),
             None => Ok(()),
@@ -101,7 +123,7 @@ impl Harness {
     ) -> Result<Option<HarnessError>, HarnessError> {
         let added = task.spend.report(report);
         self.count(
-            (&task.id, task.coordinator.as_deref().unwrap_or(&task.id)),
+            &task.id,
             &mut task.spend,
             turn,
             json!({ "source": "engine", "engine": engine }),
@@ -135,9 +157,6 @@ impl Harness {
         }
         if !receipt.complete {
             self.turn_measured(task, turn, engine.name())?;
-            if self.pool_enabled() || self.plan_auto_advance_enabled() {
-                self.record_failed_measurement(task, turn, engine.name())?;
-            }
         }
         self.record(
             &task.id,
@@ -150,9 +169,11 @@ impl Harness {
         Ok(())
     }
 
+    /// `ids`: the task, then its coordinator. RETIRED(wp6): the coordinator was the
+    /// owner of the removed shared budget and is no longer read.
     pub(super) fn count_agents(
         &self,
-        ids: (&str, &str),
+        (task, _owner): (&str, &str),
         spend: &mut Spend,
         turn: u32,
         tool_id: &str,
@@ -164,15 +185,9 @@ impl Harness {
                 "source": "agent", "toolId": tool_id, "agentId": agent, "engine": engine,
             });
             match usage {
-                Some(usage) => stop = self.count(ids, spend, turn, source, usage)?.or(stop),
-                None if !spend.budget().is_empty()
-                    || self.pool_enabled()
-                    || self.plan_auto_advance_enabled() =>
-                {
-                    if !spend.budget().is_empty() || self.plan_auto_advance_enabled() {
-                        self.record(ids.0, Some(turn), "budget.unmeasured", source.clone())?;
-                    }
-                    self.record_pool_unmeasured_for(ids, turn, source)?;
+                Some(usage) => stop = self.count(task, spend, turn, source, usage)?.or(stop),
+                None if !spend.budget().is_empty() => {
+                    self.record(task, Some(turn), "budget.unmeasured", source)?;
                 }
                 None => {}
             }
@@ -188,23 +203,17 @@ impl Harness {
         turn: u32,
         engine: &str,
     ) -> Result<(), HarnessError> {
-        if task.spend.measured()
-            || (task.spend.budget().is_empty()
-                && !self.pool_enabled()
-                && !self.plan_auto_advance_enabled())
-        {
+        if task.spend.measured() || task.spend.budget().is_empty() {
             return Ok(());
         }
         let source = json!({ "source": "engine", "engine": engine });
-        if !task.spend.budget().is_empty() || self.plan_auto_advance_enabled() {
-            self.record(&task.id, Some(turn), "budget.unmeasured", source.clone())?;
-        }
-        self.record_pool_unmeasured(task, turn, source)
+        self.record(&task.id, Some(turn), "budget.unmeasured", source)?;
+        Ok(())
     }
 
     fn count(
         &self,
-        ids: (&str, &str),
+        task: &str,
         spend: &mut Spend,
         turn: u32,
         source: Value,
@@ -217,7 +226,7 @@ impl Harness {
         let added = spend.add(usages);
         for model in &added.unpriced {
             self.record(
-                ids.0,
+                task,
                 Some(turn),
                 "budget.unpriced",
                 json!({
@@ -240,29 +249,25 @@ impl Harness {
             }
         }
         payload["models"] = models;
-        let pool_stop = if self.pool_enabled() {
-            let delta = json!({
-                "tokens": added.tokens, "usd": added.usd, "knownUsd": added.known_usd,
-            });
-            self.record_pool_usage(ids, turn, payload, source, delta)?
-        } else {
-            self.record(ids.0, Some(turn), "budget.usage", payload)?;
-            None
-        };
+        self.record(task, Some(turn), "budget.usage", payload)?;
         let (warnings, exceeded) = spend.crossings();
         for warning in warnings {
             let mut payload = warning.journal();
             payload["ratio"] = json!(WARNING_RATIO);
-            self.record(ids.0, Some(turn), "budget.warning", payload)?;
+            self.record(task, Some(turn), "budget.warning", payload)?;
         }
         let Some(exceeded) = exceeded else {
-            return Ok(pool_stop);
+            return Ok(None);
         };
         if !spent_before {
-            self.record(ids.0, Some(turn), "budget.exceeded", exceeded.journal())?;
+            self.record(task, Some(turn), "budget.exceeded", exceeded.journal())?;
         }
         Ok(Some(HarnessError::Budget(exceeded.describe())))
     }
+}
+
+fn pool_removed() -> HarnessError {
+    HarnessError::InvalidBudget("Le budget partagé du coordinateur a été retiré".into())
 }
 
 #[cfg(test)]
@@ -307,10 +312,10 @@ mod tests {
         let source = json!({ "source": "engine", "engine": "termorcharness-claude" });
         let long = [usage("gpt-6.2-sol", 300_000, 0)];
         harness
-            .count(ids, &mut spend, 1, source.clone(), &long)
+            .count("u", &mut spend, 1, source.clone(), &long)
             .unwrap();
         let mixed = [usage("gpt-6.2-sol", 0, 100_000), usage("local", 10, 0)];
-        harness.count(ids, &mut spend, 1, source, &mixed).unwrap();
+        harness.count("u", &mut spend, 1, source, &mixed).unwrap();
         let agent = vec![usage("claude-opus-5-5", 0, 1_000_000)];
         let agents = [("d1-1".to_owned(), "codex".to_owned(), Some(agent))];
         harness

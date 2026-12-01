@@ -1,4 +1,7 @@
-//! Host access to a task's automatic-plan assembly, between turns only.
+//! RETIRED(wp6): what remains of the automatic-plan assembly, removed with automatic
+//! plans. `harness_plan_assembly` stays until the surface sweep: it still takes the
+//! task between turns, then refuses to propose or materialize, and only says that
+//! nothing is pending when the journal holds no interrupted assembly.
 #[cfg(feature = "orchestration")]
 use crate::hub::TaskState;
 #[cfg(feature = "orchestration")]
@@ -16,61 +19,22 @@ pub(crate) fn execute(
     action: AssemblyAction,
 ) -> Result<Value, String> {
     match action {
-        AssemblyAction::Propose { plan } => {
-            if plan.is_empty() || plan.len() > 128 {
-                return Err("identifiant de plan invalide".into());
-            }
-            let proposal = harness
-                .propose_plan_assembly(task, &plan)
-                .map_err(|error| error.to_string())?;
+        AssemblyAction::Reconcile => {
             let events = harness
                 .journal()
                 .task_events(&task.id)
                 .map_err(|error| error.to_string())?;
-            let git_dir = events
-                .iter()
-                .find(|event| event.kind == "task.created")
-                .and_then(|event| event.payload["gitDir"].as_str())
-                .map(std::path::Path::new);
-            let diff = termorcharness_git::read_history(
-                &task.worktree.repo,
-                git_dir,
-                &[
-                    "diff",
-                    "--no-color",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    &proposal.before,
-                    &proposal.candidate,
-                ],
-            )
-            .map_err(|error| error.to_string())?;
-            let (files, truncated) = crate::changes::parse(&diff, crate::changes::MAX_LINES);
-            let view = termorcharness_rpc::session::PlanAssemblyProposalView {
-                proposal: serde_json::to_value(proposal).map_err(|error| error.to_string())?,
-                files,
-                truncated,
-            };
-            serde_json::to_value(view).map_err(|error| error.to_string())
+            if termorcharness_core::harness::assembly_recovery_needed(&events) {
+                return Err(
+                    "assemblage interrompu d’un plan automatique : cette fonction a été retirée"
+                        .into(),
+                );
+            }
+            Ok(Value::from("nothing_pending"))
         }
-        AssemblyAction::Materialize { proposal } => {
-            let proposal: termorcharness_core::harness::AssemblyProposal =
-                serde_json::from_value(proposal)
-                    .map_err(|error| format!("proposition illisible : {error}"))?;
-            serde_json::to_value(
-                harness
-                    .materialize_plan_assembly(task, &proposal)
-                    .map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())
+        AssemblyAction::Propose { .. } | AssemblyAction::Materialize { .. } => {
+            Err("l’assemblage des plans automatiques a été retiré".into())
         }
-        AssemblyAction::Reconcile => serde_json::to_value(
-            harness
-                .reconcile_plan_assembly(task)
-                .map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string()),
     }
 }
 
