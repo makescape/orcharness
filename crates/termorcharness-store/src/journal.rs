@@ -32,8 +32,6 @@ pub enum JournalError {
     TaskMissing,
     #[error("intention de plan invalide")]
     InvalidPlanIntent,
-    #[error("événement de planification invalide")]
-    InvalidScheduleEvent,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -345,73 +343,6 @@ impl Journal {
                 ts_ms,
                 task_id: task_id.into(),
                 turn: Some(turn),
-                kind: kind.into(),
-                payload,
-            },
-            true,
-        ))
-    }
-
-    /// Records a lifecycle transition once for a scheduled task, even if the
-    /// scheduler crashes after the journal commit and before its state write.
-    pub fn append_schedule_lifecycle(
-        &self,
-        kind: &str,
-        digest: &str,
-        mut payload: Value,
-    ) -> Result<(Event, bool), JournalError> {
-        if !matches!(
-            kind,
-            "schedule.admitted"
-                | "schedule.started"
-                | "schedule.start_failed"
-                | "schedule.finished"
-        ) || digest.len() != 64
-            || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(JournalError::InvalidScheduleEvent);
-        }
-        let schedule = payload["schedule"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or(JournalError::InvalidScheduleEvent)?
-            .to_owned();
-        let task = payload["taskId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or(JournalError::InvalidScheduleEvent)?
-            .to_owned();
-        let mut connection = self.connection()?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing = tx.query_row(
-            "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
-             WHERE task_id = '' AND kind = ?1 AND (json_extract(payload, '$.lifecycleDigest') = ?2
-             OR (json_extract(payload, '$.lifecycleDigest') IS NULL AND json_extract(payload, '$.schedule') = ?3
-             AND json_extract(payload, '$.taskId') = ?4)) ORDER BY seq LIMIT 1",
-            params![kind, digest, schedule, task], Self::row,
-        ).optional()?;
-        if let Some(existing) = existing {
-            let event = Self::decode(existing)?;
-            tx.commit()?;
-            return Ok((event, false));
-        }
-        redact::strip_images(&mut payload);
-        redact::redact_value(&mut payload);
-        payload["lifecycleDigest"] = digest.into();
-        let ts_ms = now_ms();
-        tx.execute("INSERT INTO events (ts_ms, task_id, turn, kind, payload) VALUES (?1, '', NULL, ?2, ?3)", params![ts_ms, kind, serde_json::to_string(&payload)?])?;
-        let seq = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO events_fts (rowid, body) VALUES (?1, ?2)",
-            params![seq, searchable(kind, &payload)],
-        )?;
-        tx.commit()?;
-        Ok((
-            Event {
-                seq,
-                ts_ms,
-                task_id: String::new(),
-                turn: None,
                 kind: kind.into(),
                 payload,
             },
@@ -952,81 +883,6 @@ mod tests {
             .unwrap();
         assert!(!created);
         assert_eq!(original.seq, results[0].0.seq);
-    }
-
-    #[test]
-    fn schedule_lifecycle_is_deduplicated_across_connections_and_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.sqlite3");
-        let first = std::sync::Arc::new(Journal::open(&path).unwrap());
-        let second = std::sync::Arc::new(Journal::open(&path).unwrap());
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let handles: Vec<_> = [first.clone(), second]
-            .into_iter()
-            .map(|journal| {
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    journal
-                        .append_schedule_lifecycle(
-                            "schedule.admitted",
-                            &"a".repeat(64),
-                            json!({"schedule":"nightly","taskId":"desk-sched-nightly-1"}),
-                        )
-                        .unwrap()
-                })
-            })
-            .collect();
-        let events: Vec<_> = handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect();
-        assert_eq!(events.iter().filter(|(_, created)| *created).count(), 1);
-        assert_eq!(events[0].0.seq, events[1].0.seq);
-        drop(first);
-        let reopened = Journal::open(path).unwrap();
-        assert!(
-            !reopened
-                .append_schedule_lifecycle(
-                    "schedule.admitted",
-                    &"a".repeat(64),
-                    json!({"schedule":"nightly","taskId":"desk-sched-nightly-1"})
-                )
-                .unwrap()
-                .1
-        );
-        assert!(
-            reopened
-                .append_schedule_lifecycle(
-                    "schedule.started",
-                    &"a".repeat(64),
-                    json!({"schedule":"nightly","taskId":"desk-sched-nightly-1"})
-                )
-                .unwrap()
-                .1
-        );
-        reopened
-            .append(
-                "",
-                None,
-                "schedule.finished",
-                json!({"schedule":"nightly", "taskId":"desk-sched-nightly-1"}),
-            )
-            .unwrap();
-        assert!(
-            !reopened
-                .append_schedule_lifecycle(
-                    "schedule.finished",
-                    &"a".repeat(64),
-                    json!({"schedule":"nightly", "taskId":"desk-sched-nightly-1"})
-                )
-                .unwrap()
-                .1
-        );
-        assert!(matches!(
-            reopened.append_schedule_lifecycle("other", &"a".repeat(64), json!({})),
-            Err(JournalError::InvalidScheduleEvent)
-        ));
     }
 
     #[test]

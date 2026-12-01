@@ -1,3 +1,6 @@
+//! RETIRED(wp6): `quota.wait` is deleted and no loop wakes a parked request any more. What
+//! stays is what `session.rs` (WP2) still names, until WP6 deletes the flag and this file.
+//!
 //! Waiting out a used-up quota in the open session (`quota.wait`, experimental, off by
 //! default). A turn the provider refused because the subscription's window is used up,
 //! with the reset time the engine read from a structured field, is parked in its session
@@ -272,6 +275,8 @@ pub(crate) fn decide(ended: Ended) -> Outcome {
     Outcome::Park(parked)
 }
 
+// RETIRED(wp6): nothing calls these any more; they keep the wake methods of `session.rs`
+// (WP2) linked until WP6 deletes both.
 impl crate::HarnessHost {
     /// The sessions whose wait is due at `now` get their wake, each through the checks a
     /// window's send passes. Reads no provider instance, account or secret.
@@ -340,38 +345,3 @@ impl crate::HarnessHost {
         }
     }
 }
-
-/// How often the due waits are looked at.
-const TICK: Duration = Duration::from_secs(1);
-
-/// Starts the wake loop of `place` when `quota.wait` is on, after abandoning the waits a
-/// stopped process left. Off: no thread, nothing read. Returns whether it started.
-pub fn spawn<P: crate::schedules::Place>(place: Arc<P>) -> bool {
-    let Ok(ready) = place.host().ready_ref() else {
-        return false;
-    };
-    if !ready.flags.on(termorcharness_core::flags::Flag::QuotaWait) {
-        return false;
-    }
-    place.host().abandon_stale_quota_waits();
-    let machine = Arc::clone(&ready.reset);
-    let spawned = machine.spawn("quota-wait", move |machine| loop {
-        if machine.wait(TICK) {
-            break;
-        }
-        if place.host().ready_ref().is_err() {
-            break;
-        }
-        place.tick(&mut || place.host().quota_wait_tick(Instant::now()));
-    });
-    match spawned {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("[termorcharness] attente du quota non démarrée : {error}");
-            false
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests;

@@ -1,7 +1,6 @@
-//! `schedules.json`, the schedules of this machine, kept by the user. Read again at
-//! every tick, so a change applies without a restart. A file that does not read, or
-//! holds one entry that does not hold, schedules nothing at all and says why: never
-//! half of a file, never a guess.
+//! RETIRED(wp6): `schedules.json`, read and written for the retired `harness_schedules`
+//! handlers only. A file that does not read, or holds one entry that does not hold, is
+//! refused whole: never half of a file, never a guess.
 use super::rule::{Rule, DAYS};
 use crate::engines::EngineChoice;
 use crate::providers::InstanceId;
@@ -199,43 +198,6 @@ fn check(entry: Entry) -> Result<Schedule, String> {
     })
 }
 
-pub(super) fn proposal_rule(
-    entry: &termorcharness_rpc::modules::ScheduleEntry,
-) -> Result<Rule, String> {
-    checked_entry(entry.clone()).map(|checked| checked.rule)
-}
-
-pub(super) fn checked_entry(
-    entry: termorcharness_rpc::modules::ScheduleEntry,
-) -> Result<Schedule, String> {
-    let value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
-    check(serde_json::from_value(value).map_err(|error| error.to_string())?)
-}
-
-pub(super) fn append(
-    data_dir: &Path,
-    entry: termorcharness_rpc::modules::ScheduleEntry,
-) -> Result<(), String> {
-    let current = view(data_dir);
-    if let Some(reason) = current.reason {
-        return Err(reason);
-    }
-    let mut entries: Vec<_> = current
-        .schedules
-        .into_iter()
-        .map(|item| item.entry)
-        .collect();
-    if entries.iter().any(|item| item.id == entry.id) {
-        return if entries.contains(&entry) {
-            Ok(())
-        } else {
-            Err("Identifiant de planification déjà utilisé".into())
-        };
-    }
-    entries.push(entry);
-    save(data_dir, &entries)
-}
-
 fn rule(entry: &RuleEntry) -> Result<Rule, String> {
     let times = match (&entry.times, entry.every_minutes) {
         (Some(times), None) => {
@@ -309,11 +271,11 @@ fn time(text: &str) -> Result<NaiveTime, String> {
 }
 
 /// What a window reads of the schedules (`harness_schedules`): each entry as written,
-/// with what the host kept of its runs when that state is about this very entry.
+/// checked whole.
 pub(crate) fn view(data_dir: &Path) -> termorcharness_rpc::modules::Schedules {
-    use termorcharness_rpc::modules::{FileState, ScheduleRun, ScheduleView, SchedulesSave};
+    use termorcharness_rpc::modules::{FileState, ScheduleView, SchedulesSave};
     let file = data_dir.join(SCHEDULES_FILE);
-    let (mut state, mut reason, entries) = match read_bytes(&file) {
+    let (state, reason, entries) = match read_bytes(&file) {
         Err(e) if e.kind() == ErrorKind::NotFound => (FileState::Absent, None, Vec::new()),
         Err(e) => (
             FileState::Refused,
@@ -341,47 +303,10 @@ pub(crate) fn view(data_dir: &Path) -> termorcharness_rpc::modules::Schedules {
             },
         },
     };
-    if let Some(problem) = super::state::problem(data_dir) {
-        state = FileState::Refused;
-        reason = Some(problem);
-    }
-    let kept = super::state::peek(data_dir).unwrap_or_default();
+    // RETIRED(wp6): nothing runs a schedule any more, so no entry has a run to show.
     let schedules = entries
         .into_iter()
-        .map(|(entry, checked)| {
-            // An edited entry normally starts with fresh counters. Its old
-            // occurrence still blocks admission until reconciled, so never
-            // hide that occurrence while the scheduler has not observed the edit.
-            let run = kept
-                .get(&entry.id)
-                .filter(|kept| {
-                    kept.digest == checked.digest
-                        || kept.starting.is_some()
-                        || kept.start_reason.is_some()
-                        || kept
-                            .confirmed_task
-                            .as_ref()
-                            .is_some_and(|task| kept.finished_task.as_ref() != Some(task))
-                })
-                .map(|kept| ScheduleRun {
-                    since_ms: kept.since.timestamp_millis(),
-                    last_slot_ms: kept.last_slot.map(|slot| slot.timestamp_millis()),
-                    last_task: kept.last_task.clone(),
-                    failures: if kept.digest == checked.digest {
-                        kept.failures
-                    } else {
-                        0
-                    },
-                    disabled: if kept.digest == checked.digest {
-                        kept.disabled.clone()
-                    } else {
-                        None
-                    },
-                    starting: kept.starting.clone(),
-                    start_reason: kept.start_reason.clone(),
-                });
-            ScheduleView { entry, run }
-        })
+        .map(|(entry, _)| ScheduleView { entry, run: None })
         .collect();
     termorcharness_rpc::modules::Schedules {
         file: file.display().to_string(),
@@ -395,9 +320,8 @@ pub(crate) fn view(data_dir: &Path) -> termorcharness_rpc::modules::Schedules {
     }
 }
 
-/// Replaces the schedules with `entries`, checked whole by [`parse`] first. The loop
-/// reads the file again at its next tick; an entry that changed starts over, as when
-/// the file is edited by hand. A file that did not read is kept beside the new one.
+/// Replaces the schedules with `entries`, checked whole by [`parse`] first. A file that
+/// did not read is kept beside the new one.
 pub(crate) fn save(
     data_dir: &Path,
     entries: &[termorcharness_rpc::modules::ScheduleEntry],

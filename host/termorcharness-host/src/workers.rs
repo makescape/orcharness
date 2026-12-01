@@ -47,6 +47,13 @@ impl HostWorkers {
     }
 }
 
+/// RETIRED(wp6): the plan auto-advance admission check is gone from [`HostWorkers`]; this
+/// keeps `Session::blocks_plan_admission` (`session.rs`, WP2) linked until WP6 deletes both.
+#[allow(dead_code)] // RETIRED(wp6)
+fn retired_plan_admission(session: &Session) -> bool {
+    session.blocks_plan_admission()
+}
+
 impl WorkerSource for HostWorkers {
     fn home_engine(&self) -> String {
         self.home
@@ -82,28 +89,6 @@ impl WorkerSource for HostWorkers {
         Ok(Some(self.bound_for(choice)?.id.to_string()))
     }
 
-    /// The quota relays the machine's policy lists for the worker's instance, with
-    /// `quota.fallback` on: approved with its route, the only ones a relay may use.
-    fn relays(&self, engine: &str) -> Result<Vec<String>, String> {
-        if !self
-            .flags
-            .on(termorcharness_core::flags::Flag::QuotaFallback)
-        {
-            return Ok(Vec::new());
-        }
-        let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
-        let bound = self.bound_for(choice)?;
-        Ok(match crate::fallback::policy::read(&self.data_dir) {
-            crate::fallback::PolicyRead::Policy(policy) => policy
-                .fallbacks_of(&bound.id)
-                .unwrap_or_default()
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            _ => Vec::new(),
-        })
-    }
-
     fn start(&self, task: Task, start: WorkerStart) -> Result<(), String> {
         let _work = crate::reset::gate::machine(&self.data_dir).enter()?;
         let choice = EngineChoice::parse_on(&start.engine, &self.data_dir)?;
@@ -120,45 +105,6 @@ impl WorkerSource for HostWorkers {
             permission_mode: None,
         };
         let mut sessions = self.sessions();
-        if self.harness.plan_auto_advance_enabled() {
-            let events = self
-                .harness
-                .journal()
-                .task_events(&task_id)
-                .map_err(|error| error.to_string())?;
-            let created = events
-                .iter()
-                .find(|event| event.kind == "task.created")
-                .ok_or("travailleur non enregistré")?;
-            if created.payload["worker"]["attempt"] == 1 {
-                if sessions
-                    .get(&start.coordinator)
-                    .is_none_or(Session::blocks_plan_admission)
-                {
-                    return Err("le coordinateur est arrêté ou fermé : admission suspendue".into());
-                }
-                if sessions.contains_key(&task_id)
-                    || created.payload["instance"].as_str() != Some(bound.id.to_string().as_str())
-                    || created.payload["account"].as_str()
-                        != choice
-                            .has_accounts()
-                            .then(|| bound.account.to_string())
-                            .as_deref()
-                {
-                    return Err("la session ou l’instance autorisée du travailleur a changé".into());
-                }
-                if let Some(system) = task.system_binding() {
-                    if self
-                        .harness
-                        .inspect_system(&system.id)
-                        .map_err(|error| error.to_string())?
-                        .revoked
-                    {
-                        return Err("le système d’orchestration a été révoqué".into());
-                    }
-                }
-            }
-        }
         crate::maintenance::refuse_during(&self.updates, choice.id())?;
         let session = Session::spawn(
             Arc::clone(&self.harness),
@@ -206,22 +152,8 @@ impl WorkerSource for HostWorkers {
         }
     }
 
-    fn schedule_proposal(
-        &self,
-        task: &Task,
-        id: &str,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        crate::schedules::proposals::prepare(self, task, id, input)
-    }
-
     fn isolated_worker_engine(&self, engine: &str) -> bool {
         EngineChoice::parse_on(engine, &self.data_dir).is_ok_and(|choice| !choice.is_native())
-    }
-
-    fn publish_schedule(&self, proposal: &serde_json::Value) -> Result<(), String> {
-        let _work = crate::reset::gate::machine(&self.data_dir).enter()?;
-        crate::schedules::proposals::publish(self, proposal)
     }
 
     fn deliver(&self, task_id: &str) {

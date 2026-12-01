@@ -753,45 +753,6 @@ fn protected_personal_directories_cannot_be_data_roots_or_children_of_them() {
 }
 
 #[test]
-fn the_real_schedules_runner_is_woken_and_joined_before_quarantine() {
-    let root = tempfile::tempdir().unwrap();
-    let data = termorcharness_platform::canonicalize(root.path())
-        .unwrap()
-        .join("data");
-    std::fs::create_dir(&data).unwrap();
-    ownership::opening(&data).unwrap();
-    std::fs::write(data.join("flags.json"), r#"{"schedules":true}"#).unwrap();
-    std::fs::write(data.join("schedules.json"), "invalid json").unwrap();
-    let host = Arc::new(HarnessHost::open(data.clone()));
-    assert!(crate::schedules::spawn(Arc::clone(&host)));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while host
-        .ready_ref()
-        .unwrap()
-        .harness
-        .journal()
-        .last_seq()
-        .unwrap()
-        .is_none()
-    {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let started = Instant::now();
-    host.reset_with(request(&data), &Fake::default()).unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "scheduler waited for its 30 s tick"
-    );
-    assert!(!data.exists());
-    host.ready_ref()
-        .unwrap()
-        .reset
-        .join(Instant::now())
-        .unwrap();
-}
-
-#[test]
 fn orphan_worktrees_are_reported_without_trusting_their_git_pointer() {
     let root = tempfile::tempdir().unwrap();
     let data = termorcharness_platform::canonicalize(root.path())
