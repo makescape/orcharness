@@ -48,6 +48,7 @@ fn turn(consigne: &str) -> Turn {
         request_review: false,
         consigne: consigne.into(),
         attachments: Vec::new(),
+        images: Vec::new(),
         model: None,
         permission_mode: None,
     }
@@ -828,5 +829,101 @@ fn claude_refusing_the_journaled_effort_after_its_model_keeps_neither() {
         .collect();
     assert_eq!(asked, ["claude-opus-5-5", "default"]);
     drop(engine);
+    harness.close_task(task).unwrap();
+}
+
+/// A turn with images whose model the engine refuses as the turn starts: the images are
+/// given to the engine, then taken back, and the session goes back to the engine's
+/// defaults, as for a turn without images.
+#[test]
+fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice() {
+    use std::sync::{Arc, Mutex};
+    use termorcharness_core::engine::{Engine, EngineError, EngineStep, ModelChoice, ToolResult};
+    use termorcharness_core::image::ToolImage;
+    if termorcharness_sandbox::testing::backend_or_skip().is_none()
+        || termorcharness_kernel::find_python().is_none()
+    {
+        return;
+    }
+    /// Takes images, and refuses its model when the turn starts.
+    struct Refusing {
+        images: Arc<Mutex<Vec<usize>>>,
+        set: Arc<Mutex<Vec<ModelChoice>>>,
+    }
+    impl Engine for Refusing {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+            self.images.lock().unwrap().push(images.len());
+            Ok(())
+        }
+        fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
+            self.set.lock().unwrap().push(choice.clone());
+            Ok(())
+        }
+        fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
+            Err(EngineError("modèle m2 refusé".into()))
+        }
+        fn model_refused(&self) -> bool {
+            true
+        }
+        fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+            Ok(EngineStep::Done)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let repo = repository(dir.path());
+    engines::unsandboxed(&data);
+    let host = HarnessHost::open(data.clone());
+    let codex = engines::EngineChoice::parse("codex").unwrap();
+    let bound = host
+        .bind_instance(codex, None, &AccountId::default())
+        .unwrap();
+    let ready = host.ready_ref().unwrap();
+    let harness = std::sync::Arc::clone(&ready.harness);
+    let mut task = harness
+        .create_task(&repo, "desk-img-refused", "HEAD")
+        .unwrap();
+    let (images, set) = (Arc::default(), Arc::default());
+    let m2 = ModelChoice {
+        model: Some("m2".into()),
+        effort: Some("high".into()),
+        fast: None,
+    };
+    let mut live = super::LiveEngine {
+        launch: super::Launch {
+            engine: engines::scripted("text", &dir.path().join("agent.log")),
+            bound,
+            data_dir: data,
+            flags: ready.flags.clone(),
+            delegates: false,
+            workers: false,
+            worker_notes: None,
+            updates: std::sync::Arc::default(),
+        },
+        engine: Some(Box::new(Refusing {
+            images: Arc::clone(&images),
+            set: Arc::clone(&set),
+        })),
+        ended: None,
+        budget: Default::default(),
+        models: super::Models {
+            id: "scripted",
+            session: Some(m2.clone()),
+            applied: Some(m2),
+        },
+    };
+    let image =
+        ToolImage::from_data_url(&crate::attachments::tests::png_url(64, 48), "capture.png")
+            .unwrap();
+    let error = live
+        .run_turn(&harness, &mut task, "Regarde", vec![image], None)
+        .unwrap_err();
+    assert!(error.contains("a refusé le modèle"), "{error}");
+    assert_eq!(*images.lock().unwrap(), [1, 0]);
+    assert_eq!(set.lock().unwrap().last(), Some(&ModelChoice::default()));
+    assert_eq!(live.models.session, None);
     harness.close_task(task).unwrap();
 }

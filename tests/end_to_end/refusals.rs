@@ -1,6 +1,7 @@
-//! A provider's refusal decides what the loop does: a temporary limit is waited out and
-//! the same session goes on, a bounded number of times; a used-up quota or a spending
-//! limit ends the turn at once, journaled with its kind for the host to relay or wait.
+//! A provider's refusal decides what the loop does: a temporary limit or an overloaded server
+//! is waited out and the same session goes on, a bounded number of times; a used-up quota or
+//! a spending limit ends the turn at once, journaled with its kind for the host to relay or
+//! wait.
 use crate::support::{harness, repo, tempdir, Collect};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -14,6 +15,8 @@ struct Refusing {
     refusals: VecDeque<Refusal>,
     current: Option<Refusal>,
     prompts: Vec<String>,
+    /// Also flags each refused request as continuable, as Claude Code's overload is.
+    continuable: bool,
 }
 
 impl Refusing {
@@ -22,6 +25,7 @@ impl Refusing {
             refusals: refusals.into(),
             current: None,
             prompts: Vec::new(),
+            continuable: false,
         }
     }
 }
@@ -49,6 +53,9 @@ impl Engine for Refusing {
     }
     fn refusal(&self) -> Option<Refusal> {
         self.current.clone()
+    }
+    fn continuable_failure(&self) -> bool {
+        self.continuable && self.current.is_some()
     }
 }
 
@@ -88,6 +95,44 @@ fn a_temporary_limit_is_waited_out_then_the_same_session_goes_on() {
     assert_eq!(continued.payload["waitedMs"], 300);
     assert!(all.iter().any(|e| e.kind == "turn.finished"));
     assert!(!all.iter().any(|e| e.kind == "turn.failed"));
+}
+
+/// An overloaded or failing server (Codex's `serverOverloaded`, a 5xx, Claude Code's 529),
+/// also when the engine flags it as continuable as Claude Code does: waited out with the
+/// doubling wait, never continued at once, then the same session goes on.
+fn an_overload_is_waited_out(id: &str, continuable: bool) {
+    let dir = tempdir();
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = h.create_task(&repo(dir.path()), id, "HEAD").unwrap();
+    let mut engine = Refusing::new(vec![Refusal::Overloaded]);
+    engine.continuable = continuable;
+    let started = Instant::now();
+    h.run_turn(&mut task, "Travaille", &mut engine).unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(15), "{id}: waited");
+    assert_eq!(engine.prompts.len(), 2, "{id}: the same session goes on");
+    let all = events(&h, id);
+    let continued = all
+        .iter()
+        .find(|e| e.kind == "runtime.turn_continued")
+        .expect("continued");
+    assert_eq!(continued.payload["cause"], "overloaded", "{id}");
+    assert_eq!(continued.payload["waitedMs"], 15_000, "{id}");
+    assert!(all.iter().any(|e| e.kind == "turn.finished"), "{id}");
+    assert!(!all.iter().any(|e| e.kind == "turn.failed"), "{id}");
+}
+
+#[test]
+fn an_overload_or_server_error_is_waited_out_then_the_same_session_goes_on() {
+    an_overload_is_waited_out("overload-1", false);
+}
+
+#[test]
+fn a_continuable_overload_is_waited_out_too() {
+    an_overload_is_waited_out("overload-2", true);
 }
 
 #[test]

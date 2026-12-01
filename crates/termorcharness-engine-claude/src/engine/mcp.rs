@@ -67,6 +67,10 @@ pub(super) fn answer_outside_turn(
     move |process, message| answer_mcp(process, message, capabilities)
 }
 
+/// What a tool call or a permission request still open when a turn is interrupted gets back:
+/// an error result, so Claude Code ends the call and its session goes on.
+pub(super) const ABORTED: &str = "Operation aborted";
+
 pub(super) fn answer_during_interrupt(
     capabilities: Capabilities,
 ) -> impl FnMut(&mut ClaudeProcess, &Value) -> Result<bool, StreamError> {
@@ -76,7 +80,7 @@ pub(super) fn answer_during_interrupt(
         }
         let request = &message["request"];
         let id = &message["request_id"];
-        let reason = "Le tour Claude a été interrompu.";
+        let reason = ABORTED;
         match request["subtype"].as_str() {
             Some("mcp_message") => process.respond(id, json!({
                 "mcp_response": { "jsonrpc": "2.0", "id": request["message"]["id"],

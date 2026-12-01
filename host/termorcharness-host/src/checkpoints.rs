@@ -252,6 +252,7 @@ mod tests {
             request_review: false,
             consigne: "Continue".into(),
             attachments: Vec::new(),
+            images: Vec::new(),
             model: None,
             permission_mode: None,
         };
@@ -344,6 +345,7 @@ mod tests {
             request_review: false,
             consigne: "suite".into(),
             attachments: Vec::new(),
+            images: Vec::new(),
             model: None,
             permission_mode: None,
         };
