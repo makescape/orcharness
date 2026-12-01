@@ -1561,7 +1561,7 @@ fn a_message_sent_during_a_codex_turn_is_steered_into_it() {
     assert_eq!(
         steer,
         &serde_json::json!({
-            "threadId": "T1", "expectedTurnId": "U1",
+            "threadId": "T1", "expectedTurnId": "U1", "clientUserMessageId": "termorcharness-steer-1",
             "input": [{ "type": "text", "text": "Et vérifie aussi le README" }],
         })
     );
@@ -1577,4 +1577,108 @@ fn a_message_sent_during_a_codex_turn_is_steered_into_it() {
     assert!(
         at("turn.started") < at("engine.steered") && at("engine.steered") < at("turn.finished")
     );
+}
+
+/// Runs one Codex turn while a message is sent to it the way the host does; the harness,
+/// the steer requests the fake received, and what the turn left for the next one.
+fn steer_once(
+    fake: &Fake,
+    task_id: &str,
+    request_timeout: Duration,
+) -> (Harness, Vec<Value>, Vec<String>) {
+    use termorcharness_core::engine::UserMessage;
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(fake, 64);
+    let mut task = harness.create_task(&repo, task_id, "HEAD").unwrap();
+    let mut config = fake.config.clone();
+    config.request_timeout = request_timeout;
+    let mut engine = CodexEngine::connect(config, Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let sender = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            let mut message = UserMessage {
+                text: "Et vérifie aussi le README".into(),
+                images: Vec::new(),
+            };
+            for _ in 0..200 {
+                match control.steer(message) {
+                    Ok(()) => return,
+                    Err(back) => message = back,
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("the turn never took the message");
+        })
+    };
+    harness
+        .run_turn(&mut task, "Relis le code", &mut engine)
+        .unwrap();
+    sender.join().unwrap();
+    drop(admitted);
+    let left = control
+        .take_unsteered()
+        .into_iter()
+        .map(|m| m.text)
+        .collect();
+    (harness, sent(fake, "turn/steer"), left)
+}
+
+/// A `turn/steer` Codex took but answered after the request timeout is never sent again:
+/// the turn's `userMessage` item (by its `clientId`) confirms it, and it is journaled once
+/// in that turn, nothing left for the next.
+#[test]
+fn a_steer_answered_late_is_confirmed_by_the_turn_and_never_sent_twice() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "steer"),
+        ("FAKE_STEER", "late"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let (harness, steers, left) = steer_once(&fake, "codex-steer-late", Duration::from_secs(1));
+    assert_eq!(steers.len(), 1, "{steers:?}");
+    assert!(steers[0]["params"]["clientUserMessageId"].is_string());
+    assert!(left.is_empty(), "{left:?}");
+    let steered = harness
+        .journal()
+        .events("codex-steer-late", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "engine.steered")
+        .count();
+    assert_eq!(steered, 1);
+}
+
+/// A `turn/steer` Codex refuses is not retried in that turn: it runs as the next one.
+#[test]
+fn a_refused_steer_is_not_retried_in_the_turn_and_runs_next() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "steer"),
+        ("FAKE_STEER", "refuse"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let (harness, steers, left) = steer_once(&fake, "codex-steer-refused", Duration::from_secs(10));
+    assert_eq!(steers.len(), 1, "{steers:?}");
+    assert_eq!(left, ["Et vérifie aussi le README"]);
+    assert!(!harness
+        .journal()
+        .events("codex-steer-refused", 0, 1000)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "engine.steered"));
 }

@@ -167,6 +167,9 @@ struct Admitted {
     stop: Option<String>,
     /// Its engine asked for the messages sent during the turn ([`TurnControl::steer`]).
     taking: bool,
+    /// Its engine gave a message back ([`crate::engine::TurnInbox::give_back`]): the turn
+    /// takes no more, and what waits runs after it.
+    closed: bool,
     /// Sent during the turn and not taken by its engine yet; what is left once the turn
     /// ended is the host's to run next ([`TurnControl::take_unsteered`]).
     messages: std::collections::VecDeque<crate::engine::UserMessage>,
@@ -199,6 +202,7 @@ impl TurnControl {
         admitted.open = true;
         admitted.stop = None;
         admitted.taking = false;
+        admitted.closed = false;
         AdmittedTurn {
             control: self.clone(),
             id: admitted.id,
@@ -228,7 +232,7 @@ impl TurnControl {
         message: crate::engine::UserMessage,
     ) -> Result<(), crate::engine::UserMessage> {
         let mut admitted = self.admitted();
-        if !(admitted.open && admitted.taking) {
+        if !(admitted.open && admitted.taking && !admitted.closed) {
             return Err(message);
         }
         admitted.messages.push_back(message);
@@ -310,7 +314,7 @@ impl TurnControl {
 impl crate::engine::TurnInbox for TurnControl {
     fn take(&self) -> Option<crate::engine::UserMessage> {
         let mut admitted = self.admitted();
-        if !admitted.open {
+        if !admitted.open || admitted.closed {
             return None;
         }
         admitted.taking = true;
@@ -320,6 +324,7 @@ impl crate::engine::TurnInbox for TurnControl {
     fn give_back(&self, message: crate::engine::UserMessage) {
         let mut admitted = self.admitted();
         admitted.taking = false;
+        admitted.closed = true;
         admitted.messages.push_front(message);
     }
 }
@@ -1147,6 +1152,8 @@ mod tests {
         assert_eq!(probe.take_message(), Some(message("un")));
         probe.give_back(message("un"));
         assert!(control.steer(message("trois")).is_err());
+        // Given back: never taken again in this turn, it runs after it.
+        assert_eq!(probe.take_message(), None);
         drop(admitted);
         assert!(control.steer(message("après")).is_err());
         assert_eq!(probe.take_message(), None);

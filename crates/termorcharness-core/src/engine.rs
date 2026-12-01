@@ -624,7 +624,7 @@ pub trait TurnInbox: Send + Sync {
     /// then on the host hands it the messages sent, instead of refusing them.
     fn take(&self) -> Option<UserMessage>;
     /// A message taken that could not be injected after all: it goes first to the next
-    /// turn, and the turn takes no more.
+    /// turn, and the turn takes no more (it is never retried in this one).
     fn give_back(&self, message: UserMessage);
 }
 
