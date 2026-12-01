@@ -106,6 +106,7 @@ fn contract() -> String {
     declare::<session::PlanControlState>(&cfg, &mut out);
     declare::<session::ForkView>(&cfg, &mut out);
     declare::<session::AttachmentInput>(&cfg, &mut out);
+    declare::<session::ImageInput>(&cfg, &mut out);
 
     section(&mut out, "files");
     declare::<files::TaskFile>(&cfg, &mut out);

@@ -62,6 +62,7 @@ pub static CONTRACT: termorcharness_core::compat::validation::Contract =
             termorcharness_core::contract_source!("src/engine/catalog.rs"),
             termorcharness_core::contract_source!("src/engine/control.rs"),
             termorcharness_core::contract_source!("src/engine/events.rs"),
+            termorcharness_core::contract_source!("src/engine/input.rs"),
             termorcharness_core::contract_source!("src/engine/mcp.rs"),
             termorcharness_core::contract_source!("src/engine/mod.rs"),
             termorcharness_core::contract_source!("src/engine/refusal.rs"),

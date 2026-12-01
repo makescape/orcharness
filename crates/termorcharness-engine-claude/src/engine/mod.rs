@@ -19,6 +19,7 @@ mod account;
 mod catalog;
 mod control;
 mod events;
+mod input;
 mod mcp;
 mod refusal;
 mod usage;
@@ -199,6 +200,8 @@ pub struct ClaudeEngine {
     /// The running turn's stop ([`Engine::watch_stop`]), watched once the provider took
     /// the prompt.
     stop_probe: termorcharness_core::engine::StopProbe,
+    /// Joined by the user to the next prompt.
+    input: input::UserInput,
     pub account: auth::Status,
 }
 
@@ -379,6 +382,7 @@ impl ClaudeEngine {
             permission_mode: ClaudePermissionMode::Default,
             applied_permission_mode: Some(ClaudePermissionMode::Default),
             stop_probe: Default::default(),
+            input: Default::default(),
             account,
         }
     }
@@ -949,12 +953,22 @@ impl Engine for ClaudeEngine {
         Ok(())
     }
 
+    fn attach_images(
+        &mut self,
+        images: Vec<termorcharness_core::image::ToolImage>,
+    ) -> Result<(), EngineError> {
+        self.input.images = images;
+        Ok(())
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.thinking_resumptions = 0;
         self.continue_turn(consigne)
     }
 
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        // Taken before anything can fail: a prompt that never left keeps none for the next.
+        let images = std::mem::take(&mut self.input.images);
         self.prompt_accepted = false;
         self.continuable = false;
         self.rejected_window = None;
@@ -995,13 +1009,17 @@ impl Engine for ClaudeEngine {
         process
             .send(&json!({
                 "type": "user",
-                "message": { "role": "user", "content": consigne },
+                "message": { "role": "user", "content": input::content(consigne, &images) },
                 "parent_tool_use_id": null,
                 "session_id": session,
                 "uuid": prompt_id,
             }))
             .map_err(err)?;
         self.steps.clear();
+        if !images.is_empty() {
+            self.steps
+                .push_back(termorcharness_core::engine::user_images(&images));
+        }
         self.prompt_id = Some(prompt_id);
         self.turn_tokens = None;
         self.request_usage.clear();

@@ -52,6 +52,7 @@ impl Fake {
         std::env::remove_var("FAKE_INTERRUPT_ERROR");
         std::env::remove_var("FAKE_INTERRUPT_IGNORE");
         std::env::remove_var("FAKE_LIFETIME");
+        std::env::remove_var("FAKE_MODE_FAIL");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
             termorcharness_engine_claude::CLAUDE_VERSION,
@@ -3089,4 +3090,129 @@ fn the_wait_after_a_stop_is_bounded_by_the_request_timeout_when_claude_never_ans
     assert!(after < Duration::from_millis(4000), "{after:?}");
     let exit = engine.exited().expect("Claude Code stopped");
     assert!(exit.cap, "{exit:?}");
+}
+
+/// A complete PNG of `width` x `height` (structure only: no pixel is checked).
+fn png_of(width: u32, height: u32) -> Vec<u8> {
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], body: &[u8]| {
+        data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(kind);
+        data.extend_from_slice(body);
+        data.extend_from_slice(&[0; 4]);
+    };
+    let mut header = width.to_be_bytes().to_vec();
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &[0; 10]);
+    chunk(b"IEND", &[]);
+    data
+}
+
+/// An image the user joined to a message reaches Claude Code in the `user` frame, as a
+/// base64 `image` block before the text; the journal keeps its sha256, never its base64.
+#[test]
+fn a_user_image_reaches_claude_code_in_the_user_frame_and_the_journal_keeps_only_its_hash() {
+    use termorcharness_core::image::{encode_base64, ToolImage};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-user-img", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let data = encode_base64(&png_of(64, 48));
+    let image =
+        ToolImage::from_data_url(&format!("data:image/png;base64,{data}"), "capture.png").unwrap();
+    engine.attach_images(vec![image.clone()]).unwrap();
+    harness
+        .run_turn(&mut task, "Regarde la capture", &mut engine)
+        .unwrap();
+
+    let frames: Vec<Value> = fake
+        .log()
+        .into_iter()
+        .filter_map(|e| e.get("received").filter(|m| m["type"] == "user").cloned())
+        .collect();
+    assert_eq!(
+        frames[0]["message"]["content"],
+        serde_json::json!([
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } },
+            { "type": "text", "text": "Regarde la capture" },
+        ])
+    );
+    let events = harness
+        .journal()
+        .events("claude-user-img", 0, 1000)
+        .unwrap();
+    let attached = events
+        .iter()
+        .find(|e| e.kind == "engine.user_images")
+        .expect("engine.user_images");
+    assert_eq!(attached.turn, Some(1));
+    assert_eq!(
+        attached.payload["images"][0]["sha256"],
+        image.sha256.as_str()
+    );
+    let leaked: Vec<&str> = events
+        .iter()
+        .filter(|e| e.payload.to_string().contains(&data))
+        .map(|e| e.kind.as_str())
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+/// The images of a prompt are taken by the call that sends it, before anything that can
+/// fail: a turn that failed before sending its frame never hands them to the next one.
+#[test]
+fn images_of_a_prompt_that_failed_before_its_frame_are_not_sent_by_the_next_one() {
+    use termorcharness_core::image::{encode_base64, ToolImage};
+    use termorcharness_core::permissions::PermissionMode;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "hang"),
+        ("FAKE_MODE_FAIL", "1"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let data = encode_base64(&png_of(64, 48));
+    let image =
+        ToolImage::from_data_url(&format!("data:image/png;base64,{data}"), "capture.png").unwrap();
+    engine.attach_images(vec![image]).unwrap();
+    engine.set_mode(PermissionMode::Plan).unwrap();
+    assert!(engine.start_turn("Avec l’image").is_err());
+    engine.set_mode(PermissionMode::Plan).unwrap();
+    engine.start_turn("Sans image").unwrap();
+    // The fake logs a frame once it reads it.
+    let frames = (0..100)
+        .map(|_| {
+            let frames: Vec<Value> = fake
+                .log()
+                .into_iter()
+                .filter_map(|e| e.get("received").filter(|m| m["type"] == "user").cloned())
+                .collect();
+            if frames.is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            frames
+        })
+        .find(|frames| !frames.is_empty())
+        .unwrap_or_default();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["message"]["content"], "Sans image");
 }

@@ -94,6 +94,7 @@ impl WorkerSource for HostWorkers {
             request_review: false,
             consigne: start.prompt.clone(),
             attachments: Vec::new(),
+            images: Vec::new(),
             model: Some(start.choice.clone()),
             permission_mode: None,
         };

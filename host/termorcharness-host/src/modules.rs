@@ -91,7 +91,7 @@ pub(crate) fn replace(file: &Path, body: &[u8], readable: bool) -> Result<(), St
 }
 
 fn args<T: DeserializeOwned>(params: Value) -> Result<T, String> {
-    serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))
+    serde_json::from_value(params).map_err(crate::rpc::invalid_params)
 }
 
 fn json(value: impl Serialize) -> Result<Value, String> {

@@ -665,6 +665,150 @@ fn a_keyed_request_survives_a_crash_with_attachments_and_stable_admission() {
     );
 }
 
+/// Images of a keyed request wait in the durable queue as files, and the journal keeps their
+/// sha256 only: never their base64, which would grow it by megabytes per message.
+#[test]
+fn a_keyed_request_with_images_survives_a_crash_and_the_journal_keeps_no_base64() {
+    let f = Fixture::new();
+    let url = crate::attachments::tests::png_url(64, 48);
+    let data = url.split_once(',').unwrap().1.to_owned();
+    let mut turn = Turn::mail();
+    turn.consigne = "Regarde".into();
+    turn.images = crate::attachments::decode_images(vec![crate::attachments::ImageInput {
+        name: Some("capture.png".into()),
+        content: url,
+    }])
+    .unwrap();
+    let sha256 = turn.images[0].sha256.clone();
+    f.machine
+        .sessions
+        .lock()
+        .unwrap()
+        .get("c")
+        .unwrap()
+        .send_keyed(turn, &identity())
+        .unwrap();
+    let events = f.harness.journal().task_events("c").unwrap();
+    let accepted = events
+        .iter()
+        .find(|e| e.kind == "turn.queued_by_user")
+        .expect("send succeeded without durable acceptance");
+    assert_eq!(accepted.payload["attachments"][0]["image"], true);
+    assert_eq!(
+        accepted.payload["attachments"][0]["sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert!(events
+        .iter()
+        .all(|e| !e.payload.to_string().contains(&data)));
+    f.machine.sessions.lock().unwrap().remove("c");
+    let queue = queue::Queue {
+        harness: reopened_harness(&f._dir.path().join("data")),
+        dir: f._dir.path().join("data"),
+    };
+    let (turn, id) = queue.recover("c").unwrap().remove(0);
+    assert!(turn.attachments.is_empty());
+    assert_eq!(turn.images.len(), 1);
+    // Recoverable: its staged bytes stay.
+    let staged = f
+        ._dir
+        .path()
+        .join("data/runtime-context/c/queued-turns")
+        .join(&id);
+    assert!(staged.join("image-0").is_file());
+    // The daemon then crashed during that turn: the next recovery finds it consumed
+    // (`turn.started` committed) and deletes what it staged.
+    queue
+        .harness
+        .journal()
+        .append("c", Some(1), "turn.started", json!({"admissionId": id}))
+        .unwrap();
+    assert!(queue.recover("c").unwrap().is_empty());
+    assert!(!staged.exists());
+    assert_eq!(
+        (
+            turn.images[0].sha256.as_str(),
+            turn.images[0].label.as_str()
+        ),
+        (sha256.as_str(), "capture.png")
+    );
+}
+
+/// An admission recovery cannot restore (its staged file altered) is declared failed in
+/// the journal first, and only then are its staged bytes deleted: when that journal write
+/// fails, the bytes stay for the next recovery, which deletes them once it succeeds.
+#[test]
+fn recovery_deletes_the_staged_bytes_of_an_admission_it_declares_failed() {
+    let f = Fixture::new();
+    let mut turn = Turn::mail();
+    turn.consigne = "Regarde".into();
+    turn.images = crate::attachments::decode_images(vec![crate::attachments::ImageInput {
+        name: Some("capture.png".into()),
+        content: crate::attachments::tests::png_url(64, 48),
+    }])
+    .unwrap();
+    f.machine
+        .sessions
+        .lock()
+        .unwrap()
+        .get("c")
+        .unwrap()
+        .send_keyed(turn, &identity())
+        .unwrap();
+    f.machine.sessions.lock().unwrap().remove("c");
+    let data = f._dir.path().join("data");
+    let queue = queue::Queue {
+        harness: reopened_harness(&data),
+        dir: data.clone(),
+    };
+    let id = queue
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "turn.queued_by_user")
+        .unwrap()
+        .payload["admissionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let staged = data.join("runtime-context/c/queued-turns").join(&id);
+    std::fs::write(staged.join("image-0"), b"altered").unwrap();
+    // The journal refuses the failure's entry: nothing is deleted.
+    let sqlite = rusqlite::Connection::open(data.join("journal.sqlite3")).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TRIGGER refuse_admission_failed BEFORE INSERT ON events \
+             WHEN NEW.kind = 'turn.admission_failed' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+    assert!(queue.recover("c").is_err());
+    assert!(staged.join("image-0").is_file());
+    assert!(!queue
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "turn.admission_failed"));
+    sqlite
+        .execute_batch("DROP TRIGGER refuse_admission_failed;")
+        .unwrap();
+    assert!(queue.recover("c").unwrap().is_empty());
+    assert!(queue
+        .harness
+        .journal()
+        .task_events("c")
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "turn.admission_failed" && e.payload["admissionId"] == id.as_str()));
+    assert!(!staged.exists());
+}
+
 #[test]
 fn a_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_once() {
     let f = Fixture::new();

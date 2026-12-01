@@ -17,6 +17,9 @@ it once the turn ends, unless the interrupt a Stop raises paused its queue (`sto
 When concurrent callers stage attachments for the same key, the losing directory is removed only after the journal
 confirms a duplicate or a different request already admitted under that key. Other admission failures leave staged
 bytes in place because the outcome might be uncertain; those files are not automatically garbage-collected.
+Once the turn of an admission is journaled (started, or failed), its staged files and images are deleted
+(`queue::release`): recovery never reads them again. Recovery does the same, after the journal commit, for an
+admission it finds consumed (a crash during its turn) or declares failed.
 New attachment references record the byte length and SHA-256 digest. Recovery rejects an altered or truncated file
 and journals the failed admission instead of sending different content to an engine. References from older journals,
 which have neither field, remain readable; a reference containing only one integrity field is refused.

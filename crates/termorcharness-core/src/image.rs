@@ -9,7 +9,7 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use termorcharness_protocol::{MAX_IMAGE_BYTES, MAX_IMAGE_EDGE};
+pub use termorcharness_protocol::{MAX_IMAGE_BYTES, MAX_IMAGE_EDGE};
 
 /// Images attached to the result of one cell.
 pub const MAX_IMAGES_PER_CELL: usize = 4;
@@ -88,21 +88,29 @@ impl std::fmt::Debug for ToolImage {
 impl ToolImage {
     /// Checks `data` against the limits; the error is for the model, in English.
     pub fn check(data: Vec<u8>, label: &str) -> Result<Self, String> {
-        let (format, width, height) = sniff(&data).ok_or(
-            "not a complete PNG, JPEG, GIF or WebP image: convert it to PNG before showing it",
-        )?;
-        let edge = width.max(height);
-        if edge > MAX_IMAGE_EDGE {
-            return Err(format!(
+        Self::verified(data, label).map_err(|refused| match refused {
+            Refused::Incomplete => {
+                "not a complete PNG, JPEG, GIF or WebP image: convert it to PNG before showing it"
+                    .to_owned()
+            }
+            Refused::TooWide(width, height) => format!(
                 "image of {width}x{height} px, over the {MAX_IMAGE_EDGE} px limit on its longest side: \
 save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
-            ));
+            ),
+            Refused::TooHeavy(bytes) => format!(
+                "image of {bytes} bytes, over the {MAX_IMAGE_BYTES} bytes limit: save it smaller, or as JPEG"
+            ),
+        })
+    }
+
+    /// The one structure check of an image, its sniff included, whoever words the refusal.
+    fn verified(data: Vec<u8>, label: &str) -> Result<Self, Refused> {
+        let (format, width, height) = sniff(&data).ok_or(Refused::Incomplete)?;
+        if width.max(height) > MAX_IMAGE_EDGE {
+            return Err(Refused::TooWide(width, height));
         }
         if data.len() > MAX_IMAGE_BYTES {
-            return Err(format!(
-                "image of {} bytes, over the {MAX_IMAGE_BYTES} bytes limit: save it smaller, or as JPEG",
-                data.len()
-            ));
+            return Err(Refused::TooHeavy(data.len()));
         }
         let label: String = label.chars().take(LABEL_LIMIT).collect();
         Ok(Self {
@@ -114,6 +122,45 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
             label,
             format,
             data: data.into(),
+        })
+    }
+
+    /// An image the user joined to a message, from a `data:` URL, checked once at the RPC
+    /// boundary against the same limits; the error is for the user, in French, and repeats
+    /// nothing the client sent (the caller names the image). The type the
+    /// URL claims must be one of the four formats, and the bytes decide which.
+    pub fn from_data_url(url: &str, label: &str) -> Result<Self, String> {
+        const UNREADABLE: &str = "illisible, une URL data: en base64 est attendue";
+        let (head, payload) = url
+            .strip_prefix("data:")
+            .and_then(|rest| rest.split_once(','))
+            .ok_or(UNREADABLE)?;
+        let mime = head.strip_suffix(";base64").ok_or(UNREADABLE)?;
+        const KNOWN: [ImageFormat; 4] = [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::Gif,
+            ImageFormat::Webp,
+        ];
+        // The client's type is never repeated.
+        if !KNOWN.iter().any(|format| format.mime() == mime) {
+            return Err("type non pris en charge (PNG, JPEG, GIF ou WebP attendu)".into());
+        }
+        // Its base64 alone, before decoding: an oversized payload is refused unread.
+        if payload.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
+            return Err(format!("plus de {MAX_IMAGE_BYTES} octets"));
+        }
+        let data = decode_base64(payload).map_err(|_| "illisible, base64 invalide")?;
+        Self::verified(data, label).map_err(|refused| match refused {
+            Refused::Incomplete => {
+                "ce n’est pas une image PNG, JPEG, GIF ou WebP complète".to_owned()
+            }
+            Refused::TooWide(width, height) => format!(
+                "{width}x{height} px, au-delà de {MAX_IMAGE_EDGE} px sur son plus grand côté"
+            ),
+            Refused::TooHeavy(bytes) => {
+                format!("{bytes} octets, au-delà de la limite de {MAX_IMAGE_BYTES} octets")
+            }
         })
     }
 
@@ -137,6 +184,13 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
             self.bytes.div_ceil(1024)
         )
     }
+}
+
+/// Why an image does not pass ([`ToolImage::check`], [`ToolImage::from_data_url`]).
+enum Refused {
+    Incomplete,
+    TooWide(u32, u32),
+    TooHeavy(usize),
 }
 
 fn hex(bytes: &[u8]) -> String {

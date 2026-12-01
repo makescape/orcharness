@@ -63,6 +63,7 @@ FAKE_INTERRUPT_ERROR=s  `interrupt` answered with an error (as the bridge when `
                    then the running turn ends naturally s seconds later
 FAKE_INTERRUPT_IGNORE=1  `interrupt` never answered, and the running turn never ends
 FAKE_ABORT_OUTPUT=n  output tokens the aborted result of an interrupt reports (default 0)
+FAKE_MODE_FAIL=1   the first `set_permission_mode` is answered with an error
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
@@ -88,6 +89,7 @@ cut_done = False
 stall_done = False
 reasoning_cut_done = False
 prompt_id = None
+mode_failed = [False]
 REASONING = "PLAN-7: route the nets along the west corridor, then verify clearance."
 
 
@@ -208,8 +210,18 @@ def interrupted_result():
                     "output_tokens": output}})
 
 
+def prompt_text(content):
+    """The text of a user message: a string, or the text blocks of a content array (its
+    image blocks are only counted, as a model would not repeat their base64)."""
+    if isinstance(content, str):
+        return content
+    log({"user_images": sum(1 for block in content if block.get("type") == "image")})
+    return "\n".join(block["text"] for block in content if block.get("type") == "text")
+
+
 def start_turn(prompt, user_uuid):
     global prompt_id
+    prompt = prompt_text(prompt)
     with turn_lock:
         prompt_id = user_uuid
         interrupted.clear()
@@ -578,6 +590,11 @@ def stream():
                             "_meta": {"claudecode/toolUseId": "obsolete"}}})})
                     reply, stopped = interrupt()
                 if request["subtype"] == "set_permission_mode":
+                    if os.environ.get("FAKE_MODE_FAIL") == "1" and not mode_failed[0]:
+                        mode_failed[0] = True
+                        send({"type": "control_response", "response": {"subtype": "error",
+                              "request_id": request_id, "error": "mode refused"}})
+                        return
                     permission_mode = request["mode"]
                     if os.environ.get("FAKE_MODE_DELAY"):
                         time.sleep(float(os.environ["FAKE_MODE_DELAY"]))

@@ -378,21 +378,25 @@ impl LiveEngine {
         }
     }
 
-    /// Runs `prompt` as the next turn, sent once. When the engine refused its model as
-    /// the turn started ([`Engine::model_refused`]), the turn fails saying so, and the
-    /// session goes back to the engine's defaults: the next message without a model runs.
+    /// Runs `prompt` as the next turn, sent once, with the images the user joined to it
+    /// (given to the engine and taken back when the turn fails, [`crate::session::run_with_images`]).
+    /// When the engine refused its model as the turn started ([`Engine::model_refused`]), the
+    /// turn fails saying so, and the session goes back to the engine's defaults: the next
+    /// message without a model runs.
     pub fn run_turn(
         &mut self,
         harness: &Harness,
         task: &mut Task,
         prompt: &str,
+        images: Vec<termorcharness_core::image::ToolImage>,
         admission: Option<&str>,
     ) -> Result<(), String> {
         let engine = self.ready(harness, task)?;
-        let Err(error) = harness.run_admitted_turn(task, prompt, engine, admission) else {
+        let Err(error) =
+            crate::session::run_with_images(harness, task, engine, prompt, images, admission)
+        else {
             return Ok(());
         };
-        let error = error.to_string();
         let Some(engine) = self.engine.as_deref_mut().filter(|e| e.model_refused()) else {
             return Err(error);
         };

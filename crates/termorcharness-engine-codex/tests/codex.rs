@@ -71,6 +71,7 @@ const FAKE_VARS: &[&str] = &[
     "FAKE_CALLS",
     "FAKE_LIFETIME",
     "FAKE_FOR",
+    "FAKE_CALL_AT_INTERRUPT",
 ];
 
 // The fake is configured through process env vars: run these tests one at a time.
@@ -888,8 +889,8 @@ fn the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_
     }
     assert!(answers[1][1].starts_with("--- turn limit ---\n[termorcharness] 4 tool calls left"));
     assert!(answers[5][1].contains("That was the last tool call of this turn"));
-    // The seventh call was still pending when the turn was interrupted, the worker saw the
-    // interruption before `turn/completed`, and termorcharness never answered the call.
+    // The seventh call was still pending when the turn was interrupted, and the worker saw
+    // the interruption before `turn/completed`.
     let pending: Vec<&Value> = log
         .iter()
         .filter_map(|e| e.get("pending_at_interrupt"))
@@ -928,8 +929,23 @@ fn the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_
     let turns = sent(&fake, "turn/start");
     assert_eq!(turns.len(), 2);
     assert!(turns.iter().all(|t| t["params"]["threadId"] == "T1"));
-    // The call left pending in the first turn is never answered, even after the second.
-    assert!(!fake.log().iter().any(|e| e.get("late_answer").is_some()));
+    // The call left pending in the first turn was answered as aborted once Codex confirmed
+    // the interruption, and only then: never with a result that lets the model go on.
+    let late: Vec<Value> = fake
+        .log()
+        .iter()
+        .filter_map(|e| {
+            e.get("received")
+                .filter(|m| m["id"] == "call-U1-7")
+                .cloned()
+        })
+        .collect();
+    assert_eq!(late.len(), 1, "{late:?}");
+    assert_eq!(late[0]["result"]["success"], false);
+    assert_eq!(
+        late[0]["result"]["contentItems"][0]["text"],
+        "Operation aborted"
+    );
 }
 
 /// A cell that prints what looks like the harness's turn-limit note.
@@ -1304,4 +1320,191 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_in_the_kept_thread() {
     assert_eq!(sent(&fake, "thread/start").len(), 1);
     assert_eq!(sent(&fake, "turn/start").len(), 2);
     harness.close_task(task).unwrap();
+}
+
+/// A stop while a dynamic `run_code` call waits for its result: once Codex confirmed the
+/// interrupted turn (`turn/completed`), the call is answered with an error, never left
+/// unanswered in the thread.
+#[test]
+fn a_call_pending_at_a_confirmed_interrupt_is_answered_as_aborted() {
+    use termorcharness_core::engine::{Engine, EngineStep};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "tools"),
+        ("FAKE_LIFETIME", "30"),
+        ("FAKE_CALL_AT_INTERRUPT", "1"),
+    ]) else {
+        return;
+    };
+    let Ok(mut engine) = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)) else {
+        termorcharness_sandbox::testing::skip("isolated Codex app-server unavailable");
+        return;
+    };
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Run one call").unwrap();
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::UseTool { .. } => break,
+            EngineStep::Event { .. } => {}
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+    engine.stop_with_usage("arrêté par l’utilisateur");
+    // The fake logs the answer once it reads it: wait for that line, a bounded time.
+    let answer = (0..100)
+        .find_map(|_| {
+            let log = fake.log();
+            let completed = log.iter().position(|e| e.get("worker_stopped").is_some())?;
+            let answer = log.iter().skip(completed).find_map(|e| {
+                e.get("received")
+                    .filter(|m| m["id"] == "call-U1-1")
+                    .cloned()
+            });
+            if answer.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            answer
+        })
+        .expect("the pending call is answered after the confirmed interrupt");
+    assert_eq!(answer["result"]["success"], false);
+    assert_eq!(
+        answer["result"]["contentItems"][0]["text"],
+        "Operation aborted"
+    );
+    // The call that arrived while the interrupt was being confirmed is answered the same.
+    let late = (0..100)
+        .find_map(|_| {
+            let late = fake.log().into_iter().find_map(|e| {
+                e.get("received")
+                    .filter(|m| m["id"] == "late-call")
+                    .cloned()
+            });
+            if late.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            late
+        })
+        .expect("the call that came during the interrupt is answered");
+    assert_eq!(late["result"]["success"], false);
+    assert_eq!(
+        late["result"]["contentItems"][0]["text"],
+        "Operation aborted"
+    );
+}
+
+/// A quota window past one of Claude Code's warning thresholds is journaled once, as
+/// `engine.codex.rate_limits`, while the turn runs; the same update again says nothing more.
+#[test]
+fn a_quota_window_crossing_a_warning_threshold_is_journaled_once() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "quota-warning")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(&fake, 64);
+    let mut task = harness
+        .create_task(&repo, "codex-quota-warn", "HEAD")
+        .unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Travaille", &mut engine)
+        .unwrap();
+    let warnings: Vec<Value> = harness
+        .journal()
+        .events("codex-quota-warn", 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "engine.codex.rate_limits")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let windows = warnings[0]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!(windows[0]["limit"], "codex-secondary");
+    assert_eq!(windows[0]["usedPercent"], 85);
+    assert_eq!(windows[0]["threshold"], 75);
+    assert_eq!(windows[0]["windowDurationMins"], 10080);
+}
+
+/// A complete PNG of `width` x `height` (structure only: no pixel is checked).
+fn png_of(width: u32, height: u32) -> Vec<u8> {
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], body: &[u8]| {
+        data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(kind);
+        data.extend_from_slice(body);
+        data.extend_from_slice(&[0; 4]);
+    };
+    let mut header = width.to_be_bytes().to_vec();
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &[0; 10]);
+    chunk(b"IEND", &[]);
+    data
+}
+
+/// An image the user joined to a message reaches `turn/start` as an `image` input after the
+/// text, as a data URL; the journal keeps its sha256, never its base64.
+#[test]
+fn a_user_image_reaches_turn_start_and_the_journal_keeps_only_its_hash() {
+    use termorcharness_core::engine::Engine;
+    use termorcharness_core::image::{encode_base64, ToolImage};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(&fake, 64);
+    let mut task = harness
+        .create_task(&repo, "codex-user-img", "HEAD")
+        .unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let data = encode_base64(&png_of(64, 48));
+    let url = format!("data:image/png;base64,{data}");
+    let image = ToolImage::from_data_url(&url, "capture.png").unwrap();
+    engine.attach_images(vec![image.clone()]).unwrap();
+    harness
+        .run_turn(&mut task, "Regarde la capture", &mut engine)
+        .unwrap();
+
+    let input = &fake.received("turn/start")["params"]["input"];
+    assert_eq!(
+        input,
+        &serde_json::json!([
+            { "type": "text", "text": "Regarde la capture" },
+            { "type": "image", "url": url },
+        ])
+    );
+    let events = harness.journal().events("codex-user-img", 0, 1000).unwrap();
+    let attached = events
+        .iter()
+        .find(|e| e.kind == "engine.user_images")
+        .expect("engine.user_images");
+    assert_eq!(attached.turn, Some(1));
+    assert_eq!(
+        attached.payload["images"][0]["sha256"],
+        image.sha256.as_str()
+    );
+    assert_eq!(attached.payload["images"][0]["label"], "capture.png");
+    assert!(events
+        .iter()
+        .all(|e| !e.payload.to_string().contains(&data)));
+
+    // Taken by that turn: the next one goes without it.
+    harness.run_turn(&mut task, "Encore", &mut engine).unwrap();
+    let turns = sent(&fake, "turn/start");
+    assert_eq!(turns[1]["params"]["input"].as_array().unwrap().len(), 1);
 }
