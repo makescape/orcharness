@@ -5,9 +5,10 @@
 //! The clients come on a Unix socket, or there is a single one on the daemon's own
 //! standard streams ([`Daemon::serve_stdio`]): the only way in on Windows, where the
 //! process that started the daemon is its window and its end is the daemon's.
-use super::gate::{Gate, BUSY};
+use super::gate::{Gate, Reservation, BUSY};
 use super::outbox::Outbox;
 use super::STARTS_WORK;
+use crate::reset::UpdateReservation;
 use crate::rpc::{dispatch, dispatch_client, Request, Response};
 use crate::HarnessHost;
 use serde_json::{json, Value};
@@ -225,7 +226,8 @@ impl Daemon {
                     })
                     .and_then(|snapshot| serde_json::to_value(snapshot).map_err(|e| e.to_string()))
             }
-            SERVER_SHUTDOWN | SERVER_SHUTDOWN_FOR_UPDATE => self.shutdown(out, request.id),
+            SERVER_SHUTDOWN => self.shutdown(out, request.id, false),
+            SERVER_SHUTDOWN_FOR_UPDATE => self.shutdown(out, request.id, true),
             "harness_factory_reset" => return self.factory_reset(out, request, client),
             method if STARTS_WORK.contains(&method) => self
                 .gate
@@ -252,7 +254,7 @@ impl Daemon {
         &self,
         params: Value,
         client: &crate::reset::gate::Client,
-    ) -> Result<(Value, super::gate::Reservation<'_>), String> {
+    ) -> Result<(Value, Reservation<'_>), String> {
         let request =
             serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))?;
         let (report, reservation) = self.host.reset_from_daemon(request, client, |deadline| {
@@ -266,22 +268,57 @@ impl Daemon {
     }
 
     /// Never while agents work: refused, and the daemon goes on.
-    fn shutdown(&self, out: &Outbox, id: u64) -> Result<Value, String> {
-        // Reserved before the check, so no start slips between it and the exit.
-        let _reservation = self.gate.reserve(SHUTDOWN_WAIT)?;
-        // Job wakes enter the host directly, outside the RPC gate.
-        let _host_reservation = self.host.reserve_update()?;
-        if self.host.has_running_tasks()? {
-            return Err(BUSY.into());
-        }
-        // The window starts the new build on this answer: unwritten, the daemon stays.
+    fn shutdown(&self, out: &Outbox, id: u64, for_update: bool) -> Result<Value, String> {
+        let _reservations = self.reserve_shutdown(for_update)?;
+        // The client must receive the reply before the daemon exits.
         if !out.send(&Response::of(id, Ok(Value::Null))) || !out.flush(FLUSH_TIMEOUT) {
             return Err(UNANSWERED.into());
         }
         self.remove_socket();
-        // Kernels see their pipe close and end their process group; engines see the
-        // end of their stdin.
+        // Exit without joining background threads. Kernels see their pipe close
+        // and end their process group; engines see the end of their stdin.
         std::process::exit(0);
+    }
+
+    fn reserve_shutdown(
+        &self,
+        for_update: bool,
+    ) -> Result<(Reservation<'_>, UpdateReservation), String> {
+        // Reserved before the check, so no start slips between it and the exit.
+        let reservation = self.gate.reserve(SHUTDOWN_WAIT)?;
+        // Job wakes enter the host directly, outside the RPC gate.
+        let host_reservation = self.host.ready_ref()?.reset.reserve_stop(for_update)?;
+        if self.host.has_running_tasks()? {
+            return Err(BUSY.into());
+        }
+        Ok((reservation, host_reservation))
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn plain_shutdown_is_admitted_while_python_preparation_is_running() {
+        let root = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(root.path().join("data"));
+        let daemon = Daemon::without_socket(host, "test".into());
+        let machine = &daemon.host.ready_ref().unwrap().reset;
+        let (release, wait) = channel::<()>();
+        machine
+            .spawn("python-env", move |_| {
+                let _ = wait.recv();
+            })
+            .unwrap();
+
+        let update_error = daemon.reserve_shutdown(true).err().unwrap();
+        assert!(update_error.contains("Python"), "{update_error}");
+        let _reservations = daemon.reserve_shutdown(false).unwrap();
+        assert!(daemon.gate.enter().is_err());
+        assert!(machine.enter().is_err());
+        drop(release);
     }
 }
 

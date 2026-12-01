@@ -41,7 +41,7 @@ pub(crate) struct Reservation {
     keep_closed: bool,
 }
 
-/// Holds ordinary admissions while a desktop update checks and replaces the app.
+/// Holds ordinary admissions while a daemon stops or a desktop update checks and replaces the app.
 pub struct UpdateReservation(Arc<Machine>);
 
 pub(crate) fn machine(path: &Path) -> Arc<Machine> {
@@ -215,14 +215,27 @@ impl Machine {
     }
 
     pub(crate) fn reserve_update(self: &Arc<Self>) -> Result<UpdateReservation, String> {
+        self.reserve_stop(true)
+    }
+
+    pub(crate) fn reserve_stop(
+        self: &Arc<Self>,
+        for_update: bool,
+    ) -> Result<UpdateReservation, String> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed || state.updating || state.calls > 0 {
-            return Err("des opérations sont encore en cours : réessaie la mise à jour".into());
+            return Err(if for_update {
+                "des opérations sont encore en cours : réessaie la mise à jour"
+            } else {
+                "des opérations sont encore en cours : réessaie l’arrêt du serveur"
+            }
+            .into());
         }
-        if state
-            .jobs
-            .iter()
-            .any(|(name, job)| name == "python-env" && !job.is_finished())
+        if for_update
+            && state
+                .jobs
+                .iter()
+                .any(|(name, job)| name == "python-env" && !job.is_finished())
         {
             return Err("l’environnement Python se prépare : la mise à jour attend sa fin".into());
         }
@@ -409,6 +422,24 @@ impl Drop for Client {
 mod update_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn disabled_python_preparation_registers_no_background_job() {
+        use termorcharness_core::flags::{write_file, Flag};
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+        let host = crate::HarnessHost::open(data);
+        let ready = host.ready_ref().unwrap();
+        assert!(!ready.flags.on(Flag::PythonEnv));
+
+        host.prepare_python_env_in_background();
+
+        let state = ready.reset.state.lock().unwrap();
+        assert!(!state.jobs.iter().any(|(name, _)| name == "python-env"));
+    }
 
     #[test]
     fn update_reservation_refuses_active_calls_and_replays_deferred_wake_once() {
