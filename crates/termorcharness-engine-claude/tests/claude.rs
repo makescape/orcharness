@@ -46,6 +46,7 @@ impl Fake {
         std::env::remove_var("FAKE_ABORT_DELAY");
         std::env::remove_var("FAKE_ABORT_OUTPUT");
         std::env::remove_var("FAKE_LATE");
+        std::env::remove_var("FAKE_RESUMED");
         std::env::remove_var("FAKE_INIT_DELAY");
         std::env::remove_var("FAKE_LIFETIME");
         std::env::set_var(
@@ -1224,12 +1225,9 @@ fn a_stopped_turn_is_charged_what_its_final_result_counts() {
         "{error}"
     );
     assert_eq!(engine.exited(), None);
-    // The request announced 5 tokens; its aborted result counts 100 000 of output.
-    assert!(
-        task.spend().tokens() >= 100_000,
-        "{}",
-        task.spend().tokens()
-    );
+    // The aborted result counts 100 000 tokens of output for the request (the fake's
+    // announcement carries no model, so nothing else was reported): charged once, exactly.
+    assert_eq!(task.spend().tokens(), 100_000);
     let refused = harness
         .run_turn(&mut task, "Continue", &mut engine)
         .unwrap_err();
@@ -2633,23 +2631,35 @@ fn a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session() {
     harness.close_task(task).unwrap();
 }
 
-/// Frames of a stopped turn that come after its aborted result, without the prompt's echo (a
-/// late answer, a second result), never reach the next turn: after an abandon, frames are
-/// dropped until Claude Code acknowledges the next prompt (its `system/init`, or its echo).
-#[test]
-fn late_frames_of_a_stopped_turn_never_reach_the_next_one() {
+/// The prompt sent after each `user` frame the fake read, in order (fake clock).
+fn prompt_times(fake: &Fake) -> Vec<f64> {
+    fake.log()
+        .iter()
+        .filter_map(|e| e["prompt_at"].as_f64())
+        .collect()
+}
+
+/// A stopped turn is drained until its own result, however late its last frames come: the
+/// next prompt is sent only after it, and every frame after it is the next prompt's, even a
+/// first answer without echo nor `system/init` (a resumed session's). That result's usage is
+/// charged once.
+fn a_stopped_turn_is_drained_until_its_own_result(bridge: bool) {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if termorcharness_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
-    let Some(fake) = Fake::new(&[
+    let Some(mut fake) = Fake::new(&[
         ("FAKE_SIGNED_IN", "1"),
         ("FAKE_TURN", "stall_once"),
-        ("FAKE_LATE", "1"),
+        ("FAKE_LATE", "1.5"),
+        ("FAKE_RESUMED", "1"),
         LIFETIME,
     ]) else {
         return;
     };
+    if bridge && !through_the_bridge(&mut fake) {
+        return;
+    }
     let repo = repo(fake.dir.path());
     let harness = harness(&fake);
     let mut task = harness.create_task(&repo, "claude-late", "HEAD").unwrap();
@@ -2673,24 +2683,90 @@ fn late_frames_of_a_stopped_turn_never_reach_the_next_one() {
         "{error}"
     );
     drop(admitted);
-    // The late frames are out before the next prompt is sent.
-    let waited = std::time::Instant::now();
-    while !fake.log().iter().any(|e| e["late_sent"] == true) {
-        assert!(waited.elapsed() < Duration::from_secs(10), "no late frames");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     let _admitted = control.admit();
     let summary = harness
         .run_turn(&mut task, "Additionne", &mut engine)
         .unwrap();
     assert_eq!(summary.executed, 1);
+    assert_eq!(
+        summary.messages[0], "Resumed answer.",
+        "{:?}",
+        summary.messages
+    );
     assert!(
         summary.messages.iter().all(|m| !m.contains("Late answer")),
         "{:?}",
         summary.messages
     );
+    let aborted = fake.entry("aborted_result_at").as_f64().unwrap();
+    let sent = prompt_times(&fake);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[1] > aborted,
+        "the next prompt waited for the stopped turn's result"
+    );
     assert_eq!(sessions(&fake), 1);
     harness.close_task(task).unwrap();
+}
+
+#[test]
+fn a_stopped_turn_is_drained_until_its_own_result_and_the_next_prompt_follows() {
+    a_stopped_turn_is_drained_until_its_own_result(false);
+}
+
+#[test]
+fn a_stopped_turn_is_drained_until_its_own_result_through_the_sdk_bridge() {
+    a_stopped_turn_is_drained_until_its_own_result(true);
+}
+
+/// A stopped turn whose result never comes is not waited for past the request timeout:
+/// Claude Code is then stopped as a cap, as before sessions were kept, and the host starts
+/// a new one at the next message.
+#[test]
+fn a_stopped_turn_without_its_result_stops_claude_code_within_the_request_timeout() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "started_hang"),
+        ("FAKE_ABORT_DELAY", "60"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    fake.config.request_timeout = Duration::from_secs(2);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-no-result", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        control.stop("arrêté par l’utilisateur");
+        std::time::Instant::now()
+    });
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    // `STOP_POLL`, then the 2 s drain, then the stop.
+    assert!(after < Duration::from_millis(4500), "{after:?}");
+    let exit = engine.exited().expect("Claude Code stopped");
+    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
+    assert!(engine
+        .start_turn("encore")
+        .unwrap_err()
+        .to_string()
+        .contains("arrêtée"));
 }
 
 /// A Stop while a cold Claude Code has not answered `initialize` yet ends the turn within

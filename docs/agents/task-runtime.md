@@ -163,7 +163,8 @@ CLI directly. A bridge that is missing or does not start is an error that names 
 never a silent return to `claude -p`: `termorcharness` run from a build tree needs `TERMORCHARNESS_CLAUDE_SDK`. Not yet run on
 Windows, desktop Linux or an SSH machine; an SSH machine whose server predates the change keeps `claude -p`. Under the
 SDK no tool-call timeout is set on Claude Code's side (the CLI path passes one in `--mcp-config`): the kernel's cell
-timeout and the turn deadline, both in Rust, bound a call on either path.
+timeout and the turn deadline, both in Rust, bound a call on either path. A stopped turn is drained on both paths the
+same way, until its own `result`, before the next prompt ([Stopping a turn](#stopping-a-turn)).
 
 ## History and resume
 
@@ -345,10 +346,16 @@ usage (`settle_stopped_usage`, the engine's own `stop_with_usage`) and makes the
 aborted") and is interrupted, its process and session kept once the interrupted request's result confirms it (stopped
 as a cap otherwise); its usage is settled after that interrupt, from the interrupted request's own result when it
 came (test `a_stopped_turn_is_charged_what_its_final_result_counts`: a budget it crosses refuses the next message),
-else from what its requests announced. Frames of that turn that come after its result without the prompt's echo
-(a late answer, a second result) are dropped until Claude Code acknowledges the next prompt, by its `system/init`
-(one per prompt in Claude Code 2.1.333) or a frame echoing its id; a request among them is answered as during an
-interrupt (test `late_frames_of_a_stopped_turn_never_reach_the_next_one`). Codex `turn/interrupt` and its 3 s drain, an ACP agent cancelled then stopped as a cap. For a
+else from what its requests announced. The rule is sequential: after the interrupt the engine reads Claude Code's
+frames until the interrupted request's own `result` (Claude Code ends every interrupted request with one), answering
+any request among them as during an interrupt, and only then can the next prompt be sent; every frame after that
+result is the next prompt's, even without `system/init` or the prompt's echo (a resumed session's first answer). That
+result's usage is charged once. When it does not come within the request timeout (30 s), Claude Code is stopped as a
+cap, as before sessions were kept, and the host starts a new one from a summary at the next message. Tests:
+`a_stopped_turn_is_drained_until_its_own_result_and_the_next_prompt_follows` (the last answer and the result 1.5 s
+after the interrupt's receipt, the next prompt sent after it, its first answer without echo nor `system/init` kept),
+`..._through_the_sdk_bridge` (the same through the bridge, skipped where the bridge is not built) and
+`a_stopped_turn_without_its_result_stops_claude_code_within_the_request_timeout`. Codex `turn/interrupt` and its 3 s drain, an ACP agent cancelled then stopped as a cap. For a
 stopped engine `exited()` reports the capped stop, and the session's status says the same.
 
 **Before that acceptance**, Claude Code watches the stop too (since 01/12/2026), from its start: a cold `initialize`,

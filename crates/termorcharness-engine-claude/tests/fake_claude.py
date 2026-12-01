@@ -54,8 +54,10 @@ FAKE_TURN=reasoning_cut_late  thinking deltas every 0.1 s for FAKE_FOR seconds, 
 FAKE_TURN=api_retry  for FAKE_FOR seconds (default 2.5), an `api_retry` every 0.3 s (529, overloaded) and
                    nothing else, then the turn goes on as `tool`
 FAKE_INIT_DELAY=s  `initialize` is answered s seconds late (a cold start)
-FAKE_LATE=1        after the aborted result of an interrupt, a late answer and a second result of the
-                   interrupted turn (same session, no prompt echo)
+FAKE_LATE=s        the interrupted turn's last answer (no prompt echo) and its aborted result come s
+                   seconds after the interrupt's receipt
+FAKE_RESUMED=1     prompts after the first get no system/init and start with an answer without echo, as a
+                   resumed session's may
 FAKE_ABORT_OUTPUT=n  output tokens the aborted result of an interrupt reports (default 0)
 FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its receipt
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
@@ -213,14 +215,29 @@ def start_turn(prompt, user_uuid):
         pass
 
 
+prompts_seen = [0]
+
+
 def run_turn(prompt):
     mode = os.environ.get("FAKE_TURN", "tool")
     web = mode == "web_search"
     tools = ["WebSearch"] if web else os.environ.get("FAKE_TOOLS", "mcp__kernel__run_code").split(",")
+    prompts_seen[0] += 1
+    if os.environ.get("FAKE_RESUMED") == "1" and prompts_seen[0] > 1:
+        assistant([{"type": "text", "text": "Resumed answer."}], api=request(0, 0))
+    else:
+        send_init(tools)
+    run_mode(prompt, mode, web)
+
+
+def send_init(tools):
     send({"type": "system", "subtype": "init", "session_id": "S1", "tools": tools, "model": "claude-fake",
           "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": permission_mode,
           "capabilities": ["interrupt_receipt_v1"],
           "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
+
+
+def run_mode(prompt, mode, web):
     if web:
         api = {**request(0, 0), "model": "claude-sonnet-5"}
         assistant([{"type": "tool_use", "name": "WebSearch", "id": "web-1",
@@ -551,22 +568,20 @@ def stream():
                         log({"obsolete_permission": ask({"subtype": "can_use_tool",
                              "tool_name": "mcp__kernel__run_code", "input": {}, "tool_use_id": "obsolete"},
                              observe_interrupt=False)})
-                    interrupted_result()
-                    if os.environ.get("FAKE_LATE") == "1":
-                        time.sleep(0.2)
+                    if os.environ.get("FAKE_LATE"):
+                        time.sleep(float(os.environ["FAKE_LATE"]))
                         send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
                               "message": {"role": "assistant", "model": "claude-fake",
                                           "content": [{"type": "text", "text": "Late answer of the stopped turn."}]}})
-                        send({"type": "result", "subtype": "success", "is_error": False, "session_id": "S1",
-                              "result": "Late answer of the stopped turn.", "num_turns": 1, "duration_ms": 5,
-                              "total_cost_usd": session_cost[0], "usage": {"input_tokens": 0, "output_tokens": 0}})
-                        log({"late_sent": True})
+                    interrupted_result()
+                    log({"aborted_result_at": time.monotonic()})
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
                     mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
                     log({"tools_list": mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})})
 
             threading.Thread(target=answer, daemon=True).start()
         elif kind == "user":
+            log({"prompt_at": time.monotonic()})
             threading.Thread(target=start_turn, args=(message["message"]["content"], message.get("uuid")),
                              daemon=True).start()
 

@@ -197,10 +197,6 @@ pub struct ClaudeEngine {
     /// The running turn's stop ([`Engine::watch_stop`]), watched once the provider took
     /// the prompt.
     stop_probe: termorcharness_core::engine::StopProbe,
-    /// A turn was abandoned with its session kept: its frames may still come after its
-    /// result, without the prompt's echo. Every frame is dropped until Claude Code
-    /// acknowledges the next prompt (`acknowledged`).
-    abandoned: bool,
     pub account: auth::Status,
 }
 
@@ -381,7 +377,6 @@ impl ClaudeEngine {
             permission_mode: ClaudePermissionMode::Default,
             applied_permission_mode: Some(ClaudePermissionMode::Default),
             stop_probe: Default::default(),
-            abandoned: false,
             account,
         }
     }
@@ -554,7 +549,7 @@ impl ClaudeEngine {
                 answer(process, &message).map_err(err)?;
                 continue;
             }
-            if !self.acknowledged(&message) || !self.matches_active_turn(&message) {
+            if !self.matches_active_turn(&message) {
                 continue;
             }
             let ended = message["type"] == "result";
@@ -572,11 +567,12 @@ impl ClaudeEngine {
 
     /// Ends the running request and keeps the session, as Claude Code's own Esc does: the
     /// call or permission request still open is answered with an error ([`ABORTED`]), then
-    /// the request is interrupted. Confirmed by the request's result, the process stays and
-    /// the next prompt goes on in the same conversation, its tool results included. Not
-    /// confirmed within the request timeout, the process is stopped as a cap, as before, and
-    /// the host starts a new one from a summary. Between two requests only the open call is
-    /// answered.
+    /// the request is interrupted and drained until its own `result`, which Claude Code always
+    /// sends for an interrupted request. Only then can a next prompt be sent: the turn is
+    /// sequential, so every frame after that result is the next prompt's. That result
+    /// settles the request's usage, once. Not read within the request timeout, the process is
+    /// stopped as a cap, as before this rule, and the host starts a new one from a summary.
+    /// Between two requests only the open call is answered.
     fn abandon_request(&mut self, reason: &str) {
         if self.stopped.is_some() || self.process.is_none() {
             self.deadline = None;
@@ -620,7 +616,6 @@ impl ClaudeEngine {
                 self.refusal = None;
                 self.rejected_window = None;
                 self.assistant_error = None;
-                self.abandoned = true;
             }
             Ok(false) => self.stop(reason, true),
             Err(error) => self.stop(&error.0, false),
@@ -641,29 +636,6 @@ impl ClaudeEngine {
             }
         }
         seen
-    }
-
-    /// Whether `message` may belong to the running prompt after an abandoned turn: once Claude
-    /// Code acknowledged that prompt, by its `system/init` (Claude Code 2.1.333 sends one per
-    /// prompt) or a frame echoing its id (`user_message_uuid`, `command_uuid` of its
-    /// `command_lifecycle`), and from then on. Before it, nothing of the abandoned turn is
-    /// read as this one's.
-    fn acknowledged(&mut self, message: &Value) -> bool {
-        if !self.abandoned {
-            return true;
-        }
-        let Some(id) = self.prompt_id.as_deref() else {
-            return false;
-        };
-        let ours = |value: &Value| value == id;
-        let acknowledged = (message["type"] == "system" && message["subtype"] == "init")
-            || ours(&message["user_message_uuid"])
-            || ours(&message["command_uuid"])
-            || message["user_message_uuids"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(ours));
-        self.abandoned = !acknowledged;
-        acknowledged
     }
 
     fn matches_active_turn(&self, message: &Value) -> bool {
@@ -1130,19 +1102,6 @@ impl Engine for ClaudeEngine {
                 .ok_or_else(|| EngineError("Claude Code non démarré".into()))?
                 .next(wait)
                 .map_err(err)?;
-            let message = match message {
-                Some(late) if !self.acknowledged(&late) => {
-                    // A request of the abandoned turn: answered as during its interrupt, never
-                    // taken as this turn's call.
-                    if late["type"] == "control_request" {
-                        let process = self.process.as_mut().expect("read from it above");
-                        answer_during_interrupt(self.config.capabilities)(process, &late)
-                            .map_err(err)?;
-                    }
-                    None
-                }
-                message => message,
-            };
             if let Some(message) = message.filter(|message| self.matches_active_turn(message)) {
                 if events::foreground_progress(&message) {
                     self.last_progress = Instant::now();
