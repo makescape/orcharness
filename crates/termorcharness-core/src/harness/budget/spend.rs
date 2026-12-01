@@ -468,6 +468,23 @@ mod tests {
     }
 
     #[test]
+    fn the_dollar_limit_still_holds_after_a_haiku_report() {
+        // Claude Code runs Haiku besides the session's model: without its price, the
+        // whole task lost its dollar limit (parity #15).
+        let mut spend = Spend::new(Budget {
+            tokens: None,
+            usd: Some(1.0),
+        });
+        spend.start_turn();
+        let added = spend.add(&[usage(Some("claude-haiku-5-5"), 50_000, 1_000)]);
+        assert!(added.unpriced.is_empty(), "{added:?}");
+        assert!((spend.usd().unwrap() - 0.0055).abs() < 1e-12);
+        // 1 M output tokens of Opus 5.5 afterwards: 20 $, over the 1 $ limit.
+        spend.add(&[usage(Some("claude-opus-5-5"), 0, 1_000_000)]);
+        assert_eq!(spend.exceeded().unwrap().limit, Limit::Usd);
+    }
+
+    #[test]
     fn a_request_over_the_long_context_threshold_crosses_a_dollar_limit() {
         let budget = Budget {
             tokens: None,

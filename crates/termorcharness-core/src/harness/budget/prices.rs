@@ -8,7 +8,7 @@ use crate::usage::TokenUsage;
 use std::sync::OnceLock;
 
 /// When the compiled prices below were read, journaled with every cost (`pricesAsOf`).
-pub const PRICES_AS_OF: &str = "2026-11-26";
+pub const PRICES_AS_OF: &str = "2026-12-01";
 
 /// Dollars per million tokens. `None`: the provider bills no such tokens, or the
 /// price is not known; tokens of that kind then leave the cost unknown.
@@ -74,8 +74,18 @@ pub(super) struct Prices {
 /// gpt-6.2-sol and gpt-6.2-astra from OpenAI's API pricing page and model pages,
 /// read 2026-11-26 (standard tier), with their long-context rate ([`LONG_CONTEXT`]).
 /// Not known for either: their cache writes (30 min and 12 h), whose tokens leave the
-/// cost unknown. Claude Haiku 5.5 is left out: its price depends on the size of each
-/// prompt, which was not read. Fast tiers are left out too.
+/// cost unknown.
+///
+/// Read 2026-12-01 on https://platform.claude.com/docs/en/about-claude/pricing (model
+/// pricing, fast mode pricing, prompt caching): Claude Haiku 5.5 (with its tier over
+/// 100 000 prompt tokens, [`LONG_CONTEXT`]) and the fast mode of Claude Opus 5.5, Opus 5
+/// and Fable 5.2 (`@fast`, [`crate::usage::FAST_SUFFIX`]): the page gives their input and
+/// output, and says the caching multipliers apply on top, so their cache rates are the
+/// model's multipliers of the fast input (reads at 0.05× for Opus 5.5, 0.1× for Opus 5,
+/// 0.025× for Fable 5.2; writes at 1.25× and 2×). Codex's fast tiers stay without a
+/// price: Codex names any service tier `@fast`, and OpenAI's Ultrafast tier
+/// (https://developers.openai.com/api/docs/pricing, read 2026-12-01) costs more than its
+/// Fast one, so one price could bill too little.
 const STANDARD: &[(&str, Rates)] = &[
     (
         "claude-opus-5-5",
@@ -105,6 +115,46 @@ const STANDARD: &[(&str, Rates)] = &[
             cache_write: Some(6.25),
             cache_write_long: Some(10.0),
             output: 25.0,
+        },
+    ),
+    (
+        "claude-opus-5-5@fast",
+        Rates {
+            input: 8.0,
+            cache_read: 0.40,
+            cache_write: Some(10.0),
+            cache_write_long: Some(16.0),
+            output: 40.0,
+        },
+    ),
+    (
+        "claude-opus-5@fast",
+        Rates {
+            input: 10.0,
+            cache_read: 1.0,
+            cache_write: Some(12.5),
+            cache_write_long: Some(20.0),
+            output: 50.0,
+        },
+    ),
+    (
+        "claude-haiku-5-5",
+        Rates {
+            input: 0.10,
+            cache_read: 0.01,
+            cache_write: Some(0.125),
+            cache_write_long: Some(0.20),
+            output: 0.50,
+        },
+    ),
+    (
+        "claude-fable-5-2@fast",
+        Rates {
+            input: 16.0,
+            cache_read: 0.40,
+            cache_write: Some(20.0),
+            cache_write_long: Some(32.0),
+            output: 80.0,
         },
     ),
     (
@@ -173,7 +223,22 @@ const STANDARD: &[(&str, Rates)] = &[
 /// request over 272K input tokens has its input and cache reads doubled and its
 /// output at 1.5×. The threshold is read as 272 000 tokens of the whole prompt,
 /// cache included, the reading that never bills too little.
+/// Claude Haiku 5.5 (same reading as its standard rates, 2026-12-01): a request whose
+/// prompt, cache reads and writes included, is over 100 000 tokens pays 5× every rate.
 const LONG_CONTEXT: &[(&str, Tier)] = &[
+    (
+        "claude-haiku-5-5",
+        Tier {
+            above: 100_000,
+            rates: Rates {
+                input: 0.50,
+                cache_read: 0.05,
+                cache_write: Some(0.625),
+                cache_write_long: Some(1.0),
+                output: 2.50,
+            },
+        },
+    ),
     (
         "gpt-6.2-sol",
         Tier {
@@ -362,11 +427,40 @@ mod tests {
     }
 
     #[test]
+    fn haiku_and_claude_fast_modes_have_a_price() {
+        let near = |model: &str, expected: f64| {
+            let got = cost(&usage(Some(model))).unwrap();
+            assert!((got - expected).abs() < 1e-9, "{model}: {got}");
+        };
+        // 1 M each of input, cache read, 1 h write and output: 0.10 + 0.01 + 0.20 + 0.50.
+        // The table's 3 M token prompt is over Haiku's 100 000: its tier, 5× each rate.
+        let haiku = Prices::table()
+            .cost(&usage(Some("claude-haiku-5-5")), 0)
+            .unwrap();
+        assert!(
+            (haiku.usd - 4.05).abs() < 1e-9 && haiku.estimated,
+            "{haiku:?}"
+        );
+        let short = Prices::table()
+            .cost(&request("claude-haiku-5-5", 50_000, 50_000, 10_000), 0)
+            .unwrap();
+        assert!(
+            (short.usd - (0.005 + 0.0005 + 0.005)).abs() < 1e-12,
+            "{short:?}"
+        );
+        assert!(!short.estimated);
+        // 8 + 0.40 + 16 + 40; 10 + 1 + 20 + 50; 16 + 0.40 + 32 + 80.
+        near("claude-opus-5-5@fast", 64.4);
+        near("claude-opus-5@fast", 81.0);
+        near("claude-fable-5-2@fast", 128.4);
+    }
+
+    #[test]
     fn an_unknown_price_is_never_guessed() {
         assert_eq!(cost(&usage(None)), None);
-        assert_eq!(cost(&usage(Some("claude-opus-5-5@fast"))), None);
+        assert_eq!(cost(&usage(Some("gpt-6.2-sol@fast"))), None);
+        assert_eq!(cost(&usage(Some("claude-sonnet-5-5@fast"))), None);
         assert_eq!(cost(&usage(Some("llama-local"))), None);
-        assert_eq!(cost(&usage(Some("claude-haiku-5-5"))), None);
         // OpenAI cache writes have no known price: such tokens leave the cost unknown,
         // under the long-context tier too.
         assert_eq!(cost(&usage(Some("gpt-6.1-sol"))), None);
