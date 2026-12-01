@@ -2145,7 +2145,8 @@ mod tests {
                 }),
                 1,
             );
-            std::process::exit(0);
+            // SAFETY: no exit handler in a forked child (a lock another thread held stays held).
+            unsafe { libc::_exit(0) };
         }
         drop(theirs);
         let count = 40u64;
@@ -2225,7 +2226,8 @@ mod tests {
                 Ok((read, None)) if answered(&buffer[..read]) == Some((CONNECTED, 3)) => 0,
                 _ => 1,
             };
-            std::process::exit(code);
+            // SAFETY: no exit handler in a forked child (a lock another thread held stays held).
+            unsafe { libc::_exit(code) };
         }
         let mut status = 0;
         // SAFETY: plain syscall on our own child.
@@ -2474,7 +2476,8 @@ mod tests {
                 Arc::new(|_: &Job| Err((FAILED, "jamais".into()))),
                 2,
             );
-            std::process::exit(0);
+            // SAFETY: no exit handler in a forked child (a lock another thread held stays held).
+            unsafe { libc::_exit(0) };
         }
         drop(theirs);
         let ready = helper_ready(&ours, None);
