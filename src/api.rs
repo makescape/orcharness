@@ -13,20 +13,23 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(base_url: &str, api_key: String) -> Self {
+    pub fn new(base_url: &str, api_key: String) -> Result<Self, String> {
+        let local = is_loopback_http(base_url)?;
         // No redirects: ureq would resend `x-api-key` to whatever host the
         // Location header names. A 3xx is returned and reported as an error.
-        let agent = ureq::Agent::config_builder()
+        let mut config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(600)))
-            .build()
-            .into();
-        Client {
-            agent,
+            .timeout_global(Some(Duration::from_secs(600)));
+        if local {
+            // A local mock must stay local: no HTTP(S)_PROXY from the environment.
+            config = config.proxy(None);
+        }
+        Ok(Client {
+            agent: config.build().into(),
             url: format!("{}/v1/messages", base_url.trim_end_matches('/')),
             api_key,
-        }
+        })
     }
 
     /// POST the request; retry rate limits, overload and transport errors,
@@ -75,5 +78,60 @@ impl Client {
             }
         }
         Err(last_err)
+    }
+}
+
+/// The key and the task travel in clear over `http://`: allow it only towards
+/// the loopback (local mocks). Returns whether the URL is a loopback HTTP one.
+fn is_loopback_http(base_url: &str) -> Result<bool, String> {
+    if base_url.starts_with("https://") {
+        return Ok(false);
+    }
+    let Some(rest) = base_url.strip_prefix("http://") else {
+        return Err(format!(
+            "base URL must start with https:// (got {base_url})"
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback && !authority.contains('@') {
+        Ok(true)
+    } else {
+        Err(format!(
+            "base URL {base_url}: http:// is only allowed towards the loopback, use https://"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_only_towards_loopback() {
+        assert_eq!(is_loopback_http("https://api.anthropic.com"), Ok(false));
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost/x",
+            "http://[::1]:9",
+        ] {
+            assert_eq!(is_loopback_http(url), Ok(true), "{url}");
+        }
+        for url in [
+            "http://api.example.com",
+            "http://10.0.0.1:80",
+            "http://127.0.0.1.evil.com",
+            "http://127.0.0.1@evil.com",
+            "ftp://127.0.0.1",
+        ] {
+            assert!(is_loopback_http(url).is_err(), "{url}");
+        }
     }
 }

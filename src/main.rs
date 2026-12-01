@@ -17,7 +17,7 @@ options:
   --max-tokens <n>        max output tokens per turn (default 8192)
   --temperature <f>       sampling temperature (default: API default)
   --no-cache              disable prompt caching
-  --max-output-bytes <n>  bash output kept per call, head + tail (default 16000)
+  --max-output-bytes <n>  bash output kept per call, head + tail (default 16000, max 2097152)
   --timeout <s>           default bash timeout in seconds (default 120)
   --max-timeout <s>       upper bound for a timeout asked by the model (default 600)
   --skills-dir <dir>      skills directory (default <workdir>/skills)
@@ -33,6 +33,7 @@ so it can still read the environment of the process that launched the harness.";
 
 const KEY_VAR: &str = "ANTHROPIC_API_KEY";
 const KEY_ON_STDIN: &str = "LEANHARNESS_KEY_ON_STDIN";
+const MAX_KEY_BYTES: usize = 4096;
 
 /// Take the API key out of this process's environment: the sandboxed shell
 /// runs as the same user and could read /proc/<pid>/environ. The first call
@@ -49,6 +50,13 @@ fn read_api_key() -> Result<String, String> {
         .ok()
         .filter(|k| !k.is_empty())
         .ok_or("ANTHROPIC_API_KEY is not set")?;
+    // The pipe is written before its reader starts: past its capacity the
+    // write would block forever. PIPE_BUF (4 KiB) always fits.
+    if key.len() > MAX_KEY_BYTES {
+        return Err(format!(
+            "ANTHROPIC_API_KEY is longer than {MAX_KEY_BYTES} bytes"
+        ));
+    }
     let (reader, mut writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
     writer
         .write_all(key.as_bytes())
@@ -121,6 +129,12 @@ fn parse(args: &[String]) -> Result<(agent::Config, String), String> {
     if cfg.max_timeout == 0 {
         return Err("--max-timeout must be at least 1".into());
     }
+    if cfg.max_output_bytes > bash::MAX_OUTPUT_BYTES {
+        return Err(format!(
+            "--max-output-bytes must be at most {} (bash output capture)",
+            bash::MAX_OUTPUT_BYTES
+        ));
+    }
     cfg.workdir = cfg
         .workdir
         .canonicalize()
@@ -187,8 +201,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let client = match api::Client::new(&base_url, api_key.clone()) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
     eprintln!("journal: {}", cfg.journal.display());
-    let client = api::Client::new(&base_url, api_key.clone());
     match agent::run(&cfg, &client, &api_key) {
         Ok((stop, summary)) => {
             println!("{summary}");
@@ -219,6 +239,17 @@ mod tests {
     fn zero_max_timeout_is_refused() {
         let err = parse(&args(&["--max-timeout", "0"])).err().unwrap();
         assert!(err.contains("--max-timeout"));
+    }
+
+    #[test]
+    fn max_output_bytes_above_capture_is_refused() {
+        let too_big = (bash::MAX_OUTPUT_BYTES + 1).to_string();
+        let err = parse(&args(&["--max-output-bytes", &too_big]))
+            .err()
+            .unwrap();
+        assert!(err.contains("--max-output-bytes"));
+        let max = bash::MAX_OUTPUT_BYTES.to_string();
+        assert!(parse(&args(&["--max-output-bytes", &max])).is_ok());
     }
 
     #[test]

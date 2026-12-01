@@ -123,8 +123,18 @@ fn run(url: &str, dir: &PathBuf, extra: &[&str]) -> (std::process::Output, Vec<V
         .args(extra)
         .env("ANTHROPIC_API_KEY", FAKE_KEY)
         .env_remove("ANTHROPIC_BASE_URL")
+        // A dead proxy: requests to the local mock must not go through it.
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("http_proxy", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .output()
         .unwrap();
+    if let Ok(meta) = std::fs::metadata(&journal) {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "journal mode");
+    }
     let text = std::fs::read_to_string(&journal).unwrap_or_default();
     assert!(!text.contains(FAKE_KEY), "key leaked into journal");
     let lines = text
@@ -246,6 +256,10 @@ fn stops_at_max_turns_and_truncates_output() {
         .unwrap();
     assert!(content.starts_with("1\n2\n") && content.contains("bytes omitted"));
     assert!(content.contains("5000\n") && content.ends_with("[exit code: 7]"));
+    assert!(
+        content.len() <= 200 + "\n[exit code: 7]".len(),
+        "output over budget"
+    );
     let summary = journal.last().unwrap();
     assert_eq!(summary["stop"], "max_turns");
     assert_eq!(summary["turns"], 2);
@@ -313,6 +327,64 @@ fn missing_key_fails_without_request() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("ANTHROPIC_API_KEY is not set"));
+}
+
+#[test]
+fn background_process_is_killed_when_the_task_ends() {
+    let dir = workdir("bg");
+    let cmd = "sleep 300 >/dev/null 2>&1 & echo PID=$!";
+    let (url, cap) = mock(vec![tool_use("tu_bg", cmd), end_turn()]);
+    let (out, _) = run(&url, &dir, &[]);
+    assert!(out.status.success());
+    let content = cap.lock().unwrap().bodies[1]["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pid = content
+        .split("PID=")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    let stat = format!("/proc/{pid}/stat");
+    let alive = || {
+        std::fs::read_to_string(&stat)
+            .is_ok_and(|s| !s.rsplit(')').next().unwrap().trim_start().starts_with('Z'))
+    };
+    let start = std::time::Instant::now();
+    while alive() && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!alive(), "background process {pid} outlived the harness");
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn remote_plain_http_is_refused() {
+    let dir = workdir("http");
+    let (out, journal) = run("http://api.example.invalid", &dir, &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("https://"));
+    assert!(journal.is_empty());
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn oversized_key_fails_without_blocking() {
+    // Larger than a pipe's capacity (64 KiB), under Linux's 128 KiB limit for
+    // one environment string: writing it whole would block.
+    let key = "k".repeat(100_000);
+    let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+        .args(["run", "--task", "x", "--workdir"])
+        .arg(std::env::temp_dir())
+        .args(["--base-url", "http://127.0.0.1:9"])
+        .env("ANTHROPIC_API_KEY", &key)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("longer than") && !stderr.contains("kkkk"));
 }
 
 #[test]

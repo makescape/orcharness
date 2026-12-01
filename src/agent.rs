@@ -3,8 +3,9 @@
 
 use crate::{api::Client, bash, context};
 use serde_json::{Value, json};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -90,7 +91,7 @@ fn tool_definition(cfg: &Config) -> Value {
             "Run a bash command in the working directory and return its output \
              (stdout and stderr merged) and exit code. Each call starts a fresh shell: \
              chain steps with && in one command. Background processes keep running \
-             after the call: redirect their output to a file. Output longer than {} bytes is cut \
+             after the call until the task ends: redirect their output to a file. Output longer than {} bytes is cut \
              in the middle (head and tail kept).",
             cfg.max_output_bytes
         ),
@@ -138,7 +139,12 @@ fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Valu
     body
 }
 
-fn run_tool(cfg: &Config, input: &Value, redactor: &Redactor) -> (String, bool, Value) {
+fn run_tool(
+    cfg: &Config,
+    input: &Value,
+    redactor: &Redactor,
+    groups: &mut bash::Groups,
+) -> (String, bool, Value) {
     let Some(command) = input["command"].as_str() else {
         let msg = "error: missing string field `command`".to_string();
         return (msg, true, json!({"error": "missing command"}));
@@ -147,16 +153,20 @@ fn run_tool(cfg: &Config, input: &Value, redactor: &Redactor) -> (String, bool, 
         .as_u64()
         .unwrap_or(cfg.default_timeout)
         .clamp(1, cfg.max_timeout);
-    match bash::run(command, &cfg.workdir, Duration::from_secs(secs)) {
+    match bash::run(command, &cfg.workdir, Duration::from_secs(secs), groups) {
         Ok(out) => {
-            let text = bash::truncate(&redactor.apply(&out.text), cfg.max_output_bytes);
+            let text = bash::truncate(
+                &redactor.apply(&out.text),
+                out.dropped,
+                cfg.max_output_bytes,
+            );
             let code = out.exit_code.map_or("none".into(), |c| c.to_string());
             let record = json!({
                 "command": command,
                 "exit_code": out.exit_code,
                 "timed_out": out.timed_out,
                 "duration_ms": out.duration.as_millis() as u64,
-                "output_bytes": out.text.len(),
+                "output_bytes": out.text.len() + out.dropped,
             });
             (
                 format!("{text}\n[exit code: {code}]"),
@@ -177,8 +187,15 @@ fn run_tool(cfg: &Config, input: &Value, redactor: &Redactor) -> (String, bool, 
 pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Value), String> {
     let started = Instant::now();
     let redactor = Redactor::new(api_key);
-    let file = File::create_new(&cfg.journal)
+    // 0600 from creation: the journal holds commands and outputs.
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&cfg.journal)
         .map_err(|e| format!("cannot create journal {}: {e}", cfg.journal.display()))?;
+    // Background processes of the task die when this is dropped, on every exit path.
+    let mut groups = bash::Groups::default();
     let mut journal = Journal {
         out: BufWriter::new(file),
         redactor: Redactor::new(api_key),
@@ -246,7 +263,7 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
                 let msg = "error: not run, the reply was cut by max_tokens; send a shorter command";
                 (msg.to_string(), true, json!({"error": "cut by max_tokens"}))
             } else if block["name"] == "bash" {
-                run_tool(cfg, &block["input"], &redactor)
+                run_tool(cfg, &block["input"], &redactor, &mut groups)
             } else {
                 let msg = format!("error: unknown tool {}; only `bash` exists", block["name"]);
                 (msg, true, json!({"error": "unknown tool"}))
@@ -353,19 +370,22 @@ mod tests {
     #[test]
     fn nonzero_exit_is_an_error() {
         let r = Redactor(vec![]);
-        let (out, is_error, _) = run_tool(&cfg(false), &json!({"command": "exit 4"}), &r);
+        let g = &mut bash::Groups::default();
+        let (out, is_error, _) = run_tool(&cfg(false), &json!({"command": "exit 4"}), &r, g);
         assert!(is_error && out.ends_with("[exit code: 4]"));
     }
 
     #[test]
     fn tool_rejects_missing_command_and_clamps_timeout() {
         let r = Redactor(vec![]);
-        let (out, is_error, _) = run_tool(&cfg(false), &json!({}), &r);
+        let g = &mut bash::Groups::default();
+        let (out, is_error, _) = run_tool(&cfg(false), &json!({}), &r, g);
         assert!(is_error && out.contains("command"));
         let (out, is_error, rec) = run_tool(
             &cfg(false),
             &json!({"command": "echo hi", "timeout": 0}),
             &r,
+            g,
         );
         assert!(!is_error && out.contains("hi") && out.ends_with("[exit code: 0]"));
         assert_eq!(rec["exit_code"], 0);

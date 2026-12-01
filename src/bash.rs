@@ -19,14 +19,36 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// Bytes kept at each end of the raw output, before the final truncation.
 const CAPTURE_HALF: usize = 1 << 20;
 
+/// Upper bound for `--max-output-bytes`: the capture keeps no more.
+pub const MAX_OUTPUT_BYTES: usize = 2 * CAPTURE_HALF;
+
 pub struct Output {
+    /// Head and tail of the output; `dropped` bytes between them were lost.
     pub text: String,
+    pub dropped: usize,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub duration: Duration,
 }
 
-pub fn run(command: &str, workdir: &Path, timeout: Duration) -> std::io::Result<Output> {
+/// Process groups started during a task. Background processes outlive their
+/// `bash` call (servers the model starts) but not the task: dropping this
+/// kills every group, so the next trial does not find them still running.
+#[derive(Default)]
+pub struct Groups(Vec<u32>);
+
+impl Drop for Groups {
+    fn drop(&mut self) {
+        kill_groups(&self.0);
+    }
+}
+
+pub fn run(
+    command: &str,
+    workdir: &Path,
+    timeout: Duration,
+    groups: &mut Groups,
+) -> std::io::Result<Output> {
     let start = Instant::now();
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
@@ -43,6 +65,7 @@ pub fn run(command: &str, workdir: &Path, timeout: Duration) -> std::io::Result<
         }
     }
     let mut child = cmd.spawn()?;
+    groups.0.push(child.id());
     let buf = Arc::new(Mutex::new(Capture::default()));
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let mut stdout = child.stdout.take().expect("piped stdout");
@@ -64,7 +87,8 @@ pub fn run(command: &str, workdir: &Path, timeout: Duration) -> std::io::Result<
             break (Some(status), false);
         }
         if Instant::now() >= deadline {
-            kill_group(&mut child);
+            kill_groups(&[child.id()]);
+            let _ = child.kill();
             break (child.wait().ok(), true);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -74,12 +98,13 @@ pub fn run(command: &str, workdir: &Path, timeout: Duration) -> std::io::Result<
     } else {
         DRAIN_GRACE
     });
-    let mut text = buf.lock().unwrap().finish();
+    let (mut text, dropped) = buf.lock().unwrap().finish();
     if timed_out {
         text.push_str(&format!("\n[timed out after {}s]", timeout.as_secs()));
     }
     Ok(Output {
         text,
+        dropped,
         exit_code: status.and_then(|s| s.code()),
         timed_out,
         duration: start.elapsed(),
@@ -111,60 +136,62 @@ impl Capture {
         self.dropped += excess;
     }
 
-    fn text(&self) -> String {
-        let mut bytes = self.head.clone();
-        if self.dropped > 0 {
-            bytes.extend_from_slice(
-                format!("\n[... {} bytes dropped ...]\n", self.dropped).as_bytes(),
-            );
-        }
+    /// Return head + tail and the number of bytes dropped between them, and
+    /// free the buffers. A background process may still hold the pipe: its
+    /// reader keeps draining it (closing the pipe would kill the process with
+    /// SIGPIPE) but no longer stores anything.
+    fn finish(&mut self) -> (String, usize) {
+        let mut bytes = std::mem::take(&mut self.head);
         bytes.extend(&self.tail);
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    /// Return the text and free the buffers. A background process may still
-    /// hold the pipe: its reader keeps draining it (closing the pipe would
-    /// kill the process with SIGPIPE) but no longer stores anything.
-    fn finish(&mut self) -> String {
-        let text = self.text();
+        let dropped = self.dropped;
         *self = Capture {
             finished: true,
             ..Capture::default()
         };
-        text
+        (String::from_utf8_lossy(&bytes).into_owned(), dropped)
     }
 }
 
-/// Kill the whole process group so children of the shell die with it. The
+/// Kill whole process groups so children of the shell die with them. The
 /// helper shell gets an empty environment: it must never see the API key.
-fn kill_group(child: &mut std::process::Child) {
+fn kill_groups(pgids: &[u32]) {
+    if pgids.is_empty() {
+        return;
+    }
+    let targets: Vec<String> = pgids.iter().map(|p| format!("-{p}")).collect();
     let _ = Command::new("bash")
-        .args(["-c", &format!("kill -KILL -- -{}", child.id())])
+        .args([
+            "-c",
+            &format!("kill -KILL -- {} 2>/dev/null", targets.join(" ")),
+        ])
         .env_clear()
         .stderr(Stdio::null())
         .status();
-    let _ = child.kill();
 }
 
-/// Keep the head and the tail of `text` so that the result fits in about
-/// `max_bytes`, cutting on char boundaries.
-pub fn truncate(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
+/// Keep the head and the tail of `text` so that the result, omission marker
+/// included, fits in `max_bytes`, cutting on char boundaries. `dropped` bytes
+/// were already lost between head and tail by the capture.
+pub fn truncate(text: &str, dropped: usize, max_bytes: usize) -> String {
+    if dropped == 0 && text.len() <= max_bytes {
         return text.to_string();
     }
-    let half = max_bytes / 2;
-    let mut head_end = half;
+    let marker = |n: usize| format!("\n[... {n} bytes omitted ...]\n");
+    // The marker never grows past its size for the whole output.
+    let half = max_bytes.saturating_sub(marker(text.len() + dropped).len()) / 2;
+    let mut head_end = half.min(text.len());
     while !text.is_char_boundary(head_end) {
         head_end -= 1;
     }
-    let mut tail_start = text.len() - half;
+    let mut tail_start = text.len().saturating_sub(half).max(head_end);
     while !text.is_char_boundary(tail_start) {
         tail_start += 1;
     }
-    let omitted = tail_start - head_end;
+    let omitted = tail_start - head_end + dropped;
     format!(
-        "{}\n[... {omitted} bytes omitted ...]\n{}",
+        "{}{}{}",
         &text[..head_end],
+        marker(omitted),
         &text[tail_start..]
     )
 }
@@ -177,22 +204,40 @@ mod tests {
         std::env::temp_dir()
     }
 
+    fn run1(command: &str, timeout: Duration) -> Output {
+        run(command, &tmp(), timeout, &mut Groups::default()).unwrap()
+    }
+
     #[test]
     fn runs_command_and_merges_stderr() {
-        let out = run(
-            "echo out; echo err >&2; exit 3",
-            &tmp(),
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        let out = run1("echo out; echo err >&2; exit 3", Duration::from_secs(5));
         assert_eq!(out.exit_code, Some(3));
         assert!(out.text.contains("out") && out.text.contains("err"));
         assert!(!out.timed_out);
     }
 
     #[test]
+    fn background_process_survives_the_call_but_not_the_task() {
+        let mut groups = Groups::default();
+        let cmd = "sleep 300 >/dev/null 2>&1 & echo $!";
+        let out = run(cmd, &tmp(), Duration::from_secs(5), &mut groups).unwrap();
+        let proc_dir = format!("/proc/{}", out.text.trim());
+        let alive = || {
+            std::fs::read_to_string(format!("{proc_dir}/stat"))
+                .is_ok_and(|s| !s.rsplit(')').next().unwrap().trim_start().starts_with('Z'))
+        };
+        assert!(alive(), "background process gone after its call");
+        drop(groups);
+        let start = Instant::now();
+        while alive() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(), "background process outlived the task");
+    }
+
+    #[test]
     fn env_is_limited_to_allowlist() {
-        let out = run("env", &tmp(), Duration::from_secs(5)).unwrap();
+        let out = run1("env", Duration::from_secs(5));
         for line in out.text.lines() {
             let name = line.split('=').next().unwrap();
             // bash itself exports PWD, SHLVL and `_`.
@@ -206,7 +251,7 @@ mod tests {
     #[test]
     fn timeout_kills_process_group() {
         let start = Instant::now();
-        let out = run("sleep 30 & sleep 30", &tmp(), Duration::from_millis(300)).unwrap();
+        let out = run1("sleep 30 & sleep 30", Duration::from_millis(300));
         assert!(out.timed_out);
         assert!(out.text.contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -221,28 +266,39 @@ mod tests {
         }
         c.push(b"END");
         assert!(c.head.len() == CAPTURE_HALF && c.tail.len() == CAPTURE_HALF);
-        let text = c.text();
+        let (text, dropped) = c.finish();
         assert!(text.starts_with("START") && text.ends_with("END"));
-        assert!(text.contains("bytes dropped"));
-        assert_eq!(c.finish(), text);
+        assert_eq!(text.len() + dropped, 5 + 600 * 8192 + 3);
         c.push(b"late output from a background process");
         assert!(c.head.is_empty() && c.tail.is_empty() && c.tail.capacity() == 0);
     }
 
     #[test]
-    fn truncate_keeps_head_and_tail() {
+    fn truncate_keeps_head_and_tail_within_budget() {
         let text = format!("HEAD{}TAIL", "x".repeat(1000));
-        let out = truncate(&text, 100);
+        let out = truncate(&text, 0, 100);
         assert!(out.starts_with("HEAD") && out.ends_with("TAIL"));
-        assert!(out.contains("bytes omitted"));
-        assert!(out.len() < 200);
-        assert_eq!(truncate("short", 100), "short");
+        assert!(out.contains("[... 9") && out.contains(" bytes omitted ...]"));
+        assert!(out.len() <= 100, "{} bytes", out.len());
+        assert_eq!(truncate("short", 0, 100), "short");
+    }
+
+    #[test]
+    fn truncate_counts_bytes_dropped_by_the_capture() {
+        let text = format!("{}{}", "H".repeat(60), "T".repeat(60));
+        let out = truncate(&text, 1000, 100);
+        let expected = format!(
+            "{}\n[... 1050 bytes omitted ...]\n{}",
+            "H".repeat(35),
+            "T".repeat(35)
+        );
+        assert_eq!(out, expected);
     }
 
     #[test]
     fn truncate_respects_utf8() {
         let text = "é".repeat(100);
-        let out = truncate(&text, 15);
-        assert!(out.contains("omitted"));
+        let out = truncate(&text, 0, 40);
+        assert!(out.contains("omitted") && out.len() <= 40);
     }
 }
