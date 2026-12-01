@@ -278,6 +278,7 @@ impl Kernel {
                 .collect(),
             denied: config.denied_roots.clone(),
             services: sandbox::Services::None,
+            loopback_ports: Vec::new(),
         };
         let script_arg = script.to_str().ok_or_else(|| {
             KernelError::Sandbox(SandboxError::InvalidPath(script.display().to_string()))

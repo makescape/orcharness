@@ -188,6 +188,11 @@ impl crate::HarnessHost {
         }
         crate::providers::declarative::describe(data, &mut result)?;
         crate::providers::drivers::describe(data, &mut result)?;
+        // Last: no setting above lifts it.
+        crate::engines::mark_loopback_refusal(
+            &mut result,
+            crate::engines::lasting_loopback_refusal(),
+        )?;
         Ok(result)
     }
 }

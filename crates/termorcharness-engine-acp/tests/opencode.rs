@@ -563,15 +563,20 @@ fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
 }
 
 /// Under the engine sandbox: its folder in the data directory writable, the task's
-/// folder readable, the loopback for its own server (and here the fake provider).
+/// folder readable, a loopback for its own server (Seatbelt: the machine's; Linux: its
+/// network namespace's, the fake provider's port forwarded).
 #[test]
 fn opencode_runs_a_turn_under_the_engine_sandbox() {
-    if !termorcharness_sandbox::testing::seatbelt_or_skip() {
-        return;
-    }
     let Some(mut opencode) = OpenCode::new(json!({})) else {
         return;
     };
+    if let Err(reason) = termorcharness_sandbox::loopback_status() {
+        skip(reason);
+        return;
+    }
+    let port = opencode.provider.url.split(':').nth(2).unwrap();
+    let port = port.split('/').next().unwrap().parse().unwrap();
+    opencode.config.loopback_ports = vec![port];
     let repo = repo(opencode.dir.path(), None);
     let (harness, _) = opencode.harness();
     let mut task = harness.create_task(&repo, "oc-3", "HEAD").unwrap();

@@ -15,8 +15,9 @@ pub(crate) const PROC_HELP: &str = "/proc du sandbox refusé : un /proc partiell
     ne se remonte pas (dans Docker, --security-opt systempaths=unconfined)";
 
 /// New user, mount and PID namespaces (the latter for the children), with the
-/// same uid and gid inside. The mount namespace is private.
-pub(crate) fn enter() -> Result<(), String> {
+/// same uid and gid inside, and a network namespace when `network` is asked
+/// (its loopback down until [`loopback_up`]). The mount namespace is private.
+pub(crate) fn enter(network: bool) -> Result<(), String> {
     // Named from the machine's files, read only once a step has failed.
     let refused = |step: Step, e: std::io::Error| {
         let machine = Machine::read();
@@ -24,7 +25,10 @@ pub(crate) fn enter() -> Result<(), String> {
     };
     // SAFETY: plain syscalls.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
+    let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
+    if network {
+        flags |= libc::CLONE_NEWNET;
+    }
     // SAFETY: plain syscall; the launcher has a single thread.
     if unsafe { libc::unshare(flags) } != 0 {
         let error = std::io::Error::last_os_error();
@@ -43,6 +47,36 @@ pub(crate) fn enter() -> Result<(), String> {
         .map_err(|e| refused(Step::GidMap, e))?;
     mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE)
         .map_err(|e| refused(Step::PrivateMounts, e))
+}
+
+/// Brings up the loopback of the network namespace entered by [`enter`]: the
+/// launcher holds `CAP_NET_ADMIN` in its user namespace, which owns it.
+pub(crate) fn loopback_up() -> Result<(), String> {
+    use std::os::fd::FromRawFd;
+    let error = |e: std::io::Error| format!("boucle locale du sandbox : {e}");
+    // SAFETY: plain syscall; the descriptor is owned below.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(error(std::io::Error::last_os_error()));
+    }
+    // SAFETY: a descriptor just opened and owned by nobody else.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: a zeroed ifreq is valid; its name is "lo" and a NUL.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (to, from) in request.ifr_name.iter_mut().zip(b"lo\0") {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: SIOCGIFFLAGS then SIOCSIFFLAGS on a valid ifreq, its flags in the union.
+    unsafe {
+        if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut request) != 0 {
+            return Err(error(std::io::Error::last_os_error()));
+        }
+        request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+        if libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS as _, &request) != 0 {
+            return Err(error(std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
 }
 
 /// Covers each denied root with an empty read-only tmpfs, then binds back the

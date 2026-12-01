@@ -67,29 +67,34 @@ pub struct AcpAgent {
     /// creates: where it keeps its configuration, login and data, and what keeps it on
     /// termorcharness's tools. Set on top of the launch environment.
     pub env: fn(&Path) -> std::io::Result<AgentEnv>,
-    /// It talks to a server of its own on the loopback: under the engine sandbox it may
-    /// listen on a local port and connect to any (`Services::EngineLoopback`).
+    /// It talks to a server of its own on the loopback: under the engine sandbox it gets
+    /// `Services::EngineLoopback` (Seatbelt: the machine's loopback; Linux: a network
+    /// namespace of its own, the machine's ports of [`AcpConfig::loopback_ports`] forwarded).
     pub loopback: bool,
     /// What termorcharness does for it outside its sessions: install it, read its version, and
     /// its providers' connections ([`setup`]); `None`: nothing, its user does it.
     pub setup: Option<&'static setup::AgentSetup>,
 }
 
-/// Whether this machine's backend can give an agent the loopback alone
-/// (`Services::EngineLoopback`): Seatbelt can; Landlock filters TCP by port, never
-/// by host, so it would open those ports to every host. Never unsandboxed instead.
+/// Whether this machine's backend can give an agent a loopback under the engine
+/// sandbox (`Services::EngineLoopback`): Seatbelt can; Linux can when its launcher
+/// gives a network namespace of its own (`loopback_status`); an AppContainer never
+/// can. Never unsandboxed instead.
 pub fn loopback_confinable() -> bool {
-    termorcharness_sandbox::backend() != Some(termorcharness_sandbox::LANDLOCK)
+    termorcharness_sandbox::loopback_status().is_ok()
 }
 
 /// The refusal of an agent with a local server ([`AcpAgent::loopback`]) where
-/// [`loopback_confinable`] is false: what to do about it, in the user's language.
+/// [`loopback_confinable`] is false: the missing prerequisite and what to do, in the
+/// user's language.
 pub fn loopback_unsandboxable(agent: &str) -> String {
+    let missing = termorcharness_sandbox::loopback_status()
+        .err()
+        .unwrap_or("boucle locale du sandbox indisponible");
     format!(
-        "{agent} ne tourne pas sous le sandbox du moteur sous Linux : son serveur local demande la \
-         boucle locale, que Landlock ne sait pas ouvrir sans ouvrir les mêmes ports vers tous les \
-         hôtes. Pour l'utiliser ici, coupe le flag engine.sandbox (Réglages → Sandbox dit comment) : \
-         le kernel reste isolé."
+        "{agent} ne tourne pas sous le sandbox du moteur ici : son serveur local demande une \
+         boucle locale confinée, refusée sur cette machine ({missing}). Pour l'utiliser ici, \
+         coupe le flag engine.sandbox (Réglages → Sandbox dit comment) : le kernel reste isolé."
     )
 }
 
@@ -149,6 +154,9 @@ pub struct AcpConfig {
     pub extra_instructions: Option<String>,
     /// Flag `engine.sandbox`: the agent runs under the engine profile.
     pub sandbox: Option<EngineSandbox>,
+    /// For an agent with a local server under the engine sandbox on Linux: the
+    /// machine's local ports it reaches (a model server of the user's configuration).
+    pub loopback_ports: Vec<u16>,
     /// `initialize`, `session/new` and the other requests outside a turn.
     pub request_timeout: Duration,
     /// Model chosen in the composer; `None` keeps the agent's.
@@ -174,6 +182,7 @@ impl AcpConfig {
             rules: None,
             extra_instructions: None,
             sandbox: None,
+            loopback_ports: Vec::new(),
             request_timeout: Duration::from_secs(30),
             model: None,
             accepted_versions: vec![agent.version.to_owned()],
@@ -224,6 +233,7 @@ impl AcpConfig {
                 let mut profile = sandbox.profile(&binary, std::slice::from_ref(&self.work_dir));
                 if self.agent.loopback {
                     profile.services = termorcharness_sandbox::Services::EngineLoopback;
+                    profile.loopback_ports = self.loopback_ports.clone();
                 }
                 let command = termorcharness_sandbox::command(&binary, leading, &profile)
                     .map_err(std::io::Error::other)?;
@@ -465,13 +475,17 @@ mod tests {
         config.sandbox = Some(EngineSandbox::default());
         assert_eq!(
             loopback_confinable(),
-            termorcharness_sandbox::backend() != Some(termorcharness_sandbox::LANDLOCK)
+            termorcharness_sandbox::loopback_status().is_ok()
         );
         let refusal = loopback_unsandboxable("Essai");
         assert!(refusal.contains("engine.sandbox"), "{refusal}");
+        if let Err(missing) = termorcharness_sandbox::loopback_status() {
+            assert!(refusal.contains(missing), "{refusal}");
+        }
         let result = config.command().map(drop).map_err(|e| e.to_string());
         if loopback_confinable() {
-            // Seatbelt holds the loopback alone: not refused for it (the program is missing here).
+            // Seatbelt or a network namespace holds it: not refused for it (the program is
+            // missing here).
             assert_ne!(result, Err(refusal));
         } else {
             // Said before anything starts, with what to do; never started unsandboxed instead.

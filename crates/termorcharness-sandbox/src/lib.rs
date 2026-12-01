@@ -97,6 +97,10 @@ pub struct SandboxProfile {
     /// Never readable (the user's home: keys, tokens, shell history).
     pub denied: Vec<PathBuf>,
     pub services: Services,
+    /// Under [`Services::EngineLoopback`] on Linux: the machine's local TCP ports the
+    /// child reaches at the same port of its own 127.0.0.1 (a model server of the
+    /// user). Empty anywhere else; Seatbelt opens every local port anyway.
+    pub loopback_ports: Vec<u16>,
 }
 
 /// System services the child may reach besides files.
@@ -108,11 +112,17 @@ pub enum Services {
     /// outbound HTTPS to any host, DNS, network configuration, the keychain
     /// and preferences. No other port, no listening socket, no other daemon.
     Engine,
-    /// `Engine`, and the loopback: listening on a local port and connecting to any.
-    /// For an engine that talks to a server of its own on 127.0.0.1 (OpenCode's
-    /// `acp` starts `serve --port 0`). It also reaches every local service (a model
-    /// server such as Ollama, but any other too). Seatbelt only: an AppContainer
-    /// gives it the network of `Engine` (ACP agents are refused on Windows).
+    /// `Engine`, and a loopback: listening on a local port and connecting to it. For
+    /// an engine that talks to a server of its own on 127.0.0.1 (OpenCode's `acp`
+    /// starts `serve --port 0`). Seatbelt opens the machine's loopback: every local
+    /// service is reached too (a model server such as Ollama, but any other).
+    /// Linux gives the child a private network namespace with a loopback of its own:
+    /// it binds only ephemeral ports there, reaches HTTPS through a proxy of the
+    /// launcher (`HTTPS_PROXY`, port 443 only, never a local address) and, of the
+    /// machine's local services, only [`SandboxProfile::loopback_ports`]. Refused on
+    /// Windows: an AppContainer reaches the loopback only through an exemption that
+    /// needs an administrator and opens every local service. [`loopback_status`]
+    /// says which.
     EngineLoopback,
     /// Outbound network for a program the user named and gave the network to (a
     /// stdio MCP server declared `stdio+net:`): TCP to any host and port, DNS,
@@ -156,6 +166,7 @@ impl EngineSandbox {
             readable,
             denied: default_denied_roots(),
             services: Services::Engine,
+            loopback_ports: Vec::new(),
         }
     }
 }
@@ -403,6 +414,26 @@ fn interpreter(program: &Path) -> Option<PathBuf> {
         .ok()
         .filter(|p| p.is_file())
 }
+
+/// Whether this machine confines [`Services::EngineLoopback`], probed once per
+/// process; otherwise why not, in the user's language. Seatbelt does; the Linux
+/// backend does when the launcher can give a child a network namespace of its own
+/// with its loopback up and an ephemeral port to bind (`--probe-loopback`); an
+/// AppContainer never does. Without a wrapper (the bench's container, the SSH host
+/// fallback) the child runs unconfined anyway.
+pub fn loopback_status() -> Result<(), &'static str> {
+    match backend() {
+        Some("seatbelt" | CONTAINER | HOST) => Ok(()),
+        #[cfg(target_os = "linux")]
+        Some(LANDLOCK) => linux::loopback_status(),
+        Some(APPCONTAINER) => Err(WINDOWS_LOOPBACK),
+        _ => Err(unsupported_reason()),
+    }
+}
+
+/// Why an AppContainer refuses [`Services::EngineLoopback`].
+const WINDOWS_LOOPBACK: &str = "Windows : boucle locale d'un moteur refusée, l'exemption de \
+    l'AppContainer exige un administrateur et ouvre tous les services locaux";
 
 /// Runs the launcher and exits when this process was started as one; otherwise
 /// makes it the launcher of its own children. First line of `main` of every

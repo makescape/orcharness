@@ -142,6 +142,7 @@ pub(crate) fn probe() -> Result<(), String> {
         record: None,
         denied: Vec::new(),
         services: Services::None,
+        loopback_ports: Vec::new(),
         program: PathBuf::new(),
         args: Vec::new(),
         landlock_only: true,
@@ -314,6 +315,7 @@ mod tests {
             readable: Vec::new(),
             denied: Vec::new(),
             services: Services::Engine,
+            loopback_ports: Vec::new(),
         };
         let refused = command(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap_err();
         assert!(refused.to_string().contains("sans réseau"), "{refused}");
@@ -322,6 +324,7 @@ mod tests {
         std::fs::write(&protected, "").unwrap();
         let profile = SandboxProfile {
             services: Services::None,
+            loopback_ports: Vec::new(),
             write_denied: vec![protected],
             git_protected: Vec::new(),
             windows_guard: false,

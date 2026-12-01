@@ -521,6 +521,48 @@ pub fn descriptors() -> &'static [Entry] {
     &ENGINES
 }
 
+/// The refusal of a confined loopback that no setting lifts on this machine: an
+/// AppContainer's (Windows), whose loopback exemption needs an administrator and opens
+/// every local service. Elsewhere a failed probe refuses an agent with a local server
+/// only under `engine.sandbox`, when it starts (`loopback_unsandboxable`).
+pub(crate) fn lasting_loopback_refusal() -> Result<(), &'static str> {
+    if cfg!(windows) {
+        termorcharness_sandbox::loopback_status()
+    } else {
+        Ok(())
+    }
+}
+
+/// Marks, in the registry the window reads (`harness_engines`), each engine whose agent
+/// talks to a server of its own on the loopback (`AcpAgent::loopback`, OpenCode's ACP
+/// or native entry alike, found by id) `enabled: false` with its `unavailable` reason
+/// when `loopback` is refused, whatever its own settings said before.
+pub(crate) fn mark_loopback_refusal(
+    engines: &mut serde_json::Value,
+    loopback: Result<(), &str>,
+) -> Result<(), String> {
+    let Err(missing) = loopback else {
+        return Ok(());
+    };
+    for entry in engines
+        .as_array_mut()
+        .ok_or("registre des moteurs illisible")?
+    {
+        let needs_loopback = termorcharness_engine_acp::AGENTS
+            .iter()
+            .any(|agent| agent.loopback && entry["id"] == agent.id);
+        if needs_loopback {
+            let name = entry["name"].as_str().unwrap_or("cet agent").to_owned();
+            entry["enabled"] = serde_json::Value::Bool(false);
+            entry["unavailable"] = serde_json::Value::String(format!(
+                "{name} indisponible sur cette machine : son serveur local demande une boucle \
+                 locale confinée, refusée ici ({missing})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// An engine of the registry.
 #[derive(Clone, Copy)]
 pub struct EngineChoice(&'static Entry);
@@ -1232,6 +1274,32 @@ pub(crate) fn reset_installer(install: Installer) -> EngineChoice {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Where the sandbox cannot confine a loopback for good (an AppContainer), OpenCode,
+    /// native or ACP, is listed off with its reason whatever its settings say; the
+    /// other engines are left as they are, and nothing changes where it can.
+    #[test]
+    fn an_agent_with_a_local_server_is_unavailable_where_its_loopback_is_refused() {
+        let listed = || {
+            json!([
+                { "id": "opencode", "name": "OpenCode", "native": true, "enabled": true },
+                { "id": "codex", "name": "Codex", "enabled": true },
+            ])
+        };
+        let mut refused = listed();
+        mark_loopback_refusal(&mut refused, Err("Windows : boucle locale refusée")).unwrap();
+        assert_eq!(refused[0]["enabled"], false);
+        let reason = refused[0]["unavailable"].as_str().unwrap();
+        assert!(
+            reason.starts_with("OpenCode indisponible") && reason.contains("Windows"),
+            "{reason}"
+        );
+        assert_eq!(refused[1], listed()[1]);
+        let mut confined = listed();
+        mark_loopback_refusal(&mut confined, Ok(())).unwrap();
+        assert_eq!(confined, listed());
+        assert_eq!(lasting_loopback_refusal().is_ok(), !cfg!(windows));
+    }
 
     #[test]
     fn only_the_engines_of_the_registry_are_accepted() {

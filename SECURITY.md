@@ -47,8 +47,9 @@ Per platform, for the kernel:
   not reproduced ([kernel Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files)).
 - **Linux** (Landlock and seccomp, in user, mount and PID namespaces): denied roots (`/home`, `/root`, `/tmp`,
   `/dev/shm`, `/run/user`, `/media`, `/mnt`, `$HOME`…) appear absent, and the rest of the file system the user can
-  read stays readable; no `socket(2)` (no TCP, UDP, Unix or netlink; `socketpair` stays allowed); no kernel keyring,
-  io_uring or terminal injection; nothing outside the namespace can be signalled or traced. Without Landlock ABI 4 and
+  read stays readable; no `socket(2)` (no TCP, UDP, Unix or netlink); `socketpair` allows only connected Unix pairs
+  (`SOCK_STREAM`, `SOCK_SEQPACKET`), a datagram or raw pair (`SOCK_DGRAM`, `SOCK_RAW`) is refused under every profile;
+  no kernel keyring, io_uring or terminal injection; nothing outside the namespace can be signalled or traced. Without Landlock ABI 4 and
   unprivileged user namespaces there is no backend and nothing starts ([Linux](docs/agents/linux.md)).
 - **Windows** (AppContainer, no administrator rights): reads what ACLs grant to the container (system locations open
   to every AppContainer included), not the user's profile under `C:\Users`; no network capability; protected paths are
