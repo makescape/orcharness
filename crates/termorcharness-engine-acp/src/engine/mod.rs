@@ -67,6 +67,9 @@ pub struct AcpEngine {
     opened: Vec<EngineStep>,
     /// A session was loaded: its first prompt says the kernel may be new.
     resumed: bool,
+    /// `session/load` was already sent, answered or not: one load per process, whoever
+    /// asks (the host reopening the task, the runtime loop), never a second.
+    load_tried: bool,
     turn_timeout: Duration,
     /// The turn timeout, counted from the prompt or the last tool result sent back.
     deadline: Option<Instant>,
@@ -143,6 +146,7 @@ impl AcpEngine {
             session: None,
             opened: Vec::new(),
             resumed: false,
+            load_tried: false,
             turn_timeout,
             deadline: None,
             activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
@@ -496,6 +500,12 @@ impl Engine for AcpEngine {
         if self.session.is_some() {
             return Err(EngineError(format!(
                 "{} a déjà une session ouverte",
+                self.config.agent.name
+            )));
+        }
+        if std::mem::replace(&mut self.load_tried, true) {
+            return Err(EngineError(format!(
+                "{} : chargement de session déjà tenté pour cette tâche",
                 self.config.agent.name
             )));
         }

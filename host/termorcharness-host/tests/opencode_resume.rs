@@ -404,6 +404,36 @@ fn a_prepared_session_whose_first_turn_fails_is_loaded_back() {
     assert_eq!(received(&log, "session/new").len(), 1);
 }
 
+/// One load per process: the host's `session/load` fails (the agent lost the session for
+/// a moment), and the runtime loop does not try it again, which would count the loaded
+/// session's whole cost as this turn's. It rebuilds the context in a new session.
+#[test]
+fn a_failed_host_load_is_not_tried_again_by_the_runtime_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "FAKE_LOAD_FAIL_ONCE=1") else {
+        return;
+    };
+    write_file(&data, Flag::RuntimeContext, Some(true)).unwrap();
+    let flow = Flow {
+        prepared: false,
+        restored: false,
+    };
+    let daemon = start_close_and_resume(&data, &repository(dir.path()), &program, flow);
+    assert_eq!(received(&log, "session/load").len(), 1);
+    assert_eq!(received(&log, "session/new").len(), 2);
+    assert_eq!(daemon.kinds("runtime.resume_refused").len(), 1);
+    assert_eq!(daemon.kinds("runtime.reconstructed").len(), 1);
+    // The new session's own cost, 0.50, never the loaded one's 1.00.
+    let added: Vec<Value> = daemon
+        .kinds("budget.usage")
+        .iter()
+        .map(|u| u["added"]["usd"].clone())
+        .collect();
+    assert_eq!(added, [json!(0.5), json!(0.5)]);
+    let second = received(&log, "session/prompt")[1]["prompt"].to_string();
+    assert!(second.contains("Conversation checkpoint"), "{second}");
+}
+
 /// A fake provider of the OpenAI chat API on 127.0.0.1: with `kernel_run_code` offered, the
 /// model calls it once, then repeats its result; it keeps every request.
 fn provider() -> (u16, Arc<Mutex<Vec<Value>>>) {

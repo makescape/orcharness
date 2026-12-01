@@ -41,6 +41,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
         session: None,
         opened: Vec::new(),
         resumed: false,
+        load_tried: false,
         turn_timeout,
         deadline: None,
         activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
