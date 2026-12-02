@@ -57,11 +57,12 @@ pub fn program(data: &Path) -> std::io::Result<PathBuf> {
 /// The first bridge found whose metadata ([`METADATA`] beside it) names it and says it
 /// speaks [`PROTOCOL_VERSION`]: one left by an older version in the data folder, which has
 /// none or another protocol, is passed over for the one shipped with the application.
-/// Nothing is run to find out.
+/// Nothing is run to find out. On Unix a file without an execute bit is no bridge: a copy
+/// left in `0644` would otherwise mask the shipped one and fail at launch.
 fn choose(candidates: &[PathBuf]) -> std::io::Result<PathBuf> {
     let found: Vec<&PathBuf> = candidates
         .iter()
-        .filter(|p| p.is_absolute() && p.is_file())
+        .filter(|p| p.is_absolute() && runnable(p))
         .collect();
     if found.is_empty() {
         return Err(std::io::Error::other(missing(candidates)));
@@ -79,6 +80,17 @@ fn choose(candidates: &[PathBuf]) -> std::io::Result<PathBuf> {
                 found.join(", ")
             ))
         })
+}
+
+fn runnable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
 }
 
 /// The protocol the metadata beside `bridge` gives it, when it names that very file.
@@ -165,7 +177,7 @@ mod tests {
 
     /// A bridge left by an older version first in line (the data folder's) is passed over
     /// for the one whose metadata says this protocol; none that does is refused, saying so.
-    /// Nothing runs: the bridges here are not even executable.
+    /// Nothing runs: the bridges here are plain text that would fail if run.
     #[test]
     fn an_older_bridge_is_passed_over_for_the_one_shipped() {
         let dir = tempfile::tempdir().unwrap();
@@ -174,6 +186,11 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             let path = folder.join("termorcharness-claude-sdk");
             std::fs::write(&path, "not run").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             if let Some(metadata) = metadata {
                 std::fs::write(folder.join(METADATA), metadata.to_string()).unwrap();
             }
@@ -191,5 +208,28 @@ mod tests {
         assert_eq!(choose(&all).unwrap(), shipped);
         let refused = choose(&[none, older, other]).unwrap_err().to_string();
         assert!(refused.contains("protocole"), "{refused}");
+    }
+
+    /// A copy left without its execute bit, valid metadata and all, would fail at launch
+    /// with `Permission denied`: it is passed over for the shipped bridge.
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_without_execute_permission_does_not_mask_the_shipped_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = serde_json::json!({ "executable": "termorcharness-claude-sdk", "protocolVersion": PROTOCOL_VERSION });
+        let bridge = |folder: &str, mode: u32| {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("termorcharness-claude-sdk");
+            std::fs::write(&path, "not run").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::write(folder.join(METADATA), metadata.to_string()).unwrap();
+            path
+        };
+        let copied = bridge("data", 0o644);
+        let shipped = bridge("shipped", 0o755);
+        assert_eq!(choose(&[copied.clone(), shipped.clone()]).unwrap(), shipped);
+        assert!(choose(&[copied]).is_err());
     }
 }
