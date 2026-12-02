@@ -580,6 +580,32 @@ except OSError:
 else:
     raise AssertionError('a snapshot wrote into a missing folder')
 assert 'failed' not in _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns)
+# The disk refuses a value's bytes (ENOSPC): the snapshot fails, the value is not called
+# unpicklable in a snapshot that would replace the previous one.
+import errno, termorcharness_kernel
+real_fdopen = termorcharness_kernel.os.fdopen
+class FullDisk:
+    def __init__(self, file):
+        self.file = file
+    def __getattr__(self, name):
+        return getattr(self.file, name)
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return self.file.__exit__(*exc)
+    def write(self, chunk):
+        if b'F' * 100 in bytes(memoryview(chunk)):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        return self.file.write(chunk)
+termorcharness_kernel.os.fdopen = lambda *args: FullDisk(real_fdopen(*args))
+try:
+    _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, {'x': 1, 'full': b'F' * 5000})
+except OSError as error:
+    assert error.errno == errno.ENOSPC, error
+else:
+    raise AssertionError('a snapshot that lost a value to a full disk succeeded')
+finally:
+    termorcharness_kernel.os.fdopen = real_fdopen
 
 try:
     import numpy, pandas

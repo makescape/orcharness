@@ -1537,13 +1537,19 @@ class _CappedFile:
         self.file = file
         self.limit = limit
         self.used = 0
+        # The disk refused a write (a full disk): the snapshot fails, not the value.
+        self.failed = False
 
     def write(self, chunk):
         # Protocol 5 hands an array's buffer over as a `PickleBuffer`, which has no len().
         size = memoryview(chunk).nbytes
         if self.used + size > self.limit:
             raise _TooLarge
-        self.file.write(chunk)
+        try:
+            self.file.write(chunk)
+        except OSError:
+            self.failed = True
+            raise
         self.used += size
         return size
 
@@ -1661,6 +1667,10 @@ def _snapshot(message, namespace):
                     else:
                         pickle.dump(value, out, protocol=pickle.HIGHEST_PROTOCOL)
                 except Exception as error:
+                    # A full disk fails the whole snapshot: the harness keeps the previous
+                    # one rather than a file that lost this value under a false reason.
+                    if out.failed:
+                        raise
                     # Back to where the record began: the file holds whole records only.
                     file.seek(start)
                     file.truncate()

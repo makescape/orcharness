@@ -336,7 +336,8 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   interrupt then its kill end the kernel as for any cell. The kernel remembers the names and objects of a snapshot
   that went past its time and does not try that same namespace again (`timed_out` at once) until a name is bound to
   another object; changing an object in place does not count. A snapshot that fails for another reason (its file
-  cannot be created, a full disk) is tried again at the next. A kernel that dies during a snapshot takes its
+  cannot be created, a full disk, even while writing one value) fails whole, keeps the old snapshot, and is tried
+  again at the next. A kernel that dies during a snapshot takes its
   snapshot with it (`lost`).
 - **Load**: only the first kernel of a task's supervisor, so at a reopening, and never a background command's or a
   sub-agent's kernel. The harness never unpickles. A header that does not match is refused (`other_task`,
