@@ -294,6 +294,37 @@ fn a_named_default_account_signs_chatgpt_in_beside_the_codex_cli_login() {
     assert!(!log.contains("fake-access"), "{log}");
 }
 
+/// The managed account named with another home is refused: that home may be the CLI's,
+/// signed in as someone else, and would be reported instead of the managed account.
+#[test]
+fn a_named_account_never_goes_with_another_codex_home() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+        .arg("--data")
+        .arg(machine.dir.path().join("data"))
+        .args(["login", "--account", "default", "--codex-home"])
+        .arg(machine.home().join(".codex"))
+        .env("HOME", machine.home())
+        .env("CODEX_HOME", machine.home().join(".codex"))
+        // Never the machine's Codex, whatever happens.
+        .env(
+            "TERMORCHARNESS_CODEX",
+            machine.dir.path().join("absent-codex"),
+        )
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("--codex-home et --account s’excluent"),
+        "{error}"
+    );
+}
+
 /// A `codex-home` with an API key runs on it, as a start decides: the CLI's ChatGPT
 /// login is never announced nor borrowed, and ChatGPT's own sign-in is offered.
 #[test]

@@ -97,6 +97,10 @@ pub fn login(options: &Options) -> Result<(), String> {
     // never the CLI's reported instead (its own login may be another identity).
     let named = match options.account.as_deref() {
         None => false,
+        // Another home there could be the CLI's, signed in as someone else: never both.
+        Some(_) if options.codex_home.is_some() => {
+            return Err("--codex-home et --account s’excluent".into())
+        }
         Some(termorcharness::codex::accounts::DEFAULT_ACCOUNT) => true,
         Some(other) => {
             return Err(format!(
