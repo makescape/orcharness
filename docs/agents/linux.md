@@ -2,7 +2,7 @@
 
 ## Harness on Linux
 
-On Linux, the `landlock` backend (DEV-ESC-27, `termorcharness-sandbox/src/linux/`) is selected without an environment variable as soon as the kernel has Landlock ABI 4 (Linux 6.7: files and TCP ports) and unprivileged user namespaces work, including `/proc` in the PID namespace; otherwise there is no backend, and the refusal names the situation and what to do (table under "When the sandbox cannot start"). A probe (`--probe` of the launcher) checks this once per process. `TERMORCHARNESS_SANDBOX=none` always refuses; `host` (`termorcharness-server`) and `container` (bench), when explicitly selected, take precedence over Landlock. `termorcharness-server` (SSH machine) also uses Landlock when available on the machine, and sets `TERMORCHARNESS_SANDBOX=host` only as a fallback, with the reason for that refusal (DEV-ESC-86, 08/11/2026, `remote-hosts.md`); the static musl binary compiles and applies Landlock and seccomp as they are (measured on 08/11/2026 in Docker, aarch64).
+On Linux, the `landlock` backend (DEV-ESC-27, `termorcharness-sandbox/src/linux/`) is selected without an environment variable as soon as the kernel has Landlock ABI 4 (Linux 6.7: files and TCP ports). With unprivileged user namespaces (including `/proc` in the PID namespace), it confines fully, as described below. Where they are refused (Ubuntu 23.10 and later with `kernel.apparmor_restrict_unprivileged_userns=1`, a container's seccomp profile), it falls back to Landlock and seccomp alone, a partial confinement that needs Landlock ABI 6 (Linux 6.12) and says what it loses (section "Without user namespaces: partial confinement"). Without Landlock ABI 4, or without namespaces nor ABI 6, there is no backend, and the refusal names the situation and what to do (table under "When the sandbox cannot start"). A probe (`--probe` of the launcher) checks this once per process. `TERMORCHARNESS_SANDBOX=none` always refuses; `host` (`termorcharness-server`) and `container` (bench), when explicitly selected, take precedence over Landlock. `termorcharness-server` (SSH machine) also uses Landlock when available on the machine, and sets `TERMORCHARNESS_SANDBOX=host` only as a fallback, with the reason for that refusal (DEV-ESC-86, 08/11/2026, `remote-hosts.md`); the static musl binary compiles and applies Landlock and seccomp as they are (measured on 08/11/2026 in Docker, aarch64).
 Measured on Linux 7.2 (OrbStack, aarch64), ABI 10, in a `rust:1` container launched with `--security-opt seccomp=unconfined` (Docker's seccomp profile refuses `unshare`) and `--security-opt systempaths=unconfined` (a masked `/proc` cannot be remounted), never `--privileged`.
 
 Every child goes through a launcher, as on Windows: the executable itself (`--termorcharness-sandbox-launch`, `run_launcher_if_asked` at the start of `main`), or the `termorcharness-sandbox-launch` binary next to a test binary. No `pre_exec`: the harness has threads, and after a `fork` it could neither allocate nor enter a user namespace (`unshare(CLONE_NEWUSER)` is refused for a process with multiple threads). Three processes: the launcher, held by the caller, enters new user (same uid), mount and PID namespaces, prepares mounts and relays its signals; init, PID 1 in the namespace, mounts its `/proc`, reaps orphans and dies with the launcher (`PDEATHSIG`); the program is confined by Landlock then seccomp just before its `exec`. When init dies, the kernel kills the whole PID namespace: a `setsid` or double `fork` from a cell survives neither its kernel nor the harness. The launcher exits like the program (code or same signal). A cell sees the pids in its namespace, not those of the host.
@@ -40,13 +40,75 @@ things, in this order:
 The readings never hold the refusal: each file is opened without blocking, read only if it is a regular file and for
 at most 16 KiB (a FIFO or a device bound over a path is `illisible`), and the whole reading runs on a thread of its own
 with 2 s to answer (a file on a stalled FUSE or network mount, `/proc/self/exe` included); past that the refusal says
-what failed and that nothing could be read. Not covered: the thread left behind stays until its read returns (one at
+what failed and that nothing could be read. Where no thread can be started, the launcher once in its PID namespace
+(every namespace refusal), it reads in place: before 02/12/2026 it reported "nothing read" there, which hid
+`kernel.apparmor_restrict_unprivileged_userns = 1` from the very refusal it explains
+(`a_launcher_that_cannot_start_a_thread_still_reads_the_machine`). Not covered: the thread left behind stays until its read returns (one at
 most in the host, whose status is cached), and a thread held in I/O the kernel cannot interrupt delays the launcher's
 exit; the launcher's normal path reads and writes `/proc/self` without a bound anyway (`ns::enter`), so a machine
 whose `/proc` stalls could not start a sandbox before this change either.
 
-In every case the whole Linux backend is refused: no kernel, engine or MCP server starts (fail closed;
-`termorcharness-server` falls back to `host` with this reason).
+A Landlock refusal, or a namespace refusal where the mode without namespaces fails too, refuses the whole Linux
+backend: no kernel, engine or MCP server starts (fail closed; `termorcharness-server` falls back to `host` with this
+reason). A namespace refusal alone no longer refuses anything: it becomes the cause of the partial confinement below,
+and its remedies are what restores the full one.
+
+### Without user namespaces: partial confinement
+
+Since 02/12/2026, when the namespace probe (`--probe`) fails, the parent probes the mode without namespaces
+(`--probe-landlock-only`: Landlock ABI 6 and the whole confinement applied to the launcher, then a signal to its parent
+refused) and, when it passes, runs every child through it (`linux/landlock_only.rs`, `--landlock-only`): kernels,
+engines and MCP servers start, with no root step. `termorcharness_sandbox::partial_reason()` then gives
+`Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). Cause : <the namespace refusal, as above,
+with its readings and remedies>. Perdu par rapport au confinement complet : <the list below>`. The backend stays
+`landlock`; that text is `sandboxReason` of `harness_status` (`api.rs`), and the daemon's log line
+(`(sandbox : landlock, <reason>)`). Measured on Linux 7.0 (Ubuntu, sysctl at 1, 02/12/2026), the cause reads
+`/proc/self/setgroups : Permission denied` with `kernel.apparmor_restrict_unprivileged_userns = 1` among the readings.
+
+What still holds, as with namespaces: the Landlock file rules around the denied roots and the task's paths; Landlock
+TCP (no port for the kernel, 443 and 53 for an engine, any port out for `stdio+net:`, never a listening port); the
+seccomp socket families (no socket at all for the kernel, never a Unix socket); the keyring, io_uring and `TIOCSTI`
+refusals; signals and abstract Unix sockets kept inside by the Landlock scopes of ABI 6 (required, not best effort).
+Added because nothing else holds it: every capability dropped (bounding set when it can be), `no_new_privs`,
+descriptors above 4 closed before the program, and seccomp's `filter::program_without_namespaces` (`chmod`, `chown`,
+`utime`, extended attributes, `ptrace`, `process_vm_*`, `pidfd_getfd`, `unshare`, `setns`, and the limits or
+scheduling of another process; `setsid` and `setpgid` for the kernel only).
+
+What is lost, each item in the status text:
+
+1. The denied roots are unreadable (`PermissionError`), not hidden: their names and sizes stay visible to `stat`.
+2. The machine's other processes stay visible (`ps`, `/proc/<pid>/cmdline`); their environment, memory and file
+   descriptors do not (Landlock's ptrace rule).
+3. Protected paths beneath a writable root (`write_denied`, the worktree's `.git`): no mount can bind them read-only
+   and Landlock cannot take a right back. The rule (`rules::writable_around`): a writable root that holds a protected
+   path, and each folder on the way to one, is granted read only, and every other entry of such a folder, as listed
+   at launch, is granted whole (a link is never followed to be granted). So a protected path that exists cannot be
+   written, removed, renamed or replaced, and one absent cannot be created where its folder is one of those. The price:
+   nothing is created, removed or renamed directly at the worktree's root (a new top-level file fails, an atomic save
+   by rename of a top-level file fails, writing one in place passes), and the whole `.git` is read-only, so `git add`,
+   `git commit` and `git checkout` fail in the kernel (`index.lock` is created in `.git` itself, beside `config`). An
+   entry the host creates at the root during the launch is readable, not writable, until the next launch. Under
+   `sandbox.linux_absent_guard`, the absent protected paths join the rule instead of getting placeholders.
+4. `chmod`, `chown`, `utime` and extended attributes are refused everywhere, the worktree included: without a mount
+   namespace a cell could otherwise change the mode of a key in the home (Landlock does not check it). `chmod +x`,
+   `touch` of an existing file and installers that set modes fail.
+5. An engine with a server of its own (`EngineLoopback`, OpenCode) is refused under `engine.sandbox`
+   (`LOOPBACK_REFUSED`, `loopback_status`): Landlock filters TCP by port, never by address, and the server's port is
+   ephemeral, so the only rule that lets the engine reach it opens every local service and every remote port. Turning
+   `engine.sandbox` off runs it, as on any machine whose loopback probe fails.
+6. No PID namespace. The launcher stays the program's parent, unconfined, as a child subreaper: it passes its signals
+   on and, once the program ends, kills every descendant left (orphans come back to it, `setsid` or not). The program
+   stays in the launcher's process group, which the kernel's caller kills with `killpg` and, where delegated, its
+   cgroup. A launcher killed by `SIGKILL` (the kernel's interrupt) leaves the rest to that `killpg`: the kernel cannot
+   leave the group (`setsid`, `setpgid` refused), but a descendant of an engine that called `setsid` (Node's
+   `detached`) survives it.
+
+Tests: `crates/termorcharness-sandbox/tests/linux_fallback.rs` (a kernel cell reads, writes and reaches only what it
+may; an engine connects to 443 and 53 only; the rule of item 3; what a program leaves ends with it; the status). They
+run only where namespaces are refused and are skipped (`SAUTÉ`) elsewhere; on a machine whose AppArmor profile grants
+namespaces to the binaries under `target/`, run a copy of the test binary and of `termorcharness-sandbox-launch`
+outside `target/` (commands in the file's header). `tests/linux.rs` tests the mode with namespaces and is skipped under
+the fallback.
 
 | Reading (and the failed step it must match) | Remedy it makes relevant | Breadth |
 |---|---|---|
@@ -198,11 +260,9 @@ of the worktree), no deletion of a replaced or reused file, and one registry per
 
 In `container` mode (`tbench` build, feature `container` of `termorcharness-sandbox`) no child is wrapped, except the
 read-only kernel of an auxiliary session (reviewer, compaction summary: `KernelConfig::confined_in_container`, set
-by `runtime/auxiliary.rs`). It goes through the same launcher in a mode without namespaces (`--landlock-only`,
-`linux/landlock_only.rs`, unknown to the default build): descriptors above 4 closed, every capability dropped,
-`no_new_privs`, the rules of `rules.rs` with every right of ABI 6 required (signal and abstract-socket scopes
-included), then `filter::program_without_namespaces` (the kernel's filter plus `chmod`/`chown`/xattr/`utime`,
-`ptrace`, `process_vm_*`, `pidfd_getfd`, `setsid`, `setpgid`, `unshare`, `setns`, and limits or scheduling of
-another process), and `exec` in place. A probe (`--probe-landlock-only`) runs the whole confinement once per
-process; when it fails, the auxiliary session is refused. Works under Docker's default seccomp profile (measured
+by `runtime/auxiliary.rs`). It goes through the product's mode without namespaces above (`--landlock-only`,
+`linux/landlock_only.rs`): descriptors above 4 closed, every capability dropped, `no_new_privs`, the rules of
+`rules.rs` with every right of ABI 6 required (signal and abstract-socket scopes included), then
+`filter::program_without_namespaces`, the program forked from the launcher, which kills what it leaves. A probe
+(`--probe-landlock-only`) runs the whole confinement once per process; when it fails, the auxiliary session is refused. Works under Docker's default seccomp profile (measured
 on Linux 7.2, ABI 10, as root and as uid 1000); limits and tests: `tools/bench/decisive/README.md`, G2.

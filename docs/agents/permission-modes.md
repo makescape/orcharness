@@ -44,7 +44,9 @@ never written, and the worktree root and its writable parents are pinned in plac
 therefore refused in a confined cell (a sub-folder works). Linux holds what exists at launch, while it stays in place:
 the launcher binds a `.git` file read-only, or the existing settings of a `.git` directory read-only and the directory
 over itself so it cannot move; an entry absent at launch, or replaced by the host while the kernel runs, is writable
-until the next launch. Windows applies none of it (`windows.md`). Not covered on any platform, and the details: see
+until the next launch. Linux without user namespaces (partial confinement, `linux.md`) holds the whole `.git` and
+the worktree root read-only instead, every other entry of the root writable: no commit from the kernel, and no new
+top-level file. Windows applies none of it (`windows.md`). Not covered on any platform, and the details: see
 `SECURITY.md`. Tests: `a_cell_cannot_plant_code_for_git_in_the_worktree` (`tests/seatbelt.rs`, real Seatbelt), and in
 `tests/linux.rs` (container, Linux 7.2) `the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work`,
 `a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch` and
@@ -107,7 +109,10 @@ kernel, which keeps its own profile, or the modes: Full access takes the kernel 
   that confines. `termorcharness-server` under Landlock is included (DEV-ESC-86, 08/11/2026: active by default, same refusals as
 the Linux app, `remote-hosts.md`). Under `host` (`termorcharness-server` without Landlock) and `container` (Terminal-Bench
 bench), children run without a wrapper: no profile is applied, `engine_sandbox` returns `None`, and `harness_status`
-says `engineSandbox: false`. Without a backend (Linux without Landlock), nothing starts, including the engine. Bench
+says `engineSandbox: false`. Without a backend (Linux without Landlock), nothing starts, including the engine. Linux
+without user namespaces confines with Landlock and seccomp alone (partial confinement, `sandboxReason` of
+`harness_status`, `linux.md`): the engine sandbox stays on, with the same file and TCP rules, minus what that section
+lists. Bench
 native modes (`codex@natif`, `claude@natif`, `claude@bypass`) launch their own sandbox, which macOS does not allow to be
 nested: the flag still applies only to termorcharness mode.
 - **Turning it off**: `"engine.sandbox": false` in the data folder's `flags.json` (`termorcharness flags set
@@ -196,7 +201,9 @@ nested: the flag still applies only to termorcharness mode.
     by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
   - OpenCode (a kernel engine over ACP) where `loopback_status` fails: Windows (an AppContainer reaches the
     loopback only through an exemption that needs an administrator and opens every local service), or a Linux kernel
-    whose launcher cannot give a network namespace with an ephemeral port (`--probe-loopback`). Its local server requires
+    whose launcher cannot give a network namespace with an ephemeral port (`--probe-loopback`), which includes every
+    machine under the partial confinement without user namespaces (`landlock_only::LOOPBACK_REFUSED`: Landlock alone
+    cannot keep an ephemeral port to the engine). Its local server requires
     `Services::EngineLoopback`. Decision: refuse at startup through `loopback_unsandboxable` in
     `termorcharness-engine-acp` (before the launcher), which names the missing prerequisite and says to turn off the flag
     to use it, with the kernel remaining isolated; never silently launch outside the sandbox. On Linux it runs in its own
