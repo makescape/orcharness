@@ -85,6 +85,10 @@ pub struct EngineIdentity {
     /// Where an instance billed to the API sends its requests; `None`: its account's
     /// provider, or the engine's direct API.
     pub endpoint: Option<crate::providers::Endpoint>,
+    /// The default account may run on the CLI's login while it has none of its own:
+    /// only when nobody named it (a sub-agent on another engine), never for an instance
+    /// or an account the window or a client chose.
+    pub cli_fallback: bool,
 }
 
 impl EngineIdentity {
@@ -935,7 +939,11 @@ fn claude_identity_config(
         },
         None => {
             claude_accounts::require(data_dir, &identity.account).map_err(|e| e.to_string())?;
-            ClaudeConfig::for_account(data_dir, &identity.account)
+            let mut config = ClaudeConfig::for_account(data_dir, &identity.account);
+            if !identity.cli_fallback {
+                config.cli_fallback = None;
+            }
+            config
         }
     };
     config.secret_env = identity.secret_env.clone();
@@ -1503,6 +1511,7 @@ mod tests {
             home: Some(home.clone()),
             secret_env: key(name),
             endpoint: Some(crate::providers::Endpoint::Openrouter),
+            cli_fallback: false,
         };
         let claude = claude_identity_config(dir.path(), &identity("ANTHROPIC_AUTH_TOKEN")).unwrap();
         assert_eq!(

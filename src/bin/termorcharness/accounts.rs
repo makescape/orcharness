@@ -7,13 +7,17 @@ use termorcharness::claude;
 use termorcharness::codex::auth::{self, LoginPrompt};
 
 /// The browser hands the login back on localhost, and an AppContainer receives
-/// nothing from the host, loopback included. On Linux the engine profile listens on
-/// no port and opens no Unix socket (no browser through D-Bus), and the launcher runs
-/// the program in a process group of its own, never the terminal's foreground one:
-/// `claude auth login` was stopped (SIGTTOU) at its first change of the terminal's
-/// modes, silently (measured with 2.1.334, 02/12/2026). The official CLI then signs in
+/// nothing from the host, loopback included. The official CLI then signs in
 /// outside it, in the same isolated account directory, and runs no model.
-const BROWSER_CALLBACK_NEEDS_THE_HOST: bool = cfg!(windows) || cfg!(target_os = "linux");
+const BROWSER_CALLBACK_NEEDS_THE_HOST: bool = cfg!(windows);
+
+/// The same for `claude auth login` alone on Linux: the engine profile listens on no port
+/// and opens no Unix socket (no browser through D-Bus), and the launcher runs the program
+/// in a process group of its own, never the terminal's foreground one, so `claude auth
+/// login` was stopped (SIGTTOU) at its first change of the terminal's modes, silently
+/// (measured with 2.1.334, 02/12/2026). Its status reads stay in the sandbox.
+const CLAUDE_SIGN_IN_NEEDS_THE_HOST: bool =
+    BROWSER_CALLBACK_NEEDS_THE_HOST || cfg!(target_os = "linux");
 
 pub fn claude_account(status: &claude::auth::Status) -> String {
     format!(
@@ -28,10 +32,7 @@ pub fn claude_account(status: &claude::auth::Status) -> String {
 }
 
 pub fn login_claude(options: &Options) -> Result<(), String> {
-    let mut config = options.claude()?;
-    if BROWSER_CALLBACK_NEEDS_THE_HOST {
-        config.sandbox = None;
-    }
+    let config = options.claude()?;
     let current = claude::auth::status(&config).map_err(|e| e.to_string())?;
     if current.logged_in {
         println!("Déjà connecté à Claude ({}).", claude_account(&current));
@@ -41,13 +42,21 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
     if options.account.is_none() {
         if let Some(cli) = config.on_cli_login() {
             if let Ok(status) = claude::auth::cli_status(&cli) {
-                if status.logged_in {
-                    println!(
-                        "Déjà connecté via Claude Code ({}) : termorcharness utilise ce login. \
-                         Pour un compte à part : termorcharness login --engine claude --account default",
-                        claude_account(&status)
-                    );
-                    return Ok(());
+                // As a start would find it: its token readable, or renewed by the CLI.
+                match claude::accounts::cli_login_usable(&cli) {
+                    Ok(()) if status.logged_in => {
+                        println!(
+                            "Déjà connecté via Claude Code ({}) : termorcharness utilise ce login. \
+                             Pour un compte à part : termorcharness login --engine claude --account default",
+                            claude_account(&status)
+                        );
+                        return Ok(());
+                    }
+                    Err(reason) if status.logged_in => println!(
+                        "{} : {reason}. Connexion d’un compte termorcharness à la place.",
+                        paint(AMBER, "Le login de Claude Code ne sert pas")
+                    ),
+                    _ => {}
                 }
             }
         }
@@ -56,7 +65,12 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
         "Connexion par Claude Code (`claude auth login`), compte isolé dans {}",
         config.config_dir.display()
     );
-    let status = claude::auth::login(&config, options.console).map_err(|e| e.to_string())?;
+    let mut sign_in = config.clone();
+    if CLAUDE_SIGN_IN_NEEDS_THE_HOST {
+        sign_in.sandbox = None;
+    }
+    claude::auth::login(&sign_in, options.console).map_err(|e| e.to_string())?;
+    let status = claude::auth::status(&config).map_err(|e| e.to_string())?;
     if !status.logged_in {
         return Err("claude auth login terminé sans compte connecté".into());
     }
@@ -96,11 +110,22 @@ pub fn login(options: &Options) -> Result<(), String> {
         return Ok(());
     }
     if let Some(home) = cli_home.filter(|home| auth::read_cli_login(home).is_some()) {
+        // As a start would find it: renewed by the CLI first when about to expire.
+        let cli = termorcharness::codex::CodexConfig {
+            cli_home: Some(home.clone()),
+            ..config.clone()
+        };
+        if cli.cli_login_usable() {
+            println!(
+                "Déjà connecté à ChatGPT via le CLI Codex ({}) : termorcharness utilise ce login.",
+                home.join("auth.json").display()
+            );
+            return Ok(());
+        }
         println!(
-            "Déjà connecté à ChatGPT via le CLI Codex ({}) : termorcharness utilise ce login.",
-            home.join("auth.json").display()
+            "{} : sa session a expiré et ne s’est pas renouvelée (lance `codex` une fois pour la renouveler). Connexion d’un compte termorcharness à la place.",
+            paint(AMBER, "Le login du CLI Codex ne sert pas")
         );
-        return Ok(());
     }
     let account = auth::login(&mut server, options.device, auth::LOGIN_TIMEOUT, |prompt| match prompt {
         LoginPrompt::Browser { url } => {

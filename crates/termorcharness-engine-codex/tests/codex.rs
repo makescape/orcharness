@@ -146,6 +146,39 @@ fn login_opens_the_browser_flow_and_waits_for_completion_in_an_isolated_codex_ho
     );
 }
 
+/// A signed-in `codex-home` runs on its own login: the CLI's is neither read for this
+/// connection nor renewed, even about to expire.
+#[test]
+fn a_signed_in_home_never_touches_the_cli_login() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1")]) else {
+        return;
+    };
+    let cli = fake.dir.path().join("cli");
+    std::fs::create_dir_all(&cli).unwrap();
+    // A JWT that expired in 1970: the CLI would be asked to renew it.
+    std::fs::write(
+        cli.join("auth.json"),
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"eyJhbGciOiJub25lIn0.eyJleHAiOjF9.x","refresh_token":"fake-refresh","account_id":"acct-fake"}}"#,
+    )
+    .unwrap();
+    fake.config.cli_home = Some(cli);
+    let mut server = fake.config.connect().unwrap();
+    assert!(!server.borrows_cli_login());
+    assert!(auth::account(&mut server).unwrap().is_chatgpt());
+    let sent: Vec<Value> = fake
+        .log()
+        .into_iter()
+        .filter_map(|e| e.get("received").cloned())
+        .collect();
+    assert!(
+        !sent
+            .iter()
+            .any(|m| m["method"] == "account/login/start" || m["params"]["refreshToken"] == true),
+        "{sent:?}"
+    );
+}
+
 #[test]
 fn engine_refuses_to_start_without_a_chatgpt_account() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

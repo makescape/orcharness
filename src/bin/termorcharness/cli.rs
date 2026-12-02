@@ -513,6 +513,9 @@ impl Options {
         let mut config = ClaudeConfig::for_account(&data_dir, &account);
         if let Some(home) = &self.claude_home {
             config.config_dir = home.clone();
+        }
+        // An account or a home the user named is never replaced by the CLI's login.
+        if self.account.is_some() || self.claude_home.is_some() {
             config.cli_fallback = None;
         }
         config.model = self.claude_model.clone();

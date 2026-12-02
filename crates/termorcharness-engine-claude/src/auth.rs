@@ -158,8 +158,8 @@ pub(crate) fn renew_cli_login(config: &ClaudeConfig) -> Result<(), AuthError> {
 
 /// Interactive: Claude Code opens the browser and may ask for a code in the
 /// terminal, so stdio is inherited. `console` bills the Anthropic Console
-/// (API) instead of the Claude subscription.
-pub fn login(config: &ClaudeConfig, console: bool) -> Result<Status, AuthError> {
+/// (API) instead of the Claude subscription. The caller reads the status after it.
+pub fn login(config: &ClaudeConfig, console: bool) -> Result<(), AuthError> {
     if config.account.is_cli() {
         return Err(AuthError::Borrowed);
     }
@@ -174,7 +174,7 @@ pub fn login(config: &ClaudeConfig, console: bool) -> Result<Status, AuthError> 
             detail: format!("sortie {exit}"),
         });
     }
-    status(config)
+    Ok(())
 }
 
 /// The sign-in URL in a line of `claude auth login`, if any.

@@ -478,11 +478,22 @@ impl CodexConfig {
         Ok((server, version))
     }
 
+    /// The home's own login first: the CLI's is read, and renewed by the CLI, only when
+    /// the home has none.
     pub(crate) fn borrow_cli_login(&self, server: &mut AppServer) -> Result<(), ClientError> {
+        if self.cli_home.is_none() || auth::account(server)?.kind.is_some() {
+            return Ok(());
+        }
         if let Some(login) = self.cli_login() {
             auth::borrow_cli_login(server, &login)?;
         }
         Ok(())
+    }
+
+    /// Whether the CLI's login can run a session, as a start would find it: a ChatGPT
+    /// login in its `auth.json`, renewed first by the CLI when about to expire.
+    pub fn cli_login_usable(&self) -> bool {
+        self.cli_login().is_some()
     }
 
     /// The handshake; returns the version Codex announces.

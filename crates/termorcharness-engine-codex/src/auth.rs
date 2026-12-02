@@ -120,15 +120,14 @@ impl CliLogin {
     }
 }
 
-/// Without a login of its own, app-server gets the CLI's for this connection:
-/// nothing is written, and it asks for a new token when this one expires.
+/// App-server without a login of its own gets the CLI's for this connection: nothing
+/// is written, and it asks for a new token when this one expires. The caller checks
+/// first that the home has no login ([`account`]), before the CLI's is read or renewed.
 pub fn borrow_cli_login(server: &mut AppServer, login: &CliLogin) -> Result<(), ClientError> {
-    if account(server)?.kind.is_none() {
-        let mut params = login.refreshed();
-        params["type"] = json!("chatgptAuthTokens");
-        server.request("account/login/start", params, SHORT)?;
-        server.borrowed_login = true;
-    }
+    let mut params = login.refreshed();
+    params["type"] = json!("chatgptAuthTokens");
+    server.request("account/login/start", params, SHORT)?;
+    server.borrowed_login = true;
     Ok(())
 }
 
