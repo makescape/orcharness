@@ -200,26 +200,21 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
     if let Some((key, at)) = present.iter().find(|(k, _)| conflicts.contains(k)) {
         return Err(format!("{at} : {key} ne va pas avec {transport}"));
     }
+    // What Codex can do and this harness cannot: never run in its place otherwise.
     let field = |wanted: &str| fields.iter().find(|(k, _)| *k.get_ref() == wanted);
-    if let (Some((_, helper)), "url") = (field("http_headers_helper"), transport) {
-        if helper
-            .get_ref()
-            .as_str()
-            .is_none_or(|c| c.trim().is_empty())
-        {
+    if let Some((_, id)) = field("environment_id") {
+        if id.get_ref().as_str() != Some("local") {
             return Err(format!(
-                "{} : http_headers_helper attend une commande",
-                at(helper)
+                "{} : environment_id, exécuteur distant non pris en charge",
+                at(id)
             ));
         }
-        let elsewhere =
-            field("environment_id").is_some_and(|(_, id)| id.get_ref().as_str() != Some("local"));
-        if elsewhere {
-            return Err(format!(
-                "{} : http_headers_helper ne va qu'avec un serveur local",
-                at(helper)
-            ));
-        }
+    }
+    if let Some((_, helper)) = field("http_headers_helper") {
+        return Err(format!(
+            "{} : http_headers_helper non pris en charge par termorcharness",
+            at(helper)
+        ));
     }
     // As Codex, a value written in `env` wins over the same variable passed through.
     for name in passed {
@@ -513,24 +508,26 @@ command = "x"
                 format!("ligne 3 : {key} ne va pas avec url")
             );
         }
-        let url = "url = \"https://s.example\"\n";
+    }
+
+    #[test]
+    fn a_server_on_a_remote_executor_is_refused() {
+        let text = "[mcp_servers.s]\ncommand = \"s\"\nenvironment_id = \"box\"\n";
         assert_eq!(
-            refused(&format!("{url}http_headers_helper = \" \"")),
-            "ligne 3 : http_headers_helper attend une commande"
+            server(text, "s").unwrap_err(),
+            "ligne 3 : environment_id, exécuteur distant non pris en charge"
         );
+        let local = "[mcp_servers.s]\ncommand = \"s\"\nenvironment_id = \"local\"\n";
+        assert!(server(local, "s").is_ok());
+    }
+
+    #[test]
+    fn a_headers_helper_is_refused_rather_than_ignored() {
+        let text = "[mcp_servers.s]\nurl = \"https://s.example\"\nhttp_headers_helper = \"print-headers\"\n";
         assert_eq!(
-            refused(&format!(
-                "{url}http_headers_helper = \"h\"\nenvironment_id = \"box\""
-            )),
-            "ligne 3 : http_headers_helper ne va qu'avec un serveur local"
+            server(text, "s").unwrap_err(),
+            "ligne 3 : http_headers_helper non pris en charge par termorcharness"
         );
-        assert!(server(
-            &format!(
-                "[mcp_servers.s]\n{url}http_headers_helper = \"h\"\nenvironment_id = \"local\"\n"
-            ),
-            "s"
-        )
-        .is_ok());
     }
 
     #[test]
