@@ -286,6 +286,33 @@ fn stops_at_max_turns_and_truncates_output() {
 }
 
 #[test]
+fn stops_at_max_tool_calls_without_running_the_call_past_it() {
+    let dir = workdir("maxcalls");
+    let two = |a: &str, b: &str| {
+        json!({
+            "content": [
+                {"type": "tool_use", "id": a, "name": "bash", "input": {"command": format!("echo {a} >> calls.txt")}},
+                {"type": "tool_use", "id": b, "name": "bash", "input": {"command": format!("echo {b} >> calls.txt")}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        })
+    };
+    let (url, cap) = mock(vec![two("c1", "c2"), two("c3", "c4"), end_turn()]);
+    let (out, journal) = run(&url, &dir, &["--max-tool-calls", "3"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(cap.lock().unwrap().bodies.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("calls.txt")).unwrap(),
+        "c1\nc2\nc3\n"
+    );
+    let summary = journal.last().unwrap();
+    assert_eq!(summary["stop"], "max_tool_calls");
+    assert_eq!(summary["tool_calls"], 3);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn redirect_is_not_followed_with_the_key() {
     let dir = workdir("redirect");
     let (target, target_cap) = mock(vec![end_turn()]);
@@ -395,6 +422,31 @@ fn tool_call_cut_by_max_tokens_is_not_run() {
     assert_eq!(result["is_error"], true);
     assert!(result["content"].as_str().unwrap().contains("max_tokens"));
     assert_eq!(journal.last().unwrap()["tool_errors"], 1);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn task_file_on_stdin_never_reads_the_key_pipe() {
+    // The re-exec puts the key on stdin: a task read from /dev/stdin would be the key.
+    let dir = workdir("stdin");
+    let (url, cap) = mock(vec![end_turn()]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+        .args(["run", "--task-file", "/dev/stdin", "--workdir"])
+        .arg(&dir)
+        .arg("--journal")
+        .arg(dir.parent().unwrap().join("journal.jsonl"))
+        .args(["--base-url", &url])
+        .env("ANTHROPIC_API_KEY", FAKE_KEY)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The child may exit before reading: a broken pipe here is not the test's concern.
+    let _ = child.stdin.take().unwrap().write_all(b"Create out.txt");
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("regular file"));
+    assert!(cap.lock().unwrap().bodies.is_empty());
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 

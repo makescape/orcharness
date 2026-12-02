@@ -12,10 +12,12 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: leanharness run --task <text> --workdir <dir> [options]
+const USAGE: &str = "usage: leanharness run (--task <text> | --task-file <file>) --workdir <dir> [options]
 
 options:
-  --max-turns <n>         turn limit (default 50)
+  --max-turns <n>         turn limit: requests to the model (default 50)
+  --max-tool-calls <n>    bash calls run at most; the next one is not run and the run stops
+                          (default: no limit)
   --model <id>            Claude model (default claude-opus-5-5)
   --max-tokens <n>        max output tokens per turn (default 8192)
   --temperature <f>       sampling temperature (default: API default)
@@ -141,6 +143,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         journal: PathBuf::new(),
         model: "claude-opus-5-5".into(),
         max_turns: 50,
+        max_tool_calls: None,
         max_tokens: 8192,
         temperature: None,
         cache: true,
@@ -167,8 +170,22 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         };
         match flag.as_str() {
             "--task" => cfg.task = value.clone(),
+            // Keeps the task out of the process list: a model's `pkill -f <word of the task>`
+            // would otherwise kill the harness.
+            // A regular file only: the re-exec reads `parse` again with the key on its
+            // stdin, so /dev/stdin, a pipe or a device would hand it the key as the task.
+            "--task-file" => {
+                let meta =
+                    std::fs::metadata(value).map_err(|e| format!("--task-file {value}: {e}"))?;
+                if !meta.is_file() {
+                    return Err(format!("--task-file {value}: not a regular file"));
+                }
+                cfg.task = std::fs::read_to_string(value)
+                    .map_err(|e| format!("--task-file {value}: {e}"))?
+            }
             "--workdir" => cfg.workdir = PathBuf::from(value),
             "--max-turns" => cfg.max_turns = num(value)? as u32,
+            "--max-tool-calls" => cfg.max_tool_calls = Some(num(value)? as u32),
             "--model" => cfg.model = value.clone(),
             "--max-tokens" => cfg.max_tokens = num(value)? as u32,
             "--temperature" => {
@@ -203,7 +220,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         }
     }
     if cfg.task.is_empty() || cfg.workdir.as_os_str().is_empty() {
-        return Err("--task and --workdir are required".into());
+        return Err("--task (or --task-file) and --workdir are required".into());
     }
     if cfg.max_timeout == 0 {
         return Err("--max-timeout must be at least 1".into());
@@ -335,7 +352,7 @@ fn main() -> ExitCode {
             println!("{summary}");
             match stop.as_str() {
                 "end_turn" | "stop_sequence" => ExitCode::SUCCESS,
-                "max_turns" => ExitCode::from(3),
+                "max_turns" | "max_tool_calls" => ExitCode::from(3),
                 _ => ExitCode::FAILURE,
             }
         }
@@ -371,6 +388,31 @@ mod tests {
         assert!(err.contains("--max-output-bytes"));
         let max = bash::MAX_OUTPUT_BYTES.to_string();
         assert!(parse(&args(&["--max-output-bytes", &max])).is_ok());
+    }
+
+    #[test]
+    fn task_file_is_read_and_a_missing_one_refused() {
+        let file = std::env::temp_dir().join(format!("lh-task-{}.md", std::process::id()));
+        std::fs::write(&file, "Do X\nthen Y").unwrap();
+        let tmp = std::env::temp_dir();
+        let run = |task: &str| {
+            let a = [
+                "run",
+                "--task-file",
+                task,
+                "--workdir",
+                tmp.to_str().unwrap(),
+            ];
+            parse(&a.map(String::from))
+        };
+        assert_eq!(run(file.to_str().unwrap()).unwrap().0.task, "Do X\nthen Y");
+        std::fs::remove_file(&file).unwrap();
+        assert!(
+            run(file.to_str().unwrap())
+                .err()
+                .unwrap()
+                .contains("--task-file")
+        );
     }
 
     #[test]

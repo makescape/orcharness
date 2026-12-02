@@ -21,7 +21,8 @@ par défaut `./leanharness-<horodatage unix>-<pid>.jsonl`, ou dans le dossier te
 est dans le workdir. Son chemin est affiché sur stderr au démarrage.
 Le client API ne suit aucune redirection (la clé n'est envoyée qu'à l'hôte configuré).
 
-Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`, `--no-cache`,
+Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des processus),
+`--max-tool-calls` (commandes bash exécutées au plus ; la suivante n'est pas exécutée et l'exécution s'arrête, code 3), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`, `--no-cache`,
 `--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` / `--max-timeout` (secondes),
 `--skills-dir` (défaut `<workdir>/skills`), `--base-url` (défaut `$ANTHROPIC_BASE_URL`),
 `--sandbox bwrap|none`, `--secret NOM=hôte1,hôte2`, `--allow-host hôte1,hôte2` (voir plus bas).
@@ -84,11 +85,13 @@ Options : `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`
   entre-temps) ; après la fin de l'exécution, le proxy n'accepte plus aucune requête (503), seuls les tunnels déjà
   ouverts vers un hôte `--allow-host` continuent jusqu'à l'arrêt du processus. Une ligne `summary` finale (avec `proxy_denied`),
   aussi imprimée sur stdout.
-- Codes de sortie : 0 fin normale, 3 limite de tours atteinte, 2 usage invalide, 1 autre arrêt (erreur API, `max_tokens`, erreur d'E/S).
+- Codes de sortie : 0 fin normale, 3 limite de tours ou d'appels d'outil atteinte, 2 usage invalide, 1 autre arrêt (erreur API, `max_tokens`, erreur d'E/S).
 
 Vérifications : `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
 (les tests utilisent un serveur HTTP local qui imite l'API, jamais la vraie API ; les tests e2e exigent `bwrap`
 et les user namespaces, comme le mode par défaut).
+
+Banc de comparaison avec termorcharness sur Terminal-Bench (PRD 04) : [`bench/README.md`](bench/README.md).
 
 Les PRD sont dans `docs/prd/`, chacun se termine par un prompt prêt à coller dans `/speckit.specify`.
 Ordre : 00 → 01 → 02 → 04 (benchmark) ; 03 (déclencheurs) est optionnel pour la comparaison.
