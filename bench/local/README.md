@@ -42,4 +42,4 @@ puis `ref.sh` puis `verify.sh` doit afficher `PASS`.
 `ventes` sont réunis dans une seule consigne). `tc-bench.sh` rejoue leur harnais bun (bras `native` et `sdk-only`)
 depuis une copie de travail ; `compare_tc.py` met en regard leurs résultats (`campaign.json`) et ceux de `run.py`
 (leanharness avant/après, `claude -p` natif). Les coûts des deux harnais ne sont comparables qu'à cache de prompt
-comparable : leur bras natif ajoute ses propres instructions et paie davantage d'écritures de cache.
+comparable : leur bras natif a un préfixe de prompt différent du nôtre (instructions ajoutées, réglages) et son coût dépend de l'état du cache au moment du run (premier run à froid).
