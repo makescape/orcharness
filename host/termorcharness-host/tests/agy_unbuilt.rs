@@ -14,8 +14,16 @@ use termorcharness_host::HarnessHost;
 
 #[test]
 fn agy_is_unknown_everywhere_and_never_runs() {
-    // Outside the temporary directory, which the login `PATH` leaves out.
-    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // The login `PATH` leaves out the process's temporary directory: made a sibling of the
+    // fake's folder before anything reads that `PATH`, the fake stays on it wherever the
+    // system or `CARGO_TARGET_DIR` puts temporary files.
+    let temporary = dir.path().join("tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        std::env::set_var(name, &temporary);
+    }
+    assert_eq!(std::env::temp_dir(), temporary);
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let marker = dir.path().join("agy-ran");
@@ -67,16 +75,23 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     .unwrap();
     let host = HarnessHost::open(data.clone());
 
-    // Discovery on the login `PATH`, as a machine that installed agy: the fake is what it
-    // finds. Shadowed by an agy installed earlier on it, the marker could not witness that
-    // path, so that half is skipped with why.
+    // Discovery on the login `PATH`, as a machine that installed agy: the fake must be on
+    // it. Shadowed by an agy the login shell puts first, the marker could not witness that
+    // path: that half is skipped with the program in the way, a failure under
+    // `TERMORCHARNESS_CONTRACT_REQUIRED=1`.
     let login = termorcharness_platform::shell_path::login_path();
     let found = termorcharness_platform::shell_path::find_all("agy", &login);
-    match found.first() {
-        Some(first) if first == &agy => every_path(&host, &repo, &data),
-        _ => termorcharness_sandbox::testing::skip(format_args!(
-            "un autre agy précède le faux sur le PATH de connexion ({found:?})"
-        )),
+    assert!(
+        found.contains(&agy),
+        "le faux agy manque au PATH de connexion : {login:?}"
+    );
+    if found[0] == agy {
+        every_path(&host, &repo, &data);
+    } else {
+        termorcharness_sandbox::testing::skip(format_args!(
+            "{} précède le faux agy sur le PATH de connexion",
+            found[0].display()
+        ));
     }
     // Named by its variable, which wins over the `PATH`.
     std::env::set_var("TERMORCHARNESS_AGY", &agy);
@@ -153,10 +168,30 @@ fn every_path(host: &HarnessHost, repo: &Path, data: &Path) {
     assert!(!names_agy(&activity), "{activity}");
 }
 
-/// Whether a listing names agy: as an id, a name or an event kind, not inside a path.
+/// Whether a listing names agy in a field that holds an id, a name or an event kind;
+/// never a path, which may hold any folder name.
 fn names_agy(listing: &Value) -> bool {
-    let text = listing.to_string();
-    ["\"agy\"", "Antigravity", "engine.agy."]
-        .iter()
-        .any(|name| text.contains(name))
+    const FIELDS: [&str; 8] = [
+        "id",
+        "name",
+        "engine",
+        "driver",
+        "provider",
+        "providerName",
+        "logo",
+        "kind",
+    ];
+    match listing {
+        Value::Array(items) => items.iter().any(names_agy),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let named = FIELDS.contains(&key.as_str())
+                && value.as_str().is_some_and(|text| {
+                    text == "agy"
+                        || text.eq_ignore_ascii_case("antigravity")
+                        || text.starts_with("engine.agy.")
+                });
+            named || names_agy(value)
+        }),
+        _ => false,
+    }
 }
