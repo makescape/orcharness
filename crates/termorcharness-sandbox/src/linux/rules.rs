@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 pub(crate) const MIN_ABI: i32 = 4;
 /// Landlock ABI 6 (Linux 6.12): the signal and abstract Unix socket scopes,
 /// required by the mode without namespaces (`landlock_only`).
-#[cfg(feature = "container")]
 pub(crate) const SCOPED_ABI: i32 = 6;
 /// The ABI of the rights termorcharness asks for, tested on Linux 7.2 (ABI 10). What a
 /// kernel between [`MIN_ABI`] and it lacks is left out (`BestEffort`): device
@@ -84,11 +83,19 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
     let read = AccessFs::from_read(TARGET);
     let all = AccessFs::from_all(TARGET);
     let device = AccessFs::from_file(TARGET) & !AccessFs::Execute;
+    // Without a mount namespace, nothing binds a protected path read-only: the
+    // writable roots are granted around them instead ([`writable_around`]).
+    let (around, writable) = if plan.landlock_only {
+        writable_around(&plan.writable, &held(plan))
+    } else {
+        (Vec::new(), plan.writable.clone())
+    };
     let mut grants: Vec<(PathBuf, landlock::BitFlags<AccessFs>)> = Vec::new();
     grants.extend(system_roots(&plan.denied).into_iter().map(|p| (p, read)));
     grants.extend(DEVICES.iter().map(|d| (PathBuf::from(d), device)));
     grants.extend(plan.readable.iter().map(|p| (p.clone(), read)));
-    grants.extend(plan.writable.iter().map(|p| (p.clone(), all)));
+    grants.extend(around.into_iter().map(|p| (p, read)));
+    grants.extend(writable.into_iter().map(|p| (p, all)));
     let mut created = ruleset.create().map_err(error)?;
     for (path, access) in grants {
         // A system path gone since it was listed grants nothing; the task's
@@ -137,6 +144,58 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// What the mode without namespaces holds read-only beneath a writable root: the
+/// protected paths that exist, the `.git` entry of each protected worktree whatever
+/// it is (folder, file or link), and, under `sandbox.linux_absent_guard`, the
+/// protected paths absent now, so that their folder refuses to create them.
+pub(crate) fn held(plan: &Plan) -> Vec<PathBuf> {
+    plan.protected
+        .iter()
+        .cloned()
+        .chain(plan.git.iter().map(|root| root.join(crate::GIT_ENTRY)))
+        .chain(plan.absent.iter().cloned())
+        .collect()
+}
+
+/// The writable roots granted around `held` without a mount namespace: Landlock only
+/// grants, and a right on a folder covers everything beneath it. A root holding no
+/// held path is writable whole. Otherwise it, and each folder on the way to a held
+/// path, is only readable (`.0`): nothing is created, removed or renamed directly in
+/// it. Each other entry of such a folder is writable whole (`.1`), as listed at the
+/// launch. A held path is readable through its folder; a link is never followed to
+/// be granted (its target keeps its own rules). Paths resolved by the parent.
+pub(crate) fn writable_around(
+    writable: &[PathBuf],
+    held: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut read = Vec::new();
+    let mut write = Vec::new();
+    for root in writable {
+        around(root, held, &mut read, &mut write);
+    }
+    (read, write)
+}
+
+fn around(path: &Path, held: &[PathBuf], read: &mut Vec<PathBuf>, write: &mut Vec<PathBuf>) {
+    if !held.iter().any(|h| h.starts_with(path)) {
+        write.push(path.to_path_buf());
+        return;
+    }
+    if held.iter().any(|h| h == path) {
+        return;
+    }
+    read.push(path.to_path_buf());
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+        if !is_link {
+            around(&entry.path(), held, read, write);
+        }
+    }
 }
 
 /// Every path to read of the whole system but the denied roots: the entries of
@@ -211,6 +270,43 @@ mod tests {
         assert!(roots.contains(&root.join("run/lock")));
         assert!(!roots.iter().any(|p| p.ends_with("var-run")));
         assert!(roots.contains(&PathBuf::from("/proc")) || !Path::new("/proc").exists());
+    }
+
+    #[test]
+    fn without_namespaces_a_writable_root_is_granted_around_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let wt = root.join("wt");
+        for folder in ["wt/.git/hooks", "wt/src", "wt/.github/workflows", "other"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["wt/.env", "wt/README.md", "wt/.github/CODEOWNERS"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("other"), wt.join("link")).unwrap();
+        let held = [
+            wt.join(".env"),
+            wt.join(".git"),
+            wt.join(".github/workflows"),
+        ];
+        let (read, mut write) = writable_around(&[wt.clone(), root.join("other")], &held);
+        write.sort();
+        // The root and the folder on the way to a held path: read only.
+        assert_eq!(read.len(), 2);
+        assert!(read.contains(&wt) && read.contains(&wt.join(".github")));
+        // Every other entry writable whole; the link and the held paths granted nothing.
+        let mut expected = vec![
+            root.join("other"),
+            wt.join(".github/CODEOWNERS"),
+            wt.join("README.md"),
+            wt.join("src"),
+        ];
+        expected.sort();
+        assert_eq!(write, expected);
+        // Nothing held: the root whole, unread.
+        let (read, write) = writable_around(std::slice::from_ref(&wt), &[]);
+        assert!(read.is_empty());
+        assert_eq!(write, [wt]);
     }
 
     #[test]

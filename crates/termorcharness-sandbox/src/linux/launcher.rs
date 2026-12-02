@@ -1,7 +1,9 @@
 //! The parent's side: finding the launcher, saying whether this machine can
-//! sandbox at all, and the command that runs a program through the launcher.
+//! sandbox at all, and how (namespaces first, else `landlock_only`), and the
+//! command that runs a program through the launcher.
 
 use super::diagnose::{landlock_refusal, Machine};
+use super::landlock_only;
 use super::plan::{Plan, PROBE, PROBE_LOOPBACK};
 use super::rules::{kernel_abi, MIN_ABI};
 use crate::{SandboxError, SandboxProfile, Services};
@@ -51,30 +53,62 @@ pub(super) fn launcher_command() -> Option<Command> {
     Some(command)
 }
 
-/// Whether Landlock, seccomp and an unprivileged user namespace are all there,
-/// checked once per process; otherwise what to enable, for the refusal.
+/// Whether this machine confines at all, checked once per process; otherwise what
+/// to enable, for the refusal. With namespaces when their probe passes, else
+/// without ([`partial_reason`]).
 pub(crate) fn status() -> Result<(), &'static str> {
-    static STATUS: OnceLock<Result<(), &'static str>> = OnceLock::new();
-    *STATUS.get_or_init(|| check().map_err(|reason| &*Box::leak(reason.into_boxed_str())))
+    mode().map(|_| ())
+}
+
+/// Why this machine confines without namespaces (`landlock_only`): the
+/// namespaces' refusal and what is lost. `None` with namespaces, or no backend.
+pub(crate) fn partial_reason() -> Option<&'static str> {
+    mode().ok().flatten()
+}
+
+/// `Ok(None)`: Landlock, seccomp and namespaces. `Ok(Some(reason))`: Landlock and
+/// seccomp alone. `Err`: neither.
+fn mode() -> Result<Option<&'static str>, &'static str> {
+    static MODE: OnceLock<Result<Option<&'static str>, &'static str>> = OnceLock::new();
+    let leak = |text: String| &*Box::leak(text.into_boxed_str());
+    *MODE.get_or_init(|| match check() {
+        Ok(partial) => Ok(partial.map(leak)),
+        Err(refusal) => Err(leak(refusal)),
+    })
 }
 
 /// Whether the launcher can give `Services::EngineLoopback` (`--probe-loopback`),
-/// checked once per process after [`status`]; otherwise why not.
+/// checked once per process after [`status`]; otherwise why not. Never without
+/// namespaces (`landlock_only::LOOPBACK_REFUSED`).
 pub(crate) fn loopback_status() -> Result<(), &'static str> {
     static STATUS: OnceLock<Result<(), &'static str>> = OnceLock::new();
     *STATUS.get_or_init(|| {
         status()?;
+        if partial_reason().is_some() {
+            return Err(landlock_only::LOOPBACK_REFUSED);
+        }
         found_launcher()
             .and_then(|launcher| probe(launcher, PROBE_LOOPBACK))
             .map_err(|reason| &*Box::leak(reason.into_boxed_str()))
     })
 }
 
-fn check() -> Result<(), String> {
+/// Landlock ABI 4, then the namespaces' probe; when it fails, the probe without
+/// namespaces (`landlock_only`): `Some` of the partial status, or the refusal of both.
+fn check() -> Result<Option<String>, String> {
     if let Some(refusal) = landlock_refusal(&kernel_abi(), MIN_ABI, Machine::read) {
         return Err(refusal);
     }
-    probe(found_launcher()?, PROBE)
+    let Err(namespaces) = probe(found_launcher()?, PROBE) else {
+        return Ok(None);
+    };
+    match landlock_only::status() {
+        Ok(()) => Ok(Some(landlock_only::partial(&namespaces))),
+        Err(without) => Err(format!(
+            "{namespaces}. Repli sans espaces de noms impossible : {}",
+            without.strip_prefix("Linux : ").unwrap_or(without)
+        )),
+    }
 }
 
 fn found_launcher() -> Result<Command, String> {
@@ -114,6 +148,9 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     profile: &SandboxProfile,
 ) -> Result<Command, SandboxError> {
     status().map_err(SandboxError::Unsupported)?;
+    if partial_reason().is_some() {
+        return landlock_only::command(program, args, profile);
+    }
     // A network namespace of its own: Landlock filters TCP by port, never by host.
     if profile.services == Services::EngineLoopback {
         loopback_status().map_err(SandboxError::Unsupported)?;

@@ -3,8 +3,9 @@
 //! rule), the kernel keyring (a secret store outside the file system), io_uring
 //! (whose operations open sockets without `socket(2)`), and keystrokes pushed
 //! into a terminal. Everything else is allowed: files and TCP are Landlock's,
-//! processes are the namespaces'. Without namespaces (bench build only,
-//! `landlock_only`), `program_without_namespaces` refuses more.
+//! processes are the namespaces'. Without namespaces (`landlock_only`, the
+//! fallback where user namespaces are refused), `program_without_namespaces`
+//! refuses more.
 
 use crate::Services;
 use seccompiler::{
@@ -120,19 +121,15 @@ fn program_with(
 
 /// Syscalls numbered alike on every architecture seccompiler knows (x86_64,
 /// aarch64, riscv64: the shared table from Linux 5.1 on), not in every libc target.
-#[cfg(feature = "container")]
 const SYS_FCHMODAT2: i64 = 452;
-#[cfg(feature = "container")]
 const SYS_SETXATTRAT: i64 = 463;
-#[cfg(feature = "container")]
 const SYS_REMOVEXATTRAT: i64 = 466;
 
 /// Refused without namespaces, whatever their arguments: what Landlock does not
-/// cover on a file it lets the program read (mode, owner, extended attributes,
-/// times), what the PID namespace held (tracing and reading another process's
-/// memory, leaving the kernel's process group, which its kill reaches), and any
+/// cover on a file it lets the program read, or on a denied root it cannot hide
+/// (mode, owner, extended attributes, times: a `chmod` of a key in the home), what
+/// the PID namespace held (tracing and reading another process's memory), and any
 /// new namespace.
-#[cfg(feature = "container")]
 const REFUSED_WITHOUT_NAMESPACES: &[i64] = &[
     libc::SYS_fchmod,
     libc::SYS_fchmodat,
@@ -152,14 +149,18 @@ const REFUSED_WITHOUT_NAMESPACES: &[i64] = &[
     libc::SYS_process_vm_readv,
     libc::SYS_process_vm_writev,
     libc::SYS_pidfd_getfd,
-    libc::SYS_setsid,
-    libc::SYS_setpgid,
     libc::SYS_unshare,
     libc::SYS_setns,
 ];
 
+/// Refused to the kernel without namespaces: leaving the process group its caller
+/// kills (`killpg`), which no PID namespace backs. An engine or a networked server
+/// keeps them: Node's `detached` children call `setsid`, and the launcher still
+/// kills such a descendant when the program ends (`landlock_only::run`).
+const PROCESS_GROUP: [i64; 2] = [libc::SYS_setsid, libc::SYS_setpgid];
+
 /// The legacy forms x86_64 still has (aarch64 and riscv64 only have the `*at` ones).
-#[cfg(all(feature = "container", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 const LEGACY_REFUSED_WITHOUT_NAMESPACES: &[i64] = &[
     libc::SYS_chmod,
     libc::SYS_chown,
@@ -168,13 +169,12 @@ const LEGACY_REFUSED_WITHOUT_NAMESPACES: &[i64] = &[
     libc::SYS_utimes,
     libc::SYS_futimesat,
 ];
-#[cfg(all(feature = "container", not(target_arch = "x86_64")))]
+#[cfg(not(target_arch = "x86_64"))]
 const LEGACY_REFUSED_WITHOUT_NAMESPACES: &[i64] = &[];
 
 /// Refused without namespaces unless they target the caller itself (pid 0),
 /// with the index of that argument: limits, priority and scheduling of the
 /// task's other processes of the same uid, which Landlock does not scope.
-#[cfg(feature = "container")]
 const SELF_ONLY_WITHOUT_NAMESPACES: [(i64, u8); 7] = [
     (libc::SYS_prlimit64, 0),
     (libc::SYS_setpriority, 1),
@@ -187,12 +187,17 @@ const SELF_ONLY_WITHOUT_NAMESPACES: [(i64, u8); 7] = [
 
 /// The filter of the mode without namespaces (`landlock_only`): [`program`]'s,
 /// plus what the namespaces and the read-only mounts held.
-#[cfg(feature = "container")]
 pub(crate) fn program_without_namespaces(services: Services) -> Result<BpfProgram, String> {
     let error = |e: seccompiler::BackendError| format!("seccomp : {e}");
+    let kernel: &[i64] = if services == Services::None {
+        &PROCESS_GROUP
+    } else {
+        &[]
+    };
     let mut extra: BTreeMap<i64, Vec<SeccompRule>> = REFUSED_WITHOUT_NAMESPACES
         .iter()
         .chain(LEGACY_REFUSED_WITHOUT_NAMESPACES)
+        .chain(kernel)
         .map(|syscall| (*syscall, Vec::new()))
         .collect();
     for (syscall, argument) in SELF_ONLY_WITHOUT_NAMESPACES {
@@ -236,7 +241,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "container")]
     #[test]
     fn without_namespaces_the_filter_only_adds_refusals() {
         for services in [Services::None, Services::Engine, Services::Network] {
@@ -255,10 +259,11 @@ mod tests {
             libc::SYS_utimensat,
             libc::SYS_ptrace,
             libc::SYS_process_vm_writev,
-            libc::SYS_setsid,
         ] {
             assert!(refused(syscall), "{syscall}");
         }
+        // Refused to the kernel alone (`PROCESS_GROUP`), never to every profile.
+        assert!(PROCESS_GROUP.iter().all(|syscall| !refused(*syscall)));
         // Not refused: what the read-only kernel does on its own scratch files.
         for syscall in [libc::SYS_openat, libc::SYS_renameat2, libc::SYS_unlinkat] {
             assert!(!refused(syscall), "{syscall}");

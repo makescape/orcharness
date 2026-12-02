@@ -55,13 +55,8 @@ pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
     let outcome = match parse(args) {
         Ok(Request::Probe) => probe().map(|()| 0),
         Ok(Request::ProbeLoopback) => probe_loopback().map(|()| 0),
-        #[cfg(feature = "container")]
         Ok(Request::ProbeLandlockOnly) => super::landlock_only::probe().map(|()| 0),
-        #[cfg(feature = "container")]
         Ok(Request::Run(plan)) if plan.landlock_only => super::landlock_only::run(&plan),
-        Ok(Request::Run(plan)) if plan.landlock_only => {
-            Err("mode sans espaces de noms absent de ce binaire".into())
-        }
         Ok(Request::Run(plan)) => run(&plan),
         Err(error) => Err(error),
     };
@@ -315,10 +310,18 @@ static CALLER_IGNORES_SIGCHLD: AtomicBool = AtomicBool::new(false);
 /// launcher signals it. Reset to its default before any child, the caller's choice
 /// kept for the program ([`start`]). A handler never survives an `exec`: only an
 /// ignored SIGCHLD can come in.
-fn reset_sigchld() {
+pub(super) fn reset_sigchld() {
     // SAFETY: plain syscall, before any child.
     let before = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     CALLER_IGNORES_SIGCHLD.store(before == libc::SIG_IGN, Ordering::Relaxed);
+}
+
+/// Gives the program the caller's SIGCHLD back ([`reset_sigchld`]), right before its exec.
+pub(super) fn restore_sigchld() {
+    if CALLER_IGNORES_SIGCHLD.load(Ordering::Relaxed) {
+        // SAFETY: plain syscall, right before the exec: the caller's disposition back.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    }
 }
 
 fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
@@ -337,10 +340,7 @@ fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
             .env("NO_PROXY", egress::NO_PROXY)
             .env("no_proxy", egress::NO_PROXY);
     }
-    if CALLER_IGNORES_SIGCHLD.load(Ordering::Relaxed) {
-        // SAFETY: plain syscall, right before the exec: the caller's disposition back.
-        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
-    }
+    restore_sigchld();
     let error = command.exec();
     eprintln!(
         "termorcharness-sandbox-launch : {} : {error}",
@@ -439,6 +439,11 @@ fn supervise(
     };
     // Nothing runs in the namespace any more: before the signal below ends the launcher.
     drop(placeholders);
+    end_like(raw)
+}
+
+/// Ends the launcher the way the program ended: by its signal, else with its code.
+pub(super) fn end_like(raw: libc::c_int) -> i32 {
     if libc::WIFSIGNALED(raw) {
         let signal = libc::WTERMSIG(raw);
         // SAFETY: plain syscalls; the caller then sees the program's signal.
@@ -539,7 +544,7 @@ fn signal_set(signals: &[libc::c_int]) -> libc::sigset_t {
     }
 }
 
-fn forward_signals(pid: libc::pid_t) {
+pub(super) fn forward_signals(pid: libc::pid_t) {
     FORWARD_TO.store(pid, Ordering::Relaxed);
     for signal in FORWARDED {
         // SAFETY: a zeroed sigaction with a valid handler and an empty mask.
