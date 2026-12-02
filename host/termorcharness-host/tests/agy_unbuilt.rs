@@ -26,33 +26,42 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     assert_eq!(std::env::temp_dir(), temporary);
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let marker = dir.path().join("agy-ran");
+    // Next to the fake, which finds it from its own path: no path is written into the
+    // script, and no variable is needed, which the engines' allowlist would drop.
+    let marker = bin.join("agy-ran");
     #[cfg(unix)]
     let agy = {
         let agy = bin.join("agy");
         executable_fixture::write(
             &agy,
-            format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\necho 'agy 1.5.16'\n",
-                marker.display()
-            ),
+            "#!/bin/sh\necho \"$@\" >> \"$(dirname -- \"$0\")/agy-ran\"\necho 'agy 1.5.16'\n",
             0o755,
         );
         agy
     };
     #[cfg(windows)]
     let agy = {
+        // Found by its extension: the discovery reads `PATHEXT`.
+        let extensions = std::env::var("PATHEXT").unwrap_or_default();
+        if !extensions
+            .split(';')
+            .any(|e| e.eq_ignore_ascii_case(".cmd"))
+        {
+            std::env::set_var("PATHEXT", format!("{extensions};.CMD"));
+        }
         let agy = bin.join("agy.cmd");
-        std::fs::write(
-            &agy,
-            format!(
-                "@echo %* >> \"{}\"\r\n@echo agy 1.5.16\r\n",
-                marker.display()
-            ),
-        )
-        .unwrap();
+        std::fs::write(&agy, "@echo %* >> \"%~dp0agy-ran\"\r\n@echo agy 1.5.16\r\n").unwrap();
         agy
     };
+    // The witness works here (no `noexec` mount, a script that runs): run once, it leaves
+    // the marker, removed before the calls.
+    let ran = std::process::Command::new(&agy)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "faux agy en échec : {ran:?}");
+    assert!(marker.is_file(), "le faux agy n’a pas laissé son témoin");
+    std::fs::remove_file(&marker).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![bin.clone()];
     paths.extend(std::env::split_paths(&path));
@@ -81,11 +90,15 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     // `TERMORCHARNESS_CONTRACT_REQUIRED=1`.
     let login = termorcharness_platform::shell_path::login_path();
     let found = termorcharness_platform::shell_path::find_all("agy", &login);
+    let same = |a: &Path, b: &Path| {
+        termorcharness_platform::canonicalize(a).ok()
+            == termorcharness_platform::canonicalize(b).ok()
+    };
     assert!(
-        found.contains(&agy),
+        found.iter().any(|program| same(program, &agy)),
         "le faux agy manque au PATH de connexion : {login:?}"
     );
-    if found[0] == agy {
+    if same(&found[0], &agy) {
         every_path(&host, &repo, &data);
     } else {
         termorcharness_sandbox::testing::skip(format_args!(
