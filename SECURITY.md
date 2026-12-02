@@ -56,12 +56,13 @@ Per platform, for the kernel:
   seccomp alone, which needs Landlock ABI 6 (Linux 6.12); without it nothing starts. The harness reports it in
   `harness_status` (`sandboxReason`: "confinement partiel", the cause, what is lost). Still held: the file and TCP rules
   above, no socket for the kernel, no Unix socket for anything, signals and abstract sockets kept inside (Landlock
-  scopes), no capability, `no_new_privs`. Lost: denied roots are unreadable but not hidden (names and sizes visible to
-  `stat`); other processes of the machine are visible (`ps`, command lines); `chmod`, `chown`, `utime` and extended
-  attributes are refused everywhere; an engine with a local server (OpenCode) is refused under `engine.sandbox`; no PID
-  namespace, so a descendant of an engine that leaves its process group survives a launcher killed before its program
-  ended (the launcher kills what is left when the program ends; the kernel cannot leave its group). Protected paths and
-  `.git`: below.
+  scopes), no new namespace, no capability, `no_new_privs`. Lost: denied roots are unreadable but not hidden (the
+  names, sizes, times and modes of their entries visible to `stat`; never their content nor their extended
+  attributes); other processes of the machine are visible (`ps`, command lines); `chmod`, `chown`, `utime` and
+  extended attributes, read or written, are refused everywhere; an engine with a local server (OpenCode) is refused
+  under `engine.sandbox`; no PID namespace: a keeper process kills every descendant when the program ends or its
+  launcher dies, `setsid` included, so only a keeper killed itself (nothing of termorcharness signals it) leaves them.
+  Protected paths and `.git`: below.
 - **Windows** (AppContainer, no administrator rights): reads what ACLs grant to the container (system locations open
   to every AppContainer included), not the user's profile under `C:\Users`; no network capability; protected paths are
   denied by ACL ([Windows](docs/agents/windows.md)).
@@ -94,11 +95,15 @@ followed. The rest of a `.git` directory stays writable, so a cell commits in pl
   `.git` in a folder that had none) can be created.
 - **Linux without user namespaces** (partial confinement above): no mount can hold a path read-only, and Landlock
   cannot take a right back. The worktree root, and each folder on the way to a protected path, is granted read only;
-  each of its other entries, as listed at launch, is granted whole. The protected paths that exist, and the whole
-  `.git`, therefore cannot be written, removed, renamed or replaced, and nothing can be created at the root. The price,
-  said in the status: no new file, removal or rename directly at the worktree root, and no commit from the kernel
-  (`git add`, `git commit` and `git checkout` need `.git/index.lock`). An entry the host adds at the root while the
-  kernel runs is not writable to it until the next launch.
+  each of its other entries, as listed at launch, is granted whole, by descriptor opened without following links (a
+  link is never granted beyond itself, whatever is renamed meanwhile). Protected paths are recognized by inode, so
+  another name of one in those folders (a hard link, `.ENV` in a case-insensitive folder) is held too. The protected
+  paths that exist, and the whole `.git`, therefore cannot be written, removed, renamed, replaced or linked elsewhere,
+  and nothing can be created at the root. The price, said in the status: no new file, removal or rename directly at
+  the worktree root, and no commit from the kernel (`git add`, `git commit` and `git checkout` need
+  `.git/index.lock`). An entry the host adds at the root while the kernel runs, or a top-level file it rewrites by
+  atomic rename (an editor's save), is not writable to the kernel until the next launch. Not held: a hard link to a
+  protected file that already exists in a folder writable whole.
 - **Windows**: nothing. An AppContainer's rule on a protected path also denies deleting the children of its folder,
   here `.git`, where git renames and removes its lock files, so no commit could run under it. An unverified version, written
   without a Windows machine and never run, exists behind the experimental flag `sandbox.windows_guard`, off by default
