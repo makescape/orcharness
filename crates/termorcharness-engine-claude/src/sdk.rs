@@ -57,8 +57,9 @@ pub fn program(data: &Path) -> std::io::Result<PathBuf> {
 /// The first bridge found whose metadata ([`METADATA`] beside it) names it and says it
 /// speaks [`PROTOCOL_VERSION`]: one left by an older version in the data folder, which has
 /// none or another protocol, is passed over for the one shipped with the application.
-/// Nothing is run to find out. On Unix a file without an execute bit is no bridge: a copy
-/// left in `0644` would otherwise mask the shipped one and fail at launch.
+/// Nothing is run to find out. On Unix a file this process may not execute is no bridge: a
+/// copy left in `0644`, or one owned by root in `0744` under a user's daemon, would otherwise
+/// mask the shipped one and fail at launch.
 fn choose(candidates: &[PathBuf]) -> std::io::Result<PathBuf> {
     let found: Vec<&PathBuf> = candidates
         .iter()
@@ -82,12 +83,20 @@ fn choose(candidates: &[PathBuf]) -> std::io::Result<PathBuf> {
         })
 }
 
+/// A file this process may execute, as the kernel decides for its effective ids
+/// (`faccessat` with `AT_EACCESS`), not by reading mode bits that belong to another owner.
 fn runnable(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        path.is_file()
+            // SAFETY: `name` is a valid NUL-terminated string that outlives the call.
+            && unsafe {
+                libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS)
+            } == 0
     }
     #[cfg(not(unix))]
     path.is_file()
@@ -210,12 +219,18 @@ mod tests {
         assert!(refused.contains("protocole"), "{refused}");
     }
 
-    /// A copy left without its execute bit, valid metadata and all, would fail at launch
-    /// with `Permission denied`: it is passed over for the shipped bridge.
+    /// A copy this process may not execute, valid metadata and all, would fail at launch
+    /// with `Permission denied`: it is passed over for the shipped bridge. `0655` has execute
+    /// bits, for others than its owner, the user running the test.
     #[cfg(unix)]
     #[test]
     fn a_bridge_without_execute_permission_does_not_mask_the_shipped_one() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no precondition.
+        if unsafe { libc::geteuid() } == 0 {
+            termorcharness_sandbox::testing::skip("root exécute tout fichier qui a un bit x");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let metadata = serde_json::json!({ "executable": "termorcharness-claude-sdk", "protocolVersion": PROTOCOL_VERSION });
         let bridge = |folder: &str, mode: u32| {
@@ -228,8 +243,10 @@ mod tests {
             path
         };
         let copied = bridge("data", 0o644);
+        let others = bridge("others", 0o655);
         let shipped = bridge("shipped", 0o755);
-        assert_eq!(choose(&[copied.clone(), shipped.clone()]).unwrap(), shipped);
-        assert!(choose(&[copied]).is_err());
+        let all = [copied.clone(), others.clone(), shipped.clone()];
+        assert_eq!(choose(&all).unwrap(), shipped);
+        assert!(choose(&[copied, others]).is_err());
     }
 }
