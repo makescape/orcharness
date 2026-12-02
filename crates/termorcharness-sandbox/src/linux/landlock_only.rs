@@ -233,8 +233,10 @@ pub(crate) fn run(plan: &Plan) -> Result<i32, String> {
 
 /// Set by [`orphaned`]: the launcher is gone.
 static ORPHANED: AtomicBool = AtomicBool::new(false);
-/// The keeper's program once forked, 0 before: what [`on_orphaned`] kills at once.
-static PROGRAM: AtomicI32 = AtomicI32::new(0);
+/// A pidfd of the keeper's program once forked, -1 before: what [`on_orphaned`] kills
+/// at once. A pidfd names that process alone: once it is reaped, a signal through it
+/// fails (`ESRCH`) and never reaches another process given the same pid.
+static PROGRAM: AtomicI32 = AtomicI32::new(-1);
 /// Tests only: a descriptor the keeper writes its program's pid to, then pauses
 /// before its wait, so that a test kills the launcher in that window.
 #[cfg(test)]
@@ -251,12 +253,26 @@ fn orphaned() -> libc::c_int {
 /// The program's end then wakes the wait, and every other descendant goes after it.
 extern "C" fn on_orphaned(_: libc::c_int) {
     ORPHANED.store(true, Ordering::SeqCst);
-    let program = PROGRAM.load(Ordering::SeqCst);
-    if program > 0 {
-        // SAFETY: kill is async-signal-safe; the pid is our child, not reaped before
-        // its own end, which this signal only hastens.
-        unsafe { libc::kill(program, libc::SIGKILL) };
+    let pidfd = PROGRAM.load(Ordering::SeqCst);
+    if pidfd >= 0 {
+        // SAFETY: a raw syscall, async-signal-safe, on a pidfd this process owns until
+        // it exits; a program reaped already only makes it fail.
+        unsafe { pidfd_kill(pidfd) };
     }
+}
+
+/// `pidfd_send_signal(pidfd, SIGKILL)`.
+///
+/// # Safety
+/// `pidfd` is a descriptor the caller owns.
+unsafe fn pidfd_kill(pidfd: libc::c_int) {
+    libc::syscall(
+        libc::SYS_pidfd_send_signal,
+        pidfd,
+        libc::SIGKILL,
+        std::ptr::null::<libc::siginfo_t>(),
+        0,
+    );
 }
 
 /// The keeper's side of [`run`]: the program's parent until every descendant is gone.
@@ -292,11 +308,19 @@ fn keep(plan: &Plan, filters: &[BpfProgram], launcher: libc::pid_t) -> i32 {
         0 => std::process::exit(start(plan, filters, keeper)),
         program => program,
     };
-    PROGRAM.store(program, Ordering::SeqCst);
-    // A notice that came before the pid was known: the handler could not kill it.
-    if ORPHANED.load(Ordering::SeqCst) {
+    // SAFETY: plain syscall on our own child, not reaped yet.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, program, 0) } as libc::c_int;
+    if pidfd < 0 {
         // SAFETY: plain syscall on our own child, not reaped yet.
         unsafe { libc::kill(program, libc::SIGKILL) };
+        end_descendants();
+        return SETUP_FAILED;
+    }
+    PROGRAM.store(pidfd, Ordering::SeqCst);
+    // A notice that came before the pidfd was known: the handler could not kill it.
+    if ORPHANED.load(Ordering::SeqCst) {
+        // SAFETY: our own pidfd.
+        unsafe { pidfd_kill(pidfd) };
     }
     forward_signals(program);
     #[cfg(test)]
