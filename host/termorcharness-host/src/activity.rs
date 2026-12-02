@@ -183,19 +183,19 @@ mod tests {
 
     #[test]
     fn the_journal_is_read_for_the_turns_and_the_usage_of_each_engine() {
-        assert_eq!(
-            kinds(),
-            [
-                "turn.started",
-                "budget.usage",
-                "engine.codex.usage",
-                "engine.claude.usage",
-                "engine.openrouter.usage",
-                "engine.opencode.usage",
-                "engine.agy.usage",
-                "engine.openai-compatible.usage"
-            ]
-        );
+        let mut expected = vec![
+            "turn.started",
+            "budget.usage",
+            "engine.codex.usage",
+            "engine.claude.usage",
+            "engine.openrouter.usage",
+            "engine.opencode.usage",
+        ];
+        if cfg!(feature = "agy") {
+            expected.push("engine.agy.usage");
+        }
+        expected.push("engine.openai-compatible.usage");
+        assert_eq!(kinds(), expected);
     }
 
     /// The declarative driver counts like OpenRouter, on the same path, and only when the
@@ -217,11 +217,11 @@ mod tests {
             ),
         ];
         let before = summarize(&others, 0);
-        let providers: Vec<&str> = before.iter().map(|p| p.provider).collect();
-        assert_eq!(
-            providers,
-            ["chatgpt", "claude", "openrouter", "opencode", "agy"]
-        );
+        let mut providers: Vec<&str> = before.iter().map(|p| p.provider).collect();
+        if cfg!(feature = "agy") {
+            assert_eq!(providers.pop(), Some("agy"));
+        }
+        assert_eq!(providers, ["chatgpt", "claude", "openrouter", "opencode"]);
         let mut events = others.to_vec();
         events.push(event(
             DAY_MS,
@@ -236,8 +236,13 @@ mod tests {
             json!({ "usage": { "totalTokens": 40 } }),
         ));
         let after = summarize(&events, 0);
-        assert_eq!(after[..5], before[..], "the registry's rows unchanged");
-        let declarative = &after[5];
+        let registry = before.len();
+        assert_eq!(
+            after[..registry],
+            before[..],
+            "the registry's rows unchanged"
+        );
+        let declarative = &after[registry];
         assert_eq!(declarative.provider, "openai-compatible");
         assert_eq!(declarative.tasks, 1);
         assert_eq!(declarative.days[0].turns, 1);
@@ -268,8 +273,9 @@ mod tests {
                 json!({ "engine": "termorcharness-opencode" }),
             ),
         ];
-        let [chatgpt, claude, _openrouter, opencode, _agy] =
-            <[_; 5]>::try_from(summarize(&events, 120)).unwrap();
+        let [chatgpt, claude, _openrouter, opencode, ..] = &summarize(&events, 120)[..] else {
+            panic!("one row per engine of the registry");
+        };
         assert_eq!((claude.days[0].day, claude.days[0].turns), (1, 1));
         assert_eq!(claude.hours[1], 1);
         assert_eq!((chatgpt.days[0].day, chatgpt.tasks), (1, 1));
@@ -302,8 +308,9 @@ mod tests {
                 json!({ "measured": true, "usage": { "totalTokens": 9 } }),
             ),
         ];
-        let [chatgpt, claude, _openrouter, opencode, _agy] =
-            <[_; 5]>::try_from(summarize(&events, 0)).unwrap();
+        let [chatgpt, claude, _openrouter, opencode, ..] = &summarize(&events, 0)[..] else {
+            panic!("one row per engine of the registry");
+        };
         assert_eq!(chatgpt.days[0].tokens, 30);
         assert_eq!(claude.days[0].tokens, 12);
         assert_eq!(opencode.days[0].tokens, 9);

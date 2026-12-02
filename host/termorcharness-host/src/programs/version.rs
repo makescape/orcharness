@@ -29,8 +29,11 @@ fn key(program: &Path, acp: bool) -> Option<Key> {
 }
 
 pub(crate) fn is_acp(engine: &str) -> bool {
+    #[cfg(feature = "agy")]
+    if termorcharness_engine_acp::native::agent(engine).is_some() {
+        return true;
+    }
     termorcharness_engine_acp::agent(engine).is_some()
-        || termorcharness_engine_acp::native::agent(engine).is_some()
 }
 
 /// Reads the version with the engine's launch policy; `Ok(None)` when it prints none.

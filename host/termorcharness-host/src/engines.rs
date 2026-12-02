@@ -7,6 +7,7 @@
 //! sub-agents may run on any of them their session's isolation allows, and the rest of the host only asks an
 //! [`EngineChoice`] what it can do, never which engine it is.
 mod acp;
+#[cfg(feature = "agy")]
 mod acp_native;
 mod contracts;
 mod isolation;
@@ -453,6 +454,8 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         trial: agent.id != termorcharness_engine_acp::opencode::OPENCODE.id,
         ..acp::entry(agent)
     }));
+    // Native ACP agents: Antigravity alone, on standby, only in a build with `agy`.
+    #[cfg(feature = "agy")]
     engines.extend(acp_native::entries());
     engines
 });
@@ -1358,9 +1361,13 @@ mod tests {
         assert_eq!(EngineChoice::parse("codex").unwrap().id(), "codex");
         assert_eq!(EngineChoice::parse("claude").unwrap().id(), "claude");
         let refused = EngineChoice::parse("api").unwrap_err();
+        let known = match cfg!(feature = "agy") {
+            true => "codex ou claude ou openrouter ou opencode ou agy",
+            false => "codex ou claude ou openrouter ou opencode",
+        };
         assert_eq!(
             refused,
-            "moteur api non branché au harness (codex ou claude ou openrouter ou opencode ou agy)"
+            format!("moteur api non branché au harness ({known})")
         );
         assert!(EngineChoice::parse("").is_err());
     }
@@ -1471,9 +1478,7 @@ mod tests {
     /// The window reads this shape (`isEngineDescriptor` of `platform/harness.ts`).
     #[test]
     fn the_window_reads_each_engine_with_its_logo_account_and_mode_names() {
-        assert_eq!(
-            serde_json::to_value(descriptors()).unwrap(),
-            json!([
+        let mut expected = json!([
                 { "id": "codex", "name": "Codex", "logo": "openai", "provider": "chatgpt",
                   "providerName": "ChatGPT", "accounts": true, "modeNames": {}, "trial": false, "isolation": "kernel",
                   "apiEndpoints": [
@@ -1492,12 +1497,16 @@ mod tests {
                 { "id": "opencode", "name": "OpenCode", "logo": "opencode", "provider": "opencode",
                   "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false,
                   "isolation": "kernel", "apiEndpoints": [], "terminalLogin": true },
+        ]);
+        if cfg!(feature = "agy") {
+            expected.as_array_mut().unwrap().push(json!(
                 { "id": "agy", "name": "Antigravity", "logo": "antigravity", "provider": "agy",
                   "providerName": "Antigravity", "accounts": false, "modeNames": {}, "trial": true, "native": true,
                   "isolation": "native",
-                  "apiEndpoints": [] },
-            ])
-        );
+                  "apiEndpoints": [] }
+            ));
+        }
+        assert_eq!(serde_json::to_value(descriptors()).unwrap(), expected);
     }
 
     /// What each endpoint's engine gets, as the host builds its configuration.
@@ -1558,9 +1567,27 @@ mod tests {
         );
     }
 
+    /// Without the feature `agy`, the registry has no native engine: Antigravity is
+    /// unknown to every path that names an engine, and nothing withholds it.
+    #[cfg(not(feature = "agy"))]
+    #[test]
+    fn a_build_without_agy_knows_no_native_engine() {
+        let kernel = ["codex", "claude", "openrouter", "opencode"];
+        assert_eq!(ENGINE_IDS.as_slice(), kernel);
+        for id in kernel {
+            let engine = EngineChoice::parse(id).unwrap();
+            assert_eq!(engine.agent_engines(), kernel, "{id}");
+            assert!(engine.withheld_engines().is_empty(), "{id}");
+        }
+        let refused = EngineChoice::parse("agy").unwrap_err();
+        assert!(refused.starts_with("moteur agy non branché"), "{refused}");
+        assert!(EngineChoice::of_provider("agy").is_none());
+    }
+
     /// A kernel-isolated session offers every kernel engine of the registry, OpenCode
     /// included, never the native one, which it refuses by name; a native session keeps
     /// every engine but the native ACP agents on trial.
+    #[cfg(feature = "agy")]
     #[test]
     fn delegate_offers_the_engines_its_session_isolation_allows() {
         assert_eq!(
@@ -1610,7 +1637,7 @@ mod tests {
         assert_eq!(view["terminalLogin"], true);
         assert!(view.get("native").is_none(), "{view}");
         // Neither an engine without a setup of termorcharness's nor a native one says so.
-        for id in ["codex", "claude", "openrouter", "agy"] {
+        for id in ENGINE_IDS.iter().filter(|id| **id != "opencode") {
             let view = serde_json::to_value(EngineChoice::parse(id).unwrap().0).unwrap();
             assert!(view.get("terminalLogin").is_none(), "{id}");
         }
