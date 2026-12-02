@@ -15,6 +15,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSyn
 import { basename, join, resolve } from 'node:path'
 // Generated from `termorcharness-rpc`, kept fresh by its test: the manifest announces what the daemon speaks.
 import { PROTOCOL_VERSION } from './packages/harness-client/src/contract'
+import { checkBridge, METADATA, rustProtocol } from './claude-sdk/scripts/bridge-metadata'
 
 const root = import.meta.dir
 const args = process.argv.slice(2)
@@ -61,11 +62,16 @@ if (executables.length !== 1) throw new Error(`cargo reported ${executables.leng
 const [termorcharnessd] = executables
 
 const sdkDir = resolve(option('--sdk') ?? join(root, 'claude-sdk', 'dist'))
-const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string }
+const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string; protocolVersion?: number }
 if (sdkManifest.harnessVersion !== version) throw new Error(`le pont Claude SDK a été construit pour ${sdkManifest.harnessVersion}, pas ${version} : reconstruis-le (cd claude-sdk && bun run build)`)
 if (sdkManifest.target !== target) throw new Error(`le pont Claude SDK de ${sdkDir} vise ${sdkManifest.target}, pas ${target} : reconstruis-le (cd claude-sdk && bun run build)`)
 const sdk = join(sdkDir, sdkManifest.executable)
-if (sha256(sdk) !== sdkManifest.sha256) throw new Error(`${sdk} ne correspond pas à son manifest.json : reconstruis-le`)
+// Never a bridge of another protocol than this harness's: the host would pass it over. The
+// metadata is read once and what is checked is what ships; the binary is checked as copied.
+const protocol = rustProtocol(readFileSync(join(root, 'crates/termorcharness-engine-claude/src/sdk.rs'), 'utf8'))
+const bridgeMetadata = join(sdkDir, METADATA)
+if (!existsSync(bridgeMetadata)) throw new Error(`${bridgeMetadata} absent : reconstruis le pont (cd claude-sdk && bun run build)`)
+const sdkMetadata = checkBridge(JSON.parse(readFileSync(bridgeMetadata, 'utf8')), sdkManifest, protocol)
 
 const id = 'termorcharness'
 const out = resolve(option('--out') ?? join(root, 'dist', 'packages'))
@@ -84,6 +90,15 @@ for (const [source, path] of [[termorcharnessd, program], [sdk, `bin/termorcharn
   copyFileSync(source, destination)
   chmodSync(destination, 0o755)
   files[path] = { sha256: sha256(destination), executable: true }
+}
+const shippedBridge = files[`bin/termorcharness-claude-sdk${suffix}`].sha256
+if (shippedBridge !== sdkMetadata.sha256) throw new Error(`${sdk} ne correspond pas à son ${METADATA} ni à son manifest.json : reconstruis-le`)
+// Beside the bridge, as the host reads it (`sdk.rs`): the metadata checked above.
+{
+  const destination = join(staging, 'bin', METADATA)
+  writeFileSync(destination, `${JSON.stringify({ ...sdkMetadata, executable: `termorcharness-claude-sdk${suffix}` }, null, 2)}\n`)
+  chmodSync(destination, 0o644)
+  files[`bin/${METADATA}`] = { sha256: sha256(destination), executable: false }
 }
 // Apache-2.0, section 4: whoever receives the package receives the licence and the notice;
 // and the MIT text of the models.dev catalog, which `termorcharnessd` embeds.

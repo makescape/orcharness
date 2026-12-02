@@ -114,6 +114,7 @@ impl WorkerSource for HostWorkers {
                 system: None,
                 placement: placement::Placement::Worktree,
                 permission_mode: Default::default(),
+                reopen_mode: None,
                 worker: Some(Worker {
                     task,
                     notes: start.notes,

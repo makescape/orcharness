@@ -33,6 +33,15 @@ impl Harness {
         self.check_runtime_room(task, &prompt)?;
         engine.reserve_runtime_session()?;
         self.save_runtime(task, engine, false)?;
+        // Journaled before the prompt leaves, so that a crash right after the send still
+        // names what the engine may have kept of it: an id chosen ahead (Claude Code's, before
+        // its process starts), then the session the engine opens without a prompt (`warm`, an
+        // ACP agent's `session/new`).
+        if engine.loads_sessions() {
+            self.record_engine_session(&task.id, engine)?;
+            engine.warm()?;
+            self.record_engine_session(&task.id, engine)?;
+        }
         let started = engine.start_turn(&prompt);
         // The session it opened, journaled even when the turn fails after (a refused model).
         self.record_engine_session(&task.id, engine)?;

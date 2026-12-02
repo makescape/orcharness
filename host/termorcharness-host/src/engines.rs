@@ -115,6 +115,10 @@ pub struct Connection<'a> {
     /// that can start what [`Engine::warm`] starts while it connects does so. Never a
     /// prompt.
     pub ahead: bool,
+    /// The engine of a task's session: an engine that can keep its sessions does, so that
+    /// the task goes on in it when reopened or restarted. Never a sub-agent's, whose
+    /// session the task never journals nor removes.
+    pub sessions: bool,
 }
 
 /// One engine of the registry: what the window shows of it, and how the host
@@ -828,7 +832,7 @@ pub fn connect(
 ) -> Result<Box<dyn Engine>, String> {
     connect_ahead(
         choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, mcp,
-        program, false,
+        program, false, false,
     )
 }
 
@@ -846,6 +850,7 @@ pub(crate) fn connect_ahead(
     mcp: bool,
     program: Option<Choice>,
     ahead: bool,
+    sessions: bool,
 ) -> Result<Box<dyn Engine>, String> {
     termorcharness_sandbox::require().map_err(|e| e.to_string())?;
     let capabilities = Capabilities {
@@ -869,6 +874,7 @@ pub(crate) fn connect_ahead(
         rules,
         program,
         ahead,
+        sessions,
     })
 }
 
@@ -997,6 +1003,10 @@ fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
         config.program = vec![chosen.path.clone().into_os_string()];
     }
     config.mode = ClaudeMode::Termorcharness;
+    // A task's sessions are kept, so that it goes on in its own when reopened or restarted:
+    // in termorcharness's folder of the account (`CLAUDE_CONFIG_DIR`), removed with the task.
+    // Never in the machine's `~/.claude`, the CLI login's own folder.
+    config.persist_session = at.sessions;
     config.capabilities = at.capabilities;
     config.sandbox = at.sandbox.clone();
     config.extra_instructions = at.notes.clone();
@@ -1388,6 +1398,7 @@ mod tests {
             rules: None,
             program: None,
             ahead: false,
+            sessions: false,
         };
         let ttl = |at: &Connection<'_>| {
             let mut config = claude_config(at)?;

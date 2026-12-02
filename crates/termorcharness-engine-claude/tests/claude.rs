@@ -56,6 +56,7 @@ impl Fake {
         std::env::remove_var("FAKE_INTERRUPT_IGNORE");
         std::env::remove_var("FAKE_LIFETIME");
         std::env::remove_var("FAKE_MODE_FAIL");
+        std::env::remove_var("FAKE_RESUME_FAIL");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
             termorcharness_engine_claude::CLAUDE_VERSION,
@@ -3212,4 +3213,179 @@ fn images_of_a_prompt_that_failed_before_its_frame_are_not_sent_by_the_next_one(
         .unwrap_or_default();
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0]["message"]["content"], "Sans image");
+}
+
+/// argv of every `-p` process, in order.
+fn agent_argvs(fake: &Fake) -> Vec<Vec<String>> {
+    fake.log()
+        .into_iter()
+        .filter_map(|e| e.get("argv").cloned())
+        .map(|a| {
+            a.as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|a| a.first().map(String::as_str) == Some("-p"))
+        .collect()
+}
+
+fn flag(argv: &[String], name: &str) -> Option<String> {
+    argv.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+/// A kept session (`persist_session`) is opened with its own id (`--session-id`), journaled
+/// with the notes of its instructions and the folder of its transcript. A new engine loads
+/// it (`--resume`) with those notes, not the recap it was connected with, says so with its
+/// first prompt, and counts its cost from the journaled total: Claude Code's
+/// `total_cost_usd` goes on from the earlier turns.
+#[test]
+fn a_kept_session_is_resumed_by_a_new_engine_with_its_notes_and_from_its_cost() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-kept", "HEAD").unwrap();
+    let mut config = fake.config.clone();
+    config.persist_session = true;
+    config.extra_instructions = Some("NOTES-OF-THE-SESSION".into());
+    let mut first = ClaudeEngine::connect(config.clone(), Duration::from_secs(20)).unwrap();
+    first.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Premier MARQUEUR-A", &mut first)
+        .unwrap();
+    let session = first.session_id().unwrap().to_owned();
+    assert_eq!(session.len(), 36, "{session}");
+    drop(first);
+    let argv = &agent_argvs(&fake)[0];
+    assert_eq!(
+        flag(argv, "--session-id").as_deref(),
+        Some(session.as_str())
+    );
+    assert!(
+        !argv.iter().any(|a| a == "--no-session-persistence"),
+        "{argv:?}"
+    );
+    let events = harness.journal().task_events("claude-kept").unwrap();
+    let opened = termorcharness_core::harness::native_session(&events, "claude").unwrap();
+    assert_eq!(opened.id, session);
+    assert_eq!(opened.notes.as_deref(), Some("NOTES-OF-THE-SESSION"));
+    assert_eq!(opened.cost, Some(0.01));
+    let recorded = events
+        .iter()
+        .find(|e| e.kind == "engine.claude.session")
+        .unwrap();
+    assert_eq!(
+        recorded.payload["caches"],
+        serde_json::json!([config.config_dir.join("projects")])
+    );
+
+    config.extra_instructions = Some("RECAP-NOT-WANTED".into());
+    let mut second = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
+    second.set_cwd(task.worktree.path.clone());
+    second.set_session_cost(0.01);
+    second.set_loaded_notes(opened.notes.clone());
+    second.restore_session(&session).unwrap();
+    harness.run_turn(&mut task, "Suite", &mut second).unwrap();
+
+    let argvs = agent_argvs(&fake);
+    assert_eq!(argvs.len(), 2, "{argvs:?}");
+    assert_eq!(
+        flag(&argvs[1], "--resume").as_deref(),
+        Some(session.as_str())
+    );
+    assert_eq!(flag(&argvs[1], "--session-id"), None);
+    let system = flag(&argvs[1], "--append-system-prompt").unwrap();
+    assert!(system.contains("NOTES-OF-THE-SESSION"), "{system}");
+    assert!(!system.contains("RECAP-NOT-WANTED"), "{system}");
+    assert_eq!(
+        fake.entry("history"),
+        serde_json::json!(["Premier MARQUEUR-A"])
+    );
+    let prompts = prompts(&fake);
+    assert!(
+        prompts[1].starts_with(termorcharness_core::engine::RESUMED_NOTE)
+            && prompts[1].ends_with("Suite"),
+        "{prompts:?}"
+    );
+    let costs: Vec<(Value, Value)> = harness
+        .journal()
+        .task_events("claude-kept")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "engine.claude.usage")
+        .map(|e| {
+            (
+                e.payload["costUsd"].clone(),
+                e.payload["sessionCostUsd"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        costs,
+        [
+            (serde_json::json!(0.01), serde_json::json!(0.01)),
+            (serde_json::json!(0.01), serde_json::json!(0.02))
+        ]
+    );
+    let sessions = kinds(&harness, "claude-kept")
+        .into_iter()
+        .filter(|k| k == "engine.claude.session")
+        .count();
+    assert_eq!(sessions, 1, "the loaded session is the same");
+}
+
+/// A session Claude Code no longer has is refused once (it ends at once, as Claude Code
+/// does), never tried again by that engine, which goes on in a new session of its own with
+/// the notes it was connected with; the refusal is journaled with its first turn.
+#[test]
+fn a_session_claude_code_lost_is_refused_once_and_a_new_one_starts() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-lost", "HEAD").unwrap();
+    let mut config = fake.config.clone();
+    config.persist_session = true;
+    config.extra_instructions = Some("THE-RECAP".into());
+    let mut engine = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let lost = "00000000-0000-4000-a000-000000000000";
+    engine.set_loaded_notes(Some("OLD-NOTES".into()));
+    let refused = engine.restore_session(lost).unwrap_err().0;
+    assert!(refused.contains("No conversation found"), "{refused}");
+    assert!(engine.restore_session(lost).is_err(), "one attempt");
+    assert!(engine.exited().is_none(), "the engine itself did not end");
+    harness.run_turn(&mut task, "Suite", &mut engine).unwrap();
+    let argvs = agent_argvs(&fake);
+    assert_eq!(argvs.len(), 2, "{argvs:?}");
+    let fresh = flag(&argvs[1], "--session-id").unwrap();
+    assert_ne!(fresh, lost);
+    assert_eq!(engine.session_id(), Some(fresh.as_str()));
+    let system = flag(&argvs[1], "--append-system-prompt").unwrap();
+    assert!(
+        system.contains("THE-RECAP") && !system.contains("OLD-NOTES"),
+        "{system}"
+    );
+    assert!(!prompts(&fake)[0].contains(termorcharness_core::engine::RESUMED_NOTE));
+    let refusal = harness
+        .journal()
+        .task_events("claude-lost")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "engine.claude.resume")
+        .expect("refusal journaled");
+    assert_eq!(refusal.payload["sessionId"], lost);
+    assert_eq!(refusal.payload["loaded"], false);
 }

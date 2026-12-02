@@ -1,38 +1,94 @@
 //! The engine's own session of a task, for an engine that loads one back
-//! ([`Engine::loads_sessions`], an ACP agent declaring `loadSession`): journaled as
-//! `engine.<id>.session` when the session is opened or loaded, whatever the turn that
-//! follows does, and read back when the task reopens.
+//! ([`Engine::loads_sessions`]: an ACP agent declaring `loadSession`, Claude Code with its
+//! sessions kept): journaled as `engine.<id>.session` when the session is opened or loaded,
+//! whatever the turn that follows does, and read back when the task reopens or its engine
+//! starts again. The files the engine keeps of it go with the task.
 use super::super::{Harness, HarnessError};
 use crate::engine::Engine;
 use serde_json::json;
+use std::path::PathBuf;
 use termorcharness_store::journal::Event;
 
+/// The session a task last ran in on one engine, as the journal names it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeSession {
+    pub id: String,
+    /// The most its usage said that session cost (`sessionUsd` of an ACP agent,
+    /// `sessionCostUsd` of Claude Code, in `engine.<id>.usage`).
+    pub cost: Option<f64>,
+    /// The notes its instructions were built with ([`Engine::session_notes`]), journaled
+    /// with it by an engine that reads its instructions again at each start.
+    pub notes: Option<String>,
+}
+
+/// What ends every native session the task had before it: the folder went back
+/// (`checkpoint.restored`) or moved (`task.rebased`), so those sessions hold turns whose files
+/// are gone; the permission mode changed (`task.mode_changed`), so their instructions name
+/// another mode; the task changed engine or account (`task.engine_changed`), so the turns
+/// run elsewhere are not in them. The recap has all of it.
+const ENDS_SESSIONS: &[&str] = &[
+    "checkpoint.restored",
+    "task.rebased",
+    "task.mode_changed",
+    "task.engine_changed",
+];
+
+/// A task none of whose sessions is ever loaded again: it saw a secret (`task.tainted`), or
+/// one of its messages held a value the journal masks (`secretInMessage` of
+/// `turn.started`). The engine's transcript keeps such values unmasked; the recap does not.
+pub fn native_resume_barred(events: &[Event]) -> bool {
+    events.iter().any(|e| {
+        e.kind == "task.tainted"
+            || (e.kind == "turn.started" && e.payload["secretInMessage"] == true)
+    })
+}
+
 /// The session of `engine` the journal says the task last ran in (its last
-/// `engine.<id>.session`), with the most its usage said that session cost (`sessionUsd`
-/// of `engine.<id>.usage`). None once the task changed engine after it (the turns run
-/// elsewhere are not in that session, the recap has them), or once a checkpoint was
-/// restored (the session holds turns whose files are gone, the recap says the folder
-/// went back).
-pub fn native_session(events: &[Event], engine: &str) -> Option<(String, Option<f64>)> {
+/// `engine.<id>.session`), with its cost baseline: the `sessionUsd` journaled with it, and
+/// the most its usage said since. None when the task may not resume natively
+/// ([`native_resume_barred`]), or once something ended its sessions ([`ENDS_SESSIONS`]):
+/// a session journaled before that never counts again, even journaled anew after it.
+pub fn native_session(events: &[Event], engine: &str) -> Option<NativeSession> {
+    if native_resume_barred(events) {
+        return None;
+    }
     let (opened, usage) = (
         format!("engine.{engine}.session"),
         format!("engine.{engine}.usage"),
     );
-    let mut found: Option<(String, Option<f64>)> = None;
+    let mut found: Option<NativeSession> = None;
+    let (mut seen, mut ended) = (Vec::<String>::new(), Vec::<String>::new());
     for event in events {
-        if event.kind == "task.engine_changed" || event.kind == "checkpoint.restored" {
+        if ENDS_SESSIONS.contains(&event.kind.as_str()) {
             found = None;
+            ended.append(&mut seen);
         } else if event.kind == opened {
-            if let Some(id) = event.payload["sessionId"].as_str() {
-                if found.as_ref().is_none_or(|(known, _)| known != id) {
-                    found = Some((id.to_owned(), None));
-                }
+            let Some(id) = event.payload["sessionId"].as_str() else {
+                continue;
+            };
+            if ended.iter().any(|old| old == id) {
+                continue;
             }
-        } else if event.kind == usage {
-            if let (Some((_, cost)), Some(usd)) =
+            seen.push(id.to_owned());
+            if found.as_ref().is_none_or(|known| known.id != id) {
+                found = Some(NativeSession {
+                    id: id.to_owned(),
+                    cost: None,
+                    notes: event.payload["notes"].as_str().map(str::to_owned),
+                });
+            }
+            if let (Some(session), Some(usd)) =
                 (found.as_mut(), event.payload["sessionUsd"].as_f64())
             {
-                *cost = Some(cost.map_or(usd, |known| known.max(usd)));
+                session.cost = Some(session.cost.map_or(usd, |known| known.max(usd)));
+            }
+        } else if event.kind == usage {
+            let payload = &event.payload;
+            let usd = payload["sessionUsd"]
+                .as_f64()
+                .or_else(|| payload["sessionCostUsd"].as_f64());
+            if let (Some(session), Some(usd)) = (found.as_mut(), usd) {
+                session.cost = Some(session.cost.map_or(usd, |known| known.max(usd)));
             }
         }
     }
@@ -42,7 +98,9 @@ pub fn native_session(events: &[Event], engine: &str) -> Option<(String, Option<
 impl Harness {
     /// Journals the session `engine` has open (`engine.<id>.session`) when the journal does
     /// not already name it the task's: called once it is opened ahead, loaded, or at the
-    /// start of a turn, before anything of that turn can fail.
+    /// start of a turn, before anything of that turn can fail. With it, the notes of its
+    /// instructions and the folders where the engine keeps its files
+    /// ([`Engine::runtime_cache_paths`]), removed with the task.
     pub fn record_engine_session(
         &self,
         task_id: &str,
@@ -54,16 +112,67 @@ impl Harness {
         let Some(session) = engine.runtime_session() else {
             return Ok(());
         };
+        // Once per session id: one journaled before a restore never comes back after it.
         let events = self.journal.task_events(task_id)?;
-        if native_session(&events, engine.id()).is_some_and(|(known, _)| known == session) {
+        let kind = format!("engine.{}.session", engine.id());
+        if events
+            .iter()
+            .any(|e| e.kind == kind && e.payload["sessionId"] == session.as_str())
+        {
             return Ok(());
         }
-        self.record_engine_fact(
-            task_id,
-            engine.id(),
-            "session",
-            json!({ "sessionId": session }),
-        )
+        let mut payload = json!({ "sessionId": session });
+        // Its cost baseline, so that a resume finds it even before its next usage.
+        if let Some(usd) = engine.session_cost() {
+            payload["sessionUsd"] = json!(usd);
+        }
+        if let Some(notes) = engine.session_notes() {
+            payload["notes"] = json!(notes);
+        }
+        let caches = engine.runtime_cache_paths();
+        if !caches.is_empty() {
+            payload["caches"] = json!(caches);
+        }
+        self.record_engine_fact(task_id, engine.id(), "session", payload)
+    }
+
+    /// A task that may not resume natively ([`native_resume_barred`]) leaves nothing of its
+    /// sessions behind once closed: its transcripts go at once, not with the task. Called at
+    /// its close, and again when it reopens, for an app that quit before its close ended.
+    pub fn forget_barred_sessions(&self, task_id: &str) -> Result<(), HarnessError> {
+        let events = self.journal.task_events(task_id)?;
+        if native_resume_barred(&events) {
+            self.delete_native_sessions(task_id, &events)?;
+        }
+        Ok(())
+    }
+
+    /// Removes what the engines kept of every session the task journaled with its folders
+    /// (`caches` of `engine.<id>.session`): only that session's own files, under a root
+    /// termorcharness controls ([`super::super::runtime::delete_session_files`]).
+    pub(in crate::harness) fn delete_native_sessions(
+        &self,
+        task_id: &str,
+        events: &[Event],
+    ) -> Result<(), HarnessError> {
+        let sessions = events
+            .iter()
+            .filter(|e| e.kind.starts_with("engine.") && e.kind.ends_with(".session"));
+        for event in sessions {
+            let Some(session) = event.payload["sessionId"].as_str() else {
+                continue;
+            };
+            let caches = event.payload["caches"].as_array().into_iter().flatten();
+            for path in caches.filter_map(|p| p.as_str()) {
+                super::super::runtime::delete_session_files(
+                    &self.config.data_dir,
+                    task_id,
+                    PathBuf::from(path),
+                    session.to_owned(),
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -89,7 +198,9 @@ mod tests {
     fn a_reopened_task_loads_the_last_session_its_engine_opened() {
         let opened = |id: &str| event("engine.opencode.session", json!({ "sessionId": id }));
         let usage = |usd: f64| event("engine.opencode.usage", json!({ "sessionUsd": usd }));
-        let session = |events: &[Event]| native_session(events, "opencode");
+        let session = |events: &[Event]| {
+            native_session(events, "opencode").map(|found| (found.id, found.cost))
+        };
         assert_eq!(session(&[]), None);
         assert_eq!(session(&[opened("A")]), Some(("A".into(), None)));
         // Only `session` names it: an `init` left for display is not the source.
@@ -122,5 +233,70 @@ mod tests {
             Some(("D".into(), None))
         );
         assert_eq!(native_session(&[opened("A")], "codex"), None);
+    }
+
+    /// Claude Code's session: its notes come with it, and its running total
+    /// (`sessionCostUsd` of `engine.claude.usage`) is where a loaded one counts from.
+    #[test]
+    fn a_claude_session_keeps_its_notes_and_its_running_total() {
+        let events = [
+            event(
+                "engine.claude.session",
+                json!({ "sessionId": "A", "notes": "N" }),
+            ),
+            event("engine.claude.usage", json!({ "sessionCostUsd": 0.01 })),
+            event("engine.claude.usage", json!({ "sessionCostUsd": 0.02 })),
+        ];
+        assert_eq!(
+            native_session(&events, "claude"),
+            Some(NativeSession {
+                id: "A".into(),
+                cost: Some(0.02),
+                notes: Some("N".into()),
+            })
+        );
+    }
+
+    /// A restore, a rebase or a mode change ends the sessions before it: one of them journaled
+    /// again after it (the engine kept running) is never the one a task loads back.
+    #[test]
+    fn a_session_from_before_a_restore_never_counts_again() {
+        let opened = |id: &str| event("engine.claude.session", json!({ "sessionId": id }));
+        for kind in ["checkpoint.restored", "task.rebased", "task.mode_changed"] {
+            let ended = event(kind, json!({}));
+            let session = |events: &[Event]| native_session(events, "claude").map(|s| s.id);
+            assert_eq!(
+                session(&[opened("A"), ended.clone(), opened("A")]),
+                None,
+                "{kind}"
+            );
+            assert_eq!(
+                session(&[opened("A"), ended.clone(), opened("A"), opened("B")]),
+                Some("B".into()),
+                "{kind}"
+            );
+        }
+    }
+
+    /// A task that saw a secret, or whose message held a masked value, never loads a session.
+    #[test]
+    fn a_task_with_a_secret_never_resumes_natively() {
+        let opened = event("engine.claude.session", json!({ "sessionId": "A" }));
+        let tainted = event("task.tainted", json!({ "source": {} }));
+        let masked = event("turn.started", json!({ "secretInMessage": true }));
+        let clean = event("turn.started", json!({ "consigne": "x" }));
+        assert!(native_session(&[clean.clone(), opened.clone()], "claude").is_some());
+        assert_eq!(native_session(&[opened.clone(), tainted], "claude"), None);
+        assert_eq!(native_session(&[masked, opened], "claude"), None);
+    }
+
+    /// The cost journaled with the session id is its baseline before any usage of it.
+    #[test]
+    fn the_cost_journaled_with_a_session_is_its_baseline() {
+        let opened = event(
+            "engine.claude.session",
+            json!({ "sessionId": "A", "sessionUsd": 0.5 }),
+        );
+        assert_eq!(native_session(&[opened], "claude").unwrap().cost, Some(0.5));
     }
 }

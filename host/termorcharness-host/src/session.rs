@@ -68,6 +68,10 @@ pub struct Spec {
     pub placement: Placement,
     /// For a new task; a reopened one follows its journal.
     pub permission_mode: PermissionMode,
+    /// For a reopened task: the mode its resume request names (else its first turn's), set
+    /// before its engine starts, so that a change of mode ends native resume before any
+    /// session is loaded.
+    pub reopen_mode: Option<PermissionMode>,
     /// For [`Origin::Worker`]: its task.
     pub worker: Option<Worker>,
     pub system: Option<termorcharness_core::harness::systems::BoundSystem>,
@@ -419,6 +423,16 @@ impl Session {
             (Some(queue), Origin::Reopen) => queue.reopen(&spec.task_id, first)?,
             _ => vec![(first, None)],
         };
+        // The mode the resume request names (the last turn), else the first turn's: set before
+        // the engine starts, so that a session of another mode is never loaded, not even for a
+        // turn recovered ahead of the request. That turn still runs in its own mode, never
+        // wider, which it sets when it starts.
+        if spec.origin == Origin::Reopen {
+            spec.reopen_mode = initial
+                .last()
+                .and_then(|(turn, _)| turn.permission_mode)
+                .or_else(|| initial.first().and_then(|(turn, _)| turn.permission_mode));
+        }
         let (commands, inbox) = mpsc::channel();
         shared
             .admission
@@ -897,6 +911,18 @@ fn run(
     ) {
         return shared.set(TaskState::Failed, Some(error.to_string()));
     }
+    // Reopened in another mode than the journal's: a mode change, journaled before the engine
+    // starts, so that it starts from the recap with that mode's notes, never in a session
+    // whose instructions name the old mode.
+    if let Some(mode) = spec.reopen_mode.filter(|mode| *mode != task.mode()) {
+        if let Err(error) = harness.set_mode(&mut task, mode) {
+            let _ = harness.close_task(task);
+            return shared.set(
+                state_after_engine_failure(spec.origin),
+                Some(error.to_string()),
+            );
+        }
+    }
     *shared.interrupter.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.interrupter());
     // A sub-agent's kernel is read-only, which an SSH host left without sandbox (`host`)
     // cannot enforce: no `delegate` there. With Landlock, as in the Linux app.
@@ -1105,6 +1131,10 @@ fn run(
                 let restored = harness
                     .restore_checkpoint(&mut task, &checkpoint)
                     .map_err(|e| e.to_string());
+                // The engine's conversation holds turns whose files are gone.
+                if restored.is_ok() {
+                    engine.end_conversation();
+                }
                 let _ = answer.send(restored);
                 continue;
             }
@@ -1112,6 +1142,10 @@ fn run(
                 let rebased = harness
                     .rebase_checkpoint(&mut task, with_conflicts)
                     .map_err(|e| e.to_string());
+                // The files its conversation worked on moved under it.
+                if rebased.is_ok() {
+                    engine.end_conversation();
+                }
                 let _ = answer.send(rebased);
                 continue;
             }

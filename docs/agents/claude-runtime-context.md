@@ -89,13 +89,15 @@ Paths below are relative to the repository root, as seen in the working tree on 
 | Tools and permissions | `crates/termorcharness-engine-claude/src/engine/control.rs`, `crates/termorcharness-core/src/harness/turn/mod.rs` | We already run our tools; Claude waits for their result |
 | Active conversation | `crates/termorcharness-engine-claude/src/engine/mod.rs` | The same process receives successive messages and retains its context |
 | Durable history | `crates/termorcharness-store/src/transcript/`, journal | Redacted audit source; transcript is a projection with capped blocks |
-| Restart and reopen | `crates/termorcharness-core/src/harness/resume/recap.rs`, `host/termorcharness-host/src/engine_restart.rs` | New engine supplied with a recap, not native resume |
+| Restart and reopen | `crates/termorcharness-core/src/harness/resume/recap.rs`, `host/termorcharness-host/src/engine_restart.rs` | Since 01/12/2026, Claude Code resumes its kept session (`--resume`); the recap after an engine switch, a restore or a refused resume ([task-runtime.md](task-runtime.md#history-and-resume)) |
 | Context measurement | `crates/termorcharness-engine-claude/src/engine/mod.rs`, `docs/agents/context-usage.md` | Reads native context; not a message selection policy |
 | End of turn | `crates/termorcharness-core/src/harness/turn/mod.rs` | `EngineStep::Done` ends the turn without independently checking the whole objective |
 
 Our command already uses `--tools ""`, a controlled MCP server, `--strict-mcp-config`, `--setting-sources=` and
-`--safe-mode`. It also uses `--no-session-persistence`. This last flag prevents native persistence on disk, not context
-retention in the active process.
+`--safe-mode`. Since 01/12/2026 a task's session is kept on disk, in termorcharness's folder of the account, and
+removed with the task; `--no-session-persistence` stays for the CLI account (the machine's `~/.claude`), sub-agents,
+auxiliary sessions and web searches. That flag prevents native persistence on disk, not context retention in the active
+process.
 
 The current recap notably keeps requests and latest answers, failures, interruptions and changed files, with a budget
 of 12,000 characters and excerpts capped at 2,000. It does not replay the entire tool chain. It remains a useful fallback,
@@ -111,10 +113,11 @@ memory.
 1. **Shared durable context.** Define a versioned representation of messages, tool calls/results, attachments, engine
    changes and interruptions. The journal remains the audit source; the context projection must respect masking, taint
    and image limits. Do not blindly reuse displayable JSONL as a replayable native payload.
-2. **Native Claude resume.** Evaluate private persistence per task and instance, with the session ID associated with the
-   journal. Persistence concerns sensitive data not necessarily redacted by our journal: access rights, engine profile,
-   retention, deletion, forks, SSH and backups must be defined before removing `--no-session-persistence`. Incompatible
-   state returns an error or makes an explicit switch to the recap.
+2. **Native Claude resume.** Done on 01/12/2026: private persistence in the account's folder under the data folder,
+   the session ID journaled with the task, deleted with it (and by a factory reset), never on the CLI account; a fork
+   does not reuse it; a refused resume switches to the recap. A task whose message held a masked value, or that is
+   tainted, never resumes natively and loses its transcripts when it closes. Not settled: retention of the transcripts of
+   a task kept for a long time, and backups of the data folder, which hold them unredacted.
 3. **Our own compaction.** Choose thresholds based on measured context, keep recent exchanges and summarize objectives,
    decisions, evidence, errors and remaining work. Save the new context before switching. Disable native compaction only
    when this path is reliable. Use documented controls and native branch/resume operations; do not manually rewrite

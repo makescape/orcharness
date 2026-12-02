@@ -21,6 +21,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 
+/// Removes `session`'s own files under the folder where its engine keeps them (`path`,
+/// Claude Code's `projects`), with the checks the runtime's caches get.
+pub(super) fn delete_session_files(
+    data: &std::path::Path,
+    task_id: &str,
+    path: PathBuf,
+    session: String,
+) -> std::io::Result<()> {
+    context::delete_cache(data, task_id, &context::Cache { path, session })
+}
+
 pub fn runtime_session_key(task_id: &str) -> String {
     format!("termorcharness-task-{}", digest(task_id))
 }
@@ -139,8 +150,12 @@ impl Harness {
             .collect();
         let state = context::load(&self.runtime_path(task, engine))?;
         let current_boundary = boundary(&previous);
+        // An engine already on a session of its own (Claude Code's id is chosen ahead, and a
+        // refused load leaves it on a new one) does not hold the indexed one: rebuilt.
+        let own = engine.runtime_session();
         let coherent = state.as_ref().filter(|s| {
-            s.identity == digest(&engine.runtime_identity())
+            own.as_ref().is_none_or(|own| *own == s.session)
+                && s.identity == digest(&engine.runtime_identity())
                 && s.boundary == current_boundary
                 && previous
                     .iter()
@@ -149,12 +164,17 @@ impl Harness {
         });
         let mut coherent = coherent;
         if engine.supports_native_resume() && engine.runtime_session().is_none() {
+            // Only the session `native_session` chooses is ever loaded again, here as by the
+            // host: none after a restore, a rebase, a mode or engine change, nor for a task
+            // that saw a secret. Another one indexed here is rebuilt below instead.
+            let journaled = self.journal.task_events(&task.id)?;
+            let chosen = super::native_session(&journaled, engine.id());
+            if coherent.is_some_and(|state| chosen.as_ref().is_none_or(|c| c.id != state.session)) {
+                coherent = None;
+            }
             if let Some(state) = coherent {
                 // Its journaled cost is where the loaded session counts from.
-                let journaled = self.journal.task_events(&task.id)?;
-                if let Some((_, Some(usd))) = super::native_session(&journaled, engine.id())
-                    .filter(|(session, _)| *session == state.session)
-                {
+                if let Some(usd) = chosen.and_then(|found| found.cost) {
                     engine.set_session_cost(usd);
                 }
                 match engine.restore_session(&state.session) {

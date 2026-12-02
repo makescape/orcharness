@@ -177,6 +177,11 @@ const RESTARTED: &str =
     change of the earlier turns. The Python kernel was not restarted with the engine: what \
     earlier cells kept in memory is still there, unless a cell result says the kernel restarted.";
 
+const RENEWED: &str = "Your earlier conversation was ended because the task folder was \
+    restored to a checkpoint or rebased: it held turns whose files are gone or moved. Below is \
+    what the journal kept of it. The worktree holds the files as they are now. The Python \
+    kernel may be new: inspect its state before relying on earlier variables.";
+
 /// Share of a reopened fork's recap given to the recap it started with.
 const FORKED_MAX_CHARS: usize = RECAP_MAX_CHARS / 3;
 
@@ -193,6 +198,12 @@ pub fn recap(events: &[Event]) -> String {
 /// as [`recap`], but the kernel and its state are still there.
 pub fn restart_recap(events: &[Event]) -> String {
     recap_after(RESTARTED, events)
+}
+
+/// The recap a new engine reads after a checkpoint restore or a rebase of an open task
+/// ended the conversation of the one before.
+pub fn renewed_recap(events: &[Event]) -> String {
+    recap_after(RENEWED, events)
 }
 
 fn recap_after(head: &str, events: &[Event]) -> String {

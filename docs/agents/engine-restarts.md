@@ -23,18 +23,29 @@ MCP servers, before the model, and after a failed turn. Death between turns: `ta
 Death during a turn: the turn fails (`turn.failed`, raw engine error), then `task.engine_exited` with that turn number; the
 session error becomes "Codex s’est arrêté pendant le tour (code 3 · fin de flux · …). Le prochain message le relance, avec
 un résumé des tours précédents." (Codex stopped during the turn (code 3 · end of stream · …). The next message restarts it,
-with a summary of previous turns.) The failed turn is never replayed: the next user message restarts it. If stopped by
-termorcharness (cap, refusal), the turn's error remains its own.
+with a summary of previous turns.) For an engine that keeps its sessions (below) it ends "Le prochain message le relance,
+dans sa conversation, ou avec un résumé des tours précédents s’il ne peut pas la reprendre." (The next message restarts
+it, in its conversation, or with a summary of previous turns if it cannot take it back.) The failed turn is never
+replayed: the next user message restarts it. If stopped by termorcharness (cap, refusal), the turn's error remains its own.
 
-**Resume.** Native resume is not used for a restart: termorcharness opens Codex threads as `ephemeral`, launches Claude Code with
-`--no-session-persistence`, and an ACP agent on `session/new` (a reopened task loads an ACP agent's session with `session/load`
-since 01/12/2026, [acp-agents.md](acp-agents.md); a restart does not). The closest resume is
-therefore an engine switch: a new engine, its program chosen again (`engine.<id>.program` journaled again), receiving in its
-notes `restart_recap` (`termorcharness-core`, `resume/recap.rs`): turns from the journal as on reopen, prefaced with "Your engine
-process stopped and termorcharness started a new one… The Python kernel was not restarted with the engine". The task's kernel,
-cards, budget and worktree remain: only the engine is new. A worker keeps its coordinator note before this summary. The last
-selected model (`Turn.model`) is reapplied. `task.engine_restarted` journals `number` (session restarts), `recent` (counted
-in the window), `max`, `windowSecs`, `resume: "recap"` and the summary given to the engine.
+**Resume.** Since 01/12/2026 (parity gap 2) a restarted engine goes on in its own conversation when it keeps its
+sessions (`Engine::loads_sessions`): Claude Code and an ACP agent that declares `loadSession` (OpenCode). The new engine is
+connected with `restart_recap` in its notes, as before, then `resume_natively` (`engine_restart.rs`) loads the session the
+journal names (`native_session`: the last `engine.<id>.session`, none after a change of engine, account or permission mode, a
+checkpoint restore or a rebase, nor for a task that saw a secret; [task-runtime.md](task-runtime.md#history-and-resume)), with the notes that session was opened with and its journaled cost: one attempt. Loaded, the
+recap is never used, `engine.<id>.resume` is journaled, and the first prompt starts with `RESUMED_NOTE`
+(`termorcharness-core`, `engine.rs`: the conversation is restored, the Python kernel may be new). A session the engine
+refuses or no longer has leaves the engine on the recap, in a new session. Codex threads stay `ephemeral` and a Codex
+restart always reads the recap: a resumed thread sends no raw events, so its tool list cannot be checked
+([task-runtime.md](task-runtime.md#history-and-resume)). The recap a restart reads is `restart_recap`
+(`termorcharness-core`, `resume/recap.rs`): turns from the journal as on reopen, prefaced with "Your engine process stopped
+and termorcharness started a new one… The Python kernel was not restarted with the engine". Either way a new engine has
+its program chosen again (`engine.<id>.program` journaled again). The task's kernel, cards, budget and worktree remain:
+only the engine is new. A worker keeps its coordinator note before this summary. The last selected model
+(`Turn.model`) is reapplied. `task.engine_restarted` journals `number` (session restarts), `recent` (counted in the
+window), `max`, `windowSecs`, and `resume`: `"native"` when the engine loaded its session, else `"recap"` with the summary
+given to the engine (`recap`). The console's notice text ("reprise avec résumé") lives in the client and does not read
+`resume` yet.
 
 **No loop.** `RestartBudget` (`engine_exit.rs`): at most 3 restarts in 5 minutes, like 3 kernel crashes in 5 minutes; a
 restart after a cap does not count (DEV-ESC-87). One attempt per message. A restart that fails (`task.engine_restart_failed`,
@@ -66,7 +77,11 @@ restarted · …) as errors (red), never amber. The thread omits an exit with ne
 matches the journaled failure of the same turn. The Journal summarizes them and marks the last two as `err`. `journal check`
 warns about an engine exit that is not a cap (`engine.exited`) and a refused restart.
 
-**Tests.** `termorcharness-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
+**Tests.** Native resume through the daemon: `host/termorcharness-host/tests/claude_resume.rs` (scripted Claude Code,
+`claude -p`): a task closed then reopened on a new daemon gets `--resume` with its journaled session, the same system
+prompt and no recap, its earlier cost not charged again, and its transcript removed with it; an engine dead during a
+turn restarts with `--resume` (`resume: "native"`); a refused resume, a checkpoint restore and an engine switch start
+from the recap. `termorcharness-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
 dies at `initialize` while `<log>.broken` exists, and `FAKE_TURN=crash` dies during the first turn): agent killed between
 turns, then next turn succeeds on a restarted agent that read the summary; agent that dies on every startup, three failed
 restarts then refusal; death during a turn, error with the cause and without the stderr secret, then next turn succeeds

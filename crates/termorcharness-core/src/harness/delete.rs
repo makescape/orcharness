@@ -57,6 +57,7 @@ impl Harness {
             Ok(None) => {}
         }
         self.delete_runtime(task_id)?;
+        self.delete_native_sessions(task_id, &events)?;
         self.forget_secrets(task_id);
         let data = &self.config.data_dir;
         let worktree = data.join("worktrees").join(task_id);

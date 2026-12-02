@@ -184,6 +184,12 @@ asking questions, and end with a report that stands on its own: what you found, 
 `file:line` references, then what you did not check. For a review of changes, start from `git status` and \
 `git diff` if the folder is a git repository.";
 
+/// Said with the first message of a session an engine loaded again ([`Engine::restore_session`]):
+/// after a reopened task or a restarted engine, its history is its own, never a recap.
+pub const RESUMED_NOTE: &str = "This conversation was resumed in a new engine process: the \
+    conversation above is restored, but the Python kernel may be new. Inspect its state before \
+    relying on earlier variables; never replay past actions to recreate them.";
+
 /// Native mode: only what both harnesses share, so the comparison is about the harness.
 pub const NATIVE_INSTRUCTIONS: &str =
     "Reply in the language of the user's request, concisely, and end with a \
@@ -686,15 +692,31 @@ pub trait Engine: Send {
         Err(EngineError("reprise native indisponible".into()))
     }
     /// The engine keeps its conversations and takes one back by its id
-    /// ([`Self::restore_session`]) whatever the runtime options: a reopened task goes on in
-    /// it rather than from a recap (an ACP agent that declares `loadSession`). Its id is
-    /// the `sessionId` of its last `engine.<id>.init`.
+    /// ([`Self::restore_session`]) whatever the runtime options: a reopened task, or an
+    /// engine started again after its process ended, goes on in it rather than from a recap
+    /// (an ACP agent that declares `loadSession`, Claude Code with its sessions kept). Its id
+    /// is [`Self::runtime_session`], journaled as `engine.<id>.session`.
     fn loads_sessions(&self) -> bool {
         false
     }
     /// The cost in US dollars of the session the engine loads again, as it last reported
     /// it (journaled): its next cost counts from there, never from less.
     fn set_session_cost(&mut self, _usd: f64) {}
+    /// The cost in US dollars of its open session so far, as it knows it (reported, or given
+    /// by [`Self::set_session_cost`]): journaled with the session id as its baseline.
+    fn session_cost(&self) -> Option<f64> {
+        None
+    }
+    /// The notes its open session's instructions were built with, for an engine that reads
+    /// its instructions again at each start (Claude Code takes its system prompt from its
+    /// command line): journaled with the session, so that loading it again rebuilds the same
+    /// prompt. `None` for an engine whose session keeps its instructions (an ACP agent).
+    fn session_notes(&self) -> Option<String> {
+        None
+    }
+    /// The notes ([`Self::session_notes`], journaled) of the session [`Self::restore_session`]
+    /// loads next, in place of the ones it was connected with: kept only once it is loaded.
+    fn set_loaded_notes(&mut self, _notes: Option<String>) {}
     fn reset_context(&mut self) -> Result<(), EngineError> {
         Err(EngineError(
             "reconstruction du contexte indisponible".into(),

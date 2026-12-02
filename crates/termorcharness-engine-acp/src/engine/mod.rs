@@ -26,11 +26,6 @@ use termorcharness_core::permissions::PermissionMode;
 
 pub(crate) mod turn;
 
-/// Said with the first message of a session loaded again (`session/load`).
-const RESUMED: &str = "This task was reopened: the conversation above is restored, but the \
-    Python kernel may be new. Inspect its state before relying on earlier variables; never \
-    replay past actions to recreate them.";
-
 fn err(error: impl std::fmt::Display) -> EngineError {
     EngineError(error.to_string())
 }
@@ -477,6 +472,10 @@ impl Engine for AcpEngine {
         self.init["agentCapabilities"]["loadSession"] == true
     }
 
+    fn session_cost(&self) -> Option<f64> {
+        self.session_cost
+    }
+
     fn set_session_cost(&mut self, usd: f64) {
         if usd.is_finite() && usd >= 0.0 {
             self.session_cost = Some(self.session_cost.map_or(usd, |known| known.max(usd)));
@@ -550,7 +549,8 @@ impl Engine for AcpEngine {
         }
         // A session loaded again goes on with its history; only the kernel is new.
         if std::mem::take(&mut self.resumed) {
-            prompt.push(json!({ "type": "text", "text": RESUMED }));
+            prompt
+                .push(json!({ "type": "text", "text": termorcharness_core::engine::RESUMED_NOTE }));
         }
         prompt.push(json!({ "type": "text", "text": consigne }));
         let session = self.session.as_ref().expect("opened above").id.clone();

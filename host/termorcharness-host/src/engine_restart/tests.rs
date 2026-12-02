@@ -908,6 +908,7 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
             set: Arc::clone(&set),
         })),
         ended: None,
+        renew: false,
         budget: Default::default(),
         models: super::Models {
             id: "scripted",
@@ -925,5 +926,70 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
     assert_eq!(*images.lock().unwrap(), [1, 0]);
     assert_eq!(set.lock().unwrap().last(), Some(&ModelChoice::default()));
     assert_eq!(live.models.session, None);
+    harness.close_task(task).unwrap();
+}
+
+/// Under `runtime.context`, the engine knows termorcharness compacts before it starts on
+/// the session it loads again: the SDK bridge reads that setting once, as it starts.
+#[test]
+fn a_session_loaded_again_knows_the_runtime_context_before_it_starts() {
+    use std::sync::{Arc, Mutex};
+    use termorcharness_core::engine::{Engine, EngineError, EngineStep, ToolResult};
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    struct Recording(Arc<Mutex<Vec<&'static str>>>);
+    impl Engine for Recording {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn loads_sessions(&self) -> bool {
+            true
+        }
+        fn supports_runtime(&self) -> bool {
+            true
+        }
+        fn enable_runtime(&mut self, _: &str) -> Result<(), EngineError> {
+            self.0.lock().unwrap().push("runtime");
+            Ok(())
+        }
+        fn restore_session(&mut self, _: &str) -> Result<(), EngineError> {
+            self.0.lock().unwrap().push("restore");
+            Ok(())
+        }
+        fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+            Ok(EngineStep::Done)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, repo) = picky_harness(dir.path());
+    let mut task = harness
+        .create_task(&repo, "resume-runtime", "HEAD")
+        .unwrap();
+    let options = termorcharness_core::harness::RuntimeOptions {
+        context: true,
+        ..Default::default()
+    };
+    harness.configure_runtime(&mut task, options).unwrap();
+    harness
+        .record_engine_fact(
+            &task.id,
+            "scripted",
+            "session",
+            serde_json::json!({ "sessionId": "S1" }),
+        )
+        .unwrap();
+    let calls = Arc::default();
+    let mut engine = Recording(Arc::clone(&calls));
+    assert!(super::resume_natively(
+        &harness,
+        &task,
+        "scripted",
+        &mut engine
+    ));
+    assert_eq!(*calls.lock().unwrap(), ["runtime", "restore"]);
     harness.close_task(task).unwrap();
 }

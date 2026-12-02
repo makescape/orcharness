@@ -76,6 +76,7 @@ termorcharness's sandbox), and so is an https URL (no TLS in termorcharness's MC
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -121,12 +122,42 @@ SKILLS = REMOTE / "skills.txt"
 # The Claude Agent SDK bridge (claude-sdk/), found by termorcharness next to its own binary.
 # Required by claude.sdk=on, hence by the Claude review loop (gap G4, closed 18/11/2026): one
 # build per libc, `termorcharness-claude-sdk-x86_64-unknown-linux-<gnu|musl>` in `bin_dir`, made with
-# `bun build claude-sdk/src/main.ts --compile --target=bun-linux-x64` (gnu) or `bun-linux-x64-musl`.
+# `cd claude-sdk && bun run build` on Linux x86_64 (gnu, `dist/`) or `bun run build --server` (musl,
+# `dist/x86_64-unknown-linux-musl/`). Each comes with the `bridge.json` its build writes, kept in
+# `bin_dir` as `<bridge name>.bridge.json`: the harness passes over a bridge without it (`sdk::choose`).
 SDK_BRIDGE = REMOTE / "termorcharness-claude-sdk"
+SDK_METADATA = REMOTE / "bridge.json"
+# The protocol the harness takes (`PROTOCOL_VERSION`), read where the package reads it.
+SDK_RS = Path(__file__).resolve().parents[1] / "crates/termorcharness-engine-claude/src/sdk.rs"
+# Printed by the startup check when the agent's user can read the bridge's metadata.
+METADATA_READABLE = "TERMORCHARNESS_BRIDGE_METADATA_READABLE"
 # What the bridge says when started without arguments (claude-sdk/src/protocol.ts): proof it runs.
 BRIDGE_USAGE = "An absolute Claude Code executable is required"
 # YAML block scalars: the value is on the indented lines that follow.
 BLOCK_SCALARS = {">", "|", ">-", "|-", ">+", "|+"}
+
+
+def bridge_metadata(path: Path, bridge: bytes, sdk_rs: str) -> dict:
+    """The `bridge.json` of a bridge built for `bin_dir`, renamed for its place beside termorcharness,
+    when it gives the sha256 of `bridge`, the bytes that will be sent (not an older binary left
+    beside newer metadata, nor one replaced since it was read), and
+    says the protocol of `sdk_rs`; otherwise the harness would pass the bridge over or refuse it
+    at its first start, and every trial would fail instead of the install."""
+    found = re.search(r"pub const PROTOCOL_VERSION: u64 = (\d+);", sdk_rs)
+    if found is None:
+        raise RuntimeError("termorcharness agent: PROTOCOL_VERSION not found in sdk.rs")
+    metadata = json.loads(path.read_text())
+    if metadata.get("sha256") != hashlib.sha256(bridge).hexdigest():
+        raise RuntimeError(
+            f"termorcharness agent: {path} describes another binary than the bridge beside it: "
+            "copy the bridge and its bridge.json from the same build (cd claude-sdk && bun run build)"
+        )
+    if metadata.get("protocolVersion") != int(found.group(1)):
+        raise RuntimeError(
+            f"termorcharness agent: {path} says bridge protocol {metadata.get('protocolVersion')}, "
+            f"the harness takes {found.group(1)}: rebuild the bridge (cd claude-sdk && bun run build)"
+        )
+    return {**metadata, "executable": SDK_BRIDGE.name}
 
 
 def parse_skills(listing: str) -> list[dict]:
@@ -604,14 +635,30 @@ class TermorcharnessAgent(BaseInstalledAgent):
         libc = (probe.stdout or "").strip()
         if libc not in ("gnu", "musl"):
             raise RuntimeError("termorcharness agent: neither glibc nor musl in the image, no bridge to run")
-        await environment.upload_file(self._binary(f"termorcharness-claude-sdk-x86_64-unknown-linux-{libc}"), str(SDK_BRIDGE))
-        await self.exec_as_root(environment, command=f"chmod 755 {SDK_BRIDGE}")
-        started = await self.exec_as_agent(environment, command=f"{SDK_BRIDGE} </dev/null 2>&1 | head -c 4000; true")
+        name = f"termorcharness-claude-sdk-x86_64-unknown-linux-{libc}"
+        # Read once: the bytes hashed are the bytes sent, whatever replaces the file meanwhile.
+        bridge = self._binary(name).read_bytes()
+        metadata = bridge_metadata(self._binary(f"{name}.bridge.json"), bridge, SDK_RS.read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / SDK_BRIDGE.name
+            local.write_bytes(bridge)
+            await environment.upload_file(local, str(SDK_BRIDGE))
+            local = Path(tmp) / "bridge.json"
+            local.write_text(json.dumps(metadata, indent=2) + "\n")
+            await environment.upload_file(local, str(SDK_METADATA))
+        await self.exec_as_root(environment, command=f"chmod 755 {SDK_BRIDGE} && chmod 644 {SDK_METADATA}")
+        started = await self.exec_as_agent(
+            environment,
+            command=f"{SDK_BRIDGE} </dev/null 2>&1 | head -c 4000; "
+            f"test -r {SDK_METADATA} && echo {METADATA_READABLE}; true",
+        )
         if BRIDGE_USAGE not in (started.stdout or ""):
             raise RuntimeError(
                 f"termorcharness agent: the {libc} Agent SDK bridge does not start in this image: "
                 f"{(started.stdout or '').strip()[-300:]}"
             )
+        if METADATA_READABLE not in (started.stdout or ""):
+            raise RuntimeError(f"termorcharness agent: the agent user cannot read {SDK_METADATA}")
         self._bridge_libc = libc
 
     async def _install_claude(self, environment: BaseEnvironment) -> None:

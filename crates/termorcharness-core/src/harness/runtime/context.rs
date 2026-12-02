@@ -126,6 +126,7 @@ pub(super) fn boundary(events: &[Event]) -> i64 {
             matches!(
                 e.kind.as_str(),
                 "checkpoint.restored"
+                    | "task.rebased"
                     | "task.engine_changed"
                     | "task.rules_changed"
                     | "turn.failed"

@@ -238,6 +238,15 @@ impl Harness {
             prompt = format!("{job_note}\n{prompt}");
         }
         let mut started = json!({ "consigne": consigne, "engine": engine.name() });
+        // The engine gets the message as written, and may keep it in its own transcript:
+        // a value the journal masks bars its native resume (`native_resume_barred`).
+        let masked = !termorcharness_store::redact::ranges(consigne).is_empty()
+            || self
+                .secret_values(&task.id)
+                .is_some_and(|values| !values.find(consigne).is_empty());
+        if masked {
+            started["secretInMessage"] = json!(true);
+        }
         if let Some(goal) = task.goal_turn.take() {
             started["goal"] = goal;
         }
