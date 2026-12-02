@@ -65,7 +65,7 @@ What it can and cannot conclude. Three repetitions of two short in-house cases d
 loop costs (tokens, duration, API-equivalent dollars), whether the review and the workers really ran, and whether
 the oracle still passes; they cannot show that the review loop or the workers improve success (on 09/11 every
 configuration passed 6/6, so there is no failure for a component to repair), nor decide whether to re-enable,
-extract or delete them. `BENCH.md`, "What the benchmark does not yet tell us": "**Short cases written by us**: longer
+extract or delete them. `BENCH.md` (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), "What the benchmark does not yet tell us": "**Short cases written by us**: longer
 tasks (multiple files, multiple turns) will be needed, followed by an external corpus to avoid measuring only what
 we anticipated." The pre-registered decision rules for that question are in `tools/bench/decisive/README.md` (parked). The second consumes quotas from the
 CLI accounts connected on the machine, without copying their credentials. Models, effort and versions are fixed

@@ -5,8 +5,8 @@
 # from the operator's environment with the credential kind CLAUDE_AUTH names, the same as tbench/wave.sh passes
 # to claude@termorcharness: api-key (ANTHROPIC_API_KEY) or oauth (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, run by
 # the operator, through Harbor's CLAUDE_FORCE_OAUTH). The other credential is removed from Harbor's environment.
-# Optional environment: DATASET, TASK_PREFIX, JOBS, SETUP, K, N, CLAUDE_MODEL, TB_CLAUDE_EFFORT or CLAUDE_EFFORT (max by default:
-# Terminal-Bench rule, BENCH.md 16/11/2026, the same as tbench/wave.sh), AGENT_TIMEOUT (Harbor's
+# Optional environment: DATASET, TASK_PREFIX, JOBS, SETUP, K, N, CLAUDE_MODEL, TB_CLAUDE_EFFORT or CLAUDE_EFFORT
+# (max by default, see tools/bench/decisive/README.md#engine-versions-and-models), AGENT_TIMEOUT (Harbor's
 # --agent-timeout-multiplier, as tbench/wave.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -40,7 +40,8 @@ for name in "$@"; do filters+=(-i "$prefix/$name"); done
 [ ${#filters[@]} -gt 0 ] || { echo "temoin-claude.sh : au moins une tâche" >&2; exit 2; }
 limits=()
 if [ -n "${AGENT_TIMEOUT:-}" ]; then limits+=(--agent-timeout-multiplier "$AGENT_TIMEOUT"); fi
-# The model under test answers every request: no refusal fallback (BENCH.md), as termorcharness sets it for its own.
+# Refusal fallback is off for both arms so that a refusal stays attributable to the model under test
+# (see tools/bench/decisive/README.md#arms).
 exec harbor run -y -q -d "${DATASET:-terminal-bench/terminal-bench@4.0.0}" "${filters[@]}" ${limits[@]+"${limits[@]}"} \
   -a claude-code -m "anthropic/${CLAUDE_MODEL:-claude-opus-5-5}" \
   --ak "version=$CLAUDE_VERSION" --ak "reasoning_effort=$claude_effort" --ak disable_web_search=true \

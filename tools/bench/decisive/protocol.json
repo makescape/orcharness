@@ -80,7 +80,7 @@
     "h3MinEffect": 0.10,
     "h3MaxIncrementalCostFactor": 2.0,
     "prices": {
-      "codex": { "input": 2.0, "cached": 0.10, "output": 10.0, "source": "BENCH.md, Terminal-Bench 4.0, Cost (LiteLLM, as Harbor prices Codex)" }
+      "codex": { "input": 2.0, "cached": 0.10, "output": 10.0, "source": "BENCH.md (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), Terminal-Bench 4.0, Cost (LiteLLM, as Harbor prices Codex)" }
     }
   },
   "guard": {

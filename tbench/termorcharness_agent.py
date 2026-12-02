@@ -23,7 +23,7 @@ one is refused); tools/bench/decisive/run.sh records its version and has Harbor'
 codex agent install the same one (tbench/temoin.sh). The ChatGPT login is a
 copy of an `auth.json` (CODEX_AUTH_JSON_PATH, default ~/.codex/auth.json),
 uploaded with mode 600 and deleted after the run; it is never logged. This
-copy is a bench-only exception (see BENCH.md).
+copy is a bench-only exception (see tools/bench/decisive/README.md#tooling-gaps).
 
 `--ak engine=claude` runs claude@termorcharness instead (`--engine claude@termorcharness`):
 
@@ -43,7 +43,8 @@ from the operator's environment (or `--ae`), one credential kind per run
   Anthropic Console key; termorcharness reads it with `--claude-api-key-env`.
 - `oauth`: `CLAUDE_CODE_OAUTH_TOKEN`, the token the operator made himself with
   `claude setup-token` (his subscription, his responsibility); termorcharness
-  reads it with `--claude-oauth-token-env`. Bench-only exception (BENCH.md).
+  reads it with `--claude-oauth-token-env`. This is a bench-only exception
+  (see tools/bench/decisive/README.md#tooling-gaps, G1).
 
 `--ak claude_auth=api-key|oauth` chooses (tools/bench/decisive/run.sh always passes
 it); without it, Harbor's switch `CLAUDE_FORCE_OAUTH` (true: oauth, false:

@@ -89,9 +89,10 @@ pub const FLAGS: &[FlagSpec] = &[
         flag: Flag::ClaudeSdk,
         name: "claude.sdk",
         // On since 12/11/2026, as T3 Code, Synara and OpenCode drive Claude Code: measured the
-        // same day as neither better nor worse than `claude -p` on macOS (BENCH.md), not yet run
-        // on Windows, desktop Linux or an SSH machine. Off only by choice (`flags.json`,
-        // `TERMORCHARNESS_FLAGS`, `--flag`), which returns to `claude -p`; a missing bridge is an
+        // same day as neither better nor worse than `claude -p` on macOS
+        // (docs/agents/task-runtime.md#claude-agent-sdk), not yet run on Windows, desktop Linux
+        // or an SSH machine. Off only by choice (`flags.json`, `TERMORCHARNESS_FLAGS`, `--flag`),
+        // which returns to `claude -p`; a missing bridge is an
         // error, never a silent return to it.
         default: true,
         stage: Stage::Beta,
