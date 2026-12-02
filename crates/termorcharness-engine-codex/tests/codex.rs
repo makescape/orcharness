@@ -150,6 +150,55 @@ fn login_opens_the_browser_flow_and_waits_for_completion_in_an_isolated_codex_ho
     );
 }
 
+/// Under the engine profile on Linux, the managed account's login is kept in a file of its
+/// home, which a later sandboxed app-server reads back; kept in the keyring it would have
+/// to reach the session bus, which the profile refuses (the fake reaches it as Codex would).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_login_is_kept_in_the_home_and_read_back_under_the_engine_profile() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+        return;
+    };
+    let sandboxed = |home: &str, store: &str| {
+        let mut config = fake.config.clone();
+        config.codex_home = fake.dir.path().join(home);
+        config.credentials_store = Some(store.into());
+        // The fake script lies in the checkout, under the denied home: read it there.
+        config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
+            readable: vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests")],
+            ..Default::default()
+        });
+        std::fs::create_dir_all(&config.codex_home).unwrap();
+        // Written where the profile lets the fake write: its own home.
+        std::env::set_var("FAKE_LOG", config.codex_home.join("fake.log"));
+        config
+    };
+    let file = sandboxed("codex-home", "file");
+    assert_eq!(
+        file.credentials_store,
+        termorcharness_engine_codex::CodexConfig::isolated(fake.dir.path()).credentials_store,
+        "the store Linux uses by default"
+    );
+    let mut server = file.connect().unwrap();
+    let account = auth::login(&mut server, true, Duration::from_secs(10), |_| {}).unwrap();
+    assert!(account.is_chatgpt());
+    drop(server);
+    assert!(file.codex_home.join("auth.json").is_file());
+    let mut again = file.connect().unwrap();
+    assert!(auth::account(&mut again).unwrap().is_chatgpt(), "read back");
+
+    let keyring = sandboxed("keyring-home", "keyring");
+    let mut server = keyring.connect().unwrap();
+    let error = auth::login(&mut server, true, Duration::from_secs(10), |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("keyring"), "{error}");
+}
+
 /// A signed-in `codex-home` runs on its own login: the CLI's is neither read for this
 /// connection nor renewed, even about to expire.
 #[test]
