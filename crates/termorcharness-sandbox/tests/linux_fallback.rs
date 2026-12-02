@@ -39,6 +39,32 @@ fn namespaces_refused() {
     });
 }
 
+/// Whether `clone(CLONE_NEWUSER)` succeeds outside the sandbox, as this test process
+/// has it (its own filter refuses `unshare` only): tried in a forked child, whose own
+/// child exits at once.
+fn machine_clones_a_user_namespace() -> bool {
+    // SAFETY: the forked child only makes raw syscalls and exits.
+    unsafe {
+        let child = libc::fork();
+        assert!(child >= 0, "fork : {}", std::io::Error::last_os_error());
+        if child == 0 {
+            let flags = (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong;
+            let null = std::ptr::null_mut::<libc::c_void>();
+            let pid = libc::syscall(libc::SYS_clone, flags, null, null, null, null);
+            if pid == 0 {
+                libc::_exit(0);
+            }
+            if pid > 0 {
+                libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0);
+            }
+            libc::_exit(if pid > 0 { 0 } else { 1 });
+        }
+        let mut raw = 0;
+        libc::waitpid(child, &mut raw, 0);
+        libc::WIFEXITED(raw) && libc::WEXITSTATUS(raw) == 0
+    }
+}
+
 #[track_caller]
 fn fallback_or_skip() -> bool {
     namespaces_refused();
@@ -220,7 +246,15 @@ attempt('spawn', lambda: subprocess.run(['/bin/true'], check=True))
     }
     // No new namespace: `clone` with a namespace flag refused, `clone3` sent back to it.
     if results.get("clone3").is_some() {
-        expect(&results, "clone_newuser", &["EPERM"]);
+        // Proves the product's rule only where this machine lets a process do it.
+        if machine_clones_a_user_namespace() {
+            expect(&results, "clone_newuser", &["EPERM"]);
+        } else {
+            termorcharness_sandbox::testing::skip(
+                "clone(CLONE_NEWUSER) refusé par la machine hors du sandbox : la règle du \
+                 produit n'est pas prouvée ici",
+            );
+        }
         expect(&results, "clone_plain", &["ok"]);
         expect(&results, "clone3", &["ENOSYS"]);
     }
