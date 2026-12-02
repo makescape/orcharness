@@ -325,6 +325,37 @@ fn a_named_account_never_goes_with_another_codex_home() {
     );
 }
 
+/// `logout` checks the account named as `login` does, before any profile is chosen:
+/// naming the managed account with another home never signs that home out.
+#[test]
+fn logout_never_takes_a_named_account_to_another_codex_home() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+        .arg("--data")
+        .arg(machine.dir.path().join("data"))
+        .args(["logout", "--account", "default", "--codex-home"])
+        .arg(machine.home().join(".codex"))
+        .env("HOME", machine.home())
+        .env("CODEX_HOME", machine.home().join(".codex"))
+        // Never the machine's Codex, whatever happens.
+        .env(
+            "TERMORCHARNESS_CODEX",
+            machine.dir.path().join("absent-codex"),
+        )
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("--codex-home et --account s’excluent"),
+        "{error}"
+    );
+}
+
 /// A `codex-home` with an API key runs on it, as a start decides: the CLI's ChatGPT
 /// login is never announced nor borrowed, and ChatGPT's own sign-in is offered.
 #[test]

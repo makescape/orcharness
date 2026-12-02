@@ -143,9 +143,11 @@ Two identities: with the managed `default` account signed in as A in the keyring
 the account's home now looks signed out, so its runs fall back on the CLI's login (`with_cli_login`) and use B, and
 `termorcharness login` alone says "Déjà connecté à ChatGPT via le CLI Codex". To get A back, sign the managed account
 in from a window (`harness_login` on that account), or from the CLI on the daemon's own data:
-`termorcharness --data "$TERMORCHARNESS_DATA" login --account default`. The daemon reads `TERMORCHARNESS_DATA`, the
-CLI only `--data` (else its default folder): without it the CLI would sign in another folder's account and leave the
-daemon's on B. Codex accepts `default` alone there, and refuses it with `--codex-home`, which could be the CLI's home
+`termorcharness --data <dataDir> login --account default`, `<dataDir>` as `harness_status` answers it (the daemon's
+`TERMORCHARNESS_DATA`, which a service may set where this terminal does not); when the daemon runs on the default
+folder of the same user, leave `--data` out. The CLI reads only `--data` (else its default folder): with another one
+it would sign in another folder's account and leave the daemon's on B, and it refuses an empty `--data` (an unset
+variable), which would put the data in the current folder. Codex accepts `default` alone there, and refuses it with `--codex-home`, which could be the CLI's home
 signed in as B. Both sign in the account's own home, never the CLI's, and a home with a login of its own never
 borrows the CLI's.
 

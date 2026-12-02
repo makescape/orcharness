@@ -218,7 +218,14 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 }
                 options.effort = Some(effort);
             }
-            "--data" => options.data = Some(value("--data")?.into()),
+            "--data" => {
+                let data = value("--data")?;
+                // An empty value (an unset variable) would put the data in the current folder.
+                if data.trim().is_empty() {
+                    return Err("--data vide : donne le dossier des données (harness_status.dataDir pour celui du daemon)".into());
+                }
+                options.data = Some(data.into());
+            }
             "--codex-home" => options.codex_home = Some(value("--codex-home")?.into()),
             "--credentials" => options.credentials = Some(value("--credentials")?),
             "--turn-timeout" => {
@@ -873,6 +880,18 @@ mod tests {
             claude_oauth_token_env: Some(name.into()),
             ..Options::default()
         }
+    }
+
+    /// `--data "$TERMORCHARNESS_DATA"` with the variable unset in this terminal: refused,
+    /// never the data put in the current folder.
+    #[test]
+    fn an_empty_data_folder_is_refused() {
+        let parse = |args: &[&str]| parse_from(args.iter().map(|a| a.to_string()));
+        for empty in ["", "  "] {
+            let error = parse(&["--data", empty, "login"]).map(drop).unwrap_err();
+            assert!(error.contains("--data vide"), "{error}");
+        }
+        assert!(parse(&["--data", "/srv/termorcharness", "login"]).is_ok());
     }
 
     #[test]

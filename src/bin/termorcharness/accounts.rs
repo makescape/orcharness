@@ -87,6 +87,22 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `--account` names Codex's managed account, checked before any profile is
+/// chosen, for `login` and `logout` alike: `default` alone, and never with
+/// `--codex-home`, a home that could be the CLI's, signed in as someone else.
+fn codex_account_named(options: &Options) -> Result<bool, String> {
+    match options.account.as_deref() {
+        None => Ok(false),
+        Some(_) if options.codex_home.is_some() => {
+            Err("--codex-home et --account s’excluent".into())
+        }
+        Some(termorcharness::codex::accounts::DEFAULT_ACCOUNT) => Ok(true),
+        Some(other) => Err(format!(
+            "--account avec Codex : seul « default », le compte géré par termorcharness (pas {other})"
+        )),
+    }
+}
+
 /// `login` and `logout` start app-server or Claude Code: not without the sandbox.
 pub fn login(options: &Options) -> Result<(), String> {
     require_sandbox()?;
@@ -95,19 +111,7 @@ pub fn login(options: &Options) -> Result<(), String> {
     }
     // Named, the managed account is signed in even while the CLI's login would serve,
     // never the CLI's reported instead (its own login may be another identity).
-    let named = match options.account.as_deref() {
-        None => false,
-        // Another home there could be the CLI's, signed in as someone else: never both.
-        Some(_) if options.codex_home.is_some() => {
-            return Err("--codex-home et --account s’excluent".into())
-        }
-        Some(termorcharness::codex::accounts::DEFAULT_ACCOUNT) => true,
-        Some(other) => {
-            return Err(format!(
-                "--account avec Codex : seul « default », le compte géré par termorcharness (pas {other})"
-            ))
-        }
-    };
+    let named = codex_account_named(options)?;
     let mut config = options.codex()?;
     if BROWSER_CALLBACK_NEEDS_THE_HOST {
         config.sandbox = None;
@@ -173,6 +177,7 @@ pub fn logout(options: &Options) -> Result<(), String> {
         println!("Déconnecté de Claude.");
         return Ok(());
     }
+    codex_account_named(options)?;
     let mut config = options.codex()?;
     // Only termorcharness's own home: the CLI's login belongs to the CLI.
     config.cli_home = None;
