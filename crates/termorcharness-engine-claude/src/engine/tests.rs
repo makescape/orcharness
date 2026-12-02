@@ -242,8 +242,10 @@ fn web_search_only_advertises_websearch_and_reports_usage() {
     };
     // The fake transport is deliberately unsandboxed. Production builds a
     // fresh engine profile in connect_web_search.
-    engine.web_search =
-        Some(termorcharness_core::engine::WebSearchSandbox::new(dir.path()).unwrap());
+    engine.web_search = Some(
+        termorcharness_core::engine::WebSearchSandbox::new(dir.path(), &dir.path().join("data"))
+            .unwrap(),
+    );
     let search = engine.web_search.as_ref().unwrap();
     let command = engine
         .config
@@ -496,4 +498,28 @@ fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
     let error = initialize(&mut process);
     assert!(matches!(&error, StreamError::Closed(_)), "{error:?}");
     assert!(ended_before_answer(&error));
+}
+
+/// The search's profile denies the data directory even when its engine ran with no
+/// profile at all (`engine.sandbox` off): the one Claude Code is given, with a program
+/// installed elsewhere than the data.
+#[test]
+fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none()
+        || termorcharness_sandbox::unwrapped()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut config = ClaudeConfig::isolated(&data);
+    config.sandbox = None;
+    let search = termorcharness_core::engine::WebSearchSandbox::new(dir.path(), &data).unwrap();
+    let config = ClaudeEngine::web_search_config(config, &search).unwrap();
+    let profile = config
+        .sandbox
+        .unwrap()
+        .profile(&dir.path().join("install"), &[]);
+    assert!(profile.denied.contains(&data), "{:?}", profile.denied);
+    assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
 }

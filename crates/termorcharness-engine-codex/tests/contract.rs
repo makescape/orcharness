@@ -110,7 +110,7 @@ fn live_web_search_through_codex_with_mcp_configured() {
         )
         .unwrap();
         Ok(Box::new(CodexEngine::connect_web_search(
-            config, worktree, deadline,
+            config, worktree, data, deadline,
         )?))
     }
 

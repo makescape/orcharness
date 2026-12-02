@@ -122,7 +122,7 @@ fn live_web_search_through_claude() {
     ) -> Result<Box<dyn Engine>, EngineError> {
         let config = ClaudeConfig::for_account(data, &AccountId::cli());
         Ok(Box::new(ClaudeEngine::connect_web_search(
-            config, worktree, deadline,
+            config, worktree, data, deadline,
         )?))
     }
 

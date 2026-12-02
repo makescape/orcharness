@@ -60,15 +60,21 @@ pub fn engine_sandbox(
 }
 
 /// An empty working directory and the task path excluded from the one-shot
-/// search profile. The directory stays alive until the engine exits.
+/// search profile, which denies termorcharness's data directory (the accounts'
+/// logins) whatever its parent engine had. The directory stays alive until the
+/// engine exits.
 pub struct WebSearchSandbox {
     _dir: tempfile::TempDir,
     pub cwd: std::path::PathBuf,
     pub worktree: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
 }
 
 impl WebSearchSandbox {
-    pub fn new(worktree: &std::path::Path) -> Result<Self, EngineError> {
+    pub fn new(
+        worktree: &std::path::Path,
+        data_dir: &std::path::Path,
+    ) -> Result<Self, EngineError> {
         termorcharness_sandbox::require().map_err(|error| EngineError(error.to_string()))?;
         if termorcharness_sandbox::unwrapped() {
             return Err(EngineError(
@@ -83,6 +89,7 @@ impl WebSearchSandbox {
         Ok(Self {
             cwd: canonical(dir.path())?,
             worktree: canonical(worktree)?,
+            data_dir: data_dir.to_path_buf(),
             _dir: dir,
         })
     }
@@ -91,7 +98,7 @@ impl WebSearchSandbox {
         termorcharness_sandbox::EngineSandbox {
             readable: vec![self.cwd.clone()],
             writable: Vec::new(),
-            denied: Vec::new(),
+            denied: vec![self.data_dir.clone()],
         }
     }
 }
@@ -666,11 +673,13 @@ pub trait Engine: Send {
             "ce moteur ne prend pas en charge les sessions auxiliaires".into(),
         ))
     }
-    /// A fresh session for a single search, using this engine's account.
-    /// `None` only for engines without native web search.
+    /// A fresh session for a single search, using this engine's account, its profile
+    /// denying `data_dir` (`WebSearchSandbox`). `None` only for engines without native
+    /// web search.
     fn web_search(
         &self,
         _worktree: &std::path::Path,
+        _data_dir: &std::path::Path,
         _deadline: &crate::harness::AgentDeadline,
     ) -> Option<Result<Box<dyn Engine>, EngineError>> {
         None

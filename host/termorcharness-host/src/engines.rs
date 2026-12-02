@@ -1038,15 +1038,6 @@ fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     Ok(Box::new(engine.map_err(|e| e.to_string())?))
 }
 
-/// What a fallback search's profile starts from: it has no parent engine profile, so the
-/// data directory (every account's login) is denied here, as an engine's own profile does.
-fn fallback_search_sandbox(data_dir: &Path) -> termorcharness_sandbox::EngineSandbox {
-    termorcharness_sandbox::EngineSandbox {
-        denied: vec![data_dir.to_path_buf()],
-        ..Default::default()
-    }
-}
-
 /// Search for an ACP task borrows the first available native login. Connecting
 /// only checks availability; each query is sent once, after selecting an engine.
 pub(crate) fn web_search_fallback(
@@ -1077,8 +1068,7 @@ pub(crate) fn web_search_fallback(
                 deadline.remaining().map_err(EngineError)?;
                 let mut config = ClaudeConfig::for_account(data_dir, &id);
                 config.program = vec![path.clone().into_os_string()];
-                config.sandbox = Some(fallback_search_sandbox(data_dir));
-                match ClaudeEngine::connect_web_search(config, worktree, deadline) {
+                match ClaudeEngine::connect_web_search(config, worktree, data_dir, deadline) {
                     Ok(engine) => return Ok(Box::new(engine)),
                     Err(error) => reason = error.to_string(),
                 }
@@ -1098,9 +1088,8 @@ pub(crate) fn web_search_fallback(
             let mut reason = "aucun compte connecté".to_owned();
             for account in codex_accounts::cli_account().into_iter().chain(accounts) {
                 deadline.remaining().map_err(EngineError)?;
-                let mut config = config.clone().on_account(data_dir, &account.id);
-                config.sandbox = Some(fallback_search_sandbox(data_dir));
-                match CodexEngine::connect_web_search(config, worktree, deadline) {
+                let config = config.clone().on_account(data_dir, &account.id);
+                match CodexEngine::connect_web_search(config, worktree, data_dir, deadline) {
                     Ok(engine) if engine.account.kind.is_some() => return Ok(Box::new(engine)),
                     Ok(_) => {}
                     Err(error) => reason = error.to_string(),
@@ -1329,17 +1318,6 @@ pub(crate) fn reset_installer(install: Installer) -> EngineChoice {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    /// A fallback search denies the data directory: the search profiles of Claude and
-    /// Codex keep the denied roots of the sandbox they are given, and it gives them that.
-    #[test]
-    fn a_fallback_search_never_reads_the_data_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let denied = fallback_search_sandbox(dir.path())
-            .profile(dir.path(), &[])
-            .denied;
-        assert!(denied.contains(&dir.path().to_path_buf()), "{denied:?}");
-    }
 
     /// Where the sandbox cannot confine a loopback, OpenCode is listed off with its reason
     /// whatever its settings say: on Windows for good, on Linux (a probe that failed) while

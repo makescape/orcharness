@@ -513,29 +513,36 @@ impl ClaudeEngine {
         }
     }
 
-    pub fn connect_web_search(
+    /// Claude Code as a one-shot search runs it: on the search's own profile, which
+    /// denies the data directory whatever profile `config` had (none when its engine
+    /// ran unconfined).
+    pub(crate) fn web_search_config(
         mut config: ClaudeConfig,
-        worktree: &Path,
-        deadline: &termorcharness_core::harness::AgentDeadline,
-    ) -> Result<Self, EngineError> {
+        search: &termorcharness_core::engine::WebSearchSandbox,
+    ) -> Result<ClaudeConfig, EngineError> {
         if config.gateway.is_some() {
             return Err(EngineError(
                 "ce fournisseur Claude n’offre pas de recherche native".into(),
             ));
         }
-        let search = termorcharness_core::engine::WebSearchSandbox::new(worktree)?;
         // One search, never kept: its command line says `--no-session-persistence`.
         config.persist_session = false;
         config.requested_session = None;
         config.resume_session = None;
-        // The data directory stays denied, as for the engine it searches for.
-        let denied = config.sandbox.take().map(|s| s.denied).unwrap_or_default();
-        config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
-            denied,
-            ..search.profile_paths()
-        });
+        config.sandbox = Some(search.profile_paths());
         config.mode = Mode::Termorcharness;
         config.sdk_bridge = None;
+        Ok(config)
+    }
+
+    pub fn connect_web_search(
+        config: ClaudeConfig,
+        worktree: &Path,
+        data_dir: &Path,
+        deadline: &termorcharness_core::harness::AgentDeadline,
+    ) -> Result<Self, EngineError> {
+        let search = termorcharness_core::engine::WebSearchSandbox::new(worktree, data_dir)?;
+        let mut config = Self::web_search_config(config, &search)?;
         config.request_timeout = config
             .request_timeout
             .min(deadline.remaining().map_err(err)?);
@@ -907,6 +914,7 @@ impl Engine for ClaudeEngine {
     fn web_search(
         &self,
         worktree: &Path,
+        data_dir: &Path,
         deadline: &termorcharness_core::harness::AgentDeadline,
     ) -> Option<Result<Box<dyn Engine>, EngineError>> {
         (self.config.mode == Mode::Termorcharness).then(|| {
@@ -914,7 +922,7 @@ impl Engine for ClaudeEngine {
             if let Some(model) = &self.model {
                 config.model = Some(model.clone());
             }
-            Self::connect_web_search(config, worktree, deadline)
+            Self::connect_web_search(config, worktree, data_dir, deadline)
                 .map(|engine| Box::new(engine) as Box<dyn Engine>)
         })
     }
