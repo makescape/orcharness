@@ -1,7 +1,8 @@
 //! `termorcharnessd` from the outside (DEV-ESC-46): the binary on a data directory of its own,
 //! reached on its socket as the window reaches it, with the scripted Codex app-server
 //! standing in for Codex (`TERMORCHARNESS_CODEX`), so no model runs.
-#![cfg(unix)]
+// The local daemon refuses to start when the server feature enables the SSH host backend.
+#![cfg(all(unix, not(feature = "server")))]
 #[path = "../../../tests/support/executable.rs"]
 mod executable_fixture;
 
