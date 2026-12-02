@@ -82,7 +82,9 @@ class CommandConstruction(unittest.TestCase):
             str(agent.HARNESS), "run", "$dir", "--consigne-file", str(agent.CONSIGNE), "--in-place", "--yes", "--grant", "task",
             "--engine", "termorcharness", "--data", str(agent.DATA), "--codex-home", str(agent.CODEX_HOME),
             "--credentials", "file", "--turn-timeout", "10", "--cell-timeout", "5",
-            "--max-tool-calls", "7", "--model", "m", "--effort", "xhigh", "--flag", "search.grep",
+            "--max-tool-calls", "7", "--codex-access-token-env", "TERMORCHARNESS_CODEX_ACCESS_TOKEN",
+            "--codex-account-id-env", "TERMORCHARNESS_CODEX_ACCOUNT_ID",
+            "--model", "m", "--effort", "xhigh", "--flag", "search.grep",
         ])
 
     def test_the_goal_loop_is_asked_with_its_time_limit(self):
@@ -360,29 +362,44 @@ def as_agent_and_root(termorcharness):
     termorcharness.exec_as_root = exec_as_root
 
 
-class CodexRun(unittest.TestCase):
-    def test_the_codex_login_is_removed_whatever_fails(self):
-        class FailingCopy(FakeEnvironment):
-            async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
-                result = await super().exec(command, user, env, cwd, timeout_sec)
-                if user == "root" and command.startswith("chown"):
-                    raise RuntimeError("chown failed")
-                return result
+CODEX_ACCESS = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.FAKEFAKE"
+CODEX_REFRESH = "rt-FAKE-REFRESH-0123456789"
 
+
+class CodexRun(unittest.TestCase):
+    def test_only_the_access_token_reaches_the_trial_never_auth_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             auth = Path(tmp) / "auth.json"
-            auth.write_text("{}")
-            termorcharness = agent.TermorcharnessAgent(logs_dir=tmp, model_name="openai/m")
-            environment = FailingCopy()
+            auth.write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {
+                "access_token": CODEX_ACCESS, "refresh_token": CODEX_REFRESH, "account_id": "acct-fake"}}))
+            logs = Path(tmp) / "logs"
+            logs.mkdir()
+            termorcharness = agent.TermorcharnessAgent(logs_dir=logs, model_name="openai/m")
+            environment = FakeEnvironment()
             as_agent_and_root(termorcharness)
             with mock.patch.dict(agent.os.environ, {"CODEX_AUTH_JSON_PATH": str(auth)}):
-                with self.assertRaises(RuntimeError):
-                    asyncio.run(termorcharness.run("Fix it", environment, types.SimpleNamespace()))
-            login = str(agent.CODEX_HOME / "auth.json")
-            self.assertIn(login, environment.uploads)
-            # The consigne went before the credential, and the credential is removed after the failure.
-            self.assertLess(list(environment.uploads).index(str(agent.CONSIGNE)), list(environment.uploads).index(login))
-            self.assertEqual(environment.root_calls[-1]["command"], f"rm -f {login}")
+                asyncio.run(termorcharness.run("Fix it", environment, types.SimpleNamespace()))
+            self.assertEqual(set(environment.uploads), {str(agent.CONSIGNE), str(agent.SKILLS)})
+            (call,) = environment.calls
+            self.assertEqual(call["env"], {agent.CODEX_TOKEN_ENV: CODEX_ACCESS, agent.CODEX_ACCOUNT_ENV: "acct-fake"})
+            every_call = json.dumps(environment.calls + environment.root_calls)
+            self.assertNotIn(CODEX_REFRESH, every_call)
+            self.assertNotIn("auth.json", every_call)
+            self.assertNotIn(CODEX_ACCESS, call["command"])
+            # A log echoing the token is scrubbed after the run.
+            (logs / "termorcharness.txt").write_text(f"{CODEX_ACCESS}\n")
+            termorcharness.populate_context_post_run(types.SimpleNamespace())
+            self.assertNotIn(CODEX_ACCESS, (logs / "termorcharness.txt").read_text())
+
+    def test_an_auth_json_without_a_chatgpt_login_is_refused_without_its_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            auth = Path(tmp) / "auth.json"
+            for text in ('{"auth_mode": "apikey", "OPENAI_API_KEY": "sk-FAKE"}', "not json",
+                         '{"auth_mode": "chatgpt", "tokens": {"access_token": "", "account_id": "a"}}'):
+                auth.write_text(text)
+                with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, "no ChatGPT login") as caught:
+                    agent.codex_login_env(auth)
+                self.assertNotIn("FAKE", str(caught.exception))
 
 
 class JournalSnapshots(unittest.TestCase):

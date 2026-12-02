@@ -62,7 +62,7 @@ phase is `done` or `incomplete`.
 | Arm | Runner | What changes | Status |
 | --- | --- | --- | --- |
 | `codex-natif` | `tbench/temoin.sh`: Harbor's `codex` agent, the recorded Codex release (`CODEX_VERSION`), `xhigh`, web search off | native Codex tools | runnable |
-| `codex-termorcharness` | `tbench/wave.sh`: `tbench/termorcharness_agent.py`, `termorcharness run --in-place --yes --grant task --engine termorcharness` (`harness_args`), default agent flags `search.grep` (`flags` of `TermorcharnessAgent.__init__`) | `run_code` in termorcharness's kernel; container as sandbox | runnable |
+| `codex-termorcharness` | `tbench/wave.sh`: `tbench/termorcharness_agent.py`, `termorcharness run --in-place --yes --grant task --engine termorcharness --codex-access-token-env TERMORCHARNESS_CODEX_ACCESS_TOKEN --codex-account-id-env TERMORCHARNESS_CODEX_ACCOUNT_ID` (`harness_args`), default agent flags `search.grep` (`flags` of `TermorcharnessAgent.__init__`) | `run_code` in termorcharness's kernel; container as sandbox | runnable |
 | `claude-natif` | `tbench/temoin-claude.sh`: Harbor 0.25.0's `claude-code` agent (`harbor/agents/installed/claude_code.py`, read in the 0.25.0 wheel), recorded Claude Code version, `medium`, web tools off, refusal fallback off, `CLAUDE_AUTH` (`CLAUDE_FORCE_OAUTH=1` for `oauth`) | native Claude Code | runnable with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (G1), never run |
 | `claude-termorcharness` | `tbench/wave.sh` with `ENGINE=claude`: `termorcharness_agent.py --ak engine=claude --ak claude_auth=<kind>` (`claude_auth_kind`, `harness_args`), `termorcharness run --in-place --yes --grant task --engine claude@termorcharness --claude-api-key-env ANTHROPIC_API_KEY` or `--claude-oauth-token-env CLAUDE_CODE_OAUTH_TOKEN` | kernel | runnable with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (G1), never run |
 | `codex-termorcharness-ctx` / `codex-termorcharness-review` | `tbench/wave.sh` as `codex-termorcharness`, with `FLAGS=search.grep,runtime.context=on,runtime.verify=off\|on` and, for review, `REVIEW=always` (`termorcharness_agent.py --ak flags=… --ak review=always`, `--review-config` with `{"trigger": "always"}`) | review loop off / on, every candidate reviewed | runnable (G2 lifted), modification sample only, never run |
@@ -87,6 +87,7 @@ gap work of the same day):
 - `--workers` (G3): `parse_from`; refused with `--in-place` or without the `orchestration` feature: `check_bench_options`; refused for engines other than `codex@termorcharness`/`claude@termorcharness`: `check_workers`; journaled as `runOptions` in `task.created`: `Options::run_options`, `crates/termorcharness-core/src/harness/config.rs:119`, `crates/termorcharness-core/src/harness/task.rs:597`.
 - `--claude-api-key-env <VAR>` (G1, `tbench` binary only): `parse_from`, checked in `check_bench_options`, read once and removed from the environment by `take_api_key` (called at the end of `parse_from`, before anything starts), which also refuses an OAuth token there.
 - `--claude-oauth-token-env <VAR>` (G1, `tbench` binary only, refused by the default build before the variable is read): `parse_from`, checked in `check_bench_options` (never with `--claude-api-key-env` nor `--account cli`), read once and removed by `take_oauth_token` (also at the end of `parse_from`), handed over by `claude_secret_env`.
+- `--codex-access-token-env <VAR>` and `--codex-account-id-env <VAR>` (`tbench` binary only, refused by the default build before the variables are read, one never without the other): `parse_from`, checked in `check_bench_options`, read once and removed by `take_codex_login` (also at the end of `parse_from`), which refuses an expired token; the token is masked in the task (`codex_secret`, `mask_api_key`) and lent to Codex by `CodexConfig::given_login` through the borrowed-login path (`account/login/start` with `chatgptAuthTokens`), never written and never renewed: a refresh request from Codex is answered with `auth::GIVEN_LOGIN_EXPIRED`.
 - `--engines`, `--repeat`, `--bench-dir`, `--account`, `--claude-model`, `--claude-effort`, `--effort` (Codex), `--model`, `--data`, `--codex-home`, `--yes`, `--grant`, `--budget-tokens`/`--budget-usd`, `--in-place`: `parse_from`.
 - `termorcharness_agent.py` kwargs (`--ak`): `engine`, `claude_version`, `api_key_env`, `claude_auth`, `effort`, `flags`: `TermorcharnessAgent.__init__` in `tbench/termorcharness_agent.py`; `review` (G2): `always`, `on_failure` or `manual`, refused without `runtime.verify=on` in `flags`, written at install to `/installed-agent/termorcharness/review.json` and passed as `--review-config` (`review_config`, `harness_args`).
 - Review trigger default `on_failure` (`crates/termorcharness-core/src/harness/runtime/review.rs:52`): with no declared check it never reviews (`runtime/verification.rs:149-156`, `results.iter().any(...)` over an empty list), so a review arm without `always` would measure nothing. The review arms pre-register `always`; `decisive.py check-protocol` refuses a review contrast whose treatment does not.
@@ -466,8 +467,8 @@ lecture seule : <why>`), before its engine or kernel starts. The main task kerne
   a read-only kernel); the reviewer shares the container's PID space (it sees the other processes in `/proc`
   but can neither signal, trace nor read them); a descendant left behind is killed with the kernel's process
   group, not by a PID namespace; `chmod` and friends are refused in the scratch directory too (`shutil.copy2`
-  into the scratch fails; `shutil.copyfile` works). termorcharness's data directory (`/installed-agent/termorcharness`: journal,
-  Codex `auth.json`) is outside the default denied roots and readable by the reviewer, as by the main kernel;
+  into the scratch fails; `shutil.copyfile` works). termorcharness's data directory (`/installed-agent/termorcharness`: journal;
+  no Codex `auth.json` since the ChatGPT access token travels in the environment) is outside the default denied roots and readable by the reviewer, as by the main kernel;
   with no network and no socket it cannot send it anywhere but its own report. The reviewer's **engine** process
   runs unwrapped like the main engine (native tools are refused to a reviewer, `auxiliary.rs`).
 - Minimum: Landlock ABI 6 (Linux 6.12, signal and abstract-socket scopes), and a seccomp profile that allows
@@ -526,8 +527,12 @@ Other findings while preparing (no change made):
 - `BENCH.md` says `wave.sh` runs under `caffeinate`; the script does not. `run.sh` wraps both scripts with
   `caffeinate -i -s` when it exists.
 - `bench`'s default `--bench-dir` points outside this repository (`Options::bench_dir`, `cli.rs`); `run.sh` always passes one.
-- The ChatGPT token in `~/.codex/auth.json` is copied into containers (bench-only exception) and was due to refresh
-  from 3/11 (`BENCH.md`): log in again from a separate session before a long campaign.
+- Only the ChatGPT access token and account id of `~/.codex/auth.json` reach the termorcharness containers, in the
+  run's environment (`codex_login_env` in `tbench/termorcharness_agent.py`, bench-only exception); the refresh token
+  and the file stay on the operator's machine. A token that expires during a trial fails it (French message,
+  nothing renews it): run `codex` once on the operator's machine before a long campaign so that each trial starts
+  with a fresh token. The `codex-natif` arm is Harbor's own `codex` agent, given
+  `CODEX_AUTH_JSON_PATH` by `tbench/temoin.sh`: this exception does not cover it.
 
 **G6, Claude workers: blocked.** The H3 workers contrast compares matched worktree arms (G5), and only the Codex
 wave runner has the worktree transfer. `claude-termorcharness-workers` runs through `usecase` without one, so it stays blocked

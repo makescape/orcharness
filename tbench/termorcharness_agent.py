@@ -20,10 +20,16 @@ and a Codex release for Linux
 `codex-code-mode-host-x86_64-unknown-linux-musl`): termorcharness's validated
 `CODEX_VERSION` or a newer one, which termorcharness runs without guarantee (an older
 one is refused); tools/bench/decisive/run.sh records its version and has Harbor's
-codex agent install the same one (tbench/temoin.sh). The ChatGPT login is a
-copy of an `auth.json` (CODEX_AUTH_JSON_PATH, default ~/.codex/auth.json),
-uploaded with mode 600 and deleted after the run; it is never logged. This
-copy is a bench-only exception (see BENCH.md).
+codex agent install the same one (tbench/temoin.sh). The ChatGPT login comes
+from the operator's `auth.json` (CODEX_AUTH_JSON_PATH, default
+~/.codex/auth.json), read on the operator's machine: only its access token and
+account id travel, in the run's process environment, never the refresh token
+nor the file. termorcharness (bench binary only) reads them with
+`--codex-access-token-env` and `--codex-account-id-env`, removes them from its
+own environment, lends them to Codex for the session without writing them, and
+fails in French when the token expires (nothing in the container can renew
+it: run `codex` once on the operator's machine for a fresh one). The token is
+scrubbed from every file of /logs/agent after the run. Bench-only exception.
 
 `--ak engine=claude` runs claude@termorcharness instead (`--engine claude@termorcharness`):
 
@@ -111,6 +117,10 @@ OAUTH_PREFIX = "sk-ant-oat"
 # Harbor's switch for its claude-code agent (claude_code.py, `_should_force_oauth`).
 FORCE_OAUTH_ENV = "CLAUDE_FORCE_OAUTH"
 CLAUDE_AUTHS = ("api-key", "oauth")
+# The ChatGPT access token and its account, from the operator's `auth.json`: bench binary only
+# (`--codex-access-token-env`, `--codex-account-id-env`). Never the refresh token.
+CODEX_TOKEN_ENV = "TERMORCHARNESS_CODEX_ACCESS_TOKEN"
+CODEX_ACCOUNT_ENV = "TERMORCHARNESS_CODEX_ACCOUNT_ID"
 # termorcharness's review policy for H3 (tools/bench/decisive/README.md, G2): one trigger, the rest default.
 REVIEW_TRIGGERS = ("always", "on_failure", "manual")
 REVIEW_CONFIG = REMOTE / "review.json"
@@ -284,6 +294,20 @@ def claude_auth_kind(requested: str | None, key_env: str, get_env) -> str:
     )
 
 
+def codex_login_env(auth_json: Path) -> dict[str, str]:
+    """The access token and account id of a Codex ChatGPT `auth.json`, read on the operator's
+    machine: what the trial's process environment gets instead of the file."""
+    try:
+        auth = json.loads(auth_json.read_text(encoding="utf-8-sig"))
+        tokens = auth["tokens"] if auth.get("auth_mode") == "chatgpt" else {}
+        login = {CODEX_TOKEN_ENV: tokens["access_token"].strip(), CODEX_ACCOUNT_ENV: tokens["account_id"].strip()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        login = {}
+    if not login or not all(login.values()):
+        raise RuntimeError(f"termorcharness agent: {auth_json} holds no ChatGPT login (codex login)")
+    return login
+
+
 def claude_secrets(key_env: str, get_env) -> list[str]:
     """Every Claude credential value of the operator's environment, used or not: what the
     logs are scrubbed of."""
@@ -325,6 +349,8 @@ def harness_args(
     args += ["--turn-timeout", str(turn_timeout), "--cell-timeout", str(cell_timeout),
              "--max-tool-calls", str(max_tool_calls)]
     if engine == "codex":
+        # The variables' names only: termorcharness reads their values from the environment.
+        args += ["--codex-access-token-env", CODEX_TOKEN_ENV, "--codex-account-id-env", CODEX_ACCOUNT_ENV]
         if model:
             args += ["--model", model]
         if effort:
@@ -609,7 +635,6 @@ class TermorcharnessAgent(BaseInstalledAgent):
             command=f"chmod 755 {binaries} && mkdir -p {DATA} {CODEX_HOME} "
             f"&& chown -R {owner} {DATA} {CODEX_HOME} && chmod 700 {DATA} {CODEX_HOME}",
         )
-        self._owner = owner
         if self._review_config:
             # Root's file, readable by the agent: the pre-registered review policy.
             await self.exec_as_root(
@@ -682,8 +707,10 @@ class TermorcharnessAgent(BaseInstalledAgent):
             return
         skills_note = await self._skills_note(environment)
         instruction += skills_note
+        # The token and its account travel in the run's environment only, never as a file.
+        env = codex_login_env(self._auth_json())
+        self._secrets = list(env.values())
         await self._upload_consigne(environment, instruction, skills_note)
-        auth = CODEX_HOME / "auth.json"
         command = shell_command(self._args())
         launch = f"TERMORCHARNESS_SANDBOX=container TERMORCHARNESS_CODEX={CODEX} {command}"
         if self.worktree:
@@ -710,17 +737,9 @@ cp {SKILLS} {LOGS}/skills.txt
 echo "$?" > {LOGS}/exit-code.txt
 stop_journal_snapshots
 {FINAL_JOURNAL_SNAPSHOT} || true
-rm -f {auth}
 exit 0
 """
-        # From its upload on, the credential is removed whatever fails.
-        try:
-            await environment.upload_file(self._auth_json(), str(auth))
-            owner = getattr(self, "_owner", "0:0")
-            await self.exec_as_root(environment, command=f"chown {owner} {auth} && chmod 600 {auth}")
-            await self._exec_trial(environment, script)
-        finally:
-            await self.exec_as_root(environment, command=f"rm -f {auth}")
+        await self._exec_trial(environment, script, env=env)
 
     async def _upload_consigne(self, environment: BaseEnvironment, instruction: str, skills_note: str) -> None:
         """The instruction (`CONSIGNE`) and the skills list (`SKILLS`, copied to the logs) as files
@@ -843,7 +862,8 @@ exit 0
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Codex reports the thread total after every request (the last one
         counts) and that request alone (`last`, priced one by one); claude@termorcharness is
-        read from termorcharness's own `budget.usage`. Claude credentials are scrubbed first."""
+        read from termorcharness's own `budget.usage`. Claude credentials and the ChatGPT token are
+        scrubbed first."""
         scrubbed = scrub(Path(self.logs_dir), getattr(self, "_secrets", []))
         journal = self.logs_dir / "journal.sqlite3"
         status = self.logs_dir / "worktree-status.txt"
