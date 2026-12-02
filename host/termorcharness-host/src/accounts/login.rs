@@ -9,6 +9,8 @@ pub struct Login {
     code: Mutex<Sender<String>>,
     /// The link to open by hand, for a window that reads it from another machine.
     url: Mutex<Option<String>>,
+    /// ChatGPT's sign-in by device code: its URL and the code to type there.
+    device_code: Mutex<Option<DeviceCode>>,
 }
 
 impl Login {
@@ -18,6 +20,7 @@ impl Login {
             cancelled: AtomicBool::new(false),
             code: Mutex::new(code),
             url: Mutex::default(),
+            device_code: Mutex::default(),
         };
         (login, codes)
     }
@@ -30,6 +33,19 @@ impl Login {
 
     pub fn url(&self) -> Option<String> {
         self.url.lock().ok()?.clone()
+    }
+
+    pub fn set_device_code(&self, url: &str, code: &str) {
+        if let Ok(mut known) = self.device_code.lock() {
+            *known = Some(DeviceCode {
+                url: url.to_owned(),
+                code: code.to_owned(),
+            });
+        }
+    }
+
+    pub fn device_code(&self) -> Option<DeviceCode> {
+        self.device_code.lock().ok()?.clone()
     }
 
     pub fn cancel(&self) {
@@ -49,4 +65,4 @@ impl Login {
     }
 }
 
-pub use termorcharness_rpc::accounts::LoginEnd;
+pub use termorcharness_rpc::accounts::{DeviceCode, LoginEnd};

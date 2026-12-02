@@ -18,7 +18,7 @@ mod windows;
 pub use agent::agent;
 pub use chatgpt::{chatgpt, login_chatgpt, logout_chatgpt};
 pub use claude::{claude, login_claude, logout_claude};
-pub use login::{Login, LoginEnd};
+pub use login::{DeviceCode, Login, LoginEnd};
 pub use runtime::RuntimeView;
 pub use windows::{claude_usage_windows, claude_windows, codex_windows, UsageWindow};
 

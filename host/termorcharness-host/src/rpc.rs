@@ -851,7 +851,8 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_install_codex" => json(host.install_codex(|_, _| {})?),
         "harness_install_cancel" => json(host.cancel_install()?),
         // The login stays on the machine: the window relays its link and its code.
-        // ChatGPT answers on the machine's localhost, out of the window's reach.
+        // ChatGPT answers on the machine's localhost, out of the window's reach, except
+        // by device code on Linux, whose URL and code the window reads.
         "harness_login" => {
             #[derive(Deserialize)]
             struct Call {
@@ -872,6 +873,10 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_login_url" => {
             let call: Provider = args(params)?;
             json(host.login_url(&call.provider, &call.account()?)?)
+        }
+        "harness_login_device_code" => {
+            let call: Provider = args(params)?;
+            json(host.login_device_code(&call.provider, &call.account()?)?)
         }
         "harness_login_code" => {
             #[derive(Deserialize)]
@@ -1090,6 +1095,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_install_cancel"
         | "harness_login"
         | "harness_login_url"
+        | "harness_login_device_code"
         | "harness_login_code"
         | "harness_login_cancel"
         | "harness_logout" => accounts(host, method, params),
@@ -2200,5 +2206,47 @@ Body.
             .unwrap()
             .iter()
             .any(|event| event.kind == "worker.stopped"));
+    }
+
+    /// A ChatGPT sign-in by device code: the window reads its URL and code while it
+    /// waits, and `harness_login_url` keeps answering the bare URL.
+    #[test]
+    fn a_device_code_sign_in_reaches_the_window_and_the_url_keeps_its_shape() {
+        use std::time::{Duration, Instant};
+        const URL: &str = "https://auth.openai.com/codex/device";
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        *host.ready_ref().unwrap().reset_login.lock().unwrap() = Some(|_, login| {
+            login.set_device_code(URL, "ABCD-1234");
+            login.set_url(URL);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !login.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(crate::accounts::LoginEnd::Cancelled)
+        });
+        let chatgpt = json!({ "provider": "chatgpt" });
+        let read = |method| dispatch(&host, method, chatgpt.clone()).unwrap();
+        assert_eq!(read("harness_login_device_code"), Value::Null);
+        std::thread::scope(|scope| {
+            let login = scope.spawn(|| dispatch(&host, "harness_login", chatgpt.clone()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while read("harness_login_device_code").is_null() {
+                assert!(
+                    Instant::now() < deadline,
+                    "device code never reached the window"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                read("harness_login_device_code"),
+                json!({ "url": URL, "code": "ABCD-1234" })
+            );
+            assert_eq!(read("harness_login_url"), json!(URL));
+            read("harness_login_cancel");
+            assert_eq!(login.join().unwrap().unwrap(), json!("cancelled"));
+        });
+        assert_eq!(read("harness_login_device_code"), Value::Null);
+        assert_eq!(read("harness_login_url"), Value::Null);
     }
 }
