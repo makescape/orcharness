@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Config {
@@ -88,9 +88,13 @@ impl Drop for RunDir {
     }
 }
 
+/// Shared with the proxy, which writes its decisions here before forwarding.
 struct Journal {
     out: BufWriter<File>,
     redactor: Redactor,
+    /// Turn stamped on proxy lines.
+    turn: u32,
+    proxy_denied: u32,
 }
 
 impl Journal {
@@ -226,9 +230,9 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         .create(&run_dir.0)
         .map_err(|e| format!("cannot create {}: {e}", run_dir.0.display()))?;
     let socket = run_dir.0.join("proxy.sock");
-    let (events_tx, events) = std::sync::mpsc::channel();
-    let events_tx: proxy::Events = Arc::new(std::sync::Mutex::new(Some(events_tx)));
-    let credential = proxy::start(&socket, Arc::clone(&cfg.policy), Arc::clone(&events_tx))
+    // Empty until the journal exists: the proxy forwards nothing before.
+    let events: proxy::Events = Arc::new(Mutex::new(None));
+    let credential = proxy::start(&socket, Arc::clone(&cfg.policy), Arc::clone(&events))
         .map_err(|e| format!("proxy: {e}"))?;
     let names = cfg.policy.secrets.iter().map(|s| s.name.clone()).collect();
     let (w, s) = (&cfg.workdir, &cfg.skills_dir);
@@ -253,18 +257,22 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         .mode(0o600)
         .open(&cfg.journal)
         .map_err(|e| format!("cannot create journal {}: {e}", cfg.journal.display()))?;
-    let mut journal = Journal {
+    let journal = Arc::new(Mutex::new(Journal {
         out: BufWriter::new(file),
         redactor: Redactor::new(&secrets),
-    };
-    let io_err = |e: std::io::Error| format!("journal write failed: {e}");
-    let drain = |journal: &mut Journal, totals: &mut Totals, turn: u32| -> std::io::Result<()> {
-        for mut ev in events.try_iter() {
-            totals.proxy_denied += (ev["decision"] == "denied") as u32;
-            ev["turn"] = json!(turn);
-            journal.write(ev)?;
-        }
-        Ok(())
+        turn: 0,
+        proxy_denied: 0,
+    }));
+    let shared = Arc::clone(&journal);
+    *events.lock().unwrap() = Some(Box::new(move |mut ev: Value| {
+        let mut journal = shared.lock().unwrap();
+        journal.proxy_denied += (ev["decision"] == "denied") as u32;
+        ev["turn"] = json!(journal.turn);
+        journal.write(ev)
+    }));
+    let write = |record: Value| {
+        let written = journal.lock().unwrap().write(record);
+        written.map_err(|e| format!("journal write failed: {e}"))
     };
 
     let mut note = cfg.policy.prompt_note();
@@ -281,13 +289,12 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
     'turns: while totals.turns < cfg.max_turns {
         totals.turns += 1;
         let turn = totals.turns;
+        journal.lock().unwrap().turn = turn;
         let t0 = Instant::now();
         let resp = match client.messages(&request(cfg, &tool, &system, &messages)) {
             Ok(resp) => resp,
             Err(e) => {
-                journal
-                    .write(json!({"turn": turn, "role": "error", "error": e}))
-                    .map_err(io_err)?;
+                write(json!({"turn": turn, "role": "error", "error": e}))?;
                 stop = "api_error".into();
                 break;
             }
@@ -305,19 +312,17 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         let content = resp["content"].clone();
         let blocks = content.as_array().cloned().unwrap_or_default();
         let text: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
-        journal
-            .write(json!({
-                "turn": turn,
-                "role": "assistant",
-                "stop_reason": stop_reason,
-                "input_tokens": tokens("input_tokens"),
-                "output_tokens": tokens("output_tokens"),
-                "cache_read_tokens": tokens("cache_read_input_tokens"),
-                "cache_write_tokens": tokens("cache_creation_input_tokens"),
-                "duration_ms": t0.elapsed().as_millis() as u64,
-                "text": text.join("\n"),
-            }))
-            .map_err(io_err)?;
+        write(json!({
+            "turn": turn,
+            "role": "assistant",
+            "stop_reason": stop_reason,
+            "input_tokens": tokens("input_tokens"),
+            "output_tokens": tokens("output_tokens"),
+            "cache_read_tokens": tokens("cache_read_input_tokens"),
+            "cache_write_tokens": tokens("cache_creation_input_tokens"),
+            "duration_ms": t0.elapsed().as_millis() as u64,
+            "text": text.join("\n"),
+        }))?;
         messages.push(json!({"role": "assistant", "content": content}));
 
         let mut results = Vec::new();
@@ -350,8 +355,7 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
             record["turn"] = json!(turn);
             record["role"] = json!("tool");
             record["is_error"] = json!(is_error);
-            journal.write(record).map_err(io_err)?;
-            drain(&mut journal, &mut totals, turn).map_err(io_err)?;
+            write(record)?;
             results.push(json!({
                 "type": "tool_result",
                 "tool_use_id": block["id"],
@@ -368,10 +372,9 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
 
     // Background processes of the task die with the sandbox, on every exit path.
     drop(sandbox);
-    // From here the proxy forwards nothing: every request it let out is drained below.
-    events_tx.lock().unwrap().take();
-    let turn = totals.turns;
-    drain(&mut journal, &mut totals, turn).map_err(io_err)?;
+    // From here the proxy forwards nothing; every request it let out is already journaled.
+    events.lock().unwrap().take();
+    totals.proxy_denied = journal.lock().unwrap().proxy_denied;
     let summary = json!({
             "role": "summary",
             "stop": stop,
@@ -385,7 +388,7 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
             "proxy_denied": totals.proxy_denied,
             "duration_s": started.elapsed().as_secs_f64(),
     });
-    journal.write(summary.clone()).map_err(io_err)?;
+    write(summary.clone())?;
     Ok((stop, summary))
 }
 

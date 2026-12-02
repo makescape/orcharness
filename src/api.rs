@@ -13,13 +13,13 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(base_url: &str, api_key: String) -> Result<Self, String> {
-        let local = is_loopback_http(base_url)?;
+    pub fn new(base_url: &str, api_key: String, plain_http: bool) -> Result<Self, String> {
+        let direct = direct_route(base_url, plain_http)?;
         // No redirects: ureq would resend `x-api-key` to whatever host the
         // Location header names. A 3xx is returned and reported as an error.
-        // A loopback base URL never goes through an environment proxy.
+        // A loopback or plain http:// base URL never goes through an environment proxy.
         Ok(Client {
-            agent: crate::proxy::agent(local),
+            agent: crate::proxy::agent(direct),
             url: format!("{}/v1/messages", base_url.trim_end_matches('/')),
             api_key,
         })
@@ -74,10 +74,11 @@ impl Client {
     }
 }
 
-/// The key and the task travel in clear over `http://`: allow it only towards
-/// the loopback (local mocks). Returns whether the URL points at the loopback,
-/// which then bypasses any environment proxy.
-fn is_loopback_http(base_url: &str) -> Result<bool, String> {
+/// The key and the task travel in clear over `http://`: allow it towards the
+/// loopback (local mocks), elsewhere only with `plain_http` (a relay on the
+/// host bridge that holds the real key and gets a relay token). Returns
+/// whether requests bypass any environment proxy, which would see them in clear.
+fn direct_route(base_url: &str, plain_http: bool) -> Result<bool, String> {
     let (https, rest) = match (
         base_url.strip_prefix("https://"),
         base_url.strip_prefix("http://"),
@@ -97,11 +98,14 @@ fn is_loopback_http(base_url: &str) -> Result<bool, String> {
     };
     let loopback =
         crate::proxy::is_loopback(&host.to_ascii_lowercase()) && !authority.contains('@');
-    if https || loopback {
+    if https {
         Ok(loopback)
+    } else if loopback || (plain_http && !authority.contains('@')) {
+        Ok(true)
     } else {
         Err(format!(
-            "base URL {base_url}: http:// is only allowed towards the loopback, use https://"
+            "base URL {base_url}: http:// is only allowed towards the loopback, use https:// \
+             (or --allow-plain-http when the key is a relay token)"
         ))
     }
 }
@@ -111,15 +115,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_only_towards_loopback() {
-        assert_eq!(is_loopback_http("https://api.anthropic.com"), Ok(false));
+    fn http_only_towards_loopback_unless_allowed() {
+        assert_eq!(direct_route("https://api.anthropic.com", false), Ok(false));
         for url in [
             "https://LOCALHOST:8443",
             "http://127.0.0.1:8080",
             "http://localhost/x",
             "http://[::1]:9",
         ] {
-            assert_eq!(is_loopback_http(url), Ok(true), "{url}");
+            assert_eq!(direct_route(url, false), Ok(true), "{url}");
         }
         for url in [
             "http://api.example.com",
@@ -128,7 +132,13 @@ mod tests {
             "http://127.0.0.1@evil.com",
             "ftp://127.0.0.1",
         ] {
-            assert!(is_loopback_http(url).is_err(), "{url}");
+            assert!(direct_route(url, false).is_err(), "{url}");
+        }
+        // The Docker gateway of a Harbor container, with the opt-in only.
+        assert_eq!(direct_route("http://172.17.0.1:8787", true), Ok(true));
+        assert_eq!(direct_route("https://api.anthropic.com", true), Ok(false));
+        for url in ["http://u@172.17.0.1:8787", "ftp://172.17.0.1"] {
+            assert!(direct_route(url, true).is_err(), "{url}");
         }
     }
 }

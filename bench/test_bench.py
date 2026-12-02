@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 import urllib.error
@@ -105,6 +106,8 @@ class PureParts(unittest.TestCase):
         self.assertIn("--max-tool-calls 7 --max-turns 8", command)
         self.assertIn("--no-cache", command)
         self.assertIn("--base-url http://10.0.0.1:8787 ", command)
+        # The container is the isolation (no bubblewrap under Docker); the relay speaks plain HTTP.
+        self.assertIn("--sandbox none --allow-plain-http", command)
         self.assertIn('--workdir "$PWD"', command)
         # The guard names the variable; only `exec`'s arguments matter here.
         self.assertNotIn("ANTHROPIC_API_KEY", command.split("&& exec ")[1])
@@ -129,6 +132,35 @@ class PureParts(unittest.TestCase):
             route.write_text("Iface\tDestination\tGateway\tFlags\n")
             done = asyncio.run(LocalEnvironment(Path(tmp)).exec(command, env={"ANTHROPIC_API_KEY": "token"}))
             self.assertEqual(done.return_code, 96)
+
+    def test_without_a_ptrace_scope_leanharness_never_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            yama = Path(tmp) / "ptrace_scope"
+            agent.YAMA, agent.REMOTE, agent.LOGS = str(yama), PurePosixPath(tmp), PurePosixPath(tmp)
+            self.addCleanup(setattr, agent, "YAMA", "/proc/sys/kernel/yama/ptrace_scope")
+            self.addCleanup(setattr, agent, "REMOTE", PurePosixPath("/installed-agent/leanharness"))
+            self.addCleanup(setattr, agent, "LOGS", PurePosixPath("/logs/agent"))
+            (Path(tmp) / "leanharness").write_text("#!/bin/sh\necho started\n")
+            (Path(tmp) / "leanharness").chmod(0o755)
+            command = agent.launch_command(model="m", max_tool_calls=1, cache=True, skills_dir=None, relay="h:1")
+            for scope, code in ((None, 95), ("0", 95), ("1", 0), ("3", 0)):
+                if scope is not None:
+                    yama.write_text(scope + "\n")
+                done = asyncio.run(LocalEnvironment(Path(tmp)).exec(command, env={"ANTHROPIC_API_KEY": "token"}))
+                self.assertEqual(done.return_code, code, scope)
+                expected = "started\n" if code == 0 else "refusing to start"
+                self.assertIn(expected, (Path(tmp) / "leanharness.txt").read_text())
+
+    def test_a_task_played_twice_is_refused(self):
+        twice = [line("leanharness", "t0", False, 1), line("leanharness", "t0", True, 1)]
+        term = [line("termorcharness", "t0", True, 1)]
+        # Whatever their order, two verdicts for one task never reach the report.
+        for lean in (twice, twice[::-1]):
+            with self.assertRaisesRegex(ValueError, "several trials for leanharness/t0"):
+                bench_results.report([lean, term])
+        ok, message = bench_results.repro(twice, [line("leanharness", "t0", True, 1)])
+        self.assertFalse(ok)
+        self.assertIn("leanharness/t0", message)
 
     def test_the_adapter_needs_a_relay(self):
         for relay in (None, "", "host", "a b:1", "h:x"):
@@ -566,6 +598,36 @@ class KeyRelay(unittest.TestCase):
         # With the token, an unfinished body, or headers that never end, are cut at the deadline.
         self.assertEqual(raw(post(TOKEN, 10, b"{}")), b"")
         self.assertEqual(raw(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\n"), b"")
+
+    def test_connections_past_the_limit_are_closed_at_once(self):
+        self.addCleanup(setattr, key_relay, "MAX_CONNS", key_relay.MAX_CONNS)
+        key_relay.MAX_CONNS = 2
+        relay = key_relay.serve("127.0.0.1:0", FAKE_KEY, TOKEN, "http://127.0.0.1:9")
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.addCleanup(relay.server_close)
+        self.addCleanup(relay.shutdown)
+        address = ("127.0.0.1", relay.server_port)
+
+        def get() -> bytes:
+            try:
+                with socket.create_connection(address, timeout=10) as conn:
+                    conn.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                    return conn.recv(12)
+            except ConnectionResetError:
+                return b""
+
+        # Two silent connections hold both slots: the next is closed without an answer (the
+        # 10 s socket timeout would fail the test if it waited for the 60 s deadline instead).
+        idle = [socket.create_connection(address, timeout=10) for _ in range(2)]
+        self.assertEqual(get(), b"")
+        for conn in idle:
+            conn.close()
+        freed = False
+        for _ in range(100):
+            if freed := get() == b"HTTP/1.1 404":
+                break
+            time.sleep(0.05)
+        self.assertTrue(freed, "slots never released")
 
     def test_the_relay_refuses_to_start_without_a_long_token(self):
         env = {"PATH": os.environ["PATH"], "ANTHROPIC_API_KEY": FAKE_KEY, "LEANHARNESS_RELAY_TOKEN": "short"}

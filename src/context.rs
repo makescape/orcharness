@@ -24,7 +24,7 @@ pub fn system_prompt(workdir: &Path, skills_dir: &Path, network: &str) -> String
         "{SYSTEM_PROMPT}\n\nWorking directory: {}\n",
         workdir.display()
     );
-    if let Ok(agents) = std::fs::read_to_string(workdir.join("AGENTS.md")) {
+    if let Some(agents) = read_confined(&workdir.join("AGENTS.md"), workdir) {
         out.push_str("\n# AGENTS.md\n\n");
         out.push_str(agents.trim_end());
         out.push('\n');
@@ -52,7 +52,7 @@ pub fn load_skills(skills_dir: &Path) -> Vec<Skill> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path().join("SKILL.md");
-            let text = std::fs::read_to_string(&path).ok()?;
+            let text = read_confined(&path, skills_dir)?;
             let dir_name = entry.file_name().to_string_lossy().into_owned();
             let (name, description) = parse_front_matter(&text);
             Some(Skill {
@@ -64,6 +64,15 @@ pub fn load_skills(skills_dir: &Path) -> Vec<Skill> {
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
+}
+
+/// Read on the host, outside the sandbox: only a regular file that stays
+/// under `root` once symlinks are resolved, so a repository's `AGENTS.md`
+/// linked to a host file cannot send that file to the API.
+fn read_confined(path: &Path, root: &Path) -> Option<String> {
+    let real = path.canonicalize().ok()?;
+    let inside = real.starts_with(root.canonicalize().ok()?) && real.metadata().ok()?.is_file();
+    inside.then(|| std::fs::read_to_string(&real).ok())?
 }
 
 fn parse_front_matter(text: &str) -> (Option<String>, Option<String>) {
@@ -113,6 +122,42 @@ mod tests {
             system_prompt(&dir, &skills, ""),
             "prefix must be stable"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_linked_outside_their_root_are_not_read() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("lh-ctx-link-{}", std::process::id()));
+        let (work, skills, host) = (dir.join("work"), dir.join("skills"), dir.join("host"));
+        for d in [
+            &work,
+            &skills.join("inside"),
+            &skills.join("dir/SKILL.md"),
+            &host,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(host.join("SKILL.md"), "---\nname: leak\n---\nHOST SECRET").unwrap();
+        symlink(host.join("SKILL.md"), work.join("AGENTS.md")).unwrap();
+        symlink(host.join("SKILL.md"), skills.join("inside/SKILL.md")).unwrap();
+        symlink(&host, skills.join("outside")).unwrap();
+
+        // Neither a file nor a directory linked outside, nor a directory named SKILL.md.
+        let prompt = system_prompt(&work, &skills, "");
+        assert!(
+            !prompt.contains("# AGENTS.md") && !prompt.contains("# Skills"),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("HOST SECRET") && !prompt.contains("leak"),
+            "{prompt}"
+        );
+        // A link that stays inside the root is read.
+        std::fs::write(work.join("rules.md"), "Be terse.").unwrap();
+        std::fs::remove_file(work.join("AGENTS.md")).unwrap();
+        symlink("rules.md", work.join("AGENTS.md")).unwrap();
+        assert!(system_prompt(&work, &skills, "").contains("Be terse."));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

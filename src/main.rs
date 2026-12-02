@@ -29,6 +29,8 @@ options:
   --journal <file>        new JSONL journal, outside the workdir (default ./leanharness-<unix time>-<pid>.jsonl,
                           or in the temp dir when . is inside the workdir)
   --base-url <url>        API base URL (default $ANTHROPIC_BASE_URL, else https://api.anthropic.com)
+  --allow-plain-http      accept an http:// base URL outside the loopback: the key travels in clear,
+                          so only for a relay token (bench/key_relay.py holds the real key)
   --sandbox <bwrap|none>  where bash runs (default bwrap: namespaces, read-only system dirs, workdir
                           the only writable host path, network only through the egress proxy;
                           none: on the host, same proxy, no isolation)
@@ -130,7 +132,8 @@ fn hosts_list(list: &str, flag: &str) -> Result<Vec<String>, String> {
     Ok(hosts)
 }
 
-type Parsed = (agent::Config, String, Vec<(String, Vec<String>)>);
+/// Config, base URL, `--allow-plain-http`, secret specs.
+type Parsed = (agent::Config, String, bool, Vec<(String, Vec<String>)>);
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
     if args.first().map(String::as_str) != Some("run") {
@@ -155,12 +158,17 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     };
     let (mut secrets, mut allow_hosts) = (Vec::new(), Vec::new());
     let mut base_url = std::env::var("ANTHROPIC_BASE_URL").ok();
+    let mut plain_http = false;
     let mut skills_dir = None;
     let mut journal = None;
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
         if flag == "--no-cache" {
             cfg.cache = false;
+            continue;
+        }
+        if flag == "--allow-plain-http" {
+            plain_http = true;
             continue;
         }
         let value = it.next().ok_or(format!("missing value for {flag}"))?;
@@ -290,7 +298,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         allow_hosts,
     });
     let base_url = base_url.unwrap_or_else(|| "https://api.anthropic.com".into());
-    Ok((cfg, base_url, secrets))
+    Ok((cfg, base_url, plain_http, secrets))
 }
 
 fn main() -> ExitCode {
@@ -315,7 +323,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    let (mut cfg, base_url, specs) = match parse(&args) {
+    let (mut cfg, base_url, plain_http, specs) = match parse(&args) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("error: {e}\n\n{USAGE}");
@@ -339,7 +347,7 @@ fn main() -> ExitCode {
             .collect(),
         allow_hosts: cfg.policy.allow_hosts.clone(),
     });
-    let client = match api::Client::new(&base_url, api_key.clone()) {
+    let client = match api::Client::new(&base_url, api_key.clone(), plain_http) {
         Ok(client) => client,
         Err(e) => {
             eprintln!("error: {e}");
@@ -417,7 +425,8 @@ mod tests {
 
     #[test]
     fn relative_skills_dir_becomes_absolute() {
-        let (cfg, _, _) = parse(&args(&["--skills-dir", "rel/skills"])).unwrap();
+        let (cfg, _, plain_http, _) = parse(&args(&["--skills-dir", "rel/skills"])).unwrap();
+        assert!(!plain_http);
         assert_eq!(
             cfg.skills_dir,
             std::env::current_dir().unwrap().join("rel/skills")
@@ -441,7 +450,8 @@ mod tests {
 
     #[test]
     fn secret_and_host_options() {
-        let (cfg, _, secrets) = parse(&args(&[
+        let (cfg, _, plain_http, secrets) = parse(&args(&[
+            "--allow-plain-http",
             "--secret",
             "GH_TOKEN=API.github.com,uploads.github.com",
             "--allow-host",
@@ -454,6 +464,7 @@ mod tests {
         assert_eq!(secrets[0].1, ["api.github.com", "uploads.github.com"]);
         assert_eq!(cfg.policy.allow_hosts, ["pypi.org"]);
         assert_eq!(cfg.sandbox, sandbox::Backend::None);
+        assert!(plain_http);
         for bad in [
             "ANTHROPIC_API_KEY=a.b",
             "PATH=a.b",

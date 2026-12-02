@@ -17,6 +17,14 @@ for a random relay token (LEANHARNESS_RELAY_TOKEN), the only credential leanharn
 Docker's Linux bridge); `--ak relay=<host>:<port>` names it. The token travels in the
 environment of one exec only, whose shell `exec`s leanharness, which re-executes itself
 without it (src/main.rs, `read_secrets`); every file of the trial's logs is scrubbed of it.
+The relay speaks plain HTTP on the host bridge: leanharness gets `--allow-plain-http`, which only
+the token, never the key, crosses.
+
+Isolation: the task container. Docker's default profile refuses the user namespaces bubblewrap
+needs (checked in debian:trixie: "No permissions to create a new namespace", and /proc cannot be
+mounted even with seccomp and AppArmor off), so leanharness runs with `--sandbox none`. Its bash
+then runs as its child, in the container: the guard below refuses to start (exit 95) unless Yama's
+ptrace scope (1 or more) keeps that child from reading leanharness's memory, where the token is.
 """
 
 import shlex
@@ -36,6 +44,7 @@ LOGS = PurePosixPath("/logs/agent")
 API_KEY_ENV = "ANTHROPIC_API_KEY"
 RELAY_TOKEN_ENV = "LEANHARNESS_RELAY_TOKEN"
 ROUTE = "/proc/net/route"
+YAMA = "/proc/sys/kernel/yama/ptrace_scope"
 # The same image tools as termorcharness's agent installs (git, ca_certificates, ripgrep), plus
 # the bash that leanharness's one tool runs.
 SYSTEM_DEPENDENCIES = ("bash", "git", "ca_certificates", "ripgrep")
@@ -61,6 +70,13 @@ GATEWAY = (
     'exit 96; }'
 )
 
+# Without Yama (file absent) or with scope 0, bash could read its parent's memory: refuse.
+PTRACE_GUARD = (
+    's=0; read -r s 2>/dev/null < @YAMA@; [ "$s" -ge 1 ] 2>/dev/null || '
+    '{ echo "leanharness agent: ptrace_scope is not 1 or more, bash could read the token, refusing to start" '
+    '> @LOGS@/leanharness.txt; exit 95; }'
+)
+
 
 def launch_command(*, model: str, max_tool_calls: int, cache: bool, skills_dir: str | None, relay: str) -> str:
     """The trial's shell: ends in `exec`, so no shell holding the token stays behind.
@@ -68,13 +84,15 @@ def launch_command(*, model: str, max_tool_calls: int, cache: bool, skills_dir: 
     run, so the tool-call limit, the one termorcharness applies, always binds first."""
     args = [str(REMOTE / "leanharness"), "run", "--task-file", str(REMOTE / "task.md"),
             "--journal", str(LOGS / results.LEAN_JOURNAL), "--model", model,
-            "--max-tool-calls", str(max_tool_calls), "--max-turns", str(max_tool_calls + 1)]
+            "--max-tool-calls", str(max_tool_calls), "--max-turns", str(max_tool_calls + 1),
+            "--sandbox", "none", "--allow-plain-http"]
     if not cache:
         args.append("--no-cache")
     if skills_dir:
         args += ["--skills-dir", skills_dir]
     quoted = " ".join(shlex.quote(a) for a in args)
     guard = ANCESTOR_GUARD.replace("@LOGS@", str(LOGS))
+    guard += "; " + PTRACE_GUARD.replace("@YAMA@", YAMA).replace("@LOGS@", str(LOGS))
     if ":" in relay:
         locate, base_url = "true", shlex.quote(f"http://{relay}")
     else:

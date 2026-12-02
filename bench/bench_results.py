@@ -18,6 +18,7 @@ import math
 import sqlite3
 import statistics
 import sys
+from collections import Counter
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -250,7 +251,16 @@ def gap(a: dict, b: dict) -> tuple:
     return (a["success"] != b["success"], abs(tokens(a) - tokens(b)))
 
 
+def duplicates(lines: list[dict]) -> list[str]:
+    """`harness/task` with more than one trial: the format is one line per task (PRD 04), and
+    keeping one of them would pick a verdict silently."""
+    counts = Counter(f"{r['harness']}/{r['task_id']}" for r in lines)
+    return sorted(k for k, n in counts.items() if n > 1)
+
+
 def report(runs: list[list[dict]]) -> str:
+    if twice := duplicates([line for lines in runs for line in lines]):
+        raise ValueError(f"report: several trials for {', '.join(twice)}")
     by = {}
     for lines in runs:
         for line in lines:
@@ -310,7 +320,9 @@ def repro(first: list[dict], second: list[dict]) -> tuple[bool, str]:
     harnesses = [{r["harness"] for r in run} for run in (first, second)]
     if any(len(h) != 1 for h in harnesses) or harnesses[0] != harnesses[1]:
         return False, f"harness : un seul et le même attendu des deux côtés, trouvé {harnesses}"
-    tasks = [{r["task_id"] for r in run} for run in (first, second)]
+    if twice := duplicates(first) + duplicates(second):
+        return False, f"essais en double : {', '.join(twice)}"
+    tasks =[{r["task_id"] for r in run} for run in (first, second)]
     if tasks[0] != tasks[1]:
         return False, (f"périmètres différents : {len(tasks[0])} puis {len(tasks[1])} tâches, "
                        f"{len(tasks[0] ^ tasks[1])} jouée(s) d'un seul côté")

@@ -19,17 +19,21 @@ cargo run --release -- run --task "Crée hello.txt" --workdir /chemin/du/projet 
 Le journal est un nouveau fichier (jamais écrasé), obligatoirement hors du workdir ;
 par défaut `./leanharness-<horodatage unix>-<pid>.jsonl`, ou dans le dossier temporaire quand le dossier courant
 est dans le workdir. Son chemin est affiché sur stderr au démarrage.
-Le client API ne suit aucune redirection (la clé n'est envoyée qu'à l'hôte configuré).
+Le client API ne suit aucune redirection (la clé n'est envoyée qu'à l'hôte configuré). Il n'accepte une base
+`http://` que vers la boucle locale, sauf avec `--allow-plain-http` : la clé circule alors en clair, ce qui ne
+convient qu'à un jeton de relais (le banc s'en sert, la vraie clé reste sur l'hôte dans `bench/key_relay.py`).
 
 Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des processus),
 `--max-tool-calls` (commandes bash exécutées au plus ; la suivante n'est pas exécutée et l'exécution s'arrête, code 3), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`, `--no-cache`,
 `--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` / `--max-timeout` (secondes),
-`--skills-dir` (défaut `<workdir>/skills`), `--base-url` (défaut `$ANTHROPIC_BASE_URL`),
+`--skills-dir` (défaut `<workdir>/skills`), `--base-url` (défaut `$ANTHROPIC_BASE_URL`), `--allow-plain-http`,
 `--sandbox bwrap|none`, `--secret NOM=hôte1,hôte2`, `--allow-host hôte1,hôte2` (voir plus bas).
 `cargo run -- run` sans argument affiche l'aide complète.
 
 - Contexte : prompt système court + `AGENTS.md` du workdir + index des skills (nom, description, chemin).
-  Le corps d'une skill n'entre dans le contexte que si le modèle le lit avec `cat`.
+  Le corps d'une skill n'entre dans le contexte que si le modèle le lit avec `cat`. Ces fichiers sont lus côté
+  hôte, hors du sandbox : seulement s'ils sont des fichiers ordinaires qui restent sous le workdir (ou sous le
+  dossier des skills) une fois les liens symboliques résolus ; un `AGENTS.md` lié à un fichier de l'hôte est ignoré.
 - Cache de prompt : points de cache sur le bloc système (outil + système) et sur le dernier message.
 - Exécution : `bash -c` dans le workdir, environnement vidé sauf `PATH HOME USER LANG LC_ALL TERM TMPDIR`,
   groupe de processus tué au timeout, sortie bornée pendant l'exécution. Les processus lancés en arrière-plan
@@ -80,7 +84,8 @@ Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des p
 - Journal JSONL : une ligne `assistant` par tour (tokens entrée, sortie, cache lu et écrit, durée, raison d'arrêt),
   une ligne `tool` par commande (commande, code de sortie, timeout, durée ; `is_error` vrai si timeout ou code
   différent de 0), une ligne `proxy` par décision du proxy (méthode, hôte, port, `allowed` ou `denied`, motif, noms
-  des secrets substitués ; jamais le chemin ni une valeur), écrite avant l'envoi de la requête, puis une seconde
+  des secrets substitués ; jamais le chemin ni une valeur), écrite et vidée dans le fichier avant l'envoi de la
+  requête (si cette écriture échoue, la requête n'est pas transmise : 503), puis une seconde
   ligne `withheld` ou `failed` si la réponse est refusée ou en erreur (absente si l'exécution s'est terminée
   entre-temps) ; après la fin de l'exécution, le proxy n'accepte plus aucune requête (503), seuls les tunnels déjà
   ouverts vers un hôte `--allow-host` continuent jusqu'à l'arrêt du processus. Une ligne `summary` finale (avec `proxy_denied`),

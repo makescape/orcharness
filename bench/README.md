@@ -100,7 +100,7 @@ Erreurs d'infrastructure (`infra_error`) : `AgentSetupTimeoutError`, `Environmen
 vérificateur (panne Docker, job annulé), `ApiError` : un essai leanharness arrêté par l'API et non par le modèle
 (erreur de connexion, relais injoignable, clé refusée 401/403, modèle inconnu 404, 429 ou 5xx après les reprises ;
 un 400, conversation trop longue par exemple, reste un échec du harness), et `NoJournal` : un essai leanharness sans journal, donc jamais démarré
-(garde 97, pas de route vers le relais 96, erreur d'usage 2, binaire non lançable ; la raison est dans `agent/leanharness.txt`). Un essai coupé par la limite de temps
+(garde 97, pas de route vers le relais 96, garde ptrace 95, erreur d'usage 2, binaire non lançable ; la raison est dans `agent/leanharness.txt`). Un essai coupé par la limite de temps
 (`AgentTimeoutError`) garde sa note et reste dans la comparaison. L'adaptateur leanharness ne fait jamais échouer
 l'essai sur un code de sortie non nul (limite d'appels d'outil, erreur d'API) : le vérificateur juge, le journal dit
 pourquoi leanharness s'est arrêté (`stop`, repris dans la ligne commune).
@@ -115,12 +115,24 @@ par tâche réussie, médiane et p90 (rang le plus proche) des tours, jetons, co
 leanharness : la clé n'entre jamais dans le conteneur, ni dans la ligne de commande `docker compose exec` de
 Harbor. `compare.sh` lance `key_relay.py` sur l'hôte avec la clé et un jeton aléatoire tiré pour ce lancement, puis
 lance Harbor pour ce bras sans la clé. L'adaptateur ne passe au conteneur que le jeton (dans `ANTHROPIC_API_KEY`) et
-`--base-url http://<passerelle du conteneur>:<RELAY_PORT>`. Le relais n'accepte que `POST /v1/messages` avec ce
+`--base-url http://<passerelle du conteneur>:<RELAY_PORT>`, avec `--allow-plain-http` (seul le jeton circule en
+clair sur le pont Docker, jamais la clé). Le relais n'accepte que `POST /v1/messages` avec ce
 jeton, y met la vraie clé, ne suit aucune redirection et masque la clé dans les réponses. Il vérifie la route et
-le jeton avant de lire le corps (32 Mo au plus) et ferme toute connexion dont la requête n'est pas reçue en entier sous 60 s. Il écoute sur toutes les
-interfaces de l'hôte (la passerelle de chaque réseau Docker de Harbor) ; sans le jeton, il refuse tout. Le jeton
+le jeton avant de lire le corps (32 Mo au plus) et ferme toute connexion dont la requête n'est pas reçue en entier sous 60 s. Il traite
+au plus 64 connexions à la fois : au-delà, une nouvelle connexion est fermée aussitôt, sans thread. Il écoute sur
+toutes les interfaces de l'hôte, car Harbor crée un réseau Docker par essai dont la passerelle n'est pas connue
+d'avance ; sans le jeton, il refuse tout. Le jeton
 lui-même suit l'ancien chemin de la clé : environnement d'un seul exec qui fait `exec` vers leanharness, qui se
 relance sans lui ; garde 97 si un processus ancêtre le garde ; journaux de l'essai nettoyés après coup.
+
+Isolation : le conteneur de la tâche. Le profil Docker par défaut refuse les user namespaces de bubblewrap
+(vérifié sous `debian:trixie` : « No permissions to create a new namespace », et `/proc` ne se monte pas même
+sans seccomp ni AppArmor), donc l'adaptateur lance leanharness avec `--sandbox none` : le bash du modèle est un
+enfant de leanharness, dans le conteneur. Le jeton n'est que dans la mémoire de leanharness ; la garde 95 refuse
+de démarrer si Yama (`/proc/sys/kernel/yama/ptrace_scope`) est absent ou à 0, valeur qui laisserait cet enfant
+lire la mémoire de son parent. Vérifié dans un conteneur `debian:trixie` (root et utilisateur 1000) avec le vrai
+binaire, le vrai relais joint par la passerelle et une API simulée : le bash du modèle ne voit le jeton ni dans
+son environnement, ni dans celui de leanharness, et `/proc/<leanharness>/mem` lui est refusé.
 `compare.sh` retire de son environnement toute autre variable `CLAUDE*` ou `ANTHROPIC_*` et n'affiche jamais la clé
 ni le jeton.
 
@@ -151,6 +163,9 @@ il s'arrête en le disant). `--dry-run` affiche la commande de référence de ce
 - Outils de l'image : termorcharness installe aussi Node.js et Claude Code dans le conteneur, leanharness non.
 - Une tâche dont le dossier de travail est `/` n'est pas jouée par leanharness (code 2, classée `NoJournal`) : son journal, dans `/logs/agent`,
   doit rester hors du dossier de travail.
+- Sans sandbox dans le conteneur, le modèle peut lire et modifier `/logs/agent` (journal de leanharness, déjà
+  masqué) : un modèle qui réécrirait son journal fausserait les jetons comptés pour son essai. Un conteneur lancé
+  avec la capacité `SYS_PTRACE` contournerait la garde 95 (non vérifié pour les conteneurs de Harbor).
 - La garde contre un enveloppeur qui garderait le jeton suppose que Harbor lance la commande avec bash
   (`read -d ""`) ; sous un autre `sh`, elle ne bloque rien.
 - Non vérifié ici : un vrai `harbor run` (Harbor n'est pas installé sur la machine de développement) ; l'adaptateur

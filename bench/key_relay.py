@@ -8,7 +8,8 @@ real key in its place. Any other path, method or key is refused. Redirects are n
 (the key would follow them), and the key is masked in every response body. The route and
 the token are checked before the body is read; the body is capped at 32 MB, and a request
 (the wait for it on a kept-alive connection, its headers and body) not received within 60 s
-has its connection closed. Prints
+has its connection closed. At most 64 connections are handled at once; past them, a new one
+is closed at once. Prints
 `listening <port>` once bound; logs no header and no body. Standard library only.
 """
 
@@ -28,6 +29,9 @@ RETURNED = ("content-type", "retry-after", "request-id")
 # The Messages API's own request size limit, and seconds to receive a whole request.
 MAX_BODY = 32 * 1024 * 1024
 READ_TIMEOUT = 60
+# Connections handled at once (each holds a thread and its deadline's timer): past it, a new
+# connection is closed before any thread starts, token or not.
+MAX_CONNS = 64
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -116,9 +120,26 @@ def handler(key: str, token: str, upstream: str):
     return Relay
 
 
+class BoundedServer(ThreadingHTTPServer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.slots = threading.BoundedSemaphore(MAX_CONNS)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            return self.shutdown_request(request)
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 def serve(address: str, key: str, token: str, upstream: str) -> ThreadingHTTPServer:
     host, _, port = address.rpartition(":")
-    return ThreadingHTTPServer((host, int(port)), handler(key, token, upstream.rstrip("/")))
+    return BoundedServer((host, int(port)), handler(key, token, upstream.rstrip("/")))
 
 
 def main(argv: list[str]) -> int:

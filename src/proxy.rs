@@ -7,9 +7,9 @@
 //! form (hex, base64, escaped, other case) is refused. Every other destination is
 //! refused, except `--allow-host` hosts, reachable without any secret (CONNECT
 //! tunnels included). Clients must present the per-run proxy credential.
-//! Each decision is reported on `events` for the journal before the request
-//! leaves; request paths are never logged. Once the caller takes the sender
-//! out of `events` (end of run), nothing more is forwarded.
+//! Each decision is written to the journal through `events` before the request
+//! leaves; request paths are never logged. While `events` is empty (before and
+//! after the run) or when that write fails, nothing is forwarded.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,7 +17,6 @@ use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,8 +29,9 @@ const MAX_CONNS: usize = 64;
 /// Shortest secret value accepted: under it, the encoded forms checked in
 /// replies would match ordinary text.
 pub const MIN_SECRET_LEN: usize = 8;
-/// Journal channel, emptied (`take`) when the run ends.
-pub type Events = Arc<Mutex<Option<Sender<Value>>>>;
+/// Journal writer, set once the journal exists and emptied (`take`) when the
+/// run ends; it returns once the line is written.
+pub type Events = Arc<Mutex<Option<Box<dyn FnMut(Value) -> std::io::Result<()> + Send>>>>;
 /// Longest wait for each read of a request head or body from the sandbox.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// User name of the proxy credential (`http://lh:<credential>@127.0.0.1:<port>`).
@@ -395,14 +395,14 @@ fn handle(mut client: UnixStream, shared: &Shared) {
     // Requests to a remote secret host go out over HTTPS: log that port.
     let tls = !connect && policy.secret_host(&host) && !is_loopback(&host);
     let port = port.unwrap_or(if connect || tls { 443 } else { 80 });
-    // Sent under the lock: either the event is in the channel before the
-    // run's last drain, or the run is over and the request goes nowhere.
+    // Written under the lock: either the line is in the journal before the
+    // run ends, or the run is over and the request goes nowhere.
     let log = |decision: &str, reason: &str, secrets: &[&str]| {
-        let events = shared.events.lock().unwrap();
-        let Some(tx) = events.as_ref() else {
+        let mut events = shared.events.lock().unwrap();
+        let Some(write) = events.as_mut() else {
             return false;
         };
-        let _ = tx.send(json!({
+        write(json!({
             "role": "proxy",
             "method": req.method,
             "host": host,
@@ -410,13 +410,14 @@ fn handle(mut client: UnixStream, shared: &Shared) {
             "decision": decision,
             "reason": reason,
             "secrets": secrets,
-        }));
-        true
+        }))
+        .is_ok()
     };
     // Logged before anything leaves; `false` when nothing may be forwarded.
     let decide = |client: &mut UnixStream, allowed: bool, reason: &str, secrets: &[&str]| {
         if !log(if allowed { "allowed" } else { "denied" }, reason, secrets) {
-            reply(client, "503 Service Unavailable", "the run is over");
+            let msg = "no journal to record the request (run over or write failed)";
+            reply(client, "503 Service Unavailable", msg);
             return false;
         }
         if !allowed {
@@ -737,7 +738,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("p.sock");
         let (tx, rx) = mpsc::channel();
-        let events: Events = Arc::new(Mutex::new(Some(tx)));
+        let journal = move |line| tx.send(line).map_err(std::io::Error::other);
+        let events: Events = Arc::new(Mutex::new(Some(Box::new(journal))));
         let credential = start(&socket, Arc::new(policy), Arc::clone(&events)).unwrap();
         let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
         (socket, auth, rx, events)
@@ -927,25 +929,29 @@ mod tests {
         seen.recv().unwrap();
         allowed();
 
-        // Logged while upstream still holds its reply.
+        // Already in the journal when upstream receives it, before any reply.
         let (sock, a) = (socket.clone(), auth.clone());
         let head = format!("GET http://127.0.0.1:{port}/hold HTTP/1.1");
         let client = std::thread::spawn(move || send(&sock, &head, &a));
-        let ev = events.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(ev["decision"], "allowed");
-        assert!(seen.recv().unwrap().starts_with("/hold |"));
+        let got = seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(got.starts_with("/hold |"), "{got}");
+        assert_eq!(events.try_recv().unwrap()["decision"], "allowed");
         release.send(()).unwrap();
         assert!(client.join().unwrap().starts_with("HTTP/1.1 200"));
 
-        // Run over (journal closed): nothing leaves any more.
-        slot.lock().unwrap().take();
-        let out = send(
-            &socket,
-            &format!("GET http://127.0.0.1:{port}/late HTTP/1.1"),
-            &auth,
-        );
-        assert!(out.starts_with("HTTP/1.1 503"), "{out}");
-        assert!(seen.try_recv().is_err(), "a request left after the run");
+        // A journal write that fails, then the run over: nothing leaves.
+        let failing = |_| Err(std::io::Error::other("disk full"));
+        *slot.lock().unwrap() = Some(Box::new(failing));
+        for _ in 0..2 {
+            let late = format!("GET http://127.0.0.1:{port}/late HTTP/1.1");
+            let out = send(&socket, &late, &auth);
+            assert!(out.starts_with("HTTP/1.1 503"), "{out}");
+            assert!(
+                seen.try_recv().is_err(),
+                "a request left without a journal line"
+            );
+            slot.lock().unwrap().take();
+        }
         std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
     }
 
