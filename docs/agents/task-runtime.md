@@ -457,7 +457,7 @@ commands behave under a user's Stop exactly as under the interruption that comes
 then ends at the loop's next step. On a native session (`Isolation::Native`, the task's view) no stop is
 raised: Stop is the interruption, unchanged. The rule was made for OpenCode's native driver (removed 01/12/2026), whose
 remote abort already ended the turn and whose stopped path would have sent a second abort; it stays as it is for `agy`,
-not examined again for it.
+not examined again for it (agy is on standby, built only with the cargo feature `agy`).
 
 *Promised.*
 - `harness_stop` ends the turn that is admitted in its task when the host handles the call, by the existing stopped

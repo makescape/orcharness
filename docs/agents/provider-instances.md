@@ -504,4 +504,6 @@ absence as `kernel`. A kernel session is never offered a native engine for `dele
 `docs/agents/taint.md`). A native driver also reports each tool event (`EngineStep::NativeTool`: path, command,
 `exit`): a native `read` or `shell` that names `.env`, or a result the redaction or known values change, taints the
 task, and in Full access a tainted exit is journaled (`nativeExit`) for `journal check`; observation only. Since
-01/12/2026 the native engines are the native ACP agents (`agy`, [acp-native-agents.md](acp-native-agents.md)).
+01/12/2026 the native engines are the native ACP agents (`agy`, [acp-native-agents.md](acp-native-agents.md)). agy is on
+standby: only a build with the cargo feature `agy` has it in `harness_engines` and the registry. Without it, no native
+engine exists, and a saved agy instance stays in `providers.json` but is not listed (`engines::STANDBY`).
