@@ -167,6 +167,43 @@ pub(crate) fn withhold_inherited_identity(command: &mut Command) {
     }
 }
 
+/// What of a native Codex its profile reads: its release folder when it is one
+/// (`releases/<version>/bin/codex`, which holds `codex-code-mode-host` too), else the
+/// binary and its `codex-*` companions beside it (`~/.local/bin/codex`,
+/// `C:\Tools\codex.exe`), never the folder above, which may hold anything (the data, a
+/// home, a drive).
+fn native_install(binary: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let bin = binary.parent();
+    let release = bin
+        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
+        .and_then(Path::parent)
+        .filter(|release| {
+            release
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "releases")
+        });
+    if let Some(release) = release {
+        return (release.to_path_buf(), Vec::new());
+    }
+    let companions = bin
+        .and_then(|bin| std::fs::read_dir(bin).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path != binary
+                && path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("codex-"))
+        })
+        .collect();
+    (binary.to_path_buf(), companions)
+}
+
 impl CodexConfig {
     /// [`Self::isolated`] on the Codex [`choose_program`] chooses with `manifest` (the one
     /// the app would use, read offline), at its version only: the CLI and the bench, which
@@ -318,18 +355,15 @@ impl CodexConfig {
                     || binary
                         .ancestors()
                         .any(|a| a.file_name().is_some_and(|n| n == "node_modules"));
-                let install = if packaged {
-                    binary.clone()
+                let (install, companions) = if packaged {
+                    (binary.clone(), Vec::new())
                 } else {
-                    binary
-                        .parent()
-                        .and_then(Path::parent)
-                        .unwrap_or(&binary)
-                        .to_path_buf()
+                    native_install(&binary)
                 };
                 let tmp = self.codex_home.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
                 let mut profile = sandbox.profile(&install, std::slice::from_ref(&self.codex_home));
+                profile.readable.extend(companions);
                 profile.denied.extend(excluded.map(Path::to_path_buf));
                 let mut command = termorcharness_sandbox::command(&binary, &args, &profile)
                     .map_err(std::io::Error::other)?;
@@ -724,6 +758,47 @@ mod tests {
             .with_cli_login()
             .base_command(&["app-server"])
             .is_err());
+    }
+
+    /// A native Codex straight in `~/.local/bin`, the data in `~/.local/share`: its
+    /// profile reads the binary and its companions, never `~/.local` around the data,
+    /// so it launches; a release folder of the standalone installer is read whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_native_codex_beside_the_data_launches_without_its_grandparent() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_sandbox::unwrapped()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let data = home.join(".local/share/termorcharness");
+        let release = home.join(".codex/packages/standalone/releases/1-x/bin");
+        for folder in [&home.join(".local/bin"), &data, &release] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let launch = |binary: PathBuf| {
+            std::fs::copy("/bin/true", &binary).unwrap();
+            let mut config = CodexConfig::isolated(&data);
+            config.program = vec![binary.into_os_string()];
+            config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
+                denied: vec![data.clone()],
+                ..Default::default()
+            });
+            // The profile and its check, without the model catalog a real Codex prints.
+            config.base_command(&["app-server"]).map(drop)
+        };
+        std::fs::write(home.join(".local/bin/codex-code-mode-host"), "").unwrap();
+        launch(home.join(".local/bin/codex")).unwrap();
+        launch(release.join("codex")).unwrap();
+        let (install, companions) = native_install(&home.join(".local/bin/codex"));
+        assert_eq!(install, home.join(".local/bin/codex"));
+        assert_eq!(companions, [home.join(".local/bin/codex-code-mode-host")]);
+        assert_eq!(
+            native_install(&release.join("codex")).0,
+            release.parent().unwrap()
+        );
     }
 
     #[test]
