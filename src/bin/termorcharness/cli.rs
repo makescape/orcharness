@@ -470,6 +470,9 @@ impl Options {
             config.codex_home = home.clone();
             // An existing home keeps its own credential store unless told otherwise.
             config.credentials_store = None;
+        } else {
+            // `codex-home`, else the CLI's login, as the app's default account.
+            config = config.with_cli_login();
         }
         if let Some(store) = &self.credentials {
             config.credentials_store = Some(store.clone());
@@ -510,10 +513,10 @@ impl Options {
         let mut config = ClaudeConfig::for_account(&data_dir, &account);
         if let Some(home) = &self.claude_home {
             config.config_dir = home.clone();
+            config.cli_fallback = None;
         }
         config.model = self.claude_model.clone();
         config.effort = self.claude_effort.clone();
-            config.cli_fallback = None;
         config.refusal_fallback = self.claude_refusal_fallback;
         config.prompt_cache_ttl = self.claude_cache_ttl();
         config.sandbox = self.engine_sandbox(None)?;

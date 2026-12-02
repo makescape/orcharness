@@ -37,6 +37,21 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
         println!("Déjà connecté à Claude ({}).", claude_account(&current));
         return Ok(());
     }
+    // No account named: the default one runs on the CLI's login while it has none.
+    if options.account.is_none() {
+        if let Some(cli) = config.on_cli_login() {
+            if let Ok(status) = claude::auth::cli_status(&cli) {
+                if status.logged_in {
+                    println!(
+                        "Déjà connecté via Claude Code ({}) : termorcharness utilise ce login. \
+                         Pour un compte à part : termorcharness login --engine claude --account default",
+                        claude_account(&status)
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
     println!(
         "Connexion par Claude Code (`claude auth login`), compte isolé dans {}",
         config.config_dir.display()
@@ -68,6 +83,8 @@ pub fn login(options: &Options) -> Result<(), String> {
     if BROWSER_CALLBACK_NEEDS_THE_HOST {
         config.sandbox = None;
     }
+    // termorcharness's own home is signed in, never the CLI's login.
+    let cli_home = config.cli_home.take();
     let mut server = config.connect().map_err(|e| e.to_string())?;
     let current = auth::account(&mut server).map_err(|e| e.to_string())?;
     if current.is_chatgpt() {
@@ -75,6 +92,13 @@ pub fn login(options: &Options) -> Result<(), String> {
             "Déjà connecté à ChatGPT ({}, offre {}).",
             current.email.as_deref().unwrap_or("?"),
             current.plan.as_deref().unwrap_or("?")
+        );
+        return Ok(());
+    }
+    if let Some(home) = cli_home.filter(|home| auth::read_cli_login(home).is_some()) {
+        println!(
+            "Déjà connecté à ChatGPT via le CLI Codex ({}) : termorcharness utilise ce login.",
+            home.join("auth.json").display()
         );
         return Ok(());
     }
@@ -106,7 +130,10 @@ pub fn logout(options: &Options) -> Result<(), String> {
         println!("Déconnecté de Claude.");
         return Ok(());
     }
-    let mut server = options.codex()?.connect().map_err(|e| e.to_string())?;
+    let mut config = options.codex()?;
+    // Only termorcharness's own home: the CLI's login belongs to the CLI.
+    config.cli_home = None;
+    let mut server = config.connect().map_err(|e| e.to_string())?;
     auth::logout(&mut server).map_err(|e| e.to_string())?;
     println!("Déconnecté.");
     Ok(())
@@ -139,9 +166,14 @@ pub fn status(options: &Options) -> Result<(), String> {
             let account = auth::account(&mut server).map_err(|e| e.to_string())?;
             if account.is_chatgpt() {
                 println!(
-                    "ChatGPT  : {} · offre {}",
+                    "ChatGPT  : {} · offre {}{}",
                     account.email.as_deref().unwrap_or("?"),
-                    account.plan.as_deref().unwrap_or("?")
+                    account.plan.as_deref().unwrap_or("?"),
+                    if server.borrows_cli_login() {
+                        " · via le CLI Codex (login du CLI)"
+                    } else {
+                        ""
+                    }
                 );
                 match auth::rate_limits(&mut server) {
                     Ok(limits) => {
@@ -161,7 +193,7 @@ pub fn status(options: &Options) -> Result<(), String> {
     }
     let claude = options.claude()?;
     let home = if claude.account.is_cli() {
-        "compte du CLI, sans CLAUDE_CONFIG_DIR".to_owned()
+        "compte du CLI".to_owned()
     } else {
         format!("CLAUDE_CONFIG_DIR {}", claude.config_dir.display())
     };
@@ -169,13 +201,30 @@ pub fn status(options: &Options) -> Result<(), String> {
         "Claude   : {} · {home}",
         claude.program[0].to_string_lossy()
     );
-    match claude::auth::status(&claude) {
+    let read = if claude.account.is_cli() {
+        claude::auth::cli_status(&claude)
+    } else {
+        claude::auth::status(&claude)
+    };
+    let fallback = || {
+        let cli = claude.on_cli_login()?;
+        claude::auth::cli_status(&cli)
+            .ok()
+            .filter(|status| status.logged_in)
+    };
+    match read {
         Err(e) => println!("Compte   : {}", paint(RED, &e.to_string())),
         Ok(status) if status.logged_in => println!("Compte   : {}", claude_account(&status)),
-        Ok(_) => println!(
-            "Compte   : {} (lancer `termorcharness login --engine claude`)",
-            paint(AMBER, "non connecté")
-        ),
+        Ok(_) => match fallback() {
+            Some(status) => println!(
+                "Compte   : {} · via Claude Code (login du CLI)",
+                claude_account(&status)
+            ),
+            None => println!(
+                "Compte   : {} (lancer `termorcharness login --engine claude`)",
+                paint(AMBER, "non connecté")
+            ),
+        },
     }
     Ok(())
 }
@@ -198,7 +247,12 @@ pub fn list(options: &Options) -> Result<(), String> {
             &data,
             &claude::accounts::AccountId::parse(id).map_err(|e| e.to_string())?,
         );
-        let state = match claude::auth::status(&config) {
+        let read = if config.account.is_cli() {
+            claude::auth::cli_status(&config)
+        } else {
+            claude::auth::status(&config)
+        };
+        let state = match read {
             Ok(status) if status.logged_in => claude_account(&status),
             Ok(_) => paint(AMBER, "non connecté"),
             Err(e) => paint(RED, &e.to_string()),

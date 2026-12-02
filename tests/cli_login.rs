@@ -1,4 +1,5 @@
-//! `termorcharness login` on Linux, with a fake Claude Code and a fake HOME: Claude's own
+//! `termorcharness login` on Linux, with fake Claude Code and Codex and a fake HOME: an
+//! existing CLI login is detected before any sign-in is offered, and Claude's own
 //! sign-in runs outside the engine sandbox (inside it the launcher's process group is
 //! not the terminal's: `claude auth login` was stopped by SIGTTOU, silently). No token
 //! here is real.
@@ -87,6 +88,25 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
+fn a_signed_in_claude_code_is_used_and_no_sign_in_is_offered() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    std::fs::write(machine.home().join("cli-signed-in"), "").unwrap();
+    let claude = machine.claude();
+    let out = machine.login(
+        &["--engine", "claude"],
+        &[("TERMORCHARNESS_CLAUDE", &claude)],
+    );
+    assert!(
+        stdout(&out).contains("Déjà connecté via Claude Code (cli@example.test · max)"),
+        "{out:?}"
+    );
+    assert!(!machine.home().join("login-ran").exists());
+}
+
+#[test]
 fn claude_code_signs_in_outside_the_engine_sandbox() {
     if !sandbox_or_skip() {
         return;
@@ -108,4 +128,46 @@ fn claude_code_signs_in_outside_the_engine_sandbox() {
         "{text}"
     );
     assert!(text.contains("Connecté à Claude"), "{text}");
+}
+
+#[test]
+fn a_chatgpt_login_of_the_codex_cli_is_used_and_no_sign_in_is_offered() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let Some(python) = termorcharness::kernel::find_python() else {
+        testing::skip("le faux app-server est un script Python 3, introuvable ici");
+        return;
+    };
+    let machine = Machine::new();
+    std::fs::write(
+        machine.home().join(".codex/auth.json"),
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fake-access","refresh_token":"fake-refresh","account_id":"acct-fake"}}"#,
+    )
+    .unwrap();
+    let codex = machine.dir.path().join("codex");
+    executable_fixture::write(
+        &codex,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'codex-cli {version}'; exit 0; }}\nexec '{python}' '{fake}' \"$@\"\n",
+            version = termorcharness::codex::CODEX_VERSION,
+            python = python.display(),
+            fake = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/crates/termorcharness-engine-codex/tests/fake_app_server.py"
+            ),
+        ),
+        0o755,
+    );
+    let log = machine.dir.path().join("fake.log");
+    let out = machine.login(&[], &[("TERMORCHARNESS_CODEX", &codex), ("FAKE_LOG", &log)]);
+    let text = stdout(&out);
+    assert!(
+        text.contains("Déjà connecté à ChatGPT via le CLI Codex"),
+        "{text}"
+    );
+    let log = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!log.contains("account/login/start"), "{log}");
+    // termorcharness's own home was asked, without the CLI's token.
+    assert!(!log.contains("fake-access"), "{log}");
 }
