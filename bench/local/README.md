@@ -35,6 +35,21 @@ supposé. Exemple : `python3 bench/local/analyze_cost.py .work/bench-local-* --m
 Vérifier les vérificateurs sans modèle : pour chaque tâche, `setup.sh` puis `verify.sh` doit échouer,
 puis `ref.sh` puis `verify.sh` doit afficher `PASS`.
 
+## Grosses tâches (t21 à t23)
+
+Trois tâches longues (plusieurs fichiers, exploration, nombreux allers-retours avec les tests). Le dépôt de
+départ est dans `repo/`, la solution de référence dans `ref/`, les tests cachés dans `hidden/` (jamais copiés
+dans le workdir) ; `verify.sh` lance les tests sur une copie privée du workdir et ne le modifie pas.
+`meta.json` donne le budget prévu (`timeout` 2400 s, `max_turns` 100) ; `run.py` ne le lit pas encore :
+passer `--timeout 2400 --max-turns 100` à la main.
+
+- `t21-big-refactor` : migration du paquet `shopkit` (singleton `CONFIG` remplacé par `Settings` injecté,
+  `get_item` renommé `find_item`, journal d'audit, export CSV), spécifiée par la section 2.0 de son README.
+- `t22-big-debug` : planificateur `plankit` avec six bugs indépendants ; les tests visibles en révèlent quatre,
+  les deux autres (défauts mutables partagés, fins de ligne CRLF) ne sont vérifiés que par les tests cachés.
+- `t23-big-spec` : implémentation complète du moteur de requêtes `miniq` à partir de sa spécification
+  (README) et d'un squelette.
+
 ## Cas du banc termorcharness (t10 à t12) et comparaison
 
 `t10-tc-bug`, `t11-tc-ventes` et `t12-tc-inventory` reprennent les trois cas de
