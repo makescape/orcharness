@@ -75,7 +75,7 @@ def parse_native(path):
         m.update(input_tokens=u.get("input_tokens"), output_tokens=u.get("output_tokens"),
                  cache_read_tokens=u.get("cache_read_input_tokens"), cache_write_tokens=u.get("cache_creation_input_tokens"),
                  cost_usd=res.get("total_cost_usd"), turns=res.get("num_turns"), is_error=res.get("is_error"),
-                 stop=res.get("subtype"), result_text=str(res.get("result") or "")[:300])
+                 stop=res.get("subtype"), result_text=str(res.get("result") or "")[:300], final_text=str(res.get("result") or ""))
     return m, res
 
 
@@ -97,6 +97,7 @@ def parse_lean(stdout_path, journal_path):
             if d.get("role") == "result":
                 m["cost_usd"] = d.get("total_cost_usd"); m["is_error"] = d.get("is_error")
                 m["result_text"] = str(d.get("text") or "")[:300]
+                m["final_text"] = str(d.get("text") or "")
     except Exception:
         pass
     return m
@@ -167,14 +168,14 @@ def do_run(a):
                 rc, wall, to = run_proc(cmd, work, env, t_timeout, os.path.join(rd, "stream.jsonl"), se)
                 m, _ = parse_native(os.path.join(rd, "stream.jsonl"))
             final = os.path.join(rd, "final.txt")
-            open(final, "w").write(m.get("result_text") or "")
+            open(final, "w").write(m.get("final_text") or m.get("result_text") or "")
             ok, vtxt = verify(task, work, os.path.join(rd, "verify.txt"), final)
             with tarfile.open(os.path.join(rd, "work.tar.gz"), "w:gz") as tf:
                 tf.add(work, arcname="work")
             shutil.rmtree(os.path.dirname(work), ignore_errors=True)
             row = {"task": task, "arm": arm, "order": i, "pass": ok, "rc": rc, "timed_out": to, "wall_s": round(wall, 1),
                    "verify": vtxt.splitlines()[-1] if vtxt else ""}
-            row.update({k: v for k, v in m.items() if k != "result_text"})
+            row.update({k: v for k, v in m.items() if k not in ("result_text", "final_text")})
             row["result_text"] = m.get("result_text", "")
             with open(resf, "a") as f:
                 f.write(json.dumps(row) + "\n")
