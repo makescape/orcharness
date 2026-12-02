@@ -991,6 +991,31 @@ fn a_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
     );
 }
 
+/// A pending Full request, then Plan and Full journaled after its admission (two resumes
+/// stopped before it started): it never runs wider than any of them, Plan, not the last.
+#[test]
+fn a_pending_request_stays_under_every_mode_journaled_after_it() {
+    let f = Fixture::new();
+    let queue = queue::Queue {
+        harness: Arc::clone(&f.harness),
+        dir: f._dir.path().join("data"),
+    };
+    let mut full = Turn::mail();
+    full.consigne = "Older Full request".into();
+    full.permission_mode = Some(PermissionMode::Full);
+    let id = accept(&queue, "c", &full);
+    for to in ["plan", "full"] {
+        f.harness
+            .journal()
+            .append("c", None, "task.mode_changed", json!({ "to": to }))
+            .unwrap();
+    }
+    let recovered = queue.recover("c").unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].1, id);
+    assert_eq!(recovered[0].0.permission_mode, Some(PermissionMode::Plan));
+}
+
 #[test]
 fn recovered_options_never_override_a_later_choice_including_resume() {
     for later_completed in [false, true] {

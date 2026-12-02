@@ -188,14 +188,18 @@ impl Queue {
             .find_map(applied_mode)
             .unwrap_or_default();
         // The reverse scan records restrictions that must already be in force
-        // when replay reaches this request. Later pending grants never widen it.
+        // when replay reaches this request. Later pending grants never widen it, and a
+        // request never runs wider than any mode journaled after its admission (Plan then
+        // Full keeps it in Plan); a change whose mode does not read bounds it by the current.
         let mut ceiling = resume;
         let mut newer_model = false;
         let mut later_choices = HashMap::new();
         for event in events.iter().rev() {
             let p = &event.payload;
             match event.kind.as_str() {
-                "task.mode_changed" => narrow(&mut ceiling, current_mode),
+                "task.mode_changed" => {
+                    narrow(&mut ceiling, applied_mode(event).unwrap_or(current_mode))
+                }
                 "task.model_selected" => newer_model = true,
                 "turn.queued_by_user" => {
                     if p["admissionId"]

@@ -232,8 +232,9 @@ reopened by `harness_resume` with another `permissionMode` than the journal's ch
 holds with a message admitted before the daemon stopped and recovered ahead of the request: the mode the request names
 applies before the engine starts, so the old mode's session is never loaded for it, and the recovered message still
 runs in its own mode (never wider), set when it starts, before the request runs in its mode. **Known limit:** a
-request replayed after a second stop (the same idempotency key) never runs wider than the last mode journaled
-(`session/queue.rs`, `recover_under`: every `task.mode_changed` after its admission narrows it), so a Full resume whose
+request replayed after a second stop (the same idempotency key) never runs wider than any mode journaled after its
+admission (`session/queue.rs`, `recover_under`: each `task.mode_changed` after it narrows it to that change's mode, so
+Plan then Full keeps it in Plan), so a Full resume whose
 recovered Plan message already started runs in Plan: ask again in Full. An older request never overrides a newer, narrower
 choice. The cost
 baseline is journaled with the session id (`sessionUsd` of `engine.<id>.session`, `Engine::session_cost`), so a resume
