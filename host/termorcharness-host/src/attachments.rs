@@ -153,7 +153,7 @@ impl Turn {
             let name = reference["name"].as_str().ok_or("pièce jointe sans nom")?;
             let image = reference["image"] == true;
             let limit = if image {
-                termorcharness_core::image::MAX_IMAGE_BYTES
+                termorcharness_core::image::MAX_USER_IMAGE_BYTES
             } else {
                 MAX_BYTES
             };

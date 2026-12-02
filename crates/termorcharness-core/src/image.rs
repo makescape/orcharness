@@ -24,6 +24,12 @@ pub const MAX_IMAGES_PER_TURN: usize = 10;
 /// limit on every platform (platform.claude.com/docs/en/build-with-claude/vision, "Request
 /// limits").
 pub const MAX_USER_IMAGE_EDGE: u32 = 3000;
+/// Largest image the user joins to a message ([`ToolImage::joined`]), in bytes: 5 MB once
+/// in base64, the per-image limit of Amazon Bedrock and Google-managed Vertex, the lowest a
+/// provider sets (the Claude API takes 10 MB; same page, "Request limits"). Not
+/// [`MAX_IMAGE_BYTES`], a cell's, which crosses the kernel's frame: a PNG screenshot is often
+/// larger than 2 MiB.
+pub const MAX_USER_IMAGE_BYTES: usize = 3_750_000;
 /// Longest label kept (a path, `figure 2`).
 const LABEL_LIMIT: usize = 200;
 
@@ -97,7 +103,7 @@ impl std::fmt::Debug for ToolImage {
 impl ToolImage {
     /// Checks `data` against the limits; the error is for the model, in English.
     pub fn check(data: Vec<u8>, label: &str) -> Result<Self, String> {
-        Self::verified(data, label, MAX_IMAGE_EDGE).map_err(|refused| match refused {
+        Self::verified(data, label, MAX_IMAGE_EDGE, MAX_IMAGE_BYTES).map_err(|refused| match refused {
             Refused::Incomplete => {
                 "not a complete PNG, JPEG, GIF or WebP image: convert it to PNG before showing it"
                     .to_owned()
@@ -113,12 +119,12 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
     }
 
     /// The one structure check of an image, its sniff included, whoever words the refusal.
-    fn verified(data: Vec<u8>, label: &str, edge: u32) -> Result<Self, Refused> {
+    fn verified(data: Vec<u8>, label: &str, edge: u32, bytes: usize) -> Result<Self, Refused> {
         let (format, width, height) = sniff(&data).ok_or(Refused::Incomplete)?;
         if width.max(height) > edge {
             return Err(Refused::TooWide(width, height));
         }
-        if data.len() > MAX_IMAGE_BYTES {
+        if data.len() > bytes {
             return Err(Refused::TooHeavy(data.len()));
         }
         let label: String = label.chars().take(LABEL_LIMIT).collect();
@@ -156,8 +162,8 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
             return Err("type non pris en charge (PNG, JPEG, GIF ou WebP attendu)".into());
         }
         // Its base64 alone, before decoding: an oversized payload is refused unread.
-        if payload.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
-            return Err(format!("plus de {MAX_IMAGE_BYTES} octets"));
+        if payload.len() / 4 * 3 > MAX_USER_IMAGE_BYTES + 3 {
+            return Err(format!("plus de {MAX_USER_IMAGE_BYTES} octets"));
         }
         let data = decode_base64(payload).map_err(|_| "illisible, base64 invalide")?;
         Self::joined(data, label)
@@ -167,15 +173,17 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
     /// joined image ([`MAX_USER_IMAGE_EDGE`]): at the RPC boundary, and again when a message
     /// waiting in line is read back. The error is for the user, in French.
     pub fn joined(data: Vec<u8>, label: &str) -> Result<Self, String> {
-        Self::verified(data, label, MAX_USER_IMAGE_EDGE).map_err(|refused| match refused {
-            Refused::Incomplete => {
-                "ce n’est pas une image PNG, JPEG, GIF ou WebP complète".to_owned()
-            }
-            Refused::TooWide(width, height) => format!(
+        Self::verified(data, label, MAX_USER_IMAGE_EDGE, MAX_USER_IMAGE_BYTES).map_err(|refused| {
+            match refused {
+                Refused::Incomplete => {
+                    "ce n’est pas une image PNG, JPEG, GIF ou WebP complète".to_owned()
+                }
+                Refused::TooWide(width, height) => format!(
                 "{width}x{height} px, au-delà de {MAX_USER_IMAGE_EDGE} px sur son plus grand côté"
             ),
-            Refused::TooHeavy(bytes) => {
-                format!("{bytes} octets, au-delà de la limite de {MAX_IMAGE_BYTES} octets")
+                Refused::TooHeavy(bytes) => {
+                    format!("{bytes} octets, au-delà de la limite de {MAX_USER_IMAGE_BYTES} octets")
+                }
             }
         })
     }
@@ -493,6 +501,42 @@ pub(crate) mod tests {
         let extended = webp(b"VP8X", &[0, 0, 0, 0, 0x1f, 0x03, 0x00, 0x0f, 0x00, 0x00]);
         assert_eq!(sniff(&extended), Some((ImageFormat::Webp, 800, 16)));
         assert_eq!(sniff(&lossy[..lossy.len() - 1]), None);
+    }
+
+    /// `png_of` grown to `bytes` with an ancillary chunk, still a complete PNG.
+    fn png_weighing(bytes: usize) -> Vec<u8> {
+        let mut data = png_of(2880, 1800);
+        let end = data.len() - 12;
+        let body = bytes - data.len() - 12;
+        let mut chunk = (body as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(b"tEXt");
+        chunk.extend(std::iter::repeat_n(b'a', body));
+        chunk.extend_from_slice(&[0; 4]);
+        data.splice(end..end, chunk);
+        data
+    }
+
+    #[test]
+    fn a_joined_image_passes_up_to_3_75_mb_where_a_cell_s_stops_at_2_mib() {
+        let three = png_weighing(3_000_000);
+        assert_eq!(three.len(), 3_000_000);
+        assert!(ToolImage::joined(three.clone(), "capture.png").is_ok());
+        assert!(ToolImage::check(three.clone(), "figure 1").is_err());
+        let url = format!("data:image/png;base64,{}", encode_base64(&three));
+        assert!(ToolImage::from_data_url(&url, "capture.png").is_ok());
+        assert!(ToolImage::joined(png_weighing(MAX_USER_IMAGE_BYTES), "capture.png").is_ok());
+        assert_eq!(
+            ToolImage::joined(png_weighing(3_760_000), "capture.png").unwrap_err(),
+            "3760000 octets, au-delà de la limite de 3750000 octets"
+        );
+        let url = format!(
+            "data:image/png;base64,{}",
+            encode_base64(&png_weighing(3_760_000))
+        );
+        assert_eq!(
+            ToolImage::from_data_url(&url, "capture.png").unwrap_err(),
+            "plus de 3750000 octets"
+        );
     }
 
     #[test]

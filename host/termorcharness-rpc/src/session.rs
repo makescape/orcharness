@@ -89,8 +89,8 @@ pub struct AttachmentInput {
 /// An image joined to a message (`images` of `harness_start`, `harness_resume` and
 /// `harness_send`, optional): shown to the model with its text, never written to the task
 /// folder. `content` is a `data:image/png|jpeg|gif|webp;base64,` URL; the host checks the
-/// bytes (complete image, 3000 px on its longest side and 2 MiB at most, 10 per message) and
-/// refuses the message otherwise. An engine that cannot show images refuses its turn.
+/// bytes (complete image, 3000 px on its longest side and 3,750,000 bytes at most, 10 per
+/// message) and refuses the message otherwise. An engine that cannot show images refuses its turn.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct ImageInput {

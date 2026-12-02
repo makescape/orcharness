@@ -1225,7 +1225,7 @@ mod tests {
         assert!(text.contains("4000x10 px, au-delà de 3000 px"), "{text}");
         let heavy = format!(
             "data:image/png;base64,{}",
-            "A".repeat(termorcharness_core::image::MAX_IMAGE_BYTES / 3 * 4 + 8)
+            "A".repeat(termorcharness_core::image::MAX_USER_IMAGE_BYTES / 3 * 4 + 8)
         );
         let text = refused(json!([{ "content": heavy }]));
         assert!(text.contains("refusée : plus de"), "{text}");
