@@ -163,6 +163,7 @@ impl Setup {
     /// `None` once skipped. The Claude script reads its switches from files of the test
     /// folder, since the engine's environment is cleared: `resume_fail` (refuse every
     /// `--resume`), `text_turns` (turns that only write text, no cell to approve),
+    /// `hang_turns` (turns that never end),
     /// `crash_once` (the next `-p` process dies during its turn) and `kill_daemon` (the next
     /// `-p` process kills the daemon that started it before any prompt).
     fn new() -> Option<Self> {
@@ -188,6 +189,7 @@ impl Setup {
                  if [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\n\
                  [ -f '{root}/resume_fail' ] && export FAKE_RESUME_FAIL=1\n\
                  [ -f '{root}/text_turns' ] && export FAKE_TURN=stream FAKE_FOR=0.2\n\
+                 [ -f '{root}/hang_turns' ] && export FAKE_TURN=hang\n\
                  if [ \"$1\" = -p ] && [ -f '{root}/kill_daemon' ]; then\n\
                  rm '{root}/kill_daemon'; export FAKE_KILL_PID=$PPID\n\
                  fi\n\
@@ -782,35 +784,7 @@ fn a_recovered_turn_never_loads_the_session_of_a_mode_the_resume_changes() {
     let Some(setup) = Setup::new() else {
         return;
     };
-    setup.switch("text_turns");
-    setup.switch("crash_once");
-    let mut first = Daemon::start(&setup);
-    let mut start = turn("claude", "Premier tour");
-    for (key, value) in [
-        ("repo", json!(setup.repo)),
-        ("placement", json!("worktree")),
-        ("permissionMode", json!("plan")),
-        ("system", Value::Null),
-        ("systemDigest", Value::Null),
-    ] {
-        start[key] = value;
-    }
-    first.call("harness_start", start);
-    first.ended(1);
-    let plan = journaled_session(&first);
-    // Admitted (journaled), then the daemon dies as the engine starts for it.
-    setup.switch("kill_daemon");
-    first.call(
-        "harness_send",
-        json!({ "taskId": TASK, "consigne": "MARQUEUR-ADMIS", "attachments": [],
-                "model": null, "effort": null, "fast": null, "idempotencyKey": "admis" }),
-    );
-    let deadline = Instant::now() + WAIT;
-    while first.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "le daemon n’a pas été tué");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    drop(first);
+    let plan = plan_task_with_an_admitted_message(&setup);
     let before = setup.launches().len();
 
     let second = Daemon::start(&setup);
@@ -852,4 +826,121 @@ fn a_recovered_turn_never_loads_the_session_of_a_mode_the_resume_changes() {
     let to_plan = seq("task.mode_changed", "\"to\":\"plan\"");
     assert!(to_plan < seq("turn.started", "MARQUEUR-ADMIS"));
     assert!(seq("turn.started", "MARQUEUR-ADMIS") < seq("turn.started", "MARQUEUR-FULL"));
+}
+
+/// The same Full resume, with an idempotency key, and a second crash during the recovered
+/// Plan message, before the request starts: the client sends the same request again. The
+/// mode changes the replay made (Full before the engine, Plan for the recovered message)
+/// are no later choice, so the request still runs in Full, and the reopen sets Full before
+/// the engine starts: no Plan session is loaded for it.
+#[test]
+fn a_keyed_full_resume_replayed_after_a_second_crash_keeps_its_mode() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let plan = plan_task_with_an_admitted_message(&setup);
+    let mut full = turn("claude", "MARQUEUR-FULL");
+    full["permissionMode"] = json!("full");
+    full["idempotencyKey"] = json!("reprise-full");
+
+    setup.switch("hang_turns");
+    let second = Daemon::start(&setup);
+    second.call("harness_resume", full.clone());
+    let deadline = Instant::now() + WAIT;
+    while !second
+        .kinds("turn.started")
+        .iter()
+        .any(|p| p["consigne"].to_string().contains("MARQUEUR-ADMIS"))
+    {
+        assert!(Instant::now() < deadline, "message admis jamais repris");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let session = journaled_session_of(&second);
+    drop(second);
+    std::fs::remove_file(setup.dir.path().join("hang_turns")).unwrap();
+    let before = setup.launches().len();
+
+    let third = Daemon::start(&setup);
+    third.call("harness_resume", full);
+    let deadline = Instant::now() + WAIT;
+    while !third.events().iter().any(|e| e["kind"] == "turn.finished") {
+        assert!(Instant::now() < deadline, "demande Full jamais finie");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let launches = setup.launches();
+    let reopened = &launches[before..];
+    assert!(!reopened.is_empty(), "{launches:?}");
+    for argv in reopened {
+        assert_eq!(flag(argv, "--resume"), None, "{launches:?}");
+        for old in [&plan, &session] {
+            assert_ne!(flag(argv, "--session-id").as_ref(), Some(old));
+        }
+    }
+    assert!(
+        flag(&reopened[0], "--append-system-prompt")
+            .unwrap()
+            .contains("Nobody approves your commands"),
+        "{launches:?}"
+    );
+    // The request ran once, in Full: the last mode change before it is to Full.
+    let events = third.events();
+    let started: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e["kind"] == "turn.started"
+                && e["payload"]["consigne"]
+                    .to_string()
+                    .contains("MARQUEUR-FULL")
+        })
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(started.len(), 1, "{events:?}");
+    let mode = events[..started[0]]
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "task.mode_changed")
+        .unwrap();
+    assert_eq!(mode["payload"]["to"], "full", "{events:?}");
+}
+
+/// The last session journaled for Claude Code.
+fn journaled_session_of(daemon: &Daemon) -> String {
+    sessions(daemon).pop().unwrap()
+}
+
+/// A task in Plan whose first turn crashed its engine, then a message admitted (journaled with
+/// an idempotency key) and the daemon killed as Claude Code starts for it, before the message
+/// starts. Returns the Plan session.
+fn plan_task_with_an_admitted_message(setup: &Setup) -> String {
+    setup.switch("text_turns");
+    setup.switch("crash_once");
+    let mut first = Daemon::start(setup);
+    let mut start = turn("claude", "Premier tour");
+    for (key, value) in [
+        ("repo", json!(setup.repo)),
+        ("placement", json!("worktree")),
+        ("permissionMode", json!("plan")),
+        ("system", Value::Null),
+        ("systemDigest", Value::Null),
+    ] {
+        start[key] = value;
+    }
+    first.call("harness_start", start);
+    first.ended(1);
+    let plan = journaled_session(&first);
+    // Admitted (journaled), then the daemon dies as the engine starts for it.
+    setup.switch("kill_daemon");
+    first.call(
+        "harness_send",
+        json!({ "taskId": TASK, "consigne": "MARQUEUR-ADMIS", "attachments": [],
+                "model": null, "effort": null, "fast": null, "idempotencyKey": "admis" }),
+    );
+    let deadline = Instant::now() + WAIT;
+    while first.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "le daemon n’a pas été tué");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(first);
+    plan
 }

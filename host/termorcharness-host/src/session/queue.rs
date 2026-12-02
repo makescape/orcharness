@@ -192,17 +192,41 @@ impl Queue {
         let mut ceiling = resume;
         let mut newer_model = false;
         let mut later_choices = HashMap::new();
+        // A mode change belongs to the turn whose start (or admission failure) follows it:
+        // that turn set its own mode, or the reopen set the resume's before the engine. One
+        // made for a request admitted at or before this one is replay, never a later choice:
+        // it does not narrow the request (a Full resume replayed after a Plan turn stays
+        // Full). One made for a later request, or that no admitted turn claims, does.
+        let admitted: HashMap<&str, i64> = events
+            .iter()
+            .filter(|e| e.kind == "turn.queued_by_user")
+            .filter_map(|e| Some((e.payload["admissionId"].as_str()?, e.seq)))
+            .collect();
+        let mut next_owner: Option<i64> = None;
+        let mut replayed_for: Option<i64> = None;
         for event in events.iter().rev() {
             let p = &event.payload;
             match event.kind.as_str() {
-                "task.mode_changed" => narrow(&mut ceiling, current_mode),
+                "turn.started" | "turn.admission_failed" => {
+                    next_owner = p["admissionId"]
+                        .as_str()
+                        .and_then(|id| admitted.get(id).copied());
+                }
+                "task.mode_changed" => match next_owner {
+                    Some(owner) => replayed_for = replayed_for.max(Some(owner)),
+                    None => narrow(&mut ceiling, current_mode),
+                },
                 "task.model_selected" => newer_model = true,
                 "turn.queued_by_user" => {
                     if p["admissionId"]
                         .as_str()
                         .is_some_and(|id| !consumed.contains(id))
                     {
-                        later_choices.insert(event.seq, (ceiling, newer_model));
+                        let mut bound = ceiling;
+                        if replayed_for.is_some_and(|owner| owner > event.seq) {
+                            narrow(&mut bound, current_mode);
+                        }
+                        later_choices.insert(event.seq, (bound, newer_model));
                         if let Some(mode) =
                             p["permissionMode"].as_str().and_then(PermissionMode::parse)
                         {
