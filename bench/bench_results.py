@@ -7,7 +7,8 @@
 
 One JSON line per trial: harness, task_id, success, turns, input_tokens, output_tokens,
 cache_read_tokens, cache_write_tokens, cost_usd, duration_s, tool_errors, plus `journal`
-(path of the trial's journal), `infra_error` (Harbor exception, ApiError or NoJournal, null
+(path of the trial's journal), `infra_error` (Harbor exception, ApiError, ClaudeError, ToolCheck
+or NoJournal, null
 when none) and `stop` (leanharness's stop reason, null for termorcharness).
 `input_tokens` counts uncached input only, as the Messages API reports it.
 Standard library only: runs with any Python 3.10+.
@@ -36,6 +37,10 @@ LEAN_JOURNAL = "leanharness.jsonl"
 # (AgentTimeoutError) is the harness's: its trial keeps its verifier reward and stays in.
 INFRASTRUCTURE = {"AgentSetupTimeoutError", "EnvironmentStartTimeoutError", "NonZeroAgentExitCodeError"}
 TERMORCH_JOURNAL = "journal.sqlite3"
+# Stops of leanharness's claude backend that are not the model's: Claude Code ended in error
+# (signed out, API unreachable...; its `result` line says which), or its session exposed
+# another tool than `bash` (another Claude Code version).
+CLAUDE_STOPS = {"claude_error": "ClaudeError", "tool_check": "ToolCheck"}
 
 
 def cost_usd(model: str | None, input_tokens, cache_read, cache_write, output) -> float | None:
@@ -47,13 +52,14 @@ def cost_usd(model: str | None, input_tokens, cache_read, cache_write, output) -
 
 
 def lean_totals(lines: list[dict]) -> dict:
-    """Totals of a leanharness journal, from its per-turn lines: a trial cut by the time
-    limit has no `summary` line, its turns still count."""
+    """Totals of a leanharness journal: its `summary` line (the claude backend reconciles it
+    with Claude Code's `result`), else its per-turn lines: a trial cut by the time limit has
+    no `summary` line, its turns still count."""
     turns = [r for r in lines if r.get("role") == "assistant"]
-    total = lambda key: sum(r.get(key) or 0 for r in turns)  # noqa: E731
     summary = next((r for r in lines if r.get("role") == "summary"), {})
+    total = lambda key: summary[key] if key in summary else sum(r.get(key) or 0 for r in turns)  # noqa: E731
     return {
-        "turns": len(turns),
+        "turns": summary.get("turns", len(turns)),
         "input_tokens": total("input_tokens"),
         "output_tokens": total("output_tokens"),
         "cache_read_tokens": total("cache_read_tokens"),
@@ -65,10 +71,9 @@ def lean_totals(lines: list[dict]) -> dict:
 
 
 def api_failure(error: str | None) -> bool:
-    """The API, not the model, ended the run: connection lost or refused (the relay answers
-    502), key refused, rate limit, server error or unknown model, as src/api.rs reports them
-    once its retries are spent. A 400 (a conversation too long, a bad request) stays the
-    harness's."""
+    """The API, not the model, ended a run of the api backend: connection lost or refused, key
+    refused, rate limit, server error or unknown model, as src/api.rs reports them once its
+    retries are spent. A 400 (a conversation too long, a bad request) stays the harness's."""
     if not error:
         return False
     if error.startswith(("transport error", "reading response")):
@@ -148,11 +153,12 @@ def collect(harness: str, job: Path) -> list[dict]:
             totals = lean_totals(read_jsonl(journal))
             if api_failure(totals.pop("api_error")):
                 line["infra_error"] = line["infra_error"] or "ApiError"
+            line["infra_error"] = line["infra_error"] or CLAUDE_STOPS.get(totals["stop"])
             totals["cost_usd"] = cost_usd(model, totals["input_tokens"], totals["cache_read_tokens"],
                                           totals["cache_write_tokens"], totals["output_tokens"])
             line.update(totals, journal=str(journal))
         elif harness == "leanharness":
-            # leanharness never started (ancestor guard 97, usage error 2, binary not runnable):
+            # leanharness never started (usage error 2, no container found, binary not runnable):
             # not a model failure. Its reason is in agent/leanharness.txt.
             line["infra_error"] = line["infra_error"] or "NoJournal"
         elif harness == "termorcharness" and (agent_dir / TERMORCH_JOURNAL).is_file():
@@ -162,8 +168,9 @@ def collect(harness: str, job: Path) -> list[dict]:
     return lines
 
 
-# Harbor kwargs that may differ without changing the measure: where the binary sits on the host.
-FREE_KWARGS = {"bin_dir"}
+# Harbor kwargs that may differ without changing the measure: where the binary sits on the host,
+# the port of the OAuth relay.
+FREE_KWARGS = {"bin_dir", "relay"}
 
 
 def contract_gaps(job: Path, expected: dict[str, str], reference: Path | None = None) -> list[str]:
@@ -282,7 +289,8 @@ def report(runs: list[list[dict]]) -> str:
         f"Tâches comparées : {len(shared)} (jouées par les deux harness sans erreur d'infrastructure).",
         "Limite commune : appels d'outil (commande bash / cellule `run_code`) et temps ; le nombre de requêtes "
         "au modèle n'est pas plafonné à l'identique (termorcharness v0.2.4 n'a pas ce plafond).",
-        "Pannes d'API (`ApiError`) : détectées et exclues pour leanharness seulement ; côté termorcharness, "
+        "Pannes d'API ou de Claude Code (`ApiError`, `ClaudeError`) : détectées et exclues pour leanharness "
+        "seulement ; côté termorcharness, "
         "elles comptent comme des échecs.",
     ]
     if excluded:

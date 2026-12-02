@@ -1,7 +1,9 @@
-//! Minimal client for the Anthropic Messages API.
+//! Fallback backend (feature `api`): the Anthropic Messages API called
+//! directly with `x-api-key`, and the agent loop around it.
 
-use serde_json::Value;
-use std::time::Duration;
+use crate::agent::{self, Backend, Config, Harness};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 const API_VERSION: &str = "2023-06-01";
 const MAX_ATTEMPTS: u32 = 7;
@@ -13,11 +15,11 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(base_url: &str, api_key: String, plain_http: bool) -> Result<Self, String> {
-        let direct = direct_route(base_url, plain_http)?;
+    pub fn new(base_url: &str, api_key: String) -> Result<Self, String> {
+        let direct = direct_route(base_url)?;
         // No redirects: ureq would resend `x-api-key` to whatever host the
         // Location header names. A 3xx is returned and reported as an error.
-        // A loopback or plain http:// base URL never goes through an environment proxy.
+        // A loopback base URL never goes through an environment proxy.
         Ok(Client {
             agent: crate::proxy::agent(direct),
             url: format!("{}/v1/messages", base_url.trim_end_matches('/')),
@@ -74,11 +76,10 @@ impl Client {
     }
 }
 
-/// The key and the task travel in clear over `http://`: allow it towards the
-/// loopback (local mocks), elsewhere only with `plain_http` (a relay on the
-/// host bridge that holds the real key and gets a relay token). Returns
-/// whether requests bypass any environment proxy, which would see them in clear.
-fn direct_route(base_url: &str, plain_http: bool) -> Result<bool, String> {
+/// The key and the task travel in clear over `http://`: allowed towards the
+/// loopback only (local mocks). Returns whether requests bypass any
+/// environment proxy, which would see them in clear.
+fn direct_route(base_url: &str) -> Result<bool, String> {
     let (https, rest) = match (
         base_url.strip_prefix("https://"),
         base_url.strip_prefix("http://"),
@@ -98,15 +99,114 @@ fn direct_route(base_url: &str, plain_http: bool) -> Result<bool, String> {
     };
     let loopback =
         crate::proxy::is_loopback(&host.to_ascii_lowercase()) && !authority.contains('@');
-    if https {
+    if https || loopback {
         Ok(loopback)
-    } else if loopback || (plain_http && !authority.contains('@')) {
-        Ok(true)
     } else {
         Err(format!(
-            "base URL {base_url}: http:// is only allowed towards the loopback, use https:// \
-             (or --allow-plain-http when the key is a relay token)"
+            "base URL {base_url}: http:// is only allowed towards the loopback, use https://"
         ))
+    }
+}
+
+fn tool_definition(cfg: &Config) -> Value {
+    json!({
+        "name": "bash",
+        "description": agent::tool_description(cfg),
+        "input_schema": agent::input_schema(cfg),
+    })
+}
+
+/// Build one request. The prefix (tools, system) is byte-identical on every
+/// turn; cache breakpoints sit on the system block and the newest message.
+fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Value {
+    let mut system = json!([{"type": "text", "text": system}]);
+    let mut messages = messages.to_vec();
+    if cfg.cache {
+        let ephemeral = json!({"type": "ephemeral"});
+        system[0]["cache_control"] = ephemeral.clone();
+        if let Some(Value::Array(blocks)) = messages.last_mut().map(|m| &mut m["content"])
+            && let Some(block) = blocks.last_mut()
+        {
+            block["cache_control"] = ephemeral;
+        }
+    }
+    let mut body = json!({
+        "model": cfg.model,
+        "max_tokens": cfg.max_tokens.unwrap_or(8192),
+        "system": system,
+        "tools": [tool],
+        "messages": messages,
+    });
+    if let Some(t) = cfg.temperature {
+        body["temperature"] = json!(t);
+    }
+    body
+}
+
+impl Backend for Client {
+    fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
+        let cfg = h.cfg;
+        let tool = tool_definition(cfg);
+        let mut messages =
+            vec![json!({"role": "user", "content": [{"type": "text", "text": cfg.task}]})];
+        while h.totals.turns < cfg.max_turns {
+            let t0 = Instant::now();
+            let resp = match self.messages(&request(cfg, &tool, system, &messages)) {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let turn = h.totals.turns + 1;
+                    h.write(json!({"turn": turn, "role": "error", "error": e}))?;
+                    return Ok("api_error".into());
+                }
+            };
+            let stop_reason = resp["stop_reason"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_string();
+            let content = resp["content"].clone();
+            let blocks = content.as_array().cloned().unwrap_or_default();
+            let text: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+            let extra = json!({
+                "stop_reason": stop_reason,
+                "duration_ms": t0.elapsed().as_millis() as u64,
+                "text": text.join("\n"),
+            });
+            h.request(&resp["usage"], extra)?;
+            messages.push(json!({"role": "assistant", "content": content}));
+
+            let mut results = Vec::new();
+            for (i, block) in blocks.iter().enumerate() {
+                if block["type"] != "tool_use" {
+                    continue;
+                }
+                // The last block of a reply cut by max_tokens may be a partial command.
+                let cut = stop_reason == "max_tokens" && i + 1 == blocks.len();
+                let unknown = format!("unknown tool {}; only `bash` exists", block["name"]);
+                let refuse = if cut {
+                    Some("not run, the reply was cut by max_tokens; send a shorter command")
+                } else if block["name"] != "bash" {
+                    Some(unknown.as_str())
+                } else {
+                    None
+                };
+                // Same event and rule as termorcharness's --max-tool-calls: the call past
+                // the limit is not run and the run ends.
+                let Some((output, is_error)) = h.bash(&block["input"], refuse)? else {
+                    return Ok("max_tool_calls".into());
+                };
+                results.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": block["id"],
+                    "content": output,
+                    "is_error": is_error,
+                }));
+            }
+            if results.is_empty() {
+                return Ok(stop_reason);
+            }
+            messages.push(json!({"role": "user", "content": results}));
+        }
+        Ok("max_turns".into())
     }
 }
 
@@ -115,30 +215,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_only_towards_loopback_unless_allowed() {
-        assert_eq!(direct_route("https://api.anthropic.com", false), Ok(false));
+    fn cache_breakpoints_on_system_and_last_message_only() {
+        let c = agent::tests::cfg(true);
+        let msgs = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "a"}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "b"}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "c"}]}),
+        ];
+        let body = request(&c, &tool_definition(&c), "sys", &msgs);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert!(
+            body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+
+        let no_cache = agent::tests::cfg(false);
+        let body = request(&no_cache, &tool_definition(&c), "sys", &msgs);
+        assert!(!body.to_string().contains("cache_control"));
+    }
+
+    #[test]
+    fn http_only_towards_loopback() {
+        assert_eq!(direct_route("https://api.anthropic.com"), Ok(false));
         for url in [
             "https://LOCALHOST:8443",
             "http://127.0.0.1:8080",
             "http://localhost/x",
             "http://[::1]:9",
         ] {
-            assert_eq!(direct_route(url, false), Ok(true), "{url}");
+            assert_eq!(direct_route(url), Ok(true), "{url}");
         }
         for url in [
             "http://api.example.com",
             "http://10.0.0.1:80",
             "http://127.0.0.1.evil.com",
             "http://127.0.0.1@evil.com",
+            "http://172.17.0.1:8787",
             "ftp://127.0.0.1",
         ] {
-            assert!(direct_route(url, false).is_err(), "{url}");
-        }
-        // The Docker gateway of a Harbor container, with the opt-in only.
-        assert_eq!(direct_route("http://172.17.0.1:8787", true), Ok(true));
-        assert_eq!(direct_route("https://api.anthropic.com", true), Ok(false));
-        for url in ["http://u@172.17.0.1:8787", "ftp://172.17.0.1"] {
-            assert!(direct_route(url, true).is_err(), "{url}");
+            assert!(direct_route(url).is_err(), "{url}");
         }
     }
 }

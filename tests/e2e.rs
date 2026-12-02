@@ -1,6 +1,8 @@
 //! End-to-end tests against a local mock of the Messages API. No real API
 //! call, no real key: the key below is a fake value used to check it never
 //! leaks into the sandbox, the journal or the model context.
+//! The fallback backend: `cargo test --features api`.
+#![cfg(feature = "api")]
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -125,7 +127,14 @@ fn run_env(
 ) -> (std::process::Output, Vec<Value>) {
     let journal = dir.parent().unwrap().join("journal.jsonl");
     let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
-        .args(["run", "--task", "Create out.txt", "--workdir"])
+        .args([
+            "run",
+            "--backend",
+            "api",
+            "--task",
+            "Create out.txt",
+            "--workdir",
+        ])
         .arg(dir)
         .arg("--journal")
         .arg(&journal)
@@ -335,7 +344,17 @@ fn implicit_journal_leaves_workdir_dot() {
     let dir = workdir("dot");
     let (url, _) = mock(vec![end_turn()]);
     let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
-        .args(["run", "--task", "x", "--workdir", ".", "--base-url", &url])
+        .args([
+            "run",
+            "--backend",
+            "api",
+            "--task",
+            "x",
+            "--workdir",
+            ".",
+            "--base-url",
+            &url,
+        ])
         .current_dir(&dir)
         .env("ANTHROPIC_API_KEY", FAKE_KEY)
         .output()
@@ -361,7 +380,7 @@ fn implicit_journal_leaves_workdir_dot() {
 #[test]
 fn missing_key_fails_without_request() {
     let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
-        .args(["run", "--task", "x", "--workdir"])
+        .args(["run", "--backend", "api", "--task", "x", "--workdir"])
         .arg(std::env::temp_dir())
         .env_remove("ANTHROPIC_API_KEY")
         .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
@@ -431,7 +450,14 @@ fn task_file_on_stdin_never_reads_the_key_pipe() {
     let dir = workdir("stdin");
     let (url, cap) = mock(vec![end_turn()]);
     let mut child = Command::new(env!("CARGO_BIN_EXE_leanharness"))
-        .args(["run", "--task-file", "/dev/stdin", "--workdir"])
+        .args([
+            "run",
+            "--backend",
+            "api",
+            "--task-file",
+            "/dev/stdin",
+            "--workdir",
+        ])
         .arg(&dir)
         .arg("--journal")
         .arg(dir.parent().unwrap().join("journal.jsonl"))
@@ -454,7 +480,7 @@ fn task_file_on_stdin_never_reads_the_key_pipe() {
 fn journal_inside_workdir_is_refused() {
     let dir = workdir("inside");
     let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
-        .args(["run", "--task", "x", "--workdir"])
+        .args(["run", "--backend", "api", "--task", "x", "--workdir"])
         .arg(&dir)
         .arg("--journal")
         .arg(dir.join("j.jsonl"))
@@ -609,7 +635,16 @@ fn unusable_sandbox_fails_before_any_api_call() {
     let (url, cap) = mock(vec![end_turn()]);
     let journal = dir.parent().unwrap().join("journal.jsonl");
     let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
-        .args(["run", "--task", "x", "--base-url", &url, "--workdir"])
+        .args([
+            "run",
+            "--backend",
+            "api",
+            "--task",
+            "x",
+            "--base-url",
+            &url,
+            "--workdir",
+        ])
         .arg(&dir)
         .arg("--journal")
         .arg(&journal)
@@ -686,6 +721,8 @@ fn secrets_larger_than_a_pipe_buffer_do_not_block_start() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_leanharness"))
         .args([
             "run",
+            "--backend",
+            "api",
             "--task",
             "x",
             "--base-url",

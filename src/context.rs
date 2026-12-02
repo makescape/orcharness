@@ -10,6 +10,38 @@ commands; long outputs are truncated. When a skill below matches the task, read 
 SKILL.md with `cat` before acting. When the task is done, reply with a short summary \
 and no tool call.";
 
+/// Where the context files are read: on the host, or where bash runs (the
+/// `docker` executor reads them in the container).
+pub trait Files {
+    /// The text of `path` if it is a regular file under `root`, symlinks resolved.
+    fn read_confined(&mut self, path: &Path, root: &Path) -> Option<String>;
+    /// Names of the entries of `dir`.
+    fn entries(&mut self, dir: &Path) -> Vec<String>;
+}
+
+pub struct Host;
+
+impl Files for Host {
+    /// Only a regular file that stays under `root` once symlinks are resolved,
+    /// so a repository's `AGENTS.md` linked to a host file cannot send that
+    /// file to the model.
+    fn read_confined(&mut self, path: &Path, root: &Path) -> Option<String> {
+        let real = path.canonicalize().ok()?;
+        let inside = real.starts_with(root.canonicalize().ok()?) && real.metadata().ok()?.is_file();
+        inside.then(|| std::fs::read_to_string(&real).ok())?
+    }
+
+    fn entries(&mut self, dir: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
 pub struct Skill {
     pub name: String,
     pub description: String,
@@ -19,17 +51,22 @@ pub struct Skill {
 /// Build the system prompt. Its bytes depend only on the files read, never on
 /// the task, so it stays identical across turns and tasks (prompt cache).
 /// `network` describes what the sandbox can reach (empty: no section).
-pub fn system_prompt(workdir: &Path, skills_dir: &Path, network: &str) -> String {
+pub fn system_prompt(
+    files: &mut dyn Files,
+    workdir: &Path,
+    skills_dir: &Path,
+    network: &str,
+) -> String {
     let mut out = format!(
         "{SYSTEM_PROMPT}\n\nWorking directory: {}\n",
         workdir.display()
     );
-    if let Some(agents) = read_confined(&workdir.join("AGENTS.md"), workdir) {
+    if let Some(agents) = files.read_confined(&workdir.join("AGENTS.md"), workdir) {
         out.push_str("\n# AGENTS.md\n\n");
         out.push_str(agents.trim_end());
         out.push('\n');
     }
-    let skills = load_skills(skills_dir);
+    let skills = load_skills(files, skills_dir);
     if !skills.is_empty() {
         out.push_str("\n# Skills (read with `cat <path>` when relevant)\n\n");
         for s in skills {
@@ -44,16 +81,13 @@ pub fn system_prompt(workdir: &Path, skills_dir: &Path, network: &str) -> String
 }
 
 /// Read `<skills_dir>/*/SKILL.md` front matter, sorted by name.
-pub fn load_skills(skills_dir: &Path) -> Vec<Skill> {
-    let Ok(entries) = std::fs::read_dir(skills_dir) else {
-        return Vec::new();
-    };
-    let mut skills: Vec<Skill> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path().join("SKILL.md");
-            let text = read_confined(&path, skills_dir)?;
-            let dir_name = entry.file_name().to_string_lossy().into_owned();
+pub fn load_skills(files: &mut dyn Files, skills_dir: &Path) -> Vec<Skill> {
+    let mut skills: Vec<Skill> = files
+        .entries(skills_dir)
+        .into_iter()
+        .filter_map(|dir_name| {
+            let path = skills_dir.join(&dir_name).join("SKILL.md");
+            let text = files.read_confined(&path, skills_dir)?;
             let (name, description) = parse_front_matter(&text);
             Some(Skill {
                 name: name.unwrap_or(dir_name),
@@ -64,15 +98,6 @@ pub fn load_skills(skills_dir: &Path) -> Vec<Skill> {
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
-}
-
-/// Read on the host, outside the sandbox: only a regular file that stays
-/// under `root` once symlinks are resolved, so a repository's `AGENTS.md`
-/// linked to a host file cannot send that file to the API.
-fn read_confined(path: &Path, root: &Path) -> Option<String> {
-    let real = path.canonicalize().ok()?;
-    let inside = real.starts_with(root.canonicalize().ok()?) && real.metadata().ok()?.is_file();
-    inside.then(|| std::fs::read_to_string(&real).ok())?
 }
 
 fn parse_front_matter(text: &str) -> (Option<String>, Option<String>) {
@@ -112,14 +137,14 @@ mod tests {
         std::fs::write(skills.join("alpha/SKILL.md"), "no front matter").unwrap();
         std::fs::write(dir.join("AGENTS.md"), "Be terse.\n").unwrap();
 
-        let prompt = system_prompt(&dir, &skills, "");
+        let prompt = system_prompt(&mut Host, &dir, &skills, "");
         assert!(prompt.contains("# AGENTS.md\n\nBe terse."));
         assert!(prompt.contains("- zeta: Last one. ("));
         assert!(prompt.find("- alpha:").unwrap() < prompt.find("- zeta:").unwrap());
         assert!(!prompt.contains("SECRET BODY"));
         assert_eq!(
             prompt,
-            system_prompt(&dir, &skills, ""),
+            system_prompt(&mut Host, &dir, &skills, ""),
             "prefix must be stable"
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -144,7 +169,7 @@ mod tests {
         symlink(&host, skills.join("outside")).unwrap();
 
         // Neither a file nor a directory linked outside, nor a directory named SKILL.md.
-        let prompt = system_prompt(&work, &skills, "");
+        let prompt = system_prompt(&mut Host, &work, &skills, "");
         assert!(
             !prompt.contains("# AGENTS.md") && !prompt.contains("# Skills"),
             "{prompt}"
@@ -157,7 +182,7 @@ mod tests {
         std::fs::write(work.join("rules.md"), "Be terse.").unwrap();
         std::fs::remove_file(work.join("AGENTS.md")).unwrap();
         symlink("rules.md", work.join("AGENTS.md")).unwrap();
-        assert!(system_prompt(&work, &skills, "").contains("Be terse."));
+        assert!(system_prompt(&mut Host, &work, &skills, "").contains("Be terse."));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

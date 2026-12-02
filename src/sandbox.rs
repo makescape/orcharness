@@ -17,7 +17,12 @@
 //! the sandbox binds lives in its own namespace and stays usable. A host
 //! socket bound later in another namespace (a container), or under a system
 //! directory, is not covered.
+//! `Docker(container)`: each command runs in a running container through
+//! `docker exec`, with `timeout` inside (stopping the `docker` client does not
+//! stop the process in the container). The container gets the command only:
+//! no environment, no proxy, no harness binary. Context files are read there too.
 
+use crate::context::{self, Files};
 use crate::{bash, proxy};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -29,10 +34,21 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Backend {
     Bwrap,
     None,
+    Docker(String),
+}
+
+/// Extra time the host waits for `docker exec` past the in-container timeout.
+const DOCKER_GRACE: Duration = Duration::from_secs(10);
+/// Host variables the `docker` client may need; the container never sees them.
+const DOCKER_ENV: &[&str] = &["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"];
+
+/// Single-quoted for bash.
+pub fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 const INNER_DIR: &str = "/run/lh";
@@ -180,6 +196,10 @@ impl Sandbox {
         let env = match backend {
             Backend::None => extra_env(start_relay(socket.to_path_buf())?, credential, &names),
             Backend::Bwrap => Vec::new(),
+            Backend::Docker(_) => DOCKER_ENV
+                .iter()
+                .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?)))
+                .collect(),
         };
         let mut sockets = Vec::new();
         if backend == Backend::Bwrap {
@@ -294,6 +314,29 @@ impl Sandbox {
     }
 
     pub fn exec(&mut self, command: &str, timeout: Duration) -> std::io::Result<bash::Output> {
+        if let Backend::Docker(container) = &self.backend {
+            let secs = timeout.as_secs().max(1);
+            let line = format!(
+                "docker exec -i -w {} {} timeout -s KILL {secs} bash -c {}",
+                quote(&self.workdir.to_string_lossy()),
+                quote(container),
+                quote(command)
+            );
+            // The host directory is irrelevant: the command runs in the container.
+            let host_dir = std::env::temp_dir();
+            let mut out = bash::run(
+                &line,
+                &host_dir,
+                timeout + DOCKER_GRACE,
+                &self.env,
+                &mut self.groups,
+            )?;
+            if out.exit_code == Some(137) && out.duration >= timeout {
+                out.timed_out = true;
+                out.text.push_str(&format!("\n[timed out after {secs}s]"));
+            }
+            return Ok(out);
+        }
         if self.backend == Backend::None {
             return bash::run(command, &self.workdir, timeout, &self.env, &mut self.groups);
         }
@@ -351,6 +394,37 @@ impl Sandbox {
             timed_out: v["timed_out"].as_bool().unwrap_or(false),
             duration: Duration::from_millis(v["duration_ms"].as_u64().unwrap_or(0)),
         })
+    }
+}
+
+/// Context files: on the host, except with `docker`, where bash runs.
+impl Files for Sandbox {
+    fn read_confined(&mut self, path: &Path, root: &Path) -> Option<String> {
+        if !matches!(self.backend, Backend::Docker(_)) {
+            return context::Host.read_confined(path, root);
+        }
+        let script = format!(
+            "p=$(realpath -e -- {}) && r=$(realpath -e -- {}) && [ -f \"$p\" ] && \
+             case \"$p\" in \"$r\"/*) cat -- \"$p\" ;; *) exit 3 ;; esac",
+            quote(&path.to_string_lossy()),
+            quote(&root.to_string_lossy())
+        );
+        let out = self.exec(&script, Duration::from_secs(30)).ok()?;
+        (out.exit_code == Some(0) && out.dropped == 0).then_some(out.text)
+    }
+
+    fn entries(&mut self, dir: &Path) -> Vec<String> {
+        if !matches!(self.backend, Backend::Docker(_)) {
+            return context::Host.entries(dir);
+        }
+        let script = format!(
+            "cd -- {} 2>/dev/null && for e in *; do [ -e \"$e\" ] && printf '%s\\n' \"$e\"; done; true",
+            quote(&dir.to_string_lossy())
+        );
+        match self.exec(&script, Duration::from_secs(30)) {
+            Ok(out) if out.exit_code == Some(0) => out.text.lines().map(String::from).collect(),
+            _ => Vec::new(),
+        }
     }
 }
 

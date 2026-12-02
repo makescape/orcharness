@@ -6,12 +6,12 @@ construit pour être comparé **à armes égales** avec `termorcharness` sur Ter
 - Un seul outil exposé au modèle : `bash`.
 - Le comportement vit dans des fichiers : `AGENTS.md` + `skills/<nom>/SKILL.md` (chargées à la demande).
 - Boucle mince, journal JSONL, secrets jamais dans le sandbox (proxy de sortie).
-- Modèle : Claude via l'API Anthropic (même modèle que termorcharness pendant le benchmark).
+- Modèle : Claude par l'abonnement (la CLI officielle `claude -p`, PRD 05), ou par l'API Anthropic en secours.
 
 ## Utilisation
 
 ```sh
-export ANTHROPIC_API_KEY=...   # lue uniquement depuis l'environnement, retirée de celui de bash
+claude auth login   # une fois : le login reste à Claude Code, leanharness ne lit jamais ~/.claude
 cargo run --release -- run --task "Crée hello.txt" --workdir /chemin/du/projet \
   --max-turns 30 --journal /tmp/run.jsonl
 ```
@@ -19,16 +19,44 @@ cargo run --release -- run --task "Crée hello.txt" --workdir /chemin/du/projet 
 Le journal est un nouveau fichier (jamais écrasé), obligatoirement hors du workdir ;
 par défaut `./leanharness-<horodatage unix>-<pid>.jsonl`, ou dans le dossier temporaire quand le dossier courant
 est dans le workdir. Son chemin est affiché sur stderr au démarrage.
-Le client API ne suit aucune redirection (la clé n'est envoyée qu'à l'hôte configuré). Il n'accepte une base
-`http://` que vers la boucle locale, sauf avec `--allow-plain-http` : la clé circule alors en clair, ce qui ne
-convient qu'à un jeton de relais (le banc s'en sert, la vraie clé reste sur l'hôte dans `bench/key_relay.py`).
 
-Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des processus),
-`--max-tool-calls` (commandes bash exécutées au plus ; la suivante n'est pas exécutée et l'exécution s'arrête, code 3), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature`, `--no-cache`,
+Options : `--backend claude|api` (voir plus bas), `--task-file` (la consigne lue dans un fichier, hors de la liste des processus),
+`--max-tool-calls` (commandes bash exécutées au plus ; la suivante n'est pas exécutée et l'exécution s'arrête, code 3), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature` (api seulement), `--no-cache`,
 `--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` / `--max-timeout` (secondes),
-`--skills-dir` (défaut `<workdir>/skills`), `--base-url` (défaut `$ANTHROPIC_BASE_URL`), `--allow-plain-http`,
-`--sandbox bwrap|none`, `--secret NOM=hôte1,hôte2`, `--allow-host hôte1,hôte2` (voir plus bas).
+`--skills-dir` (défaut `<workdir>/skills`), `--base-url` (api seulement, défaut `$ANTHROPIC_BASE_URL`),
+`--sandbox bwrap|none|docker:<conteneur>`, `--secret NOM=hôte1,hôte2`, `--allow-host hôte1,hôte2` (voir plus bas).
 `cargo run -- run` sans argument affiche l'aide complète.
+
+### Backends (PRD 05)
+
+Un trait `Backend` (`src/agent.rs`) sépare ce qui dépend du fournisseur de ce qui est commun : exécution de `bash`
+(sandbox, proxy, troncature, limites), contexte, journal, masquage des secrets.
+
+- `claude` (défaut, `src/claude.rs`) : leanharness lance `claude` (`$LEANHARNESS_CLAUDE`, sinon celui du `PATH`) sur
+  l'hôte, en stream-json dans les deux sens, sans aucun outil natif (`--tools ""`), sans réglages, plugins, hooks,
+  skills ni commandes de Claude Code (`--setting-sources= --safe-mode --disable-slash-commands --strict-mcp-config`),
+  avec le prompt système de leanharness (`--system-prompt`). Jamais `--bare`, qui interdit l'OAuth. Le modèle voit un
+  seul outil, `bash` (`mcp__lean__bash`), servi par leanharness comme serveur MCP de type `sdk` sur le même stdio :
+  chaque `tools/call` passe par le même `bash` que l'autre backend. Fermé par défaut : si `system/init` liste un autre
+  outil, la session s'arrête avant tout appel (code 1, arrêt `tool_check`) ; toute autre permission est refusée
+  (ligne `denied`), toute autre requête de contrôle aussi (ligne `refused`). `--max-tool-calls` compte les
+  `tools/call` (l'appel en trop n'est pas exécuté) et `--max-turns` les requêtes au modèle (identifiants de message
+  distincts) ; au-delà, leanharness interrompt le tour (code 3). `--max-tokens` devient
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`. Authentification : le login de l'hôte, ou
+  le jeton de `claude setup-token` dans `CLAUDE_CODE_OAUTH_TOKEN`, passé à `claude` seulement (jamais en argv ni au
+  journal, masqué partout). L'environnement de `claude` est vidé puis limité à `PATH HOME LANG TERM TMPDIR` et
+  `DISABLE_AUTOUPDATER=1` : aucune variable `CLAUDE*` ou `ANTHROPIC*` héritée. `--sandbox none` est refusé avec ce
+  backend (bash lirait `~/.claude`).
+- `api` (secours, feature cargo `api` : `cargo build --features api`) : `POST /v1/messages` avec
+  `ANTHROPIC_API_KEY` (`x-api-key`). Le client ne suit aucune redirection et n'accepte une base `http://` que vers la
+  boucle locale.
+
+Codex n'est pas implémenté (PRD 06 si le banc le justifie).
+
+`--sandbox docker:<conteneur>` (banc) : chaque commande devient
+`docker exec -i -w <workdir> <conteneur> timeout -s KILL <s> bash -c <commande>` ; `--workdir` est un chemin du
+conteneur, et `AGENTS.md` et l'index des skills y sont lus par le même exécuteur. Le conteneur ne reçoit que les
+commandes : ni environnement, ni proxy, ni jeton, ni binaire. `--secret` et `--allow-host` y sont refusés.
 
 - Contexte : prompt système court + `AGENTS.md` du workdir + index des skills (nom, description, chemin).
   Le corps d'une skill n'entre dans le contexte que si le modèle le lit avec `cat`. Ces fichiers sont lus côté
@@ -81,7 +109,13 @@ Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des p
   secret : il n'est permis que vers un hôte `--allow-host`. Tout le reste est refusé (403), comme un jeton envoyé
   vers un hôte non déclaré pour lui. La clé API reste côté hôte : la boucle appelle l'API, jamais le sandbox. Les
   valeurs sont aussi masquées (`[REDACTED]`) dans les sorties et le journal, en défense en profondeur.
-- Journal JSONL : une ligne `assistant` par tour (tokens entrée, sortie, cache lu et écrit, durée, raison d'arrêt),
+- Journal JSONL : une ligne `assistant` par requête au modèle (tokens entrée, sortie, cache lu et écrit, durée, raison
+  d'arrêt ; avec `claude`, l'usage de `message.usage` dédoublonné par `message.id`, maximum champ par champ, plus
+  `cache_write_5m_tokens` / `cache_write_1h_tokens` quand Claude Code les donne). Avec `claude`, une ligne `start`
+  (backend, version de Claude Code, modèle, type d'identité `apiKeySource`, outils de `system/init`) et une ligne
+  `result` (usage, `modelUsage`, `num_turns`, `total_cost_usd`) ; un écart avec les requêtes vues donne une ligne
+  `reconcile`, et le `summary` garde, champ par champ, le plus grand des deux totaux.
+  Puis
   une ligne `tool` par commande (commande, code de sortie, timeout, durée ; `is_error` vrai si timeout ou code
   différent de 0), une ligne `proxy` par décision du proxy (méthode, hôte, port, `allowed` ou `denied`, motif, noms
   des secrets substitués ; jamais le chemin ni une valeur), écrite et vidée dans le fichier avant l'envoi de la
@@ -90,13 +124,22 @@ Options : `--task-file` (la consigne lue dans un fichier, hors de la liste des p
   entre-temps) ; après la fin de l'exécution, le proxy n'accepte plus aucune requête (503), seuls les tunnels déjà
   ouverts vers un hôte `--allow-host` continuent jusqu'à l'arrêt du processus. Une ligne `summary` finale (avec `proxy_denied`),
   aussi imprimée sur stdout.
-- Codes de sortie : 0 fin normale, 3 limite de tours ou d'appels d'outil atteinte, 2 usage invalide, 1 autre arrêt (erreur API, `max_tokens`, erreur d'E/S).
+- Codes de sortie : 0 fin normale, 3 limite de tours ou d'appels d'outil atteinte, 2 usage invalide, 1 autre arrêt (erreur API ou de Claude Code, `max_tokens`, erreur d'E/S).
 
-Vérifications : `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
-(les tests utilisent un serveur HTTP local qui imite l'API, jamais la vraie API ; les tests e2e exigent `bwrap`
-et les user namespaces, comme le mode par défaut).
+Vérifications :
 
-Banc de comparaison avec termorcharness sur Terminal-Bench (PRD 04) : [`bench/README.md`](bench/README.md).
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo clippy --all-targets --features api -- -D warnings && cargo test --features api
+```
+
+Les tests n'appellent jamais de vrai modèle : le backend `claude` est testé contre `tests/fake_claude.py`, un faux
+`claude -p` qui rejoue du stream-json (`tests/claude.rs`), le backend `api` contre un serveur HTTP local qui imite
+l'API (`tests/e2e.rs`, avec `--features api`). Les tests exigent `bwrap` et les user namespaces, comme le mode par
+défaut. Budget du cœur (AGENTS.md) : mesuré sur la build par défaut, sans `src/api.rs`, `src/claude.rs`,
+`src/sandbox.rs` ni `src/proxy.rs`.
+
+Banc de comparaison avec termorcharness sur Terminal-Bench (PRD 04, PRD 05) : [`bench/README.md`](bench/README.md).
 
 Les PRD sont dans `docs/prd/`, chacun se termine par un prompt prêt à coller dans `/speckit.specify`.
-Ordre : 00 → 01 → 02 → 04 (benchmark) ; 03 (déclencheurs) est optionnel pour la comparaison.
+Ordre : 00 → 01 → 02 → 04 (benchmark) → 05 (backend par abonnement) ; 03 (déclencheurs) est optionnel pour la comparaison.

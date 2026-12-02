@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Fake `claude -p` for the contract tests: stream-json both ways with the control
+protocol of Claude Code (SDK MCP server on stdio, can_use_tool, interrupt). No model,
+no network, no credential read.
+
+leanharness gives `claude` an allowlisted environment only, so the scenario comes from
+`script.json` next to this file, and every message is logged to `log.jsonl` there.
+
+script.json:
+  tools         tools listed in system/init (default ["mcp__lean__bash"])
+  steps         in order, each one request to the "model" unless said otherwise:
+                {"command": "..."}   2 frames of one message id (the second with the full usage),
+                                     can_use_tool for mcp__lean__bash, then tools/call `bash`
+                {"permission": "X"}  can_use_tool for tool X (no request)
+                {"call": "X"}        tools/call of tool X on server `lean` (no request)
+                {"text": "..."}      a final answer
+  result_usage  usage of the `result` event (default: the sum of the requests)
+"""
+
+import json
+import os
+import sys
+import threading
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = json.load(open(os.path.join(HERE, "script.json")))
+LOG = os.path.join(HERE, "log.jsonl")
+lock = threading.Lock()
+waiting = {}
+interrupted = threading.Event()
+totals = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+          "cache_creation_input_tokens": 0}
+requests = [0]
+
+
+def log(entry):
+    with lock, open(LOG, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def send(message):
+    with lock:
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+
+def ask(request):
+    """CLI -> host control request; blocks until the host answers."""
+    request_id = str(uuid.uuid4())
+    event = threading.Event()
+    waiting[request_id] = [event, None]
+    send({"type": "control_request", "request_id": request_id, "request": request})
+    event.wait()
+    return waiting.pop(request_id)[1]
+
+
+def mcp(message):
+    return ask({"subtype": "mcp_message", "server_name": "lean", "message": message})
+
+
+def assistant(content, output):
+    """One request, repeated on two frames as Claude Code does; the usage grows."""
+    requests[0] += 1
+    n = requests[0]
+    usage = {"input_tokens": 3, "cache_read_input_tokens": 100 * n, "cache_creation_input_tokens": 50,
+             "cache_creation": {"ephemeral_5m_input_tokens": 50, "ephemeral_1h_input_tokens": 0}}
+    for i, out in enumerate((1, output)):
+        frame = {"id": f"msg{n}", "model": "claude-fake", "role": "assistant",
+                 "content": content if i else [{"type": "thinking", "thinking": "..."}],
+                 "stop_reason": None if i == 0 else "tool_use", "usage": {**usage, "output_tokens": out}}
+        send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
+    for key in totals:
+        totals[key] += usage.get(key, output if key == "output_tokens" else 0)
+
+
+def call(name, arguments):
+    answer = mcp({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                  "params": {"name": name, "arguments": arguments}})
+    log({"tool_answer": answer["response"]["mcp_response"]})
+
+
+def result(subtype="success"):
+    usage = SCRIPT.get("result_usage", totals)
+    send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": "S1",
+          "num_turns": requests[0], "total_cost_usd": 0.01, "usage": usage,
+          "modelUsage": {"claude-fake": {"inputTokens": usage["input_tokens"]}}, "permission_denials": []})
+
+
+def turn(prompt):
+    """A broken scenario ends the process: the test fails instead of waiting."""
+    try:
+        play(prompt)
+    except Exception as e:  # noqa: BLE001
+        log({"fake_error": repr(e)})
+        os._exit(1)
+
+
+def play(prompt):
+    log({"prompt": prompt})
+    send({"type": "system", "subtype": "init", "session_id": "S1", "model": "claude-fake",
+          "tools": SCRIPT.get("tools", ["mcp__lean__bash"]), "apiKeySource": "none",
+          "mcp_servers": [{"name": "lean", "status": "connected"}], "claude_code_version": "9.9.9"})
+    for step in SCRIPT["steps"]:
+        if interrupted.is_set():
+            break
+        if "command" in step:
+            arguments = {"command": step["command"]}
+            assistant([{"type": "tool_use", "id": "tu", "name": "mcp__lean__bash", "input": arguments}], 20)
+            answer = ask({"subtype": "can_use_tool", "tool_name": "mcp__lean__bash", "input": arguments,
+                          "tool_use_id": "tu"})
+            log({"permission_answer": answer["response"]})
+            call("bash", arguments)
+        elif "permission" in step:
+            answer = ask({"subtype": "can_use_tool", "tool_name": step["permission"], "input": {},
+                          "tool_use_id": "tx"})
+            log({"permission_answer": answer["response"]})
+        elif "call" in step:
+            call(step["call"], {"command": "touch other-tool-ran"})
+        elif "text" in step:
+            assistant([{"type": "text", "text": step["text"]}], 5)
+    result("error_during_execution" if interrupted.is_set() else "success")
+
+
+def on_request(request_id, request):
+    if request["subtype"] == "initialize":
+        log({"initialize": request})
+        if request.get("sdkMcpServers"):
+            log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                        "params": {"protocolVersion": "2025-11-25"}})})
+    if request["subtype"] == "interrupt":
+        log({"interrupt": True})
+        interrupted.set()
+    send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
+                                                   "response": {}}})
+    if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
+        mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        log({"tools_list": mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})})
+
+
+def main():
+    log({"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd()})
+    for line in sys.stdin:
+        message = json.loads(line)
+        log({"received": message})
+        if message["type"] == "control_response":
+            slot = waiting.get(message["response"]["request_id"])
+            if slot:
+                slot[1] = message["response"]
+                slot[0].set()
+        elif message["type"] == "control_request":
+            threading.Thread(target=on_request, args=(message["request_id"], message["request"]),
+                             daemon=True).start()
+        elif message["type"] == "user":
+            text = "\n".join(b["text"] for b in message["message"]["content"])
+            threading.Thread(target=turn, args=(text,), daemon=True).start()
+    log({"stdin_closed": True})
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

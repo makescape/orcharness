@@ -1,93 +1,93 @@
-"""Tests of the comparison bench (PRD 04), without Harbor, Docker, a model or a real key.
+"""Tests of the comparison bench (PRD 04, PRD 05), without Harbor, Docker, a model, Claude Code or a
+real token.
 
     cargo build && python3 -I -B -m unittest discover -s bench -t bench
 
-The Harbor modules the adapter imports are replaced by stubs. The simulated task runs the
-adapter's real install, run and post-run steps with a local stand-in for the task container
-(bash in a temporary directory) and the built `target/debug/leanharness` against a local
-HTTP mock of the Messages API, then collects the trial and writes the report.
+The Harbor modules and the pinned termorcharness adapter are replaced by stubs. The simulated
+task runs the leanharness adapter's real setup, run and post-run steps with a local stand-in for
+the task container (bash in a temporary directory), a stand-in `docker` that runs `docker exec`
+locally, the built `target/debug/leanharness` and tests/fake_claude.py as `claude`. The
+termorcharness arm runs a client through the real OAuth relay to a local mock of the API.
 """
 
 import asyncio
 import json
 import os
-import shlex
 import shutil
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import types
 import unittest
-import urllib.error
-import urllib.request
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-FAKE_KEY = "sk-ant-api03-FAKE-bench-0123456789"
-TOKEN = "relay-token-FAKE-0123456789abcdef0123456789"
+REAL_TOKEN = "sk-ant-oat01-REAL-FAKE-bench-0123456789abcdef"
+FAKE_TOKEN = "sk-ant-oat01-" + "f" * 40
+PROXY_AUTH = "lh:" + "a" * 48
+CREDENTIALS = "CREDENTIALS-FILE-MARKER-4242"
 
 
-def install_harbor_stubs() -> None:
+def install_stubs() -> None:
     def module(name: str, **attrs) -> None:
         mod = types.ModuleType(name)
         mod.__dict__.update(attrs)
         sys.modules[name] = mod
 
-    class AgentCapabilities:
-        def __init__(self, **kwargs):
-            self.__dict__.update(kwargs)
-
-    class NonZeroAgentExitCodeError(Exception):
-        pass
-
-    class BaseInstalledAgent:
-        def __init__(self, logs_dir=None, model_name=None, extra_env=None, **kwargs):
+    class BaseAgent:
+        def __init__(self, logs_dir=None, model_name=None, **kwargs):
             self.logs_dir = Path(logs_dir) if logs_dir else None
             self.model_name = model_name
             self.skills_dir = None
-            self._extra_env = extra_env or {}
+
+    class TermorcharnessAgent:
+        """The pinned adapter, as far as the OAuth subclass relies on it: `_get_env` for its
+        credential (checked as `oauth_token_env` does), the token in the exec's environment only."""
+
+        def __init__(self, *args, logs_dir=None, model_name=None, engine="codex", claude_auth=None, **kwargs):
+            self.logs_dir, self.model_name, self.engine, self.claude_auth = logs_dir, model_name, engine, claude_auth
 
         def _get_env(self, key):
-            return self._extra_env.get(key)
+            return os.environ.get(key)
 
-        async def ensure_system_dependencies(self, environment, names):
-            environment.dependencies = names
-
-        async def exec_as_agent(self, environment, command, env=None, **_):
-            # As Harbor's `_exec` (base.py line 1048 in the archived tracebacks): a non-zero exit raises.
-            result = await environment.exec(command=command, env=env)
-            if result.return_code != 0:
-                raise NonZeroAgentExitCodeError(f"Command failed (exit {result.return_code})")
-            return result
+        async def install(self, environment):
+            environment.installed = True
 
         async def exec_as_root(self, environment, command, env=None, **_):
             return await environment.exec(command=command, env=env, user="root")
 
-    def with_prompt_template(function):
-        return function
+        async def exec_as_agent(self, environment, command, env=None, **_):
+            return await environment.exec(command=command, env=env)
 
-    for name in ("harbor", "harbor.agents", "harbor.agents.installed", "harbor.environments",
-                 "harbor.models", "harbor.models.agent"):
+        async def run(self, instruction, environment, context):
+            token = self._get_env("CLAUDE_CODE_OAUTH_TOKEN") or ""
+            if not token.startswith("sk-ant-oat") or self._get_env("ANTHROPIC_API_KEY"):
+                raise RuntimeError("termorcharness agent: no single setup-token credential")
+            context.result = await self.exec_as_agent(environment, command=instruction,
+                                                      env={"CLAUDE_CODE_OAUTH_TOKEN": token})
+
+    for name in ("harbor", "harbor.agents", "harbor.environments", "harbor.models", "harbor.models.agent"):
         module(name)
-    module("harbor.agents.capabilities", AgentCapabilities=AgentCapabilities)
-    module("harbor.agents.installed.base", BaseInstalledAgent=BaseInstalledAgent,
-           NonZeroAgentExitCodeError=NonZeroAgentExitCodeError, with_prompt_template=with_prompt_template)
+    module("harbor.agents.base", BaseAgent=BaseAgent)
     module("harbor.environments.base", BaseEnvironment=object)
     module("harbor.models.agent.context", AgentContext=types.SimpleNamespace)
+    module("termorcharness_agent", TermorcharnessAgent=TermorcharnessAgent)
 
 
-install_harbor_stubs()
+install_stubs()
 sys.path.insert(0, str(HERE))
 import bench_results  # noqa: E402
-import key_relay  # noqa: E402
 import leanharness_agent as agent  # noqa: E402
+import oauth_relay  # noqa: E402
+import termorch_oauth_agent as oauth  # noqa: E402
 
 
 def line(harness, task, success, tokens, turns=3, journal=None):
@@ -98,58 +98,35 @@ def line(harness, task, success, tokens, turns=3, journal=None):
 
 
 class PureParts(unittest.TestCase):
-    def test_launch_command_execs_leanharness_without_the_key_or_the_task(self):
-        command = agent.launch_command(model="claude-opus-5-5", max_tool_calls=7, cache=False,
-                                       skills_dir="/skills", relay="10.0.0.1:8787")
-        self.assertIn("&& exec /installed-agent/leanharness/leanharness run --task-file", command)
+    def test_launch_args_run_leanharness_on_the_host_with_bash_in_the_container(self):
+        args = agent.launch_args(binary=Path("/opt/lh/leanharness"), task_file=Path("/tmp/x/task.md"),
+                                 journal=Path("/logs/t/leanharness.jsonl"), model="claude-opus-5-5",
+                                 max_tool_calls=7, cache=False, skills_dir="/skills", container="c" * 64,
+                                 workdir="/app")
+        command = " ".join(args)
+        self.assertIn("run --backend claude --task-file /tmp/x/task.md", command)
         # The tool-call limit binds, as termorcharness's: one request more is never reached.
         self.assertIn("--max-tool-calls 7 --max-turns 8", command)
+        self.assertIn(f"--sandbox docker:{'c' * 64} --workdir /app", command)
         self.assertIn("--no-cache", command)
-        self.assertIn("--base-url http://10.0.0.1:8787 ", command)
-        # The container is the isolation (no bubblewrap under Docker); the relay speaks plain HTTP.
-        self.assertIn("--sandbox none --allow-plain-http", command)
-        self.assertIn('--workdir "$PWD"', command)
-        # The guard names the variable; only `exec`'s arguments matter here.
-        self.assertNotIn("ANTHROPIC_API_KEY", command.split("&& exec ")[1])
+        self.assertNotIn("api", args)
 
-    def test_relay_port_alone_goes_through_the_default_gateway(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            route = Path(tmp) / "route"
-            route.write_text("Iface\tDestination\tGateway\tFlags\n"
-                             "eth0\t000011AC\t00000000\t0001\n"
-                             "eth0\t00000000\t010011AC\t0003\n")
-            agent.ROUTE, agent.REMOTE, agent.LOGS = str(route), PurePosixPath(tmp), PurePosixPath(tmp)
-            self.addCleanup(setattr, agent, "ROUTE", "/proc/net/route")
-            self.addCleanup(setattr, agent, "REMOTE", PurePosixPath("/installed-agent/leanharness"))
-            self.addCleanup(setattr, agent, "LOGS", PurePosixPath("/logs/agent"))
-            # A stand-in binary that prints its --base-url.
-            (Path(tmp) / "leanharness").write_text('#!/bin/sh\nwhile [ "$1" != --base-url ]; do shift; done; echo "$2"\n')
-            (Path(tmp) / "leanharness").chmod(0o755)
-            command = agent.launch_command(model="m", max_tool_calls=1, cache=True, skills_dir=None, relay="8787")
-            done = asyncio.run(LocalEnvironment(Path(tmp)).exec(command, env={"ANTHROPIC_API_KEY": "token"}))
-            self.assertEqual(done.return_code, 0, done.stderr)
-            self.assertEqual((Path(tmp) / "leanharness.txt").read_text(), "http://172.17.0.1:8787\n")
-            route.write_text("Iface\tDestination\tGateway\tFlags\n")
-            done = asyncio.run(LocalEnvironment(Path(tmp)).exec(command, env={"ANTHROPIC_API_KEY": "token"}))
-            self.assertEqual(done.return_code, 96)
+    def test_the_default_gateway_is_read_from_the_route_table(self):
+        route = "Iface\tDestination\tGateway\tFlags\neth0\t000011AC\t00000000\t0001\neth0\t00000000\t010011AC\t0003\n"
+        self.assertEqual(oauth.gateway(route), "172.17.0.1")
+        self.assertIsNone(oauth.gateway("Iface\tDestination\tGateway\tFlags\n"))
 
-    def test_without_a_ptrace_scope_leanharness_never_starts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            yama = Path(tmp) / "ptrace_scope"
-            agent.YAMA, agent.REMOTE, agent.LOGS = str(yama), PurePosixPath(tmp), PurePosixPath(tmp)
-            self.addCleanup(setattr, agent, "YAMA", "/proc/sys/kernel/yama/ptrace_scope")
-            self.addCleanup(setattr, agent, "REMOTE", PurePosixPath("/installed-agent/leanharness"))
-            self.addCleanup(setattr, agent, "LOGS", PurePosixPath("/logs/agent"))
-            (Path(tmp) / "leanharness").write_text("#!/bin/sh\necho started\n")
-            (Path(tmp) / "leanharness").chmod(0o755)
-            command = agent.launch_command(model="m", max_tool_calls=1, cache=True, skills_dir=None, relay="h:1")
-            for scope, code in ((None, 95), ("0", 95), ("1", 0), ("3", 0)):
-                if scope is not None:
-                    yama.write_text(scope + "\n")
-                done = asyncio.run(LocalEnvironment(Path(tmp)).exec(command, env={"ANTHROPIC_API_KEY": "token"}))
-                self.assertEqual(done.return_code, code, scope)
-                expected = "started\n" if code == 0 else "refusing to start"
-                self.assertIn(expected, (Path(tmp) / "leanharness.txt").read_text())
+    def test_the_oauth_agent_needs_a_relay(self):
+        for relay in (None, "", "host", "a b:1", "h:x"):
+            with self.assertRaises(ValueError):
+                oauth.TermorchOauthAgent(relay=relay)
+        # Harbor decodes `--ak relay=8788` as JSON: an int.
+        self.assertEqual(oauth.TermorchOauthAgent(relay=8788).relay_port, "8788")
+
+    def test_the_masker_hides_a_token_cut_across_chunks(self):
+        masker = oauth_relay.Masker(b"SECRET")
+        out = masker.feed(b"a SEC") + masker.feed(b"RET b SE") + masker.feed(b"CRET", last=True)
+        self.assertEqual(out, b"a ****** b ******")
 
     def test_a_task_played_twice_is_refused(self):
         twice = [line("leanharness", "t0", False, 1), line("leanharness", "t0", True, 1)]
@@ -161,13 +138,6 @@ class PureParts(unittest.TestCase):
         ok, message = bench_results.repro(twice, [line("leanharness", "t0", True, 1)])
         self.assertFalse(ok)
         self.assertIn("leanharness/t0", message)
-
-    def test_the_adapter_needs_a_relay(self):
-        for relay in (None, "", "host", "a b:1", "h:x"):
-            with self.assertRaises(ValueError):
-                agent.LeanharnessAgent(bin_dir="/bin", relay=relay)
-        # Harbor decodes `--ak relay=8787` as JSON: an int.
-        self.assertEqual(agent.LeanharnessAgent(bin_dir="/bin", relay=8787).relay, "8787")
 
     def test_jsonl_lines_split_on_newlines_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,9 +195,10 @@ class PureParts(unittest.TestCase):
             job = Path(tmp)
             fake_termorch_trial(job, "task-a", reward=1.0)
             expected = {"agent.model_name": "anthropic/claude-opus-5-5", "agent.kwargs.max_tool_calls": "300",
-                        "agent.kwargs.engine": "claude", "agent.kwargs.claude_auth": "api-key",
-                        "agent.kwargs.turn_timeout": "9000", "agent.kwargs.claude_version": "1.0.0",
+                        "agent.kwargs.engine": "claude", "agent.kwargs.claude_auth": "oauth",
+                        "agent.kwargs.turn_timeout": "9000", "agent.kwargs.claude_version": "2.1.319",
                         "agent_timeout_multiplier": "0.3125"}
+            # bin_dir and relay are free.
             self.assertEqual(bench_results.contract_gaps(job, expected), [])
             expected["agent.kwargs.max_tool_calls"] = "2000"
             [gap] = bench_results.contract_gaps(job, expected)
@@ -260,29 +231,33 @@ class PureParts(unittest.TestCase):
             with self.assertRaises(UnicodeDecodeError):
                 bench_results.read_jsonl(path)
 
-    def test_an_api_failure_is_infrastructure_and_the_stop_reason_is_kept(self):
+    def test_an_api_or_claude_failure_is_infrastructure_and_the_stop_reason_is_kept(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp)
-            errors = {"relay": "HTTP 502: relay: upstream unreachable", "key": "HTTP 401: invalid x-api-key",
-                      "net": "transport error: connection refused", "long": "HTTP 400: prompt is too long"}
-            for task, error in errors.items():
+            journals = {
+                "key": ({"role": "error", "error": "HTTP 401: invalid x-api-key"}, "api_error"),
+                "net": ({"role": "error", "error": "transport error: connection refused"}, "api_error"),
+                "long": ({"role": "error", "error": "HTTP 400: prompt is too long"}, "api_error"),
+                "login": ({"role": "result", "subtype": "success", "is_error": True}, "claude_error"),
+                "tools": ({"role": "error", "error": "system/init lists [\"Bash\"]"}, "tool_check"),
+            }
+            for task, (record, stop) in journals.items():
                 trial = job / f"{task}__abc1234"
                 (trial / "agent").mkdir(parents=True)
                 (trial / "agent" / "leanharness.jsonl").write_text(
-                    json.dumps({"turn": 1, "role": "error", "error": error}) + "\n"
-                    + json.dumps({"role": "summary", "stop": "api_error"}) + "\n")
+                    json.dumps(record) + "\n" + json.dumps({"role": "summary", "stop": stop}) + "\n")
                 write_result(trial, task, "leanharness_agent:LeanharnessAgent", 0.0)
             rows = {r["task_id"]: r for r in bench_results.collect("leanharness", job)}
         self.assertEqual({t: r["infra_error"] for t, r in rows.items()},
-                         {"relay": "ApiError", "key": "ApiError", "net": "ApiError", "long": None})
-        self.assertEqual({r["stop"] for r in rows.values()}, {"api_error"})
+                         {"key": "ApiError", "net": "ApiError", "long": None, "login": "ClaudeError",
+                          "tools": "ToolCheck"})
 
     def test_cost_uses_termorcharness_prices_and_never_guesses(self):
         # 1 M of each kind: 4 + 0.20 + 5 + 20.
         self.assertAlmostEqual(bench_results.cost_usd("anthropic/claude-opus-5-5", *[1_000_000] * 4), 29.2)
         self.assertIsNone(bench_results.cost_usd("claude-unknown", 1, 1, 1, 1))
 
-    def test_lean_totals_count_turns_without_a_summary(self):
+    def test_lean_totals_count_turns_without_a_summary_and_trust_it_when_present(self):
         lines = [
             {"turn": 1, "role": "assistant", "input_tokens": 10, "output_tokens": 2,
              "cache_read_tokens": 0, "cache_write_tokens": 50},
@@ -293,6 +268,11 @@ class PureParts(unittest.TestCase):
         totals = bench_results.lean_totals(lines)
         self.assertEqual((totals["turns"], totals["input_tokens"], totals["cache_read_tokens"],
                           totals["tool_errors"], totals["stop"]), (2, 15, 50, 1, None))
+        # Claude Code's `result` counted more output than the frames seen: the summary has it.
+        lines.append({"role": "summary", "stop": "end_turn", "turns": 2, "input_tokens": 15, "output_tokens": 9,
+                      "cache_read_tokens": 50, "cache_write_tokens": 50})
+        totals = bench_results.lean_totals(lines)
+        self.assertEqual((totals["output_tokens"], totals["stop"]), (9, "end_turn"))
 
     def test_termorcharness_trial_is_read_from_its_journal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -369,11 +349,13 @@ def fake_termorch_trial(job: Path, task: str, reward: float) -> None:
                        [(k, json.dumps(p)) for k, p in events])
         db.commit()
     # The trial's config as Harbor records it, under the contract of contract.env.
+    name = "termorch_oauth_agent:TermorchOauthAgent"
     config = {"agent_timeout_multiplier": 0.3125, "agent_setup_timeout_multiplier": 5.0,
-              "agent": {"name": "termorcharness_agent:TermorcharnessAgent", "model_name": "anthropic/claude-opus-5-5",
-                        "kwargs": {"engine": "claude", "claude_auth": "api-key", "max_tool_calls": 300,
-                                   "turn_timeout": 9000, "claude_version": "1.0.0", "bin_dir": "/opt/termorch"}}}
-    write_result(trial, task, "termorcharness_agent:TermorcharnessAgent", reward, config=config)
+              "agent": {"name": name, "model_name": "anthropic/claude-opus-5-5",
+                        "kwargs": {"engine": "claude", "claude_auth": "oauth", "max_tool_calls": 300,
+                                   "turn_timeout": 9000, "claude_version": "2.1.319", "bin_dir": "/opt/termorch",
+                                   "relay": 8788}}}
+    write_result(trial, task, name, reward, config=config)
 
 
 def write_result(trial: Path, task: str, agent_name: str, reward: float, agent_result=None, config=None) -> None:
@@ -385,26 +367,6 @@ def write_result(trial: Path, task: str, agent_name: str, reward: float, agent_r
         "exception_info": None,
         "agent_execution": {"started_at": "2026-12-01T10:00:00Z", "finished_at": "2026-12-01T10:01:30Z"},
     }))
-
-
-class MockApi(BaseHTTPRequestHandler):
-    """Messages API stand-in: answers `responses` in order and records each request."""
-
-    responses: list = []
-    requests: list = []
-
-    def do_POST(self):  # noqa: N802
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        MockApi.requests.append({"key": self.headers.get("x-api-key"), "body": body})
-        reply = json.dumps(MockApi.responses[min(len(MockApi.requests), len(MockApi.responses)) - 1]).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(reply)))
-        self.end_headers()
-        self.wfile.write(reply)
-
-    def log_message(self, *args):
-        pass
 
 
 class LocalEnvironment:
@@ -426,100 +388,88 @@ class LocalEnvironment:
         shutil.copy(source, target)
 
 
-def usage(i, o, r, w):
-    return {"input_tokens": i, "output_tokens": o, "cache_read_input_tokens": r, "cache_creation_input_tokens": w}
-
-
-def tool_use(command):
-    return {"content": [{"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": command}}],
-            "stop_reason": "tool_use", "usage": usage(100, 20, 0, 500)}
+# A stand-in `docker` on the host: `inspect` names a container, `exec` runs the command locally in -w.
+FAKE_DOCKER = """#!/bin/bash
+case "$1" in
+  inspect) printf '%064d\\n' 7 ;;
+  exec) [ "$2 $3" = "-i -w" ] || exit 99; cd "$4" && shift 5 && exec "$@" ;;
+  *) exit 98 ;;
+esac
+"""
 
 
 class SimulatedTask(unittest.TestCase):
-    def play(self, responses, max_tool_calls):
-        """One trial of the simulated task: the adapter's install, run and post-run steps, with
-        leanharness against the mock API through the key relay, which alone holds the key.
+    def play(self, steps, max_tool_calls):
+        """One trial of the simulated task: the adapter's setup, run and post-run steps, with
+        leanharness on the host, `docker exec` played locally and the fake `claude`.
         Returns (root, job, trial, workdir, context)."""
         binary = Path(os.environ.get("LEANHARNESS_BIN", REPO / "target" / "debug" / "leanharness"))
         self.assertTrue(binary.is_file(), f"{binary} absent : lancer `cargo build` d'abord")
-        MockApi.requests, MockApi.responses = [], responses
-        server = ThreadingHTTPServer(("127.0.0.1", 0), MockApi)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        relay = key_relay.serve("127.0.0.1:0", FAKE_KEY, TOKEN, f"http://127.0.0.1:{server.server_port}")
-        threading.Thread(target=relay.serve_forever, daemon=True).start()
-        self.addCleanup(relay.server_close)
-        self.addCleanup(relay.shutdown)
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         workdir, job = root / "app", root / "jobs" / "sim-leanharness"
         trial = job / "hello-sim__abc1234"
-        workdir.mkdir()
-        (root / "bin").mkdir()
+        for directory in (workdir, root / "bin", root / "claude", root / "home" / ".claude"):
+            directory.mkdir(parents=True)
         shutil.copy(binary, root / "bin" / "leanharness")
-        agent.REMOTE, agent.LOGS = PurePosixPath(root / "installed"), PurePosixPath(trial / "agent")
-        self.addCleanup(setattr, agent, "REMOTE", PurePosixPath("/installed-agent/leanharness"))
-        self.addCleanup(setattr, agent, "LOGS", PurePosixPath("/logs/agent"))
-        lean = agent.LeanharnessAgent(
-            logs_dir=trial / "agent", model_name="anthropic/claude-opus-5-5", bin_dir=str(root / "bin"),
-            max_tool_calls=max_tool_calls, relay=f"127.0.0.1:{relay.server_port}",
-            extra_env={"ANTHROPIC_API_KEY": FAKE_KEY, "LEANHARNESS_RELAY_TOKEN": TOKEN},
-        )
+        (root / "bin" / "docker").write_text(FAKE_DOCKER)
+        (root / "bin" / "docker").chmod(0o755)
+        shutil.copy(REPO / "tests" / "fake_claude.py", root / "claude" / "claude")
+        (root / "claude" / "script.json").write_text(json.dumps({"steps": steps}))
+        (root / "home" / ".claude" / ".credentials.json").write_text(CREDENTIALS)
+        self.enterContext(mock.patch.dict(os.environ, {
+            "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "HOME": str(root / "home"),
+            "LEANHARNESS_CLAUDE": str(root / "claude" / "claude"), "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
+        }))
+        lean = agent.LeanharnessAgent(logs_dir=trial / "agent", model_name="anthropic/claude-opus-5-5",
+                                      bin_dir=str(root / "bin"), max_tool_calls=max_tool_calls)
         environment = LocalEnvironment(workdir)
         context = types.SimpleNamespace()
-        asyncio.run(lean.install(environment))
+        asyncio.run(lean.setup(environment))
+        self.assertEqual((lean.container, lean.workdir), ("0" * 63 + "7", str(workdir)))
         asyncio.run(lean.run("Create hello.txt containing hello.", environment, context))
         lean.populate_context_post_run(context)
-        self.assertEqual(environment.dependencies, agent.SYSTEM_DEPENDENCIES)
-        # The key never reaches the container: only the relay's token does.
-        self.assertNotIn(FAKE_KEY, json.dumps(environment.envs))
-        self.assertIn(TOKEN, json.dumps(environment.envs))
+        # The container never gets the token: no exec carries an environment.
+        self.assertEqual(environment.envs, [{}, {}])
         return root, job, trial, workdir, context
 
+    def claude_log(self, root):
+        return [json.loads(x) for x in (root / "claude" / "log.jsonl").read_text().splitlines()]
+
     def test_tool_call_limit_is_a_finished_trial_not_an_exception(self):
-        # Harbor raises on leanharness's exit code 3: the adapter records it and the trial goes on.
-        _, job, trial, _, context = self.play([tool_use("true")], max_tool_calls=1)
-        self.assertEqual((context.metadata["harnessExit"], context.metadata["stop"], context.metadata["turns"]),
-                         ("non-zero", "max_tool_calls", 2))
+        steps = [{"command": "true"}, {"command": "true"}]
+        _, job, trial, _, context = self.play(steps, max_tool_calls=1)
+        self.assertEqual((context.metadata["harnessExit"], context.metadata["stop"]), ("non-zero", "max_tool_calls"))
         write_result(trial, "hello-sim", "leanharness_agent:LeanharnessAgent", 0.0, vars(context))
         [row] = bench_results.collect("leanharness", job)
-        self.assertEqual((row["success"], row["turns"], row["infra_error"]), (False, 2, None))
+        self.assertEqual((row["success"], row["infra_error"], row["stop"]), (False, None, "max_tool_calls"))
 
-    def test_one_task_end_to_end_against_a_mock_api(self):
-        # The model's command tries every way to the key: its environment, leanharness's
-        # (the parent) and the launching shell's (the grandparent, gone thanks to `exec`).
-        # `rev` defeats the redaction.
-        command = ('echo hello > hello.txt && echo "KEY=$ANTHROPIC_API_KEY" && rev /proc/$PPID/environ; '
-                   'rev /proc/$(awk \'/^PPid/ {print $2}\' /proc/$PPID/status)/environ')
-        done = {"content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn", "usage": usage(30, 5, 500, 0)}
-        root, job, trial, workdir, context = self.play([tool_use(command), done], max_tool_calls=5)
+    def test_one_task_end_to_end_with_claude_on_the_host_and_bash_in_the_container(self):
+        steps = [{"command": "echo hello > hello.txt && env | sort"}, {"text": "Done."}]
+        root, job, trial, workdir, context = self.play(steps, max_tool_calls=5)
         self.assertEqual(context.metadata["harnessExit"], "zero", (trial / "agent" / "leanharness.txt").read_text())
-        self.assertEqual((context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens),
-                         (1130, 500, 25))
         # The verifier of the simulated task.
         reward = 1.0 if (workdir / "hello.txt").read_text() == "hello\n" else 0.0
         write_result(trial, "hello-sim", "leanharness_agent:LeanharnessAgent", reward, vars(context))
-
-        # The key reached the API through the relay, and nowhere else: not the model's context, not a file.
-        self.assertEqual([r["key"] for r in MockApi.requests], [FAKE_KEY, FAKE_KEY])
-        sent = json.dumps([r["body"] for r in MockApi.requests])
-        self.assertEqual(MockApi.requests[0]["body"]["messages"][0]["content"][0]["text"],
-                         "Create hello.txt containing hello.")
-        self.assertNotIn(FAKE_KEY, sent)
-        self.assertNotIn(TOKEN, sent)
-        self.assertNotIn(FAKE_KEY[::-1], sent)
-        self.assertIn("KEY=\\n", sent)
+        log = self.claude_log(root)
+        # Claude Code got the token, the task as its first message, and leanharness's flags.
+        self.assertEqual(log[0]["env"]["CLAUDE_CODE_OAUTH_TOKEN"], REAL_TOKEN)
+        self.assertIn("--setting-sources=", log[0]["argv"])
+        self.assertIn({"prompt": "Create hello.txt containing hello."}, log)
+        # The token reached `claude` and nothing else: not the model's context, not a file of the trial.
+        to_model = json.dumps([e for e in log if "received" in e])
+        self.assertNotIn(REAL_TOKEN, to_model)
         for path in root.rglob("*"):
-            if path.is_file() and path.name != "leanharness":
-                self.assertNotIn(FAKE_KEY.encode(), path.read_bytes(), path)
+            if path.is_file() and "claude" not in path.parts[-2:] and path.name != "leanharness":
+                self.assertNotIn(REAL_TOKEN.encode(), path.read_bytes(), path)
 
         [row] = bench_results.collect("leanharness", job)
         self.assertEqual(set(bench_results.FIELDS) - set(row), set())
-        self.assertEqual((row["task_id"], row["success"], row["turns"], row["input_tokens"],
-                          row["output_tokens"], row["cache_read_tokens"], row["cache_write_tokens"],
-                          row["tool_errors"], row["duration_s"]),
-                         ("hello-sim", True, 2, 130, 25, 500, 500, 0, 90.0))
-        self.assertAlmostEqual(row["cost_usd"], (130 * 4 + 500 * 0.2 + 500 * 5 + 25 * 20) / 1e6)
+        # Two requests of fake_claude.py: 3 + 3 input, 20 + 5 output, 100 + 200 read, 50 + 50 written.
+        self.assertEqual((row["task_id"], row["success"], row["turns"], row["input_tokens"], row["output_tokens"],
+                          row["cache_read_tokens"], row["cache_write_tokens"], row["tool_errors"], row["duration_s"]),
+                         ("hello-sim", True, 2, 6, 25, 300, 100, 0, 90.0))
+        self.assertEqual((context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens), (406, 300, 25))
+        self.assertAlmostEqual(row["cost_usd"], (6 * 4 + 300 * 0.2 + 100 * 5 + 25 * 20) / 1e6)
 
         fake_termorch_trial(root / "jobs" / "sim-termorcharness", "hello-sim", reward=0.0)
         other = bench_results.collect("termorcharness", root / "jobs" / "sim-termorcharness")
@@ -528,13 +478,17 @@ class SimulatedTask(unittest.TestCase):
         self.assertIn(f"`{trial / 'agent' / 'leanharness.jsonl'}`", text)
 
 
-class EchoKey(BaseHTTPRequestHandler):
-    """An upstream that answers 400 with the key it received, as an error body might."""
+class Upstream(BaseHTTPRequestHandler):
+    """api.anthropic.com stand-in: records the Authorization header and echoes it back."""
+
+    seen: list = []
 
     def do_POST(self):  # noqa: N802
         self.rfile.read(int(self.headers["Content-Length"]))
-        reply = json.dumps({"error": f"bad key {self.headers.get('x-api-key')}"}).encode()
-        self.send_response(400)
+        auth = self.headers.get("Authorization")
+        Upstream.seen.append(auth)
+        reply = json.dumps({"echo": auth}).encode()
+        self.send_response(200)
         self.send_header("Content-Length", str(len(reply)))
         self.end_headers()
         self.wfile.write(reply)
@@ -543,127 +497,140 @@ class EchoKey(BaseHTTPRequestHandler):
         pass
 
 
-class KeyRelay(unittest.TestCase):
-    def test_only_the_token_on_the_messages_path_is_relayed_and_the_key_never_comes_back(self):
-        upstream = ThreadingHTTPServer(("127.0.0.1", 0), EchoKey)
-        relay = key_relay.serve("127.0.0.1:0", FAKE_KEY, TOKEN, f"http://127.0.0.1:{upstream.server_port}")
+# Claude Code in the container, as far as the relay is concerned: HTTPS through HTTPS_PROXY,
+# trusting NODE_EXTRA_CA_CERTS, the token of CLAUDE_CODE_OAUTH_TOKEN as a bearer.
+CLIENT = """
+import os, ssl, sys, urllib.request
+proxy = urllib.request.ProxyHandler({"https": os.environ["HTTPS_PROXY"]})
+tls = urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=os.environ["NODE_EXTRA_CA_CERTS"]))
+request = urllib.request.Request("https://api.anthropic.com/v1/messages", data=b"{}", method="POST",
+    headers={"Authorization": "Bearer " + os.environ["CLAUDE_CODE_OAUTH_TOKEN"]})
+try:
+    with urllib.request.build_opener(proxy, tls).open(request, timeout=20) as resp:
+        print(resp.status, resp.read().decode())
+except urllib.error.HTTPError as e:
+    print(e.code)
+"""
+
+
+class OauthRelay(unittest.TestCase):
+    def start(self):
+        Upstream.seen = []
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        certs = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        oauth_relay.make_certs(certs)
+        relay = oauth_relay.serve("127.0.0.1:0", REAL_TOKEN, FAKE_TOKEN, PROXY_AUTH, certs,
+                                  f"http://127.0.0.1:{upstream.server_port}")
         for server in (upstream, relay):
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
+        return relay, certs
 
-        def post(path, key):
-            request = urllib.request.Request(f"http://127.0.0.1:{relay.server_port}{path}", data=b"{}",
-                                             headers={"x-api-key": key, "content-type": "application/json"})
-            try:
-                with urllib.request.urlopen(request, timeout=10) as resp:
-                    return resp.status, resp.read().decode()
-            except urllib.error.HTTPError as e:
-                with e:
-                    return e.code, e.read().decode()
+    def test_the_termorcharness_container_gets_a_fake_token_and_the_relay_puts_the_real_one(self):
+        relay, certs = self.start()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(oauth, "REMOTE_CA", PurePosixPath(root / "remote-ca.pem")))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "LEANHARNESS_FAKE_TOKEN": FAKE_TOKEN, "LEANHARNESS_PROXY_AUTH": PROXY_AUTH,
+            "LEANHARNESS_RELAY_CA": str(certs / "ca.pem")}))
+        os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        term = oauth.TermorchOauthAgent(relay=f"127.0.0.1:{relay.server_port}", engine="claude", claude_auth="oauth")
+        environment = LocalEnvironment(root)
+        context = types.SimpleNamespace()
+        asyncio.run(term.install(environment))
+        asyncio.run(term.run(f"python3 -I -c '{CLIENT}'", environment, context))
+        self.assertEqual(context.result.return_code, 0, context.result.stderr)
+        # The real token went upstream, and came back masked.
+        self.assertEqual(Upstream.seen, [f"Bearer {REAL_TOKEN}"])
+        self.assertTrue(context.result.stdout.startswith("200 "), context.result.stdout)
+        self.assertIn("*" * len(REAL_TOKEN), context.result.stdout)
+        # The container's exec got the fake token, the proxy and the CA; never the real token.
+        run_env = environment.envs[-1]
+        self.assertEqual(run_env["CLAUDE_CODE_OAUTH_TOKEN"], FAKE_TOKEN)
+        self.assertEqual(run_env["HTTPS_PROXY"], f"http://{PROXY_AUTH}@127.0.0.1:{relay.server_port}")
+        self.assertEqual(run_env["NODE_EXTRA_CA_CERTS"], str(root / "remote-ca.pem"))
+        self.assertNotIn(REAL_TOKEN, json.dumps(environment.envs) + context.result.stdout)
 
-        self.assertEqual(post("/v1/messages", "wrong")[0], 401)
-        self.assertEqual(post("/v1/other", TOKEN)[0], 404)
-        status, body = post("/v1/messages", TOKEN)
-        # The upstream got the real key (it echoes it) and the relay masked it on the way back.
-        self.assertEqual(status, 400)
-        self.assertIn("bad key " + "*" * len(FAKE_KEY), body)
-        self.assertNotIn(FAKE_KEY, body)
+    def test_the_agent_refuses_to_run_with_the_real_token_in_its_environment(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN}):
+            term = oauth.TermorchOauthAgent(relay=8788)
+            with self.assertRaisesRegex(RuntimeError, "only oauth_relay.py may hold it"):
+                asyncio.run(term.install(LocalEnvironment(Path("/"))))
 
-    def test_the_relay_reads_no_body_without_the_token_and_bounds_it_with_one(self):
-        self.addCleanup(setattr, key_relay, "READ_TIMEOUT", key_relay.READ_TIMEOUT)
-        key_relay.READ_TIMEOUT = 1
-        relay = key_relay.serve("127.0.0.1:0", FAKE_KEY, TOKEN, "http://127.0.0.1:9")
-        threading.Thread(target=relay.serve_forever, daemon=True).start()
-        self.addCleanup(relay.server_close)
-        self.addCleanup(relay.shutdown)
+    def raw(self, relay, data: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
+            conn.sendall(data)
+            return conn.recv(4096)
 
-        def raw(data: bytes) -> bytes:
-            """Everything the relay sends before it closes the connection."""
-            with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
-                conn.sendall(data)
-                received = b""
-                while chunk := conn.recv(4096):
-                    received += chunk
-                return received
+    def test_without_the_proxy_credential_nothing_is_relayed_and_other_hosts_are_tunnelled(self):
+        relay, certs = self.start()
+        self.assertTrue(self.raw(relay, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 407"))
+        self.assertTrue(self.raw(relay, b"GET http://example.com/ HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 405"))
+        # Another host: an opaque tunnel (here to a local echo server).
+        echo = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(echo.close)
 
-        def post(key, length, body=b""):
-            return (f"POST /v1/messages HTTP/1.1\r\nHost: x\r\nx-api-key: {key}\r\n"
-                    f"Content-Length: {length}\r\n\r\n").encode() + body
+        def answer():
+            conn, _ = echo.accept()
+            with conn:
+                conn.sendall(conn.recv(100).upper())
+        threading.Thread(target=answer, daemon=True).start()
+        auth = "Basic " + __import__("base64").b64encode(PROXY_AUTH.encode()).decode()
+        with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
+            conn.sendall(f"CONNECT 127.0.0.1:{echo.getsockname()[1]} HTTP/1.1\r\n"
+                         f"Proxy-Authorization: {auth}\r\n\r\n".encode())
+            self.assertTrue(conn.recv(4096).startswith(b"HTTP/1.1 200"))
+            conn.sendall(b"opaque")
+            self.assertEqual(conn.recv(100), b"OPAQUE")
+        # Inside the API session, a request without the fake token is refused and never forwarded.
+        with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
+            conn.sendall(f"CONNECT api.anthropic.com:443 HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n".encode())
+            self.assertTrue(conn.recv(4096).startswith(b"HTTP/1.1 200"))
+            context = ssl.create_default_context(cafile=certs / "ca.pem")
+            with context.wrap_socket(conn, server_hostname="api.anthropic.com") as tls:
+                tls.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n"
+                            b"Authorization: Bearer sk-ant-oat01-other\r\nContent-Length: 2\r\n\r\n{}")
+                self.assertTrue(tls.recv(4096).startswith(b"HTTP/1.1 401"))
+        self.assertEqual(Upstream.seen, [])
 
-        # A huge announced body that never comes: refused at once and the connection closed,
-        # without waiting for the body (recv returns only once the relay closes).
-        self.assertTrue(raw(post("wrong", 10**12)).startswith(b"HTTP/1.1 401 "))
-        self.assertTrue(raw(post(TOKEN, key_relay.MAX_BODY + 1)).startswith(b"HTTP/1.1 413 "))
-        # With the token, an unfinished body, or headers that never end, are cut at the deadline.
-        self.assertEqual(raw(post(TOKEN, 10, b"{}")), b"")
-        self.assertEqual(raw(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\n"), b"")
-
-    def test_connections_past_the_limit_are_closed_at_once(self):
-        self.addCleanup(setattr, key_relay, "MAX_CONNS", key_relay.MAX_CONNS)
-        key_relay.MAX_CONNS = 2
-        relay = key_relay.serve("127.0.0.1:0", FAKE_KEY, TOKEN, "http://127.0.0.1:9")
-        threading.Thread(target=relay.serve_forever, daemon=True).start()
-        self.addCleanup(relay.server_close)
-        self.addCleanup(relay.shutdown)
-        address = ("127.0.0.1", relay.server_port)
-
-        def get() -> bytes:
-            try:
-                with socket.create_connection(address, timeout=10) as conn:
-                    conn.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-                    return conn.recv(12)
-            except ConnectionResetError:
-                return b""
-
-        # Two silent connections hold both slots: the next is closed without an answer (the
-        # 10 s socket timeout would fail the test if it waited for the 60 s deadline instead).
-        idle = [socket.create_connection(address, timeout=10) for _ in range(2)]
-        self.assertEqual(get(), b"")
-        for conn in idle:
-            conn.close()
-        freed = False
-        for _ in range(100):
-            if freed := get() == b"HTTP/1.1 404":
-                break
-            time.sleep(0.05)
-        self.assertTrue(freed, "slots never released")
-
-    def test_the_relay_refuses_to_start_without_a_long_token(self):
-        env = {"PATH": os.environ["PATH"], "ANTHROPIC_API_KEY": FAKE_KEY, "LEANHARNESS_RELAY_TOKEN": "short"}
-        done = subprocess.run([sys.executable, "-I", str(HERE / "key_relay.py"), "127.0.0.1:0"],
-                              env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(done.returncode, 2)
-        self.assertNotIn(FAKE_KEY, done.stdout + done.stderr)
-
-
-class AncestorGuard(unittest.TestCase):
-    def test_a_wrapper_holding_the_key_stops_the_trial_before_leanharness(self):
+    def test_the_relay_refuses_to_start_without_its_secrets_and_never_prints_them(self):
+        env = {"PATH": os.environ["PATH"], "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
+               "LEANHARNESS_FAKE_TOKEN": "short", "LEANHARNESS_PROXY_AUTH": PROXY_AUTH}
         with tempfile.TemporaryDirectory() as tmp:
-            logs = Path(tmp) / "logs"
-            agent.LOGS = PurePosixPath(logs)
-            self.addCleanup(setattr, agent, "LOGS", PurePosixPath("/logs/agent"))
-            launch = agent.launch_command(model="m", max_tool_calls=1, cache=True, skills_dir=None, relay="h:1")
-            # A second command keeps the wrapping bash alive, holding the key, as `su` would.
-            wrapped = f'bash -c {shlex.quote(launch)}; echo "rc=$?"'
-            done = asyncio.run(LocalEnvironment(Path(tmp)).exec(wrapped, env={"ANTHROPIC_API_KEY": FAKE_KEY}))
-            self.assertEqual((done.stdout, done.stderr), ("rc=97\n", ""))
-            self.assertIn("holds the API key, refusing to start", (logs / "leanharness.txt").read_text())
-            # Without the wrapper, the guard lets the launch through (to the missing binary here).
-            done = asyncio.run(LocalEnvironment(Path(tmp)).exec(launch, env={"ANTHROPIC_API_KEY": FAKE_KEY}))
-            self.assertEqual(done.return_code, 127)
+            done = subprocess.run([sys.executable, "-I", str(HERE / "oauth_relay.py"), "127.0.0.1:0", tmp],
+                                  env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 2)
+        self.assertNotIn(REAL_TOKEN, done.stdout + done.stderr)
+
+
+def stub_bin(tmp: Path) -> Path:
+    """harbor, leanharness, termorcharness and claude stand-ins; harbor plays nothing and logs its
+    arguments and whether it got the real token, never a value."""
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir()
+    harbor = (f'#!/bin/sh\n[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && t=token || t=none\n'
+              f'[ -n "$LEANHARNESS_FAKE_TOKEN" ] && f=fake || f=none\necho "$t $f $*" >> {tmp}/calls\n')
+    scripts = {"harbor": harbor, "leanharness": "#!/bin/sh\nexit 0\n", "termorcharness": "#!/bin/sh\nexit 0\n",
+               "claude": '#!/bin/sh\necho "2.1.319 (Claude Code)"\n'}
+    for name, text in scripts.items():
+        (bin_dir / name).write_text(text)
+        (bin_dir / name).chmod(0o755)
+    return bin_dir
 
 
 class DryRun(unittest.TestCase):
     def test_dry_run_prints_both_commands_with_the_same_contract_and_starts_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = {"PATH": os.environ["PATH"], "HOME": tmp, "ANTHROPIC_API_KEY": FAKE_KEY,
-                   "ONLY": "cad-model formal-crypto", "WORK": tmp, "TBENCH": tmp}
+            bin_dir = stub_bin(Path(tmp))
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
+                   "LEANHARNESS_CLAUDE": str(bin_dir / "claude"),
+                   "ONLY": "cad-model formal-crypto", "WORK": f"{tmp}/work", "TBENCH": tmp}
             done = subprocess.run(["bash", str(HERE / "compare.sh"), "--dry-run", "essai"],
                                   env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertNotIn(FAKE_KEY, done.stdout + done.stderr)
-            self.assertEqual(os.listdir(tmp), [])
+            self.assertNotIn(REAL_TOKEN, done.stdout + done.stderr)
+            self.assertFalse(Path(f"{tmp}/work").exists())
         commands = [c for c in done.stdout.splitlines() if c.startswith("PYTHONPATH=")]
         self.assertEqual(len(commands), 2)
         shared = [c.split(" -a ")[0].split(" harbor run ", 1)[1] for c in commands]
@@ -673,40 +640,41 @@ class DryRun(unittest.TestCase):
         self.assertIn("--agent-timeout-multiplier 0.3125", shared[0])
         for command in commands:
             self.assertIn("--ak max_tool_calls=300", command)
-        self.assertIn("--ak relay=8787", commands[1])
-        self.assertIn("clé API   : définie", done.stdout)
-        self.assertIn("termorch  : bras bloqué ici", done.stdout)
+        self.assertIn("-a termorch_oauth_agent:TermorchOauthAgent", commands[0])
+        self.assertIn("--ak claude_auth=oauth --ak claude_version=2.1.319", commands[0])
+        self.assertIn("--ak relay=8788", commands[0])
+        self.assertIn("-a leanharness_agent:LeanharnessAgent", commands[1])
+        self.assertIn("auth      : oauth pour les deux bras, Claude Code 2.1.319 (hôte : 2.1.319) ; jeton défini",
+                      done.stdout)
         self.assertIn("tâche cad-model absente", done.stdout)
+        self.assertIn("TERMORCH_TBENCH", done.stdout)
 
 
 class JobContract(unittest.TestCase):
-    def test_a_resumed_job_with_another_contract_or_none_is_refused(self):
+    def test_both_arms_run_on_oauth_and_a_changed_contract_is_refused(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        bin_dir = tmp / "bin"
-        bin_dir.mkdir()
-        # Harbor that plays nothing: the collect then finds no trial and the script stops there.
-        for name in ("harbor", "leanharness", "termorcharness"):
-            (bin_dir / name).write_text(f'#!/bin/sh\necho "$*" >> {tmp}/calls\nexit 0\n')
-            (bin_dir / name).chmod(0o755)
+        bin_dir = stub_bin(tmp)
+        (tmp / "tbench").mkdir()
+        (tmp / "tbench" / "termorcharness_agent.py").write_text("")
         for task in ("cad-model", "formal-crypto"):
             (tmp / "tbench/tasks/terminal-bench" / task).mkdir(parents=True)
             (tmp / "tbench/tasks/terminal-bench" / task / "task.toml").write_text("")
 
         def compare(job, only):
-            env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp), "ANTHROPIC_API_KEY": FAKE_KEY,
-                   "CLAUDE_VERSION": "1.0.0", "LEAN_BIN": str(bin_dir), "TERMORCH_BIN": str(bin_dir),
-                   "TBENCH": str(tmp / "tbench"), "WORK": str(tmp / "work"),
-                   "ONLY": only}
+            env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp), "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
+                   "LEAN_BIN": str(bin_dir), "TERMORCH_BIN": str(bin_dir), "TERMORCH_TBENCH": str(tmp / "tbench"),
+                   "LEANHARNESS_CLAUDE": str(bin_dir / "claude"), "RELAY_PORT": "0",
+                   "TBENCH": str(tmp / "tbench"), "WORK": str(tmp / "work"), "ONLY": only}
             done = subprocess.run(["bash", str(HERE / "compare.sh"), job], env=env,
                                   capture_output=True, text=True, timeout=120)
-            self.assertNotIn(FAKE_KEY, done.stdout + done.stderr)
+            self.assertNotIn(REAL_TOKEN, done.stdout + done.stderr)
             return done
 
         first = compare("essai", "cad-model formal-crypto")
-        self.assertIn("tâche(s) sans essai", first.stderr)
+        self.assertIn("leanharness : 2 tâche(s) sans essai", first.stderr)
         contract = (tmp / "work/essai/contract.txt").read_text()
         self.assertIn("TASKS=cad-model formal-crypto\n", contract)
-        self.assertIn("MAX_TOOL_CALLS=300\n", contract)
+        self.assertIn("AUTH=oauth\nLEAN_BACKEND=claude\nCLAUDE_VERSION=2.1.319\n", contract)
         narrower = compare("essai", "cad-model")
         self.assertNotEqual(narrower.returncode, 0)
         self.assertIn("le contrat du job essai a changé", narrower.stderr)
@@ -714,29 +682,38 @@ class JobContract(unittest.TestCase):
         (tmp / "work/jobs/orphelin-leanharness").mkdir(parents=True)
         orphan = compare("orphelin", "cad-model")
         self.assertIn("essais sans contrat enregistré", orphan.stderr)
-        # The termorcharness arm is never launched (its adapter would put the key in the container):
-        # with every leanharness trial in place, the script stops on that arm.
+        # With every leanharness trial in place, the termorcharness arm is launched through the relay.
         for task in ("cad-model", "formal-crypto"):
             trial = tmp / "work/jobs/essai-leanharness" / f"{task}__abc1234"
             (trial / "agent").mkdir(parents=True)
             (trial / "agent" / "leanharness.jsonl").write_text('{"role": "summary", "stop": "end_turn"}\n')
             write_result(trial, task, "leanharness_agent:LeanharnessAgent", 1.0)
-        blocked = compare("essai", "cad-model formal-crypto")
-        self.assertNotEqual(blocked.returncode, 0)
-        self.assertIn("termorcharness : bras bloqué", blocked.stderr)
-        self.assertNotIn("termorcharness_agent", (tmp / "calls").read_text())
-        # A termorcharness job played elsewhere is checked against the contract, then collected.
+        launched = compare("essai", "cad-model formal-crypto")
+        self.assertIn("termorcharness : 2 tâche(s) sans essai", launched.stderr)
+        calls = (tmp / "calls").read_text().splitlines()
+        lean_call = next(c for c in calls if "leanharness_agent" in c)
+        term_call = next(c for c in calls if "termorch_oauth_agent" in c)
+        # leanharness's Harbor has the token (leanharness runs on the host); termorcharness's has the fake only.
+        self.assertTrue(lean_call.startswith("token none "), lean_call)
+        self.assertTrue(term_call.startswith("none fake "), term_call)
+        self.assertRegex(term_call, r"--ak relay=[1-9][0-9]* ")
+        relay = tmp / "work/essai/relay"
+        self.assertEqual(os.listdir(relay), ["ca.pem"])
+        self.assertTrue((relay / "ca.pem").read_text().startswith("-----BEGIN CERTIFICATE-----"))
+        self.assertNotIn(REAL_TOKEN, (tmp / "work/essai/relay.log").read_text())
+        # The termorcharness job is checked against the contract, then collected.
         termorch_job = tmp / "work/jobs/essai-termorcharness"
+        shutil.rmtree(termorch_job, ignore_errors=True)
         fake_termorch_trial(termorch_job, "cad-model", reward=1.0)
         fake_termorch_trial(termorch_job, "formal-crypto", reward=0.0)
         played = termorch_job / "formal-crypto__abc1234/result.json"
         result = json.loads(played.read_text())
-        result["config"]["agent"]["kwargs"]["max_tool_calls"] = 2000
+        result["config"]["agent"]["kwargs"]["claude_auth"] = "api-key"
         played.write_text(json.dumps(result))
         other = compare("essai", "cad-model formal-crypto")
         self.assertIn("ne suit pas le contrat", other.stderr)
-        self.assertIn("agent.kwargs.max_tool_calls = 2000, contrat '300'", other.stderr)
-        result["config"]["agent"]["kwargs"]["max_tool_calls"] = 300
+        self.assertIn("agent.kwargs.claude_auth = 'api-key', contrat 'oauth'", other.stderr)
+        result["config"]["agent"]["kwargs"]["claude_auth"] = "oauth"
         played.write_text(json.dumps(result))
         done = compare("essai", "cad-model formal-crypto")
         self.assertEqual(done.returncode, 0, done.stderr)

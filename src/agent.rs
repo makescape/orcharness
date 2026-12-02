@@ -1,8 +1,9 @@
-//! The agent loop: call the model, run bash tool calls, send results back,
-//! until the model stops calling tools or a turn or tool-call limit is reached.
+//! What every backend shares: the sandboxed `bash` tool with its limits, the
+//! context, the redacted JSONL journal and the run's totals. A backend talks
+//! to the model and calls `Harness::bash` for each tool call.
 
-use crate::sandbox::{Backend, Sandbox};
-use crate::{api::Client, bash, context, proxy};
+use crate::sandbox::{self, Sandbox};
+use crate::{bash, context, proxy};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -11,45 +12,63 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackendKind {
+    /// `claude -p` driven over stream-json: the host's Claude login (PRD 05).
+    Claude,
+    /// Direct Messages API calls with `x-api-key` (feature `api`).
+    Api,
+}
+
 pub struct Config {
     pub task: String,
     pub workdir: PathBuf,
     pub skills_dir: PathBuf,
     pub journal: PathBuf,
+    pub backend: BackendKind,
     pub model: String,
     pub max_turns: u32,
     /// Bash calls run at most; the call past it is not run and the run stops.
     pub max_tool_calls: Option<u32>,
-    pub max_tokens: u32,
+    /// Max output tokens per request; `None`: the backend's default.
+    pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
     pub cache: bool,
     pub max_output_bytes: usize,
     pub default_timeout: u64,
     pub max_timeout: u64,
-    pub sandbox: Backend,
+    pub sandbox: sandbox::Backend,
     pub policy: Arc<proxy::Policy>,
 }
 
+/// A model provider. It gets the task (`h.cfg.task`) and the system prompt,
+/// runs `h.bash` for each tool call, journals each request with
+/// `h.request`, and returns the stop reason (`end_turn`, `max_turns`,
+/// `max_tool_calls`, or an error reason).
+pub trait Backend {
+    fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String>;
+}
+
 #[derive(Default)]
-struct Totals {
-    turns: u32,
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read_tokens: u64,
-    cache_write_tokens: u64,
-    tool_calls: u32,
-    tool_errors: u32,
+pub struct Totals {
+    pub turns: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub tool_calls: u32,
+    pub tool_errors: u32,
     proxy_denied: u32,
 }
 
 /// Replaces every known secret value with a marker before text reaches the
 /// model or the journal.
-struct Redactor(Vec<String>);
+pub struct Redactor(Vec<String>);
 
 impl Redactor {
     /// Mask each raw secret and its JSON-escaped form, which an API error
     /// body echoing the key would contain.
-    fn new(secrets: &[&str]) -> Self {
+    pub fn new(secrets: &[&str]) -> Self {
         let mut out = Vec::new();
         for secret in secrets.iter().filter(|s| !s.is_empty()) {
             let escaped = serde_json::to_string(secret).unwrap_or_default();
@@ -62,7 +81,7 @@ impl Redactor {
         Redactor(out)
     }
 
-    fn apply(&self, text: &str) -> String {
+    pub fn apply(&self, text: &str) -> String {
         self.0
             .iter()
             .fold(text.to_string(), |acc, s| acc.replace(s, "[REDACTED]"))
@@ -80,7 +99,7 @@ impl Redactor {
     }
 }
 
-struct RunDir(PathBuf);
+pub struct RunDir(pub PathBuf);
 
 impl Drop for RunDir {
     fn drop(&mut self) {
@@ -106,59 +125,104 @@ impl Journal {
     }
 }
 
-fn tool_definition(cfg: &Config) -> Value {
+pub fn tool_description(cfg: &Config) -> String {
+    format!(
+        "Run a bash command in the working directory and return its output \
+         (stdout and stderr merged) and exit code. Each call starts a fresh shell: \
+         chain steps with && in one command. Background processes keep running \
+         after the call until the task ends: redirect their output to a file. Output longer than {} bytes is cut \
+         in the middle (head and tail kept).",
+        cfg.max_output_bytes
+    )
+}
+
+pub fn input_schema(cfg: &Config) -> Value {
     json!({
-        "name": "bash",
-        "description": format!(
-            "Run a bash command in the working directory and return its output \
-             (stdout and stderr merged) and exit code. Each call starts a fresh shell: \
-             chain steps with && in one command. Background processes keep running \
-             after the call until the task ends: redirect their output to a file. Output longer than {} bytes is cut \
-             in the middle (head and tail kept).",
-            cfg.max_output_bytes
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "Bash command to run."},
-                "timeout": {
-                    "type": "integer",
-                    "description": format!(
-                        "Timeout in seconds (default {}, max {}).",
-                        cfg.default_timeout, cfg.max_timeout
-                    )
-                }
-            },
-            "required": ["command"]
-        }
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "Bash command to run."},
+            "timeout": {
+                "type": "integer",
+                "description": format!(
+                    "Timeout in seconds (default {}, max {}).",
+                    cfg.default_timeout, cfg.max_timeout
+                )
+            }
+        },
+        "required": ["command"]
     })
 }
 
-/// Build one request. The prefix (tools, system) is byte-identical on every
-/// turn; cache breakpoints sit on the system block and the newest message.
-fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Value {
-    let mut system = json!([{"type": "text", "text": system}]);
-    let mut messages = messages.to_vec();
-    if cfg.cache {
-        let ephemeral = json!({"type": "ephemeral"});
-        system[0]["cache_control"] = ephemeral.clone();
-        if let Some(Value::Array(blocks)) = messages.last_mut().map(|m| &mut m["content"])
-            && let Some(block) = blocks.last_mut()
-        {
-            block["cache_control"] = ephemeral;
+pub struct Harness<'a> {
+    pub cfg: &'a Config,
+    pub redactor: Redactor,
+    pub totals: Totals,
+    /// Private directory of the run (proxy socket, backend files).
+    pub run_dir: PathBuf,
+    sandbox: Sandbox,
+    journal: Arc<Mutex<Journal>>,
+}
+
+impl Harness<'_> {
+    pub fn write(&self, record: Value) -> Result<(), String> {
+        let written = self.journal.lock().unwrap().write(record);
+        written.map_err(|e| format!("journal write failed: {e}"))
+    }
+
+    /// Journal one request to the model and add its tokens to the totals.
+    /// `usage` holds the Messages API fields; `extra` is merged in the line.
+    pub fn request(&mut self, usage: &Value, extra: Value) -> Result<(), String> {
+        self.totals.turns += 1;
+        let turn = self.totals.turns;
+        self.journal.lock().unwrap().turn = turn;
+        let tokens = |k: &str| usage[k].as_u64().unwrap_or(0);
+        let t = &mut self.totals;
+        t.input_tokens += tokens("input_tokens");
+        t.output_tokens += tokens("output_tokens");
+        t.cache_read_tokens += tokens("cache_read_input_tokens");
+        t.cache_write_tokens += tokens("cache_creation_input_tokens");
+        let mut record = json!({
+            "turn": turn,
+            "role": "assistant",
+            "input_tokens": tokens("input_tokens"),
+            "output_tokens": tokens("output_tokens"),
+            "cache_read_tokens": tokens("cache_read_input_tokens"),
+            "cache_write_tokens": tokens("cache_creation_input_tokens"),
+        });
+        if let Value::Object(map) = extra {
+            record.as_object_mut().unwrap().extend(map);
         }
+        self.write(record)
     }
-    let mut body = json!({
-        "model": cfg.model,
-        "max_tokens": cfg.max_tokens,
-        "system": system,
-        "tools": [tool],
-        "messages": messages,
-    });
-    if let Some(t) = cfg.temperature {
-        body["temperature"] = json!(t);
+
+    /// One tool call. `None`: past `--max-tool-calls`, not run nor counted,
+    /// the backend stops the run. `refuse`: counted and journaled as an error
+    /// without running (unknown tool, call cut by the output limit).
+    /// Otherwise the text for the model and whether it is an error.
+    pub fn bash(
+        &mut self,
+        input: &Value,
+        refuse: Option<&str>,
+    ) -> Result<Option<(String, bool)>, String> {
+        let cfg = self.cfg;
+        if cfg
+            .max_tool_calls
+            .is_some_and(|max| self.totals.tool_calls >= max)
+        {
+            return Ok(None);
+        }
+        self.totals.tool_calls += 1;
+        let (output, is_error, mut record) = match refuse {
+            Some(msg) => (format!("error: {msg}"), true, json!({"error": msg})),
+            None => run_tool(cfg, &mut self.sandbox, input, &self.redactor),
+        };
+        self.totals.tool_errors += is_error as u32;
+        record["turn"] = json!(self.totals.turns);
+        record["role"] = json!("tool");
+        record["is_error"] = json!(is_error);
+        self.write(record)?;
+        Ok(Some((output, is_error)))
     }
-    body
 }
 
 fn run_tool(
@@ -204,9 +268,14 @@ fn run_tool(
     }
 }
 
-/// Run the task. Returns the stop reason ("end_turn", "max_turns", ...) and
-/// the totals; the summary is also the last journal line.
-pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Value), String> {
+/// Run the task with `backend`. `secrets` (API key, OAuth token) are masked
+/// everywhere. Returns the stop reason and the summary, also the last
+/// journal line.
+pub fn run(
+    cfg: &Config,
+    backend: &mut dyn Backend,
+    credential: &str,
+) -> Result<(String, Value), String> {
     let started = Instant::now();
     let mut secrets: Vec<&str> = cfg
         .policy
@@ -214,8 +283,7 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         .iter()
         .map(|s| s.value.as_str())
         .collect();
-    secrets.push(api_key);
-    let redactor = Redactor::new(&secrets);
+    secrets.push(credential);
 
     // Private directory for the proxy socket, removed on every exit path.
     let run_dir = RunDir(std::env::temp_dir().join(format!(
@@ -236,9 +304,9 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         .map_err(|e| format!("proxy: {e}"))?;
     let names = cfg.policy.secrets.iter().map(|s| s.name.clone()).collect();
     let (w, s) = (&cfg.workdir, &cfg.skills_dir);
-    let mut sandbox = Sandbox::new(cfg.sandbox, w, s, &socket, &credential, names)
+    let mut sandbox = Sandbox::new(cfg.sandbox.clone(), w, s, &socket, &credential, names)
         .map_err(|e| format!("sandbox: {e}"))?;
-    // Fail before the first API call rather than burn every turn on errors.
+    // Fail before the first model call rather than burn every turn on errors.
     match sandbox.exec("true", Duration::from_secs(30)) {
         Ok(out) if out.exit_code == Some(0) => {}
         Ok(out) => return Err(format!("sandbox check failed: {}", out.text)),
@@ -270,106 +338,29 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         ev["turn"] = json!(journal.turn);
         journal.write(ev)
     }));
-    let write = |record: Value| {
-        let written = journal.lock().unwrap().write(record);
-        written.map_err(|e| format!("journal write failed: {e}"))
-    };
 
     let mut note = cfg.policy.prompt_note();
-    if note.is_empty() && cfg.sandbox == Backend::Bwrap {
+    if note.is_empty() && cfg.sandbox == sandbox::Backend::Bwrap {
         note = "The sandbox has no network access.\n".into();
     }
-    let system = context::system_prompt(&cfg.workdir, &cfg.skills_dir, &note);
-    let tool = tool_definition(cfg);
-    let mut messages =
-        vec![json!({"role": "user", "content": [{"type": "text", "text": cfg.task}]})];
-    let mut totals = Totals::default();
-    let mut stop = "max_turns".to_string();
-
-    'turns: while totals.turns < cfg.max_turns {
-        totals.turns += 1;
-        let turn = totals.turns;
-        journal.lock().unwrap().turn = turn;
-        let t0 = Instant::now();
-        let resp = match client.messages(&request(cfg, &tool, &system, &messages)) {
-            Ok(resp) => resp,
-            Err(e) => {
-                write(json!({"turn": turn, "role": "error", "error": e}))?;
-                stop = "api_error".into();
-                break;
-            }
-        };
-        let usage = &resp["usage"];
-        let tokens = |k: &str| usage[k].as_u64().unwrap_or(0);
-        totals.input_tokens += tokens("input_tokens");
-        totals.output_tokens += tokens("output_tokens");
-        totals.cache_read_tokens += tokens("cache_read_input_tokens");
-        totals.cache_write_tokens += tokens("cache_creation_input_tokens");
-        let stop_reason = resp["stop_reason"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string();
-        let content = resp["content"].clone();
-        let blocks = content.as_array().cloned().unwrap_or_default();
-        let text: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
-        write(json!({
-            "turn": turn,
-            "role": "assistant",
-            "stop_reason": stop_reason,
-            "input_tokens": tokens("input_tokens"),
-            "output_tokens": tokens("output_tokens"),
-            "cache_read_tokens": tokens("cache_read_input_tokens"),
-            "cache_write_tokens": tokens("cache_creation_input_tokens"),
-            "duration_ms": t0.elapsed().as_millis() as u64,
-            "text": text.join("\n"),
-        }))?;
-        messages.push(json!({"role": "assistant", "content": content}));
-
-        let mut results = Vec::new();
-        for (i, block) in blocks.iter().enumerate() {
-            if block["type"] != "tool_use" {
-                continue;
-            }
-            // Same event and rule as termorcharness's --max-tool-calls: the call past the
-            // limit is not run and the run ends.
-            if cfg
-                .max_tool_calls
-                .is_some_and(|max| totals.tool_calls >= max)
-            {
-                stop = "max_tool_calls".into();
-                break 'turns;
-            }
-            totals.tool_calls += 1;
-            // The last block of a reply cut by max_tokens may be a partial command.
-            let cut = stop_reason == "max_tokens" && i + 1 == blocks.len();
-            let (output, is_error, mut record) = if cut {
-                let msg = "error: not run, the reply was cut by max_tokens; send a shorter command";
-                (msg.to_string(), true, json!({"error": "cut by max_tokens"}))
-            } else if block["name"] == "bash" {
-                run_tool(cfg, &mut sandbox, &block["input"], &redactor)
-            } else {
-                let msg = format!("error: unknown tool {}; only `bash` exists", block["name"]);
-                (msg, true, json!({"error": "unknown tool"}))
-            };
-            totals.tool_errors += is_error as u32;
-            record["turn"] = json!(turn);
-            record["role"] = json!("tool");
-            record["is_error"] = json!(is_error);
-            write(record)?;
-            results.push(json!({
-                "type": "tool_result",
-                "tool_use_id": block["id"],
-                "content": output,
-                "is_error": is_error,
-            }));
-        }
-        if results.is_empty() {
-            stop = stop_reason;
-            break;
-        }
-        messages.push(json!({"role": "user", "content": results}));
-    }
-
+    // AGENTS.md and the skills index are read where bash runs.
+    let system = context::system_prompt(&mut sandbox, &cfg.workdir, &cfg.skills_dir, &note);
+    let mut h = Harness {
+        cfg,
+        redactor: Redactor::new(&secrets),
+        totals: Totals::default(),
+        run_dir: run_dir.0.clone(),
+        sandbox,
+        journal,
+    };
+    let stop = backend.run(&mut h, &system);
+    let Harness {
+        sandbox,
+        journal,
+        mut totals,
+        ..
+    } = h;
+    let stop = stop?;
     // Background processes of the task die with the sandbox, on every exit path.
     drop(sandbox);
     // From here the proxy forwards nothing; every request it let out is already journaled.
@@ -388,30 +379,32 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
             "proxy_denied": totals.proxy_denied,
             "duration_s": started.elapsed().as_secs_f64(),
     });
-    write(summary.clone())?;
+    let written = journal.lock().unwrap().write(summary.clone());
+    written.map_err(|e| format!("journal write failed: {e}"))?;
     Ok((stop, summary))
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn cfg(cache: bool) -> Config {
+    pub fn cfg(cache: bool) -> Config {
         Config {
             task: "t".into(),
             workdir: std::env::temp_dir(),
             skills_dir: std::env::temp_dir(),
             journal: std::env::temp_dir().join("unused.jsonl"),
+            backend: BackendKind::Api,
             model: "m".into(),
             max_turns: 1,
             max_tool_calls: None,
-            max_tokens: 10,
+            max_tokens: Some(10),
             temperature: None,
             cache,
             max_output_bytes: 100,
             default_timeout: 5,
             max_timeout: 10,
-            sandbox: Backend::None,
+            sandbox: sandbox::Backend::None,
             policy: Arc::default(),
         }
     }
@@ -419,7 +412,7 @@ mod tests {
     fn none_sandbox() -> Sandbox {
         let tmp = std::env::temp_dir();
         Sandbox::new(
-            Backend::None,
+            sandbox::Backend::None,
             &tmp,
             &tmp,
             &tmp.join("none.sock"),
@@ -427,31 +420,6 @@ mod tests {
             vec![],
         )
         .unwrap()
-    }
-
-    #[test]
-    fn cache_breakpoints_on_system_and_last_message_only() {
-        let c = cfg(true);
-        let msgs = vec![
-            json!({"role": "user", "content": [{"type": "text", "text": "a"}]}),
-            json!({"role": "assistant", "content": [{"type": "text", "text": "b"}]}),
-            json!({"role": "user", "content": [{"type": "text", "text": "c"}]}),
-        ];
-        let body = request(&c, &tool_definition(&c), "sys", &msgs);
-        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
-        assert!(
-            body["messages"][0]["content"][0]
-                .get("cache_control")
-                .is_none()
-        );
-        assert_eq!(
-            body["messages"][2]["content"][0]["cache_control"]["type"],
-            "ephemeral"
-        );
-        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
-
-        let body = request(&cfg(false), &tool_definition(&c), "sys", &msgs);
-        assert!(!body.to_string().contains("cache_control"));
     }
 
     #[test]

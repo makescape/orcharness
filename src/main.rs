@@ -1,6 +1,8 @@
 mod agent;
+#[cfg(feature = "api")]
 mod api;
 mod bash;
+mod claude;
 mod context;
 mod proxy;
 mod sandbox;
@@ -15,12 +17,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const USAGE: &str = "usage: leanharness run (--task <text> | --task-file <file>) --workdir <dir> [options]
 
 options:
+  --backend <claude|api>  claude (default): the `claude -p` CLI ($LEANHARNESS_CLAUDE, else `claude` in
+                          the PATH) on the host's Claude login, or the token in CLAUDE_CODE_OAUTH_TOKEN;
+                          api: direct Messages API calls with ANTHROPIC_API_KEY (feature `api`)
   --max-turns <n>         turn limit: requests to the model (default 50)
   --max-tool-calls <n>    bash calls run at most; the next one is not run and the run stops
                           (default: no limit)
   --model <id>            Claude model (default claude-opus-5-5)
-  --max-tokens <n>        max output tokens per turn (default 8192)
-  --temperature <f>       sampling temperature (default: API default)
+  --max-tokens <n>        max output tokens per request (api default 8192, claude: Claude Code's)
+  --temperature <f>       sampling temperature (api only; default: API default)
   --no-cache              disable prompt caching
   --max-output-bytes <n>  bash output kept per call, head + tail (default 16000, max 2097152)
   --timeout <s>           default bash timeout in seconds (default 120)
@@ -28,31 +33,37 @@ options:
   --skills-dir <dir>      skills directory (default <workdir>/skills)
   --journal <file>        new JSONL journal, outside the workdir (default ./leanharness-<unix time>-<pid>.jsonl,
                           or in the temp dir when . is inside the workdir)
-  --base-url <url>        API base URL (default $ANTHROPIC_BASE_URL, else https://api.anthropic.com)
-  --allow-plain-http      accept an http:// base URL outside the loopback: the key travels in clear,
-                          so only for a relay token (bench/key_relay.py holds the real key)
-  --sandbox <bwrap|none>  where bash runs (default bwrap: namespaces, read-only system dirs, workdir
-                          the only writable host path, network only through the egress proxy;
-                          none: on the host, same proxy, no isolation)
+  --base-url <url>        api only: base URL (default $ANTHROPIC_BASE_URL, else https://api.anthropic.com)
+  --sandbox <kind>        where bash runs: bwrap (default: namespaces, read-only system dirs, workdir
+                          the only writable host path, network only through the egress proxy);
+                          none (api only: on the host, same proxy, no isolation); docker:<container>
+                          (each command through `docker exec` in that running container, --workdir
+                          being a path in the container; no proxy, no secret)
   --secret <NAME=h1,h2>   the value is read from $NAME; bash only sees NAME=LEAN_SECRET_NAME and the
                           proxy swaps it for the value in credential headers of http:// requests to
                           h1, h2 (sent over HTTPS)
   --allow-host <h1,h2>    hosts reachable through the proxy without secrets (HTTPS tunnels allowed)
 
-The API key is read from ANTHROPIC_API_KEY only, secrets from their variables.
-The harness then re-executes itself without them in its environment (values go
-through a pipe). The model loop calls the API from the host; the bwrap sandbox
-never gets the key nor a secret value. With --sandbox none, bash runs as the
+The credential (ANTHROPIC_API_KEY for api, the optional CLAUDE_CODE_OAUTH_TOKEN
+for claude) and the secrets are read from their variables; the harness then
+re-executes itself without them, nor the other credential variable, in its
+environment (values go through a pipe). The model is called from the host
+(claude gets the token in its environment only); the bwrap sandbox and the
+docker container never get a credential nor a secret value, and bash never
+reads ~/.claude (empty $HOME in bwrap). With --sandbox none, bash runs as the
 same user and can read the environment of the process that launched the
 harness: do not export secrets there in that mode.";
 
 const KEY_VAR: &str = "ANTHROPIC_API_KEY";
+/// Credential variables, both removed from the re-executed harness.
+const CREDENTIALS: [&str; 2] = [KEY_VAR, claude::TOKEN_VAR];
 const KEY_ON_STDIN: &str = "LEANHARNESS_KEY_ON_STDIN";
 
-/// Take the API key and the secret values out of this process's environment:
-/// the first call re-executes the binary with them on a stdin pipe (a JSON
-/// array: key first, then one value per name); the second reads them.
-fn read_secrets(names: &[String]) -> Result<Vec<String>, String> {
+/// Take the credential (`cred`, empty when absent and not `required`) and the
+/// secret values out of this process's environment: the first call
+/// re-executes the binary with them on a stdin pipe (a JSON array:
+/// credential first, then one value per name); the second reads them.
+fn read_secrets(cred: &str, required: bool, names: &[String]) -> Result<Vec<String>, String> {
     if std::env::var_os(KEY_ON_STDIN).is_some() {
         let mut text = String::new();
         std::io::stdin()
@@ -60,15 +71,19 @@ fn read_secrets(names: &[String]) -> Result<Vec<String>, String> {
             .map_err(|e| format!("reading the secrets pipe: {e}"))?;
         return serde_json::from_str(&text).map_err(|e| format!("secrets pipe: {e}"));
     }
-    let all: Vec<&str> = std::iter::once(KEY_VAR)
+    let all: Vec<&str> = std::iter::once(cred)
         .chain(names.iter().map(String::as_str))
         .collect();
     let mut values = Vec::new();
     for name in &all {
         let value = std::env::var(name).ok().filter(|v| !v.is_empty());
-        let value = value.ok_or(format!("{name} is not set"))?;
+        let value = match value {
+            Some(v) => v,
+            None if *name == cred && !required => String::new(),
+            None => return Err(format!("{name} is not set")),
+        };
         // The proxy cannot tell a shorter value echoed back from ordinary text.
-        if *name != KEY_VAR && value.len() < proxy::MIN_SECRET_LEN {
+        if *name != cred && value.len() < proxy::MIN_SECRET_LEN {
             let min = proxy::MIN_SECRET_LEN;
             return Err(format!("{name} is shorter than {min} bytes"));
         }
@@ -95,7 +110,7 @@ fn read_secrets(names: &[String]) -> Result<Vec<String>, String> {
     let mut args = std::env::args_os();
     let mut cmd = Command::new("/proc/self/exe");
     cmd.arg0(args.next().unwrap_or_default()).args(args);
-    for name in all {
+    for name in all.into_iter().chain(CREDENTIALS) {
         cmd.env_remove(name);
     }
     let err = cmd.env(KEY_ON_STDIN, "1").stdin(reader).exec();
@@ -109,7 +124,7 @@ fn parse_secret(spec: &str) -> Result<(String, Vec<String>), String> {
         .ok_or("--secret: expected NAME=host[,host]")?;
     let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let reserved = name == KEY_VAR
+    let reserved = CREDENTIALS.contains(&name)
         || bash::ENV_ALLOWLIST.contains(&name)
         || name.to_ascii_lowercase().ends_with("_proxy");
     if !valid || reserved {
@@ -132,8 +147,8 @@ fn hosts_list(list: &str, flag: &str) -> Result<Vec<String>, String> {
     Ok(hosts)
 }
 
-/// Config, base URL, `--allow-plain-http`, secret specs.
-type Parsed = (agent::Config, String, bool, Vec<(String, Vec<String>)>);
+/// Config, base URL (api backend), secret specs.
+type Parsed = (agent::Config, String, Vec<(String, Vec<String>)>);
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
     if args.first().map(String::as_str) != Some("run") {
@@ -144,10 +159,11 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         workdir: PathBuf::new(),
         skills_dir: PathBuf::new(),
         journal: PathBuf::new(),
+        backend: agent::BackendKind::Claude,
         model: "claude-opus-5-5".into(),
         max_turns: 50,
         max_tool_calls: None,
-        max_tokens: 8192,
+        max_tokens: None,
         temperature: None,
         cache: true,
         max_output_bytes: 16_000,
@@ -157,18 +173,13 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         policy: Arc::default(),
     };
     let (mut secrets, mut allow_hosts) = (Vec::new(), Vec::new());
-    let mut base_url = std::env::var("ANTHROPIC_BASE_URL").ok();
-    let mut plain_http = false;
+    let mut base_url = None;
     let mut skills_dir = None;
     let mut journal = None;
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
         if flag == "--no-cache" {
             cfg.cache = false;
-            continue;
-        }
-        if flag == "--allow-plain-http" {
-            plain_http = true;
             continue;
         }
         let value = it.next().ok_or(format!("missing value for {flag}"))?;
@@ -195,7 +206,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--max-turns" => cfg.max_turns = num(value)? as u32,
             "--max-tool-calls" => cfg.max_tool_calls = Some(num(value)? as u32),
             "--model" => cfg.model = value.clone(),
-            "--max-tokens" => cfg.max_tokens = num(value)? as u32,
+            "--max-tokens" => cfg.max_tokens = Some(num(value)? as u32),
+            "--backend" => {
+                cfg.backend = match value.as_str() {
+                    "claude" => agent::BackendKind::Claude,
+                    "api" if cfg!(feature = "api") => agent::BackendKind::Api,
+                    "api" => return Err("--backend api: built without the `api` feature".into()),
+                    _ => return Err("--backend: expected claude or api".into()),
+                }
+            }
             "--temperature" => {
                 cfg.temperature = Some(value.parse().map_err(|_| "--temperature: not a number")?)
             }
@@ -209,7 +228,16 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 cfg.sandbox = match value.as_str() {
                     "bwrap" => sandbox::Backend::Bwrap,
                     "none" => sandbox::Backend::None,
-                    _ => return Err("--sandbox: expected bwrap or none".into()),
+                    v => match v.strip_prefix("docker:") {
+                        Some(c) if !c.is_empty() && !c.starts_with('-') => {
+                            sandbox::Backend::Docker(c.into())
+                        }
+                        _ => {
+                            return Err(
+                                "--sandbox: expected bwrap, none or docker:<container>".into()
+                            );
+                        }
+                    },
                 }
             }
             "--secret" => {
@@ -239,10 +267,37 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             bash::MAX_OUTPUT_BYTES
         ));
     }
-    cfg.workdir = cfg
-        .workdir
-        .canonicalize()
-        .map_err(|e| format!("--workdir {}: {e}", cfg.workdir.display()))?;
+    let docker = matches!(cfg.sandbox, sandbox::Backend::Docker(_));
+    if cfg.backend == agent::BackendKind::Claude {
+        // bash on the host would read ~/.claude, where Claude Code keeps the login.
+        if cfg.sandbox == sandbox::Backend::None {
+            return Err(
+                "--sandbox none is refused with --backend claude: bash could read \
+                        ~/.claude; use bwrap or docker:<container>"
+                    .into(),
+            );
+        }
+        if cfg.temperature.is_some() || base_url.is_some() {
+            return Err("--temperature and --base-url need --backend api".into());
+        }
+    }
+    if docker && (!secrets.is_empty() || !allow_hosts.is_empty()) {
+        return Err(
+            "--secret and --allow-host do not apply to docker: the container \
+                    has its own network"
+                .into(),
+        );
+    }
+    // A container path: never resolved on the host.
+    cfg.workdir = if docker {
+        Some(cfg.workdir.clone())
+            .filter(|w| w.is_absolute())
+            .ok_or("--workdir: an absolute path in the container")?
+    } else {
+        cfg.workdir
+            .canonicalize()
+            .map_err(|e| format!("--workdir {}: {e}", cfg.workdir.display()))?
+    };
     // Absolute: the index shows these paths to the model, whose bash runs in the workdir.
     cfg.skills_dir = match skills_dir {
         Some(dir) => std::path::absolute(&dir).map_err(|e| format!("--skills-dir: {e}"))?,
@@ -278,7 +333,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let journal_dir = journal_dir
         .canonicalize()
         .map_err(|e| format!("--journal {}: {e}", cfg.journal.display()))?;
-    if journal_dir.starts_with(&cfg.workdir) {
+    if !docker && journal_dir.starts_with(&cfg.workdir) {
         return Err(format!(
             "--journal must be outside --workdir (the model could read or delete it): {} is inside; \
              pass --journal <file> outside the workdir",
@@ -297,8 +352,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         secrets: Vec::new(),
         allow_hosts,
     });
-    let base_url = base_url.unwrap_or_else(|| "https://api.anthropic.com".into());
-    Ok((cfg, base_url, plain_http, secrets))
+    let base_url = base_url
+        .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
+        .unwrap_or_else(|| "https://api.anthropic.com".into());
+    Ok((cfg, base_url, secrets))
 }
 
 fn main() -> ExitCode {
@@ -323,7 +380,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    let (mut cfg, base_url, plain_http, specs) = match parse(&args) {
+    let (mut cfg, base_url, specs) = match parse(&args) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("error: {e}\n\n{USAGE}");
@@ -331,14 +388,16 @@ fn main() -> ExitCode {
         }
     };
     let names: Vec<String> = specs.iter().map(|(n, _)| n.clone()).collect();
-    let mut values = match read_secrets(&names) {
+    let api = cfg.backend == agent::BackendKind::Api;
+    let cred = if api { KEY_VAR } else { claude::TOKEN_VAR };
+    let mut values = match read_secrets(cred, api, &names) {
         Ok(values) => values.into_iter(),
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(2);
         }
     };
-    let api_key = values.next().unwrap_or_default();
+    let credential = values.next().unwrap_or_default();
     cfg.policy = Arc::new(proxy::Policy {
         secrets: specs
             .into_iter()
@@ -347,15 +406,23 @@ fn main() -> ExitCode {
             .collect(),
         allow_hosts: cfg.policy.allow_hosts.clone(),
     });
-    let client = match api::Client::new(&base_url, api_key.clone(), plain_http) {
-        Ok(client) => client,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(2);
-        }
+    let mut backend: Box<dyn agent::Backend> = match cfg.backend {
+        agent::BackendKind::Claude => Box::new(claude::Claude {
+            token: credential.clone(),
+        }),
+        #[cfg(feature = "api")]
+        agent::BackendKind::Api => match api::Client::new(&base_url, credential.clone()) {
+            Ok(client) => Box::new(client),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        #[cfg(not(feature = "api"))]
+        agent::BackendKind::Api => unreachable!("refused by parse: {base_url}"),
     };
     eprintln!("journal: {}", cfg.journal.display());
-    match agent::run(&cfg, &client, &api_key) {
+    match agent::run(&cfg, backend.as_mut(), &credential) {
         Ok((stop, summary)) => {
             println!("{summary}");
             match stop.as_str() {
@@ -425,8 +492,8 @@ mod tests {
 
     #[test]
     fn relative_skills_dir_becomes_absolute() {
-        let (cfg, _, plain_http, _) = parse(&args(&["--skills-dir", "rel/skills"])).unwrap();
-        assert!(!plain_http);
+        let (cfg, _, _) = parse(&args(&["--skills-dir", "rel/skills"])).unwrap();
+        assert_eq!(cfg.backend, agent::BackendKind::Claude);
         assert_eq!(
             cfg.skills_dir,
             std::env::current_dir().unwrap().join("rel/skills")
@@ -445,28 +512,66 @@ mod tests {
                 .collect()
         };
         assert!(parse(&with(&[])).err().unwrap().contains("$HOME"));
-        assert!(parse(&with(&["--sandbox", "none"])).is_ok());
+        assert!(parse(&with(&["--sandbox", "docker:c"])).is_ok());
+    }
+
+    #[test]
+    fn claude_backend_refuses_host_bash_and_api_options() {
+        for extra in [
+            &["--sandbox", "none"][..],
+            &["--temperature", "0.5"],
+            &["--base-url", "https://x.example"],
+        ] {
+            assert!(parse(&args(extra)).is_err(), "{extra:?}");
+        }
+        let api = parse(&args(&["--backend", "api", "--sandbox", "none"]));
+        assert_eq!(api.is_ok(), cfg!(feature = "api"));
+    }
+
+    #[test]
+    fn docker_sandbox_takes_a_container_path_and_no_secret() {
+        let docker = |extra: &[&str]| {
+            let base = [
+                "run",
+                "--task",
+                "t",
+                "--workdir",
+                "/app",
+                "--sandbox",
+                "docker:trial-1",
+            ];
+            parse(
+                &base
+                    .iter()
+                    .chain(extra)
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (cfg, _, _) = docker(&["--journal", "/tmp/lh-docker.jsonl"]).unwrap();
+        assert_eq!(cfg.sandbox, sandbox::Backend::Docker("trial-1".into()));
+        assert_eq!(cfg.workdir, PathBuf::from("/app"));
+        assert_eq!(cfg.skills_dir, PathBuf::from("/app/skills"));
+        assert!(docker(&["--allow-host", "pypi.org"]).is_err());
+        assert!(parse(&args(&["--sandbox", "docker:"])).is_err());
     }
 
     #[test]
     fn secret_and_host_options() {
-        let (cfg, _, plain_http, secrets) = parse(&args(&[
-            "--allow-plain-http",
+        let (cfg, _, secrets) = parse(&args(&[
             "--secret",
             "GH_TOKEN=API.github.com,uploads.github.com",
             "--allow-host",
             "pypi.org",
-            "--sandbox",
-            "none",
         ]))
         .unwrap();
         assert_eq!(secrets[0].0, "GH_TOKEN");
         assert_eq!(secrets[0].1, ["api.github.com", "uploads.github.com"]);
         assert_eq!(cfg.policy.allow_hosts, ["pypi.org"]);
-        assert_eq!(cfg.sandbox, sandbox::Backend::None);
-        assert!(plain_http);
+        assert_eq!(cfg.sandbox, sandbox::Backend::Bwrap);
         for bad in [
             "ANTHROPIC_API_KEY=a.b",
+            "CLAUDE_CODE_OAUTH_TOKEN=a.b",
             "PATH=a.b",
             "https_proxy=a.b",
             "X=",
