@@ -58,17 +58,18 @@ impl Drop for Daemon {
 }
 
 fn spawn(data: &Path, agent: &Path) -> Daemon {
-    spawn_from(data, agent, false)
+    spawn_from(data, agent, false, &[])
 }
 
 /// `blocked`: the daemon starts as from a thread that blocks its signals, which a process
 /// keeps across exec (measured from the desktop app: SIGINT, SIGTERM, SIGHUP and others).
-fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
+fn spawn_from(data: &Path, agent: &Path, blocked: bool, env: &[(&str, &str)]) -> Daemon {
     let mut command = Command::new(TERMORCHARNESSD);
     command
         .arg("--data")
         .arg(data)
         .env("TERMORCHARNESS_CODEX", agent)
+        .envs(env.iter().copied())
         .stdin(Stdio::null());
     // Killed with the test process, even when it is killed itself (no `Drop` then).
     #[cfg(target_os = "linux")]
@@ -626,7 +627,7 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
         let log = dir.path().join("codex.log");
         let agent = agent(dir.path(), &python, "hold_once", &[("FAKE_LOG", &log)]);
         let folder = folder(dir.path());
-        let _daemon = spawn_from(&data, &agent, blocked);
+        let _daemon = spawn_from(&data, &agent, blocked, &[]);
         let (window, _updates) = window(&data);
         window.call("subscribe", Value::Null).unwrap();
         start(&window, task, &folder);
@@ -996,6 +997,38 @@ fn a_daemon_whose_socket_is_gone_exits() {
     let mut daemon = spawn(&data, Path::new("/bin/false"));
     std::fs::remove_file(local::socket(&data)).unwrap();
     until("le daemon ne s’est pas arrêté sans son socket", || {
+        daemon.0.try_wait().unwrap().is_some()
+    });
+}
+
+/// A factory reset moves the data folder, socket included, before it answers: a daemon
+/// that looks for its socket all along still sends that answer before it exits.
+#[test]
+fn a_factory_reset_answers_although_it_moves_the_socket() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    // Enough files for the purge to outlast many looks at the socket.
+    let filler = data.join("scratch");
+    std::fs::create_dir_all(&filler).unwrap();
+    for n in 0..4000 {
+        std::fs::write(filler.join(n.to_string()), "x").unwrap();
+    }
+    let mut daemon = spawn_from(
+        &data,
+        Path::new("/bin/false"),
+        false,
+        &[("TERMORCHARNESSD_SOCKET_CHECK_MS", "1")],
+    );
+    let (window, _updates) = window(&data);
+    let report = window
+        .call("harness_factory_reset", json!({ "dataDir": data }))
+        .expect("la réponse de la réinitialisation doit arriver");
+    assert!(report.is_object(), "{report}");
+    assert!(!data.exists(), "les données doivent être retirées");
+    until("le daemon doit s’arrêter après sa réponse", || {
         daemon.0.try_wait().unwrap().is_some()
     });
 }
