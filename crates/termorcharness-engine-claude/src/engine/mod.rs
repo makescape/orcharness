@@ -443,7 +443,6 @@ impl ClaudeEngine {
         cwd: PathBuf,
     ) -> Result<Self, EngineError> {
         termorcharness_sandbox::require().map_err(err)?;
-        let mut config = config;
         reserve_session(&mut config);
         let started = launch(&config, &cwd, None, turn_timeout, &Default::default()).ok();
         let Some((process, initialized)) = started else {

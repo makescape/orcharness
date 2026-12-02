@@ -430,7 +430,8 @@ fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
     let error = launched.err().expect("both bridges end at once").0 .0;
     assert!(error.starts_with(BRIDGE_ENDED), "{error}");
     assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
-    // The refusal of the chosen bridge holds its stderr, a key with it: the log line does not.
+    // The refusal of the chosen bridge holds its stderr, the key in it masked already
+    // (`masked_tail`): the log line holds neither.
     let refused = launch_with(
         &config,
         dir.path(),
@@ -442,7 +443,8 @@ fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
     .unwrap()
     .0
      .0;
-    assert!(refused.contains(FAKE_KEY), "{refused}");
+    assert!(refused.contains("unknown option"), "{refused}");
+    assert!(!refused.contains(FAKE_KEY), "{refused}");
     let note = fallback_note(config.sdk_bridge.as_ref().unwrap(), &refused, &shipped);
     assert!(!note.contains(FAKE_KEY), "{note}");
     assert!(note.contains(BRIDGE_ENDED), "{note}");
