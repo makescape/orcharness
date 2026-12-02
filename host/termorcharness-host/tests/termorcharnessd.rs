@@ -59,18 +59,17 @@ impl Drop for Daemon {
 }
 
 fn spawn(data: &Path, agent: &Path) -> Daemon {
-    spawn_from(data, agent, false, &[])
+    spawn_from(data, agent, false)
 }
 
 /// `blocked`: the daemon starts as from a thread that blocks its signals, which a process
 /// keeps across exec (measured from the desktop app: SIGINT, SIGTERM, SIGHUP and others).
-fn spawn_from(data: &Path, agent: &Path, blocked: bool, env: &[(&str, &str)]) -> Daemon {
+fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
     let mut command = Command::new(TERMORCHARNESSD);
     command
         .arg("--data")
         .arg(data)
         .env("TERMORCHARNESS_CODEX", agent)
-        .envs(env.iter().copied())
         .stdin(Stdio::null());
     // Killed with the test process, even when it is killed itself (no `Drop` then).
     #[cfg(target_os = "linux")]
@@ -368,7 +367,7 @@ fn killing_termorcharnessd_ends_its_kernels_and_engines_and_it_listens_on_no_por
     // Sessions work: neither a shutdown nor another build replaces it.
     let refused = window.call("server_shutdown_for_update", Value::Null);
     assert!(refused.is_err(), "{refused:?}");
-    let (other, build) = local::reach_current(Path::new(TERMORCHARNESSD), &data).unwrap();
+    let (other, build) = local::reach_current(&bounded(&data, std::process::id()), &data).unwrap();
     assert_eq!(build, Build::Older);
     drop(other);
 
@@ -648,7 +647,7 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
         let log = dir.path().join("codex.log");
         let agent = agent(dir.path(), &python, "hold_once", &[("FAKE_LOG", &log)]);
         let folder = folder(dir.path());
-        let _daemon = spawn_from(&data, &agent, blocked, &[]);
+        let _daemon = spawn_from(&data, &agent, blocked);
         let (window, _updates) = window(&data);
         window.call("subscribe", Value::Null).unwrap();
         start(&window, task, &folder);
@@ -1004,143 +1003,6 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
     let at = |kind: &str| kinds.iter().position(|k| k == kind);
     assert!(at("task.mode_changed") < at("turn.started"), "{kinds:?}");
     assert!(at("task.mode_changed").is_some(), "{kinds:?}");
-}
-
-/// A daemon whose socket is gone (its data folder removed: a test that panicked drops
-/// its temporary folder) exits by itself instead of staying an orphan.
-#[test]
-fn a_daemon_whose_socket_is_gone_exits() {
-    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let data = offline_data(dir.path());
-    let mut daemon = spawn(&data, Path::new("/bin/false"));
-    std::fs::remove_file(local::socket(&data)).unwrap();
-    until("le daemon ne s’est pas arrêté sans son socket", || {
-        daemon.0.try_wait().unwrap().is_some()
-    });
-}
-
-/// A factory reset moves the data folder, socket included, before it answers: a daemon
-/// that looks for its socket all along still sends that answer before it exits.
-#[test]
-fn a_factory_reset_answers_although_it_moves_the_socket() {
-    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let data = offline_data(dir.path());
-    // Enough files for the purge to outlast many looks at the socket.
-    let filler = data.join("scratch");
-    std::fs::create_dir_all(&filler).unwrap();
-    for n in 0..4000 {
-        std::fs::write(filler.join(n.to_string()), "x").unwrap();
-    }
-    let mut daemon = spawn_from(
-        &data,
-        Path::new("/bin/false"),
-        false,
-        &[("TERMORCHARNESSD_SOCKET_CHECK_MS", "1")],
-    );
-    let (window, _updates) = window(&data);
-    let report = window
-        .call("harness_factory_reset", json!({ "dataDir": data }))
-        .expect("la réponse de la réinitialisation doit arriver");
-    assert!(report.is_object(), "{report}");
-    assert!(!data.exists(), "les données doivent être retirées");
-    until("le daemon doit s’arrêter après sa réponse", || {
-        daemon.0.try_wait().unwrap().is_some()
-    });
-}
-
-/// A daemon on data whose purge outlasts many looks at its socket, looked for every ms.
-fn resetting_daemon(dir: &Path) -> (PathBuf, Daemon) {
-    let data = offline_data(dir);
-    let filler = data.join("scratch");
-    std::fs::create_dir_all(&filler).unwrap();
-    for n in 0..4000 {
-        std::fs::write(filler.join(n.to_string()), "x").unwrap();
-    }
-    let daemon = spawn_from(
-        &data,
-        Path::new("/bin/false"),
-        false,
-        &[("TERMORCHARNESSD_SOCKET_CHECK_MS", "1")],
-    );
-    (data, daemon)
-}
-
-/// Two resets on one connection: the one refused beside the other never lets the
-/// watcher back during the other's purge, and both answers arrive.
-#[test]
-fn two_resets_at_once_both_answer() {
-    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (data, _daemon) = resetting_daemon(dir.path());
-    let (window, _updates) = window(&data);
-    let params = json!({ "dataDir": data });
-    let (first, second) = std::thread::scope(|scope| {
-        let first = scope.spawn(|| window.call("harness_factory_reset", params.clone()));
-        let second = scope.spawn(|| window.call("harness_factory_reset", params.clone()));
-        (first.join().unwrap(), second.join().unwrap())
-    });
-    let answers = [&first, &second];
-    assert_eq!(
-        answers.iter().filter(|answer| answer.is_ok()).count(),
-        1,
-        "{first:?} {second:?}"
-    );
-    assert!(
-        answers.iter().all(|answer| answer
-            .as_ref()
-            .err()
-            .is_none_or(|e| e != "connexion perdue")),
-        "{first:?} {second:?}"
-    );
-}
-
-/// A reset that fails after its quarantine (its purge finds the quarantine still filled,
-/// written into as it empties it) sends its error before the watcher may end the daemon
-/// whose socket went with the data.
-#[test]
-fn a_reset_failing_after_its_quarantine_answers_its_error() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (data, mut daemon) = resetting_daemon(dir.path());
-    let (window, _updates) = window(&data);
-    let answered = AtomicBool::new(false);
-    let outcome = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let mut n = 0;
-            while !answered.load(Ordering::SeqCst) {
-                let quarantine = std::fs::read_dir(dir.path()).ok().and_then(|entries| {
-                    entries
-                        .flatten()
-                        .find(|e| e.file_name().to_string_lossy().starts_with("data.reset-"))
-                });
-                if let Some(quarantine) = quarantine {
-                    let _ = std::fs::write(quarantine.path().join(format!("late-{n}")), "x");
-                    n += 1;
-                }
-            }
-        });
-        let outcome = window.call("harness_factory_reset", json!({ "dataDir": data }));
-        answered.store(true, Ordering::SeqCst);
-        outcome
-    });
-    let error = outcome.unwrap_err();
-    // Refused at its purge, the data already in quarantine: its own error, not a lost line.
-    assert!(error.contains("non gérées"), "{error}");
-    assert!(!data.exists());
-    until("le daemon doit s’arrêter, son socket parti", || {
-        daemon.0.try_wait().unwrap().is_some()
-    });
 }
 
 /// A daemon a window started (`local::start`) ends with the process its environment

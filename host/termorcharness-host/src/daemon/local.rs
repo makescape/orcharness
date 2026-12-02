@@ -274,10 +274,8 @@ fn serve(data: &Path) -> Result<(), String> {
     );
     let host = crate::HarnessHost::open(data.to_path_buf());
     host.prepare_python_env_in_background();
-    let daemon = super::Daemon::new(host, build_id(), path);
-    daemon.watch_socket();
     watch_pid();
-    daemon.listen(listener);
+    super::Daemon::new(host, build_id(), path).listen(listener);
     Ok(())
 }
 
