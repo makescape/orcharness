@@ -2288,7 +2288,17 @@ Body.
             .collect();
         let relative = up.join(dir.path().strip_prefix("/").unwrap()).join("data");
         assert!(relative.is_relative());
-        let host = HarnessHost::open(relative);
+        let host = HarnessHost::open(relative.clone());
+        // The host keeps the spelling it was given: the local API's address is derived
+        // from it, as the CLI derives it from the same `--data`.
+        assert_eq!(host.ready_ref().unwrap().data_dir, relative);
+        // And the CLI's `--data <same relative path>` reaches that API.
+        let health = termorcharness_api::get_blocking(
+            &termorcharness_api::socket_path(&relative),
+            "/v1/health",
+        )
+        .unwrap();
+        assert_eq!(health.status, 200);
         let status = dispatch(&host, "harness_status", Value::Null).unwrap();
         let published = std::path::PathBuf::from(status["dataDir"].as_str().unwrap());
         assert!(published.is_absolute(), "{published:?}");

@@ -103,7 +103,13 @@ impl HarnessHost {
                     sandbox_reason: termorcharness_sandbox::host_reason()
                         .or_else(termorcharness_sandbox::partial_reason),
                     python: status.python,
-                    data_dir: Some(status.data_dir),
+                    // Absolute where it is published, for another shell to follow; the
+                    // host keeps the spelling it was given, which the CLI derives the
+                    // local API's address from (`--data`, a pipe name on Windows).
+                    data_dir: Some(
+                        std::path::absolute(&status.data_dir)
+                            .map_or(status.data_dir, |path| path.display().to_string()),
+                    ),
                     engine_sandbox: termorcharness_core::engine::engine_sandboxed(&ready.flags),
                     engine_sandbox_source: Some(ready.flags.source(Flag::EngineSandbox)),
                     version: termorcharness_core::VERSION,
