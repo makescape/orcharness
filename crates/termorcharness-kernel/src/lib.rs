@@ -467,7 +467,7 @@ class Counted:
 
 ns = {'__name__': '__main__', 'termorcharness': object(), '_': 1, 'x': 41, 'lock': threading.Lock(),
       'cell_function': cell_function, 'big': b'0' * 2000, 'array': Counted(), 'os': os,
-      'grows': [bytes([i]) * 300 for i in range(4)], 'y': 'kept'}
+      'y': 'kept', 'grows': [[bytes([i]) * 300 for i in range(4)]]}
 cell_function.__module__ = '__main__'
 saved = _snapshot({'path': path, 'limit': 1000}, ns)
 assert saved['saved'] == ['os', 'x', 'y'], saved
@@ -476,11 +476,12 @@ assert saved['skipped'] == [{'name': 'lock', 'reason': 'unpicklable'},
                             {'name': 'big', 'reason': 'too_large'},
                             {'name': 'array', 'reason': 'too_large'},
                             {'name': 'grows', 'reason': 'too_large'}], saved
-# Over the cap by its size alone: never pickled. Over it while pickling: the record is
-# cut off, and the file never grew past the cap.
+# Over the cap by its size alone: never pickled. Over it while pickling (`grows` nests its
+# bytes one level deeper than the size hint looks): the record is cut off, and the file
+# never grew past the cap.
 assert Counted.pickled == 0
 data = open(path, 'rb').read()
-assert data.startswith(STATE_MAGIC) and len(data) <= 1000
+assert data.startswith(STATE_MAGIC) and len(data) <= 1000 and b'grows' not in data
 assert saved['sha256'] == hashlib.sha256(data).hexdigest() and saved['bytes'] == len(data)
 
 fresh = {}
