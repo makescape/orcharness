@@ -29,21 +29,34 @@ use termorcharness_search::{IndexConfig, IndexOptions, WorktreeSearch, DEFAULT_M
 /// Taken to open a folder's shared history or to remove it: a deletion must not
 /// remove the history of a task being created.
 /// Where termorcharness keeps the history of the tasks that work in `dir` itself. It
-/// exists as long as one of them does.
+/// exists as long as one of them does. Named after `dir` resolved as far as it exists:
+/// a folder not made yet (a fork's, checked before its export) gets the name it will
+/// have once made, Windows' verbatim prefix kept as the resolution keeps it.
 pub fn folder_history(data_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    Ok(history_at(
-        data_dir,
-        &termorcharness_platform::canonicalize(dir)?,
-    ))
-}
-
-/// [`folder_history`] of a folder already resolved, made or not yet (a fork's).
-pub(super) fn history_at(data_dir: &Path, resolved: &Path) -> PathBuf {
+    let dir = std::path::absolute(dir)?;
+    let mut resolved = dir.clone();
+    for folder in dir.ancestors() {
+        match termorcharness_platform::canonicalize(folder) {
+            Ok(found) => {
+                resolved = match dir.strip_prefix(folder) {
+                    Ok(rest) if !rest.as_os_str().is_empty() => found.join(rest),
+                    _ => found,
+                };
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
     let mut hasher = DefaultHasher::new();
     resolved.hash(&mut hasher);
-    data_dir
+    Ok(data_dir
         .join("repos")
-        .join(format!("folder-{:016x}", hasher.finish()))
+        .join(format!("folder-{:016x}", hasher.finish())))
 }
 
 /// The mark of a folder a task worked in, named like its history. It outlives
@@ -1267,6 +1280,27 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fork checks its history before its folder is made, and opens it once made: one
+    /// name for both, its folder's way through a link resolved.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_not_made_yet_has_the_history_it_will_have_once_made() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real = elsewhere.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = elsewhere.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let fork = link.join("sessions/desk-f");
+        let before = folder_history(data.path(), &fork).unwrap();
+        std::fs::create_dir_all(&fork).unwrap();
+        assert_eq!(before, folder_history(data.path(), &fork).unwrap());
+        assert_eq!(
+            before,
+            folder_history(data.path(), &real.join("sessions/desk-f")).unwrap()
+        );
+    }
 
     #[test]
     fn a_folder_a_task_could_write_is_known_whatever_it_holds() {

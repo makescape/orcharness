@@ -176,7 +176,9 @@ impl Harness {
         // The source's history, then the fork's own (named after its folder), whose entry
         // may lead elsewhere by itself.
         self.check_grants(task_id, &dest, &history, confined)?;
-        let own_history = crate::harness::task::history_at(data, &dest);
+        // Named as `start_in_folder` will name it once the folder is made.
+        let own_history =
+            crate::harness::task::folder_history(data, &data.join("sessions").join(task_id))?;
         self.check_grants(task_id, &dest, &own_history, confined)?;
         let index = self.scratch(task_id)?.join("fork.index");
         // Made here or not at all: a folder that was there is not ours to fill or remove.
