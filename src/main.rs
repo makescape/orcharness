@@ -27,7 +27,7 @@ options:
   --max-tokens <n>        max output tokens per request (api default 8192, claude: Claude Code's)
   --temperature <f>       sampling temperature (api only; default: API default)
   --no-cache              disable prompt caching
-  --cache-ttl <5m|1h>     prompt cache lifetime (default 5m; writes cost 1.25x input for 5m, 2x for 1h)
+  --cache-ttl <5m|1h>     prompt cache lifetime (default 5m; list price on a subscription: 5m writes $5/M, 1h writes $8/M)
   --effort <level>        claude only: passed to `claude --effort` (low, medium, high, xhigh, max;
                           default: Claude Code's)
   --max-output-bytes <n>  bash output kept per call, head + tail (default 16000, max 2097152)

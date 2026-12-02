@@ -646,7 +646,8 @@ class SimulatedTask(unittest.TestCase):
         # Claude Code got the token, the task as its first message, and leanharness's flags.
         self.assertEqual(log[0]["env"]["CLAUDE_CODE_OAUTH_TOKEN"], REAL_TOKEN)
         self.assertIn("--setting-sources=", log[0]["argv"])
-        self.assertIn({"prompt": "Create hello.txt containing hello."}, log)
+        self.assertTrue(any(e.get("prompt", "").startswith("Working directory: ")
+                            and e["prompt"].endswith("\n\nCreate hello.txt containing hello.") for e in log))
         # The token reached `claude` and nothing else: not the model's context, not a file of the trial.
         to_model = json.dumps([e for e in log if "received" in e])
         self.assertNotIn(REAL_TOKEN, to_model)

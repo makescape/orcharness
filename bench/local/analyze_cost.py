@@ -116,6 +116,8 @@ def main():
     out.append("Écart maximal modèle vs coût réel : %.4f $\n" % res)
     for arm in ("lean", "native"):
         sel = [r for r in rows if r["arm"] == arm]
+        if not sel:
+            continue
         out.append("\n## Bras %s (%d runs)\n" % (arm, len(sel)))
         out.append("| catégorie | tokens | coût $ | part |")
         out.append("|---|---|---|---|")
