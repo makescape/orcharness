@@ -806,7 +806,7 @@ fn a_recovered_turn_never_loads_the_session_of_a_mode_the_resume_changes() {
     assert!(
         flag(&reopened[0], "--append-system-prompt")
             .unwrap()
-            .contains("Nobody approves your commands"),
+            .contains(FULL_NOTE),
         "{launches:?}"
     );
     // Full before the engine, Plan for the recovered message, Full again for the request.
@@ -829,32 +829,21 @@ fn a_recovered_turn_never_loads_the_session_of_a_mode_the_resume_changes() {
 }
 
 /// The same Full resume, with an idempotency key, and a second crash during the recovered
-/// Plan message, before the request starts: the client sends the same request again. The
-/// mode changes the replay made (Full before the engine, Plan for the recovered message)
-/// are no later choice, so the request still runs in Full, and the reopen sets Full before
-/// the engine starts: no Plan session is loaded for it.
+/// Plan message, before the request starts: the client sends the same request again. A
+/// request replayed after a second stop never runs wider than the last mode journaled
+/// (Plan, by the recovered message): it runs in Plan (a known limit: ask again in Full).
 #[test]
-fn a_keyed_full_resume_replayed_after_a_second_crash_keeps_its_mode() {
+fn a_keyed_full_resume_replayed_after_a_second_crash_runs_no_wider_than_plan() {
     let Some(setup) = Setup::new() else {
         return;
     };
     let plan = plan_task_with_an_admitted_message(&setup);
-    let mut full = turn("claude", "MARQUEUR-FULL");
-    full["permissionMode"] = json!("full");
-    full["idempotencyKey"] = json!("reprise-full");
+    let full = keyed_full("MARQUEUR-FULL");
 
     setup.switch("hang_turns");
     let second = Daemon::start(&setup);
     second.call("harness_resume", full.clone());
-    let deadline = Instant::now() + WAIT;
-    while !second
-        .kinds("turn.started")
-        .iter()
-        .any(|p| p["consigne"].to_string().contains("MARQUEUR-ADMIS"))
-    {
-        assert!(Instant::now() < deadline, "message admis jamais repris");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_started(&second, "MARQUEUR-ADMIS");
     let session = journaled_session_of(&second);
     drop(second);
     std::fs::remove_file(setup.dir.path().join("hang_turns")).unwrap();
@@ -862,46 +851,121 @@ fn a_keyed_full_resume_replayed_after_a_second_crash_keeps_its_mode() {
 
     let third = Daemon::start(&setup);
     third.call("harness_resume", full);
-    let deadline = Instant::now() + WAIT;
-    while !third.events().iter().any(|e| e["kind"] == "turn.finished") {
-        assert!(Instant::now() < deadline, "demande Full jamais finie");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    wait_finished(&third, "MARQUEUR-FULL");
     let launches = setup.launches();
     let reopened = &launches[before..];
     assert!(!reopened.is_empty(), "{launches:?}");
+    // Only the session the recovered message ran in may go on, never the first one, which
+    // the change to Full ended. (That session was journaled once Claude Code started for the
+    // recovered message, after its change to Plan, with the notes of Full the reopen built:
+    // its notes may still name Full, the kernel runs in Plan.)
     for argv in reopened {
-        assert_eq!(flag(argv, "--resume"), None, "{launches:?}");
-        for old in [&plan, &session] {
-            assert_ne!(flag(argv, "--session-id").as_ref(), Some(old));
+        assert_ne!(flag(argv, "--resume").as_ref(), Some(&plan), "{launches:?}");
+        if let Some(resumed) = flag(argv, "--resume") {
+            assert_eq!(resumed, session, "{launches:?}");
         }
     }
-    assert!(
-        flag(&reopened[0], "--append-system-prompt")
-            .unwrap()
-            .contains("Nobody approves your commands"),
-        "{launches:?}"
-    );
-    // The request ran once, in Full: the last mode change before it is to Full.
-    let events = third.events();
+    assert_eq!(mode_it_ran_in(&third, "MARQUEUR-FULL"), "plan");
+}
+
+/// An older keyed Full resume and an admitted message wait; the user then resumes in Plan
+/// (no key), the message starts and the daemon stops before the Full request. Sent again,
+/// that older request never overrides the newer Plan: it runs in Plan, never in Full.
+#[test]
+fn an_older_full_resume_replayed_never_overrides_a_newer_plan() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    plan_task_with_an_admitted_message(&setup);
+    let full = keyed_full("MARQUEUR-FULL");
+    // Admitted, then the daemon dies as Claude Code starts: both requests wait.
+    setup.switch("kill_daemon");
+    let mut second = Daemon::start(&setup);
+    second.call("harness_resume", full.clone());
+    let deadline = Instant::now() + WAIT;
+    while second.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "le daemon n’a pas été tué");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(second);
+
+    setup.switch("hang_turns");
+    let third = Daemon::start(&setup);
+    let mut plan = turn("claude", "MARQUEUR-PLAN");
+    plan["permissionMode"] = json!("plan");
+    third.call("harness_resume", plan);
+    wait_started(&third, "MARQUEUR-ADMIS");
+    drop(third);
+    std::fs::remove_file(setup.dir.path().join("hang_turns")).unwrap();
+
+    let fourth = Daemon::start(&setup);
+    fourth.call("harness_resume", full);
+    wait_finished(&fourth, "MARQUEUR-FULL");
+    assert_eq!(mode_it_ran_in(&fourth, "MARQUEUR-FULL"), "plan");
+}
+
+/// Its notes in Full mode (`PermissionMode::Full`).
+const FULL_NOTE: &str = "Nobody approves your commands";
+
+fn keyed_full(consigne: &str) -> Value {
+    let mut full = turn("claude", consigne);
+    full["permissionMode"] = json!("full");
+    full["idempotencyKey"] = json!("reprise-full");
+    full
+}
+
+/// Until the turn whose message holds `marker` started.
+fn wait_started(daemon: &Daemon, marker: &str) {
+    let deadline = Instant::now() + WAIT;
+    while !daemon
+        .kinds("turn.started")
+        .iter()
+        .any(|p| p["consigne"].to_string().contains(marker))
+    {
+        assert!(Instant::now() < deadline, "{marker} jamais commencé");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Until a turn finished after the one whose message holds `marker` started.
+fn wait_finished(daemon: &Daemon, marker: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let events = daemon.events();
+        let started = events.iter().position(|e| {
+            e["kind"] == "turn.started" && e["payload"]["consigne"].to_string().contains(marker)
+        });
+        if started.is_some_and(|at| events[at..].iter().any(|e| e["kind"] == "turn.finished")) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{marker} jamais fini");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The mode the turn whose message holds `marker` ran in: the last one journaled before it
+/// started (`task.created`, then `task.mode_changed`). It ran once.
+fn mode_it_ran_in(daemon: &Daemon, marker: &str) -> String {
+    let events = daemon.events();
     let started: Vec<_> = events
         .iter()
         .enumerate()
         .filter(|(_, e)| {
-            e["kind"] == "turn.started"
-                && e["payload"]["consigne"]
-                    .to_string()
-                    .contains("MARQUEUR-FULL")
+            e["kind"] == "turn.started" && e["payload"]["consigne"].to_string().contains(marker)
         })
         .map(|(at, _)| at)
         .collect();
     assert_eq!(started.len(), 1, "{events:?}");
-    let mode = events[..started[0]]
+    events[..started[0]]
         .iter()
         .rev()
-        .find(|e| e["kind"] == "task.mode_changed")
-        .unwrap();
-    assert_eq!(mode["payload"]["to"], "full", "{events:?}");
+        .find_map(|e| match e["kind"].as_str() {
+            Some("task.mode_changed") => e["payload"]["to"].as_str(),
+            Some("task.created") => e["payload"]["permissionMode"].as_str(),
+            _ => None,
+        })
+        .unwrap()
+        .to_owned()
 }
 
 /// The last session journaled for Claude Code.
