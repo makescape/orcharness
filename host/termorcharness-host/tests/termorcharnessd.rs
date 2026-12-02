@@ -370,13 +370,15 @@ fn the_window_starts_termorcharnessd_once_and_replaces_an_idle_one_of_another_bu
     // This test is another build than the binary: an idle daemon is replaced.
     let (stream, build) = local::reach_current(exe, &data).unwrap();
     assert_eq!(build, Build::Current);
-    let log = std::fs::read_to_string(data.join(local::LOG)).unwrap();
-    let starts = log.lines().filter(|l| l.contains("(sandbox :")).count();
-    assert_eq!(starts, 2, "{log}");
 
     let window = Connection::open(stream, |_| {}, || {}).unwrap();
     let status = window.call("harness_status", Value::Null).unwrap();
     assert_eq!(status["available"], true, "{status}");
+    // Read once it answered: it binds its socket, logs its start, then serves, so a
+    // connection may come between the first two (seen under load: 1 start read).
+    let log = std::fs::read_to_string(data.join(local::LOG)).unwrap();
+    let starts = log.lines().filter(|l| l.contains("(sandbox :")).count();
+    assert_eq!(starts, 2, "{log}");
     assert_ne!(status["sandbox"], "host");
     // A window back without the mode dev stops the idle daemon and takes the data back.
     let lock = local::take_back(&data).unwrap();
