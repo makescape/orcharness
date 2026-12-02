@@ -34,3 +34,12 @@ supposé. Exemple : `python3 bench/local/analyze_cost.py .work/bench-local-* --m
 
 Vérifier les vérificateurs sans modèle : pour chaque tâche, `setup.sh` puis `verify.sh` doit échouer,
 puis `ref.sh` puis `verify.sh` doit afficher `PASS`.
+
+## Cas du banc termorcharness (t10 à t12) et comparaison
+
+`t10-tc-bug`, `t11-tc-ventes` et `t12-tc-inventory` reprennent les trois cas de
+`termorcharness/tools/bench/native-comparison` (mêmes dépôts, mêmes consignes, mêmes oracles ; les deux tours de
+`ventes` sont réunis dans une seule consigne). `tc-bench.sh` rejoue leur harnais bun (bras `native` et `sdk-only`)
+depuis une copie de travail ; `compare_tc.py` met en regard leurs résultats (`campaign.json`) et ceux de `run.py`
+(leanharness avant/après, `claude -p` natif). Les coûts des deux harnais ne sont comparables qu'à cache de prompt
+comparable : leur bras natif ajoute ses propres instructions et paie davantage d'écritures de cache.
