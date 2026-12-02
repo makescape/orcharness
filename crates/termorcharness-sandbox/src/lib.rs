@@ -555,7 +555,18 @@ fn resolve_through(path: &Path, hops: u32) -> Result<PathBuf, SandboxError> {
             true => base,
             false => base.join(rest),
         };
+        // A `..` after a folder not made yet leads where that folder will lead, a link
+        // perhaps: unknown now, so refused rather than judged in the wrong place.
+        let ambiguous = || {
+            rest.components()
+                .any(|part| part == std::path::Component::ParentDir)
+        };
         match termorcharness_platform::canonicalize(folder) {
+            Ok(_) if ambiguous() => {
+                return Err(refused(
+                    "« .. » après un dossier absent : destination inconnue".into(),
+                ))
+            }
             Ok(resolved) => return Ok(plain(below(resolved))),
             Err(e)
                 if matches!(
@@ -580,6 +591,14 @@ fn resolve_through(path: &Path, hops: u32) -> Result<PathBuf, SandboxError> {
             }
             Err(e) => return Err(SandboxError::Grant(path.to_path_buf(), e.to_string())),
         }
+    }
+    if path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(refused(
+            "« .. » après un dossier absent : destination inconnue".into(),
+        ));
     }
     Ok(plain(path.to_path_buf()))
 }
@@ -956,6 +975,10 @@ mod enclosing {
             elsewhere.join("target/inner/data")
         );
         assert!(refuse_around(&elsewhere, &[link.join("data")]).is_err());
+        // A `..` after a folder not made yet: where it leads is unknown, refused.
+        std::os::unix::fs::symlink("elsewhere/missing/../target", root.join("ambiguous")).unwrap();
+        assert!(resolve_existing(&root.join("ambiguous/data")).is_err());
+        assert!(refuse_around(&elsewhere, &[root.join("ambiguous/data")]).is_err());
         // Links that lead to each other fail closed.
         std::os::unix::fs::symlink(root.join("b"), root.join("a")).unwrap();
         std::os::unix::fs::symlink(root.join("a"), root.join("b")).unwrap();
