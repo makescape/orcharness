@@ -849,9 +849,11 @@ mod enclosing {
     /// relative when its first folder is missing.
     #[test]
     fn future_and_relative_denied_roots_are_kept_and_absolute() {
-        let absent = PathBuf::from("/run/termorcharness-absent-root");
         #[cfg(target_os = "linux")]
-        assert!(kept_roots(vec![absent.clone()]).contains(&absent));
+        {
+            let absent = PathBuf::from("/run/termorcharness-absent-root");
+            assert!(kept_roots(vec![absent.clone()]).contains(&absent));
+        }
         let relative = resolve_existing(Path::new("termorcharness-absent-first/x")).unwrap();
         assert!(relative.is_absolute(), "{relative:?}");
         assert!(relative.ends_with("termorcharness-absent-first/x"));
