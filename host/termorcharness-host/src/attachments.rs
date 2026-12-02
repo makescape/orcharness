@@ -181,7 +181,7 @@ impl Turn {
             }
             if image {
                 images.push(
-                    ToolImage::check(bytes, name)
+                    ToolImage::joined(bytes, name)
                         .map_err(|e| format!("image en attente illisible : {e}"))?,
                 );
                 continue;

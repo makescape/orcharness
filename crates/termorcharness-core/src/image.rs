@@ -15,6 +15,15 @@ pub use termorcharness_protocol::{MAX_IMAGE_BYTES, MAX_IMAGE_EDGE};
 pub const MAX_IMAGES_PER_CELL: usize = 4;
 /// Images attached to the results of one turn, cells and MCP results together.
 pub const MAX_IMAGES_PER_TURN: usize = 10;
+/// Longest side of an image the user joins to a message ([`ToolImage::joined`]), in
+/// pixels. Not [`MAX_IMAGE_EDGE`], the size Claude reads unscaled that the kernel shrinks
+/// cells' images to: the providers take larger images and downscale them themselves
+/// (Anthropic up to 8000x8000 px, OpenAI to its detail budget), so a screenshot of a
+/// high-density screen goes as it is. 3000 px, not 8000: past 20 images in one request,
+/// earlier turns' included, Anthropic refuses larger ones, and 3000 px stays under that
+/// limit on every platform (platform.claude.com/docs/en/build-with-claude/vision, "Request
+/// limits").
+pub const MAX_USER_IMAGE_EDGE: u32 = 3000;
 /// Longest label kept (a path, `figure 2`).
 const LABEL_LIMIT: usize = 200;
 
@@ -88,7 +97,7 @@ impl std::fmt::Debug for ToolImage {
 impl ToolImage {
     /// Checks `data` against the limits; the error is for the model, in English.
     pub fn check(data: Vec<u8>, label: &str) -> Result<Self, String> {
-        Self::verified(data, label).map_err(|refused| match refused {
+        Self::verified(data, label, MAX_IMAGE_EDGE).map_err(|refused| match refused {
             Refused::Incomplete => {
                 "not a complete PNG, JPEG, GIF or WebP image: convert it to PNG before showing it"
                     .to_owned()
@@ -104,9 +113,9 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
     }
 
     /// The one structure check of an image, its sniff included, whoever words the refusal.
-    fn verified(data: Vec<u8>, label: &str) -> Result<Self, Refused> {
+    fn verified(data: Vec<u8>, label: &str, edge: u32) -> Result<Self, Refused> {
         let (format, width, height) = sniff(&data).ok_or(Refused::Incomplete)?;
-        if width.max(height) > MAX_IMAGE_EDGE {
+        if width.max(height) > edge {
             return Err(Refused::TooWide(width, height));
         }
         if data.len() > MAX_IMAGE_BYTES {
@@ -151,12 +160,19 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
             return Err(format!("plus de {MAX_IMAGE_BYTES} octets"));
         }
         let data = decode_base64(payload).map_err(|_| "illisible, base64 invalide")?;
-        Self::verified(data, label).map_err(|refused| match refused {
+        Self::joined(data, label)
+    }
+
+    /// The bytes of an image the user joined to a message, checked against the limits of a
+    /// joined image ([`MAX_USER_IMAGE_EDGE`]): at the RPC boundary, and again when a message
+    /// waiting in line is read back. The error is for the user, in French.
+    pub fn joined(data: Vec<u8>, label: &str) -> Result<Self, String> {
+        Self::verified(data, label, MAX_USER_IMAGE_EDGE).map_err(|refused| match refused {
             Refused::Incomplete => {
                 "ce n’est pas une image PNG, JPEG, GIF ou WebP complète".to_owned()
             }
             Refused::TooWide(width, height) => format!(
-                "{width}x{height} px, au-delà de {MAX_IMAGE_EDGE} px sur son plus grand côté"
+                "{width}x{height} px, au-delà de {MAX_USER_IMAGE_EDGE} px sur son plus grand côté"
             ),
             Refused::TooHeavy(bytes) => {
                 format!("{bytes} octets, au-delà de la limite de {MAX_IMAGE_BYTES} octets")
@@ -477,6 +493,19 @@ pub(crate) mod tests {
         let extended = webp(b"VP8X", &[0, 0, 0, 0, 0x1f, 0x03, 0x00, 0x0f, 0x00, 0x00]);
         assert_eq!(sniff(&extended), Some((ImageFormat::Webp, 800, 16)));
         assert_eq!(sniff(&lossy[..lossy.len() - 1]), None);
+    }
+
+    #[test]
+    fn a_screenshot_the_user_joins_passes_up_to_3000_px_where_a_cell_s_stops_at_1568() {
+        // A 2880x1800 screenshot of a high-density screen, as pasted in termorcli.
+        let retina = ToolImage::joined(png_of(2880, 1800), "capture.png").unwrap();
+        assert_eq!((retina.width, retina.height), (2880, 1800));
+        assert!(ToolImage::check(png_of(2880, 1800), "figure 1").is_err());
+        assert!(ToolImage::joined(png_of(3000, 20), "capture.png").is_ok());
+        assert_eq!(
+            ToolImage::joined(png_of(3001, 20), "capture.png").unwrap_err(),
+            "3001x20 px, au-delà de 3000 px sur son plus grand côté"
+        );
     }
 
     #[test]

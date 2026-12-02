@@ -11,9 +11,16 @@ and `harness_send` (`ImageInput` in `packages/harness-client`: `content`, a `dat
 and an optional `name`). The field alone needs no `PROTOCOL_VERSION` bump: a client that sends none is unchanged, and a host
 older than this field ignores it (the bump to 2 the same day is for removed methods, `host/termorcharness-rpc/src/lib.rs`). They are checked once, at the RPC boundary (`ToolImage::from_data_url` in `image.rs`, called by
 `attachments::decode_images` in `termorcharness-host`): the claimed type must be one of the four formats, then the bytes
-alone decide, with the same limits as a cell's images (complete structure, 1568 px, 2 MiB) and 10 per message
-(`MAX_IMAGES_PER_TURN`). A message that fails is refused whole, in French, before anything is admitted, its error naming the element and never
-repeating what the client sent (« images[0] refusée : 4000x10 px, au-delà de 1568 px sur son plus grand côté »; a
+alone decide (`ToolImage::joined`, also for a message read back from its line): complete structure, 2 MiB and 10 per
+message (`MAX_IMAGES_PER_TURN`) as a cell's images, but 3000 px on the longest side (`MAX_USER_IMAGE_EDGE`), not 1568
+(02/12/2026). 1568 px is the size Claude reads unscaled, the one the kernel shrinks a cell's figure to; the harness has no
+image codec to shrink a joined one, and need not: Anthropic takes up to 8000x8000 px and OpenAI any size within its
+patch limits, both downscaling themselves. 3000 px because Anthropic refuses larger images once a request holds more
+than 20, earlier turns included, and names 3000 px as safe on every platform
+(https://platform.claude.com/docs/en/build-with-claude/vision, "Request limits";
+https://developers.openai.com/api/docs/guides/images-vision, "Image input requirements"). A 2880x1800 screenshot of a
+high-density screen passes; the 2 MiB stays, and a PNG screenshot over it is refused (as JPEG it usually passes). A message that fails is refused whole, in French, before anything is admitted, its error naming the element and never
+repeating what the client sent (« images[0] refusée : 4000x10 px, au-delà de 3000 px sur son plus grand côté »; a
 malformed element: « images[1].content : une chaîne est attendue »). Every RPC parameter error follows the same rule
 (`invalid_params` in `rpc.rs`): the kind of error and what was expected, never the value. A message may hold only images: its text is then
 empty. Unlike `attachments`, they are never written to the task folder. A keyed admission (`message-queue.md`) stages
