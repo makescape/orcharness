@@ -14,12 +14,14 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 RATE = re.compile(r"rate.?limit|usage limit|quota|overloaded|\b429\b", re.I)
 
 
-def clean_env(claude_bin):
+def clean_env(claude_bin, effort=None):
     env = {k: v for k, v in os.environ.items()
            if not re.match(r"(CLAUDE|ANTHROPIC|CMUX|IMPECCABLE|OPENAI|CODEX)", k)}
     env["DISABLE_AUTOUPDATER"] = "1"
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     env["LEANHARNESS_CLAUDE"] = claude_bin
+    if effort:
+        env["CLAUDE_CODE_EFFORT_LEVEL"] = effort  # same effort for both arms (claude reads it)
     env["PATH"] = os.path.dirname(claude_bin) + ":" + env.get("PATH", "/usr/bin:/bin")
     return env
 
@@ -121,14 +123,14 @@ def do_run(a):
         for l in open(resf):
             d = json.loads(l); done.add((d["task"], d["arm"]))
     tasks = a.tasks.split(",") if a.tasks else sorted(d for d in os.listdir(TASKS) if re.match(r"t\d\d-", d))
-    env = clean_env(a.claude)
+    env = clean_env(a.claude, a.effort)
     scratch = tempfile.mkdtemp(prefix="lhbench-")
     cum = sum(json.loads(l).get("cost_usd") or 0 for l in open(resf)) if os.path.exists(resf) else 0.0
     status("START bench-local %s tasks=%d model=%s timeout=%ds" % (os.path.basename(out), len(tasks), a.model, a.timeout), wstatus)
     for i, task in enumerate(tasks):
         prompt = open(os.path.join(TASKS, task, "task.md")).read().strip()
         for arm in (["lean", "native"] if (i + a.offset) % 2 == 0 else ["native", "lean"]):
-            if (task, arm) in done:
+            if arm not in a.arms.split(",") or (task, arm) in done:
                 continue
             rd = os.path.join(out, "runs", task, arm); os.makedirs(rd, exist_ok=True)
             work = os.path.join(scratch, task + "-" + arm, "work")
@@ -269,6 +271,8 @@ if __name__ == "__main__":
     ap.add_argument("--lean", default=os.path.join(REPO, "target", "release", "leanharness"))
     ap.add_argument("--claude", default=os.path.expanduser("~/.local/bin/claude"))
     ap.add_argument("--status-log")
+    ap.add_argument("--effort", help="low|medium|high|...: CLAUDE_CODE_EFFORT_LEVEL for both arms")
+    ap.add_argument("--arms", default="lean,native", help="subset of arms to run")
     ap.add_argument("--offset", type=int, default=0, help="shift the alternation of the arm order (1 for a second pass)")
     a = ap.parse_args()
     sys.exit(do_run(a) if a.cmd == "run" else (do_rejudge(a) or 0) if a.cmd == "rejudge" else (do_report(a) or 0))
