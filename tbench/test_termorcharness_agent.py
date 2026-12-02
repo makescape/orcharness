@@ -305,7 +305,7 @@ class LogsAndUsage(unittest.TestCase):
             journal(logs / "journal.sqlite3", [("engine.message", {"text": f"key={KEY}"})])
             (logs / "sub" / "token.txt").write_text(f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}\n")
             changed = agent.scrub(logs, [KEY, TOKEN])
-            self.assertEqual(sorted(changed), ["termorcharness.txt", "journal.sqlite3", "sub/token.txt"])
+            self.assertEqual(sorted(changed), ["journal.sqlite3", "sub/token.txt", "termorcharness.txt"])
             for path in logs.rglob("*"):
                 if path.is_file():
                     self.assertNotIn(KEY.encode(), path.read_bytes())
