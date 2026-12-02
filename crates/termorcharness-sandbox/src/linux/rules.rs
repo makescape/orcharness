@@ -201,45 +201,82 @@ pub(crate) struct Found<'a> {
 /// with `O_PATH | O_NOFOLLOW`, its kind read on that descriptor, a folder listed
 /// through it (`/proc/self/fd/N`), and the rule made on it, so that a rename swapping
 /// a folder for a link meanwhile grants the link itself, nothing it leads to. A held
-/// path, and each folder on the way to it, is recognized by its inode, not its name:
-/// a case-insensitive folder (`chattr +F`) or a hard link changes nothing.
+/// path, and each folder on the way to it, is recognized by its name, compared
+/// without case (a case-insensitive folder, `chattr +F`), and by the inode it had
+/// when [`Marks::read`] looked: an atomic save that gives `.env` a new inode keeps its
+/// name, a hard link keeps its inode. A held path or a folder on the way to one that
+/// exists but cannot be opened fails the launch.
 pub(crate) fn writable_around(
     writable: &[PathBuf],
     held: &[PathBuf],
     read: &mut dyn FnMut(Found) -> Result<(), String>,
     write: &mut dyn FnMut(Found) -> Result<(), String>,
 ) -> Result<(), String> {
-    let opened = |path: &Path| super::ns::open_at(None, path, 0);
-    let inode = |fd: &OwnedFd| super::ns::stat(fd).map(|s| (s.st_dev, s.st_ino));
-    let mut held_inodes = HashSet::new();
-    let mut on_the_way = HashSet::new();
-    for path in held {
-        if let Ok(fd) = opened(path).and_then(|fd| inode(&fd)) {
-            held_inodes.insert(fd);
-        }
-        for folder in path.ancestors().skip(1) {
-            if !writable.iter().any(|root| folder.starts_with(root)) {
-                break;
-            }
-            if let Ok(found) = opened(folder).and_then(|fd| inode(&fd)) {
-                on_the_way.insert(found);
-            }
-        }
-    }
-    let marks = Marks {
-        held: held_inodes,
-        on_the_way,
-    };
-    for root in writable {
-        let fd = opened(root).map_err(|e| format!("{} : {e}", root.display()))?;
-        around(root, fd, &marks, read, write)?;
-    }
-    Ok(())
+    Marks::read(writable, held)?.walk(writable, read, write)
 }
 
+/// What [`writable_around`] holds, by name and by inode.
 struct Marks {
+    held_names: Vec<PathBuf>,
     held: HashSet<Inode>,
     on_the_way: HashSet<Inode>,
+}
+
+/// A path as compared with a held one: lower case, so that a case-insensitive folder
+/// cannot give a held name another spelling. It only ever holds more.
+fn folded(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+impl Marks {
+    fn read(writable: &[PathBuf], held: &[PathBuf]) -> Result<Self, String> {
+        let inode = |path: &Path| -> Result<Option<Inode>, String> {
+            match super::ns::open_at(None, path, 0).and_then(|fd| super::ns::stat(&fd)) {
+                Ok(stat) => Ok(Some((stat.st_dev, stat.st_ino))),
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+                Err(e) => Err(format!("chemin protégé {} : {e}", path.display())),
+            }
+        };
+        let mut marks = Marks {
+            held_names: held.iter().map(|path| folded(path)).collect(),
+            held: HashSet::new(),
+            on_the_way: HashSet::new(),
+        };
+        for path in held {
+            marks.held.extend(inode(path)?);
+            for folder in path.ancestors().skip(1) {
+                if !writable.iter().any(|root| folder.starts_with(root)) {
+                    break;
+                }
+                marks.on_the_way.extend(inode(folder)?);
+            }
+        }
+        Ok(marks)
+    }
+
+    fn walk(
+        &self,
+        writable: &[PathBuf],
+        read: &mut dyn FnMut(Found) -> Result<(), String>,
+        write: &mut dyn FnMut(Found) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for root in writable {
+            let fd = super::ns::open_at(None, root, 0)
+                .map_err(|e| format!("{} : {e}", root.display()))?;
+            around(root, fd, self, read, write)?;
+        }
+        Ok(())
+    }
+
+    fn holds(&self, path: &Path, inode: Inode) -> bool {
+        let name = folded(path);
+        self.held.contains(&inode) || self.held_names.iter().any(|held| *held == name)
+    }
+
+    fn leads_to_one(&self, path: &Path, inode: Inode) -> bool {
+        let name = folded(path);
+        self.on_the_way.contains(&inode) || self.held_names.iter().any(|h| h.starts_with(&name))
+    }
 }
 
 fn around(
@@ -249,17 +286,22 @@ fn around(
     read: &mut dyn FnMut(Found) -> Result<(), String>,
     write: &mut dyn FnMut(Found) -> Result<(), String>,
 ) -> Result<(), String> {
+    // Not granted when it cannot be read: closed, never open.
     let Ok(stat) = super::ns::stat(&fd) else {
         return Ok(());
     };
     let kind = stat.st_mode & libc::S_IFMT;
     let inode = (stat.st_dev, stat.st_ino);
-    if kind == libc::S_IFLNK || marks.held.contains(&inode) {
+    if kind == libc::S_IFLNK || marks.holds(path, inode) {
         return Ok(());
     }
     let dir = kind == libc::S_IFDIR;
-    if !dir || !marks.on_the_way.contains(&inode) {
+    if !marks.leads_to_one(path, inode) {
         return write(Found { path, fd: &fd, dir });
+    }
+    // On the way to a held path but no folder any more: nothing to list, nothing granted.
+    if !dir {
+        return Ok(());
     }
     read(Found { path, fd: &fd, dir })?;
     // The folder this descriptor names, wherever its name has gone since.
@@ -349,25 +391,73 @@ mod tests {
         assert!(roots.contains(&PathBuf::from("/proc")) || !Path::new("/proc").exists());
     }
 
-    /// The paths [`writable_around`] grants read only, then whole, sorted.
-    fn granted(writable: &[PathBuf], held: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    /// The paths [`writable_around`] grants read only, then whole, sorted, with
+    /// `between` run after the held paths are read and before the walk.
+    fn granted_after(
+        writable: &[PathBuf],
+        held: &[PathBuf],
+        between: impl FnOnce(),
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let (mut read, mut write) = (Vec::new(), Vec::new());
-        writable_around(
-            writable,
-            held,
-            &mut |found| {
-                read.push(found.path.to_path_buf());
-                Ok(())
-            },
-            &mut |found| {
-                write.push(found.path.to_path_buf());
-                Ok(())
-            },
-        )
-        .unwrap();
+        let marks = Marks::read(writable, held).unwrap();
+        between();
+        marks
+            .walk(
+                writable,
+                &mut |found| {
+                    read.push(found.path.to_path_buf());
+                    Ok(())
+                },
+                &mut |found| {
+                    write.push(found.path.to_path_buf());
+                    Ok(())
+                },
+            )
+            .unwrap();
         read.sort();
         write.sort();
         (read, write)
+    }
+
+    fn granted(writable: &[PathBuf], held: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        granted_after(writable, held, || {})
+    }
+
+    /// An atomic save of a held file (a new inode under its name) between the reading
+    /// of the held paths and the walk: still held, by its name.
+    #[test]
+    fn a_held_file_replaced_by_rename_before_the_walk_stays_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        std::fs::write(wt.join(".env"), "old").unwrap();
+        std::fs::write(wt.join("README.md"), "").unwrap();
+        let (read, write) = granted_after(std::slice::from_ref(&wt), &[wt.join(".env")], || {
+            std::fs::write(wt.join(".env.tmp"), "new").unwrap();
+            std::fs::rename(wt.join(".env.tmp"), wt.join(".env")).unwrap();
+        });
+        assert_eq!(read, [wt.clone()]);
+        assert_eq!(write, [wt.join("README.md")]);
+    }
+
+    /// A held path that exists but cannot be looked at fails the launch, never grants
+    /// the folder it is in.
+    #[test]
+    fn a_held_path_that_cannot_be_read_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: plain query.
+        if unsafe { libc::geteuid() } == 0 {
+            crate::testing::skip("root passe outre les droits du dossier");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wt = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(wt.join("config")).unwrap();
+        std::fs::write(wt.join("config/secret"), "").unwrap();
+        std::fs::set_permissions(wt.join("config"), std::fs::Permissions::from_mode(0)).unwrap();
+        let refused = Marks::read(std::slice::from_ref(&wt), &[wt.join("config/secret")]);
+        std::fs::set_permissions(wt.join("config"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(refused.is_err());
     }
 
     #[test]
@@ -382,8 +472,10 @@ mod tests {
             std::fs::write(root.join(file), "").unwrap();
         }
         std::os::unix::fs::symlink(root.join("other"), wt.join("link")).unwrap();
-        // A second name of the held file, as a case-insensitive folder would give.
+        // Another spelling of the held name, as a case-insensitive folder answers it,
+        // and a second name of the held file (a hard link).
         std::fs::hard_link(wt.join(".env"), wt.join(".Env")).unwrap();
+        std::fs::hard_link(wt.join(".env"), wt.join("copy")).unwrap();
         let held = [
             wt.join(".env"),
             wt.join(".git"),
