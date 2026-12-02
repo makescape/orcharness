@@ -201,6 +201,7 @@ fn a_termorcharness_session_starts_under_the_engine_sandbox() {
     config.sandbox = Some(termorcharness_engine_claude::EngineSandbox {
         writable: Vec::new(),
         readable: vec![dir.path().join("worktree")],
+        denied: Vec::new(),
     });
     termorcharness_session(config, &expected, dir.path());
 }

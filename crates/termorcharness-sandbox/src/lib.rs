@@ -147,6 +147,9 @@ pub const GIT_SETTINGS: [&str; 4] = ["config", "config.worktree", "commondir", "
 pub struct EngineSandbox {
     pub writable: Vec<PathBuf>,
     pub readable: Vec<PathBuf>,
+    /// Never readable, on top of [`default_denied_roots`]: termorcharness's data
+    /// directory, where the accounts keep their logins, wherever it lies.
+    pub denied: Vec<PathBuf>,
 }
 
 impl EngineSandbox {
@@ -166,7 +169,10 @@ impl EngineSandbox {
             windows_guard: false,
             linux_absent_guard: None,
             readable,
-            denied: default_denied_roots(),
+            denied: default_denied_roots()
+                .into_iter()
+                .chain(self.denied.iter().cloned())
+                .collect(),
             services: Services::Engine,
             loopback_ports: Vec::new(),
         }
@@ -521,6 +527,23 @@ pub fn find_program(program: &OsStr) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Refuses a task folder that holds `data_dir`, termorcharness's data and the accounts'
+/// logins in it (`codex-home/auth.json`…): granted whole, it would hand them to the
+/// sandboxed child, since no rule takes back part of a granted folder everywhere.
+pub fn refuse_enclosing(folder: &Path, data_dir: &Path) -> Result<(), SandboxError> {
+    let canonical = termorcharness_platform::canonicalize;
+    match (canonical(folder), canonical(data_dir)) {
+        (Ok(folder), Ok(data)) if data.starts_with(&folder) => {
+            Err(SandboxError::InvalidPath(format!(
+                "{} contient les données de termorcharness ({}), dont les connexions des comptes : choisis un dossier qui ne les contient pas",
+                folder.display(),
+                data.display()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Roots a sandboxed child may never read: every user's files, per-user
 /// temporary directories (other apps' caches, clipboard images, the sockets of
 /// the session's agents and secret stores), shared /tmp and mounted volumes.
@@ -658,5 +681,30 @@ mod tests {
             program_support(&marked),
             [sh, links.join("1-native/h2/node_modules")]
         );
+    }
+}
+
+#[cfg(test)]
+mod enclosing {
+    use super::*;
+
+    /// A task folder that holds the data directory, or is it, is refused; one
+    /// beside it or inside it is not.
+    #[test]
+    fn a_task_folder_holding_the_data_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("var/termorcharness");
+        let inside = data.join("sessions/a");
+        let beside = dir.path().join("var/projet");
+        for path in [&inside, &beside] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        for folder in [dir.path(), &dir.path().join("var"), &data] {
+            let error = refuse_enclosing(folder, &data).unwrap_err().to_string();
+            assert!(error.contains("données de termorcharness"), "{error}");
+        }
+        for folder in [&inside, &beside] {
+            assert!(refuse_enclosing(folder, &data).is_ok(), "{folder:?}");
+        }
     }
 }

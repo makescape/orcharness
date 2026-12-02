@@ -982,7 +982,13 @@ impl Harness {
         turn: u32,
         mode: PermissionMode,
     ) -> Result<Task, HarnessError> {
-        let denied_roots = kernel::default_denied_roots();
+        // termorcharness's data, the accounts' logins among them, wherever it lies.
+        let mut denied_roots = kernel::default_denied_roots();
+        denied_roots.push(self.config.data_dir.clone());
+        if mode.sandboxed() {
+            termorcharness_sandbox::refuse_enclosing(&worktree.path, &self.config.data_dir)
+                .map_err(KernelError::Sandbox)?;
+        }
         let common_dir = worktree.common_dir()?;
         let readable_roots = vec![common_dir.clone()];
         let python_note = python.note();

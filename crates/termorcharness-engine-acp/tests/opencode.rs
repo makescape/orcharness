@@ -645,6 +645,7 @@ fn opencode_runs_a_turn_under_the_engine_sandbox() {
     opencode.config.sandbox = Some(EngineSandbox {
         writable: Vec::new(),
         readable: vec![opencode.data().join("worktrees")],
+        denied: Vec::new(),
     });
     let mut engine = opencode.engine(&task.worktree.path);
     let summary = harness

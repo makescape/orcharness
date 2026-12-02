@@ -528,7 +528,12 @@ impl ClaudeEngine {
         config.persist_session = false;
         config.requested_session = None;
         config.resume_session = None;
-        config.sandbox = Some(search.profile_paths());
+        // The data directory stays denied, as for the engine it searches for.
+        let denied = config.sandbox.take().map(|s| s.denied).unwrap_or_default();
+        config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
+            denied,
+            ..search.profile_paths()
+        });
         config.mode = Mode::Termorcharness;
         config.sdk_bridge = None;
         config.request_timeout = config

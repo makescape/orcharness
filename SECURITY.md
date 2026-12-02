@@ -32,6 +32,13 @@ lifts a card of the host policy, never one of its refusals.
 
 Per platform, for the kernel:
 
+- **Every platform**: termorcharness's data directory, where the accounts keep their logins (`codex-home/auth.json`,
+  Claude Code's folders), is denied to kernels, engines and MCP servers wherever it lies (`TERMORCHARNESS_DATA`
+  outside the home included), except the paths each profile grants beneath it (the task's scratch, the engine's own
+  account folder, the worktrees). A task folder that holds it, or is it, is refused (`refuse_enclosing`), since no
+  rule takes back part of a granted folder everywhere. Windows denies it already: an AppContainer reads nothing that
+  is not granted to it.
+
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
   `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own
   exceptions. Data elsewhere that the user can read (for example under `/opt/homebrew` or `/usr/local`) stays

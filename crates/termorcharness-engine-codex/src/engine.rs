@@ -372,7 +372,12 @@ impl CodexEngine {
             ));
         }
         let search = WebSearchSandbox::new(worktree)?;
-        config.sandbox = Some(search.profile_paths());
+        // The data directory stays denied, as for the engine it searches for.
+        let denied = config.sandbox.take().map(|s| s.denied).unwrap_or_default();
+        config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
+            denied,
+            ..search.profile_paths()
+        });
         config.mode = Mode::Termorcharness;
         Self::connect_session(
             config,

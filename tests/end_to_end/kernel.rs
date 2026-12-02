@@ -848,3 +848,24 @@ fn a_removed_host_method_is_refused_without_its_data_in_the_journal() {
     }
     harness.close_task(task).unwrap();
 }
+
+/// A folder that holds termorcharness's data (the accounts' logins in it) is never
+/// granted to a sandboxed kernel: the task is refused before anything starts.
+#[test]
+fn a_task_in_a_folder_holding_the_data_directory_is_refused() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let error = harness
+        .create_task_in_folder(dir.path(), "around-1")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("données de termorcharness"), "{error}");
+}
