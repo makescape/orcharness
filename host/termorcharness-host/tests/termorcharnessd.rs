@@ -440,11 +440,9 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
         state_of(&snapshot, task).as_deref() == Some("idle")
     });
     assert!(folder.join("hello.txt").exists());
-    // `idle` is published before the turn's last work lets go of the host: a shutdown
-    // asked in between is refused as busy (seen under load), the daemon going on.
-    until("le daemon n’a pas accepté l’arrêt", || {
-        second.call("server_shutdown", Value::Null).is_ok()
-    });
+    // Right after `idle`: the host's wake check of that turn may still run, and the
+    // shutdown waits for it (`reserve_update`), never refused for it.
+    second.call("server_shutdown", Value::Null).unwrap();
     assert!(daemon.0.wait().unwrap().success());
 }
 
