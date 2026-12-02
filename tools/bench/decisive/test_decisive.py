@@ -278,6 +278,21 @@ class SyntheticCampaign(unittest.TestCase):
             self.assertFalse(trial["success"])
             self.assertEqual(trial["attempts"][0]["rawReward"], 2)
 
+    def test_a_trial_whose_credential_expired_is_not_a_score(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_campaign(root, self.spec, self.p["repeat"])
+            task = self.spec["tasks"]["tbench"][0]
+            result_path = root / "jobs" / "tbench-r1-codex-termorcharness" / f"{task}__abc1" / "result.json"
+            raw = json.loads(result_path.read_text())
+            raw["verifier_result"]["rewards"]["reward"] = 1.0
+            raw["agent_result"]["metadata"] = {"credentialExpired": True}
+            result_path.write_text(json.dumps(raw))
+            trial = decisive.collect(self.p, root)[("tbench", "codex-termorcharness")][task][1]
+            self.assertFalse(trial["valid"])
+            self.assertFalse(trial["success"])
+            self.assertIn("credential expired", trial["error"])
+
     def test_invalid_reported_cost_does_not_silently_fall_back_to_tokens(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

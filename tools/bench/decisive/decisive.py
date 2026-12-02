@@ -553,6 +553,9 @@ def collect(p: dict, campaign: Path) -> dict:
             meta = trial.get("meta")
             if trial["valid"] and not worktree_confirmed(trial, settings):
                 trial.update(valid=False, error="worktree handoff or worker configuration unconfirmed")
+            # The bench's ChatGPT token expired during the trial (termorcharness_agent.py): never renewed.
+            if trial["valid"] and isinstance(meta, dict) and meta.get("credentialExpired"):
+                trial.update(valid=False, error="credential expired during the trial")
             problem = review_invalid(settings, meta) if trial["valid"] else None
             if problem:
                 trial.update(valid=False, error=f"review not applied: {problem}", reviewProblem=problem)
