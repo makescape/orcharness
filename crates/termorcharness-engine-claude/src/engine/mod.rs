@@ -273,7 +273,8 @@ fn account_signed_in(initialized: &Value) -> Option<auth::Status> {
 /// while it waits for that answer gives the start up: the process is dropped, which ends it.
 ///
 /// The SDK bridge was chosen by its path ([`crate::sdk::program`]): replaced since by another
-/// build, it no longer matches its `bridge.json`, or answers another protocol. The launch then
+/// build, it no longer matches its `bridge.json`, answers another protocol, or ends before it
+/// answers `initialize` (an older one refuses an argument it does not know). The launch then
 /// falls back once to the bridge shipped with the application, and says so.
 fn launch(
     config: &ClaudeConfig,
@@ -282,14 +283,37 @@ fn launch(
     turn_timeout: Duration,
     stop: &termorcharness_core::engine::StopProbe,
 ) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
+    launch_or_shipped(
+        config,
+        cwd,
+        web_search,
+        turn_timeout,
+        stop,
+        crate::sdk::shipped,
+    )
+}
+
+/// [`launch`], the shipped bridge given by `shipped`.
+fn launch_or_shipped(
+    config: &ClaudeConfig,
+    cwd: &Path,
+    web_search: Option<&termorcharness_core::engine::WebSearchSandbox>,
+    turn_timeout: Duration,
+    stop: &termorcharness_core::engine::StopProbe,
+    shipped: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
     let refused = match launch_with(config, cwd, web_search, turn_timeout, stop) {
-        Err((error, exit)) if error.0 == crate::sdk::MISMATCH => (error, exit),
+        Err((error, exit))
+            if error.0 == crate::sdk::MISMATCH || error.0.starts_with(BRIDGE_ENDED) =>
+        {
+            (error, exit)
+        }
         launched => return launched,
     };
     let Some(chosen) = &config.sdk_bridge else {
         return Err(refused);
     };
-    let Some(shipped) = crate::sdk::shipped().filter(|shipped| shipped != chosen) else {
+    let Some(shipped) = shipped().filter(|shipped| shipped != chosen) else {
         return Err(refused);
     };
     eprintln!(
@@ -302,6 +326,9 @@ fn launch(
     config.sdk_bridge = Some(shipped);
     launch_with(&config, cwd, web_search, turn_timeout, stop)
 }
+
+/// Heads the error of an SDK bridge whose output closed before it answered `initialize`.
+const BRIDGE_ENDED: &str = "le pont Claude SDK s’est arrêté avant de répondre à initialize";
 
 fn launch_with(
     config: &ClaudeConfig,
@@ -336,7 +363,10 @@ fn launch_with(
         Ok(initialized) => initialized,
         Err(StreamError::Stopped(reason)) => return Err((EngineError(reason), None)),
         Err(error) => {
-            let error = error.to_string();
+            let error = match (&error, &config.sdk_bridge) {
+                (StreamError::Closed(_), Some(_)) => format!("{BRIDGE_ENDED} : {error}"),
+                _ => error.to_string(),
+            };
             let exit = process
                 .exit()
                 .unwrap_or_else(|| EngineExit::stopped(&error, false));

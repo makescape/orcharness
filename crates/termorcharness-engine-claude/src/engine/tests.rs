@@ -376,3 +376,53 @@ fn only_an_account_named_with_its_token_source_spares_the_sign_in_check() {
         assert!(account_signed_in(&unproven).is_none(), "{unproven}");
     }
 }
+
+/// A bridge replaced after its check by an older build, which refuses an argument it does
+/// not know and ends before it answers `initialize`: the launch falls back once to the
+/// shipped bridge. Both are scripts here, the shipped one records that it ran.
+#[cfg(unix)]
+#[test]
+fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("shipped-ran");
+    let bridge = |folder: &str, script: String| {
+        let folder = dir.path().join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("termorcharness-claude-sdk");
+        std::fs::write(&path, &script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let metadata = json!({ "executable": "termorcharness-claude-sdk",
+            "protocolVersion": crate::sdk::PROTOCOL_VERSION,
+            "sha256": format!("{:x}", Sha256::digest(script.as_bytes())) });
+        std::fs::write(folder.join(crate::sdk::METADATA), metadata.to_string()).unwrap();
+        path
+    };
+    let chosen = bridge(
+        "data",
+        "#!/bin/sh\necho \"error: unknown option '--termorcharness-sdk-harness-compaction'\" >&2\nexit 2\n"
+            .into(),
+    );
+    let shipped = bridge(
+        "shipped",
+        format!("#!/bin/sh\necho ran >> '{}'\nexit 2\n", ran.display()),
+    );
+    let mut config = ClaudeConfig::isolated(dir.path());
+    config.program = vec!["/bin/sh".into()];
+    config.sandbox = None;
+    config.harness_compaction = true;
+    config.request_timeout = Duration::from_secs(10);
+    config.sdk_bridge = Some(chosen);
+    let launched = launch_or_shipped(
+        &config,
+        dir.path(),
+        None,
+        Duration::from_secs(10),
+        &Default::default(),
+        || Some(shipped.clone()),
+    );
+    let error = launched.err().expect("both bridges end at once").0 .0;
+    assert!(error.starts_with(BRIDGE_ENDED), "{error}");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+}

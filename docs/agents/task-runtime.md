@@ -216,8 +216,9 @@ its own ids) and whose metadata names it, gives its sha256 and says protocol 2 (
 execute, is passed over for the one shipped with the application. On Unix the digest is read once per size, device,
 inode, modification time and `ctime` of the file (which every write moves and `touch` cannot set back); on Windows at
 every choice. The bridge is chosen by its path, and the sandbox launches it by that path: right before each launch it
-is checked again (`sdk::still_speaks`), and a bridge replaced since, or that answers another protocol at `initialize`,
-makes that launch fall back once to the shipped bridge (`sdk::shipped`), with a log line; never when
+is checked again (`sdk::still_speaks`), and a bridge replaced since, that answers another protocol at `initialize`, or
+whose output closes before it answers (an older build refusing an argument it does not know), makes that launch fall
+back once to the shipped bridge (`sdk::shipped`), with a log line; never when
 `TERMORCHARNESS_CLAUDE_SDK` names the bridge. Whatever installs a bridge in `runtime/claude-sdk` must copy its
 `bridge.json` with it.
 
