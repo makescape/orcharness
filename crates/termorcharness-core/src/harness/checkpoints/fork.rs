@@ -131,6 +131,7 @@ impl Harness {
         let user = self.user_rules(start.engine())?;
         let repo = termorcharness_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_worktree_start(&repo, task_id, &start)?;
         let (path, scratch) = self.worktree_slot(&repo, task_id)?;
         let worktree = Worktree::fork(&repo, &path, task_id, base, &known.commit)?;
         let dir = p["rules"]["dir"].as_str().unwrap_or_default();

@@ -629,16 +629,41 @@ impl Harness {
         // Resolved once: what is checked here is what git is then run in.
         let repo = &termorcharness_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
-        if start.mode.sandboxed() {
-            let slot = self.config.data_dir.join("worktrees").join(task_id);
-            self.check_grants(task_id, &slot, &git::common_dir(repo)?)?;
-        }
+        self.check_worktree_start(repo, task_id, &start)?;
         let (worktree_path, scratch) = self.worktree_slot(repo, task_id)?;
         let worktree = Worktree::create_at(repo, &worktree_path, task_id, base, checkout)?;
         // The folder the session was opened on, inside the repository: its rules count too.
         let dir = rules::relative_dir(&worktree.repo, repo);
         let rules = (dir.as_str(), user);
         self.start_task(worktree, scratch, task_id, python, None, start, rules)
+    }
+
+    /// Whether anything of a task starting in `mode` under `system` runs confined: its
+    /// kernel, in the mode the system's ceiling leaves, or its engine (`engine.sandbox`).
+    /// A sub-agent's or a reviewer's kernel is confined whatever the mode: the profile
+    /// check at their launch holds them (`sandbox::check_profile`).
+    pub(super) fn confined_start(
+        &self,
+        mode: PermissionMode,
+        system: Option<&BoundSystem>,
+    ) -> bool {
+        system.map_or(mode, |system| system.mode(mode)).sandboxed()
+            || crate::engine::engine_sandboxed(&self.config.flags)
+    }
+
+    /// [`Self::check_grants`] of a worktree task about to be made in `repo` (resolved):
+    /// its worktree's place and the `.git` git runs in, before anything is written.
+    pub(super) fn check_worktree_start(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        start: &Start,
+    ) -> Result<(), HarnessError> {
+        if !self.confined_start(start.mode, start.system.as_ref()) {
+            return Ok(());
+        }
+        let slot = self.config.data_dir.join("worktrees").join(task_id);
+        self.check_grants(task_id, &slot, &git::common_dir(repo)?)
     }
 
     /// Where the worktree of `task_id` goes, and its scratch directory, once
@@ -733,7 +758,7 @@ impl Harness {
         self.check_folder(dir)?;
         let git_dir = folder_history(&self.config.data_dir, dir)?;
         // Before its history, snapshot or journal: a refused folder leaves nothing behind.
-        if start.mode.sandboxed() {
+        if self.confined_start(start.mode, start.system.as_ref()) {
             self.check_grants(task_id, dir, &git_dir)?;
         }
         let scratch = self.scratch(task_id)?;
@@ -813,6 +838,8 @@ impl Harness {
         if git_dir.exists() {
             return Err(HarnessError::TaskExists(task_id.into()));
         }
+        // Before its snapshot: a reviewer's read-only kernel is confined even here.
+        self.check_grants(task_id, repo, &git_dir)?;
         let worktree = Worktree::in_place(repo, &git_dir, task_id)?;
         let start = Start::new(PermissionMode::default(), identity);
         self.start_task(worktree, scratch, task_id, python, None, start, ("", user))
@@ -997,9 +1024,8 @@ impl Harness {
         ];
         let shared = [data.join("repos"), data.join(SESSIONS)];
         for (root, planned) in [(folder, &own), (git_dir, &shared)] {
-            let Some(root) = canonical(root) else {
-                continue;
-            };
+            // Not made yet (a worktree to come): judged where it will be, links resolved.
+            let root = sandbox::resolve_existing(root);
             sandbox::refuse_enclosing(&root, &data).map_err(KernelError::Sandbox)?;
             if root.starts_with(&data) && !planned.iter().any(|place| root.starts_with(place)) {
                 return Err(KernelError::Sandbox(sandbox::SandboxError::InvalidPath(format!(

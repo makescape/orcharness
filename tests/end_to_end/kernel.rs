@@ -937,8 +937,8 @@ fn a_kernel_is_granted_nothing_around_the_data_nor_an_account_folder_in_it() {
         .is_empty());
 }
 
-/// A task started in full access in a folder holding the data (its kernel unconfined
-/// reads it anyway) cannot then confine its kernel there: the switch is refused and the
+/// A task started in full access with `engine.sandbox` off in a folder holding the data
+/// (nothing confined reads it) cannot then confine its kernel there: the switch is refused and the
 /// mode stays.
 #[test]
 fn a_kernel_never_becomes_confined_in_a_folder_holding_the_data_directory() {
@@ -946,11 +946,8 @@ fn a_kernel_never_becomes_confined_in_a_folder_holding_the_data_directory() {
         return;
     }
     let dir = tempdir();
-    let harness = harness(
-        dir.path(),
-        Arc::new(StaticApprover(Decision::Allow)),
-        Arc::new(Collect::default()),
-    );
+    // Nothing confined at the start: a full-access kernel and no engine profile.
+    let harness = with_flags(dir.path(), &["engine.sandbox=off"]);
     let mut task = harness
         .create_task_in_folder_with(dir.path(), "full-1", PermissionMode::Full, None)
         .unwrap();
@@ -961,4 +958,121 @@ fn a_kernel_never_becomes_confined_in_a_folder_holding_the_data_directory() {
     assert!(error.contains("données de termorcharness"), "{error}");
     assert_eq!(task.mode(), PermissionMode::Full);
     harness.close_task(task).unwrap();
+}
+
+fn with_flags(dir: &std::path::Path, flags: &[&str]) -> Harness {
+    crate::support::harness_with_flags(dir, flags, Arc::new(Collect::default()))
+}
+
+/// Full access asked, but its engine confined (`engine.sandbox`, on by default): the
+/// folder holding the data is refused before anything of the task is written.
+#[test]
+fn a_full_access_task_whose_engine_is_confined_is_refused_before_anything_is_written() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let harness = with_flags(dir.path(), &[]);
+    let error = harness
+        .create_task_in_folder_with(dir.path(), "full-early", PermissionMode::Full, None)
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("données de termorcharness"), "{error}");
+    assert!(harness
+        .journal()
+        .task_events("full-early")
+        .unwrap()
+        .is_empty());
+    assert!(!dir.path().join("data/repos").exists());
+}
+
+/// A task made with nothing confined (full access, `engine.sandbox` off), its `.git`
+/// around the data, as a former build allowed: once its engine is confined, neither
+/// its fork nor its reopening writes anything before being refused.
+#[test]
+fn a_fork_or_a_reopening_around_the_data_is_refused_before_anything_is_written() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let data = repo.join(".git/termorcharness");
+    let open = |flags: &[&str]| {
+        let mut config = HarnessConfig::new(&data);
+        let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+        config.flags = termorcharness::flags::Flags::load(&data, None, &flags).unwrap();
+        Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(Collect::default()),
+        )
+        .unwrap()
+    };
+    let harness = open(&["engine.sandbox=off"]);
+    let mut task = harness
+        .create_task_with(&repo, "old-1", "main", PermissionMode::Full, None)
+        .unwrap();
+    cell(&harness, &mut task, "open('a.txt', 'w').write('a')");
+    harness.close_task(task).unwrap();
+    drop(harness);
+
+    let harness = open(&[]);
+    let error = harness
+        .fork_task("old-1", "1", "fork-1")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("données de termorcharness"), "{error}");
+    assert!(harness.journal().task_events("fork-1").unwrap().is_empty());
+    assert!(!data.join("worktrees/fork-1").exists());
+    let reopened = |harness: &Harness| {
+        harness
+            .journal()
+            .task_events("old-1")
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "task.reopened")
+            .count()
+    };
+    let before = reopened(&harness);
+    let error = harness
+        .reopen_task("old-1")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("données de termorcharness"), "{error}");
+    assert_eq!(reopened(&harness), before);
+}
+
+/// `worktrees` a link to an account's folder in the data: the worktree to come is
+/// judged where the link leads, and refused before git makes it there.
+#[cfg(unix)]
+#[test]
+fn a_worktree_to_come_is_judged_where_it_will_be() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let data = dir.path().join("data");
+    let account = data.join("codex-home");
+    std::fs::create_dir_all(&account).unwrap();
+    std::os::unix::fs::symlink(&account, data.join("worktrees")).unwrap();
+    let harness = with_flags(dir.path(), &[]);
+    let error = harness
+        .create_task(&repo, "linked-1", "main")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("hors des dossiers de cette session"),
+        "{error}"
+    );
+    assert!(harness
+        .journal()
+        .task_events("linked-1")
+        .unwrap()
+        .is_empty());
+    assert!(!account.join("linked-1").exists());
 }
