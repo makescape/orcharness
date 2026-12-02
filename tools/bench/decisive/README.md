@@ -10,7 +10,7 @@ measures two termorcharness workflows (solo and delegation) through `termorcharn
 The external Codex CLI control can be selected independently with
 `--codex-baseline`.
 
-One campaign meant to settle three questions that the existing benchmarks leave open (`BENCH.md`, "What the
+One campaign meant to settle three questions that the existing benchmarks leave open (`BENCH.md` (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), "What the
 benchmark does not yet tell us"). Everything below is fixed **before** the first model call: the arms, the
 corpora, the number of repetitions, the order, the statistics and the decision rules. `protocol.json` is the only
 machine-readable source; `run.sh` and `decisive.py` read it. Changing a number after the first model run turns the

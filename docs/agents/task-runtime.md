@@ -160,7 +160,7 @@ Anthropic's commercial approval.
 off (`flags.json`, `TERMORCHARNESS_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `termorcharness flags set claude.sdk off`),
 which returns to `claude -p`. The decision aligns termorcharness with T3 Code, Synara and OpenCode, which drive Claude Code
 through the same SDK; it is not a measured gain: on 12/11/2026 the two transports were indistinguishable on macOS
-(`BENCH.md`, 30/30 and 20/20 runs). Native and bypass sessions, the model catalogue and the account probe still use the
+(`BENCH.md` (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), 30/30 and 20/20 runs). Native and bypass sessions, the model catalogue and the account probe still use the
 CLI directly. A bridge that is missing or does not start is an error that names the places searched and the way back,
 never a silent return to `claude -p`: `termorcharness` run from a build tree needs `TERMORCHARNESS_CLAUDE_SDK`. Not yet run on
 Windows, desktop Linux or an SSH machine; an SSH machine whose server predates the change keeps `claude -p`. Under the

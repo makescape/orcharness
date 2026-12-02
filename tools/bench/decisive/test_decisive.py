@@ -762,7 +762,7 @@ class TasksAndPlan(unittest.TestCase):
         self.assertEqual(decisive.protocol_problems(p), [])
         p["models"]["claude"]["effort"] = "low"
         self.assertIn("Claude benchmarks require Opus at medium effort", decisive.protocol_problems(p))
-        # Terminal-Bench alone runs Claude at max effort (BENCH.md, 16/11/2026).
+        # Terminal-Bench alone runs Claude at max effort (BENCH.md (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), 16/11/2026).
         self.assertEqual(p["corpora"]["tbench"]["claudeEffort"], "max")
         for effort in ("medium", None):
             q = json.loads((HERE / "protocol.json").read_text())

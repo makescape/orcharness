@@ -1302,7 +1302,7 @@ fn claude_models(identity: &EngineIdentity, data_dir: &Path) -> Result<Vec<Model
 }
 
 /// A real install entry point with a deterministic, offline installer.
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(windows), not(feature = "server")))]
 pub(crate) fn reset_installer(install: Installer) -> EngineChoice {
     let mut entry = acp::entry(&termorcharness_engine_acp::AGENTS[0]);
     entry.id = "reset-installer";

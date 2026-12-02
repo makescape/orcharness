@@ -218,7 +218,7 @@ impl HarnessHost {
         self.reset_with_client(request, &System, STOP_TIMEOUT, Some(caller), drain)
     }
 
-    #[cfg(all(test, not(windows)))]
+    #[cfg(all(test, not(windows), not(feature = "server")))]
     fn reset_with(
         &self,
         request: FactoryReset,
@@ -227,7 +227,7 @@ impl HarnessHost {
         self.reset_with_timeout(request, effects, STOP_TIMEOUT)
     }
 
-    #[cfg(all(test, not(windows)))]
+    #[cfg(all(test, not(windows), not(feature = "server")))]
     fn reset_with_timeout(
         &self,
         request: FactoryReset,
