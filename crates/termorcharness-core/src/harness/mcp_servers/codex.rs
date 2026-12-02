@@ -16,6 +16,7 @@
 //! (`codex mcp list --json`) can take its place.
 use super::format::Entry;
 use serde_json::{json, Map, Value};
+use termorcharness_mcp::redact;
 use toml::de::{DeTable, DeValue};
 use toml::Spanned;
 
@@ -51,7 +52,10 @@ pub(super) fn entries(text: &str) -> Result<Vec<Named>, String> {
         .iter()
         .map(|(name, server)| {
             let name = name.get_ref().to_string();
-            let entry = common(text, server).and_then(|server| Entry::parse(&name, &server));
+            // The server's line on the common check's refusals too.
+            let entry = common(text, server).and_then(|value| {
+                Entry::parse(&name, &value).map_err(|e| format!("{} : {e}", line(text, server)))
+            });
             (name, entry)
         })
         .collect())
@@ -72,7 +76,8 @@ fn line(text: &str, value: &Spanned<DeValue>) -> String {
     format!("ligne {}", position(text, value.span().start).0)
 }
 
-/// A server's table in the common format.
+/// A server's table in the common format. As Codex, a stdio field next to `url`, or
+/// a remote one next to `command`, refuses the server.
 fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
     let at = |value: &Spanned<DeValue>| line(text, value);
     let fields = match server.get_ref() {
@@ -94,11 +99,22 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
             _ => Err(format!("{} : {key} attend une table de chaînes", at(value))),
         }
     };
+    // A variable's name, never quoted: it may be a value written in the wrong place.
+    let variable = |name: String, value: &Spanned<DeValue>, key: &str| {
+        if redact::variable_name(&name) {
+            Ok(name)
+        } else {
+            Err(format!("{} : {key}, nom de variable invalide", at(value)))
+        }
+    };
     let mut out = Map::new();
     let mut env = Map::new();
+    let mut passed = Vec::new();
     let mut headers = Map::new();
+    let mut present: Vec<(&str, String)> = Vec::new();
     for (key, value) in fields {
         let key = key.get_ref().as_ref();
+        present.push((key, at(value)));
         match key {
             "command" | "url" => {
                 out.insert(key.into(), json!(string(value, key)?));
@@ -121,8 +137,12 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
                 None => return Err(format!("{} : enabled attend un booléen", at(value))),
             },
             "env" => {
-                for (variable, text) in strings(value, key)? {
-                    env.insert(variable, json!(text));
+                let DeValue::Table(pairs) = value.get_ref() else {
+                    return Err(format!("{} : env attend une table de chaînes", at(value)));
+                };
+                for (name, text) in pairs {
+                    let name = variable(name.get_ref().to_string(), text, key)?;
+                    env.insert(name, json!(string(text, key)?));
                 }
             }
             "env_vars" => {
@@ -130,8 +150,7 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
                     return Err(format!("{} : env_vars attend un tableau", at(value)));
                 };
                 for item in names.iter() {
-                    let variable = env_var(text, item)?;
-                    env.insert(variable.clone(), json!(format!("${{{variable}}}")));
+                    passed.push(variable(env_var(text, item)?, item, key)?);
                 }
             }
             "http_headers" => {
@@ -140,19 +159,45 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
                 }
             }
             "env_http_headers" => {
-                for (header, variable) in strings(value, key)? {
-                    headers.insert(header, json!(format!("${{{variable}}}")));
+                let DeValue::Table(pairs) = value.get_ref() else {
+                    return Err(format!("{} : {key} attend une table de chaînes", at(value)));
+                };
+                for (header, name) in pairs {
+                    let name = variable(string(name, key)?, name, key)?;
+                    headers.insert(header.get_ref().to_string(), json!(format!("${{{name}}}")));
                 }
             }
             "bearer_token_env_var" => {
-                let variable = string(value, key)?;
-                headers.insert(
-                    "Authorization".into(),
-                    json!(format!("Bearer ${{{variable}}}")),
-                );
+                let name = variable(string(value, key)?, value, key)?;
+                headers.insert("Authorization".into(), json!(format!("Bearer ${{{name}}}")));
             }
             _ => {}
         }
+    }
+    let conflicts: &[&str] = if out.contains_key("command") {
+        &[
+            "url",
+            "http_headers",
+            "env_http_headers",
+            "bearer_token_env_var",
+        ]
+    } else if out.contains_key("url") {
+        &["args", "env", "env_vars", "cwd"]
+    } else {
+        &[]
+    };
+    if let Some((key, at)) = present.iter().find(|(k, _)| conflicts.contains(k)) {
+        let transport = if out.contains_key("command") {
+            "command"
+        } else {
+            "url"
+        };
+        return Err(format!("{at} : {key} ne va pas avec {transport}"));
+    }
+    // As Codex, a value written in `env` wins over the same variable passed through.
+    for name in passed {
+        let reference = json!(format!("${{{name}}}"));
+        env.entry(name).or_insert(reference);
     }
     if !env.is_empty() {
         out.insert("env".into(), Value::Object(env));
@@ -170,6 +215,12 @@ fn env_var(text: &str, item: &Spanned<DeValue>) -> Result<String, String> {
     match item.get_ref() {
         DeValue::String(name) => Ok(name.to_string()),
         DeValue::Table(fields) => {
+            if fields
+                .iter()
+                .any(|(k, _)| !matches!(k.get_ref().as_ref(), "name" | "source"))
+            {
+                return Err(format!("{at} : env_vars, champ inconnu"));
+            }
             let field = |wanted: &str| {
                 fields
                     .iter()
@@ -341,6 +392,58 @@ command = "x"
         assert_eq!(
             server(remote, "g").unwrap_err(),
             "ligne 3 : env_vars, seule la source local est lue"
+        );
+    }
+
+    #[test]
+    fn a_server_codex_would_refuse_is_left_out_with_its_line_only() {
+        // A variable's name that is not one is never quoted.
+        let names = "[mcp_servers.a]\ncommand = \"a\"\nenv_vars = [{ name = \"synthetic secret\", source = \"local\" }]\n[mcp_servers.b]\ncommand = \"b\"\nenv = { \"synthetic secret\" = \"x\" }\n[mcp_servers.c]\nurl = \"https://c.example\"\nbearer_token_env_var = \"synthetic secret\"\n";
+        let refused = found(names);
+        assert_eq!(
+            refused[0].1.as_ref().unwrap_err(),
+            "ligne 3 : env_vars, nom de variable invalide"
+        );
+        assert_eq!(
+            refused[1].1.as_ref().unwrap_err(),
+            "ligne 6 : env, nom de variable invalide"
+        );
+        assert_eq!(
+            refused[2].1.as_ref().unwrap_err(),
+            "ligne 9 : bearer_token_env_var, nom de variable invalide"
+        );
+        // The common check's refusal keeps the server's line.
+        let empty = found("model = \"x\"\n[mcp_servers.d]\ncommand = \"\"\n");
+        let reason = empty[0].1.as_ref().unwrap_err();
+        assert!(reason.starts_with("ligne 2 : d : "), "{reason}");
+        // An unknown field of an `env_vars` table, a typo of `source` included.
+        let typo = "[mcp_servers.e]\ncommand = \"e\"\nenv_vars = [{ name = \"TOKEN\", soruce = \"remote\" }]\n";
+        assert_eq!(
+            server(typo, "e").unwrap_err(),
+            "ligne 3 : env_vars, champ inconnu"
+        );
+        // Two transports: Codex refuses `url` next to `command`, `args` next to `url`.
+        let both = "mcp_servers.f.command = \"f\"\nmcp_servers.f.url = \"https://f.example\"\n";
+        assert_eq!(
+            server(both, "f").unwrap_err(),
+            "ligne 2 : url ne va pas avec command"
+        );
+        let args = "[mcp_servers.g]\nurl = \"https://g.example\"\nargs = []\n";
+        assert_eq!(
+            server(args, "g").unwrap_err(),
+            "ligne 3 : args ne va pas avec url"
+        );
+    }
+
+    #[test]
+    fn a_value_written_in_env_wins_over_the_variable_passed_through() {
+        let text = "[mcp_servers.a]\ncommand = \"a\"\nenv.OTHER = \"stable\"\nenv_vars = [\"TOKEN\", \"HOME_DIR\"]\nenv.TOKEN = \"project-token\"\n";
+        assert_eq!(
+            server(text, "a").unwrap(),
+            json!({
+                "command": "a",
+                "env": { "OTHER": "stable", "TOKEN": "project-token", "HOME_DIR": "${HOME_DIR}" },
+            })
         );
     }
 
