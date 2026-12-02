@@ -179,6 +179,57 @@ fn a_signed_in_home_never_touches_the_cli_login() {
     );
 }
 
+/// The bench's access token (`given_login`) goes through the borrowed path: sent to
+/// app-server for this connection, nothing written, no refresh asked of anyone.
+#[test]
+fn a_given_access_token_is_borrowed_and_never_renewed() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+        return;
+    };
+    let token = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.fake";
+    fake.config.given_login = Some(auth::CliLogin {
+        access_token: token.into(),
+        account_id: "acct-fake".into(),
+    });
+    let mut server = fake.config.connect().unwrap();
+    assert!(server.borrows_cli_login());
+    assert!(auth::account(&mut server).unwrap().is_chatgpt());
+    let start = &fake.received("account/login/start")["params"];
+    assert_eq!(start["type"], "chatgptAuthTokens");
+    assert_eq!(start["accessToken"], token);
+    assert_eq!(start["chatgptAccountId"], "acct-fake");
+    assert!(!fake.config.codex_home.join("auth.json").exists());
+    // Codex asking for a new token mid-run gets a clear refusal, nothing is started.
+    let error = fake.config.renew_cli_login().unwrap_err().to_string();
+    assert!(error.contains("jeton d'accès ChatGPT expiré"), "{error}");
+    assert!(!format!("{:?}", fake.config).contains(token));
+}
+
+/// An expired access token is refused before app-server is asked to use it.
+#[test]
+fn an_expired_given_access_token_is_refused_at_start() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+        return;
+    };
+    fake.config.given_login = Some(auth::CliLogin {
+        access_token: "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.x".into(),
+        account_id: "acct-fake".into(),
+    });
+    let error = fake.config.connect().err().unwrap().to_string();
+    assert!(error.contains("jeton d'accès ChatGPT expiré"), "{error}");
+    let sent: Vec<Value> = fake
+        .log()
+        .into_iter()
+        .filter_map(|e| e.get("received").cloned())
+        .collect();
+    assert!(
+        !sent.iter().any(|m| m["method"] == "account/login/start"),
+        "{sent:?}"
+    );
+}
+
 #[test]
 fn engine_refuses_to_start_without_a_chatgpt_account() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

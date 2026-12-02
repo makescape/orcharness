@@ -213,6 +213,11 @@ Options
                         de claude setup-token de l'opérateur, lu dans VAR, retiré de l'environnement,
                         donné à Claude Code comme CLAUDE_CODE_OAUTH_TOKEN, masqué (seul son nom est
                         journalisé). Exclut --claude-api-key-env
+  --codex-access-token-env <VAR> --codex-account-id-env <VAR>
+                        Banc seulement (--features tbench, refusé ailleurs) : codex@termorcharness avec un
+                        jeton d'accès ChatGPT et son compte, lus dans ces variables, retirées de
+                        l'environnement ; prêtés à Codex sans jeton de renouvellement, jamais écrits,
+                        jeton masqué (seul son nom est journalisé). Jeton expiré : refusé
   --cases <dossier>     Dossier des cas d'usage (défaut : crates/termorcharness-bench/fixtures)
   --engine <moteur>     Moteur de run et usecase (défaut codex@termorcharness)
   --engines <a,b…>      bench : moteurs comparés (défaut : les quatre)

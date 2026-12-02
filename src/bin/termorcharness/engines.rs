@@ -123,14 +123,21 @@ fn capabilities(
 }
 
 /// The key of `--claude-api-key-env` (or, bench binary only, the token of
-/// `--claude-oauth-token-env`) is known to the task before its engine starts: masked
-/// like a `.env` value in everything the model and the journal get.
+/// `--claude-oauth-token-env` or `--codex-access-token-env`) is known to the task before
+/// its engine starts: masked like a `.env` value in everything the model and the journal get.
 pub fn mask_api_key(
     options: &Options,
     kind: EngineKind,
     harness: &Harness,
     task: &mut Task,
 ) -> Result<(), String> {
+    if matches!(kind, EngineKind::Termorcharness | EngineKind::Codex) {
+        if let Some((source, token)) = options.codex_secret() {
+            harness
+                .add_known_secrets(task, &source, [&token])
+                .map_err(|e| e.to_string())?;
+        }
+    }
     let given = options.claude_api_key_env.is_some() || options.claude_oauth_token_env.is_some();
     if !given || !kind.is_claude() {
         return Ok(());

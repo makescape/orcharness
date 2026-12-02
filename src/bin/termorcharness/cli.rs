@@ -63,6 +63,15 @@ pub struct Options {
     /// Its value, taken once at start ([`Options::take_oauth_token`]).
     #[cfg(feature = "tbench")]
     pub claude_oauth_token: Option<SecretValue>,
+    /// `--codex-access-token-env` and `--codex-account-id-env`: the variables of this process
+    /// holding a ChatGPT access token and its account id, codex@termorcharness's login without
+    /// its refresh token (the bench's trial container never gets `auth.json`). Bench binary
+    /// only (`tbench`): the default CLI refuses both options.
+    pub codex_access_token_env: Option<String>,
+    pub codex_account_id_env: Option<String>,
+    /// Their values, taken once at start ([`Options::take_codex_login`]).
+    #[cfg(feature = "tbench")]
+    pub codex_login: Option<termorcharness::codex::auth::CliLogin>,
     pub cases: Option<PathBuf>,
     pub engine: Option<String>,
     pub engines: Option<String>,
@@ -268,6 +277,12 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--claude-oauth-token-env" => {
                 options.claude_oauth_token_env = Some(value("--claude-oauth-token-env")?)
             }
+            "--codex-access-token-env" => {
+                options.codex_access_token_env = Some(value("--codex-access-token-env")?)
+            }
+            "--codex-account-id-env" => {
+                options.codex_account_id_env = Some(value("--codex-account-id-env")?)
+            }
             "--cases" => options.cases = Some(value("--cases")?.into()),
             "--engine" => options.engine = Some(value("--engine")?),
             "--engines" => options.engines = Some(value("--engines")?),
@@ -323,13 +338,16 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     options.take_api_key()?;
     #[cfg(feature = "tbench")]
     options.take_oauth_token()?;
+    #[cfg(feature = "tbench")]
+    options.take_codex_login()?;
     Ok(options)
 }
 
 /// What `claude setup-token` prints: a Claude Code OAuth token, never an API key.
 const OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
 
-/// A variable name for `--claude-api-key-env` and `--claude-oauth-token-env`.
+/// A variable name for `--claude-api-key-env`, `--claude-oauth-token-env`,
+/// `--codex-access-token-env` and `--codex-account-id-env`.
 fn check_variable_name(option: &str, name: &str) -> Result<(), String> {
     let valid = !name.is_empty()
         && name
@@ -477,6 +495,11 @@ impl Options {
         if let Some(store) = &self.credentials {
             config.credentials_store = Some(store.clone());
         }
+        #[cfg(feature = "tbench")]
+        if let Some(login) = &self.codex_login {
+            config.given_login = Some(login.clone());
+            config.cli_home = None;
+        }
         config.model = self.model.clone();
         config.reasoning_effort = self.effort.clone();
         config.sandbox = sandbox;
@@ -574,6 +597,50 @@ impl Options {
         Ok(())
     }
 
+    /// Reads the ChatGPT access token and account id of `--codex-access-token-env` and
+    /// `--codex-account-id-env` once, before any thread, and removes both variables from this
+    /// process, as [`Options::take_api_key`] does. An expired token is refused here: nothing
+    /// can renew it.
+    #[cfg(feature = "tbench")]
+    pub fn take_codex_login(&mut self) -> Result<(), String> {
+        let (Some(token_name), Some(account_name)) =
+            (&self.codex_access_token_env, &self.codex_account_id_env)
+        else {
+            return Ok(());
+        };
+        let take = |option: &str, name: &str| {
+            let value = std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            std::env::remove_var(name);
+            value.ok_or_else(|| format!("{option} : variable {name} absente ou vide"))
+        };
+        let access_token = take("--codex-access-token-env", token_name);
+        let account_id = take("--codex-account-id-env", account_name);
+        let login = termorcharness::codex::auth::CliLogin {
+            access_token: access_token?,
+            account_id: account_id?,
+        };
+        if login.expires_within(Duration::ZERO) {
+            return Err(format!(
+                "--codex-access-token-env : {}",
+                termorcharness::codex::auth::GIVEN_LOGIN_EXPIRED
+            ));
+        }
+        self.codex_login = Some(login);
+        Ok(())
+    }
+
+    /// The access token of `--codex-access-token-env`, to be masked in the task like a key.
+    pub fn codex_secret(&self) -> Option<(String, SecretValue)> {
+        #[cfg(feature = "tbench")]
+        if let (Some(name), Some(login)) = (&self.codex_access_token_env, &self.codex_login) {
+            return Some((name.clone(), SecretValue::new(login.access_token.clone())));
+        }
+        None
+    }
+
     /// The key of `--claude-api-key-env`, kept in memory only: set last on Claude Code's
     /// cleaned environment as [`termorcharness::claude::API_KEY_ENV`] and masked in the
     /// task ([`crate::engines::mask_api_key`]). Never an OAuth token outside the bench
@@ -635,6 +702,20 @@ impl Options {
                 return Err("--claude-api-key-env et --claude-oauth-token-env s'excluent : une seule identité pour Claude Code".into());
             }
         }
+        match (&self.codex_access_token_env, &self.codex_account_id_env) {
+            (None, None) => {}
+            (Some(token), Some(account)) => {
+                if !cfg!(feature = "tbench") {
+                    return Err("--codex-access-token-env : binaire de banc seulement (compilé avec --features tbench)".into());
+                }
+                check_variable_name("--codex-access-token-env", token)?;
+                check_variable_name("--codex-account-id-env", account)?;
+                if token == account {
+                    return Err("--codex-access-token-env et --codex-account-id-env : deux variables distinctes".into());
+                }
+            }
+            _ => return Err("--codex-access-token-env et --codex-account-id-env vont ensemble : le jeton et son compte ChatGPT".into()),
+        }
         Ok(())
     }
 
@@ -666,6 +747,9 @@ impl Options {
         }
         if let Some(name) = &self.claude_oauth_token_env {
             options.insert("claudeOauthTokenEnv".into(), name.clone().into());
+        }
+        if let Some(name) = &self.codex_access_token_env {
+            options.insert("codexAccessTokenEnv".into(), name.clone().into());
         }
         options
     }
@@ -972,5 +1056,87 @@ mod tests {
         let secret = options.claude_secret_env().unwrap();
         assert_eq!(secret.names(), ["CLAUDE_CODE_OAUTH_TOKEN"]);
         assert!(!format!("{secret:?} {:?}", options.claude_oauth_token).contains("FAKE"));
+    }
+
+    fn codex_login_named(token: &str, account: &str) -> Vec<String> {
+        [
+            "run",
+            "--codex-access-token-env",
+            token,
+            "--codex-account-id-env",
+            account,
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect()
+    }
+
+    /// The default CLI never takes a ChatGPT token from its environment: refused before
+    /// anything reads the variables.
+    #[cfg(not(feature = "tbench"))]
+    #[test]
+    fn the_default_cli_never_takes_a_codex_access_token() {
+        std::env::set_var("TERMORCHARNESS_TEST_CODEX_DEFAULT_0", "eyJ.e30.x");
+        let args = codex_login_named(
+            "TERMORCHARNESS_TEST_CODEX_DEFAULT_0",
+            "TERMORCHARNESS_TEST_CODEX_DEFAULT_1",
+        );
+        let Err(error) = parse_from(args.into_iter()) else {
+            panic!("--codex-access-token-env accepted outside the bench binary");
+        };
+        assert!(error.contains("binaire de banc seulement"), "{error}");
+        assert!(std::env::var_os("TERMORCHARNESS_TEST_CODEX_DEFAULT_0").is_some());
+        std::env::remove_var("TERMORCHARNESS_TEST_CODEX_DEFAULT_0");
+        assert!(Options::default().codex_secret().is_none());
+    }
+
+    /// Bench binary: the token and its account are read once, removed from the environment a
+    /// kernel would inherit, given to Codex as a borrowed login and masked in the task.
+    #[cfg(feature = "tbench")]
+    #[test]
+    fn the_bench_cli_takes_a_codex_access_token_once() {
+        let parse = |args: Vec<String>| parse_from(args.into_iter());
+        let one = Options {
+            codex_access_token_env: Some("TOKEN".into()),
+            ..Options::default()
+        };
+        assert!(one.check_bench_options().is_err());
+        assert!(parse(codex_login_named("token", "ACCOUNT")).is_err());
+        let token = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.FAKE";
+        std::env::set_var("TERMORCHARNESS_TEST_CODEX_SET_0", token);
+        std::env::set_var("TERMORCHARNESS_TEST_CODEX_SET_1", "acct-fake");
+        let options = parse(codex_login_named(
+            "TERMORCHARNESS_TEST_CODEX_SET_0",
+            "TERMORCHARNESS_TEST_CODEX_SET_1",
+        ))
+        .unwrap();
+        assert!(std::env::var_os("TERMORCHARNESS_TEST_CODEX_SET_0").is_none());
+        assert!(std::env::var_os("TERMORCHARNESS_TEST_CODEX_SET_1").is_none());
+        assert_eq!(
+            options.run_options()["codexAccessTokenEnv"],
+            "TERMORCHARNESS_TEST_CODEX_SET_0"
+        );
+        let (source, secret) = options.codex_secret().unwrap();
+        assert_eq!(source, "TERMORCHARNESS_TEST_CODEX_SET_0");
+        assert_eq!(secret.expose(), token);
+        assert!(!format!("{secret:?} {:?}", options.codex_login).contains("FAKE"));
+        let login = options.codex_login.clone().unwrap();
+        assert_eq!(login.account_id, "acct-fake");
+        // An expired token: refused with its reason, removed, never shown.
+        std::env::set_var(
+            "TERMORCHARNESS_TEST_CODEX_SET_2",
+            "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.FAKE",
+        );
+        std::env::set_var("TERMORCHARNESS_TEST_CODEX_SET_3", "acct-fake");
+        let Err(error) = parse(codex_login_named(
+            "TERMORCHARNESS_TEST_CODEX_SET_2",
+            "TERMORCHARNESS_TEST_CODEX_SET_3",
+        )) else {
+            panic!("expired token accepted");
+        };
+        assert!(error.contains("jeton d'accès ChatGPT expiré"), "{error}");
+        assert!(!error.contains("FAKE"), "{error}");
+        assert!(std::env::var_os("TERMORCHARNESS_TEST_CODEX_SET_2").is_none());
+        assert!(std::env::var_os("TERMORCHARNESS_TEST_CODEX_SET_3").is_none());
     }
 }

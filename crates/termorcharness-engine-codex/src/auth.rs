@@ -53,6 +53,18 @@ pub struct CliLogin {
     pub account_id: String,
 }
 
+/// Never the token nor the account: a configuration holding a login may be printed.
+impl std::fmt::Debug for CliLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CliLogin { .. }")
+    }
+}
+
+/// Why a login handed over without its refresh token ([`crate::CodexConfig::given_login`])
+/// stops serving: nothing here can renew it.
+pub const GIVEN_LOGIN_EXPIRED: &str = "jeton d'accès ChatGPT expiré : fourni sans jeton de renouvellement \
+     (--codex-access-token-env), termorcharness ne le renouvelle pas ; relancer avec un jeton frais";
+
 /// Where the Codex CLI keeps its login.
 pub fn cli_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
