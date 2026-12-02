@@ -56,7 +56,7 @@ def protocol_problems(p: dict) -> list:
     if p.get("format") != "termorcharness-decisive/1":
         problems.append("format is not termorcharness-decisive/1")
     claude = (p.get("models") or {}).get("claude") or {}
-    # Repository rule (BENCH.md, 09/11/2026): Claude benchmarks use Opus at medium effort, except
+    # Repository rule (BENCH.md (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), 09/11/2026): Claude benchmarks use Opus at medium effort, except
     # Terminal-Bench, which runs Opus at max effort (owner's decision, 16/11/2026).
     if not str(claude.get("model", "")).startswith("claude-opus-") or claude.get("effort") != "medium":
         problems.append("Claude benchmarks require Opus at medium effort")

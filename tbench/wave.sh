@@ -5,8 +5,9 @@
 # Optional environment (defaults reproduce the 1/11 audit): DATASET (Harbor dataset), TASK_PREFIX (task name
 # prefix in -i filters), TASKS (downloaded task directory, used without a pattern), JOBS (Harbor jobs directory),
 # BIN (Linux binaries), K (attempts per task), N (concurrent trials), ENGINE (codex, default, or claude: claude@termorcharness
-# with CLAUDE_MODEL, TB_CLAUDE_EFFORT or CLAUDE_EFFORT (max by default: Terminal-Bench rule, BENCH.md 16/11/2026), CLAUDE_VERSION, the
-# Claude Code installed in each container, and CLAUDE_AUTH,
+# with CLAUDE_MODEL, TB_CLAUDE_EFFORT or CLAUDE_EFFORT (max by default, see
+# tools/bench/decisive/README.md#engine-versions-and-models), CLAUDE_VERSION (the Claude Code installed in each
+# container), and CLAUDE_AUTH,
 # api-key with the operator's ANTHROPIC_API_KEY or oauth with his CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`,
 # passed through by Harbor as for its claude-code agent, see tbench/termorcharness_agent.py and tbench/temoin-claude.sh).
 # H3 arms (tools/bench/decisive/README.md, G2): FLAGS (termorcharness flags, comma-separated, replacing the agent's default

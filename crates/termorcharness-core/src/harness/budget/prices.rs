@@ -1,6 +1,7 @@
 //! Public API prices per model, the only table of them in termorcharness: the cost of a
-//! task is an API-equivalent cost, as `harness/BENCH.md` computes it, even on a
-//! subscription. A model absent from the table has no price: never one guessed.
+//! task is an API-equivalent cost even on a subscription (see
+//! `docs/agents/budgets-and-places.md#budgets-and-engine-places`). A model absent
+//! from the table has no price: never one guessed.
 //!
 //! A price may have tiers by prompt size: a request whose prompt is over a tier's
 //! threshold is billed wholly at that tier's rates.
@@ -68,13 +69,15 @@ pub(super) struct Prices {
 /// platform documentation, read 2026-11-13: every Claude row below, cache reads
 /// included; Claude Opus 5 and Claude Opus 4.8 added 2026-11-22, the models Claude
 /// Code fell back to after Opus 5.5 refusals with `claude.refusal_fallback` (Opus 4.8
-/// for a `cyber` refusal); cache writes at 1.25× the input for 5 minutes and 2× for one hour,
-/// which the costs Claude Code journaled confirm for Opus 5.5 in `BENCH.md`),
-/// OpenAI through LiteLLM as Harbor counts Codex (`BENCH.md`, Terminal-Bench);
+/// for a `cyber` refusal); cache writes at 1.25× the input for 5 minutes and 2× for one hour),
+/// OpenAI through LiteLLM as Harbor counts Codex (see
+/// `tools/bench/decisive/README.md#what-is-measured-and-from-where`);
 /// gpt-6.2-sol and gpt-6.2-astra from OpenAI's API pricing page and model pages,
 /// read 2026-11-26 (standard tier), with their long-context rate ([`LONG_CONTEXT`]).
 /// Not known for either: their cache writes (30 min and 12 h), whose tokens leave the
 /// cost unknown.
+///
+/// Claude Code's journaled Opus 5.5 costs matched the one-hour cache rate.
 ///
 /// Read 2026-12-01 on https://platform.claude.com/docs/en/about-claude/pricing (model
 /// pricing, fast mode pricing, prompt caching): Claude Haiku 5.5 (with its tier over
@@ -504,7 +507,8 @@ mod tests {
 
     #[test]
     fn a_known_model_is_priced_by_kind_of_token() {
-        // 4 + 0.20 + 8 + 20, BENCH.md's decomposition of Opus 5.5.
+        // Opus 5.5 costs $4 for input, $0.20 for cache reads, $8 for one-hour cache writes
+        // and $20 for output per million tokens.
         let opus = cost(&usage(Some("claude-opus-5-5"))).unwrap();
         assert!((opus - 32.2).abs() < 1e-9, "{opus}");
         let prefixed = cost(&usage(Some("anthropic/claude-opus-5-5"))).unwrap();

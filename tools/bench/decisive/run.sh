@@ -442,7 +442,7 @@ harbor_command() { # runner corpus job arm: fills CMD (tasks are appended by the
     wave-claude) CMD=("${env[@]}" "${claude[@]}" ENGINE=claude "BIN=$TB_BIN_DIR" "$ROOT/tbench/wave.sh" "$job") ;;
     *) fail 4 "exécuteur $runner non disponible (bras bloqué)" ;;
   esac
-  # BENCH.md, wave 2: the Mac slept and Harbor lost three tasks per side; keep the machine awake.
+  # BENCH.md (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), wave 2: the Mac slept and Harbor lost three tasks per side; keep the machine awake.
   if command -v caffeinate >/dev/null 2>&1; then CMD=(caffeinate -i -s "${CMD[@]}"); fi
 }
 show() { printf '  $'; printf ' %q' "$@"; printf '%s\n' "${TAIL:-}"; }
