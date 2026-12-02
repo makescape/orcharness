@@ -217,8 +217,9 @@ execute, is passed over for the one shipped with the application. On Unix the di
 inode, modification time and `ctime` of the file (which every write moves and `touch` cannot set back); on Windows at
 every choice. The bridge is chosen by its path, and the sandbox launches it by that path: right before each launch it
 is checked again (`sdk::still_speaks`), and a bridge replaced since, that answers another protocol at `initialize`, or
-whose output closes before it answers (an older build refusing an argument it does not know), makes that launch fall
-back once to the shipped bridge (`sdk::shipped`), with a log line; never when
+that ends before it answers (its output closes, or its input is closed when the request is written: `EPIPE`; an
+older build refusing an argument it does not know), makes that launch fall back once to the shipped bridge
+(`sdk::shipped`), with a log line that names the kind of refusal only, never the bridge's stderr (a key may be there); never when
 `TERMORCHARNESS_CLAUDE_SDK` names the bridge. Whatever installs a bridge in `runtime/claude-sdk` must copy its
 `bridge.json` with it.
 

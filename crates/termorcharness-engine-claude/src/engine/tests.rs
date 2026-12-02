@@ -399,14 +399,19 @@ fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
         std::fs::write(folder.join(crate::sdk::METADATA), metadata.to_string()).unwrap();
         path
     };
+    // Each reads the `initialize` request, then ends: its output closes first, every time.
     let chosen = bridge(
         "data",
-        "#!/bin/sh\necho \"error: unknown option '--termorcharness-sdk-harness-compaction'\" >&2\nexit 2\n"
-            .into(),
+        format!(
+            "#!/bin/sh\nread line\necho \"error: unknown option '--termorcharness-sdk-harness-compaction' {FAKE_KEY}\" >&2\nexit 2\n"
+        ),
     );
     let shipped = bridge(
         "shipped",
-        format!("#!/bin/sh\necho ran >> '{}'\nexit 2\n", ran.display()),
+        format!(
+            "#!/bin/sh\nread line\necho ran >> '{}'\nexit 2\n",
+            ran.display()
+        ),
     );
     let mut config = ClaudeConfig::isolated(dir.path());
     config.program = vec!["/bin/sh".into()];
@@ -425,4 +430,68 @@ fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
     let error = launched.err().expect("both bridges end at once").0 .0;
     assert!(error.starts_with(BRIDGE_ENDED), "{error}");
     assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+    // The refusal of the chosen bridge holds its stderr, a key with it: the log line does not.
+    let refused = launch_with(
+        &config,
+        dir.path(),
+        None,
+        Duration::from_secs(10),
+        &Default::default(),
+    )
+    .err()
+    .unwrap()
+    .0
+     .0;
+    assert!(refused.contains(FAKE_KEY), "{refused}");
+    let note = fallback_note(config.sdk_bridge.as_ref().unwrap(), &refused, &shipped);
+    assert!(!note.contains(FAKE_KEY), "{note}");
+    assert!(note.contains(BRIDGE_ENDED), "{note}");
+}
+
+/// A provider key as a bridge might print it on stderr.
+#[cfg(unix)]
+const FAKE_KEY: &str = "sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE";
+
+/// Both orders a bridge may end in before it answers `initialize`, each made certain: it
+/// closed its input before the request is written (`EPIPE`, the test waits for that), or it
+/// read the request and ended (its output closes). Both count as ended before the answer.
+#[cfg(unix)]
+#[test]
+fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let initialize = |process: &mut ClaudeProcess| {
+        process
+            .control_watched(
+                json!({ "subtype": "initialize" }),
+                Duration::from_secs(10),
+                &mut |_, _| Ok(false),
+                &mut || Ok(()),
+            )
+            .unwrap_err()
+    };
+    let closed_input = dir.path().join("closed");
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(format!(
+        "exec 0<&-; : > '{}'; sleep 10",
+        closed_input.display()
+    ));
+    let mut process = ClaudeProcess::spawn(command).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !closed_input.exists() {
+        assert!(Instant::now() < deadline, "entrée jamais fermée");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let error = initialize(&mut process);
+    assert!(
+        matches!(&error, StreamError::Write(e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+        "{error:?}"
+    );
+    assert!(ended_before_answer(&error));
+
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg("read line; exit 2");
+    let mut process = ClaudeProcess::spawn(command).unwrap();
+    let error = initialize(&mut process);
+    assert!(matches!(&error, StreamError::Closed(_)), "{error:?}");
+    assert!(ended_before_answer(&error));
 }

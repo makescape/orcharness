@@ -316,15 +316,35 @@ fn launch_or_shipped(
     let Some(shipped) = shipped().filter(|shipped| shipped != chosen) else {
         return Err(refused);
     };
-    eprintln!(
-        "[termorcharness] pont Claude SDK {} refusé ({}) : repli sur le pont livré {}",
-        chosen.display(),
-        refused.0 .0,
-        shipped.display()
-    );
+    eprintln!("{}", fallback_note(chosen, &refused.0 .0, &shipped));
     let mut config = config.clone();
     config.sdk_bridge = Some(shipped);
     launch_with(&config, cwd, web_search, turn_timeout, stop)
+}
+
+/// The log line of a fallback: the kind of refusal only, never the error's text, whose
+/// stderr tail may hold a provider key.
+fn fallback_note(chosen: &Path, refused: &str, shipped: &Path) -> String {
+    let kind = if refused == crate::sdk::MISMATCH {
+        crate::sdk::MISMATCH
+    } else {
+        BRIDGE_ENDED
+    };
+    format!(
+        "[termorcharness] pont Claude SDK {} refusé ({kind}) : repli sur le pont livré {}",
+        chosen.display(),
+        shipped.display()
+    )
+}
+
+/// An SDK bridge that ended before it answered: its output closed, or its input was closed
+/// when the request was written (`EPIPE`), whichever came first.
+fn ended_before_answer(error: &StreamError) -> bool {
+    match error {
+        StreamError::Closed(_) => true,
+        StreamError::Write(error) => error.kind() == std::io::ErrorKind::BrokenPipe,
+        _ => false,
+    }
 }
 
 /// Heads the error of an SDK bridge whose output closed before it answered `initialize`.
@@ -363,8 +383,8 @@ fn launch_with(
         Ok(initialized) => initialized,
         Err(StreamError::Stopped(reason)) => return Err((EngineError(reason), None)),
         Err(error) => {
-            let error = match (&error, &config.sdk_bridge) {
-                (StreamError::Closed(_), Some(_)) => format!("{BRIDGE_ENDED} : {error}"),
+            let error = match &config.sdk_bridge {
+                Some(_) if ended_before_answer(&error) => format!("{BRIDGE_ENDED} : {error}"),
                 _ => error.to_string(),
             };
             let exit = process
