@@ -128,10 +128,21 @@ impl Masker {
             .unwrap_or(0)
             .min(masked.len());
         let mut cut = masked.len() - hold;
-        // A continuation byte (0b10xxxxxx) at the cut: its character began before it.
-        for _ in 0..3 {
-            if cut > 0 && cut < masked.len() && masked[cut] & 0xC0 == 0x80 {
-                cut -= 1;
+        // The character the cut would split is held back whole: the last byte before the
+        // cut that is not a continuation (0b10xxxxxx) announces its length. Invalid bytes
+        // (no such byte within reach, or a length that ends before the cut) stay as they are.
+        if let Some(start) = (cut.saturating_sub(3)..cut)
+            .rev()
+            .find(|&i| masked[i] & 0xC0 != 0x80)
+        {
+            let length = match masked[start] {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF7 => 4,
+                _ => 1,
+            };
+            if start + length > cut {
+                cut = start;
             }
         }
         self.carry = masked.split_off(cut);
@@ -872,6 +883,31 @@ mod masking_tests {
         let first = String::from_utf8(first).expect("first piece is whole UTF-8");
         let rest = String::from_utf8(rest).expect("held-back piece is whole UTF-8");
         assert_eq!(format!("{first}{rest}"), "éabcdef");
+    }
+
+    /// No secret to hold back for: a character cut between two reads still decodes whole.
+    #[test]
+    fn a_character_cut_between_two_reads_decodes_whole_without_secrets() {
+        let mut masker = Masker::new(Vec::new());
+        let bytes = "é".as_bytes();
+        let first = masker.feed(&bytes[..1]);
+        let second = masker.feed(&bytes[1..]);
+        assert!(first.is_empty());
+        assert_eq!(String::from_utf8(second).unwrap(), "é");
+        assert!(masker.finish().is_empty());
+    }
+
+    /// An invalid byte after a whole character: the character is not taken apart with it.
+    #[test]
+    fn an_invalid_byte_leaves_the_whole_character_before_it_intact() {
+        let mut masker = Masker::new(vec![SecretValue::new("12345678".into())]);
+        let mut input = "😀".as_bytes().to_vec();
+        input.push(0x80);
+        input.extend_from_slice(b"abcdef");
+        let mut out = masker.feed(&input);
+        assert_eq!(out, "😀".as_bytes());
+        out.extend(masker.finish());
+        assert_eq!(String::from_utf8_lossy(&out), "😀\u{FFFD}abcdef");
     }
 
     /// The token is written in two pieces (two reads), and the 8 KiB cut of the tail
