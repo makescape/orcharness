@@ -460,6 +460,14 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     engines
 });
 
+/// Engines on standby, absent from this build, as `(id, name)`: Antigravity without the
+/// feature `agy`. A task that ran on one never reopens (`HarnessConfig::standby_engines`),
+/// and an instance of one is not listed.
+#[cfg(not(feature = "agy"))]
+pub const STANDBY: &[(&str, &str)] = &[("agy", "Antigravity")];
+#[cfg(feature = "agy")]
+pub const STANDBY: &[(&str, &str)] = &[];
+
 /// The OpenAI-compatible driver of the declarative instances (`providers::declarative`):
 /// parsed by id like an entry, but out of [`ENGINES`], so that nothing lists, offers or
 /// counts it unless `providers.declarative` is on.

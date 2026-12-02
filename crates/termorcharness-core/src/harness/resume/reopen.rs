@@ -17,6 +17,35 @@ pub struct Reopened {
 }
 
 impl Harness {
+    /// Refuses a task that ran on an engine on standby in this build
+    /// ([`crate::HarnessConfig::standby_engines`]): an `engine.<id>.…` event, or a change of
+    /// engine from or to it. Its engine is absent and its tools may have acted outside the
+    /// kernel, so no other engine takes it over. Read only: every reopen path calls it
+    /// before it journals anything.
+    pub fn refuse_standby(&self, task_id: &str) -> Result<(), HarnessError> {
+        if self.config.standby_engines.is_empty() {
+            return Ok(());
+        }
+        let events = self.journal.task_events(task_id)?;
+        for (id, name) in self.config.standby_engines {
+            let ran = events.iter().any(|e| {
+                e.kind
+                    .strip_prefix("engine.")
+                    .and_then(|kind| kind.split_once('.'))
+                    .is_some_and(|(engine, _)| engine == *id)
+                    || (e.kind == "task.engine_changed"
+                        && (e.payload["to"] == *id || e.payload["from"] == *id))
+            });
+            if ran {
+                return Err(HarnessError::Reopen(format!(
+                    "{task_id} a tourné sur {name} ({id}), en veille : cette version de \
+                     termorcharness ne le contient pas. Ouvre une nouvelle session."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Opens again a task of the journal whose worktree is still there. Refused
     /// for a task run in place, an unknown task or a worktree that is gone.
     pub fn reopen_task(&self, task_id: &str) -> Result<Reopened, HarnessError> {
@@ -31,6 +60,7 @@ impl Harness {
         engine: Option<&str>,
     ) -> Result<Reopened, HarnessError> {
         let python = self.preflight(task_id)?;
+        self.refuse_standby(task_id)?;
         let engine = super::super::RulesFor::of(engine.unwrap_or_default());
         let user = self.user_rules(engine)?;
         let events = self.journal.task_events(task_id)?;

@@ -13,6 +13,7 @@ use termorcharness::{Harness, HarnessConfig, Task};
 pub fn harness(options: &Options) -> Result<Harness, String> {
     let mut config = HarnessConfig::new(options.data_dir());
     termorcharness_host::configure_web(&mut config);
+    config.standby_engines = termorcharness_host::engines::STANDBY;
     config.flags = options.flags()?;
     config.toolchains = options.toolchains.clone();
     config.mcp_servers = options.mcp.clone();

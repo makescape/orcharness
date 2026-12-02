@@ -760,8 +760,10 @@ impl HarnessHost {
         self.refuse_during_update(engine.id())?;
         // Before anything is journaled: a task that cannot reopen leaves no admission.
         refuse_native_opencode(ready.harness.journal(), &task_id)?;
-        #[cfg(not(feature = "agy"))]
-        refuse_unbuilt_agy(ready.harness.journal(), &task_id)?;
+        ready
+            .harness
+            .refuse_standby(&task_id)
+            .map_err(|e| e.to_string())?;
         let repo = created_repo(ready.harness.journal(), &task_id)?;
         termorcharness_sandbox::require().map_err(|e| e.to_string())?;
         if let Some(identity) = identity {
@@ -1126,32 +1128,6 @@ fn refuse_native_opencode(
     Ok(())
 }
 
-/// A task that ran on Antigravity (`agy`) is not reopened by a build without it: the
-/// native agent is on standby, compiled only with the feature `agy`, and its tools acted
-/// outside the kernel, so another engine does not take its task over either.
-#[cfg(not(feature = "agy"))]
-fn refuse_unbuilt_agy(
-    journal: &termorcharness_store::journal::Journal,
-    task_id: &str,
-) -> Result<(), String> {
-    let agy = journal
-        .task_events(task_id)
-        .map_err(|e| e.to_string())?
-        .iter()
-        .any(|e| {
-            e.kind.starts_with("engine.agy.")
-                || (e.kind == "task.engine_changed"
-                    && (e.payload["to"] == "agy" || e.payload["from"] == "agy"))
-        });
-    if agy {
-        return Err(format!(
-            "la tâche {task_id} a tourné sur Antigravity (agy), en veille : cette version de \
-             termorcharness ne le contient pas, elle ne se rouvre donc pas. Ouvre une nouvelle session."
-        ));
-    }
-    Ok(())
-}
-
 /// The repository of a task that can be resumed. A worker started in another project
 /// (a removed feature) never reopens: refused here, as `reopen_task` refuses it.
 fn created_repo(
@@ -1492,7 +1468,8 @@ mod tests {
             let events = journal.task_events(task).unwrap();
             assert_eq!(events.len(), 2, "rien de journalisé : {events:?}");
         }
-        assert_eq!(refuse_unbuilt_agy(journal, "desk-codex-1"), Ok(()));
+        let harness = &host.ready_ref().unwrap().harness;
+        assert!(harness.refuse_standby("desk-codex-1").is_ok());
     }
 
     /// A journal older than the instances goes on with the one its engine and account
