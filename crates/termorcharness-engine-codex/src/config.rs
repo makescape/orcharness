@@ -71,7 +71,7 @@ pub struct CodexConfig {
     /// Program and leading args; `["codex"]` normally, a fake server in tests.
     pub program: Vec<OsString>,
     pub codex_home: PathBuf,
-    /// `keyring` (default), `file`, `auto` or `ephemeral`; `None` keeps Codex's setting.
+    /// `keyring` (default on macOS), `file` (Linux, Windows), `auto` or `ephemeral`; `None` keeps Codex's setting.
     pub credentials_store: Option<String>,
     /// `Termorcharness` also applies DISABLED_FEATURES. Web search is off in both modes.
     pub mode: Mode,
@@ -188,9 +188,17 @@ impl CodexConfig {
         Self {
             program: vec![program],
             codex_home: data_dir.join("codex-home"),
-            // An AppContainer does not reach the Credential Manager: on Windows
+            // Neither an AppContainer (Credential Manager) nor the Linux engine profile
+            // (no D-Bus session bus, no Secret Service) reaches the system keyring: there
             // the login stays in the account directory, private to the user.
-            credentials_store: Some(if cfg!(windows) { "file" } else { "keyring" }.into()),
+            credentials_store: Some(
+                if cfg!(any(windows, target_os = "linux")) {
+                    "file"
+                } else {
+                    "keyring"
+                }
+                .into(),
+            ),
             mode: Mode::Termorcharness,
             trace: false,
             extra_instructions: None,
@@ -727,6 +735,29 @@ mod tests {
             config.installed_version(),
             Err(ClientError::Spawn(_))
         ));
+    }
+
+    /// The sandboxed app-server reaches no system keyring on Linux (no D-Bus session bus)
+    /// nor on Windows (AppContainer): its login is a file of the account's home there.
+    #[test]
+    fn the_login_is_stored_where_the_sandboxed_app_server_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CodexConfig::isolated(dir.path());
+        config.mode = Mode::Native;
+        let expected = if cfg!(any(windows, target_os = "linux")) {
+            "cli_auth_credentials_store=\"file\""
+        } else {
+            "cli_auth_credentials_store=\"keyring\""
+        };
+        assert!(
+            config
+                .overrides()
+                .unwrap()
+                .iter()
+                .any(|arg| arg == expected),
+            "{:?}",
+            config.overrides()
+        );
     }
 
     /// The CLI and the bench drive the validated version alone; the app sets the one it

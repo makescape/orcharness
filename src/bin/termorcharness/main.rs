@@ -173,7 +173,8 @@ Options
   --codex-home <dir>    Réutilise un CODEX_HOME existant (ex. ~/.codex) au lieu du compte isolé
   --user-rules          Lit les règles de l'utilisateur comme Codescape : ~/.config/termorcharness/AGENTS.md,
                         puis celles de l'agent natif (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md)
-  --credentials <mode>  keyring (défaut) | file | auto : stockage des jetons par Codex
+  --credentials <mode>  keyring | file | auto : stockage des jetons par Codex
+                        (défaut : keyring sous macOS, file sous Linux et Windows)
   --claude-home <dir>   CLAUDE_CONFIG_DIR à utiliser au lieu du compte isolé
   --account <id>        Compte Claude (login, logout, status, run) : default, cli ou un compte ajouté
   --console             login Claude : facturation Anthropic Console au lieu de l'abonnement
