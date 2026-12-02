@@ -276,8 +276,36 @@ fn serve(data: &Path) -> Result<(), String> {
     host.prepare_python_env_in_background();
     let daemon = super::Daemon::new(host, build_id(), path);
     daemon.watch_socket();
+    watch_pid();
     daemon.listen(listener);
     Ok(())
+}
+
+/// A process whose end ends this daemon too, by its pid: tests name theirs, so that a
+/// daemon they start through [`start`] (out of their process group, without a parent
+/// death signal) never outlives them, whatever becomes of its data folder.
+#[cfg(unix)]
+pub const WATCH_PID_ENV: &str = "TERMORCHARNESSD_WATCH_PID";
+
+#[cfg(unix)]
+fn watch_pid() {
+    let Some(pid) = std::env::var(WATCH_PID_ENV)
+        .ok()
+        .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid > 0)
+    else {
+        return;
+    };
+    std::thread::spawn(move || loop {
+        // SAFETY: signal 0 sends nothing, it only asks whether the process exists.
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone {
+            eprintln!("termorcharnessd : processus {pid} terminé, arrêt");
+            std::process::exit(0);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    });
 }
 
 #[cfg(not(unix))]
