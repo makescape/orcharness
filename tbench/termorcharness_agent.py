@@ -137,18 +137,19 @@ BRIDGE_USAGE = "An absolute Claude Code executable is required"
 BLOCK_SCALARS = {">", "|", ">-", "|-", ">+", "|+"}
 
 
-def bridge_metadata(path: Path, bridge: Path, sdk_rs: str) -> dict:
+def bridge_metadata(path: Path, bridge: bytes, sdk_rs: str) -> dict:
     """The `bridge.json` of a bridge built for `bin_dir`, renamed for its place beside termorcharness,
-    when it gives the sha256 of `bridge` (not an older binary left beside newer metadata) and
+    when it gives the sha256 of `bridge`, the bytes that will be sent (not an older binary left
+    beside newer metadata, nor one replaced since it was read), and
     says the protocol of `sdk_rs`; otherwise the harness would pass the bridge over or refuse it
     at its first start, and every trial would fail instead of the install."""
     found = re.search(r"pub const PROTOCOL_VERSION: u64 = (\d+);", sdk_rs)
     if found is None:
         raise RuntimeError("termorcharness agent: PROTOCOL_VERSION not found in sdk.rs")
     metadata = json.loads(path.read_text())
-    if metadata.get("sha256") != hashlib.sha256(bridge.read_bytes()).hexdigest():
+    if metadata.get("sha256") != hashlib.sha256(bridge).hexdigest():
         raise RuntimeError(
-            f"termorcharness agent: {path} describes another binary than {bridge}: "
+            f"termorcharness agent: {path} describes another binary than the bridge beside it: "
             "copy the bridge and its bridge.json from the same build (cd claude-sdk && bun run build)"
         )
     if metadata.get("protocolVersion") != int(found.group(1)):
@@ -635,10 +636,13 @@ class TermorcharnessAgent(BaseInstalledAgent):
         if libc not in ("gnu", "musl"):
             raise RuntimeError("termorcharness agent: neither glibc nor musl in the image, no bridge to run")
         name = f"termorcharness-claude-sdk-x86_64-unknown-linux-{libc}"
-        bridge = self._binary(name)
+        # Read once: the bytes hashed are the bytes sent, whatever replaces the file meanwhile.
+        bridge = self._binary(name).read_bytes()
         metadata = bridge_metadata(self._binary(f"{name}.bridge.json"), bridge, SDK_RS.read_text())
-        await environment.upload_file(bridge, str(SDK_BRIDGE))
         with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / SDK_BRIDGE.name
+            local.write_bytes(bridge)
+            await environment.upload_file(local, str(SDK_BRIDGE))
             local = Path(tmp) / "bridge.json"
             local.write_text(json.dumps(metadata, indent=2) + "\n")
             await environment.upload_file(local, str(SDK_METADATA))

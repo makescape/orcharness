@@ -717,6 +717,22 @@ class ReviewArm(unittest.TestCase):
                 asyncio.run(termorcharness._install_bridge(environment))
             self.assertIn("another binary", str(refused.exception))
             self.assertEqual(environment.uploads, {})
+            # Replaced in bin_dir while it is sent: the bytes hashed are the bytes sent.
+            gnu.write_text("bridge gnu")
+            termorcharness = agent.TermorcharnessAgent(logs_dir=None, engine="claude", bin_dir=tmp, flags="claude.sdk=on")
+            as_agent_and_root(termorcharness)
+            swapping = FakeEnvironment(stdout="gnu\n", agent_stdout=started)
+            upload = swapping.upload_file
+
+            async def replaced_meanwhile(source_path, target_path):
+                gnu.write_text("a newer build")
+                await upload(source_path, target_path)
+            swapping.upload_file = replaced_meanwhile
+            asyncio.run(termorcharness._install_bridge(swapping))
+            sent = swapping.uploads[str(agent.SDK_BRIDGE)]
+            self.assertEqual(sent, "bridge gnu")
+            self.assertEqual(json.loads(swapping.uploads[str(agent.SDK_METADATA)])["sha256"],
+                             hashlib.sha256(sent.encode()).hexdigest())
 
     def test_the_journal_proves_the_reviewer_ran_and_its_requests_are_paid(self):
         def codex_usage(last_input, total_input):
