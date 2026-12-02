@@ -119,6 +119,11 @@ fn read_jsonl(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// The first user message: the workdir path, then the task.
+fn prompt(t: &Trial) -> String {
+    format!("Working directory: {}\n\nCreate out.txt", t.work.display())
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -197,8 +202,11 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     let system = t.find("system")[0].as_str().unwrap().to_string();
     assert!(system.contains("Always write tests.") && system.contains("- deploy: How to deploy."));
     assert!(!system.contains("SKILL BODY MARKER") && !system.contains("Create out.txt"));
-    assert_eq!(t.find("prompt"), [json!("Create out.txt")]);
+    // Stable prefix (PRD 06): the workdir path comes with the task, not in the system prompt.
+    assert!(!system.contains(t.work.to_str().unwrap()), "{system}");
+    assert_eq!(t.find("prompt"), [json!(prompt(&t))]);
     let env = &t.find("env")[0];
+    assert_eq!(env["CLAUDE_CODE_PROMPT_CACHE_TTL"], "5m");
     assert_eq!(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "4000");
     assert_eq!(env["DISABLE_PROMPT_CACHING"], "1");
     assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
@@ -541,6 +549,7 @@ fn credentials_stay_out_of_bash_the_journal_and_the_model() {
         [
             "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
             "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_PROMPT_CACHE_TTL",
             "DISABLE_AUTOUPDATER"
         ]
     );
@@ -778,7 +787,7 @@ fn a_relative_claude_path_names_the_callers_program_not_the_workdirs() {
     let out = t.run(&[], &[("LEANHARNESS_CLAUDE", "fake/claude")]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!decoy.join("decoy-ran").exists());
-    assert_eq!(t.find("prompt"), [json!("Create out.txt")]);
+    assert_eq!(t.find("prompt"), [json!(prompt(&t))]);
 }
 
 #[test]
@@ -896,5 +905,50 @@ fn the_summary_counts_what_model_usage_counts_beyond_the_requests() {
     assert_eq!(
         reconcile["gaps"]["input_tokens"],
         json!({"requests": 3, "result": 30})
+    );
+}
+
+#[test]
+fn cache_ttl_and_effort_reach_claude_and_the_start_line() {
+    let t = Trial::new("ttl", json!({"steps": [{"text": "Done."}]}));
+    let out = t.run(&["--cache-ttl", "1h", "--effort", "low"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let argv = t.find("argv")[0].clone();
+    let argv: Vec<&str> = argv
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let at = argv.iter().position(|a| *a == "--effort").unwrap();
+    assert_eq!(argv[at + 1], "low");
+    assert_eq!(t.find("env")[0]["CLAUDE_CODE_PROMPT_CACHE_TTL"], "1h");
+    let start = t
+        .journal()
+        .into_iter()
+        .find(|l| l["role"] == "start")
+        .unwrap();
+    assert_eq!(
+        (&start["cache_ttl"], &start["effort"]),
+        (&json!("1h"), &json!("low"))
+    );
+
+    // Without --effort, no flag and a null in the journal.
+    let t = Trial::new("ttl-default", json!({"steps": [{"text": "Done."}]}));
+    assert!(t.run(&[], &[]).status.success());
+    assert!(
+        !t.find("argv")[0]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--effort"))
+    );
+    let start = t
+        .journal()
+        .into_iter()
+        .find(|l| l["role"] == "start")
+        .unwrap();
+    assert_eq!(
+        (&start["cache_ttl"], &start["effort"]),
+        (&json!("5m"), &Value::Null)
     );
 }

@@ -34,6 +34,10 @@ pub struct Config {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
     pub cache: bool,
+    /// Prompt cache lifetime: `5m` or `1h` (PRD 06).
+    pub cache_ttl: String,
+    /// `claude --effort` level; `None`: Claude Code's default.
+    pub effort: Option<String>,
     pub max_output_bytes: usize,
     pub default_timeout: u64,
     pub max_timeout: u64,
@@ -413,6 +417,8 @@ pub mod tests {
             max_tokens: Some(10),
             temperature: None,
             cache,
+            cache_ttl: "5m".into(),
+            effort: None,
             max_output_bytes: 100,
             default_timeout: 5,
             max_timeout: 10,

@@ -22,10 +22,18 @@ est dans le workdir. Son chemin est affiché sur stderr au démarrage.
 
 Options : `--backend claude|api` (voir plus bas), `--task-file` (la consigne lue dans un fichier, hors de la liste des processus),
 `--max-tool-calls` (commandes bash exécutées au plus ; la suivante n'est pas exécutée et l'exécution s'arrête, code 3), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature` (api seulement), `--no-cache`,
+`--cache-ttl 5m|1h` (durée du cache de prompt, défaut `5m`, écrite dans la ligne `start` du journal),
+`--effort <niveau>` (claude seulement, transmis à `claude --effort`, refusé avec `--backend api`),
 `--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` / `--max-timeout` (secondes),
 `--skills-dir` (défaut `<workdir>/skills`), `--base-url` (api seulement, défaut `$ANTHROPIC_BASE_URL`),
 `--sandbox bwrap|none|docker:<conteneur>`, `--secret NOM=hôte1,hôte2`, `--allow-host hôte1,hôte2` (voir plus bas).
 `cargo run -- run` sans argument affiche l'aide complète.
+
+Préfixe stable (PRD 06) : le prompt système (consignes, `AGENTS.md`, index des skills avec des chemins
+relatifs au workdir) ne contient aucune donnée propre à l'exécution ; le chemin du workdir ouvre le premier
+message utilisateur (`Working directory: <chemin>`, puis la consigne). Deux exécutions sur deux workdirs de même
+contenu partagent ainsi le cache dès le premier tour. Backend api : `cache_control` porte `"ttl": "1h"` seulement
+avec `--cache-ttl 1h`, et une ligne `start` (`backend`, `model`, `cache_ttl`) ouvre le journal.
 
 ### Backends (PRD 05)
 
@@ -46,10 +54,11 @@ Un trait `Backend` (`src/agent.rs`) sépare ce qui dépend du fournisseur de ce 
   `tools/call` (l'appel en trop n'est pas exécuté) et `--max-turns` les requêtes au modèle : il est passé à `claude`,
   qui s'arrête avant la requête de trop (code 3), et leanharness interrompt aussi le tour s'il voit plus de requêtes
   (identifiants de message distincts) que la limite ; `--max-turns 0` ne lance pas `claude`. `--max-tokens` devient
-  `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`. Authentification : le login de l'hôte, ou
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`, `--cache-ttl` `CLAUDE_CODE_PROMPT_CACHE_TTL` (toujours posé,
+défaut `5m`), `--effort` `claude --effort`. Authentification : le login de l'hôte, ou
   le jeton de `claude setup-token` dans `CLAUDE_CODE_OAUTH_TOKEN`, passé à `claude` seulement (jamais en argv ni au
   journal, masqué partout). L'environnement de `claude` est vidé puis limité à `PATH HOME LANG TERM TMPDIR`,
-  `DISABLE_AUTOUPDATER=1` et `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (pas de bascule sur un autre modèle après un
+  `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_PROMPT_CACHE_TTL` et `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (pas de bascule sur un autre modèle après un
   refus : l'exécution reste sur `--model`, comme le moteur Claude de termorcharness par défaut) : aucune variable
   `CLAUDE*` ou `ANTHROPIC*` héritée. `--sandbox none` est refusé avec ce
   backend (bash lirait `~/.claude`). Si `claude` ne démarre pas, ou ne progresse plus pendant 120 s avant
@@ -141,12 +150,12 @@ Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <
   d'arrêt ; avec `claude`, l'usage de `message.usage` dédoublonné par `message.id`, maximum champ par champ, une
   ligne de plus par `message_id` quand il grandit après la première, la dernière faisant foi, plus
   `cache_write_5m_tokens` / `cache_write_1h_tokens` quand Claude Code les donne). Avec `claude`, une ligne `start`
-  (backend, version de Claude Code, modèle, type d'identité `apiKeySource`, outils de `system/init`) et une ligne
+  (backend, version de Claude Code, modèle, type d'identité `apiKeySource`, outils de `system/init`, `cache_ttl`, `effort`) et une ligne
   `result` (usage, `modelUsage`, `num_turns`, `total_cost_usd`) ; les requêtes vues sont relevées, modèle par
   modèle, au `modelUsage` s'il compte plus, puis, avec un seul modèle, à l'`usage` (les totaux que
   `bench/bench_results.py` tarifie) ; un écart avec les requêtes vues donne une ligne `reconcile`, et le
-  `summary` garde, champ par champ, le plus grand des deux totaux. Avec `api`, `cache_write_5m_tokens` porte
-  toutes les écritures que l'API ne ventile pas (seul le cache de 5 min est demandé), et le tour est ouvert
+  `summary` garde, champ par champ, le plus grand des deux totaux. Avec `api`, les écritures que l'API ne
+  ventile pas vont dans `cache_write_5m_tokens` ou `cache_write_1h_tokens` selon `--cache-ttl`, et le tour est ouvert
   avant l'envoi : une requête en échec est le tour 1 de sa ligne `error` comme du `summary`.
   Puis
   une ligne `tool` par commande (commande, code de sortie, timeout, durée ; `is_error` vrai si timeout ou code

@@ -5,10 +5,12 @@ use std::path::Path;
 
 const SYSTEM_PROMPT: &str = "You are a coding agent working in a Linux shell. \
 Your only tool is `bash`: use it to inspect files, edit them and run commands. \
-Work in the working directory unless told otherwise. Prefer short, non-interactive \
-commands; long outputs are truncated. When a skill below matches the task, read its \
-SKILL.md with `cat` before acting. When the task is done, reply with a short summary \
-and no tool call.";
+Work in the working directory given in the first message unless told otherwise. Prefer \
+short, non-interactive commands; long outputs are truncated. Use as few bash calls as \
+possible: group inspection in one call, and edit then run the tests in the same call. \
+Do not reread a file you just wrote unless a check failed. Do not narrate nor restate \
+the task. When a skill below matches the task, read its SKILL.md with `cat` before \
+acting. When the task is done, reply in 2 or 3 sentences and no tool call.";
 
 /// Where the context files are read: on the host, or where bash runs (the
 /// `docker` executor reads them in the container).
@@ -49,7 +51,8 @@ pub struct Skill {
 }
 
 /// Build the system prompt. Its bytes depend only on the files read, never on
-/// the task, so it stays identical across turns and tasks (prompt cache).
+/// the task nor the workdir path, so it stays identical across turns, tasks and
+/// runs (prompt cache): the path goes in the first message (`first_message`).
 /// `network` describes what the sandbox can reach (empty: no section).
 pub fn system_prompt(
     files: &mut dyn Files,
@@ -57,10 +60,7 @@ pub fn system_prompt(
     skills_dir: &Path,
     network: &str,
 ) -> String {
-    let mut out = format!(
-        "{SYSTEM_PROMPT}\n\nWorking directory: {}\n",
-        workdir.display()
-    );
+    let mut out = format!("{SYSTEM_PROMPT}\n");
     if let Some(agents) = files.read_confined(&workdir.join("AGENTS.md"), workdir) {
         out.push_str("\n# AGENTS.md\n\n");
         out.push_str(agents.trim_end());
@@ -70,7 +70,10 @@ pub fn system_prompt(
     if !skills.is_empty() {
         out.push_str("\n# Skills (read with `cat <path>` when relevant)\n\n");
         for s in skills {
-            out.push_str(&format!("- {}: {} ({})\n", s.name, s.description, s.path));
+            // Relative under the workdir, where bash starts: no run-specific path.
+            let path = Path::new(&s.path);
+            let path = path.strip_prefix(workdir).unwrap_or(path).display();
+            out.push_str(&format!("- {}: {} ({path})\n", s.name, s.description));
         }
     }
     if !network.is_empty() {
@@ -78,6 +81,11 @@ pub fn system_prompt(
         out.push_str(network);
     }
     out
+}
+
+/// The first user message: the workdir path, then the task.
+pub fn first_message(workdir: &Path, task: &str) -> String {
+    format!("Working directory: {}\n\n{task}", workdir.display())
 }
 
 /// Read `<skills_dir>/*/SKILL.md` front matter, sorted by name.
@@ -148,6 +156,34 @@ mod tests {
             "prefix must be stable"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn system_prompt_is_identical_for_two_workdirs() {
+        let root = std::env::temp_dir().join(format!("lh-ctx-two-{}", std::process::id()));
+        let prompts: Vec<String> = ["run-a", "run-b"]
+            .iter()
+            .map(|name| {
+                let work = root.join(name);
+                std::fs::create_dir_all(work.join("skills/deploy")).unwrap();
+                std::fs::write(work.join("AGENTS.md"), "Be terse.\n").unwrap();
+                let skill = "---\nname: deploy\ndescription: How to deploy.\n---\n";
+                std::fs::write(work.join("skills/deploy/SKILL.md"), skill).unwrap();
+                system_prompt(&mut Host, &work, &work.join("skills"), "")
+            })
+            .collect();
+        assert_eq!(prompts[0].as_bytes(), prompts[1].as_bytes());
+        assert!(prompts[0].contains("- deploy: How to deploy. (skills/deploy/SKILL.md)"));
+        assert!(!prompts[0].contains("run-a") && !prompts[0].contains("Working directory:"));
+        let first = first_message(&root.join("run-a"), "Fix it");
+        assert_eq!(
+            first,
+            format!(
+                "Working directory: {}\n\nFix it",
+                root.join("run-a").display()
+            )
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

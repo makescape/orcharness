@@ -27,6 +27,9 @@ options:
   --max-tokens <n>        max output tokens per request (api default 8192, claude: Claude Code's)
   --temperature <f>       sampling temperature (api only; default: API default)
   --no-cache              disable prompt caching
+  --cache-ttl <5m|1h>     prompt cache lifetime (default 5m; writes cost 1.25x input for 5m, 2x for 1h)
+  --effort <level>        claude only: passed to `claude --effort` (low, medium, high, xhigh, max;
+                          default: Claude Code's)
   --max-output-bytes <n>  bash output kept per call, head + tail (default 16000, max 2097152)
   --timeout <s>           default bash timeout in seconds (default 120)
   --max-timeout <s>       upper bound for a timeout asked by the model (default 600)
@@ -204,6 +207,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         max_tokens: None,
         temperature: None,
         cache: true,
+        cache_ttl: "5m".into(),
+        effort: None,
         max_output_bytes: 16_000,
         default_timeout: 120,
         max_timeout: 600,
@@ -245,6 +250,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--max-tool-calls" => cfg.max_tool_calls = Some(num(value)? as u32),
             "--model" => cfg.model = value.clone(),
             "--max-tokens" => cfg.max_tokens = Some(num(value)? as u32),
+            "--cache-ttl" if ["5m", "1h"].contains(&value.as_str()) => {
+                cfg.cache_ttl = value.clone()
+            }
+            "--cache-ttl" => return Err("--cache-ttl: expected 5m or 1h".into()),
+            "--effort" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_lowercase()) => {
+                cfg.effort = Some(value.clone())
+            }
+            "--effort" => return Err("--effort: expected a level such as low, high or max".into()),
             "--backend" => {
                 cfg.backend = match value.as_str() {
                     "claude" => agent::BackendKind::Claude,
@@ -317,6 +330,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         ));
     }
     let docker = matches!(cfg.sandbox, sandbox::Backend::Docker(_));
+    if cfg.backend == agent::BackendKind::Api && cfg.effort.is_some() {
+        return Err("--effort applies to --backend claude only (claude --effort)".into());
+    }
     if cfg.backend == agent::BackendKind::Claude {
         // bash on the host would read ~/.claude, where Claude Code keeps the login.
         if cfg.sandbox == sandbox::Backend::None {
@@ -686,6 +702,32 @@ mod tests {
         }
         let api = parse(&args(&["--backend", "api", "--sandbox", "none"]));
         assert_eq!(api.is_ok(), cfg!(feature = "api"));
+    }
+
+    #[test]
+    fn cache_ttl_defaults_to_5m_and_effort_is_claude_only() {
+        let (cfg, _, _) = parse(&args(&[])).unwrap();
+        assert_eq!((cfg.cache_ttl.as_str(), cfg.effort), ("5m", None));
+        let (cfg, _, _) = parse(&args(&["--cache-ttl", "1h", "--effort", "low"])).unwrap();
+        assert_eq!(
+            (cfg.cache_ttl.as_str(), cfg.effort.as_deref()),
+            ("1h", Some("low"))
+        );
+        for bad in [
+            &["--cache-ttl", "10m"][..],
+            &["--effort", "--max"],
+            &["--effort", ""],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+        let api = ["--backend", "api", "--sandbox", "none", "--effort", "high"];
+        let err = parse(&args(&api)).err().unwrap();
+        let expected = if cfg!(feature = "api") {
+            "--effort applies"
+        } else {
+            "api"
+        };
+        assert!(err.contains(expected), "{err}");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! directly with `x-api-key`, and the agent loop around it.
 
 use crate::agent::{self, Backend, Config, Harness};
+use crate::context;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -122,7 +123,11 @@ fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Valu
     let mut system = json!([{"type": "text", "text": system}]);
     let mut messages = messages.to_vec();
     if cfg.cache {
-        let ephemeral = json!({"type": "ephemeral"});
+        let mut ephemeral = json!({"type": "ephemeral"});
+        // The API default is 5 min: `ttl` only when 1 h is asked.
+        if cfg.cache_ttl == "1h" {
+            ephemeral["ttl"] = json!("1h");
+        }
         system[0]["cache_control"] = ephemeral.clone();
         if let Some(Value::Array(blocks)) = messages.last_mut().map(|m| &mut m["content"])
             && let Some(block) = blocks.last_mut()
@@ -147,8 +152,10 @@ impl Backend for Client {
     fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
         let cfg = h.cfg;
         let tool = tool_definition(cfg);
+        h.write(json!({"role": "start", "backend": "api", "model": cfg.model, "cache_ttl": cfg.cache_ttl}))?;
+        let text = context::first_message(&cfg.workdir, &cfg.task);
         let mut messages =
-            vec![json!({"role": "user", "content": [{"type": "text", "text": cfg.task}]})];
+            vec![json!({"role": "user", "content": [{"type": "text", "text": text}]})];
         while h.totals.turns < cfg.max_turns {
             let t0 = Instant::now();
             // Opened before the request: proxy lines meanwhile, and a failure, carry it.
@@ -167,17 +174,17 @@ impl Backend for Client {
             let content = resp["content"].clone();
             let blocks = content.as_array().cloned().unwrap_or_default();
             let text: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
-            // Only 5 min breakpoints are asked (`request`): writes the API does
-            // not split are 5 min ones.
+            // Writes the API does not split have the TTL asked (`request`).
             let usage = &resp["usage"];
             let split = &usage["cache_creation"];
             let written = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+            let one_hour = cfg.cache_ttl == "1h";
             let extra = json!({
                 "stop_reason": stop_reason,
                 "duration_ms": t0.elapsed().as_millis() as u64,
                 "text": text.join("\n"),
-                "cache_write_5m_tokens": split["ephemeral_5m_input_tokens"].as_u64().unwrap_or(written),
-                "cache_write_1h_tokens": split["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0),
+                "cache_write_5m_tokens": split["ephemeral_5m_input_tokens"].as_u64().unwrap_or(if one_hour { 0 } else { written }),
+                "cache_write_1h_tokens": split["ephemeral_1h_input_tokens"].as_u64().unwrap_or(if one_hour { written } else { 0 }),
             });
             h.log_request(turn, usage, &Value::Null, extra)?;
             messages.push(json!({"role": "assistant", "content": content}));
@@ -242,6 +249,16 @@ mod tests {
             "ephemeral"
         );
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+
+        assert!(body["system"][0]["cache_control"].get("ttl").is_none());
+        let mut hour = agent::tests::cfg(true);
+        hour.cache_ttl = "1h".into();
+        let body = request(&hour, &tool_definition(&c), "sys", &msgs);
+        assert_eq!(body["system"][0]["cache_control"]["ttl"], "1h");
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"]["ttl"],
+            "1h"
+        );
 
         let no_cache = agent::tests::cfg(false);
         let body = request(&no_cache, &tool_definition(&c), "sys", &msgs);

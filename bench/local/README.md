@@ -19,5 +19,18 @@ Bras `claude -p` : `claude -p <consigne> --output-format stream-json --verbose -
 --max-turns N --sandbox bwrap`. Aucun jeton n'est lu, affiché ni stocké ; `CLAUDE_CODE_OAUTH_TOKEN` et
 `ANTHROPIC_*` sont retirés de l'environnement des deux bras.
 
+Avec `--effort L`, le bras `claude -p` reçoit `CLAUDE_CODE_EFFORT_LEVEL=L` et le bras leanharness
+`--effort L` (leanharness ne transmet à `claude` qu'un environnement filtré). TTL du cache : leanharness
+écrit en 5 min par défaut (`--cache-ttl 5m`, 5 $/M au lieu de 8 $/M en 1 h), `claude -p` garde le
+défaut de l'abonnement (1 h) ; la valeur figure dans la ligne `start` du journal (`cache_ttl`).
+
+## Analyse du coût
+
+`analyze_cost.py RUNDIR [RUNDIR...] [--md OUT.md]` décompose le coût de chaque run par catégorie
+(entrée non cachée, sortie, écriture de cache 5 min et 1 h, lecture de cache) et par tour. `RUNDIR` est
+un dossier `--out` de `run.py` (il contient `runs/<tâche>/{lean,native}/`). Les prix par catégorie sont
+ajustés par moindres carrés sur le coût de chaque run rapporté par Claude Code, puis comparés au tarif
+supposé. Exemple : `python3 bench/local/analyze_cost.py .work/bench-local-* --md .work/diag-cout.md`.
+
 Vérifier les vérificateurs sans modèle : pour chaque tâche, `setup.sh` puis `verify.sh` doit échouer,
 puis `ref.sh` puis `verify.sh` doit afficher `PASS`.

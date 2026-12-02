@@ -142,6 +142,8 @@ def do_run(a):
                     os.remove(journal)
                 cmd = [a.lean, "run", "--task", prompt, "--workdir", work, "--model", a.model, "--max-turns", str(a.max_turns),
                        "--journal", journal, "--sandbox", "bwrap"]
+                if a.effort:  # leanharness gives claude an allowlisted env: the variable never reaches it
+                    cmd += ["--effort", a.effort]
                 rc, wall, to = run_proc(cmd, work, env, a.timeout, so, se)
                 m = parse_lean(so, journal)
             else:

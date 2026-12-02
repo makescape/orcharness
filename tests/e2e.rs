@@ -206,6 +206,11 @@ fn solves_simple_task_end_to_end() {
         !system.contains("Create out.txt"),
         "task must stay out of the prefix"
     );
+    // Stable prefix (PRD 06): the workdir path opens the first message instead.
+    let workdir = dir.canonicalize().unwrap();
+    assert!(!system.contains(workdir.to_str().unwrap()), "{system}");
+    let task = format!("Working directory: {}\n\nCreate out.txt", workdir.display());
+    assert_eq!(first["messages"][0]["content"][0]["text"], task);
     assert_eq!(first["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(first["system"], cap.bodies[1]["system"]);
     assert_eq!(first["tools"], cap.bodies[1]["tools"]);
@@ -238,7 +243,12 @@ fn solves_simple_task_end_to_end() {
         .iter()
         .map(|l| l["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles, ["assistant", "tool", "assistant", "summary"]);
+    assert_eq!(
+        roles,
+        ["start", "assistant", "tool", "assistant", "summary"]
+    );
+    assert_eq!(journal[0]["cache_ttl"], "5m");
+    let journal = &journal[1..];
     assert_eq!(journal[0]["input_tokens"], 100);
     assert_eq!(journal[0]["output_tokens"], 20);
     assert_eq!(journal[0]["cache_write_tokens"], 500);
@@ -295,8 +305,8 @@ fn stops_at_max_turns_and_truncates_output() {
     let summary = journal.last().unwrap();
     assert_eq!(summary["stop"], "max_turns");
     assert_eq!(summary["turns"], 2);
-    assert_eq!(journal[1]["exit_code"], 7);
-    assert_eq!(journal[1]["is_error"], true);
+    assert_eq!(journal[2]["exit_code"], 7);
+    assert_eq!(journal[2]["is_error"], true);
     assert_eq!(cap.bodies[1]["messages"][2]["content"][0]["is_error"], true);
     assert_eq!(summary["tool_errors"], 2);
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
@@ -342,9 +352,9 @@ fn redirect_is_not_followed_with_the_key() {
         target_cap.lock().unwrap().bodies.is_empty(),
         "redirect followed"
     );
-    assert!(journal[0]["error"].as_str().unwrap().contains("307"));
+    assert!(journal[1]["error"].as_str().unwrap().contains("307"));
     // The failed request is turn 1 in its line and in the summary.
-    assert_eq!(journal[0]["turn"], 1);
+    assert_eq!(journal[1]["turn"], 1);
     assert_eq!(journal.last().unwrap()["turns"], 1);
     assert_eq!(journal.last().unwrap()["stop"], "api_error");
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();

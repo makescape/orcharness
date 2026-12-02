@@ -14,7 +14,7 @@
 //! an output limit for instance), which stays a judged trial.
 
 use crate::agent::{Backend, Harness};
-use crate::sandbox;
+use crate::{context, sandbox};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -46,7 +46,7 @@ pub struct Claude {
 
 /// The system prompt goes in a file: AGENTS.md and the skills index may
 /// exceed what one argument can hold (128 KiB on Linux).
-pub fn args(model: &str, system_file: &Path, max_turns: u32) -> Vec<String> {
+pub fn args(model: &str, system_file: &Path, max_turns: u32, effort: Option<&str>) -> Vec<String> {
     let mcp = json!({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}});
     let mut args: Vec<String> = [
         "-p",
@@ -87,6 +87,9 @@ pub fn args(model: &str, system_file: &Path, max_turns: u32) -> Vec<String> {
         model,
     ] {
         args.push(a.to_string());
+    }
+    if let Some(level) = effort {
+        args.extend(["--effort".to_string(), level.to_string()]);
     }
     args
 }
@@ -290,7 +293,13 @@ fn program() -> std::io::Result<PathBuf> {
 impl Claude {
     fn command(&self, h: &Harness, system_file: &Path) -> std::io::Result<Command> {
         let mut cmd = Command::new(program()?);
-        let args = args(&h.cfg.model, system_file, h.cfg.max_turns);
+        let cfg = h.cfg;
+        let args = args(
+            &cfg.model,
+            system_file,
+            cfg.max_turns,
+            cfg.effort.as_deref(),
+        );
         cmd.args(args).env_clear();
         for key in ENV_ALLOWLIST {
             if let Some(value) = std::env::var_os(key) {
@@ -310,6 +319,8 @@ impl Claude {
         if !h.cfg.cache {
             cmd.env("DISABLE_PROMPT_CACHING", "1");
         }
+        // 5m writes cost 1.25x input, 1h ones 2x (PRD 06).
+        cmd.env("CLAUDE_CODE_PROMPT_CACHE_TTL", &h.cfg.cache_ttl);
         // With docker the workdir is a container path: `claude`, which has no
         // tool, starts in the run's private directory instead.
         let cwd = match h.cfg.sandbox {
@@ -553,8 +564,11 @@ impl Backend for Claude {
                         stop = Some("claude_error".into());
                         break;
                     }
-                    s.send(&json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
-                        "message": {"role": "user", "content": [{"type": "text", "text": h.cfg.task}]}}));
+                    let text = context::first_message(&h.cfg.workdir, &h.cfg.task);
+                    s.send(
+                        &json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
+                        "message": {"role": "user", "content": [{"type": "text", "text": text}]}}),
+                    );
                     last_sent = Instant::now();
                 }
                 "system" if msg["subtype"] == "init" => {
@@ -566,6 +580,8 @@ impl Backend for Claude {
                         "model": msg["model"],
                         "api_key_source": msg["apiKeySource"],
                         "tools": tools,
+                        "cache_ttl": h.cfg.cache_ttl,
+                        "effort": h.cfg.effort,
                     }))?;
                     if *tools != json!([TOOL]) {
                         let error = format!("system/init lists {tools}, expected [\"{TOOL}\"]");
@@ -797,8 +813,10 @@ mod tests {
 
     #[test]
     fn flags_never_include_bare_and_keep_one_tool() {
-        let a = args("m", Path::new("/run/sys.md"), 7);
+        assert!(!args("m", Path::new("/s"), 1, None).contains(&"--effort".to_string()));
+        let a = args("m", Path::new("/run/sys.md"), 7, Some("low"));
         assert!(!a.contains(&"--bare".to_string()));
+        assert_eq!(a[a.len() - 2..], ["--effort", "low"]);
         let at = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
         assert_eq!(at("--tools"), "");
         assert_eq!(at("--allowedTools"), TOOL);
