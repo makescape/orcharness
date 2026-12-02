@@ -176,10 +176,21 @@ fn gone(error: &std::io::Error) -> bool {
 
 fn unreadable(path: &Path, error: &std::io::Error) -> SandboxError {
     SandboxError::InvalidPath(format!(
-        "chemin protégé {} illisible ({error}) : lancement refusé plutôt que de le laisser \
-         inscriptible",
+        "chemin protégé {} illisible ({error}) sous un dossier inscriptible du sandbox : \
+         rends le dossier traversable ou retire-le des chemins protégés",
         path.display()
     ))
+}
+
+/// Where `path` would be once resolved, when it cannot be: its deepest folder that
+/// can be, with the rest of the path as written.
+fn resolved_as_far_as_possible(path: &Path) -> PathBuf {
+    for folder in path.ancestors().skip(1) {
+        if let Ok(resolved) = termorcharness_platform::canonicalize(folder) {
+            return resolved.join(path.strip_prefix(folder).unwrap_or(path));
+        }
+    }
+    path.to_path_buf()
 }
 
 pub(super) fn resolve<A: AsRef<OsStr>>(
@@ -199,30 +210,36 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
         .iter()
         .filter_map(|path| termorcharness_platform::canonicalize(path).ok())
         .collect();
-    // A protected path that exists but cannot be resolved (a folder on its way the user
-    // cannot cross) refuses the launch: dropped, its folder would be granted whole.
-    let existing = |path: &PathBuf| match termorcharness_platform::canonicalize(path) {
-        Ok(path) => Ok(Some(path)),
-        Err(e) if gone(&e) => Ok(None),
-        Err(e) => Err(unreadable(path, &e)),
-    };
     let beneath_writable = |path: &PathBuf| {
         writable
             .iter()
             .any(|root| path.starts_with(root) && path != root)
+    };
+    let within_writable = |path: &PathBuf| writable.iter().any(|root| path.starts_with(root));
+    // A protected path resolved when it is `within` a writable root, `None` otherwise or
+    // when it does not exist. One that cannot be resolved (a folder on its way the user
+    // cannot cross) refuses the launch when it is within: dropped, its folder would be
+    // granted whole. Outside every writable root it is read-only already.
+    let existing = |path: &PathBuf, within: &dyn Fn(&PathBuf) -> bool| {
+        match termorcharness_platform::canonicalize(path) {
+            Ok(path) => Ok(Some(path).filter(within)),
+            Err(e) if gone(&e) => Ok(None),
+            Err(e) if within(&resolved_as_far_as_possible(path)) => Err(unreadable(path, &e)),
+            Err(_) => Ok(None),
+        }
     };
     // A protected path absent now cannot be bound: it stays creatable (AGENTS.md), unless
     // `sandbox.linux_absent_guard` (below) gives it a placeholder.
     // Outside a writable root it is read-only already.
     let mut protected = Vec::new();
     for path in &profile.write_denied {
-        protected.extend(existing(path)?.filter(beneath_writable));
+        protected.extend(existing(path, &beneath_writable)?);
     }
     // The worktrees whose `.git` the launcher holds, as it finds it then (`ns::protect_git`).
     // Outside a writable root it is read-only already.
     let mut git = Vec::new();
     for root in &profile.git_protected {
-        git.extend(existing(root)?.filter(|root| writable.iter().any(|w| root.starts_with(w))));
+        git.extend(existing(root, &within_writable)?);
     }
     // Experimental `sandbox.linux_absent_guard`, off (`None`): nothing of it is computed.
     // On, each protected path absent now whose folder exists beneath a writable root, the
@@ -236,14 +253,16 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
             for path in &profile.write_denied {
                 match std::fs::symlink_metadata(path) {
                     Err(e) if gone(&e) => {}
-                    Err(e) => return Err(unreadable(path, &e)),
-                    Ok(_) => continue,
+                    Err(e) if beneath_writable(&resolved_as_far_as_possible(path)) => {
+                        return Err(unreadable(path, &e));
+                    }
+                    _ => continue,
                 }
                 let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
                     continue;
                 };
                 absent.extend(
-                    existing(&parent.to_path_buf())?
+                    existing(&parent.to_path_buf(), &within_writable)?
                         .map(|folder| folder.join(name))
                         .filter(beneath_writable),
                 );
@@ -323,11 +342,13 @@ mod tests {
         );
     }
 
-    /// A protected path behind a folder the user cannot cross is neither absent nor
-    /// dropped: the launch is refused, guarded or not, so that its folder is never
-    /// granted whole (without namespaces, `rules::writable_around`).
+    /// A protected path behind a folder the user cannot cross, beneath a writable root,
+    /// is neither absent nor dropped: the launch is refused, guarded or not, with what
+    /// to do, so that its folder is never granted whole (without namespaces,
+    /// `rules::writable_around`). Outside every writable root it is read-only already:
+    /// dropped, never a refusal.
     #[test]
-    fn a_protected_path_that_cannot_be_resolved_refuses_the_launch() {
+    fn a_protected_path_that_cannot_be_resolved_refuses_the_launch_beneath_a_writable_root() {
         use std::os::unix::fs::PermissionsExt;
         // SAFETY: plain query.
         if unsafe { libc::geteuid() } == 0 {
@@ -335,13 +356,16 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let wt = termorcharness_platform::canonicalize(dir.path()).unwrap();
-        std::fs::create_dir_all(wt.join("config")).unwrap();
-        std::fs::write(wt.join("config/secret"), "").unwrap();
-        let profile = SandboxProfile {
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let (wt, outside) = (root.join("wt"), root.join("outside"));
+        for folder in [&wt, &outside] {
+            std::fs::create_dir_all(folder.join("config")).unwrap();
+            std::fs::write(folder.join("config/secret"), "").unwrap();
+        }
+        let plain = |folder: &Path, name: &str| SandboxProfile {
             writable: vec![wt.clone()],
             writable_siblings: vec![],
-            write_denied: vec![wt.join("config/secret")],
+            write_denied: vec![folder.join("config").join(name)],
             git_protected: vec![],
             windows_guard: false,
             linux_absent_guard: None,
@@ -350,25 +374,47 @@ mod tests {
             services: Services::None,
             loopback_ports: Vec::new(),
         };
-        let guarded = SandboxProfile {
-            linux_absent_guard: Some(wt.join("registry")),
-            write_denied: vec![wt.join("config/missing")],
-            ..profile.clone()
+        let guarded = |folder: &Path, name: &str| SandboxProfile {
+            linux_absent_guard: Some(root.join("registry")),
+            ..plain(folder, name)
         };
-        let locked = std::fs::Permissions::from_mode(0o0);
-        std::fs::set_permissions(wt.join("config"), locked).unwrap();
-        let plain = resolve(Path::new("/bin/true"), &[] as &[&str], &profile);
-        let absent = resolve(Path::new("/bin/true"), &[] as &[&str], &guarded);
-        let open = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(wt.join("config"), open).unwrap();
-        for refused in [plain, absent] {
+        let profiles = [
+            plain(&wt, "secret"),
+            guarded(&wt, "missing"),
+            plain(&outside, "secret"),
+            guarded(&outside, "missing"),
+        ];
+        let lock = |mode| {
+            for folder in [&wt, &outside] {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(folder.join("config"), mode).unwrap();
+            }
+        };
+        lock(0o0);
+        let locked: Vec<_> = profiles
+            .iter()
+            .map(|profile| resolve(Path::new("/bin/true"), &[] as &[&str], profile))
+            .collect();
+        lock(0o755);
+        let [inside, inside_guarded, outside_plain, outside_guarded] = locked.try_into().unwrap();
+        for (refused, name) in [(inside, "secret"), (inside_guarded, "missing")] {
             let refused = refused.unwrap_err().to_string();
-            assert!(refused.contains("illisible"), "{refused}");
+            let path = wt.join("config").join(name);
+            assert!(refused.contains(&path.display().to_string()), "{refused}");
+            assert!(refused.contains("Permission denied"), "{refused}");
+            assert!(
+                refused.contains("rends le dossier traversable"),
+                "{refused}"
+            );
         }
-        // Readable again: resolved, and an absent one is absent.
-        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap();
+        for dropped in [outside_plain, outside_guarded] {
+            let plan = dropped.unwrap();
+            assert!(plan.protected.is_empty() && plan.absent.is_empty());
+        }
+        // Crossable again: resolved, and an absent one is absent.
+        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profiles[0]).unwrap();
         assert_eq!(plan.protected, [wt.join("config/secret")]);
-        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &guarded).unwrap();
+        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profiles[1]).unwrap();
         assert_eq!(plan.absent, [wt.join("config/missing")]);
     }
 
