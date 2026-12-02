@@ -531,22 +531,46 @@ pub fn find_program(program: &OsStr) -> Option<PathBuf> {
 /// rest appended as is (a folder not made yet is judged where it will be), in its
 /// [`plain`] form. An access error on the way is not an absence: it fails closed.
 pub fn resolve_existing(path: &Path) -> Result<PathBuf, SandboxError> {
+    resolve_through(path, LINK_HOPS)
+}
+
+/// Links a path not made yet may go through before [`resolve_existing`] refuses it.
+const LINK_HOPS: u32 = 40;
+
+fn resolve_through(path: &Path, hops: u32) -> Result<PathBuf, SandboxError> {
+    let refused = |reason: String| SandboxError::Grant(path.to_path_buf(), reason);
     // Relative, it is judged from the current folder, as the granted roots it is
     // compared with are: never left relative when its first folder is missing.
-    let path = &std::path::absolute(path)
-        .map_err(|e| SandboxError::Grant(path.to_path_buf(), e.to_string()))?;
+    let path = &std::path::absolute(path).map_err(|e| refused(e.to_string()))?;
     for folder in path.ancestors() {
+        let rest = path.strip_prefix(folder).unwrap_or(path);
+        let below = |base: PathBuf| match rest.as_os_str().is_empty() {
+            true => base,
+            false => base.join(rest),
+        };
         match termorcharness_platform::canonicalize(folder) {
-            Ok(resolved) => {
-                return Ok(plain(
-                    resolved.join(path.strip_prefix(folder).unwrap_or(path)),
-                ))
-            }
+            Ok(resolved) => return Ok(plain(below(resolved))),
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
+                ) =>
+            {
+                // A link whose destination is not made yet: judged where it leads,
+                // never under the link's own name, whose folder may be granted.
+                if std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_symlink()) {
+                    let destination =
+                        std::fs::read_link(folder).map_err(|e| refused(e.to_string()))?;
+                    if hops == 0 {
+                        return Err(refused("trop de liens à suivre".into()));
+                    }
+                    let destination = match folder.parent() {
+                        Some(parent) => parent.join(destination),
+                        None => destination,
+                    };
+                    return resolve_through(&below(destination), hops - 1);
+                }
+            }
             Err(e) => return Err(SandboxError::Grant(path.to_path_buf(), e.to_string())),
         }
     }
@@ -907,6 +931,28 @@ mod enclosing {
         let relative = resolve_existing(Path::new("termorcharness-absent-first/x")).unwrap();
         assert!(relative.is_absolute(), "{relative:?}");
         assert!(relative.ends_with("termorcharness-absent-first/x"));
+    }
+
+    /// A denied root to come behind a link that leads nowhere yet is judged where the link
+    /// leads: a grant of that folder is refused, as it would hold the root once made.
+    #[cfg(unix)]
+    #[test]
+    fn a_future_denied_root_behind_a_dangling_link_is_judged_where_it_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let link = root.join("future");
+        std::os::unix::fs::symlink("elsewhere/target/inner", &link).unwrap();
+        assert_eq!(
+            resolve_existing(&link.join("data")).unwrap(),
+            elsewhere.join("target/inner/data")
+        );
+        assert!(refuse_around(&elsewhere, &[link.join("data")]).is_err());
+        // Links that lead to each other fail closed.
+        std::os::unix::fs::symlink(root.join("b"), root.join("a")).unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("b")).unwrap();
+        assert!(resolve_existing(&root.join("a/x")).is_err());
     }
 
     /// One form for both sides on Windows: the verbatim prefix kept on long paths only
