@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use termorcharness_core::engine::{Engine, EngineStep, ModelChoice, ToolResult};
 use termorcharness_core::permissions::PermissionMode;
+use termorcharness_engine_acp::native::agy::{AGY, AGY_VERSION};
 use termorcharness_engine_acp::native::{self, NativeAcpEngine};
 use termorcharness_engine_acp::{no_env, AcpAgent, AcpConfig};
 
@@ -375,4 +376,25 @@ fn a_stop_kills_what_its_own_tools_started() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(engine.exited().is_some());
+}
+
+/// The candidate program (`TERMORCHARNESS_AGY`, which `validate-engine agy` sets) answers
+/// `initialize` as Antigravity, in the version under test
+/// (`TERMORCHARNESS_AGY_CONTRACT_VERSION`, else `AGY_VERSION`). No account needed. Without a
+/// candidate it is skipped, failed under `TERMORCHARNESS_CONTRACT_REQUIRED=1`.
+#[test]
+fn the_candidate_answers_initialize_as_agy() {
+    let Some(program) = std::env::var_os("TERMORCHARNESS_AGY") else {
+        termorcharness_sandbox::testing::skip(
+            "TERMORCHARNESS_AGY absent : donner le programme agy à valider",
+        );
+        return;
+    };
+    let version =
+        std::env::var("TERMORCHARNESS_AGY_CONTRACT_VERSION").unwrap_or_else(|_| AGY_VERSION.into());
+    let dir = tempfile::tempdir().unwrap();
+    let config = AcpConfig::new(&AGY, dir.path()).with_program(program, vec![version]);
+    if let Err(refused) = NativeAcpEngine::connect(config, None, Duration::from_secs(60)) {
+        panic!("{}", refused.0);
+    }
 }

@@ -42,6 +42,10 @@ use std::process::Command;
 use std::time::Duration;
 use termorcharness_core::engine_env;
 
+/// Whether this build compiles the native ACP agents ([`native`], feature `agy`), whose
+/// modules then count in the contracts of this crate.
+pub const NATIVE: bool = cfg!(feature = "agy");
+
 /// The ACP version termorcharness speaks (`protocolVersion` of `initialize`).
 pub const PROTOCOL_VERSION: u64 = 1;
 

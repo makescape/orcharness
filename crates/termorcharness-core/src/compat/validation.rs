@@ -95,6 +95,8 @@ pub struct Contract {
     pub suite: &'static str,
     pub version_env: &'static str,
     pub sources: &'static [(&'static str, &'static [u8])],
+    /// Cargo features of `package` the suite needs ([`Self::with_features`]); none by default.
+    pub features: &'static [&'static str],
     hash: OnceLock<String>,
 }
 
@@ -121,8 +123,24 @@ impl Contract {
             suite,
             version_env,
             sources,
+            features: &[],
             hash: OnceLock::new(),
         }
+    }
+
+    /// The same suite, built with `features` of its package.
+    pub const fn with_features(self, features: &'static [&'static str]) -> Self {
+        let with = Self {
+            package: self.package,
+            suite: self.suite,
+            version_env: self.version_env,
+            sources: self.sources,
+            features,
+            hash: OnceLock::new(),
+        };
+        // Its digest is not computed yet: nothing is lost (a const fn cannot drop it).
+        std::mem::forget(self);
+        with
     }
 
     /// Its sources, then this workspace's lockfile, the engine environment, the
