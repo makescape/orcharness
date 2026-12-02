@@ -105,14 +105,13 @@ impl Harness {
         // task is granted, checked as at its start (a task made before the check existed).
         let mode = journaled_mode(&events);
         let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
-        if mode.sandboxed() || crate::engine::engine_sandboxed(&self.config.flags) {
-            let folder = PathBuf::from(field("worktree")?);
-            let git = match git_dir {
-                Some(git_dir) => PathBuf::from(git_dir),
-                None => termorcharness_git::common_dir(&PathBuf::from(field("repo")?))?,
-            };
-            self.check_grants(task_id, &folder, &git)?;
-        }
+        let confined = mode.sandboxed() || crate::engine::engine_sandboxed(&self.config.flags);
+        let folder = PathBuf::from(field("worktree")?);
+        let git = match git_dir {
+            Some(git_dir) => PathBuf::from(git_dir),
+            None => termorcharness_git::common_dir(&PathBuf::from(field("repo")?))?,
+        };
+        self.check_grants(task_id, &folder, &git, confined)?;
         // `task.created.base`, unless a rebase moved it since.
         field("base")?;
         let base = crate::harness::rebase::task_base(&events).unwrap_or_default();

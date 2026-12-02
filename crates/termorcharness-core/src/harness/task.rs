@@ -659,11 +659,9 @@ impl Harness {
         task_id: &str,
         start: &Start,
     ) -> Result<(), HarnessError> {
-        if !self.confined_start(start.mode, start.system.as_ref()) {
-            return Ok(());
-        }
+        let confined = self.confined_start(start.mode, start.system.as_ref());
         let slot = self.config.data_dir.join("worktrees").join(task_id);
-        self.check_grants(task_id, &slot, &git::common_dir(repo)?)
+        self.check_grants(task_id, &slot, &git::common_dir(repo)?, confined)
     }
 
     /// Where the worktree of `task_id` goes, and its scratch directory, once
@@ -758,9 +756,8 @@ impl Harness {
         self.check_folder(dir)?;
         let git_dir = folder_history(&self.config.data_dir, dir)?;
         // Before its history, snapshot or journal: a refused folder leaves nothing behind.
-        if self.confined_start(start.mode, start.system.as_ref()) {
-            self.check_grants(task_id, dir, &git_dir)?;
-        }
+        let confined = self.confined_start(start.mode, start.system.as_ref());
+        self.check_grants(task_id, dir, &git_dir, confined)?;
         let scratch = self.scratch(task_id)?;
         // Journaled before the lock is released: a deletion sees this task as a user.
         let _history = FOLDER_HISTORY.lock().unwrap_or_else(|p| p.into_inner());
@@ -832,14 +829,14 @@ impl Harness {
             ..Identity::default()
         };
         let user = self.user_rules(rules::RulesFor::of(engine.unwrap_or_default()))?;
-        let scratch = self.scratch(task_id)?;
         // termorcharness's repository for the task lives in its data, never in the task directory.
         let git_dir = self.config.data_dir.join("repos").join(task_id);
         if git_dir.exists() {
             return Err(HarnessError::TaskExists(task_id.into()));
         }
-        // Before its snapshot: a reviewer's read-only kernel is confined even here.
-        self.check_grants(task_id, repo, &git_dir)?;
+        // Before its scratch and snapshot: a reviewer's read-only kernel is confined even here.
+        self.check_grants(task_id, repo, &git_dir, true)?;
+        let scratch = self.scratch(task_id)?;
         let worktree = Worktree::in_place(repo, &git_dir, task_id)?;
         let start = Start::new(PermissionMode::default(), identity);
         self.start_task(worktree, scratch, task_id, python, None, start, ("", user))
@@ -971,7 +968,8 @@ impl Harness {
         }
         // A kernel becoming confined is granted its folder: checked as at a confined start.
         if mode.sandboxed() && !task.mode.sandboxed() {
-            self.check_grants(&task.id, &task.worktree.path, &task.worktree.common_dir()?)?;
+            let git = task.worktree.common_dir()?;
+            self.check_grants(&task.id, &task.worktree.path, &git, true)?;
         }
         let restarted =
             mode.sandboxed() != task.mode.sandboxed() || mode.read_only() != task.mode.read_only();
@@ -1001,39 +999,46 @@ impl Harness {
         Ok(())
     }
 
-    /// What a confined kernel of `task_id` is granted of the user's choosing (its folder,
-    /// the `.git` git runs in), checked against termorcharness's data directory both
-    /// ways: a root that holds it, or is it, is refused, and beneath it only the task's
-    /// own places are granted (its worktree or session folder, the histories in `repos`
-    /// and the session folders git may run in), never an account's folder and its login.
-    /// Checked before anything of a new task is created, and whenever a kernel becomes
-    /// confined.
+    /// What a kernel or engine of `task_id` is granted of the user's choosing (its folder,
+    /// the `.git` git runs in), both ways against termorcharness's data directory, links
+    /// resolved and a place to come judged where it will be:
+    /// - beneath the data, only the task's own places, always (its worktree or session
+    ///   folder, the histories in `repos` and the session folders git may run in): never
+    ///   an account's folder and its login, confined or not;
+    /// - when anything of it runs `confined`, nothing that is or holds the data or one of
+    ///   the system's denied roots (the homes, `/tmp`…, the user's profile on Windows),
+    ///   which its profile would grant whole.
+    ///
+    /// Checked before anything of a task is written, whenever a kernel becomes confined,
+    /// and before a sub-agent's or a reviewer's kernel inherits the task's folder.
     pub(super) fn check_grants(
         &self,
         task_id: &str,
         folder: &Path,
         git_dir: &Path,
+        confined: bool,
     ) -> Result<(), HarnessError> {
-        let canonical = |path: &Path| termorcharness_platform::canonicalize(path).ok();
-        let Some(data) = canonical(&self.config.data_dir) else {
-            return Ok(());
-        };
+        let refused =
+            |error: sandbox::SandboxError| HarnessError::from(KernelError::Sandbox(error));
+        let data = sandbox::resolve_existing(&self.config.data_dir).map_err(refused)?;
         let own = [
             data.join("worktrees").join(task_id),
             data.join(SESSIONS).join(task_id),
         ];
         let shared = [data.join("repos"), data.join(SESSIONS)];
+        let system = sandbox::default_denied_roots();
         for (root, planned) in [(folder, &own), (git_dir, &shared)] {
-            // Not made yet (a worktree to come): judged where it will be, links resolved.
-            let root = sandbox::resolve_existing(root);
-            sandbox::refuse_enclosing(&root, &data).map_err(KernelError::Sandbox)?;
+            let root = sandbox::resolve_existing(root).map_err(refused)?;
             if root.starts_with(&data) && !planned.iter().any(|place| root.starts_with(place)) {
-                return Err(KernelError::Sandbox(sandbox::SandboxError::InvalidPath(format!(
-                    "{} est dans les données de termorcharness ({}), hors des dossiers de cette session : jamais accordé à un noyau isolé",
+                return Err(refused(sandbox::SandboxError::InvalidPath(format!(
+                    "{} est dans les données de termorcharness ({}), hors des dossiers de cette session : jamais le dossier d’une tâche",
                     root.display(),
                     data.display()
-                )))
-                .into());
+                ))));
+            }
+            if confined {
+                sandbox::refuse_enclosing(&root, &data).map_err(refused)?;
+                sandbox::refuse_around(&root, &system).map_err(refused)?;
             }
         }
         Ok(())
@@ -1064,9 +1069,7 @@ impl Harness {
         let mut denied_roots = kernel::default_denied_roots();
         denied_roots.push(self.config.data_dir.clone());
         let common_dir = worktree.common_dir()?;
-        if mode.sandboxed() {
-            self.check_grants(task_id, &worktree.path, &common_dir)?;
-        }
+        self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
         let readable_roots = vec![common_dir.clone()];
         let python_note = python.note();
         // Its own environment over termorcharness's, for a kernel in full access, lives

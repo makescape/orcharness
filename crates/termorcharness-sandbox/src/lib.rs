@@ -527,36 +527,52 @@ pub fn find_program(program: &OsStr) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// `path` with its links resolved as far as it exists, the rest appended as is: a
-/// folder not created yet is judged where it will be.
-pub fn resolve_existing(path: &Path) -> PathBuf {
+/// `path` as every comparison here takes it: links resolved as far as it exists, the
+/// rest appended as is (a folder not made yet is judged where it will be), in its
+/// [`plain`] form. An access error on the way is not an absence: it fails closed.
+pub fn resolve_existing(path: &Path) -> Result<PathBuf, SandboxError> {
     for folder in path.ancestors() {
-        if let Ok(resolved) = termorcharness_platform::canonicalize(folder) {
-            return resolved.join(path.strip_prefix(folder).unwrap_or(path));
+        match termorcharness_platform::canonicalize(folder) {
+            Ok(resolved) => {
+                return Ok(plain(
+                    resolved.join(path.strip_prefix(folder).unwrap_or(path)),
+                ))
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(SandboxError::Grant(path.to_path_buf(), e.to_string())),
         }
     }
-    path.to_path_buf()
+    Ok(plain(path.to_path_buf()))
 }
 
-/// Every root `profile` grants, links resolved, against every root it denies: one that
-/// is a denied root or holds one is refused, since no rule takes back part of a granted
-/// folder everywhere (Landlock adds grants up, an AppContainer has no deny). Checked for
-/// every confined launch ([`command`], [`container_read_only_command`]): a kernel, a
-/// sub-agent, a reviewer, an engine, its web search, an MCP server, whatever built it.
-pub fn check_profile(profile: &SandboxProfile) -> Result<(), SandboxError> {
-    let denied: Vec<PathBuf> = profile
-        .denied
-        .iter()
-        .filter_map(|root| termorcharness_platform::canonicalize(root).ok())
-        .collect();
-    let granted = profile
-        .writable
-        .iter()
-        .chain(&profile.writable_siblings)
-        .chain(&profile.readable);
-    for root in granted {
-        let resolved = resolve_existing(root);
-        if let Some(held) = denied.iter().find(|denied| denied.starts_with(&resolved)) {
+/// One form for one place: Windows' verbatim prefix (`\\?\`, which the path resolution
+/// keeps on long paths only) taken off, so that a long denied root and its short
+/// granted parent compare as the same drive. Unchanged anywhere else.
+pub fn plain(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(local) => PathBuf::from(local),
+        None => path,
+    }
+}
+
+/// Refuses `root` when it is one of `denied` or holds one, both sides resolved
+/// ([`resolve_existing`]), a denied root not made yet included: granted, it would
+/// hand the child what the denied root will hold.
+pub fn refuse_around(root: &Path, denied: &[PathBuf]) -> Result<(), SandboxError> {
+    let resolved = resolve_existing(root)?;
+    for held in denied {
+        let held = resolve_existing(held)?;
+        if held.starts_with(&resolved) {
             return Err(SandboxError::InvalidPath(format!(
                 "{} contient {}, que le sandbox doit refuser (données des comptes de termorcharness, dossiers personnels…) : lancement refusé, choisis un dossier qui ne le contient pas",
                 resolved.display(),
@@ -567,22 +583,38 @@ pub fn check_profile(profile: &SandboxProfile) -> Result<(), SandboxError> {
     Ok(())
 }
 
+/// Every root `profile` grants against every root it denies ([`refuse_around`]), since
+/// no rule takes back part of a granted folder everywhere (Landlock adds grants up, an
+/// AppContainer has no deny). Checked for every confined launch ([`command`],
+/// [`container_read_only_command`]): a kernel, a sub-agent, a reviewer, an engine, its
+/// web search, an MCP server, whatever built it.
+pub fn check_profile(profile: &SandboxProfile) -> Result<(), SandboxError> {
+    let granted = profile
+        .writable
+        .iter()
+        .chain(&profile.writable_siblings)
+        .chain(&profile.readable);
+    for root in granted {
+        refuse_around(root, &profile.denied)?;
+    }
+    Ok(())
+}
+
 /// Refuses a task folder that holds `data_dir`, termorcharness's data and the accounts'
 /// logins in it (`codex-home/auth.json`…): granted whole, it would hand them to the
 /// sandboxed child, since no rule takes back part of a granted folder everywhere.
 /// Before anything of a task is written; [`check_profile`] holds it again at launch.
 pub fn refuse_enclosing(folder: &Path, data_dir: &Path) -> Result<(), SandboxError> {
-    let folder = resolve_existing(folder);
-    match termorcharness_platform::canonicalize(data_dir) {
-        Ok(data) if data.starts_with(&folder) => {
-            Err(SandboxError::InvalidPath(format!(
-                "{} contient les données de termorcharness ({}), dont les connexions des comptes : choisis un dossier qui ne les contient pas",
-                folder.display(),
-                data.display()
-            )))
-        }
-        _ => Ok(()),
+    let folder = resolve_existing(folder)?;
+    let data = resolve_existing(data_dir)?;
+    if data.starts_with(&folder) {
+        return Err(SandboxError::InvalidPath(format!(
+            "{} contient les données de termorcharness ({}), dont les connexions des comptes : choisis un dossier qui ne les contient pas",
+            folder.display(),
+            data.display()
+        )));
     }
+    Ok(())
 }
 
 /// Roots a sandboxed child may never read: every user's files, per-user
@@ -590,9 +622,14 @@ pub fn refuse_enclosing(folder: &Path, data_dir: &Path) -> Result<(), SandboxErr
 /// the session's agents and secret stores), shared /tmp and mounted volumes.
 /// Task paths are re-allowed after these rules.
 pub fn default_denied_roots() -> Vec<PathBuf> {
-    // An AppContainer reads nothing that is not granted to it.
+    // An AppContainer reads nothing that is not granted to it, but a grant is inherited
+    // by all it holds: the user's profile is listed so that no grant holds it whole.
     if cfg!(windows) {
-        return Vec::new();
+        return std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .into_iter()
+            .collect();
     }
     let system: &[&str] = if cfg!(target_os = "linux") {
         &[
@@ -747,6 +784,67 @@ mod enclosing {
         for folder in [&inside, &beside] {
             assert!(refuse_enclosing(folder, &data).is_ok(), "{folder:?}");
         }
+    }
+
+    /// A denied root not made yet still holds: granting the folder it will be made in
+    /// is refused at launch. One whose way cannot be read refuses the launch, never
+    /// read as absent.
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_root_to_come_holds_and_an_unreadable_one_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::testing::backend_or_skip().is_none() || unwrapped() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let granted = dir.path().join("var");
+        std::fs::create_dir_all(&granted).unwrap();
+        let launch = |denied: PathBuf| {
+            let profile = SandboxProfile {
+                readable: vec![granted.clone()],
+                denied: vec![denied],
+                ..EngineSandbox::default().profile(Path::new("/usr"), &[])
+            };
+            crate::command(Path::new("/bin/true"), &[] as &[&str], &profile).map(drop)
+        };
+        let error = launch(granted.join("lib/termorcharness"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lancement refusé"), "{error}");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir_all(locked.join("inner")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&locked).is_err();
+        let refused = launch(locked.join("inner/data"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root reads through a mode of 000: nothing to tell apart then.
+        if unreadable {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("droits de la sandbox"), "{error}");
+        }
+    }
+
+    /// One form for both sides on Windows: the verbatim prefix kept on long paths only
+    /// is taken off, a share's included; any other path is left as it is.
+    #[test]
+    fn a_verbatim_path_compares_as_its_plain_form() {
+        let plain = |text: &str| super::plain(PathBuf::from(text));
+        assert_eq!(plain(r"\\?\C:\Users\a"), PathBuf::from(r"C:\Users\a"));
+        assert_eq!(
+            plain(r"\\?\UNC\srv\share\x"),
+            PathBuf::from(r"\\srv\share\x")
+        );
+        assert_eq!(plain("/home/a"), PathBuf::from("/home/a"));
+        #[cfg(windows)]
+        assert!(plain(r"\\?\C:\Users\a\very\long").starts_with(plain(r"C:\Users\a")));
+    }
+
+    /// The user's profile is a denied root on Windows: no grant may hold it whole.
+    #[cfg(windows)]
+    #[test]
+    fn the_user_profile_is_denied_on_windows() {
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        assert!(default_denied_roots().contains(&profile));
     }
 
     /// Every confined launch checks what its profile grants, links resolved: a root

@@ -33,21 +33,25 @@ lifts a card of the host policy, never one of its refusals.
 Per platform, for the kernel:
 
 - **Every platform**: termorcharness's data directory, where the accounts keep their logins (`codex-home/auth.json`,
-  Claude Code's folders), is denied to kernels, engines and MCP servers wherever it lies (`TERMORCHARNESS_DATA`
-  outside the home included), except the paths each profile grants beneath it (the task's scratch, the engine's own
-  account folder, the worktrees). A task folder or a `.git` git runs in that holds it, or is it, is refused
-  (`refuse_enclosing`, `check_grants`), since no rule takes back part of a granted folder everywhere; beneath it a
-  confined kernel is granted only the task's own places (its worktree or session folder, the histories in `repos`),
-  never an account's folder. Checked before anything of a task is written (creation, fork, reopening, a container's
-  `--in-place` snapshot) whenever any part of it runs confined (its kernel in the mode the orchestration ceiling
-  leaves, or its engine under `engine.sandbox`), a worktree to come judged where its links lead, and whenever a kernel
-  becomes confined (`set_mode` from `Full`). Every web search denies it too, whatever its engine had
-  (`WebSearchSandbox` takes the data directory).
+  Claude Code's folders), is denied to kernels, engines, their web searches (which also keep what their engine
+  denied) and MCP servers wherever it lies (`TERMORCHARNESS_DATA` outside the home included), except the paths each
+  profile grants beneath it (the task's scratch, the engine's own account folder, the worktrees). A task's folder and
+  the `.git` git runs in are checked against it (`check_grants`), links resolved and a place to come judged where it
+  will be: beneath the data, only the task's own places (its worktree or session folder, the histories in `repos`),
+  never an account's folder, confined or not; when any part of the task runs confined (its kernel in the mode the
+  orchestration ceiling leaves, its engine under `engine.sandbox`), nothing that is or holds the data or a system
+  denied root (the homes, `/tmp`…, the user's profile on Windows). Checked before anything of a task is written
+  (creation, fork, reopening, a container's `--in-place` scratch and snapshot), whenever a kernel becomes confined
+  (`set_mode` from `Full`), and before a sub-agent's or a reviewer's kernel inherits the task's folder.
 - **Every confined launch** (`check_profile` in `sandbox::command`): each granted root, links resolved, that is a
   denied root or holds one is refused, whatever built the profile (kernel, sub-agent, reviewer, engine, web search,
-  MCP server). A Python prefix or a skills folder around the data directory, or a task folder that is the home
-  itself, fails closed with a French message instead of handing the child what it holds. Windows denies it already: an AppContainer reads nothing that
-  is not granted to it.
+  MCP server), a denied root not made yet included (judged where it will be; Landlock's plan keeps it too), and an
+  access error on the way fails closed. Paths compare in one form (Windows' `\\?\` prefix taken off). A Python
+  prefix or a skills folder around the data directory, or a task folder that is the home itself, fails closed with a
+  French message instead of handing the child what it holds. A native Codex is granted its binary and its `codex-*`
+  companions, or its release folder (`releases/<version>/bin/codex`), never the folder above. On Windows the user's
+  profile is a denied root: an AppContainer reads nothing that is not granted to it, but a grant is inherited by all
+  it holds.
 
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
   `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own

@@ -1076,3 +1076,96 @@ fn a_worktree_to_come_is_judged_where_it_will_be() {
         .is_empty());
     assert!(!account.join("linked-1").exists());
 }
+
+/// An account's folder under the data is never a task's folder, even with nothing
+/// confined (full access, `engine.sandbox` off): its sub-agents and reviewer would
+/// inherit it, and the kernel itself would work in a login.
+#[test]
+fn an_account_folder_is_never_a_task_folder_even_unconfined() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let harness = with_flags(dir.path(), &["engine.sandbox=off"]);
+    let account = dir.path().join("data/codex-home");
+    std::fs::create_dir_all(&account).unwrap();
+    let error = harness
+        .create_task_in_folder_with(&account, "account-full", PermissionMode::Full, None)
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("hors des dossiers de cette session"),
+        "{error}"
+    );
+    assert!(harness
+        .journal()
+        .task_events("account-full")
+        .unwrap()
+        .is_empty());
+}
+
+/// An empty system denied root (`/media` or `/mnt`, never written: the history lives
+/// in the data) is refused before its files are copied into a history: the
+/// homes, `/tmp` and the rest are checked at creation too, not only at launch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_system_denied_root_is_refused_before_its_files_are_copied() {
+    if python().is_none() {
+        return;
+    }
+    let Some(root) = termorcharness::sandbox::default_denied_roots()
+        .into_iter()
+        .find(|root| {
+            (root == std::path::Path::new("/mnt") || root == std::path::Path::new("/media"))
+                // Empty: a mounted volume is never what a regression would copy.
+                && std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none())
+        })
+    else {
+        termorcharness::sandbox::testing::skip("ni /media ni /mnt vide ici");
+        return;
+    };
+    let dir = tempdir();
+    let harness = with_flags(dir.path(), &[]);
+    let error = harness
+        .create_task_in_folder(&root, "root-1")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("que le sandbox doit refuser"), "{error}");
+    assert!(harness.journal().task_events("root-1").unwrap().is_empty());
+    assert!(!dir.path().join("data/repos").exists());
+}
+
+/// A projectless session forked while `repos` leads elsewhere in the data: refused
+/// before its folder is made or its checkpoint exported.
+#[cfg(unix)]
+#[test]
+fn a_projectless_fork_is_refused_before_its_export() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let data = dir.path().join("data");
+    let harness = with_flags(dir.path(), &[]);
+    let folder = termorcharness::harness::placement::session_folder(&data, "solo-1").unwrap();
+    let mut task = harness.create_task_in_folder(&folder, "solo-1").unwrap();
+    cell(&harness, &mut task, "open('a.txt', 'w').write('a')");
+    harness.close_task(task).unwrap();
+    // The histories moved under an account's folder, `repos` a link to them.
+    let moved = data.join("codex-home/repos");
+    std::fs::create_dir_all(data.join("codex-home")).unwrap();
+    std::fs::rename(data.join("repos"), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, data.join("repos")).unwrap();
+    let error = harness
+        .fork_task("solo-1", "1", "solo-2")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("hors des dossiers de cette session"),
+        "{error}"
+    );
+    assert!(!data.join("sessions/solo-2").exists());
+    assert!(harness.journal().task_events("solo-2").unwrap().is_empty());
+}

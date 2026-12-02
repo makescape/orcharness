@@ -168,6 +168,15 @@ impl Harness {
             .file_name()
             .map(|name| data.join("repos").join(name))
             .ok_or_else(|| HarnessError::Fork("task.created sans gitDir".into()))?;
+        // Before the session folder, the export and the index are made: where the fork and
+        // its history will be, judged where links lead (a `repos` moved by a link).
+        let confined = self.confined_start(start.mode, start.system.as_ref());
+        self.check_grants(
+            task_id,
+            &data.join("sessions").join(task_id),
+            &history,
+            confined,
+        )?;
         let index = self.scratch(task_id)?.join("fork.index");
         // Made here or not at all: a folder that was there is not ours to fill or remove.
         std::fs::create_dir_all(data.join("sessions"))?;

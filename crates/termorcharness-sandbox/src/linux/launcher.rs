@@ -204,12 +204,14 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     let all = |paths: &[PathBuf]| paths.iter().map(resolve).collect::<Result<Vec<_>, _>>();
     let writable = all(&profile.writable)?;
     let readable = all(&profile.readable)?;
-    // A denied root that does not exist denies nothing.
+    // A denied root not made yet stays, judged where it will be: nothing above it is
+    // granted whole (`system_roots`), so it stays denied once made. An access error
+    // on its way refuses the launch.
     let denied = profile
         .denied
         .iter()
-        .filter_map(|path| termorcharness_platform::canonicalize(path).ok())
-        .collect();
+        .map(|path| crate::resolve_existing(path))
+        .collect::<Result<Vec<_>, _>>()?;
     let beneath_writable = |path: &PathBuf| {
         writable
             .iter()
@@ -452,7 +454,13 @@ mod tests {
             vec![real.join(".github"), real.join("Cargo.lock")]
         );
         assert_eq!(plan.git, vec![real.clone()]);
-        assert!(plan.denied.is_empty());
+        // Absent, still denied where it will be.
+        assert_eq!(
+            plan.denied,
+            vec![termorcharness_platform::canonicalize(dir.path())
+                .unwrap()
+                .join("absent")]
+        );
         // `sandbox.linux_absent_guard` off: nothing of it in the plan.
         assert!(plan.absent.is_empty() && plan.record.is_none());
         let registry = dir.path().join("registry");

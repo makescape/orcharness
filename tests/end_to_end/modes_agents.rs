@@ -280,7 +280,8 @@ fn a_task_without_a_source_of_agents_refuses_delegate() {
 
 /// A task in full access with `engine.sandbox` off may work in a folder holding the
 /// data, its kernel unconfined; a sub-agent's kernel is confined read-only and would be
-/// granted that folder: its launch is refused, never run around the accounts' logins.
+/// granted that folder: `delegate` is refused before any agent starts, whatever the
+/// backend (the bench's container included), never run around the accounts' logins.
 #[test]
 fn a_sub_agent_is_never_confined_around_the_data_directory() {
     if python().is_none() || termorcharness::sandbox::backend().is_none() {
@@ -304,13 +305,12 @@ fn a_sub_agent_is_never_confined_around_the_data_directory() {
     }]);
     harness.run_turn(&mut task, "Audite", &mut engine).unwrap();
     let events = harness.journal().task_events("around-agents").unwrap();
-    assert!(!events
-        .iter()
-        .any(|e| e.kind == "agent.cell" && e.payload.to_string().contains("read-only")));
+    assert!(!events.iter().any(|e| e.kind == "agent.started"));
     let result = events.iter().find(|e| e.kind == "tool.result").unwrap();
+    assert_eq!(result.payload["status"], "error");
     let output = result.payload["output"].as_str().unwrap();
     assert!(
-        output.contains("(FAILED)") && output.contains("lancement refusé"),
+        output.contains("delegate") && output.contains("données de termorcharness"),
         "{output}"
     );
     harness.close_task(task).unwrap();
