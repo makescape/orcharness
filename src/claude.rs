@@ -33,8 +33,8 @@ const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR"];
 /// After an interrupt, how long Claude Code gets to end its turn.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
 /// Time without progress that ends the session: until `system/init`, then
-/// between two messages (a long reply streams no frame until it is done); a
-/// `keep_alive` is no progress. `LEANHARNESS_CLAUDE_STALL_S` sets both (tests).
+/// between two messages (stream events included: a long thinking block may
+/// send none for minutes); a `keep_alive` is no progress. `LEANHARNESS_CLAUDE_STALL_S` sets both (tests).
 const INIT_STALL: Duration = Duration::from_secs(120);
 const TURN_STALL: Duration = Duration::from_secs(1800);
 const STDERR_TAIL: usize = 4096;
@@ -53,6 +53,9 @@ pub fn args(model: &str, system_file: &Path, max_turns: u32) -> Vec<String> {
         "--output-format",
         "stream-json",
         "--verbose",
+        // `message_start` opens a request as soon as the model gets it: a run
+        // killed before its first block keeps its input and cache tokens.
+        "--include-partial-messages",
         "--input-format",
         "stream-json",
         "--no-session-persistence",
@@ -346,11 +349,17 @@ fn log(h: &mut Harness, r: &mut Request) -> Result<(), String> {
     h.log_request(r.turn, &r.usage, &replaces, extra)
 }
 
-fn flush(h: &mut Harness, current: &mut Option<Request>) -> Result<(), String> {
-    match current.take() {
-        Some(mut r) => log(h, &mut r),
-        None => Ok(()),
+/// Journal the open request and keep it with the finished ones (`done`).
+fn flush(
+    h: &mut Harness,
+    current: &mut Option<Request>,
+    done: &mut Vec<Request>,
+) -> Result<(), String> {
+    if let Some(mut r) = current.take() {
+        log(h, &mut r)?;
+        done.push(r);
     }
+    Ok(())
 }
 
 /// `error` of an assistant message that says the login, the account or the
@@ -390,23 +399,54 @@ fn result_stop(result: &Value, assistant_error: Option<&str>, checked: bool) -> 
     if infra { "claude_error" } else { "model_error" }
 }
 
-/// The `result` event: its totals win over the requests seen when they are
-/// larger (a request whose frames were not all seen); any gap is journaled.
-fn reconcile(h: &mut Harness, result: &Value) -> Result<(), String> {
+/// Token kinds: their key in `usage`, then in Claude Code's `modelUsage`.
+const KINDS: [(&str, &str); 4] = [
+    ("input_tokens", "inputTokens"),
+    ("output_tokens", "outputTokens"),
+    ("cache_read_input_tokens", "cacheReadInputTokens"),
+    ("cache_creation_input_tokens", "cacheCreationInputTokens"),
+];
+
+/// The `result` event. Per model, the requests seen are raised to its
+/// `modelUsage` when it counts more (frames not seen); with one model, the
+/// sum is raised to the `result`'s `usage` too. These totals win when larger,
+/// the ones bench/bench_results.py prices; any gap is journaled.
+fn reconcile(h: &mut Harness, result: &Value, done: &[Request]) -> Result<(), String> {
     let usage = &result["usage"];
+    let mut per: std::collections::BTreeMap<String, [u64; 4]> = Default::default();
+    for r in done {
+        let n = per
+            .entry(r.model.as_str().unwrap_or_default().into())
+            .or_default();
+        for (i, (key, _)) in KINDS.iter().enumerate() {
+            n[i] += r.usage[key].as_u64().unwrap_or(0);
+        }
+    }
+    for (model, counted) in result["modelUsage"].as_object().into_iter().flatten() {
+        let n = per.entry(model.clone()).or_default();
+        for (i, (_, key)) in KINDS.iter().enumerate() {
+            n[i] = n[i].max(counted[key].as_u64().unwrap_or(0));
+        }
+    }
+    per.retain(|_, n| n.iter().any(|&x| x > 0));
+    let mut sums = [0u64; 4];
+    for (i, (key, _)) in KINDS.iter().enumerate() {
+        sums[i] = per.values().map(|n| n[i]).sum();
+        if per.len() <= 1 {
+            sums[i] = sums[i].max(usage[key].as_u64().unwrap_or(0));
+        }
+    }
     let t = &mut h.totals;
-    let pairs = [
-        ("input_tokens", &mut t.input_tokens),
-        ("output_tokens", &mut t.output_tokens),
-        ("cache_read_input_tokens", &mut t.cache_read_tokens),
-        ("cache_creation_input_tokens", &mut t.cache_write_tokens),
+    let seen = [
+        &mut t.input_tokens,
+        &mut t.output_tokens,
+        &mut t.cache_read_tokens,
+        &mut t.cache_write_tokens,
     ];
     let mut gaps = serde_json::Map::new();
-    for (key, seen) in pairs {
-        if let Some(n) = usage[key].as_u64()
-            && n != *seen
-        {
-            gaps.insert(key.into(), json!({"requests": *seen, "result": n}));
+    for ((key, _), (seen, n)) in KINDS.iter().zip(seen.into_iter().zip(sums)) {
+        if n != *seen {
+            gaps.insert((*key).into(), json!({"requests": *seen, "result": n}));
             *seen = (*seen).max(n);
         }
     }
@@ -453,6 +493,7 @@ impl Backend for Claude {
         let init_id = s.request(json!({"subtype": "initialize", "sdkMcpServers": [SERVER]}));
         let (mut checked, mut seen) = (false, Vec::<String>::new());
         let mut current: Option<Request> = None;
+        let mut done: Vec<Request> = Vec::new();
         let mut stop: Option<String> = None;
         let mut interrupted: Option<Instant> = None;
         let mut last_sent = Instant::now();
@@ -497,6 +538,7 @@ impl Backend for Claude {
                 "control_request",
                 "system",
                 "assistant",
+                "stream_event",
                 "user",
                 "result",
             ];
@@ -533,17 +575,30 @@ impl Backend for Claude {
                     }
                     checked = true;
                 }
-                "assistant" => {
+                "assistant" | "stream_event" => {
                     if let Some(e) = msg["error"].as_str() {
                         assistant_error = Some(e.to_string());
                     }
-                    let m = &msg["message"];
+                    // A request's frames: `message_start` (id, model, input and
+                    // cache usage), its `assistant` messages, then `message_delta`
+                    // (final usage, stop reason), all merged in one request.
+                    let event = &msg["event"];
+                    let m = match (kind, event["type"].as_str()) {
+                        ("assistant", _) => msg["message"].clone(),
+                        (_, Some("message_start")) => event["message"].clone(),
+                        (_, Some("message_delta")) => match &current {
+                            Some(r) => json!({"id": r.id, "usage": event["usage"],
+                                "stop_reason": event["delta"]["stop_reason"]}),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
                     let id = m["id"].as_str().unwrap_or_default().to_string();
                     if m["model"] == "<synthetic>" || id.is_empty() {
                         continue;
                     }
                     if current.as_ref().is_none_or(|r| r.id != id) && !seen.contains(&id) {
-                        flush(h, &mut current)?;
+                        flush(h, &mut current, &mut done)?;
                         seen.push(id.clone());
                         current = Some(Request {
                             id,
@@ -653,8 +708,8 @@ impl Backend for Claude {
                     }
                 }
                 "result" => {
-                    flush(h, &mut current)?;
-                    reconcile(h, &msg)?;
+                    flush(h, &mut current, &mut done)?;
+                    reconcile(h, &msg, &done)?;
                     // An error result: its line says which.
                     if stop.is_none() {
                         let why = result_stop(&msg, assistant_error.as_deref(), checked);
@@ -669,7 +724,7 @@ impl Backend for Claude {
                 _ => {}
             }
         }
-        flush(h, &mut current)?;
+        flush(h, &mut current, &mut done)?;
         Ok(stop.unwrap_or_else(|| "claude_error".into()))
     }
 }

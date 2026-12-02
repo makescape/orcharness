@@ -14,7 +14,7 @@ gateway, with the relay's proxy credential) and `NODE_EXTRA_CA_CERTS` (the sessi
 uploaded at install). The relay swaps the fake token for the real one towards
 api.anthropic.com only. termorcharness does not remove these two variables
 (engine_env.rs). The real token must not be in this process's environment: this agent
-refuses to run if it is.
+refuses to be built if it is, before Harbor starts the trial's environment.
 """
 
 import os
@@ -41,6 +41,9 @@ def gateway(route: str) -> str | None:
 
 class TermorchOauthAgent(TermorcharnessAgent):
     def __init__(self, *args, relay: int | str | None = None, **kwargs):
+        # Here, not in `install`: Harbor builds the agent before it starts the trial's environment.
+        if os.environ.get(OAUTH_ENV):
+            raise RuntimeError(f"termorch oauth agent: {OAUTH_ENV} is set here; only oauth_relay.py may hold it")
         super().__init__(*args, **kwargs)
         # Harbor decodes `--ak` values as JSON: `relay=8788` arrives as an int.
         relay = "" if relay is None else str(relay)
@@ -58,8 +61,6 @@ class TermorchOauthAgent(TermorcharnessAgent):
         return super()._get_env(key)
 
     async def install(self, environment) -> None:
-        if os.environ.get(OAUTH_ENV):
-            raise RuntimeError(f"termorch oauth agent: {OAUTH_ENV} is set here; only oauth_relay.py may hold it")
         fake, auth, ca = (os.environ.get(n, "") for n in (FAKE_ENV, AUTH_ENV, CA_ENV))
         if not fake or ":" not in auth or not Path(ca).is_file():
             raise RuntimeError(f"termorch oauth agent: {FAKE_ENV}, {AUTH_ENV} and {CA_ENV} are required")

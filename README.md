@@ -60,8 +60,9 @@ Un trait `Backend` (`src/agent.rs`) sépare ce qui dépend du fournisseur de ce 
   sur un signe d'une panne du login, du compte, du réseau ou du service (`error` d'un message assistant parmi
   `authentication_failed`, `billing_error`, `rate_limit`, `overloaded`, `server_error` ; `api_error_status` 401,
   403, 429 ou 5xx ; texte `API Error: 5..`, `Connection error`, `/login`) ; sinon c'est un échec du modèle
-  (`model_error`, une limite de sortie dépassée par exemple), code 1. La ligne d'une requête est écrite dès sa
-  première trame (un essai tué ensuite garde la requête facturée), puis réécrite, avec le même `message_id`, à
+  (`model_error`, une limite de sortie dépassée par exemple), code 1. La ligne d'une requête est écrite dès son
+  `message_start` (`--include-partial-messages` : entrée et cache connus avant le premier bloc, un essai tué
+  ensuite garde la requête facturée), puis réécrite (`assistant`, `message_delta`), avec le même `message_id`, à
   chaque trame qui change son usage, avant chacune de ses commandes si son texte a changé, et à sa fin : la
   dernière ligne d'un `message_id` fait foi, et les totaux la comptent une fois.
 - `api` (secours, feature cargo `api` : `cargo build --features api`) : `POST /v1/messages` avec
@@ -82,6 +83,8 @@ Avec `--sandbox bwrap`, un `--workdir` ou un `--skills-dir` qui est `$HOME`, le 
 `~/.claude` ou contient `~/.claude` ou l'un de ses fichiers `.credentials*` (après résolution des liens) est refusé :
 il serait monté après le `$HOME` vide et exposerait le login de Claude Code. Il en va de même si `~/.claude` ou un
 fichier `.credentials*` mène, hors de `$HOME`, sous un dossier système que bwrap monte toujours (`/opt`, `/etc`...).
+Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <uid>`, que Claude Code prend sans
+`$HOME`) ; si aucun des deux ne se résout, bwrap est refusé (code 2).
 
 - Contexte : prompt système court + `AGENTS.md` du workdir + index des skills (nom, description, chemin).
   Le corps d'une skill n'entre dans le contexte que si le modèle le lit avec `cat`. Ces fichiers sont lus côté
@@ -139,8 +142,12 @@ fichier `.credentials*` mène, hors de `$HOME`, sous un dossier système que bwr
   ligne de plus par `message_id` quand il grandit après la première, la dernière faisant foi, plus
   `cache_write_5m_tokens` / `cache_write_1h_tokens` quand Claude Code les donne). Avec `claude`, une ligne `start`
   (backend, version de Claude Code, modèle, type d'identité `apiKeySource`, outils de `system/init`) et une ligne
-  `result` (usage, `modelUsage`, `num_turns`, `total_cost_usd`) ; un écart avec les requêtes vues donne une ligne
-  `reconcile`, et le `summary` garde, champ par champ, le plus grand des deux totaux.
+  `result` (usage, `modelUsage`, `num_turns`, `total_cost_usd`) ; les requêtes vues sont relevées, modèle par
+  modèle, au `modelUsage` s'il compte plus, puis, avec un seul modèle, à l'`usage` (les totaux que
+  `bench/bench_results.py` tarifie) ; un écart avec les requêtes vues donne une ligne `reconcile`, et le
+  `summary` garde, champ par champ, le plus grand des deux totaux. Avec `api`, `cache_write_5m_tokens` porte
+  toutes les écritures que l'API ne ventile pas (seul le cache de 5 min est demandé), et le tour est ouvert
+  avant l'envoi : une requête en échec est le tour 1 de sa ligne `error` comme du `summary`.
   Puis
   une ligne `tool` par commande (commande, code de sortie, timeout, durée ; `is_error` vrai si timeout ou code
   différent de 0), une ligne `proxy` par décision du proxy (méthode, hôte, port, `allowed` ou `denied`, motif, noms

@@ -161,10 +161,28 @@ fn exposes(dir: &Path, user: bool, home: &Path, tmpfs_home: &Path, secrets: &[Pa
             || dir.starts_with(&secrets[0])
             || secrets.iter().any(|s| s.starts_with(dir))
     } else {
-        // As `Sandbox::spawn` mounts it: never over `/`.
-        let masked = |s: &PathBuf| tmpfs_home != Path::new("/") && s.starts_with(tmpfs_home);
+        // As `Sandbox::spawn` mounts it: an absolute $HOME only, never over `/`.
+        let masked = |s: &PathBuf| {
+            tmpfs_home.is_absolute() && tmpfs_home != Path::new("/") && s.starts_with(tmpfs_home)
+        };
         secrets.iter().any(|s| s.starts_with(dir) && !masked(s))
     }
+}
+
+/// The account's home directory (`getent passwd <uid>`), whatever $HOME says.
+fn account_home() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let out = Command::new("getent")
+        .args(["passwd", &uid.to_string()])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let line = String::from_utf8(out.stdout).ok()?;
+    let home = line.trim_end().split(':').nth(5)?;
+    (!home.is_empty()).then(|| PathBuf::from(home))
 }
 
 /// Config, base URL (api backend), secret specs.
@@ -374,8 +392,25 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         ));
     }
     let raw_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let home = raw_home.canonicalize().ok();
-    if let (sandbox::Backend::Bwrap, Some(home)) = (&cfg.sandbox, home) {
+    // Both homes where a Claude login may live: $HOME (Claude Code's) and the
+    // account's (Node's fallback without $HOME). Neither known: refused.
+    let mut homes: Vec<PathBuf> = [raw_home.clone(), account_home().unwrap_or_default()]
+        .iter()
+        .filter(|h| h.is_absolute())
+        .filter_map(|h| h.canonicalize().ok())
+        .collect();
+    homes.dedup();
+    if cfg.sandbox == sandbox::Backend::Bwrap && homes.is_empty() {
+        return Err(
+            "--sandbox bwrap: neither $HOME nor the account's home directory resolves, so \
+             the mounts cannot be checked against ~/.claude; set HOME"
+                .into(),
+        );
+    }
+    for home in homes
+        .iter()
+        .filter(|_| cfg.sandbox == sandbox::Backend::Bwrap)
+    {
         // ~/.claude and each of its `.credentials*` files, as their links resolve.
         let login = home.join(".claude");
         let mut secrets = vec![login.canonicalize().unwrap_or(login.clone())];
@@ -402,7 +437,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             .chain(system)
         {
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-            if exposes(&dir, flag.starts_with("--"), &home, &raw_home, &secrets) {
+            if exposes(&dir, flag.starts_with("--"), home, &raw_home, &secrets) {
                 return Err(format!(
                     "{flag} {}: the sandbox would expose $HOME or ~/.claude (credentials, \
                      shell rc); pick a project directory",
@@ -635,8 +670,9 @@ mod tests {
         let opt_home = p("/opt/u");
         let inside = [p("/opt/u/.claude"), p("/opt/u/.claude/.credentials.json")];
         assert!(!exposes(&p("/opt"), false, &opt_home, &opt_home, &inside));
-        // A $HOME of `/` gets no tmpfs.
+        // A $HOME of `/` gets no tmpfs, nor an unset one.
         assert!(exposes(&p("/opt"), false, &p("/"), &p("/"), &opt));
+        assert!(exposes(&p("/opt"), false, &opt_home, &p(""), &inside));
     }
 
     #[test]

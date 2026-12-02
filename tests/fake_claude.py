@@ -19,11 +19,15 @@ script.json:
                 {"text": "..."}      a final answer
                 {"hang": true}       silent from here, process alive; with "ping": a
                                      `keep_alive` every that many seconds; with "snapshot":
-                                     log the harness journal after that many seconds
+                                     log the harness journal after that many seconds; with
+                                     "started": first the `message_start` of a next request
+                With --include-partial-messages, each request also streams `message_start`
+                before its frames and `message_delta` after them.
                 {"fail": {...}}      a failed request: a synthetic assistant message (with
                                      `error` if given), then an error result with `text` and
                                      `status` (api_error_status)
   result_usage  usage of the `result` event (default: the sum of the requests)
+  model_usage   modelUsage of the `result` event (default: the model, with the result's input)
   hang_init     never answer `initialize`
   deaf          answer `initialize` (no MCP handshake), then never read stdin again
   no_init       never send `system/init`
@@ -78,17 +82,44 @@ def mcp(message):
     return ask({"subtype": "mcp_message", "server_name": "lean", "message": message})
 
 
+PARTIAL = "--include-partial-messages" in ARGV
+
+
+def request_usage(n):
+    return {"input_tokens": 3, "cache_read_input_tokens": 100 * n, "cache_creation_input_tokens": 50,
+            "cache_creation": {"ephemeral_5m_input_tokens": 50, "ephemeral_1h_input_tokens": 0}}
+
+
+def stream(event):
+    send({"type": "stream_event", "uuid": str(uuid.uuid4()), "session_id": "S1", "parent_tool_use_id": None,
+          "event": event})
+
+
+def message_start(n):
+    """With --include-partial-messages: the request as the API opens it, before any block."""
+    if PARTIAL:
+        stream({"type": "message_start", "message": {
+            "id": f"msg{n}", "model": MODEL, "role": "assistant", "content": [], "stop_reason": None,
+            "usage": {**request_usage(n), "output_tokens": 1}}})
+
+
 def assistant(content, output):
-    """One request, repeated on two frames as Claude Code does; the usage grows."""
+    """One request, repeated on two frames as Claude Code does; the usage grows. With
+    --include-partial-messages, between `message_start` and `message_delta`, as Claude Code
+    sends them."""
     requests[0] += 1
     n = requests[0]
-    usage = {"input_tokens": 3, "cache_read_input_tokens": 100 * n, "cache_creation_input_tokens": 50,
-             "cache_creation": {"ephemeral_5m_input_tokens": 50, "ephemeral_1h_input_tokens": 0}}
+    usage = request_usage(n)
+    message_start(n)
     for i, out in enumerate((1, output)):
         frame = {"id": f"msg{n}", "model": MODEL, "role": "assistant",
                  "content": content if i else [{"type": "thinking", "thinking": "..."}],
                  "stop_reason": None if i == 0 else "tool_use", "usage": {**usage, "output_tokens": out}}
         send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
+    if PARTIAL:
+        stream({"type": "message_delta", "delta": {"stop_reason": frame["stop_reason"]},
+                "usage": {"output_tokens": output}})
+        stream({"type": "message_stop"})
     for key in totals:
         totals[key] += usage.get(key, output if key == "output_tokens" else 0)
     return frame
@@ -118,7 +149,8 @@ def result(subtype="success", **extra):
     usage = SCRIPT.get("result_usage", totals)
     send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": "S1",
           "num_turns": requests[0], "total_cost_usd": 0.01, "usage": usage,
-          "modelUsage": {MODEL: {"inputTokens": usage["input_tokens"]}}, "permission_denials": [],
+          "modelUsage": SCRIPT.get("model_usage", {MODEL: {"inputTokens": usage["input_tokens"]}}),
+          "permission_denials": [],
           **extra})
 
 
@@ -157,6 +189,9 @@ def play(prompt):
             if "late" in step:
                 late(frame, step["late"], 70)
         elif "hang" in step:
+            if step.get("started"):
+                # The next request reached the model, then nothing: killed before its first block.
+                message_start(requests[0] + 1)
             if "snapshot" in step:
                 snapshot_later(step["snapshot"])
             while True:

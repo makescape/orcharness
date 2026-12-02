@@ -115,26 +115,28 @@ if [ -f "$out/contract.txt" ]; then
     diff "$out/contract.txt" - <<< "$contract" >&2 || true
     die "le contrat du job $job a changé (ci-dessus) : relancer avec les mêmes paramètres ou un autre nom de job"
   fi
-elif [ -e "$WORK/jobs/$job-leanharness" ]; then
+elif [ -e "$WORK/jobs/$job-leanharness" ] || [ -e "$WORK/jobs/$job-termorcharness" ]; then
+  # Rien ne dit quels binaires ont joué ces essais : les inscrire sous les empreintes actuelles serait faux.
   die "le job $job a des essais sans contrat enregistré : choisir un autre nom de job"
 else
   printf '%s\n' "$contract" > "$out/contract.txt"
 fi
 # Le jeton quitte l'environnement : Harbor transmet le sien à `docker compose`, où le fichier compose d'une
-# tâche pourrait l'interpoler dans le conteneur. Il reste dans une variable non exportée de ce script, et
-# dans un fichier 0600 d'un dossier privé, hors de tout montage, que seul l'adaptateur de leanharness lit
-# (LEANHARNESS_TOKEN_FILE) ; le dossier est supprimé à la sortie.
+# tâche pourrait l'interpoler dans le conteneur. Il reste dans une variable non exportée de ce script, et,
+# le temps du bras leanharness seulement, dans un fichier 0600 d'un dossier privé (0700) que seul
+# l'adaptateur de leanharness lit (LEANHARNESS_TOKEN_FILE). Ce dossier est pris hors du dépôt et des
+# résultats ($XDG_RUNTIME_DIR, un tmpfs propre au compte, sinon $TMPDIR ou /tmp) : ni une archive des
+# résultats ni un leanharness qui monte le dépôt ne le voient.
 oauth_token=$CLAUDE_CODE_OAUTH_TOKEN
 # Un `oauth_token` hérité et exporté le resterait : Harbor et Docker Compose recevraient le vrai jeton.
 export -n oauth_token
-token_dir=$(mktemp -d "$out/.token.XXXXXX")
+token_dir=
 relay_pid=
 cleanup() {
   [ -z "$relay_pid" ] || kill "$relay_pid" 2>/dev/null || true
-  rm -rf "$token_dir"
+  [ -z "$token_dir" ] || rm -rf "$token_dir"
 }
 trap cleanup EXIT
-(umask 077 && printf '%s' "$oauth_token" > "$token_dir/token")
 # Rien d'ambiant ne choisit le modèle, l'effort ou une autre identité (une session Claude Code exporte
 # CLAUDE_EFFORT), ni ne porte le jeton.
 for name in $(env | grep -E '^(CLAUDE|ANTHROPIC_)[A-Z0-9_]*=' | cut -d= -f1); do
@@ -174,8 +176,13 @@ for arm in leanharness termorcharness; do
     say "$job : $arm sur ${#tasks[@]} tâches"
     # leanharness et son `claude` tournent sur l'hôte : l'adaptateur lit le jeton dans son fichier et ne le
     # donne qu'à leanharness.
+    token_dir=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/leanharness-token.XXXXXX")
+    case $token_dir/ in "$repo"/* | "$WORK"/*) die "dossier du jeton $token_dir dans le dépôt ou les résultats : régler TMPDIR" ;; esac
+    (umask 077 && printf '%s' "$oauth_token" > "$token_dir/token")
     LEANHARNESS_TOKEN_FILE=$token_dir/token PYTHONPATH=$here "${shared[@]}" "${lean[@]}" > "$out/$arm.log" 2>&1 \
       || say "$arm : harbor a fini en erreur (voir $out/$arm.log)"
+    rm -rf "$token_dir"
+    token_dir=
   else
     say "$job : $arm sur ${#tasks[@]} tâches"
     start_relay

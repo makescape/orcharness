@@ -340,13 +340,18 @@ impl Sandbox {
             );
             // The host directory is irrelevant: the command runs in the container.
             let host_dir = std::env::temp_dir();
-            let mut out = bash::run(
+            // The `docker` client is over (or killed on timeout) when `run` returns:
+            // its group id is not kept, the container's processes have their own stop.
+            let mut client = bash::Groups::default();
+            let out = bash::run(
                 &line,
                 &host_dir,
                 timeout + DOCKER_GRACE,
                 &self.env,
-                &mut self.groups,
-            )?;
+                &mut client,
+            );
+            client.forget();
+            let mut out = out?;
             if out.exit_code == Some(137) && out.duration >= timeout {
                 out.timed_out = true;
                 out.text.push_str(&format!("\n[timed out after {secs}s]"));

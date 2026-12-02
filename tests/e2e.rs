@@ -242,6 +242,14 @@ fn solves_simple_task_end_to_end() {
     assert_eq!(journal[0]["input_tokens"], 100);
     assert_eq!(journal[0]["output_tokens"], 20);
     assert_eq!(journal[0]["cache_write_tokens"], 500);
+    // Only 5 min breakpoints are asked: writes without a split are 5 min ones.
+    assert_eq!(
+        (
+            &journal[0]["cache_write_5m_tokens"],
+            &journal[0]["cache_write_1h_tokens"]
+        ),
+        (&json!(500), &json!(0))
+    );
     assert_eq!(journal[2]["cache_read_tokens"], 500);
     assert!(journal[0]["duration_ms"].is_u64());
     assert_eq!(journal[1]["command"], cmd);
@@ -335,6 +343,9 @@ fn redirect_is_not_followed_with_the_key() {
         "redirect followed"
     );
     assert!(journal[0]["error"].as_str().unwrap().contains("307"));
+    // The failed request is turn 1 in its line and in the summary.
+    assert_eq!(journal[0]["turn"], 1);
+    assert_eq!(journal.last().unwrap()["turns"], 1);
     assert_eq!(journal.last().unwrap()["stop"], "api_error");
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }

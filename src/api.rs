@@ -151,10 +151,11 @@ impl Backend for Client {
             vec![json!({"role": "user", "content": [{"type": "text", "text": cfg.task}]})];
         while h.totals.turns < cfg.max_turns {
             let t0 = Instant::now();
+            // Opened before the request: proxy lines meanwhile, and a failure, carry it.
+            let turn = h.next_turn();
             let resp = match self.messages(&request(cfg, &tool, system, &messages)) {
                 Ok(resp) => resp,
                 Err(e) => {
-                    let turn = h.totals.turns + 1;
                     h.write(json!({"turn": turn, "role": "error", "error": e}))?;
                     return Ok("api_error".into());
                 }
@@ -166,12 +167,19 @@ impl Backend for Client {
             let content = resp["content"].clone();
             let blocks = content.as_array().cloned().unwrap_or_default();
             let text: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+            // Only 5 min breakpoints are asked (`request`): writes the API does
+            // not split are 5 min ones.
+            let usage = &resp["usage"];
+            let split = &usage["cache_creation"];
+            let written = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
             let extra = json!({
                 "stop_reason": stop_reason,
                 "duration_ms": t0.elapsed().as_millis() as u64,
                 "text": text.join("\n"),
+                "cache_write_5m_tokens": split["ephemeral_5m_input_tokens"].as_u64().unwrap_or(written),
+                "cache_write_1h_tokens": split["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0),
             });
-            h.request(&resp["usage"], extra)?;
+            h.log_request(turn, usage, &Value::Null, extra)?;
             messages.push(json!({"role": "assistant", "content": content}));
 
             let mut results = Vec::new();

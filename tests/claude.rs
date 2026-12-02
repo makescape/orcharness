@@ -164,6 +164,7 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
         "--output-format",
         "stream-json",
         "--verbose",
+        "--include-partial-messages",
         "--input-format",
         "stream-json",
         "--no-session-persistence",
@@ -711,6 +712,27 @@ fn a_mount_holding_a_claude_login_linked_outside_home_is_refused() {
 }
 
 #[test]
+fn without_home_the_accounts_home_is_still_never_mounted() {
+    let t = Trial::new("no-home", json!({"steps": []}));
+    // The account's home, as `getent` gives it: the test runs with the real $HOME.
+    let home = std::env::var("HOME").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+        .args(["run", "--task", "t", "--workdir"])
+        .arg(&t.work)
+        .arg("--journal")
+        .arg(t.root.join("journal.jsonl"))
+        .args(["--skills-dir", &home])
+        .env("LEANHARNESS_CLAUDE", t.fake.join("claude"))
+        .env_remove("HOME")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("$HOME"), "{}", stderr(&out));
+    assert!(t.log().is_empty(), "claude was started");
+}
+
+#[test]
 fn a_system_prompt_larger_than_one_argument_reaches_claude() {
     let t = Trial::new("big-context", json!({"steps": [{"text": "Done."}]}));
     // Linux refuses one argument of 128 KiB or more (E2BIG).
@@ -814,5 +836,65 @@ fn a_request_is_journaled_from_its_first_frame() {
             request["output_tokens"].as_u64()
         ),
         (Some("msg1"), Some(5))
+    );
+}
+
+#[test]
+fn a_request_cut_before_its_first_block_keeps_its_input_and_cache_tokens() {
+    // msg2 reaches the model (`message_start`), then the run is killed: no frame, no result.
+    let t = Trial::new(
+        "started",
+        json!({"steps": [{"text": "Thinking aloud."}, {"hang": true, "started": true, "snapshot": 0.5}]}),
+    );
+    let out = t.run(&[], &[("LEANHARNESS_CLAUDE_STALL_S", "3")]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let snapshot = t.find("snapshot")[0].as_str().unwrap().to_string();
+    let request = snapshot
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .rfind(|l| l["role"] == "assistant")
+        .unwrap_or_else(|| panic!("no request journaled: {snapshot}"));
+    assert_eq!(
+        (
+            request["message_id"].as_str(),
+            request["turn"].as_u64(),
+            request["input_tokens"].as_u64(),
+            request["cache_read_tokens"].as_u64(),
+            request["cache_write_tokens"].as_u64()
+        ),
+        (Some("msg2"), Some(2), Some(3), Some(200), Some(50))
+    );
+    // msg1's `message_start`, frames and `message_delta` count once: 3 + 3 input, 5 + 1 output.
+    let summary = t.journal().last().unwrap().clone();
+    assert_eq!(
+        (
+            &summary["turns"],
+            &summary["input_tokens"],
+            &summary["output_tokens"]
+        ),
+        (&json!(2), &json!(6), &json!(6))
+    );
+}
+
+#[test]
+fn the_summary_counts_what_model_usage_counts_beyond_the_requests() {
+    // Claude Code counts 30 input tokens for the model, the request frames 3.
+    let t = Trial::new(
+        "model-usage",
+        json!({"steps": [{"text": "Done."}],
+               "model_usage": {"claude-opus-5-5": {"inputTokens": 30, "outputTokens": 5}}}),
+    );
+    let out = t.run(&[], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let journal = t.journal();
+    let summary = journal.last().unwrap();
+    assert_eq!(
+        (&summary["input_tokens"], &summary["output_tokens"]),
+        (&json!(30), &json!(5))
+    );
+    let reconcile = journal.iter().find(|l| l["role"] == "reconcile").unwrap();
+    assert_eq!(
+        reconcile["gaps"]["input_tokens"],
+        json!({"requests": 3, "result": 30})
     );
 }

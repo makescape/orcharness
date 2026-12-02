@@ -69,8 +69,10 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
   `message.id` (Claude Code répète la même requête sur plusieurs trames), avec `input_tokens`,
   `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` (et la répartition 5 min /
   1 h quand elle est donnée). Mêmes champs qu'aujourd'hui, `bench/bench_results.py` n'a pas à changer.
+  `--include-partial-messages` : la requête est journalisée dès son `message_start` (entrée et cache),
+  puis fusionnée avec ses trames et son `message_delta` sous le même identifiant.
 - Réconciliation avec l'événement `result` (`usage`, `modelUsage`, `num_turns`, `total_cost_usd`) : un
-  écart est journalisé, le total du `result` fait foi.
+  écart est journalisé, le total du `result` fait foi (par modèle pour `modelUsage`, comme le coût du banc).
 - Ligne de départ : backend, version de Claude Code (`claude_code_version` de `system/init`), modèle,
   type d'identité (`apiKeySource`, jamais une valeur), liste des outils vue dans `system/init`.
 

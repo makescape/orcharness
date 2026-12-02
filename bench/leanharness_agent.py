@@ -11,7 +11,8 @@ binary, Claude Code or a relay. The token (`claude setup-token`) is read from th
 by LEANHARNESS_TOKEN_FILE and handed to leanharness alone, which passes it to `claude` alone;
 without it, `claude` uses the host's login. The token itself must not be in Harbor's
 environment, which Harbor hands to `docker compose` (a task's compose file could interpolate
-it into the container): this agent refuses to run if it is. The task's instruction goes in a
+it into the container): this agent refuses to be built if it is, before Harbor starts the
+trial's environment. The task's instruction goes in a
 file (never on a command line, where a model's `pkill -f` would match it); the journal is
 written straight to the trial's logs directory, which Harbor keeps as the trial's `agent/`
 directory. That directory is mounted in the container: leanharness.txt is created there
@@ -137,6 +138,10 @@ class LeanharnessAgent(BaseAgent):
 
     def __init__(self, *args, bin_dir: str | None = None, max_tool_calls: int | str = 300,
                  cache: str = "on", **kwargs):
+        # Here, not in `run`: Harbor builds the agent before it starts the trial's environment.
+        if os.environ.get(TOKEN_ENV):
+            raise RuntimeError(f"leanharness agent: {TOKEN_ENV} is in Harbor's environment, which Docker "
+                               f"Compose reads; pass it in a file named by {TOKEN_FILE_ENV}")
         super().__init__(*args, **kwargs)
         if cache not in ("on", "off"):
             raise ValueError(f"leanharness agent: cache takes on or off, not {cache!r}")
@@ -206,12 +211,12 @@ class LeanharnessAgent(BaseAgent):
         logs = Path(self.logs_dir)
         logs.mkdir(parents=True, exist_ok=True)
         env = {k: os.environ[k] for k in HOST_ENV if k in os.environ}
-        if os.environ.get(TOKEN_ENV):
-            raise RuntimeError(f"leanharness agent: {TOKEN_ENV} is in Harbor's environment, which Docker "
-                               f"Compose reads; pass it in a file named by {TOKEN_FILE_ENV}")
         if os.environ.get(TOKEN_FILE_ENV):
             env[TOKEN_ENV] = Path(os.environ[TOKEN_FILE_ENV]).read_text().strip()
         with tempfile.TemporaryDirectory() as tmp:
+            # leanharness's private run directory (socket, system prompt) and `claude`'s temporary
+            # files go here: removed after `proc.wait()`, even when leanharness is killed.
+            env["TMPDIR"] = tmp
             task = Path(tmp) / "task.md"
             task.write_text(instruction, encoding="utf-8")
             args = launch_args(

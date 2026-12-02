@@ -75,14 +75,19 @@ def lean_cost(lines: list[dict], default_model: str | None) -> float | None:
     Code's `modelUsage` when it counted more (frames not seen, another model's requests), and
     for a single model to the `result`'s `usage`. The 5 min writes the `result` counts beyond
     the frames' go to the writes the frames did not split; the rest is priced at 1 h, as
-    termorcharness does (`split` in engine/usage.rs). A model without a price leaves the cost
-    unknown."""
+    termorcharness does (`split` in engine/usage.rs), except the api backend's, which asks 5 min
+    writes only. A model without a price leaves the cost unknown."""
     model_of = lambda name: (name or default_model or "").rsplit("/", 1)[-1]  # noqa: E731
     per = {}
     for r in requests(lines):
         seen = per.setdefault(model_of(r.get("model")), Counter())
         for key in (*MODEL_USAGE, "cache_write_5m_tokens", "cache_write_1h_tokens"):
             seen[key] += r.get(key) or 0
+        # The api backend (its lines carry no `message_id`) asks 5 min breakpoints only
+        # (src/api.rs): its writes without a split, in older journals, are 5 min ones.
+        if not r.get("message_id") and r.get("cache_write_5m_tokens") is None \
+                and r.get("cache_write_1h_tokens") is None:
+            seen["cache_write_5m_tokens"] += r.get("cache_write_tokens") or 0
     result = next((r for r in lines if r.get("role") == "result"), {})
     for model, usage in (result.get("model_usage") or {}).items():
         seen = per.setdefault(model, Counter())

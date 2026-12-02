@@ -43,7 +43,7 @@ pub struct Config {
 
 /// A model provider. It gets the task (`h.cfg.task`) and the system prompt,
 /// runs `h.bash` for each tool call, journals each request with
-/// `h.request`, and returns the stop reason (`end_turn`, `max_turns`,
+/// `h.log_request` (its turn from `h.next_turn`), and returns the stop reason (`end_turn`, `max_turns`,
 /// `max_tool_calls`, or an error reason).
 pub trait Backend {
     fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String>;
@@ -167,14 +167,6 @@ impl Harness<'_> {
     pub fn write(&self, record: Value) -> Result<(), String> {
         let written = self.journal.lock().unwrap().write(record);
         written.map_err(|e| format!("journal write failed: {e}"))
-    }
-
-    /// Journal one request to the model and add its tokens to the totals.
-    /// `usage` holds the Messages API fields; `extra` is merged in the line.
-    #[cfg(feature = "api")]
-    pub fn request(&mut self, usage: &Value, extra: Value) -> Result<(), String> {
-        let turn = self.next_turn();
-        self.log_request(turn, usage, &Value::Null, extra)
     }
 
     /// Open the next turn: tool and proxy lines from here carry its number.

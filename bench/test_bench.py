@@ -90,6 +90,8 @@ def install_stubs() -> None:
 
 
 install_stubs()
+# No test may see a token of the caller's (a Claude Code session may export one).
+os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
 sys.path.insert(0, str(HERE))
 import bench_results  # noqa: E402
 import leanharness_agent as agent  # noqa: E402
@@ -159,8 +161,11 @@ class PureParts(unittest.TestCase):
         split = {"role": "assistant", "model": "claude-opus-5-5", "cache_write_tokens": 1_000_000,
                  "cache_write_5m_tokens": 600_000, "cache_write_1h_tokens": 400_000}
         self.assertAlmostEqual(cost([split]), 6.2)
-        # Not split at all (the api backend): 1 M at the one-hour rate, 8 $, as termorcharness counts it.
-        self.assertAlmostEqual(cost([{"role": "assistant", "cache_write_tokens": 1_000_000}]), 8.0)
+        # A request of Claude Code not split: 1 M at the one-hour rate, 8 $, as termorcharness counts it.
+        claude = {"role": "assistant", "message_id": "msg1", "cache_write_tokens": 1_000_000}
+        self.assertAlmostEqual(cost([claude]), 8.0)
+        # The api backend (no message_id) asks 5 min writes only, even in an older line not split: 5 $.
+        self.assertAlmostEqual(cost([{"role": "assistant", "cache_write_tokens": 1_000_000}]), 5.0)
         # Writes the result counted beyond the requests seen are not split either: 1 h.
         result = {"role": "result", "model_usage": {"claude-opus-5-5": {"cacheCreationInputTokens": 1_500_000}}}
         self.assertAlmostEqual(cost([split, result]), 6.2 + 4.0)
@@ -539,9 +544,10 @@ class SimulatedTask(unittest.TestCase):
 
     def test_the_token_never_enters_harbor_and_the_logs_are_never_followed(self):
         lean, environment, root, _, trial, _ = self.prepare([], 1)
+        # Refused when Harbor builds the agent, before it starts the trial's environment.
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN}):
             with self.assertRaisesRegex(RuntimeError, "LEANHARNESS_TOKEN_FILE"):
-                asyncio.run(lean.run("t", environment, types.SimpleNamespace()))
+                agent.LeanharnessAgent(logs_dir=trial / "agent", bin_dir=str(root / "bin"))
         # A link the task left in its logs directory (mounted in the container) is never opened.
         victim = root / "victim"
         victim.write_text("kept")
@@ -581,6 +587,9 @@ class SimulatedTask(unittest.TestCase):
                 self.fail(f"{name} {pid} still runs after the cancellation")
         said = (trial / "agent" / "leanharness.txt").read_text()
         self.assertRegex(said, r"in the container: stopped [2-9]\d* unreadable \d+ \(exit 0\)")
+        # leanharness, killed, could not remove its run directory: the agent's private one went.
+        tmpdir = Path(self.claude_log(root)[0]["env"]["TMPDIR"])
+        self.assertTrue(tmpdir.is_absolute() and not tmpdir.exists(), tmpdir)
         # A process of the agent's own whose environment stays unreadable (here a non-dumpable one
         # of the host user's) means the stop is not proven: the line says so.
         unreadable = int(said.split(" unreadable ")[1].split()[0])
@@ -728,11 +737,11 @@ class OauthRelay(unittest.TestCase):
         self.assertEqual(run_env["NODE_EXTRA_CA_CERTS"], str(root / "remote-ca.pem"))
         self.assertNotIn(REAL_TOKEN, json.dumps(environment.envs) + context.result.stdout)
 
-    def test_the_agent_refuses_to_run_with_the_real_token_in_its_environment(self):
+    def test_the_agent_refuses_to_be_built_with_the_real_token_in_its_environment(self):
+        # Harbor builds the agent before it starts the environment: nothing was started yet.
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN}):
-            term = oauth.TermorchOauthAgent(relay=8788)
             with self.assertRaisesRegex(RuntimeError, "only oauth_relay.py may hold it"):
-                asyncio.run(term.install(LocalEnvironment(Path("/"))))
+                oauth.TermorchOauthAgent(relay=8788)
 
     def raw(self, relay, data: bytes) -> bytes:
         with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
@@ -839,7 +848,8 @@ def stub_bin(tmp: Path) -> Path:
     bin_dir.mkdir()
     harbor = (f'#!/bin/sh\n[ -n "$CLAUDE_CODE_OAUTH_TOKEN$oauth_token" ] && t=token || t=none\n'
               f'[ -n "$LEANHARNESS_FAKE_TOKEN" ] && f=fake || f=none\n'
-              f'[ -s "$LEANHARNESS_TOKEN_FILE" ] && k=file || k=none\necho "$t $f $k $*" >> {tmp}/calls\n')
+              f'[ -s "$LEANHARNESS_TOKEN_FILE" ] && k=file || k=none\necho "$t $f $k $*" >> {tmp}/calls\n'
+              f'[ -z "$LEANHARNESS_TOKEN_FILE" ] || echo "$LEANHARNESS_TOKEN_FILE" >> {tmp}/token_files\n')
     commit = next(line.split("=", 1)[1] for line in (HERE / "contract.env").read_text().splitlines()
                   if line.startswith("TERMORCH_COMMIT="))
     scripts = {"harbor": harbor, "leanharness": "#!/bin/sh\nexit 0\n", "termorcharness": "#!/bin/sh\nexit 0\n",
@@ -889,6 +899,7 @@ class JobContract(unittest.TestCase):
     def test_both_arms_run_on_oauth_and_a_changed_contract_is_refused(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         bin_dir = stub_bin(tmp)
+        (tmp / "private").mkdir()
         (tmp / "tbench").mkdir()
         (tmp / "tbench" / "termorcharness_agent.py").write_text("")
         for task in ("cad-model", "formal-crypto"):
@@ -904,7 +915,8 @@ class JobContract(unittest.TestCase):
                    "oauth_token": "inherited",
                    "LEAN_BIN": str(bin_dir), "TERMORCH_BIN": str(bin_dir), "TERMORCH_TBENCH": str(tmp / "tbench"),
                    "LEANHARNESS_CLAUDE": str(bin_dir / "claude"), "RELAY_PORT": "0",
-                   "TBENCH": str(tmp / "tbench"), "WORK": str(tmp / "work"), "ONLY": only}
+                   "TBENCH": str(tmp / "tbench"), "WORK": str(tmp / "work"), "ONLY": only,
+                   "TMPDIR": str(tmp / "private")}
             done = subprocess.run(["bash", str(HERE / "compare.sh"), job], env=env,
                                   capture_output=True, text=True, timeout=120)
             self.assertNotIn(REAL_TOKEN, done.stdout + done.stderr)
@@ -922,6 +934,11 @@ class JobContract(unittest.TestCase):
         (tmp / "work/jobs/orphelin-leanharness").mkdir(parents=True)
         orphan = compare("orphelin", "cad-model")
         self.assertIn("essais sans contrat enregistré", orphan.stderr)
+        # A termorcharness job imported without its contract: no record of the binary that played it.
+        (tmp / "work/jobs/importe-termorcharness").mkdir(parents=True)
+        imported = compare("importe", "cad-model")
+        self.assertIn("essais sans contrat enregistré", imported.stderr)
+        self.assertFalse((tmp / "work/importe/contract.txt").exists())
         # With every leanharness trial in place, the termorcharness arm is launched through the relay.
         for task in ("cad-model", "formal-crypto"):
             trial = tmp / "work/jobs/essai-leanharness" / f"{task}__abc1234"
@@ -937,7 +954,13 @@ class JobContract(unittest.TestCase):
         # the file its adapter reads, termorcharness's the fake token only.
         self.assertTrue(lean_call.startswith("none none file "), lean_call)
         self.assertTrue(term_call.startswith("none fake none "), term_call)
-        self.assertFalse(list((tmp / "work/essai").glob(".token.*")), "token file left behind")
+        # The token file lived in a private directory outside the results, gone once the arm is over.
+        token_files = (tmp / "token_files").read_text().split()
+        self.assertTrue(token_files)
+        for path in map(Path, token_files):
+            self.assertEqual(path.parent.parent, tmp / "private", path)
+            self.assertFalse(path.parent.exists(), "token file left behind")
+        self.assertFalse(list((tmp / "private").iterdir()))
         self.assertIn("TERMORCH_SHA256=", contract)
         self.assertRegex(term_call, r"--ak relay=[1-9][0-9]* ")
         self.assertIn("--ak claude_version=2.1.319 ", term_call)

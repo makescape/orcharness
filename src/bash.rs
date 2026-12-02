@@ -37,6 +37,14 @@ pub struct Output {
 #[derive(Default)]
 pub struct Groups(Vec<u32>);
 
+impl Groups {
+    /// Forget the groups without killing them: their processes are over and
+    /// their ids may already name another user's process.
+    pub fn forget(mut self) {
+        self.0.clear();
+    }
+}
+
 impl Drop for Groups {
     fn drop(&mut self) {
         kill_groups(&self.0);
@@ -236,6 +244,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!alive(), "background process outlived the task");
+    }
+
+    #[test]
+    fn forgotten_groups_are_never_killed() {
+        let mut groups = Groups::default();
+        let cmd = "sleep 300 >/dev/null 2>&1 & echo $!";
+        let out = run(cmd, &tmp(), Duration::from_secs(5), &[], &mut groups).unwrap();
+        groups.forget();
+        let pid = out.text.trim().to_string();
+        let alive = Path::new(&format!("/proc/{pid}/stat")).exists();
+        let _ = Command::new("kill").args(["-KILL", &pid]).status();
+        assert!(alive, "a forgotten group was killed");
     }
 
     #[test]

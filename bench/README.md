@@ -63,7 +63,7 @@ avec le même nom de job reprend après un arrêt : un bras dont le job Harbor e
 n'est pas rejoué, seulement collecté. Le premier lancement enregistre le contrat effectif du job
 (`.work/bench/<job>/contract.txt` : paramètres de `contract.env`, dont `AUTH`, `LEAN_BACKEND` et `CLAUDE_VERSION`,
 `SETUP`, empreintes SHA-256 des binaires leanharness et termorcharness, liste des tâches) ; une reprise qui en
-change un terme (autre `ONLY`, autre binaire, autre version de Claude Code) est refusée avec la différence, tout comme un job leanharness qui a des essais sans contrat
+change un terme (autre `ONLY`, autre binaire, autre version de Claude Code) est refusée avec la différence, tout comme un job (leanharness ou termorcharness importé) qui a des essais sans contrat : rien ne dirait quel binaire les a joués
 ou un bras qui a des essais hors de la liste des tâches. Le job termorcharness est vérifié essai par essai
 (`bench_results.py check`, sur la configuration que Harbor enregistre dans chaque `result.json`) : agent
 (`termorch_oauth_agent:TermorchOauthAgent`), modèle, `engine=claude`, `claude_auth=oauth`, `max_tool_calls`,
@@ -100,7 +100,7 @@ de leanharness : `end_turn`, `max_tool_calls`, `api_error`... ; `null` pour term
 | --- | --- | --- |
 | `turns` | ligne `summary`, sinon lignes `assistant` (requêtes au modèle, la dernière ligne de chaque `message_id`) | événements `engine.claude.request` |
 | jetons | ligne `summary` (réconciliée avec le `result` de Claude Code), sinon somme des lignes `assistant`, une par `message_id` (essai coupé) | somme de `budget.usage` (`cacheWrite` + `cacheWriteLong` pour l'écriture) |
-| `cost_usd` | par modèle observé (`model` de chaque requête, relevé au `modelUsage` du `result` s'il en compte plus, et, pour un seul modèle, à l'`usage` du `result`), aux prix de termorcharness (lignes Claude de sa table au commit épinglé ; Opus 5.5 : entrée 4, cache lu 0,20, cache écrit 5 (5 min) ou 8 (1 h), sortie 20 $ par million) ; les écritures de cache 5 min que l'`usage` du `result` compte en plus des trames vont aux écritures que les trames n'ont pas ventilées ; le reste, sans durée connue, au tarif d'une heure, comme `split()` de termorcharness ; modèle sans tarif (Haiku) : coût inconnu | dernier `budget.usage` si tarifé |
+| `cost_usd` | par modèle observé (`model` de chaque requête, relevé au `modelUsage` du `result` s'il en compte plus, et, pour un seul modèle, à l'`usage` du `result`), aux prix de termorcharness (lignes Claude de sa table au commit épinglé ; Opus 5.5 : entrée 4, cache lu 0,20, cache écrit 5 (5 min) ou 8 (1 h), sortie 20 $ par million) ; les écritures de cache 5 min que l'`usage` du `result` compte en plus des trames vont aux écritures que les trames n'ont pas ventilées ; le reste, sans durée connue, au tarif d'une heure, comme `split()` de termorcharness, sauf pour le backend `api` (lignes sans `message_id`), qui ne demande que le cache de 5 min ; modèle sans tarif (Haiku) : coût inconnu | dernier `budget.usage` si tarifé |
 | `tool_errors` | lignes `tool` avec `is_error` (code non nul ou timeout) | cellules `kernel.result` dont le statut n'est pas `ok` (exception Python) : pas la même mesure, le rapport le dit |
 | `duration_s` | `agent_execution` de Harbor | idem |
 
@@ -134,10 +134,14 @@ deux Harbor ne l'a dans son environnement : Harbor transmet le sien à `docker c
 tâche pourrait l'interpoler dans le conteneur.
 
 leanharness : l'adaptateur est un agent externe. leanharness tourne sur l'hôte avec le backend `claude` et
-`--sandbox docker:<utilisateur>@<conteneur de la tâche>`. Le jeton est écrit par `compare.sh` dans un fichier 0600
-d'un dossier privé (`.work/bench/<job>/.token.*`, hors de tout montage, supprimé à la sortie) ; Harbor ne reçoit
-que son chemin (`LEANHARNESS_TOKEN_FILE`), l'adaptateur le lit et le passe à leanharness seul, qui se relance sans
-lui et ne le donne qu'à `claude`. L'adaptateur refuse de démarrer si le jeton est dans l'environnement de Harbor.
+`--sandbox docker:<utilisateur>@<conteneur de la tâche>`. Le temps du bras leanharness seulement, le jeton est
+écrit par `compare.sh` dans un fichier 0600 d'un dossier privé 0700 pris hors du dépôt et des résultats
+(`$XDG_RUNTIME_DIR/leanharness-token.*`, sinon sous `$TMPDIR` ou `/tmp`), supprimé dès la fin du bras ; Harbor ne
+reçoit que son chemin (`LEANHARNESS_TOKEN_FILE`), l'adaptateur le lit et le passe à leanharness seul, qui se relance
+sans lui et ne le donne qu'à `claude`. Les deux adaptateurs refusent d'être construits si le jeton est dans
+l'environnement de Harbor : Harbor construit l'agent avant de démarrer l'environnement de l'essai, donc avant tout
+`docker compose`. leanharness et son `claude` écrivent leurs fichiers temporaires (socket, prompt système) dans un
+dossier privé de l'adaptateur (`TMPDIR`), supprimé après l'arrêt de leanharness, même tué à la limite de temps.
 Seules les commandes bash du modèle entrent dans le conteneur (`docker exec ... timeout -s KILL <s> bash -c
 <commande>`), avec la lecture d'`AGENTS.md` et des skills (tâches avec `skills_dir` : l'adaptateur déclare la
 capacité `skills`) : ni jeton, ni relais, ni binaire leanharness, ni Claude Code. Le conteneur est le service
@@ -200,6 +204,12 @@ n'est journalisé.
   et survit ; un processus qui a changé d'identité (`sudo`) n'est pas lisible par l'agent et survit aussi, sans
   avertissement (il n'est pas à lui). Le marqueur ne distingue pas deux essais d'un même conteneur : le conteneur est celui de l'essai,
   prouvé à l'installation.
+- `compare.sh` tué par `SIGKILL` pendant le bras leanharness : son piège de sortie ne tourne pas et le fichier du
+  jeton reste dans `$XDG_RUNTIME_DIR/leanharness-token.*` (0700, tmpfs du compte, vidé à la déconnexion), hors du
+  dépôt et des résultats ; le supprimer à la main. Aucun processus ne peut retirer un fichier après un `SIGKILL`.
+- Ordre de Harbor : le refus du jeton dans `__init__` suppose que Harbor construit l'agent avant de démarrer
+  l'environnement (non vérifié sur un vrai Harbor, voir plus haut) ; `compare.sh`, lui, ne lance jamais Harbor avec
+  le jeton.
 - Fin normale : les services que le modèle laisse tourner restent actifs pour le vérificateur (une tâche peut
   demander un serveur que le vérificateur interroge), comme ceux de termorcharness, qui ne les arrête pas non plus.
   Les tuer d'un seul côté ferait échouer ces tâches pour leanharness seul.
