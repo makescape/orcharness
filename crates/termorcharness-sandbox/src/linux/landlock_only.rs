@@ -47,7 +47,7 @@ use std::ffi::OsStr;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::OnceLock;
 
 /// Descriptors the program keeps: the standard streams, and the two of a
@@ -233,14 +233,30 @@ pub(crate) fn run(plan: &Plan) -> Result<i32, String> {
 
 /// Set by [`orphaned`]: the launcher is gone.
 static ORPHANED: AtomicBool = AtomicBool::new(false);
+/// The keeper's program once forked, 0 before: what [`on_orphaned`] kills at once.
+static PROGRAM: AtomicI32 = AtomicI32::new(0);
+/// Tests only: a descriptor the keeper writes its program's pid to, then pauses
+/// before its wait, so that a test kills the launcher in that window.
+#[cfg(test)]
+static PAUSE_BEFORE_WAIT: AtomicI32 = AtomicI32::new(-1);
 
 /// The keeper's signal when the launcher dies: one no caller forwards.
 fn orphaned() -> libc::c_int {
     libc::SIGRTMIN()
 }
 
+/// Kills the program from the handler itself (async-signal-safe), wherever the
+/// keeper is: a notice that only set a flag could come while it is not waiting yet,
+/// or right after it reaped an orphan, and be lost until the program ends by itself.
+/// The program's end then wakes the wait, and every other descendant goes after it.
 extern "C" fn on_orphaned(_: libc::c_int) {
-    ORPHANED.store(true, Ordering::Relaxed);
+    ORPHANED.store(true, Ordering::SeqCst);
+    let program = PROGRAM.load(Ordering::SeqCst);
+    if program > 0 {
+        // SAFETY: kill is async-signal-safe; the pid is our child, not reaped before
+        // its own end, which this signal only hastens.
+        unsafe { libc::kill(program, libc::SIGKILL) };
+    }
 }
 
 /// The keeper's side of [`run`]: the program's parent until every descendant is gone.
@@ -276,12 +292,32 @@ fn keep(plan: &Plan, filters: &[BpfProgram], launcher: libc::pid_t) -> i32 {
         0 => std::process::exit(start(plan, filters, keeper)),
         program => program,
     };
+    PROGRAM.store(program, Ordering::SeqCst);
+    // A notice that came before the pid was known: the handler could not kill it.
+    if ORPHANED.load(Ordering::SeqCst) {
+        // SAFETY: plain syscall on our own child, not reaped yet.
+        unsafe { libc::kill(program, libc::SIGKILL) };
+    }
     forward_signals(program);
-    let ended = wait_program(program, || ORPHANED.load(Ordering::Relaxed));
+    #[cfg(test)]
+    paused_before_wait(program);
+    let ended = wait_program(program, || ORPHANED.load(Ordering::SeqCst));
     end_descendants();
     match ended {
         Ok(raw) => end_like(raw),
         Err(_) => SETUP_FAILED,
+    }
+}
+
+/// Tests only: [`PAUSE_BEFORE_WAIT`].
+#[cfg(test)]
+fn paused_before_wait(program: libc::pid_t) {
+    let fd = PAUSE_BEFORE_WAIT.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let pid = program.to_ne_bytes();
+        // SAFETY: a write of a local buffer to a descriptor the test opened.
+        unsafe { libc::write(fd, pid.as_ptr().cast(), pid.len()) };
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
@@ -486,6 +522,55 @@ fn drop_capabilities() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launcher killed while its keeper has forked the program but does not wait
+    /// yet: the notice kills the program anyway, never left until it ends by itself.
+    /// In forked children standing for the launcher and its keeper.
+    #[test]
+    fn a_launcher_killed_before_its_keeper_waits_still_ends_the_program() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        if let Err(reason) = status() {
+            crate::testing::skip(reason);
+            return;
+        }
+        let (mut pid_r, pid_w) = std::io::pipe().unwrap();
+        let launcher = super::super::run::fork_for_test();
+        if launcher == 0 {
+            PAUSE_BEFORE_WAIT.store(pid_w.as_raw_fd(), Ordering::SeqCst);
+            // SAFETY: plain syscalls in the child.
+            let me = unsafe { libc::getpid() };
+            if unsafe { libc::fork() } == 0 {
+                let mut plan = Plan::nothing(Services::None);
+                plan.program = PathBuf::from("/bin/sleep");
+                plan.args = vec!["30".into()];
+                plan.landlock_only = true;
+                let filters = filter::programs_without_namespaces(Services::None).unwrap();
+                std::process::exit(keep(&plan, &filters, me));
+            }
+            loop {
+                // SAFETY: waits for the test's SIGKILL.
+                unsafe { libc::pause() };
+            }
+        }
+        drop(pid_w);
+        let mut pid = [0u8; 4];
+        pid_r.read_exact(&mut pid).unwrap();
+        let program = libc::pid_t::from_ne_bytes(pid);
+        // SAFETY: a signal to our own child, then its reaping.
+        unsafe { libc::kill(launcher, libc::SIGKILL) };
+        super::super::run::wait_child(launcher).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that the pid exists (the keeper reaps it).
+        while unsafe { libc::kill(program, 0) } == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_ne!(
+            unsafe { libc::kill(program, 0) },
+            0,
+            "le programme {program} survit à son lanceur"
+        );
+    }
 
     #[test]
     fn a_kernel_without_scopes_is_refused_with_what_to_expect() {
