@@ -190,7 +190,11 @@ pub(crate) fn web_search_config(
             "ce fournisseur Codex n’offre pas de recherche native".into(),
         ));
     }
-    config.sandbox = Some(search.profile_paths());
+    // The parent's denied roots stay (a private folder it was kept out of), the data's added.
+    let parent = config.sandbox.take().map(|s| s.denied).unwrap_or_default();
+    let mut sandbox = search.profile_paths();
+    sandbox.denied.extend(parent);
+    config.sandbox = Some(sandbox);
     config.mode = Mode::Termorcharness;
     Ok(config)
 }
@@ -1346,9 +1350,9 @@ impl Drop for CodexEngine {
 mod tests {
     use super::*;
 
-    /// The search's profile denies the data directory even when its engine ran with no
-    /// profile at all (`engine.sandbox` off): the one Codex is given, with a program
-    /// installed elsewhere than the data.
+    /// The search's profile denies the data directory whether its engine ran with no
+    /// profile (`engine.sandbox` off) or with one, whose own denied folders it keeps: the
+    /// one Codex is given, with a program installed elsewhere than the data.
     #[test]
     fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
         if termorcharness_sandbox::testing::backend_or_skip().is_none()
@@ -1358,16 +1362,34 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let mut config = CodexConfig::isolated(&data);
-        config.sandbox = None;
+        let private = dir.path().join("private");
         let search = WebSearchSandbox::new(dir.path(), &data).unwrap();
-        let config = web_search_config(config, &search).unwrap();
-        let profile = config
-            .sandbox
-            .unwrap()
-            .profile(&dir.path().join("install"), &[]);
-        assert!(profile.denied.contains(&data), "{:?}", profile.denied);
-        assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
+        // Its engine unconfined, then confined with a denied folder of its own.
+        let parents = [
+            None,
+            Some(termorcharness_sandbox::EngineSandbox {
+                denied: vec![private.clone()],
+                ..Default::default()
+            }),
+        ];
+        for parent in parents {
+            let kept = parent.is_some();
+            let mut config = CodexConfig::isolated(&data);
+            config.sandbox = parent;
+            let config = web_search_config(config, &search).unwrap();
+            let profile = config
+                .sandbox
+                .unwrap()
+                .profile(&dir.path().join("install"), &[]);
+            assert!(profile.denied.contains(&data), "{:?}", profile.denied);
+            assert_eq!(
+                profile.denied.contains(&private),
+                kept,
+                "{:?}",
+                profile.denied
+            );
+            assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
+        }
     }
 
     #[cfg(unix)]

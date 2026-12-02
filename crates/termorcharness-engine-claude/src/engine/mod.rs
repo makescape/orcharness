@@ -529,7 +529,11 @@ impl ClaudeEngine {
         config.persist_session = false;
         config.requested_session = None;
         config.resume_session = None;
-        config.sandbox = Some(search.profile_paths());
+        // The parent's denied roots stay (a private folder it was kept out of), the data's added.
+        let parent = config.sandbox.take().map(|s| s.denied).unwrap_or_default();
+        let mut sandbox = search.profile_paths();
+        sandbox.denied.extend(parent);
+        config.sandbox = Some(sandbox);
         config.mode = Mode::Termorcharness;
         config.sdk_bridge = None;
         Ok(config)

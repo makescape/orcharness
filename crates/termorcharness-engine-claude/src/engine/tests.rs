@@ -500,9 +500,9 @@ fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
     assert!(ended_before_answer(&error));
 }
 
-/// The search's profile denies the data directory even when its engine ran with no
-/// profile at all (`engine.sandbox` off): the one Claude Code is given, with a program
-/// installed elsewhere than the data.
+/// The search's profile denies the data directory whether its engine ran with no profile
+/// (`engine.sandbox` off) or with one, whose own denied folders it keeps: the one Claude
+/// Code is given, with a program installed elsewhere than the data.
 #[test]
 fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
     if termorcharness_sandbox::testing::backend_or_skip().is_none()
@@ -512,14 +512,32 @@ fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
     }
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    let mut config = ClaudeConfig::isolated(&data);
-    config.sandbox = None;
+    let private = dir.path().join("private");
     let search = termorcharness_core::engine::WebSearchSandbox::new(dir.path(), &data).unwrap();
-    let config = ClaudeEngine::web_search_config(config, &search).unwrap();
-    let profile = config
-        .sandbox
-        .unwrap()
-        .profile(&dir.path().join("install"), &[]);
-    assert!(profile.denied.contains(&data), "{:?}", profile.denied);
-    assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
+    // Its engine unconfined, then confined with a denied folder of its own.
+    let parents = [
+        None,
+        Some(termorcharness_sandbox::EngineSandbox {
+            denied: vec![private.clone()],
+            ..Default::default()
+        }),
+    ];
+    for parent in parents {
+        let kept = parent.is_some();
+        let mut config = ClaudeConfig::isolated(&data);
+        config.sandbox = parent;
+        let config = ClaudeEngine::web_search_config(config, &search).unwrap();
+        let profile = config
+            .sandbox
+            .unwrap()
+            .profile(&dir.path().join("install"), &[]);
+        assert!(profile.denied.contains(&data), "{:?}", profile.denied);
+        assert_eq!(
+            profile.denied.contains(&private),
+            kept,
+            "{:?}",
+            profile.denied
+        );
+        assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
+    }
 }
