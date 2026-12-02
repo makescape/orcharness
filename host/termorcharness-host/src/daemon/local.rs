@@ -31,6 +31,20 @@ pub const ARG: &str = "--termorcharnessd";
 /// streams, instead of a socket: a call per line on stdin, answers and events on
 /// stdout, the log on stderr, and its end when stdin closes.
 pub const STDIO_ARG: &str = "--stdio";
+/// The argument that makes the daemon print the RPC protocol it speaks
+/// ([`termorcharness_rpc::PROTOCOL_VERSION`]) and exit 0, in any position, before any other
+/// work: no data folder, lock, log or network. What a client checks a candidate with.
+pub const RPC_PROTOCOL_ARG: &str = "--rpc-protocol";
+
+/// Whether `args` hold [`RPC_PROTOCOL_ARG`], wherever.
+pub fn rpc_protocol_asked<A: AsRef<std::ffi::OsStr>>(args: &[A]) -> bool {
+    args.iter().any(|arg| arg.as_ref() == RPC_PROTOCOL_ARG)
+}
+
+/// The answer to [`RPC_PROTOCOL_ARG`], on stdout.
+pub fn print_rpc_protocol() {
+    println!("{}", termorcharness_rpc::PROTOCOL_VERSION);
+}
 pub const SOCKET: &str = "termorcharnessd.sock";
 pub const LOCK: &str = "termorcharnessd.lock";
 pub const LOG: &str = "termorcharnessd.log";
@@ -182,6 +196,13 @@ pub fn factory_reset_command(args: &[OsString]) -> Result<Value, String> {
 
 /// The daemon itself, until the process ends: `args` without the program name.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    // Before anything else, whichever entry led here (`termorcharnessd`, the app's
+    // `--termorcharnessd`): this flag reads nothing and writes nothing.
+    if rpc_protocol_asked(&args) {
+        print_rpc_protocol();
+        return Ok(());
+    }
     if termorcharness_sandbox::HOST_BUILD {
         return Err("termorcharnessd est construit avec le backend host de termorcharness-sandbox : il exige le sandbox de la machine".into());
     }
