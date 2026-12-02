@@ -107,9 +107,13 @@ fn login_opens_the_browser_flow_and_waits_for_completion_in_an_isolated_codex_ho
         .map(|a| a.as_str().unwrap())
         .collect();
     assert_eq!(argv[0], "app-server");
-    assert!(argv
-        .windows(2)
-        .any(|w| w == ["-c", "cli_auth_credentials_store=\"keyring\""]));
+    // The Linux engine profile reaches no keyring: the login is a file of the home there.
+    let store = if cfg!(target_os = "linux") {
+        "cli_auth_credentials_store=\"file\""
+    } else {
+        "cli_auth_credentials_store=\"keyring\""
+    };
+    assert!(argv.windows(2).any(|w| w == ["-c", store]), "{argv:?}");
     assert!(argv.windows(2).any(|w| w == ["--disable", "shell_tool"]));
     assert!(argv
         .windows(2)
