@@ -428,7 +428,11 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
         state_of(&snapshot, task).as_deref() == Some("idle")
     });
     assert!(folder.join("hello.txt").exists());
-    second.call("server_shutdown", Value::Null).unwrap();
+    // `idle` is published before the turn's last work lets go of the host: a shutdown
+    // asked in between is refused as busy (seen under load), the daemon going on.
+    until("le daemon n’a pas accepté l’arrêt", || {
+        second.call("server_shutdown", Value::Null).is_ok()
+    });
     assert!(daemon.0.wait().unwrap().success());
 }
 
