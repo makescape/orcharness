@@ -446,7 +446,7 @@ _seed_font_cache()
                 "-B",
                 "-c",
                 r#"
-import hashlib, os, pickle, sys, threading
+import hashlib, os, pickle, sys, threading, types
 
 sys.path.insert(0, sys.argv[1])
 from termorcharness_kernel import STATE_MAGIC, _restore, _snapshot
@@ -529,14 +529,40 @@ class Module:
         Module.reduced += 1
         return (dict, ())
 Module.__module__ = 'torch.nn.modules.module'
+# A subclass defined outside torch (transformers' BertModel) keeps torch's reducer.
+class Bert(Module):
+    pass
+Bert.__module__ = 'transformers.models.bert.modeling_bert'
 class Sized(Counted):
     nbytes = 600
-saved, _ = roundtrip({'model': Module(), 'state_dict': {'w': Module()},
+saved, _ = roundtrip({'model': Module(), 'state_dict': {'w': Module()}, 'bert': Bert(),
                       'parts': {0: Sized(), 1: Sized()}}, limit=1000)
 assert saved['skipped'] == [{'name': 'model', 'reason': 'size_unknown'},
                             {'name': 'state_dict', 'reason': 'size_unknown'},
+                            {'name': 'bert', 'reason': 'size_unknown'},
                             {'name': 'parts', 'reason': 'too_large'}], saved
 assert Module.reduced == 0 and Counted.pickled == 0
+
+# A tensor view is as large as its storage, which torch saves whole; torch already loaded.
+torch = types.ModuleType('torch')
+class Storage:
+    def nbytes(self):
+        return 4000
+class Tensor:
+    reduced = 0
+    nbytes = 8
+    def untyped_storage(self):
+        return Storage()
+    def __reduce__(self):
+        Tensor.reduced += 1
+        return (int, ())
+Tensor.__module__ = torch.__name__
+torch.Tensor = Tensor
+sys.modules['torch'] = torch
+saved, _ = roundtrip({'row': Tensor()}, limit=1000)
+del sys.modules['torch']
+assert saved['skipped'] == [{'name': 'row', 'reason': 'too_large'}], saved
+assert Tensor.reduced == 0
 
 # Past the harness's time, the same namespace is not tried again; a name bound anew is.
 ns = {'x': 1}

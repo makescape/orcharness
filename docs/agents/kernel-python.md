@@ -307,17 +307,19 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   class defined in a cell (`defined_in_cell`: pickle saves those by reference only), anything pickle refuses
   (`unpicklable`: open files, sockets, locks, generators, instances of a cell's classes), a value over what is left of
   the 64 MiB cap (`too_large`, `STATE_LIMIT`; the other values are still written), an object of a library whose
-  reducer copies it whole in memory first (`torch`, `tensorflow`, `jax`) when its size is not cheap to know, alone or
-  as an item of a dict, list or tuple (`size_unknown`: a model, a `state_dict` of modules; a tensor has `nbytes`). Values come back as copies: two names
+  reducer copies it whole in memory first (`torch`, `tensorflow`, `jax`, or a class derived from one of theirs wherever
+  it is defined, such as `transformers`' `BertModel`) when its size is not cheap to know, alone or as an item of a
+  dict, list or tuple (`size_unknown`: a model, a `state_dict` of modules; a tensor is sized by its storage). Values come back as copies: two names
   that shared one object get one each.
 - **Memory**: the kernel pickles each value straight into the file, the cap checked at every write (an array's buffer
   comes as a `PickleBuffer`, counted by its `nbytes`); a record cut by the cap or by an error is truncated away. A value
-  whose size is cheap to know (bytes, strings, `nbytes` of an array or a tensor, a pandas object's `memory_usage`, and
+  whose size is cheap to know (bytes, strings, `nbytes` of an array, a tensor's whole storage since torch saves all of
+  it even for a view such as `emb[0]`, read only when `torch` is already imported, a pandas object's `memory_usage`, and
   for a dict, list or tuple the sum of its items' at one level) and over what is left is skipped before any pickling.
   No copy of the whole file is held, on either side, until the harness reads it back to check it (64 MiB at most).
   Not bounded: what pickle itself keeps while it writes (its memo of the objects already written), and any other
-  reducer that copies its object whole before pickle writes a byte (a library not listed above, a tensor nested two
-  levels deep).
+  reducer that copies its object whole before pickle writes a byte (a library not listed above, with no class of one
+  of them in its object's bases; a tensor nested two levels deep).
 - **Where**: the kernel writes `.termorcharness-snapshot` in its own scratch directory: a first line, then records
   (kind, name, length, blob), no pickle around them; it answers with the file's sha256. The harness opens it without
   following a link nor waiting on a FIFO (`O_NOFOLLOW | O_NONBLOCK`), only if it is a regular file, checks the hash,

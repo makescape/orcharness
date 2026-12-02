@@ -1580,6 +1580,14 @@ def _own_size(value):
     try:
         if isinstance(value, (bytes, bytearray, str)):
             return len(value)
+        # torch saves a tensor's whole storage: a view of one row carries the full matrix.
+        # torch is looked up, never imported.
+        torch = sys.modules.get("torch")
+        if torch is not None and isinstance(value, torch.Tensor):
+            try:
+                return int(value.untyped_storage().nbytes())
+            except Exception:
+                return None
         nbytes = getattr(value, "nbytes", None)
         if isinstance(nbytes, int):
             return nbytes
@@ -1587,7 +1595,10 @@ def _own_size(value):
         if module.startswith("pandas") and hasattr(value, "memory_usage"):
             usage = value.memory_usage(index=True, deep=False)
             return int(usage.sum() if hasattr(usage, "sum") else usage)
-        if module.split(".")[0] in COPYING_REDUCERS:
+        # A subclass defined elsewhere (transformers' BertModel is a torch.nn.Module) keeps
+        # its base's reducer.
+        if any((getattr(cls, "__module__", None) or "").split(".")[0] in COPYING_REDUCERS
+               for cls in type(value).__mro__):
             return None
     except Exception:
         pass
