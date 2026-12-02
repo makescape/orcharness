@@ -183,11 +183,7 @@ const COMPANIONS: &[&str] = &["codex-code-mode-host"];
 /// home, a drive), nor what a link there leads to elsewhere.
 fn native_install(binary: &Path) -> (PathBuf, Vec<PathBuf>) {
     let bin = binary.parent();
-    let package = bin
-        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
-        .and_then(Path::parent)
-        .filter(|root| root.join(PACKAGE_MANIFEST).is_file());
-    if let Some(root) = package {
+    if let Some(root) = package_root(binary) {
         return (root.to_path_buf(), Vec::new());
     }
     let companions = bin
@@ -208,6 +204,34 @@ fn native_install(binary: &Path) -> (PathBuf, Vec<PathBuf>) {
         })
         .unwrap_or_default();
     (binary.to_path_buf(), companions)
+}
+
+/// The root of the Codex package whose `bin/codex` is `binary`: it holds [`PACKAGE_MANIFEST`].
+fn package_root(binary: &Path) -> Option<&Path> {
+    binary
+        .parent()
+        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
+        .and_then(Path::parent)
+        .filter(|root| root.join(PACKAGE_MANIFEST).is_file())
+}
+
+/// What the engine profile of `binary` reads ([`native_install`]), unless a package
+/// manager installed it: npm's `bin/codex.js` is a script, whose profile adds its
+/// interpreter and the `node_modules` tree that holds its native binary; so is pnpm's
+/// shim (`$PNPM_HOME/bin/codex`), whose folder is no release. A Codex package chosen
+/// inside a `node_modules` (its `vendor/<target>`) is read whole all the same: Windows
+/// adds nothing beside a program.
+fn engine_install(binary: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let packaged = termorcharness_sandbox::is_script(binary)
+        || (package_root(binary).is_none()
+            && binary
+                .ancestors()
+                .any(|a| a.file_name().is_some_and(|n| n == "node_modules")));
+    if packaged {
+        (binary.to_path_buf(), Vec::new())
+    } else {
+        native_install(binary)
+    }
 }
 
 impl CodexConfig {
@@ -353,19 +377,7 @@ impl CodexConfig {
                     std::io::Error::other(format!("codex introuvable : {program:?}"))
                 })?;
                 // `releases/<version>/bin/codex`: the release holds codex-code-mode-host too.
-                // npm's `bin/codex.js` is a script: the profile adds its interpreter and
-                // the `node_modules` tree that holds its native binary. So is pnpm's shim
-                // (`$PNPM_HOME/bin/codex`), whose folder is no release: the profile adds
-                // what it runs, never the folders above it.
-                let packaged = termorcharness_sandbox::is_script(&binary)
-                    || binary
-                        .ancestors()
-                        .any(|a| a.file_name().is_some_and(|n| n == "node_modules"));
-                let (install, companions) = if packaged {
-                    (binary.clone(), Vec::new())
-                } else {
-                    native_install(&binary)
-                };
+                let (install, companions) = engine_install(&binary);
                 let tmp = self.codex_home.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
                 let mut profile = sandbox.profile(&install, std::slice::from_ref(&self.codex_home));
@@ -848,6 +860,24 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "host-ok");
+    }
+
+    /// A Codex package chosen inside a global `node_modules` (`vendor/<target>/bin/codex`,
+    /// its manifest beside `bin`) is read whole, not as the program alone.
+    #[test]
+    fn a_codex_package_inside_node_modules_is_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir
+            .path()
+            .join("node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join(PACKAGE_MANIFEST), "{}").unwrap();
+        let binary = package.join("bin/codex");
+        std::fs::write(&binary, "").unwrap();
+        assert_eq!(engine_install(&binary), (package.clone(), Vec::new()));
+        // Without its manifest, the program as a package manager installed it.
+        std::fs::remove_file(package.join(PACKAGE_MANIFEST)).unwrap();
+        assert_eq!(engine_install(&binary), (binary, Vec::new()));
     }
 
     /// A Codex package (termorcharness's copy in `runtime/codex/<version>`, its manifest
