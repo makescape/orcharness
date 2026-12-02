@@ -191,12 +191,26 @@ fn a_linux_login_is_kept_in_the_home_and_read_back_under_the_engine_profile() {
     let mut again = file.connect().unwrap();
     assert!(auth::account(&mut again).unwrap().is_chatgpt(), "read back");
 
+    // The keyring half proves the profile's refusal only where a session bus answers
+    // outside it: without one, any start would fail to reach it.
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    if std::os::unix::net::UnixStream::connect(format!("/run/user/{uid}/bus")).is_err() {
+        termorcharness_sandbox::testing::skip(
+            "pas de bus de session ici : le refus du trousseau par le profil n’est pas éprouvé",
+        );
+        return;
+    }
     let keyring = sandboxed("keyring-home", "keyring");
     let mut server = keyring.connect().unwrap();
     let error = auth::login(&mut server, true, Duration::from_secs(10), |_| {})
         .unwrap_err()
         .to_string();
-    assert!(error.contains("keyring"), "{error}");
+    // seccomp refuses the socket itself (EPERM), before any path is looked up.
+    assert!(
+        error.contains("keyring") && error.contains("Operation not permitted"),
+        "{error}"
+    );
 }
 
 /// A signed-in `codex-home` runs on its own login: the CLI's is neither read for this
