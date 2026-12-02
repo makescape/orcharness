@@ -111,6 +111,13 @@ on their own login, by design, as Codex's renewal always was:
 Everything else stays in the sandbox: the status reads of termorcharness's own accounts, Codex's app-server for its
 own home (its sign-in by device code on Linux), and every engine.
 
+**ChatGPT's sign-in by device code** (Linux, `auth::DEVICE_CODE_ONLY`, 02/12/2026) is the same from `termorcharness login`
+and from a window (`harness_login`): the localhost callback of a browser sign-in never comes back there. The window reads
+the URL and the code to type with `harness_login_device_code` (same params as `harness_login_url`: `provider`, optional
+`account`), which answers `null` until app-server gave them, then `{ "url": "...", "code": "..." }` until the sign-in
+ends. `harness_login_url` keeps answering the bare URL, the device code's one included. Elsewhere the browser opens as
+before and `harness_login_device_code` stays `null`.
+
 The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
 `--strict-mcp-config` to leave out settings, plugins, hooks, global `CLAUDE.md` and MCP servers from `~/.claude`,
