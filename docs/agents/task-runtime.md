@@ -221,7 +221,10 @@ loaded again, even journaled anew after it. On an open task a restore or a rebas
 turn starts a new engine, in a new session, from `renewed_recap`, which says the folder was restored or rebased. A mode
 change only ends native resume: the reopened task starts from the recap, with the notes of its current mode. A task
 reopened by `harness_resume` with another `permissionMode` than the journal's changes mode before its engine starts
-(`Spec::reopen_mode`), so the launch that reopens it already starts from the recap with the new mode's notes. The cost
+(`Spec::reopen_mode`), so the launch that reopens it already starts from the recap with the new mode's notes. That
+holds with a message admitted before the daemon stopped and recovered ahead of the request: the mode the request names
+applies before the engine starts, so the old mode's session is never loaded for it, and the recovered message still
+runs in its own mode (never wider), set when it starts, before the request runs in its mode. The cost
 baseline is journaled with the session id (`sessionUsd` of `engine.<id>.session`, `Engine::session_cost`), so a resume
 finds it even when the engine ended before its next usage. Under `runtime.context`, the runtime loop restores only the
 session `native_session` chooses: an indexed session it rejects (a secret, a restore, a rebase, a mode or engine

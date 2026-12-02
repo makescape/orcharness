@@ -68,8 +68,9 @@ pub struct Spec {
     pub placement: Placement,
     /// For a new task; a reopened one follows its journal.
     pub permission_mode: PermissionMode,
-    /// For a reopened task: the mode its first turn names, set before its engine starts, so
-    /// that a change of mode ends native resume before any session is loaded.
+    /// For a reopened task: the mode its resume request names (else its first turn's), set
+    /// before its engine starts, so that a change of mode ends native resume before any
+    /// session is loaded.
     pub reopen_mode: Option<PermissionMode>,
     /// For [`Origin::Worker`]: its task.
     pub worker: Option<Worker>,
@@ -422,8 +423,15 @@ impl Session {
             (Some(queue), Origin::Reopen) => queue.reopen(&spec.task_id, first)?,
             _ => vec![(first, None)],
         };
+        // The mode the resume request names (the last turn), else the first turn's: set before
+        // the engine starts, so that a session of another mode is never loaded, not even for a
+        // turn recovered ahead of the request. That turn still runs in its own mode, never
+        // wider, which it sets when it starts.
         if spec.origin == Origin::Reopen {
-            spec.reopen_mode = initial.first().and_then(|(turn, _)| turn.permission_mode);
+            spec.reopen_mode = initial
+                .last()
+                .and_then(|(turn, _)| turn.permission_mode)
+                .or_else(|| initial.first().and_then(|(turn, _)| turn.permission_mode));
         }
         let (commands, inbox) = mpsc::channel();
         shared

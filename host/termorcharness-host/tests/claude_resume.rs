@@ -772,3 +772,84 @@ fn a_crash_before_the_first_prompt_leaves_the_session_id_journaled() {
     assert_eq!(flag(last, "--resume"), None, "{launches:?}");
     assert_ne!(flag(last, "--session-id"), Some(session));
 }
+
+/// A Plan task whose admitted message never started (the daemon died as Claude Code started
+/// for it), reopened in Full through `harness_resume`: the Full mode applies before the engine
+/// starts, so the Plan session is never loaded, even for the recovered message, which still
+/// runs in Plan (never wider than it was admitted), before the resume request runs in Full.
+#[test]
+fn a_recovered_turn_never_loads_the_session_of_a_mode_the_resume_changes() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    setup.switch("text_turns");
+    setup.switch("crash_once");
+    let mut first = Daemon::start(&setup);
+    let mut start = turn("claude", "Premier tour");
+    for (key, value) in [
+        ("repo", json!(setup.repo)),
+        ("placement", json!("worktree")),
+        ("permissionMode", json!("plan")),
+        ("system", Value::Null),
+        ("systemDigest", Value::Null),
+    ] {
+        start[key] = value;
+    }
+    first.call("harness_start", start);
+    first.ended(1);
+    let plan = journaled_session(&first);
+    // Admitted (journaled), then the daemon dies as the engine starts for it.
+    setup.switch("kill_daemon");
+    first.call(
+        "harness_send",
+        json!({ "taskId": TASK, "consigne": "MARQUEUR-ADMIS", "attachments": [],
+                "model": null, "effort": null, "fast": null, "idempotencyKey": "admis" }),
+    );
+    let deadline = Instant::now() + WAIT;
+    while first.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "le daemon n’a pas été tué");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(first);
+    let before = setup.launches().len();
+
+    let second = Daemon::start(&setup);
+    let mut full = turn("claude", "MARQUEUR-FULL");
+    full["permissionMode"] = json!("full");
+    second.call("harness_resume", full);
+    let deadline = Instant::now() + WAIT;
+    while second.kinds("turn.finished").len() < 2 {
+        assert!(Instant::now() < deadline, "tours repris jamais finis");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let launches = setup.launches();
+    let reopened = &launches[before..];
+    assert!(!reopened.is_empty(), "{launches:?}");
+    for argv in reopened {
+        assert_eq!(flag(argv, "--resume"), None, "{launches:?}");
+        assert_ne!(flag(argv, "--session-id"), Some(plan.clone()));
+    }
+    assert!(
+        flag(&reopened[0], "--append-system-prompt")
+            .unwrap()
+            .contains("Nobody approves your commands"),
+        "{launches:?}"
+    );
+    // Full before the engine, Plan for the recovered message, Full again for the request.
+    let events = second.events();
+    let changes: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "task.mode_changed")
+        .map(|e| e["payload"]["to"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(changes, ["full", "plan", "full"]);
+    let seq = |kind: &str, marker: &str| {
+        events
+            .iter()
+            .position(|e| e["kind"] == kind && e["payload"].to_string().contains(marker))
+            .unwrap_or_else(|| panic!("{kind} {marker} absent"))
+    };
+    let to_plan = seq("task.mode_changed", "\"to\":\"plan\"");
+    assert!(to_plan < seq("turn.started", "MARQUEUR-ADMIS"));
+    assert!(seq("turn.started", "MARQUEUR-ADMIS") < seq("turn.started", "MARQUEUR-FULL"));
+}
