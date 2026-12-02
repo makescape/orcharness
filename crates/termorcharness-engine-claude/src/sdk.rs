@@ -35,24 +35,56 @@ fn version_from(manifest: &str) -> std::io::Result<String> {
     Ok(version.to_owned())
 }
 
+fn bridge_name() -> String {
+    format!("termorcharness-claude-sdk{}", std::env::consts::EXE_SUFFIX)
+}
+
 pub fn program(data: &Path) -> std::io::Result<PathBuf> {
-    let name = format!("termorcharness-claude-sdk{}", std::env::consts::EXE_SUFFIX);
     let explicit = std::env::var_os("TERMORCHARNESS_CLAUDE_SDK").map(PathBuf::from);
     let candidates = match explicit {
         Some(path) => vec![path],
-        None => std::iter::once(data.join("runtime/claude-sdk").join(&name))
-            .chain(std::env::current_exe().ok().into_iter().flat_map(|p| {
-                let parent = p.parent().unwrap_or(Path::new("/"));
-                [
-                    parent.join(&name),
-                    parent.join("runtime/claude-sdk").join(&name),
-                    parent.join("../Resources/runtime/claude-sdk").join(&name),
-                ]
-            }))
+        None => std::iter::once(data.join("runtime/claude-sdk").join(bridge_name()))
+            .chain(shipped_candidates())
             .collect(),
     };
     choose(&candidates)
 }
+
+/// Where the application ships its bridge, beside its own binary.
+fn shipped_candidates() -> Vec<PathBuf> {
+    let name = bridge_name();
+    std::env::current_exe()
+        .ok()
+        .into_iter()
+        .flat_map(|p| {
+            let parent = p.parent().unwrap_or(Path::new("/")).to_owned();
+            [
+                parent.join(&name),
+                parent.join("runtime/claude-sdk").join(&name),
+                parent.join("../Resources/runtime/claude-sdk").join(&name),
+            ]
+        })
+        .collect()
+}
+
+/// The bridge shipped with the application, chosen as [`program`] chooses: what a launch
+/// falls back to, once, when the bridge chosen first no longer is the one checked. None
+/// when `TERMORCHARNESS_CLAUDE_SDK` names one: that choice is not overridden.
+pub fn shipped() -> Option<PathBuf> {
+    if std::env::var_os("TERMORCHARNESS_CLAUDE_SDK").is_some() {
+        return None;
+    }
+    choose(&shipped_candidates()).ok()
+}
+
+/// Checked again right before a launch: chosen earlier by its path, the file may have been
+/// replaced since by another build ([`MISMATCH`] then).
+pub fn still_speaks(bridge: &Path) -> bool {
+    runnable(bridge) && speaks(bridge) == Some(PROTOCOL_VERSION)
+}
+
+/// Why a launch refuses its bridge: not the one checked, or another protocol at `initialize`.
+pub const MISMATCH: &str = "protocole ou version du SDK Claude incompatible";
 
 /// The first bridge found whose metadata ([`METADATA`] beside it) names it, gives its sha256
 /// and says it speaks [`PROTOCOL_VERSION`]: one left by an older version in the data folder,
@@ -262,6 +294,35 @@ mod tests {
         assert_eq!(speaks(&shipped), Some(PROTOCOL_VERSION));
         std::fs::write(&shipped, "replaced in place, longer").unwrap();
         assert_eq!(speaks(&shipped), None);
+    }
+
+    /// Chosen by its path, then replaced by another build before the launch: checked again
+    /// right before it ([`still_speaks`]), it is refused, and the launch falls back to the
+    /// shipped bridge (`engine::launch`).
+    #[test]
+    fn a_bridge_replaced_after_its_choice_is_refused_before_the_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("termorcharness-claude-sdk");
+        std::fs::write(&path, "not run").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let metadata = serde_json::json!({ "executable": "termorcharness-claude-sdk", "protocolVersion": PROTOCOL_VERSION, "sha256": NOT_RUN });
+        std::fs::write(dir.path().join(METADATA), metadata.to_string()).unwrap();
+        assert_eq!(choose(std::slice::from_ref(&path)).unwrap(), path);
+        assert!(still_speaks(&path));
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, "an older protocol 1 build").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(runnable(&path));
+        assert!(!still_speaks(&path));
     }
 
     /// Rewritten in place with the same size, its modification time set back: same inode,

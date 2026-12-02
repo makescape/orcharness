@@ -271,6 +271,10 @@ fn account_signed_in(initialized: &Value) -> Option<auth::Status> {
 /// Claude Code's process in `cwd` and its answer to `initialize`: no message is sent. A
 /// failure of `initialize` comes with how the process ended. A stop of the turn (`stop`) seen
 /// while it waits for that answer gives the start up: the process is dropped, which ends it.
+///
+/// The SDK bridge was chosen by its path ([`crate::sdk::program`]): replaced since by another
+/// build, it no longer matches its `bridge.json`, or answers another protocol. The launch then
+/// falls back once to the bridge shipped with the application, and says so.
 fn launch(
     config: &ClaudeConfig,
     cwd: &Path,
@@ -278,6 +282,39 @@ fn launch(
     turn_timeout: Duration,
     stop: &termorcharness_core::engine::StopProbe,
 ) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
+    let refused = match launch_with(config, cwd, web_search, turn_timeout, stop) {
+        Err((error, exit)) if error.0 == crate::sdk::MISMATCH => (error, exit),
+        launched => return launched,
+    };
+    let Some(chosen) = &config.sdk_bridge else {
+        return Err(refused);
+    };
+    let Some(shipped) = crate::sdk::shipped().filter(|shipped| shipped != chosen) else {
+        return Err(refused);
+    };
+    eprintln!(
+        "[termorcharness] pont Claude SDK {} refusé ({}) : repli sur le pont livré {}",
+        chosen.display(),
+        refused.0 .0,
+        shipped.display()
+    );
+    let mut config = config.clone();
+    config.sdk_bridge = Some(shipped);
+    launch_with(&config, cwd, web_search, turn_timeout, stop)
+}
+
+fn launch_with(
+    config: &ClaudeConfig,
+    cwd: &Path,
+    web_search: Option<&termorcharness_core::engine::WebSearchSandbox>,
+    turn_timeout: Duration,
+    stop: &termorcharness_core::engine::StopProbe,
+) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
+    if let Some(bridge) = &config.sdk_bridge {
+        if !crate::sdk::still_speaks(bridge) {
+            return Err((EngineError(crate::sdk::MISMATCH.into()), None));
+        }
+    }
     let command = if let Some(search) = web_search {
         config.web_search_command(cwd, &search.worktree)
     } else {
@@ -310,10 +347,7 @@ fn launch(
         && (initialized["bridgeVersion"].as_u64() != Some(crate::sdk::PROTOCOL_VERSION)
             || initialized["sdkVersion"] != crate::sdk::version().map_err(|e| (err(e), None))?)
     {
-        return Err((
-            EngineError("protocole ou version du SDK Claude incompatible".into()),
-            None,
-        ));
+        return Err((EngineError(crate::sdk::MISMATCH.into()), None));
     }
     Ok((process, initialized))
 }

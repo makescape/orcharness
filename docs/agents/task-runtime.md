@@ -211,9 +211,14 @@ refuses a bridge whose protocol differs from `PROTOCOL_VERSION` in `sdk.rs`, or 
 binary by hash) says another protocol or hash, checks the copied binary against that hash, and ships the metadata it
 checked as `bin/bridge.json` (`scripts-package.ts`, `claude-sdk/scripts/bridge-metadata.ts`). The host reads that file,
 never running a bridge to choose it, and takes the first bridge found that it may execute (on Unix, `faccessat` for
-its own ids) and whose metadata names it, gives its sha256 (read once per size, date and inode of the file) and says
-protocol 2 (`sdk::choose`): an older bridge left in `runtime/claude-sdk`, without metadata, of another protocol, beside
-another build's metadata, or that the daemon may not execute, is passed over for the one shipped with the application. Whatever installs a bridge in `runtime/claude-sdk` must copy its
+its own ids) and whose metadata names it, gives its sha256 and says protocol 2 (`sdk::choose`): an older bridge left in
+`runtime/claude-sdk`, without metadata, of another protocol, beside another build's metadata, or that the daemon may not
+execute, is passed over for the one shipped with the application. On Unix the digest is read once per size, device,
+inode, modification time and `ctime` of the file (which every write moves and `touch` cannot set back); on Windows at
+every choice. The bridge is chosen by its path, and the sandbox launches it by that path: right before each launch it
+is checked again (`sdk::still_speaks`), and a bridge replaced since, or that answers another protocol at `initialize`,
+makes that launch fall back once to the shipped bridge (`sdk::shipped`), with a log line; never when
+`TERMORCHARNESS_CLAUDE_SDK` names the bridge. Whatever installs a bridge in `runtime/claude-sdk` must copy its
 `bridge.json` with it.
 
 What ends every native session of the task before it (`native_session`, `ENDS_SESSIONS`): a checkpoint restored, a
