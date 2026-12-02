@@ -98,7 +98,7 @@ followed. The rest of a `.git` directory stays writable, so a cell commits in pl
   each of its other entries, as listed at launch, is granted whole, by descriptor opened without following links (a
   link is never granted beyond itself, whatever is renamed meanwhile). Protected paths are recognized by name
   (without case) and by inode, so an atomic save of one during the launch, or another name of one in those folders
-  (a hard link, `.ENV` in a case-insensitive folder), is held too; one that cannot be looked at fails the launch. The protected
+  (a hard link, `.ENV` in a case-insensitive folder), is held too; one that exists but cannot be resolved (`EACCES` on a folder of its way) refuses the launch. The protected
   paths that exist, and the whole `.git`, therefore cannot be written, removed, renamed, replaced or linked elsewhere,
   and nothing can be created at the root. The price, said in the status: no new file, removal or rename directly at
   the worktree root, and no commit from the kernel (`git add`, `git commit` and `git checkout` need

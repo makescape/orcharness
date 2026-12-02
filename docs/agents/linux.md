@@ -126,8 +126,11 @@ What is lost, each item in the status text:
    it. The protected paths, and the folders on the way to them, are recognized both by name, compared without case,
    and by the inode they had when the launcher read them: an atomic save that gives a protected file a new inode
    before the walk keeps its name, and another name of it (a hard link, or `.ENV` in a case-insensitive folder,
-   `chattr +F`) keeps its inode. A protected path, or a folder on the way to one, that exists but cannot be opened
-   fails the launch rather than granting its folder.
+   `chattr +F`) keeps its inode. A protected path that exists but cannot be resolved (a folder on its way the user
+   cannot cross: `EACCES`) refuses the launch when the parent plans it (`launcher::resolve`, in both modes and for
+   `sandbox.linux_absent_guard` too, where only `ENOENT` or `ENOTDIR` counts as absent), rather than being dropped
+   and its folder granted whole (`a_protected_path_that_cannot_be_resolved_refuses_the_launch`); the launcher
+   refuses again if one cannot be opened when it reads them.
    So a protected path that exists cannot be written, removed, renamed, replaced or linked elsewhere, and one absent
    cannot be created where its folder is one of those. The price: nothing is created, removed or renamed directly at
    the worktree's root (a new top-level file fails, an atomic save by rename of a top-level file fails, writing one in
@@ -148,7 +151,8 @@ What is lost, each item in the status text:
    in a process group of its own and a child subreaper; the program, confined, forked by the keeper. The launcher
    passes its signals to the keeper, which passes them to the program. When the program ends, or the launcher dies
    (even by `SIGKILL`: the keeper gets a signal of its own through `PR_SET_PDEATHSIG`, whose handler kills the
-   program at once, wherever the keeper is, and the keeper checks it again right after forking the program), the
+   program at once through a pidfd opened right after the fork, which never reaches another process given its pid
+   once it is reaped, wherever the keeper is, and the keeper checks it again right after forking the program), the
    keeper kills every descendant left (orphans come back to it, `setsid` or not) and reaps them. What survives: only what a keeper
    killed itself leaves, by its own pid or group, which nothing of termorcharness signals; the kernel cannot even
    leave the keeper's group (`setsid`, `setpgid` refused).
