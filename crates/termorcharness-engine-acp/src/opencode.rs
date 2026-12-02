@@ -217,7 +217,8 @@ fn read_version(program: &Path, data_dir: &Path) -> Option<String> {
 
 /// The model-free suite that validates an installed OpenCode (`tests/opencode.rs`), and the
 /// sources a local result of it holds for: termorcharness-host records and reads such results, the
-/// CLI reads them (`termorcharness_core::compat::validation`), with this one digest.
+/// CLI reads them (`termorcharness_core::compat::validation`), with this one digest. The
+/// native modules count only in a build that compiles them (feature `agy`).
 pub static CONTRACT: Contract = Contract::new(
     "termorcharness-engine-acp",
     "opencode",
@@ -233,10 +234,15 @@ pub static CONTRACT: Contract = Contract::new(
         contract_source!("src/engine/turn.rs"),
         contract_source!("src/lib.rs"),
         contract_source!("src/mcp.rs"),
+        #[cfg(feature = "agy")]
         contract_source!("src/native/agy.rs"),
+        #[cfg(feature = "agy")]
         contract_source!("src/native/mod.rs"),
+        #[cfg(feature = "agy")]
         contract_source!("src/native/permission.rs"),
+        #[cfg(feature = "agy")]
         contract_source!("src/native/tree.rs"),
+        #[cfg(feature = "agy")]
         contract_source!("src/native/turn.rs"),
         contract_source!("src/opencode.rs"),
         contract_source!("src/rpc.rs"),

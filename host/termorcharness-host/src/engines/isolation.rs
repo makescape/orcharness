@@ -128,15 +128,18 @@ mod tests {
     #[test]
     fn an_engine_whose_tools_contradict_its_entry_is_refused() {
         let codex = EngineChoice::parse("codex").unwrap();
-        let agy = EngineChoice::parse("agy").unwrap();
         assert_eq!(codex.confirm_isolation(false), Ok(Isolation::Kernel));
-        assert_eq!(agy.confirm_isolation(true), Ok(Isolation::Native));
         let refused = codex.confirm_isolation(true).unwrap_err();
         assert!(
             refused.contains("Codex") && refused.contains("Native"),
             "{refused}"
         );
-        assert!(agy.confirm_isolation(false).is_err());
+        #[cfg(feature = "agy")]
+        {
+            let agy = EngineChoice::parse("agy").unwrap();
+            assert_eq!(agy.confirm_isolation(true), Ok(Isolation::Native));
+            assert!(agy.confirm_isolation(false).is_err());
+        }
     }
 
     /// A native tool that may carry data off the machine is a taint exit like

@@ -97,7 +97,8 @@ codex app-server and Claude Code run under their own profile (`Services::Engine`
 `EngineSandbox::profile`); OpenCode, a kernel engine driven over ACP in the app, the CLI and the bench (01/12/2026), asks for `Services::EngineLoopback` (Linux: a network
 namespace of its own, see [Linux](linux.md); refused on Windows). In broad terms the engine writes its account folders (with the Claude CLI account on macOS, also its CLI files) and reads the worktrees, the task folder and its own
 program; the exact rights and network limits differ per backend and are the code's: `seatbelt.rs`, `linux/rules.rs` and
-`linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): native ACP agents (`agy`), which `native()` in
+`linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): native ACP agents (`agy`, on standby: only in a build with the cargo feature
+`agy`, [native ACP agents](acp-native-agents.md#standby-the-cargo-feature-agy)), which `native()` in
 `termorcharness-engine-acp/src/native/mod.rs` takes out of the engine sandbox: they run with the rights of the user's
 account. OpenCode's former native driver, which started `opencode serve` without any wrapper, is removed (01/12/2026). Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
 (`--tools ""`, `check_init`, OpenCode configuration); the sandbox is the defense in depth. It changes nothing about the

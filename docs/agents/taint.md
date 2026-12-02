@@ -45,7 +45,8 @@ card. The `secret` case uses it on turn 2: its runs before 07/11/2026 are no lon
 
 Native sessions (12/11/2026): written for OpenCode's native driver, removed on 01/12/2026 (OpenCode is a kernel engine
 since). The core rules below (`guard`, `NativeToolFacts`, `native_tool_files`, `nativeExit`) name no engine and apply
-to the native ACP agents (`agy`, whose tool events come from ACP `tool_call` updates, `native/permission.rs`); what is
+to the native ACP agents (`agy`, on standby and built only with the cargo feature `agy`, whose tool events come from
+ACP `tool_call` updates, `native/permission.rs`); what is
 said of OpenCode's own event stream describes the removed driver. A native permission (`EngineStep::NativePermission`)
 carries `exit`, set by its driver (`agy`: `may_leave` of the call's kind, an unknown kind included), and `guard` treats
 it like `mcp.call`:

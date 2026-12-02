@@ -178,7 +178,7 @@ pub const FLAGS: &[FlagSpec] = &[
                   sandbox de la plateforme (Seatbelt, AppContainer, Landlock) ; docs/agents/permission-modes.md \
                   renvoie aux règles exactes de chaque plateforme. Actif par défaut ; sans effet \
                   sous le backend host (machine SSH sans sandbox) ni dans un conteneur de banc. Hors \
-                  sandbox : OpenCode natif et agy, avec les droits de l'utilisateur.",
+                  sandbox : les agents ACP natifs, avec les droits de l'utilisateur.",
     },
     // Written on 29/11/2026 from macOS, without a Windows machine: compiled for the Windows
     // target, never executed. Off until the procedure of docs/agents/windows.md has run on a

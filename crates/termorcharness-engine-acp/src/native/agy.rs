@@ -16,7 +16,8 @@ use termorcharness_core::contract_source;
 pub const AGY_VERSION: &str = "1.5.16";
 
 /// The model-free suite that validates the native driver (`tests/acp_native.rs`), over every
-/// module of this crate: a change to any of them invalidates its results.
+/// module of this crate: a change to any of them invalidates its results. Built with the
+/// feature `agy`; its test of the candidate program reads `TERMORCHARNESS_AGY`.
 pub static CONTRACT: Contract = Contract::new(
     "termorcharness-engine-acp",
     "acp_native",
@@ -44,7 +45,8 @@ pub static CONTRACT: Contract = Contract::new(
         contract_source!("tests/fake_native_acp.py"),
         contract_source!("Cargo.toml"),
     ],
-);
+)
+.with_features(&["agy"]);
 
 /// The native CLI uses its existing profile and OS keyring.
 fn profile_env(_: &Path) -> std::io::Result<AgentEnv> {

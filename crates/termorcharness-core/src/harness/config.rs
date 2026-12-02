@@ -178,6 +178,9 @@ pub struct HarnessConfig {
     pub secret_store: Option<std::sync::Arc<dyn super::SecretStore>>,
     pub web_fetch: Option<super::web::Fetch>,
     pub web_search_fallback: Option<super::web::SearchFallback>,
+    /// Engines on standby, absent from this build, as `(id, name)`: a task that ran on
+    /// one never reopens ([`super::Harness::refuse_standby`]). Empty: none.
+    pub standby_engines: &'static [(&'static str, &'static str)],
 }
 
 /// What became of the checkpoint of a turn stopped by the tool-call limit, for its message.
@@ -307,6 +310,7 @@ impl HarnessConfig {
             secret_store: None,
             web_fetch: None,
             web_search_fallback: None,
+            standby_engines: &[],
         }
     }
 }

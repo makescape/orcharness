@@ -27,6 +27,12 @@ pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), Stri
         .args(["test", "--locked", "--manifest-path"])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
         .args(["-p", contract.package, "--test", contract.suite])
+        .args(
+            (!contract.features.is_empty())
+                .then(|| ["--features".to_owned(), contract.features.join(",")])
+                .into_iter()
+                .flatten(),
+        )
         .env(program_env, &program)
         .env(contract.version_env, &found)
         .env("TERMORCHARNESS_CONTRACT_REQUIRED", "1")

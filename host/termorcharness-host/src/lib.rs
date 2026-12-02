@@ -172,6 +172,7 @@ impl HarnessHost {
         let approver = Arc::new(UiApprover::new(Arc::clone(&hub), CARD_TIMEOUT));
         let mut config = HarnessConfig::new(&data_dir);
         config.flags = flags.clone();
+        config.standby_engines = engines::STANDBY;
         configure_web(&mut config);
         // The user's rules of this machine, besides each project's: the file each agent
         // reads natively for that engine, else termorcharness's.

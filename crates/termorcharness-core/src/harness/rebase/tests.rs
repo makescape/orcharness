@@ -172,6 +172,69 @@ fn with_the_flag_off_a_rebase_is_refused_and_nothing_is_journaled() {
     harness.close_task(task).unwrap();
 }
 
+/// A task that ran on an engine on standby in this build (`standby_engines`) never
+/// reopens: a restore, a rebase or a plain reopen of it is refused before anything is
+/// journaled.
+#[test]
+fn a_task_of_an_engine_on_standby_is_neither_restored_nor_rebased() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = project(dir.path());
+    let harness = open(dir.path(), true);
+    let task = started(&harness, &repo, "standby-1");
+    harness.close_task(task).unwrap();
+    // Worked in place: its rebase would journal `task.rebase_refused` were it checked first.
+    let folder = dir.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let task = harness.create_task_in_folder(&folder, "standby-2").unwrap();
+    harness.close_task(task).unwrap();
+    for id in ["standby-1", "standby-2"] {
+        harness
+            .journal()
+            .append(id, Some(1), "engine.agy.usage", json!({}))
+            .unwrap();
+    }
+    drop(harness);
+    let data = dir.path().join("data");
+    let mut config = HarnessConfig::new(data.clone());
+    config.flags = Flags::load(&data, None, &["changes.rebase".into()]).unwrap();
+    config.standby_engines = &[("agy", "Antigravity")];
+    let harness = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let before = harness.journal().task_events("standby-1").unwrap().len();
+    let in_place = harness.journal().task_events("standby-2").unwrap().len();
+    let refusals = [
+        harness.restore_task("standby-1", "base").unwrap_err(),
+        harness.rebase_task("standby-1", false).unwrap_err(),
+        harness.reopen_task("standby-1").err().unwrap(),
+        harness.rebase_task("standby-2", false).unwrap_err(),
+    ];
+    for refused in refusals {
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("Antigravity (agy), en veille")
+                && refused.contains("nouvelle session"),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        harness.journal().task_events("standby-1").unwrap().len(),
+        before,
+        "rien de journalisé"
+    );
+    assert_eq!(
+        harness.journal().task_events("standby-2").unwrap().len(),
+        in_place,
+        "rien de journalisé pour la tâche sur place"
+    );
+}
+
 #[test]
 fn interrupted_application_blocks_rebase_and_restore_until_reconciled() {
     if !ready() {

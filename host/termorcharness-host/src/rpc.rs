@@ -424,6 +424,11 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let identity = request_identity(method, &params)?;
             let call: Call = args(params)?;
             let task = task_id(&call.task_id)?;
+            // Before a replay: a stored success of an engine absent from this build is stale.
+            host.ready_ref()?
+                .harness
+                .refuse_standby(&task)
+                .map_err(|e| e.to_string())?;
             if let Some(identity) = &identity {
                 if let Some((response, true)) = previous_resume(host, &task, identity)? {
                     return Ok(response);
@@ -1159,6 +1164,46 @@ mod tests {
         );
         changed["idempotencyKey"] = json!("");
         assert!(request_identity("harness_send", &changed).is_err());
+    }
+
+    /// A resume of an agy task replayed by its key in a build without agy is refused, never
+    /// answered with the success stored before the engine left this build.
+    #[cfg(not(feature = "agy"))]
+    #[test]
+    fn a_replayed_resume_of_an_agy_task_is_refused_without_the_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::HarnessHost::open(dir.path().join("data"));
+        let params = json!({
+            "taskId": "desk-agy-1", "engine": "agy", "consigne": "suite", "attachments": [],
+            "idempotencyKey": "client-key",
+        });
+        let identity = request_identity("harness_resume", &params)
+            .unwrap()
+            .unwrap();
+        let journal = host.ready_ref().unwrap().harness.journal();
+        let task = "desk-agy-1";
+        let events = [
+            ("task.created", json!({ "repo": dir.path() })),
+            ("engine.agy.usage", json!({})),
+            (
+                "turn.queued_by_user",
+                json!({
+                    "idempotencyKeyDigest": identity.key_digest,
+                    "requestDigest": identity.request_digest,
+                    "admissionId": "a1",
+                    "idempotentResponse": { "taskId": task, "state": "starting" },
+                }),
+            ),
+            ("turn.started", json!({ "admissionId": "a1" })),
+        ];
+        for (kind, payload) in events {
+            journal.append(task, Some(1), kind, payload).unwrap();
+        }
+        let refused = dispatch(&host, "harness_resume", params).unwrap_err();
+        assert!(
+            refused.contains("Antigravity (agy), en veille"),
+            "{refused}"
+        );
     }
 
     /// The digest of a keyed request is the one earlier hosts journaled (the request without

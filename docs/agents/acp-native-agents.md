@@ -3,10 +3,47 @@
 # Native ACP agents
 
 Status: **accepted** 01/12/2026, with the isolation exception granted by the user that day; milestone 1 in progress.
+**On standby** since 01/12/2026: the owner has no Antigravity account yet, so agy is built only with the cargo
+feature `agy` ([below](#standby-the-cargo-feature-agy)).
 This driver stands on its own: it neither builds on nor changes OpenCode's integration. OpenCode is a kernel engine
 (01/12/2026: its ACP agent on termorcharness kernel tools only, `run_code` and `delegate` when the task delegates,
 under the engine sandbox, [acp-agents.md](acp-agents.md)); its former native
 driver is removed and was never this one.
+
+## Standby: the cargo feature `agy`
+
+The native driver and its only agent exist only in a build with the feature `agy`, off by default. The root
+package forwards it to `termorcharness-host`, which forwards it to `termorcharness-engine-acp`. Without it, the
+shipped binary has no native ACP module (`native/`), no registry entry, descriptor, contract, maintenance or update
+row, provider instance, place or activity row for agy. Every call that names `agy` gets the unknown engine refusal
+(`moteur agy non branché au harness`), and no `agy` program is ever run, not even for its version. There is no
+runtime flag: `flags.json` has nothing to turn on.
+
+A task that ran on agy (an `engine.agy.*` event, or an engine change from or to it) is not reopened by a build
+without the feature, whatever engine the window names, nor restored, rebased or answered from a stored idempotent
+resume: the refusal says Antigravity is on standby and asks for a new session. The host lists it in
+`engines::STANDBY`, given to the core as `HarnessConfig::standby_engines`, and every reopen path calls
+`Harness::refuse_standby` before it journals anything. A saved agy provider instance stays in `providers.json`,
+unlisted.
+
+To test it locally:
+
+- `cargo test --workspace --features agy --no-fail-fast` runs the native contract (`tests/acp_native.rs`, fake
+  agent) and the host's agy tests; `cargo clippy --workspace --all-targets --features agy -- -D warnings` checks it.
+  Both builds are needed: the default one skips `acp_native` (`required-features`), the feature one skips
+  `agy_unbuilt`.
+- The default build's guarantee is `host/termorcharness-host/tests/agy_unbuilt.rs` (a fake `agy` on `PATH` that
+  must never run, found on the login `PATH` and then named by `TERMORCHARNESS_AGY`, on every platform) and the
+  registry tests, run by the plain `cargo test --workspace`.
+- `validate-engine agy` (a build with the feature, Unix only: elsewhere it refuses at once, as for every engine,
+  `compat/validation/runner.rs`) runs `acp_native` with `--features agy` (`Contract::features`).
+  Its only test of the candidate program is `the_candidate_answers_initialize_as_agy`: `initialize` answers as
+  Antigravity in the version found, no account needed. The rest of the suite drives the fake agent: a recorded
+  result says the driver and that identity hold, not that a real turn ran.
+- With a signed-in `agy` (run it once in your own terminal), a daemon built with the feature runs it in dev mode:
+  `cargo run -p termorcharness-host --features agy --bin termorcharnessd -- --data <folder>`, with `TERMORCHARNESS_AGY`
+  naming the program when it is not on `PATH`. An application takes it by enabling the feature `agy` of
+  `termorcharness-host` in its own build.
 
 ## Goal
 

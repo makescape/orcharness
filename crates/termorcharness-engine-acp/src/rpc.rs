@@ -95,6 +95,7 @@ impl AgentProcess {
     }
 
     /// The agent's process, for what holds its tree (`native::tree`).
+    #[cfg(feature = "agy")]
     pub fn child(&self) -> &Child {
         &self.child
     }

@@ -24,6 +24,7 @@ pub mod engine;
 // Answered by the bridge, which only serves on Unix (`bridge::Bridge::start`).
 #[cfg_attr(not(unix), allow(dead_code))]
 mod mcp;
+#[cfg(feature = "agy")]
 pub mod native;
 pub mod opencode;
 pub mod rpc;
@@ -40,6 +41,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use termorcharness_core::engine_env;
+
+/// Whether this build compiles the native ACP agents ([`native`], feature `agy`), whose
+/// modules then count in the contracts of this crate.
+pub const NATIVE: bool = cfg!(feature = "agy");
 
 /// The ACP version termorcharness speaks (`protocolVersion` of `initialize`).
 pub const PROTOCOL_VERSION: u64 = 1;
