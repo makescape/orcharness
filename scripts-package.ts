@@ -60,7 +60,7 @@ if (executables.length !== 1) throw new Error(`cargo reported ${executables.leng
 const [termorcharnessd] = executables
 
 const sdkDir = resolve(option('--sdk') ?? join(root, 'claude-sdk', 'dist'))
-const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string }
+const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string; protocolVersion?: number }
 if (sdkManifest.harnessVersion !== version) throw new Error(`le pont Claude SDK a été construit pour ${sdkManifest.harnessVersion}, pas ${version} : reconstruis-le (cd claude-sdk && bun run build)`)
 if (sdkManifest.target !== target) throw new Error(`le pont Claude SDK de ${sdkDir} vise ${sdkManifest.target}, pas ${target} : reconstruis-le (cd claude-sdk && bun run build)`)
 const sdk = join(sdkDir, sdkManifest.executable)
@@ -69,7 +69,7 @@ if (sha256(sdk) !== sdkManifest.sha256) throw new Error(`${sdk} ne correspond pa
 const protocol = rustProtocol(readFileSync(join(root, 'crates/termorcharness-engine-claude/src/sdk.rs'), 'utf8'))
 const bridgeMetadata = join(sdkDir, METADATA)
 if (!existsSync(bridgeMetadata)) throw new Error(`${bridgeMetadata} absent : reconstruis le pont (cd claude-sdk && bun run build)`)
-checkBridge(JSON.parse(readFileSync(bridgeMetadata, 'utf8')), sdkManifest.executable, protocol)
+checkBridge(JSON.parse(readFileSync(bridgeMetadata, 'utf8')), sdkManifest, protocol)
 
 const id = 'termorcharness'
 const out = resolve(option('--out') ?? join(root, 'dist', 'packages'))

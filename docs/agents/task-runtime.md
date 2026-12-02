@@ -207,10 +207,11 @@ only `runtime.context`, which compacts itself, does (`--termorcharness-sdk-harne
 that setting before Claude Code starts on it (`enable_runtime` before `restore_session`). The bridge speaks protocol 2
 since. Its build writes `bridge.json` beside it (`claude-sdk/scripts/build.ts`: `executable`, `protocolVersion`,
 `sdkVersion`), the package ships it as `bin/bridge.json` and refuses a bridge whose protocol differs from
-`PROTOCOL_VERSION` in `sdk.rs` (`scripts-package.ts`, `claude-sdk/scripts/bridge-metadata.ts`). The host reads that
-file, never running a bridge to choose it, and takes the first bridge found whose metadata names it and says protocol 2
-(`sdk::choose`): an older bridge left in `runtime/claude-sdk`, without metadata or of another protocol, is passed over
-for the one shipped with the application. Whatever installs a bridge in `runtime/claude-sdk` must copy its
+`PROTOCOL_VERSION` in `sdk.rs`, or whose `manifest.json` (which pins the binary by hash) says another protocol than its
+`bridge.json` (`scripts-package.ts`, `claude-sdk/scripts/bridge-metadata.ts`). The host reads that file, never running
+a bridge to choose it, and takes the first bridge found that is executable (on Unix) and whose metadata names it and
+says protocol 2 (`sdk::choose`): an older bridge left in `runtime/claude-sdk`, without metadata, of another protocol or
+without its execute bit, is passed over for the one shipped with the application. Whatever installs a bridge in `runtime/claude-sdk` must copy its
 `bridge.json` with it.
 
 What ends every native session of the task before it (`native_session`, `ENDS_SESSIONS`): a checkpoint restored, a
