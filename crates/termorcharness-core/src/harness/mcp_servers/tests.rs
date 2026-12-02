@@ -339,7 +339,11 @@ fn a_probe_lists_tools_or_says_why_without_a_secret() {
     let missing = json!({ "url": url, "headers": { "Authorization": "${NOPE}" } });
     harness.add_mcp_server("missing", &missing).unwrap();
     let error = harness.probe_mcp_server("missing").unwrap().error.unwrap();
-    assert!(error.contains("NOPE"), "{error}");
+    // The field, never the variable: the window lists missing names on its own.
+    assert_eq!(
+        error,
+        "missing : headers, variable absente sur cette machine"
+    );
     assert!(harness.probe_mcp_server("absent").is_err());
 }
 

@@ -52,9 +52,13 @@ pub(super) fn entries(text: &str) -> Result<Vec<Named>, String> {
         .iter()
         .map(|(name, server)| {
             let name = name.get_ref().to_string();
-            // The server's line on the common check's refusals too.
+            // The server's line on the common check's refusals too, and on its
+            // variables' ([`Entry::resolve`]).
             let entry = common(text, server).and_then(|value| {
-                Entry::parse(&name, &value).map_err(|e| format!("{} : {e}", line(text, server)))
+                let mut entry = Entry::parse(&name, &value)
+                    .map_err(|e| format!("{} : {e}", line(text, server)))?;
+                entry.line = Some(position(text, server.span().start).0);
+                Ok(entry)
             });
             (name, entry)
         })
@@ -174,25 +178,48 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
             _ => {}
         }
     }
-    let conflicts: &[&str] = if out.contains_key("command") {
-        &[
+    // Codex 0.171.0's whole check (`config/src/mcp_types.rs`, `TryFrom<RawMcpServerConfig>`).
+    let (transport, conflicts): (&str, &[&str]) = if out.contains_key("command") {
+        let stdio: &[&str] = &[
             "url",
+            "bearer_token_env_var",
+            "bearer_token",
+            "http_headers_helper",
             "http_headers",
             "env_http_headers",
-            "bearer_token_env_var",
-        ]
+            "oauth",
+            "oauth_resource",
+            "auth",
+        ];
+        ("command", stdio)
     } else if out.contains_key("url") {
-        &["args", "env", "env_vars", "cwd"]
+        ("url", &["args", "env", "env_vars", "cwd", "bearer_token"])
     } else {
-        &[]
+        ("", &[])
     };
     if let Some((key, at)) = present.iter().find(|(k, _)| conflicts.contains(k)) {
-        let transport = if out.contains_key("command") {
-            "command"
-        } else {
-            "url"
-        };
         return Err(format!("{at} : {key} ne va pas avec {transport}"));
+    }
+    let field = |wanted: &str| fields.iter().find(|(k, _)| *k.get_ref() == wanted);
+    if let (Some((_, helper)), "url") = (field("http_headers_helper"), transport) {
+        if helper
+            .get_ref()
+            .as_str()
+            .is_none_or(|c| c.trim().is_empty())
+        {
+            return Err(format!(
+                "{} : http_headers_helper attend une commande",
+                at(helper)
+            ));
+        }
+        let elsewhere =
+            field("environment_id").is_some_and(|(_, id)| id.get_ref().as_str() != Some("local"));
+        if elsewhere {
+            return Err(format!(
+                "{} : http_headers_helper ne va qu'avec un serveur local",
+                at(helper)
+            ));
+        }
     }
     // As Codex, a value written in `env` wins over the same variable passed through.
     for name in passed {
@@ -247,6 +274,7 @@ fn env_var(text: &str, item: &Spanned<DeValue>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn found(text: &str) -> Vec<Named> {
         entries(text).expect("TOML")
@@ -433,6 +461,76 @@ command = "x"
             server(args, "g").unwrap_err(),
             "ligne 3 : args ne va pas avec url"
         );
+    }
+
+    #[test]
+    fn a_token_pasted_as_a_variable_name_is_never_quoted() {
+        let token = "ghp_0123456789abcdefABCDEF0123456789abcd";
+        let text = format!(
+            "model = \"x\"\n[mcp_servers.a]\nurl = \"https://a.example\"\nbearer_token_env_var = \"{token}\"\n"
+        );
+        let (_, entry) = found(&text).remove(0);
+        let reason = entry.unwrap().resolve(&HashMap::new()).unwrap_err();
+        assert_eq!(
+            reason,
+            "ligne 2 : a : headers, variable absente sur cette machine"
+        );
+    }
+
+    #[test]
+    fn every_transport_conflict_of_codex_refuses_the_server() {
+        let refused =
+            |fields: &str| server(&format!("[mcp_servers.s]\n{fields}\n"), "s").unwrap_err();
+        let stdio = [
+            "url = \"https://s.example\"",
+            "bearer_token_env_var = \"T\"",
+            "bearer_token = \"t\"",
+            "http_headers_helper = \"h\"",
+            "http_headers = { X = \"1\" }",
+            "env_http_headers = { X = \"T\" }",
+            "oauth = { client_id = \"c\" }",
+            "oauth_resource = \"r\"",
+            "auth = \"oauth\"",
+        ];
+        for field in stdio {
+            let key = field.split(' ').next().unwrap();
+            assert_eq!(
+                refused(&format!("command = \"c\"\n{field}")),
+                format!("ligne 3 : {key} ne va pas avec command")
+            );
+        }
+        let remote = [
+            "args = []",
+            "env = {}",
+            "env_vars = []",
+            "cwd = \"/\"",
+            "bearer_token = \"t\"",
+        ];
+        for field in remote {
+            let key = field.split(' ').next().unwrap();
+            assert_eq!(
+                refused(&format!("url = \"https://s.example\"\n{field}")),
+                format!("ligne 3 : {key} ne va pas avec url")
+            );
+        }
+        let url = "url = \"https://s.example\"\n";
+        assert_eq!(
+            refused(&format!("{url}http_headers_helper = \" \"")),
+            "ligne 3 : http_headers_helper attend une commande"
+        );
+        assert_eq!(
+            refused(&format!(
+                "{url}http_headers_helper = \"h\"\nenvironment_id = \"box\""
+            )),
+            "ligne 3 : http_headers_helper ne va qu'avec un serveur local"
+        );
+        assert!(server(
+            &format!(
+                "[mcp_servers.s]\n{url}http_headers_helper = \"h\"\nenvironment_id = \"local\"\n"
+            ),
+            "s"
+        )
+        .is_ok());
     }
 
     #[test]
