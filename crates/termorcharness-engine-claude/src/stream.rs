@@ -114,7 +114,8 @@ impl Masker {
         bytes
     }
 
-    /// What can be kept of `bytes`, masked: all but the bytes that may still begin a value.
+    /// What can be kept of `bytes`, masked: all but the bytes that may still begin a value,
+    /// cut at the start of a UTF-8 character so that each piece decodes on its own.
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut joined = std::mem::take(&mut self.carry);
         joined.extend_from_slice(bytes);
@@ -126,7 +127,14 @@ impl Masker {
             .max()
             .unwrap_or(0)
             .min(masked.len());
-        self.carry = masked.split_off(masked.len() - hold);
+        let mut cut = masked.len() - hold;
+        // A continuation byte (0b10xxxxxx) at the cut: its character began before it.
+        for _ in 0..3 {
+            if cut > 0 && cut < masked.len() && masked[cut] & 0xC0 == 0x80 {
+                cut -= 1;
+            }
+        }
+        self.carry = masked.split_off(cut);
         masked
     }
 
@@ -853,6 +861,17 @@ mod masking_tests {
                 termorcharness_core::engine_exit::REDACTED
             )
         );
+    }
+
+    /// The held-back bytes would split `é` in two: each piece must still decode whole.
+    #[test]
+    fn a_held_back_cut_never_splits_a_character() {
+        let mut masker = Masker::new(vec![SecretValue::new("12345678".into())]);
+        let first = masker.feed("éabcdef".as_bytes());
+        let rest = masker.finish();
+        let first = String::from_utf8(first).expect("first piece is whole UTF-8");
+        let rest = String::from_utf8(rest).expect("held-back piece is whole UTF-8");
+        assert_eq!(format!("{first}{rest}"), "éabcdef");
     }
 
     /// The token is written in two pieces (two reads), and the 8 KiB cut of the tail
