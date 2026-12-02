@@ -420,6 +420,32 @@ fn is_shell_wrapper(path: &Path) -> bool {
         .any(|word| matches!(word, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"))
 }
 
+/// A variable of Claude Code's, of Anthropic's or of cmux, whatever its case.
+fn inherited_identity(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["CLAUDE", "ANTHROPIC", "CMUX"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// The secret values `command` carries in its environment (the CLI's access token, an
+/// API key or a gateway's), to mask them in whatever its program writes back.
+pub(crate) fn secret_values(
+    command: &Command,
+) -> Vec<termorcharness_core::engine_env::SecretValue> {
+    command
+        .get_envs()
+        .filter(|(name, _)| {
+            [CLI_TOKEN_ENV, API_KEY_ENV, AUTH_TOKEN_ENV]
+                .iter()
+                .any(|secret| name == secret)
+        })
+        .filter_map(|(_, value)| value?.to_str())
+        .filter(|value| !value.is_empty())
+        .map(|value| termorcharness_core::engine_env::SecretValue::new(value.to_owned()))
+        .collect()
+}
+
 impl ClaudeConfig {
     /// The default account: `claude-home` in the data directory.
     pub fn isolated(data_dir: &Path) -> Self {
@@ -519,11 +545,11 @@ impl ClaudeConfig {
                 command
             }
         };
+        // Without regard to case: Windows reads `anthropic_api_key` as `ANTHROPIC_API_KEY`,
+        // and a second identity must never sit beside the one termorcharness sets.
         for (key, _) in std::env::vars_os() {
-            let key = key.to_string_lossy();
-            if key.starts_with("CLAUDE") || key.starts_with("ANTHROPIC") || key.starts_with("CMUX")
-            {
-                command.env_remove(key.as_ref());
+            if inherited_identity(&key.to_string_lossy()) {
+                command.env_remove(&key);
             }
         }
         // npm's and pnpm's `claude` may start through `node`.
@@ -927,6 +953,22 @@ mod tests {
         config.gateway = None;
         config.account = accounts::AccountId::cli();
         assert!(config.base_command().is_err());
+    }
+
+    /// Windows reads environment names without regard to case: an inherited lowercase
+    /// identity is removed as its uppercase form is, on every platform.
+    #[test]
+    fn an_inherited_identity_is_removed_whatever_its_case() {
+        std::env::set_var("anthropic_api_key_termorcharness_test", "x");
+        std::env::set_var("Claude_Code_OAuth_Token_Termorcharness_Test", "x");
+        let dir = tempfile::tempdir().unwrap();
+        let command = ClaudeConfig::isolated(dir.path()).base_command().unwrap();
+        assert!(withheld(&command, "anthropic_api_key_termorcharness_test"));
+        assert!(withheld(
+            &command,
+            "Claude_Code_OAuth_Token_Termorcharness_Test"
+        ));
+        assert!(inherited_identity("cmux_hook") && !inherited_identity("PATH"));
     }
 
     #[test]

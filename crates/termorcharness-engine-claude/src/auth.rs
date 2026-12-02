@@ -78,7 +78,10 @@ pub fn parse_status(value: &Value) -> Status {
     }
 }
 
+/// Its error says what Claude Code wrote last on stderr, short, redacted, and without the
+/// secrets of its environment.
 fn run(command: &mut Command, name: &str, timeout: Duration) -> Result<String, AuthError> {
+    let secrets = crate::secret_values(command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -105,7 +108,10 @@ fn run(command: &mut Command, name: &str, timeout: Duration) -> Result<String, A
     if !output.status.success() && stdout.trim().is_empty() {
         return Err(AuthError::Failed {
             command: name.into(),
-            detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            detail: termorcharness_core::engine_exit::masked_tail(
+                &String::from_utf8_lossy(&output.stderr),
+                &secrets.iter().map(|s| s.expose()).collect::<Vec<_>>(),
+            ),
         });
     }
     Ok(stdout)
@@ -138,7 +144,16 @@ pub(crate) fn renew_cli_login(config: &ClaudeConfig) -> Result<(), AuthError> {
         .base_command()
         .map_err(AuthError::Spawn)?;
     command.args(["auth", "status", "--text"]);
-    run(&mut command, "status", config.request_timeout).map(|_| ())
+    // Nothing of what it wrote: the renewed token is in no environment to mask.
+    run(&mut command, "status", config.request_timeout)
+        .map(|_| ())
+        .map_err(|error| match error {
+            AuthError::Failed { command, .. } => AuthError::Failed {
+                command,
+                detail: "Claude Code n’a pas renouvelé la connexion".into(),
+            },
+            other => other,
+        })
 }
 
 /// Interactive: Claude Code opens the browser and may ask for a code in the

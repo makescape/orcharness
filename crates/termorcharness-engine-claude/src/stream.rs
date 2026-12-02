@@ -70,10 +70,14 @@ pub struct ClaudeProcess {
     next_id: u64,
     /// How long a bridge gets to exit after `shutdown` when this is dropped.
     shutdown_grace: Duration,
+    /// The secrets its environment carries (the CLI's access token, a key): masked in
+    /// everything of its stderr that leaves this process.
+    secrets: Vec<termorcharness_core::engine_env::SecretValue>,
 }
 
 impl ClaudeProcess {
     pub fn spawn(mut command: Command) -> Result<Self, StreamError> {
+        let secrets = crate::secret_values(&command);
         let tree = command
             .get_envs()
             .any(|(k, v)| k == "TERMORCHARNESS_SDK_BRIDGE" && v == Some(std::ffi::OsStr::new("1")));
@@ -164,6 +168,7 @@ impl ClaudeProcess {
             closed: None,
             next_id: 0,
             shutdown_grace: SHUTDOWN_GRACE,
+            secrets,
         })
     }
 
@@ -178,11 +183,22 @@ impl ClaudeProcess {
         self.stderr_tail()
     }
 
+    /// What it wrote last on stderr, the secrets of its environment masked.
     pub fn stderr_tail(&self) -> String {
-        self.stderr
+        let mut tail = self
+            .stderr
             .lock()
             .map(|t| t.trim().to_owned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for secret in self
+            .secrets
+            .iter()
+            .map(|s| s.expose())
+            .filter(|s| s.len() >= 8)
+        {
+            tail = tail.replace(secret, termorcharness_core::engine_exit::REDACTED);
+        }
+        tail
     }
 
     /// How the process ended, `None` while it runs (DEV-ESC-100).
@@ -228,9 +244,8 @@ impl ClaudeProcess {
     }
 
     fn closed_error(&self, reason: &str) -> StreamError {
-        let tail = self.settled_stderr_tail();
-        let lines: Vec<&str> = tail.lines().collect();
-        let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+        // Short and redacted, as the exit's own tail.
+        let tail = termorcharness_core::engine_exit::masked_tail(&self.settled_stderr_tail(), &[]);
         StreamError::Closed(if tail.is_empty() {
             reason.to_owned()
         } else {

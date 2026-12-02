@@ -1,5 +1,7 @@
 //! Optional transport through the pinned public Agent SDK. Authentication remains
-//! in the selected Claude Code binary; the bridge never opens its credentials.
+//! in the selected Claude Code binary; the bridge never opens its credentials. It passes
+//! Claude Code the environment termorcharness built: the CLI's access token, when the CLI
+//! account runs under the engine sandbox on Linux and Windows ([`crate::accounts`]).
 use crate::{ClaudeConfig, Mode};
 use std::path::{Path, PathBuf};
 use std::process::Command;

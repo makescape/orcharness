@@ -165,8 +165,8 @@ pub const CLI_RENEW_FAILED: &str = "la connexion de Claude Code a expiré et ne 
 /// The CLI's credentials file holds no login.
 pub const CLI_SIGNED_OUT: &str = "le Claude Code de la machine n’est pas connecté : `claude auth login` dans un terminal, ou choisis un autre compte";
 
-/// Only what the engine gets of the CLI's login: the refresh token is skipped by the
-/// parser, never copied into memory of termorcharness's.
+/// Only what the engine gets of the CLI's login: the parser skips the refresh token,
+/// and the access token is moved, uncopied, into a [`SecretValue`].
 #[derive(Deserialize)]
 struct CliCredentials {
     #[serde(rename = "claudeAiOauth")]
@@ -181,18 +181,44 @@ struct CliOauth {
     expires_at: Option<i64>,
 }
 
+/// The file as read, refresh token included: zeroed before its memory is given back,
+/// as [`SecretValue`] is (best effort).
+struct Wiped(Vec<u8>);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&mut self.0);
+    }
+}
+
 fn read_access_token(file: &Path) -> Result<Option<(SecretValue, Option<i64>)>, String> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => Wiped(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{} illisible ({e})", file.display())),
     };
-    let credentials: CliCredentials =
-        serde_json::from_str(&text).map_err(|e| format!("{} illisible ({e})", file.display()))?;
+    // serde's message names a line and a column, never the text read.
+    let credentials: CliCredentials = serde_json::from_slice(&bytes.0)
+        .map_err(|e| format!("{} illisible ({e})", file.display()))?;
     Ok(credentials.oauth.and_then(|oauth| {
-        let token = oauth.access_token.filter(|t| !t.is_empty())?;
-        Some((SecretValue::new(token), oauth.expires_at))
+        let token = SecretValue::new(oauth.access_token?);
+        (!token.expose().is_empty()).then_some((token, oauth.expires_at))
     }))
+}
+
+/// Whether the CLI's login can run a session as `config` starts it: under the engine
+/// sandbox on Linux and Windows its access token readable and not about to expire, or
+/// renewed by the CLI first ([`cli_access_token`]); elsewhere Claude Code reads it
+/// itself, and its signed-in status says enough.
+pub fn cli_login_usable(config: &ClaudeConfig) -> Result<(), String> {
+    if !config.cli_token_only() {
+        return Ok(());
+    }
+    cli_access_token(&cli_credentials_file(), || {
+        auth::renew_cli_login(config).map_err(|e| e.to_string())
+    })
+    .map(drop)
 }
 
 /// The CLI's current access token, read from `file`. Within [`RENEW_MARGIN`] of its
