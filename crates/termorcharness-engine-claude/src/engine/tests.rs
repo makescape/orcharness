@@ -447,6 +447,7 @@ fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
     assert!(!refused.contains(FAKE_KEY), "{refused}");
     let note = fallback_note(config.sdk_bridge.as_ref().unwrap(), &refused, &shipped);
     assert!(!note.contains(FAKE_KEY), "{note}");
+    assert!(!note.contains("unknown option"), "{note}");
     assert!(note.contains(BRIDGE_ENDED), "{note}");
 }
 
