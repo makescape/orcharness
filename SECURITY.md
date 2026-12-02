@@ -68,7 +68,7 @@ Per platform, for the kernel:
   denied by ACL ([Windows](docs/agents/windows.md)).
 
 Known platform differences: on Linux and Windows a protected path absent when the kernel starts (a `.env` to be
-created) can still be created (on Linux without user namespaces, only beneath a folder writable whole), and on Linux moving a parent folder of a nested protected path frees its name. On Linux the
+created) can still be created (on Linux without user namespaces, only beneath a folder writable whole), and on Linux moving a parent folder of a nested protected path frees its name. On Linux, a protected path beneath a writable root that cannot be resolved (`EACCES` on a folder of its way) refuses the kernel's launch, with or without user namespaces, and says to make the folder traversable or to remove the path from the protected ones. On Linux the
 experimental flag `sandbox.linux_absent_guard`, off by default, holds such a path with an empty placeholder file in
 the worktree, at known costs that keep it off ([Linux](docs/agents/linux.md)).
 
@@ -92,7 +92,8 @@ followed. The rest of a `.git` directory stays writable, so a cell commits in pl
   mount point. A bind holds the entry found at launch: when
   the host replaces it meanwhile (`git config` renames a lock file over `.git/config`), the new file is writable to
   the running kernel until the next launch, which binds it in turn. An entry absent at launch (a `commondir`, or a
-  `.git` in a folder that had none) can be created.
+  `.git` in a folder that had none) can be created. A protected path or worktree beneath a writable root that cannot
+  be resolved (`EACCES`) refuses the launch rather than being dropped.
 - **Linux without user namespaces** (partial confinement above): no mount can hold a path read-only, and Landlock
   cannot take a right back. The worktree root, and each folder on the way to a protected path, is granted read only;
   each of its other entries, as listed at launch, is granted whole, by descriptor opened without following links (a
