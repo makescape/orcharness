@@ -33,8 +33,10 @@ To test it locally:
   Both builds are needed: the default one skips `acp_native` (`required-features`), the feature one skips
   `agy_unbuilt`.
 - The default build's guarantee is `host/termorcharness-host/tests/agy_unbuilt.rs` (a fake `agy` on `PATH` that
-  must never run, on every platform) and the registry tests, run by the plain `cargo test --workspace`.
-- `validate-engine agy` (a build with the feature) runs `acp_native` with `--features agy` (`Contract::features`).
+  must never run, found on the login `PATH` and then named by `TERMORCHARNESS_AGY`, on every platform) and the
+  registry tests, run by the plain `cargo test --workspace`.
+- `validate-engine agy` (a build with the feature, Unix only: elsewhere it refuses at once, as for every engine,
+  `compat/validation/runner.rs`) runs `acp_native` with `--features agy` (`Contract::features`).
   Its only test of the candidate program is `the_candidate_answers_initialize_as_agy`: `initialize` answers as
   Antigravity in the version found, no account needed. The rest of the suite drives the fake agent: a recorded
   result says the driver and that identity hold, not that a real turn ran.
