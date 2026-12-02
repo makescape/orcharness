@@ -7,9 +7,13 @@ use termorcharness::claude;
 use termorcharness::codex::auth::{self, LoginPrompt};
 
 /// The browser hands the login back on localhost, and an AppContainer receives
-/// nothing from the host, loopback included. The official CLI then signs in
+/// nothing from the host, loopback included. On Linux the engine profile listens on
+/// no port and opens no Unix socket (no browser through D-Bus), and the launcher runs
+/// the program in a process group of its own, never the terminal's foreground one:
+/// `claude auth login` was stopped (SIGTTOU) at its first change of the terminal's
+/// modes, silently (measured with 2.1.334, 02/12/2026). The official CLI then signs in
 /// outside it, in the same isolated account directory, and runs no model.
-const BROWSER_CALLBACK_NEEDS_THE_HOST: bool = cfg!(windows);
+const BROWSER_CALLBACK_NEEDS_THE_HOST: bool = cfg!(windows) || cfg!(target_os = "linux");
 
 pub fn claude_account(status: &claude::auth::Status) -> String {
     format!(
