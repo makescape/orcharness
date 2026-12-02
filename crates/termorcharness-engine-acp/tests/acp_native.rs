@@ -376,3 +376,57 @@ fn a_stop_kills_what_its_own_tools_started() {
     }
     assert!(engine.exited().is_some());
 }
+
+/// A 1x1 PNG, as a user joins it.
+fn capture() -> termorcharness_core::image::ToolImage {
+    let png = termorcharness_core::image::decode_base64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    )
+    .unwrap();
+    termorcharness_core::image::ToolImage::check(png, "capture.png").unwrap()
+}
+
+#[test]
+fn an_agent_that_takes_images_gets_them_after_the_text() {
+    let run = Run::new();
+    let config = run.config(&["FAKE_TURN=reply".into(), "FAKE_IMAGES=1".into()]);
+    let mut engine = NativeAcpEngine::connect(config, None, Duration::from_secs(30)).unwrap();
+    engine.set_cwd(run.task.clone());
+    let image = capture();
+    engine.attach_images(vec![image.clone()]).unwrap();
+    let (steps, error) = turn(&mut engine, true);
+    assert_eq!(error, None);
+    assert!(steps.iter().any(
+        |step| matches!(step, EngineStep::Event { kind, payload } if kind == "user_images"
+            && payload["images"][0]["sha256"] == image.sha256.as_str())
+    ));
+    let prompt = std::fs::read_to_string(&run.log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry["got"]["method"] == "session/prompt")
+        .expect("session/prompt")["got"]["params"]["prompt"]
+        .clone();
+    let blocks = prompt.as_array().unwrap();
+    assert_eq!(
+        blocks[blocks.len() - 2],
+        json!({ "type": "text", "text": "go" })
+    );
+    assert_eq!(
+        blocks[blocks.len() - 1],
+        json!({ "type": "image", "mimeType": "image/png", "data": image.base64() })
+    );
+}
+
+#[test]
+fn an_agent_that_does_not_take_images_refuses_them_naming_the_capability() {
+    let run = Run::new();
+    let mut engine = run.engine("reply");
+    let error = engine.attach_images(vec![capture()]).unwrap_err();
+    assert_eq!(
+        error.0,
+        "Agent natif ne prend pas d’image jointe à un message (son initialize n’annonce pas \
+         promptCapabilities.image)"
+    );
+    engine.attach_images(Vec::new()).unwrap();
+}

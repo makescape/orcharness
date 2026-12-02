@@ -36,6 +36,28 @@ fn err(error: impl std::fmt::Display) -> EngineError {
     EngineError(error.to_string())
 }
 
+/// Refuses `images` unless the agent's answer to `initialize` announces image prompts
+/// (`agentCapabilities.promptCapabilities.image`; ACP's baseline is text only), before
+/// anything is sent. Kernel and native drivers alike.
+pub(crate) fn takes_images(
+    init: &Value,
+    agent: &str,
+    images: &[ToolImage],
+) -> Result<(), EngineError> {
+    if images.is_empty() || init["agentCapabilities"]["promptCapabilities"]["image"] == true {
+        return Ok(());
+    }
+    Err(EngineError(format!(
+        "{agent} ne prend pas d’image jointe à un message (son initialize n’annonce pas \
+         promptCapabilities.image)"
+    )))
+}
+
+/// An image the user joined, as an ACP `image` content block of `session/prompt`.
+pub(crate) fn image_block(image: &ToolImage) -> Value {
+    json!({ "type": "image", "mimeType": image.mime_type, "data": image.base64() })
+}
+
 /// The session of the task, once open.
 struct Session {
     id: String,
@@ -538,15 +560,7 @@ impl Engine for AcpEngine {
     /// (`agentCapabilities.promptCapabilities.image`, ACP's baseline being text only);
     /// otherwise refused before anything is sent, as by default.
     fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
-        if !images.is_empty()
-            && self.init["agentCapabilities"]["promptCapabilities"]["image"] != true
-        {
-            return Err(EngineError(format!(
-                "{} ne prend pas d’image jointe à un message (son initialize n’annonce pas \
-                 promptCapabilities.image)",
-                self.config.agent.name
-            )));
-        }
+        takes_images(&self.init, self.config.agent.name, &images)?;
         self.images = images;
         Ok(())
     }
@@ -578,9 +592,7 @@ impl Engine for AcpEngine {
         }
         prompt.push(json!({ "type": "text", "text": consigne }));
         // ACP `image` content blocks after the text, as Codex gets them.
-        prompt.extend(images.iter().map(
-            |image| json!({ "type": "image", "mimeType": image.mime_type, "data": image.base64() }),
-        ));
+        prompt.extend(images.iter().map(image_block));
         let session = self.session.as_ref().expect("opened above").id.clone();
         let id = self
             .process()?

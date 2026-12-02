@@ -38,7 +38,7 @@ signatures of `start_turn` and `continue_turn` are unchanged: every engine and e
 as it was. Codex gets an `image` `UserInput` item with a `url` data URL after the text in `turn/start` (app-server schema
 0.171; not checked against 0.164 by a real turn). Claude Code gets the images first, as base64 `image` blocks, then the
 text, in the `content` of its `user` frame; the SDK bridge passes those two block kinds and refuses any other
-(`userMessage` in `claude-sdk/src/protocol.ts`). An ACP agent whose `initialize` announces
+(`userMessage` in `claude-sdk/src/protocol.ts`). An ACP agent, through the kernel driver or the native one (`agy`), whose `initialize` announces
 `agentCapabilities.promptCapabilities.image` (OpenCode 2.2.6 does) gets ACP `image` blocks (`mimeType`, base64 `data`)
 after the text of its `session/prompt`; one that does not refuses the turn before anything is sent (« <agent> ne prend
 pas d’image jointe à un message (son initialize n’annonce pas promptCapabilities.image) »). Any other engine (OpenRouter,

@@ -3,6 +3,7 @@ version 1. Its tools are its own: it asks `session/request_permission` before ac
 native agent must, and acts only on `allow_once`. Every answer it gets is logged to FAKE_LOG.
 
 FAKE_NAME, FAKE_VERSION  agentInfo answered to `initialize` (default fake-native 1.0.0)
+FAKE_IMAGES=1        declares promptCapabilities.image
 FAKE_TURN=edit       asks to write a.txt (allow_always, allow_once, reject_once offered); writes it
                      only on allow_once, then reports the call completed or failed, a reply, usage
 FAKE_TURN=unasked    an edit of its own, reported completed without asking
@@ -144,7 +145,8 @@ def main():
                 "protocolVersion": 1,
                 "agentInfo": {"name": os.environ.get("FAKE_NAME", "fake-native"),
                               "version": os.environ.get("FAKE_VERSION", "1.0.0")},
-                "agentCapabilities": {}}})
+                "agentCapabilities": {"promptCapabilities": {"image": True}}
+                if os.environ.get("FAKE_IMAGES") == "1" else {}}})
         elif method == "session/new":
             state["cwd"] = params["cwd"]
             send({"jsonrpc": "2.0", "id": rid, "result": {
