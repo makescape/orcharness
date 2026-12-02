@@ -10,6 +10,8 @@ pub(crate) const CLOSED: &str =
 pub(crate) const UPDATING: &str = "mise à jour en cours : admission momentanément suspendue";
 /// How long an update waits for the host's own short work before it is refused.
 const UPDATE_DRAIN: Duration = Duration::from_secs(5);
+/// The background job of an engine's update, followed by the engine's id.
+pub(crate) const ENGINE_UPDATE_JOB: &str = "termorcharness-update-";
 static MACHINES: LazyLock<Mutex<HashMap<PathBuf, Weak<Machine>>>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
@@ -208,6 +210,8 @@ impl Machine {
         })
     }
 
+    /// The reservation of an update or a shutdown: refused while an engine installer or
+    /// the Python environment works in the background, whose result would be lost.
     pub(crate) fn reserve_update(self: &Arc<Self>) -> Result<UpdateReservation, String> {
         self.reserve_update_within(UPDATE_DRAIN)
     }
@@ -234,6 +238,13 @@ impl Machine {
             .any(|(name, job)| name == "python-env" && !job.is_finished())
         {
             return Err("l’environnement Python se prépare : la mise à jour attend sa fin".into());
+        }
+        if state
+            .jobs
+            .iter()
+            .any(|(name, job)| name.starts_with(ENGINE_UPDATE_JOB) && !job.is_finished())
+        {
+            return Err("un moteur se met à jour : réessaie une fois sa mise à jour finie".into());
         }
         state.updating = true;
         Ok(UpdateReservation(Arc::clone(self)))
@@ -505,6 +516,32 @@ mod update_tests {
             std::thread::yield_now();
         }
         panic!("finished Python preparation did not release the update");
+    }
+
+    /// An engine's installer running in the background holds an update or a shutdown
+    /// off until it ends: the host would lose its result.
+    #[test]
+    fn update_reservation_waits_for_an_engine_update() {
+        let machine = Arc::new(Machine::default());
+        let (entered, running) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        machine
+            .spawn(&format!("{ENGINE_UPDATE_JOB}codex"), move |_| {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+            })
+            .unwrap();
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(machine.reserve_update().err().unwrap().contains("moteur"));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if machine.reserve_update().is_ok() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("finished engine update did not release the update");
     }
 
     /// An update asked while the host's own short work runs (a turn that just ended
