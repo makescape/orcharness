@@ -58,3 +58,9 @@ passer `--timeout 2400 --max-turns 100` à la main.
 depuis une copie de travail ; `compare_tc.py` met en regard leurs résultats (`campaign.json`) et ceux de `run.py`
 (leanharness avant/après, `claude -p` natif). Les coûts des deux harnais ne sont comparables qu'à cache de prompt
 comparable : leur bras natif a un préfixe de prompt différent du nôtre (instructions ajoutées, réglages) et son coût dépend de l'état du cache au moment du run (premier run à froid).
+
+## Lot t10–t23 (cas termorcharness + trois grosses tâches)
+
+`compare_big.py` agrège deux répétitions de `run.py` (bras leanharness et `claude -p`) et une campagne
+termorcharness sdk-only (`campaign.json`). Les cas ladder et le workload code-mode sont dans `bench/tc/`
+(voir `PROVENANCE.md`). t21–t23 sont des tâches maison plus longues (`meta.json` : 2400 s, 100 tours).
