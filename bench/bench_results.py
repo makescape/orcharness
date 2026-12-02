@@ -64,17 +64,23 @@ def requests(lines: list[dict]) -> list[dict]:
 # Token kinds of a request line, and their name in Claude Code's `modelUsage`.
 MODEL_USAGE = {"input_tokens": "inputTokens", "cache_read_tokens": "cacheReadInputTokens",
                "cache_write_tokens": "cacheCreationInputTokens", "output_tokens": "outputTokens"}
+# The same, in the `usage` of Claude Code's `result` (all models together).
+RESULT_USAGE = {"input_tokens": "input_tokens", "cache_read_tokens": "cache_read_input_tokens",
+                "cache_write_tokens": "cache_creation_input_tokens", "output_tokens": "output_tokens"}
 
 
 def lean_cost(lines: list[dict], default_model: str | None) -> float | None:
     """Cost of a leanharness journal at each model's price: the model of each request
     (`default_model` for a line without one, the api backend's), raised per kind to Claude
-    Code's `modelUsage` when it counted more (frames not seen, another model's requests).
-    Cache writes not split into 5 min and 1 h are priced at 1 h, as termorcharness does
-    (`split` in engine/usage.rs). A model without a price leaves the cost unknown."""
+    Code's `modelUsage` when it counted more (frames not seen, another model's requests), and
+    for a single model to the `result`'s `usage`. The 5 min writes the `result` counts beyond
+    the frames' go to the writes the frames did not split; the rest is priced at 1 h, as
+    termorcharness does (`split` in engine/usage.rs). A model without a price leaves the cost
+    unknown."""
+    model_of = lambda name: (name or default_model or "").rsplit("/", 1)[-1]  # noqa: E731
     per = {}
     for r in requests(lines):
-        seen = per.setdefault((r.get("model") or default_model or "").rsplit("/", 1)[-1], Counter())
+        seen = per.setdefault(model_of(r.get("model")), Counter())
         for key in (*MODEL_USAGE, "cache_write_5m_tokens", "cache_write_1h_tokens"):
             seen[key] += r.get(key) or 0
     result = next((r for r in lines if r.get("role") == "result"), {})
@@ -82,10 +88,23 @@ def lean_cost(lines: list[dict], default_model: str | None) -> float | None:
         seen = per.setdefault(model, Counter())
         for key, name in MODEL_USAGE.items():
             seen[key] = max(seen[key], (usage or {}).get(name) or 0)
+    usage = result.get("usage") or {}
+    used = {m: n for m, n in per.items() if any(n[key] for key in MODEL_USAGE)}
+    if len(used) <= 1 and any(usage.get(name) for name in RESULT_USAGE.values()):
+        model = next(iter(used), model_of(None))
+        n = used[model] = per.setdefault(model, Counter())
+        for key, name in RESULT_USAGE.items():
+            n[key] = max(n[key], usage.get(name) or 0)
+    spare = ((usage.get("cache_creation") or {}).get("ephemeral_5m_input_tokens") or 0) \
+        - sum(n["cache_write_5m_tokens"] for n in per.values())
+    for model in sorted(used):
+        n = used[model]
+        unsplit = n["cache_write_tokens"] - n["cache_write_5m_tokens"] - n["cache_write_1h_tokens"]
+        take = max(0, min(unsplit, spare))
+        n["cache_write_5m_tokens"] += take
+        spare -= take
     usd = 0.0
-    for model, n in per.items():
-        if not any(n[key] for key in MODEL_USAGE):
-            continue
+    for model, n in used.items():
         rates = PRICES.get(model)
         if rates is None:
             return None

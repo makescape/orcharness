@@ -35,6 +35,7 @@ WORK=${WORK:-$repo/.work/bench}
 N=${N:-4}
 RELAY_PORT=${RELAY_PORT:-8788}
 case $N${SETUP:-5}$RELAY_PORT in *[!0-9]*) die "N, SETUP et RELAY_PORT : des entiers" 2 ;; esac
+[ "$N" -ge 1 ] || die "N : au moins 1" 2
 [ "$CACHE" = on ] || die "CACHE=on seulement : le cache de Claude Code sous termorcharness ne se coupe pas ici" 2
 [ "$AUTH" = oauth ] && [ "$LEAN_BACKEND" = claude ] || die "contrat : AUTH=oauth et LEAN_BACKEND=claude seulement" 2
 
@@ -124,6 +125,8 @@ fi
 # dans un fichier 0600 d'un dossier privé, hors de tout montage, que seul l'adaptateur de leanharness lit
 # (LEANHARNESS_TOKEN_FILE) ; le dossier est supprimé à la sortie.
 oauth_token=$CLAUDE_CODE_OAUTH_TOKEN
+# Un `oauth_token` hérité et exporté le resterait : Harbor et Docker Compose recevraient le vrai jeton.
+export -n oauth_token
 token_dir=$(mktemp -d "$out/.token.XXXXXX")
 relay_pid=
 cleanup() {
@@ -142,10 +145,14 @@ done
 # l'identifiant du proxy, tirés pour ce lancement. Il écoute sur toutes les interfaces (un conteneur l'atteint
 # par la passerelle de son réseau Docker) : sans l'identifiant, il ne relaie rien.
 hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
+# Les certificats du relais couvrent tout le bras : des vagues de N essais, chacune comptée au double de
+# LIMIT_MIN (installation, vérification), plus un jour. Expirés, ils couperaient les essais suivants.
+cert_days=$(( ( (${#tasks[@]} * K + N - 1) / N * LIMIT_MIN * 2 + 1439 ) / 1440 + 1 ))
 start_relay() {
   fake_token=sk-ant-oat01-$(hex 32)
   proxy_auth=lh:$(hex 24)
   CLAUDE_CODE_OAUTH_TOKEN=$oauth_token LEANHARNESS_FAKE_TOKEN=$fake_token LEANHARNESS_PROXY_AUTH=$proxy_auth \
+    LEANHARNESS_CERT_DAYS=$cert_days \
     python3 -I "$here/oauth_relay.py" "0.0.0.0:$RELAY_PORT" "$out/relay" > "$out/relay.log" 2>&1 &
   relay_pid=$!
   for _ in $(seq 100); do

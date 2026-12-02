@@ -18,12 +18,14 @@ script.json:
                 {"call": "X"}        tools/call of tool X on server `lean` (no request)
                 {"text": "..."}      a final answer
                 {"hang": true}       silent from here, process alive; with "ping": a
-                                     `keep_alive` every that many seconds
+                                     `keep_alive` every that many seconds; with "snapshot":
+                                     log the harness journal after that many seconds
                 {"fail": {...}}      a failed request: a synthetic assistant message (with
                                      `error` if given), then an error result with `text` and
                                      `status` (api_error_status)
   result_usage  usage of the `result` event (default: the sum of the requests)
   hang_init     never answer `initialize`
+  deaf          answer `initialize` (no MCP handshake), then never read stdin again
   no_init       never send `system/init`
   ignore_max_turns  make requests past --max-turns (default: stop before, error_max_turns)
 
@@ -100,6 +102,12 @@ def late(frame, text, output):
     send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
 
 
+def snapshot_later(seconds):
+    """The harness journal (next to this directory) in that many seconds."""
+    journal = os.path.join(HERE, "..", "journal.jsonl")
+    threading.Timer(seconds, lambda: log({"snapshot": open(journal).read()})).start()
+
+
 def call(name, arguments):
     answer = mcp({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
                   "params": {"name": name, "arguments": arguments}})
@@ -144,13 +152,13 @@ def play(prompt):
                           "tool_use_id": "tu"})
             log({"permission_answer": answer["response"]})
             if "snapshot" in step:
-                # The harness journal (next to this directory) while the command runs.
-                journal = os.path.join(HERE, "..", "journal.jsonl")
-                threading.Timer(step["snapshot"], lambda: log({"snapshot": open(journal).read()})).start()
+                snapshot_later(step["snapshot"])
             call("bash", arguments)
             if "late" in step:
                 late(frame, step["late"], 70)
         elif "hang" in step:
+            if "snapshot" in step:
+                snapshot_later(step["snapshot"])
             while True:
                 if "ping" in step:
                     send({"type": "keep_alive"})
@@ -208,6 +216,11 @@ def main():
             if slot:
                 slot[1] = message["response"]
                 slot[0].set()
+        elif message["type"] == "control_request" and SCRIPT.get("deaf"):
+            send({"type": "control_response", "response": {"subtype": "success",
+                                                           "request_id": message["request_id"], "response": {}}})
+            log({"deaf": True})
+            threading.Event().wait()
         elif message["type"] == "control_request":
             threading.Thread(target=on_request, args=(message["request_id"], message["request"]),
                              daemon=True).start()

@@ -100,7 +100,7 @@ de leanharness : `end_turn`, `max_tool_calls`, `api_error`... ; `null` pour term
 | --- | --- | --- |
 | `turns` | ligne `summary`, sinon lignes `assistant` (requêtes au modèle, la dernière ligne de chaque `message_id`) | événements `engine.claude.request` |
 | jetons | ligne `summary` (réconciliée avec le `result` de Claude Code), sinon somme des lignes `assistant`, une par `message_id` (essai coupé) | somme de `budget.usage` (`cacheWrite` + `cacheWriteLong` pour l'écriture) |
-| `cost_usd` | par modèle observé (`model` de chaque requête, relevé au `modelUsage` du `result` s'il en compte plus), aux prix de termorcharness (lignes Claude de sa table au commit épinglé ; Opus 5.5 : entrée 4, cache lu 0,20, cache écrit 5 (5 min) ou 8 (1 h), sortie 20 $ par million) ; écriture de cache sans durée connue au tarif d'une heure, comme `split()` de termorcharness ; modèle sans tarif (Haiku) : coût inconnu | dernier `budget.usage` si tarifé |
+| `cost_usd` | par modèle observé (`model` de chaque requête, relevé au `modelUsage` du `result` s'il en compte plus, et, pour un seul modèle, à l'`usage` du `result`), aux prix de termorcharness (lignes Claude de sa table au commit épinglé ; Opus 5.5 : entrée 4, cache lu 0,20, cache écrit 5 (5 min) ou 8 (1 h), sortie 20 $ par million) ; les écritures de cache 5 min que l'`usage` du `result` compte en plus des trames vont aux écritures que les trames n'ont pas ventilées ; le reste, sans durée connue, au tarif d'une heure, comme `split()` de termorcharness ; modèle sans tarif (Haiku) : coût inconnu | dernier `budget.usage` si tarifé |
 | `tool_errors` | lignes `tool` avec `is_error` (code non nul ou timeout) | cellules `kernel.result` dont le statut n'est pas `ok` (exception Python) : pas la même mesure, le rapport le dit |
 | `duration_s` | `agent_execution` de Harbor | idem |
 
@@ -128,7 +128,8 @@ par tâche réussie, médiane et p90 (rang le plus proche) des tours, jetons, co
 ## Secrets
 
 Un seul secret : le jeton `claude setup-token` de `CLAUDE_CODE_OAUTH_TOKEN`, sur l'hôte. `compare.sh` le retire de
-son environnement, avec toute autre variable `CLAUDE*` ou `ANTHROPIC_*`, et n'affiche jamais le jeton. Aucun des
+son environnement, avec toute autre variable `CLAUDE*` ou `ANTHROPIC_*`, en garde une copie jamais exportée (même
+si l'appelant exportait déjà une variable du même nom) et n'affiche jamais le jeton. Aucun des
 deux Harbor ne l'a dans son environnement : Harbor transmet le sien à `docker compose`, et le fichier compose d'une
 tâche pourrait l'interpoler dans le conteneur.
 
@@ -149,7 +150,10 @@ laissée là par la tâche fait échouer l'essai au lieu d'écraser un fichier d
 (limite de temps), l'adaptateur tue leanharness et son `claude` (un groupe de processus), puis, dans le conteneur,
 tout processus qui porte `LEANHARNESS_EXEC=1` dans son environnement (les commandes et ce qu'elles ont laissé en
 arrière-plan, qui hérite de la variable, même dans une autre session), et attend la fin de cet arrêt avant de
-laisser l'annulation continuer (le résultat est noté dans `agent/leanharness.txt`). Avant la mesure, `setup()`
+laisser l'annulation continuer (le résultat est noté dans `agent/leanharness.txt`). La recherche tourne avec
+l'identité de l'agent : sans `CAP_SYS_PTRACE` (conteneur Docker standard), root ne lit pas forcément
+`/proc/<pid>/environ` d'un autre utilisateur, l'agent lit toujours celui de ses processus. Un de ses processus
+resté illisible est compté (`unreadable`) et la ligne porte alors un avertissement : l'arrêt n'est pas prouvé. Avant la mesure, `setup()`
 installe dans le conteneur, en root et s'ils manquent, les outils que l'adaptateur termorcharness épinglé demande à
 Harbor (`git`, certificats CA, `ripgrep`) : une recherche `rg` marche pareil des deux côtés.
 
@@ -161,7 +165,9 @@ ce lancement) et `NODE_EXTRA_CA_CERTS` vers la CA de session, envoyée dans le c
 pas ces deux variables. Harbor est lancé pour ce bras sans le vrai jeton, et l'adaptateur refuse de démarrer s'il
 le voit. `oauth_relay.py` tourne sur l'hôte avec le vrai jeton : au démarrage, `openssl` crée une CA et un certificat
 pour `api.anthropic.com` dans un dossier privé, supprimé à l'arrêt (seul le certificat public de la CA est écrit
-dans `.work/bench/<job>/relay/ca.pem`). Un `CONNECT` vers `api.anthropic.com:443` est terminé en TLS par le relais :
+dans `.work/bench/<job>/relay/ca.pem`). Leur validité couvre tout le bras (`LEANHARNESS_CERT_DAYS`, calculé par
+`compare.sh` : vagues de `N` essais comptées chacune au double de `LIMIT_MIN`, plus un jour) : des certificats
+expirés couperaient les essais suivants sans rapport avec la tâche. Un `CONNECT` vers `api.anthropic.com:443` est terminé en TLS par le relais :
 chaque requête doit porter le jeton factice, remplacé par le vrai (un seul en-tête `Authorization` part, quelle que
 soit la casse reçue), sans suivre de redirection ; le relais demande un corps non compressé et refuse (502) une
 réponse compressée, et le vrai jeton est masqué dans les réponses, même coupé entre deux lectures. Tout autre hôte
@@ -191,7 +197,8 @@ n'est journalisé.
   lui-même ; la vérification ne porte que sur ce que le relais ajouterait (l'accès aux services de l'hôte et des
   réseaux privés). Le relais ne lit pas le contenu de ces tunnels.
 - Arrêt à l'annulation : un processus qui a vidé son environnement (`env -i`) ne porte plus `LEANHARNESS_EXEC=1`
-  et survit. Le marqueur ne distingue pas deux essais d'un même conteneur : le conteneur est celui de l'essai,
+  et survit ; un processus qui a changé d'identité (`sudo`) n'est pas lisible par l'agent et survit aussi, sans
+  avertissement (il n'est pas à lui). Le marqueur ne distingue pas deux essais d'un même conteneur : le conteneur est celui de l'essai,
   prouvé à l'installation.
 - Fin normale : les services que le modèle laisse tourner restent actifs pour le vérificateur (une tâche peut
   demander un serveur que le vérificateur interroge), comme ceux de termorcharness, qui ne les arrête pas non plus.

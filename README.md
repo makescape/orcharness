@@ -32,8 +32,9 @@ Options : `--backend claude|api` (voir plus bas), `--task-file` (la consigne lue
 Un trait `Backend` (`src/agent.rs`) sépare ce qui dépend du fournisseur de ce qui est commun : exécution de `bash`
 (sandbox, proxy, troncature, limites), contexte, journal, masquage des secrets.
 
-- `claude` (défaut, `src/claude.rs`) : leanharness lance `claude` (`$LEANHARNESS_CLAUDE`, sinon celui du `PATH`) sur
-  l'hôte, en stream-json dans les deux sens, sans aucun outil natif (`--tools ""`), sans réglages, plugins, hooks,
+- `claude` (défaut, `src/claude.rs`) : leanharness lance `claude` (`$LEANHARNESS_CLAUDE`, sinon celui du `PATH`,
+  rendu absolu depuis le dossier courant de leanharness : `claude` démarre dans le workdir, où un chemin relatif
+  désignerait un autre programme, qui recevrait le jeton) sur l'hôte, en stream-json dans les deux sens, sans aucun outil natif (`--tools ""`), sans réglages, plugins, hooks,
   skills ni commandes de Claude Code (`--setting-sources= --safe-mode --disable-slash-commands --strict-mcp-config`),
   avec le prompt système de leanharness (`--system-prompt-file`, un fichier du dossier privé de l'exécution : un
   `AGENTS.md` de plus de 128 Kio ne tiendrait pas dans un argument). Jamais `--bare`, qui interdit l'OAuth. Le modèle voit un
@@ -47,18 +48,22 @@ Un trait `Backend` (`src/agent.rs`) sépare ce qui dépend du fournisseur de ce 
   (identifiants de message distincts) que la limite ; `--max-turns 0` ne lance pas `claude`. `--max-tokens` devient
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`. Authentification : le login de l'hôte, ou
   le jeton de `claude setup-token` dans `CLAUDE_CODE_OAUTH_TOKEN`, passé à `claude` seulement (jamais en argv ni au
-  journal, masqué partout). L'environnement de `claude` est vidé puis limité à `PATH HOME LANG TERM TMPDIR` et
-  `DISABLE_AUTOUPDATER=1` : aucune variable `CLAUDE*` ou `ANTHROPIC*` héritée. `--sandbox none` est refusé avec ce
+  journal, masqué partout). L'environnement de `claude` est vidé puis limité à `PATH HOME LANG TERM TMPDIR`,
+  `DISABLE_AUTOUPDATER=1` et `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (pas de bascule sur un autre modèle après un
+  refus : l'exécution reste sur `--model`, comme le moteur Claude de termorcharness par défaut) : aucune variable
+  `CLAUDE*` ou `ANTHROPIC*` héritée. `--sandbox none` est refusé avec ce
   backend (bash lirait `~/.claude`). Si `claude` ne démarre pas, ou ne progresse plus pendant 120 s avant
-  `system/init` puis 30 min entre deux messages (un `keep_alive` n'est pas un progrès), la session s'arrête sur
-  `claude_error` (ligne `error` avec la phase, puis `summary`). Un `result` en erreur est `claude_error` seulement
+  `system/init` puis 30 min entre deux messages (un `keep_alive` n'est pas un progrès ; le délai repart après
+  chaque commande bash), la session s'arrête sur `claude_error` (ligne `error` avec la phase, puis `summary`).
+  Les écritures vers `claude` passent par un fil à part : un `claude` qui ne lit plus son entrée ne bloque pas ce
+  délai. Un `result` en erreur est `claude_error` seulement
   sur un signe d'une panne du login, du compte, du réseau ou du service (`error` d'un message assistant parmi
   `authentication_failed`, `billing_error`, `rate_limit`, `overloaded`, `server_error` ; `api_error_status` 401,
   403, 429 ou 5xx ; texte `API Error: 5..`, `Connection error`, `/login`) ; sinon c'est un échec du modèle
-  (`model_error`, une limite de sortie dépassée par exemple), code 1. La ligne d'une requête est écrite avant que sa
-  première commande ne tourne (un essai tué pendant la commande garde la requête facturée), puis réécrite, avec le
-  même `message_id`, si des trames suivantes la complètent : la dernière ligne d'un `message_id` fait foi, et les
-  totaux la comptent une fois.
+  (`model_error`, une limite de sortie dépassée par exemple), code 1. La ligne d'une requête est écrite dès sa
+  première trame (un essai tué ensuite garde la requête facturée), puis réécrite, avec le même `message_id`, à
+  chaque trame qui change son usage, avant chacune de ses commandes si son texte a changé, et à sa fin : la
+  dernière ligne d'un `message_id` fait foi, et les totaux la comptent une fois.
 - `api` (secours, feature cargo `api` : `cargo build --features api`) : `POST /v1/messages` avec
   `ANTHROPIC_API_KEY` (`x-api-key`). Le client ne suit aucune redirection et n'accepte une base `http://` que vers la
   boucle locale.
@@ -67,14 +72,16 @@ Codex n'est pas implémenté (PRD 06 si le banc le justifie).
 
 `--sandbox docker:[<utilisateur>@]<conteneur>` (banc) : chaque commande devient
 `docker exec -i -e LEANHARNESS_EXEC=1 [-u <utilisateur>] -w <workdir> <conteneur> timeout -s KILL <s> bash -c <commande>` ;
-`--workdir` est un chemin du conteneur, et `AGENTS.md` et l'index des skills y sont lus par le même exécuteur.
+`--workdir` est un chemin du conteneur, tout comme `--skills-dir` (un chemin relatif part du workdir du conteneur),
+et `AGENTS.md` et l'index des skills y sont lus par le même exécuteur.
 Le conteneur ne reçoit que les commandes et le marqueur `LEANHARNESS_EXEC=1` (qui permet au banc de retrouver et
 d'arrêter une commande en cours) : ni autre variable, ni proxy, ni jeton, ni binaire. `--secret` et `--allow-host`
 y sont refusés.
 
-Avec `--sandbox bwrap`, un `--workdir` ou un `--skills-dir` qui est `$HOME`, le contient ou se trouve dans
-`~/.claude` (après résolution des liens) est refusé : il serait monté après le `$HOME` vide et exposerait le login
-de Claude Code.
+Avec `--sandbox bwrap`, un `--workdir` ou un `--skills-dir` qui est `$HOME`, le contient, se trouve dans
+`~/.claude` ou contient `~/.claude` ou l'un de ses fichiers `.credentials*` (après résolution des liens) est refusé :
+il serait monté après le `$HOME` vide et exposerait le login de Claude Code. Il en va de même si `~/.claude` ou un
+fichier `.credentials*` mène, hors de `$HOME`, sous un dossier système que bwrap monte toujours (`/opt`, `/etc`...).
 
 - Contexte : prompt système court + `AGENTS.md` du workdir + index des skills (nom, description, chemin).
   Le corps d'une skill n'entre dans le contexte que si le modèle le lit avec `cat`. Ces fichiers sont lus côté

@@ -52,20 +52,30 @@ SERVICE = "main"
 # the commands leanharness's `docker exec` started, and whatever they left in the background
 # (a service started by a command already over, in another group or session), which inherit
 # the variable. The container is the trial's own (proved in `setup`), so the marker names the
-# trial's processes. Passes until none is left: a process may fork while the loop runs. A
-# process that cleared its environment is not found. Bash builtins only.
-STOP_COMMANDS = r"""n=0
+# trial's processes. Passes until none is left: a process may fork while the loop runs. Run as
+# the agent's identity: /proc/<pid>/environ of its own processes is readable without
+# CAP_SYS_PTRACE, which root lacks in a standard container for another user's. One of its own
+# processes left unreadable is counted (`unreadable`): the stop is then not proven. Not found:
+# a process that cleared its environment or changed identity (sudo). Bash builtins only.
+STOP_COMMANDS = r"""n=0 me=$(id -u)
 for pass in 1 2 3 4 5; do
-  found=
+  found= unreadable=0
   for p in /proc/[0-9]*; do
     [ "${p#/proc/}" != $$ ] || continue
     hit=
-    while IFS= read -r -d '' e; do [ "$e" = LEANHARNESS_EXEC=1 ] && hit=1; done 2>/dev/null < "$p/environ"
+    if { exec 3< "$p/environ"; } 2>/dev/null; then
+      while IFS= read -r -d '' e <&3; do [ "$e" = LEANHARNESS_EXEC=1 ] && hit=1; done 2>/dev/null
+      exec 3<&-
+    else
+      uid=
+      { while read -r key uid _; do [ "$key" = Uid: ] && break; done < "$p/status"; } 2>/dev/null
+      [ "$uid" = "$me" ] && unreadable=$((unreadable + 1))
+    fi
     [ -n "$hit" ] && kill -KILL "${p#/proc/}" 2>/dev/null && n=$((n + 1)) found=1
   done
   [ -n "$found" ] || break
 done
-echo "stopped $n"
+echo "stopped $n unreadable $unreadable"
 """
 # What leanharness gets from this process: enough to find `claude` and `docker`, plus the token.
 HOST_ENV = ("PATH", "HOME", "LANG", "TERM", "TMPDIR", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
@@ -186,9 +196,11 @@ class LeanharnessAgent(BaseAgent):
         except ProcessLookupError:
             pass
         await proc.wait()
-        # As root: /proc/<pid>/environ of another user's process is unreadable otherwise.
-        code, said = await host("docker", "exec", "-u", "0", self.container, "bash", "-c", STOP_COMMANDS)
-        os.write(out, f"\nleanharness agent: cancelled; in the container: {said} (exit {code})\n".encode())
+        code, said = await host("docker", "exec", "-u", self.user, self.container, "bash", "-c", STOP_COMMANDS)
+        # A failed inspection is not "no process left": the verifier may run beside them.
+        warning = "" if code == 0 and said.endswith(" unreadable 0") else \
+            "; WARNING: the inspection failed, commands may still run in the container"
+        os.write(out, f"\nleanharness agent: cancelled; in the container: {said} (exit {code}){warning}\n".encode())
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         logs = Path(self.logs_dir)

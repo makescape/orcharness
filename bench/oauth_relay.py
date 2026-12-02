@@ -1,12 +1,13 @@
 """Host-side OAuth relay for the termorcharness arm (PRD 05): the real token stays on the host.
 
     CLAUDE_CODE_OAUTH_TOKEN=<real> LEANHARNESS_FAKE_TOKEN=sk-ant-oat01-<random> \\
-    LEANHARNESS_PROXY_AUTH=<user>:<password> python3 -I bench/oauth_relay.py <host:port> <ca dir> [upstream]
+    LEANHARNESS_PROXY_AUTH=<user>:<password> [LEANHARNESS_CERT_DAYS=<n>] \\
+    python3 -I bench/oauth_relay.py <host:port> <ca dir> [upstream]
 
 The task container runs Claude Code with the fake token, `HTTPS_PROXY` pointing here (with
 the proxy credential) and `NODE_EXTRA_CA_CERTS` naming this session's CA. At start, a CA and a
 certificate for api.anthropic.com are made with `openssl` in a private directory, removed at
-exit; only the CA certificate (public) is written to `<ca dir>/ca.pem`. A `CONNECT` to
+exit, valid LEANHARNESS_CERT_DAYS days (2 by default; compare.sh sizes it to the whole arm); only the CA certificate (public) is written to `<ca dir>/ca.pem`. A `CONNECT` to
 api.anthropic.com:443 is answered here: TLS ends here, each request must carry
 `Authorization: Bearer <fake token>`, which becomes the real token, and goes to `upstream`
 (https://api.anthropic.com by default) without following redirects, asking for an uncompressed
@@ -42,6 +43,7 @@ API_HOST = "api.anthropic.com"
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 FAKE_ENV = "LEANHARNESS_FAKE_TOKEN"
 AUTH_ENV = "LEANHARNESS_PROXY_AUTH"
+DAYS_ENV = "LEANHARNESS_CERT_DAYS"
 FAKE_PREFIX = "sk-ant-oat01-"
 MAX_BODY = 32 * 1024 * 1024
 READ_TIMEOUT = 60
@@ -52,12 +54,13 @@ HOP = {"connection", "keep-alive", "proxy-authorization", "proxy-connection", "t
        "transfer-encoding", "upgrade", "host", "content-length"}
 
 
-def make_certs(directory: Path) -> None:
-    """ca.pem / ca.key, then leaf.pem / leaf.key for api.anthropic.com, valid two days."""
+def make_certs(directory: Path, days: int = 2) -> None:
+    """ca.pem / ca.key, then leaf.pem / leaf.key for api.anthropic.com, valid `days` days: past
+    them, every new TLS connection of the containers fails."""
     ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
     run = lambda *args: subprocess.run(["openssl", *args], cwd=directory, check=True,  # noqa: E731
                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    run("req", "-x509", *ec, "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
+    run("req", "-x509", *ec, "-keyout", "ca.key", "-out", "ca.pem", "-days", str(days),
         "-subj", "/CN=leanharness bench session CA",
         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
     run("req", *ec, "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", f"/CN={API_HOST}")
@@ -66,7 +69,7 @@ def make_certs(directory: Path) -> None:
         "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
         "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
     run("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
-        "-days", "2", "-out", "leaf.pem", "-extfile", "leaf.ext")
+        "-days", str(days), "-out", "leaf.pem", "-extfile", "leaf.ext")
 
 
 class Masker:
@@ -270,17 +273,19 @@ def serve(address: str, real: str, fake: str, proxy_auth: str, certs: Path,
 
 def main(argv: list[str]) -> int:
     real, fake, auth = (os.environ.get(n, "") for n in (TOKEN_ENV, FAKE_ENV, AUTH_ENV))
+    days = os.environ.get(DAYS_ENV, "2")
     if (len(argv) not in (2, 3) or not real or not fake.startswith(FAKE_PREFIX) or len(fake) < 40
-            or fake == real or ":" not in auth or len(auth) < 32):
+            or fake == real or ":" not in auth or len(auth) < 32 or not days.isdigit() or int(days) < 1):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         print(f"needs {TOKEN_ENV}, a random {FAKE_ENV} ({FAKE_PREFIX}..., 40 characters or more) and a "
-              f"random {AUTH_ENV} (user:password, 32 characters or more)", file=sys.stderr)
+              f"random {AUTH_ENV} (user:password, 32 characters or more); {DAYS_ENV}: a number of days",
+              file=sys.stderr)
         return 2
     # `kill` (compare.sh's EXIT trap) goes through `finally`: the private keys are removed.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     private = Path(tempfile.mkdtemp(prefix="oauth-relay-"))
     try:
-        make_certs(private)
+        make_certs(private, int(days))
         out = Path(argv[1])
         out.mkdir(parents=True, exist_ok=True)
         shutil.copy(private / "ca.pem", out / "ca.pem")

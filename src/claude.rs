@@ -17,8 +17,9 @@ use crate::agent::{Backend, Harness};
 use crate::sandbox;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -121,7 +122,10 @@ struct Request {
 
 struct Session {
     child: Child,
-    stdin: Option<ChildStdin>,
+    /// Lines for Claude Code, written by a thread of their own: a Claude Code
+    /// that stops reading blocks that thread, never the loop and its stall
+    /// timer. `None`: stdin closed.
+    stdin: Option<mpsc::Sender<String>>,
     lines: mpsc::Receiver<Value>,
     stderr: Arc<Mutex<Vec<u8>>>,
     next_id: u32,
@@ -157,22 +161,31 @@ impl Session {
                 t.drain(..excess);
             }
         });
-        let stdin = child.stdin.take();
+        let mut pipe = child.stdin.take().expect("piped stdin");
+        let (stdin, queue) = mpsc::channel::<String>();
+        // Ends, closing the pipe, once the session drops its sender or a
+        // write fails (Claude Code gone, or killed by `Drop`).
+        std::thread::spawn(move || {
+            for line in queue {
+                if writeln!(pipe, "{line}").and_then(|_| pipe.flush()).is_err() {
+                    break;
+                }
+            }
+        });
         Ok(Session {
             child,
-            stdin,
+            stdin: Some(stdin),
             lines,
             stderr,
             next_id: 0,
         })
     }
 
-    /// A failed write means Claude Code is gone: the read loop sees it end.
+    /// Never blocks. A failed write means Claude Code is gone: the read loop
+    /// sees it end.
     fn send(&mut self, message: &Value) {
-        if let Some(stdin) = &mut self.stdin
-            && writeln!(stdin, "{message}")
-                .and_then(|_| stdin.flush())
-                .is_err()
+        if let Some(stdin) = &self.stdin
+            && stdin.send(message.to_string()).is_err()
         {
             self.stdin = None;
         }
@@ -246,10 +259,34 @@ fn mcp_answer(h: &Harness, message: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id.unwrap_or(json!(0)), "result": result})
 }
 
+/// `$LEANHARNESS_CLAUDE`, else `claude` in the PATH, made absolute from the
+/// harness's own directory: `claude` starts in the workdir, where a relative
+/// path (or a relative PATH entry) would name another program, given the token.
+fn program() -> std::io::Result<PathBuf> {
+    let name = PathBuf::from(std::env::var_os("LEANHARNESS_CLAUDE").unwrap_or("claude".into()));
+    if name.to_string_lossy().contains('/') {
+        return std::path::absolute(&name);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let executable = |p: &PathBuf| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    match std::env::split_paths(&path)
+        .map(|dir| dir.join(&name))
+        .find(executable)
+    {
+        Some(found) => std::path::absolute(found),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} not found in PATH", name.display()),
+        )),
+    }
+}
+
 impl Claude {
-    fn command(&self, h: &Harness, system_file: &Path) -> Command {
-        let program = std::env::var_os("LEANHARNESS_CLAUDE").unwrap_or("claude".into());
-        let mut cmd = Command::new(program);
+    fn command(&self, h: &Harness, system_file: &Path) -> std::io::Result<Command> {
+        let mut cmd = Command::new(program()?);
         let args = args(&h.cfg.model, system_file, h.cfg.max_turns);
         cmd.args(args).env_clear();
         for key in ENV_ALLOWLIST {
@@ -258,6 +295,9 @@ impl Claude {
             }
         }
         cmd.env("DISABLE_AUTOUPDATER", "1");
+        // A refused answer is not retried on another model: the run stays on
+        // `--model`, as termorcharness's Claude engine does by default.
+        cmd.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
         if !self.token.is_empty() {
             cmd.env(TOKEN_VAR, &self.token);
         }
@@ -274,13 +314,13 @@ impl Claude {
             _ => &h.cfg.workdir,
         };
         cmd.current_dir(cwd);
-        cmd
+        Ok(cmd)
     }
 }
 
 /// Journal a request as known so far, unless its last line already says it:
-/// before each of its tool calls (a run killed during a command keeps the
-/// billed request) and when it is over. A later line of the same
+/// on each frame that changes its usage, before each of its tool calls (a run
+/// killed meanwhile keeps the billed request) and when it is over. A later line of the same
 /// `message_id` replaces the earlier one, and the totals count it once.
 fn log(h: &mut Harness, r: &mut Request) -> Result<(), String> {
     let created = &r.usage["cache_creation"];
@@ -398,9 +438,8 @@ impl Backend for Claude {
         let system_file = h.run_dir.join("system-prompt.md");
         std::fs::write(&system_file, system)
             .map_err(|e| format!("cannot write {}: {e}", system_file.display()))?;
-        let cmd = self.command(h, &system_file);
         // Not the model's failure: the bench reads `claude_error` as infrastructure.
-        let mut s = match Session::spawn(cmd) {
+        let mut s = match self.command(h, &system_file).and_then(Session::spawn) {
             Ok(s) => s,
             Err(e) => {
                 h.write(json!({"role": "error", "error": format!("cannot start claude: {e}")}))?;
@@ -530,6 +569,10 @@ impl Backend for Claude {
                         if !m["stop_reason"].is_null() {
                             r.stop_reason = m["stop_reason"].clone();
                         }
+                        // A run killed before the next event keeps the tokens seen.
+                        if r.logged.0 != r.usage {
+                            log(h, r)?;
+                        }
                     }
                 }
                 "control_request" => {
@@ -576,7 +619,9 @@ impl Backend for Claude {
                                     );
                                 }
                             }
+                            // The command's time is not Claude Code's silence.
                             last_sent = Instant::now();
+                            progress = last_sent;
                         }
                         "mcp_message" if req["server_name"] == SERVER => {
                             let reply = mcp_answer(h, &req["message"]);

@@ -164,6 +164,18 @@ class PureParts(unittest.TestCase):
         # Writes the result counted beyond the requests seen are not split either: 1 h.
         result = {"role": "result", "model_usage": {"claude-opus-5-5": {"cacheCreationInputTokens": 1_500_000}}}
         self.assertAlmostEqual(cost([split, result]), 6.2 + 4.0)
+        # Unless the result's usage says their duration: 1 M of 5 min writes, 5 $, not 8 $.
+        usage = {"cache_creation_input_tokens": 1_000_000,
+                 "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 0}}
+        mono = {"role": "result", "usage": usage,
+                "model_usage": {"claude-opus-5-5": {"cacheCreationInputTokens": 1_000_000}}}
+        self.assertAlmostEqual(cost([mono]), 5.0)
+        # Its usage alone (no modelUsage) is the trial's model's.
+        self.assertAlmostEqual(cost([{"role": "result", "usage": usage}]), 5.0)
+        # Beside split frames: the 500 k written beyond them are the result's extra 5 min ones.
+        usage = {"cache_creation_input_tokens": 1_500_000,
+                 "cache_creation": {"ephemeral_5m_input_tokens": 1_100_000, "ephemeral_1h_input_tokens": 400_000}}
+        self.assertAlmostEqual(cost([split, {"role": "result", "usage": usage}]), 6.2 + 2.5)
 
     def test_each_request_is_priced_at_the_model_that_served_it(self):
         cost = lambda lines: bench_results.lean_cost(lines, "anthropic/claude-opus-5-5")  # noqa: E731
@@ -567,10 +579,16 @@ class SimulatedTask(unittest.TestCase):
                 time.sleep(0.1)
             else:
                 self.fail(f"{name} {pid} still runs after the cancellation")
-        self.assertRegex((trial / "agent" / "leanharness.txt").read_text(),
-                         r"in the container: stopped [2-9]\d* \(exit 0\)")
+        said = (trial / "agent" / "leanharness.txt").read_text()
+        self.assertRegex(said, r"in the container: stopped [2-9]\d* unreadable \d+ \(exit 0\)")
+        # A process of the agent's own whose environment stays unreadable (here a non-dumpable one
+        # of the host user's) means the stop is not proven: the line says so.
+        unreadable = int(said.split(" unreadable ")[1].split()[0])
+        self.assertEqual("WARNING: the inspection failed" in said, unreadable > 0, said)
         calls = (root / "bin" / "docker.log").read_text()
         self.assertIn(f"exec -i -e LEANHARNESS_EXEC=1 -u {os.getuid()}:{os.getgid()} -w {workdir} ", calls)
+        # The stop runs as the agent's identity, which can read its own processes' environment.
+        self.assertIn(f"exec -u {os.getuid()}:{os.getgid()} {lean.container} bash -c ", calls)
 
     def play(self, steps, max_tool_calls):
         """One trial of the simulated task: the adapter's setup, run and post-run steps.
@@ -795,6 +813,15 @@ class OauthRelay(unittest.TestCase):
         self.assertTrue(answer.startswith(b"HTTP/1.1 502"), answer)
         self.assertNotIn(REAL_TOKEN.encode(), answer)
 
+    def test_the_certificates_last_the_days_asked_for(self):
+        certs = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        oauth_relay.make_certs(certs, 30)
+        for name in ("ca.pem", "leaf.pem"):
+            end = subprocess.run(["openssl", "x509", "-noout", "-enddate", "-in", str(certs / name)],
+                                 capture_output=True, text=True, check=True).stdout.strip().split("=", 1)[1]
+            days = (ssl.cert_time_to_seconds(end) - time.time()) / 86400
+            self.assertTrue(29.9 < days <= 30, (name, days))
+
     def test_the_relay_refuses_to_start_without_its_secrets_and_never_prints_them(self):
         env = {"PATH": os.environ["PATH"], "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
                "LEANHARNESS_FAKE_TOKEN": "short", "LEANHARNESS_PROXY_AUTH": PROXY_AUTH}
@@ -810,7 +837,7 @@ def stub_bin(tmp: Path) -> Path:
     arguments and whether it got the real token, never a value."""
     bin_dir = tmp / "bin"
     bin_dir.mkdir()
-    harbor = (f'#!/bin/sh\n[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && t=token || t=none\n'
+    harbor = (f'#!/bin/sh\n[ -n "$CLAUDE_CODE_OAUTH_TOKEN$oauth_token" ] && t=token || t=none\n'
               f'[ -n "$LEANHARNESS_FAKE_TOKEN" ] && f=fake || f=none\n'
               f'[ -s "$LEANHARNESS_TOKEN_FILE" ] && k=file || k=none\necho "$t $f $k $*" >> {tmp}/calls\n')
     commit = next(line.split("=", 1)[1] for line in (HERE / "contract.env").read_text().splitlines()
@@ -873,6 +900,8 @@ class JobContract(unittest.TestCase):
             # and survives the clean-up of the CLAUDE* variables.
             env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp), "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
                    "CLAUDE_VERSION": "0.0.1",
+                   # Exported by the caller's shell: compare.sh's copy of the token must not stay exported.
+                   "oauth_token": "inherited",
                    "LEAN_BIN": str(bin_dir), "TERMORCH_BIN": str(bin_dir), "TERMORCH_TBENCH": str(tmp / "tbench"),
                    "LEANHARNESS_CLAUDE": str(bin_dir / "claude"), "RELAY_PORT": "0",
                    "TBENCH": str(tmp / "tbench"), "WORK": str(tmp / "work"), "ONLY": only}

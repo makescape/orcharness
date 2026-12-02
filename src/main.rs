@@ -148,6 +148,25 @@ fn hosts_list(list: &str, flag: &str) -> Result<Vec<String>, String> {
     Ok(hosts)
 }
 
+/// Whether bwrap, mounting `dir`, would show the Claude login. Canonical paths
+/// (a symlink is mounted as its target); `secrets`: ~/.claude, then its
+/// credentials files. A workdir or skills dir (`user`) is mounted over the
+/// empty $HOME: one that is $HOME, holds it, lies in ~/.claude or holds the
+/// login exposes it. A system dir is mounted under the empty tmpfs of
+/// `tmpfs_home` (the $HOME as bwrap gets it): it exposes a credential that
+/// lies in it outside that tmpfs.
+fn exposes(dir: &Path, user: bool, home: &Path, tmpfs_home: &Path, secrets: &[PathBuf]) -> bool {
+    if user {
+        home.starts_with(dir)
+            || dir.starts_with(&secrets[0])
+            || secrets.iter().any(|s| s.starts_with(dir))
+    } else {
+        // As `Sandbox::spawn` mounts it: never over `/`.
+        let masked = |s: &PathBuf| tmpfs_home != Path::new("/") && s.starts_with(tmpfs_home);
+        secrets.iter().any(|s| s.starts_with(dir) && !masked(s))
+    }
+}
+
 /// Config, base URL (api backend), secret specs.
 type Parsed = (agent::Config, String, Vec<(String, Vec<String>)>);
 
@@ -310,8 +329,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             .canonicalize()
             .map_err(|e| format!("--workdir {}: {e}", cfg.workdir.display()))?
     };
-    // Absolute: the index shows these paths to the model, whose bash runs in the workdir.
+    // Absolute: the index shows these paths to the model, whose bash runs in the
+    // workdir. With docker, a relative one is under the container's workdir.
     cfg.skills_dir = match skills_dir {
+        Some(dir) if docker => cfg.workdir.join(dir),
         Some(dir) => std::path::absolute(&dir).map_err(|e| format!("--skills-dir: {e}"))?,
         None => cfg.workdir.join("skills"),
     };
@@ -352,20 +373,36 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             cfg.journal.display()
         ));
     }
-    // bwrap mounts the workdir and the skills dir after the empty $HOME: one that
-    // is $HOME, holds it, lies in ~/.claude (the Claude login) or holds it (a
-    // ~/.claude linked outside $HOME) would expose it. Canonical paths: a
-    // symlink is mounted as its target.
-    let home = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok());
+    let raw_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = raw_home.canonicalize().ok();
     if let (sandbox::Backend::Bwrap, Some(home)) = (&cfg.sandbox, home) {
+        // ~/.claude and each of its `.credentials*` files, as their links resolve.
         let login = home.join(".claude");
-        let login = login.canonicalize().unwrap_or(login);
-        for (flag, dir) in [
+        let mut secrets = vec![login.canonicalize().unwrap_or(login.clone())];
+        for entry in std::fs::read_dir(&login).into_iter().flatten().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".credentials")
+            {
+                let path = entry.path();
+                secrets.push(path.canonicalize().unwrap_or(path));
+            }
+        }
+        let user = [
             ("--workdir", &cfg.workdir),
             ("--skills-dir", &cfg.skills_dir),
-        ] {
-            let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            if home.starts_with(&dir) || dir.starts_with(&login) || login.starts_with(&dir) {
+        ];
+        let system = sandbox::SYSTEM_DIRS
+            .iter()
+            .map(|d| ("a system mount of the sandbox", Path::new(d)));
+        for (flag, dir) in user
+            .map(|(f, d)| (f, d.as_path()))
+            .into_iter()
+            .chain(system)
+        {
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            if exposes(&dir, flag.starts_with("--"), &home, &raw_home, &secrets) {
                 return Err(format!(
                     "{flag} {}: the sandbox would expose $HOME or ~/.claude (credentials, \
                      shell rc); pick a project directory",
@@ -580,6 +617,29 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_file_is_checked_against_every_mount() {
+        let p = |s: &str| PathBuf::from(s);
+        let home = p("/home/u");
+        let login = |file: &str| [p("/home/u/.claude"), p(file)];
+        let ours = login("/home/u/.claude/.credentials.json");
+        assert!(!exposes(&p("/work"), true, &home, &home, &ours));
+        assert!(!exposes(&p("/opt"), false, &home, &home, &ours));
+        // The file alone linked into a mounted directory.
+        let linked = login("/data/creds/.credentials.json");
+        assert!(exposes(&p("/data"), true, &home, &home, &linked));
+        // ~/.claude or its file under /opt, which bwrap always mounts.
+        let opt = login("/opt/login/.credentials.json");
+        assert!(exposes(&p("/opt"), false, &home, &home, &opt));
+        assert!(!exposes(&p("/usr"), false, &home, &home, &opt));
+        // Under /opt but inside the $HOME the sandbox empties: hidden.
+        let opt_home = p("/opt/u");
+        let inside = [p("/opt/u/.claude"), p("/opt/u/.claude/.credentials.json")];
+        assert!(!exposes(&p("/opt"), false, &opt_home, &opt_home, &inside));
+        // A $HOME of `/` gets no tmpfs.
+        assert!(exposes(&p("/opt"), false, &p("/"), &p("/"), &opt));
+    }
+
+    #[test]
     fn claude_backend_refuses_host_bash_and_api_options() {
         for extra in [
             &["--sandbox", "none"][..],
@@ -616,6 +676,10 @@ mod tests {
         assert_eq!(cfg.sandbox, sandbox::Backend::Docker("trial-1".into()));
         assert_eq!(cfg.workdir, PathBuf::from("/app"));
         assert_eq!(cfg.skills_dir, PathBuf::from("/app/skills"));
+        // A relative skills dir is a container path too, never the host's.
+        let (cfg, _, _) =
+            docker(&["--journal", "/tmp/lh-docker.jsonl", "--skills-dir", "sk"]).unwrap();
+        assert_eq!(cfg.skills_dir, PathBuf::from("/app/sk"));
         assert!(docker(&["--allow-host", "pypi.org"]).is_err());
         for bad in [
             "docker:",

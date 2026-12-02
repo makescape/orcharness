@@ -50,6 +50,7 @@ impl Trial {
             .arg("--journal")
             .arg(self.root.join("journal.jsonl"))
             .args(extra)
+            .current_dir(&self.root)
             .env("LEANHARNESS_CLAUDE", self.fake.join("claude"))
             .env("HOME", self.root.join("home"))
             .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
@@ -200,6 +201,8 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert_eq!(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "4000");
     assert_eq!(env["DISABLE_PROMPT_CACHING"], "1");
     assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
+    // Same model policy as termorcharness: no switch to another model after a refusal.
+    assert_eq!(env["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"], "1");
     assert_eq!(t.find("cwd")[0], json!(t.work.to_str().unwrap()));
 
     // The MCP server: declared at initialize, one tool `bash` with its schema.
@@ -222,7 +225,8 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert!(results[1].contains("unknown tool other"), "{}", results[1]);
     assert!(results[2].starts_with("hello"));
 
-    // Journal: the start line, one line per request (frames merged), the result.
+    // Journal: the start line, one line per request frame that changes its usage
+    // (frames merged), the result.
     let journal = t.journal();
     let roles: Vec<&str> = journal
         .iter()
@@ -234,10 +238,13 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
             "start",
             "denied",
             "assistant",
+            "assistant",
             "tool",
             "tool",
             "assistant",
+            "assistant",
             "tool",
+            "assistant",
             "assistant",
             "result",
             "reconcile",
@@ -249,10 +256,18 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert_eq!(journal[0]["tools"], json!(["mcp__lean__bash"]));
     // A request's line comes before its first tool call runs, which carries its turn.
     assert_eq!(
-        (&journal[3]["turn"], &journal[6]["turn"]),
+        (&journal[4]["turn"], &journal[8]["turn"]),
         (&json!(1), &json!(2))
     );
-    let first = &journal[2];
+    // Its first frame is journaled as soon as it comes, then its revision.
+    assert_eq!(
+        (
+            journal[2]["message_id"].as_str(),
+            journal[2]["output_tokens"].as_u64()
+        ),
+        (Some("msg1"), Some(1))
+    );
+    let first = &journal[3];
     assert_eq!(
         (
             first["message_id"].as_str(),
@@ -262,10 +277,10 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     );
     assert_eq!(first["cache_write_tokens"], 50);
     assert_eq!(first["cache_write_5m_tokens"], 50);
-    assert_eq!(journal[5]["cache_read_tokens"], 200);
-    assert_eq!(journal[7]["text"], "Done.");
+    assert_eq!(journal[7]["cache_read_tokens"], 200);
+    assert_eq!(journal[10]["text"], "Done.");
     assert_eq!(
-        journal[9]["gaps"]["output_tokens"],
+        journal[12]["gaps"]["output_tokens"],
         json!({"requests": 45, "result": 99})
     );
     let summary = journal.last().unwrap();
@@ -288,15 +303,15 @@ fn a_frame_after_the_tool_call_still_counts_in_its_request() {
     let out = t.run(&[], &[]);
     assert!(out.status.success(), "{}", stderr(&out));
     let journal = t.journal();
-    // Journaled before its command ran, then again with the late frame.
+    // Journaled at each frame (before its command ran), then again with the late frame.
     let lines: Vec<&Value> = journal
         .iter()
         .filter(|l| l["message_id"] == "msg1")
         .collect();
     let out_tokens: Vec<_> = lines.iter().map(|l| l["output_tokens"].as_u64()).collect();
-    assert_eq!(out_tokens, [Some(20), Some(70)]);
+    assert_eq!(out_tokens, [Some(1), Some(20), Some(70)]);
     assert!(lines.iter().all(|l| l["turn"] == 1));
-    assert_eq!(lines[1]["text"], "Checked.");
+    assert_eq!(lines[2]["text"], "Checked.");
     // Counted once: msg1's 70 plus msg2's 5. No gap left for the result to fill.
     let summary = journal.last().unwrap();
     assert_eq!(
@@ -321,7 +336,7 @@ fn a_request_is_journaled_before_its_command_runs() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert!(seen.iter().all(|l| l["role"] != "tool"), "{snapshot}");
-    let request = seen.iter().find(|l| l["role"] == "assistant").unwrap();
+    let request = seen.iter().rfind(|l| l["role"] == "assistant").unwrap();
     assert_eq!(
         (
             request["message_id"].as_str(),
@@ -441,7 +456,13 @@ fn max_turns_is_passed_to_claude_which_stops_before_the_next_request() {
     assert_eq!(argv[at + 1], "1");
     assert!(t.find("interrupt").is_empty());
     let journal = t.journal();
-    let requests = journal.iter().filter(|l| l["role"] == "assistant").count();
+    let mut ids: Vec<&Value> = journal
+        .iter()
+        .filter(|l| l["role"] == "assistant")
+        .map(|l| &l["message_id"])
+        .collect();
+    ids.dedup();
+    let requests = ids.len();
     let summary = journal.last().unwrap();
     assert_eq!(
         (
@@ -514,7 +535,14 @@ fn credentials_stay_out_of_bash_the_journal_and_the_model() {
     names.sort();
     // Python adds LC_CTYPE on its own when LANG is unset.
     names.retain(|n| *n != "LC_CTYPE");
-    assert_eq!(names, ["CLAUDE_CODE_OAUTH_TOKEN", "DISABLE_AUTOUPDATER"]);
+    assert_eq!(
+        names,
+        [
+            "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "DISABLE_AUTOUPDATER"
+        ]
+    );
     let argv = t.find("argv")[0].to_string();
     assert!(!argv.contains(FAKE_TOKEN) && !argv.contains(CREDENTIALS));
 
@@ -691,4 +719,100 @@ fn a_system_prompt_larger_than_one_argument_reaches_claude() {
     let out = t.run(&[], &[]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(t.find("system")[0].as_str().unwrap().contains(&rules));
+}
+
+#[test]
+fn a_mount_holding_the_credentials_file_alone_is_refused() {
+    let t = Trial::new("creds-link", json!({"steps": []}));
+    // ~/.claude stays in $HOME; its credentials file links into <root>/outside.
+    let outside = t.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let file = t.root.join("home/.claude/.credentials.json");
+    std::fs::rename(&file, outside.join("creds.json")).unwrap();
+    std::os::unix::fs::symlink(outside.join("creds.json"), &file).unwrap();
+    let out = t.run(&["--skills-dir", outside.to_str().unwrap()], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("~/.claude"), "{}", stderr(&out));
+    assert!(t.log().is_empty(), "claude was started");
+}
+
+#[test]
+fn a_relative_claude_path_names_the_callers_program_not_the_workdirs() {
+    let t = Trial::new("relative", json!({"steps": [{"text": "Done."}]}));
+    // The same relative path under the workdir, where `claude` starts: never run.
+    let decoy = t.work.join("fake");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::write(
+        decoy.join("claude"),
+        "#!/bin/sh\ntouch \"$(dirname \"$0\")/decoy-ran\"\n",
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("755")
+        .arg(decoy.join("claude"))
+        .status()
+        .unwrap();
+    // The harness runs from <root>, which holds fake/claude.
+    let out = t.run(&[], &[("LEANHARNESS_CLAUDE", "fake/claude")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!decoy.join("decoy-ran").exists());
+    assert_eq!(t.find("prompt"), [json!("Create out.txt")]);
+}
+
+#[test]
+fn a_claude_that_stops_reading_cannot_block_the_harness() {
+    let t = Trial::new("deaf", json!({"deaf": true, "steps": []}));
+    // Larger than a pipe: writing the task blocks until Claude Code reads it.
+    let task = t.root.join("task.md");
+    std::fs::write(&task, "x".repeat(1 << 20)).unwrap();
+    let started = Instant::now();
+    let out = t.run(
+        &["--task-file", task.to_str().unwrap()],
+        &[("LEANHARNESS_CLAUDE_STALL_S", "2")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(!t.find("deaf").is_empty());
+    let journal = t.journal();
+    let error = journal.iter().find(|l| l["role"] == "error").unwrap();
+    assert!(
+        error["error"].as_str().unwrap().ends_with("(initialize)"),
+        "{error}"
+    );
+    assert_eq!(journal.last().unwrap()["stop"], "claude_error");
+}
+
+#[test]
+fn a_command_longer_than_the_silence_limit_keeps_the_session() {
+    let t = Trial::new(
+        "long-command",
+        json!({"steps": [{"command": "sleep 3"}, {"text": "Done."}]}),
+    );
+    let out = t.run(&[], &[("LEANHARNESS_CLAUDE_STALL_S", "2")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(t.journal().last().unwrap()["stop"], "end_turn");
+}
+
+#[test]
+fn a_request_is_journaled_from_its_first_frame() {
+    // A request without a tool call, then silence: what a kill then would leave.
+    let t = Trial::new(
+        "frame",
+        json!({"steps": [{"text": "Thinking aloud."}, {"hang": true, "snapshot": 0.5}]}),
+    );
+    let out = t.run(&[], &[("LEANHARNESS_CLAUDE_STALL_S", "3")]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let snapshot = t.find("snapshot")[0].as_str().unwrap().to_string();
+    let request = snapshot
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .rfind(|l| l["role"] == "assistant")
+        .unwrap_or_else(|| panic!("no request journaled: {snapshot}"));
+    assert_eq!(
+        (
+            request["message_id"].as_str(),
+            request["output_tokens"].as_u64()
+        ),
+        (Some("msg1"), Some(5))
+    );
 }

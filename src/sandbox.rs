@@ -72,7 +72,7 @@ const EXCHANGE_GRACE: Duration = Duration::from_secs(30);
 
 /// Host directories visible read-only in the sandbox. Everything else (home
 /// directories, /srv, /var, /mnt, host sockets) is absent.
-const SYSTEM_DIRS: &[&str] = &[
+pub const SYSTEM_DIRS: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
 ];
 
