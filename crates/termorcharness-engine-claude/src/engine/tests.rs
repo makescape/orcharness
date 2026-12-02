@@ -472,7 +472,7 @@ fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
     let closed_input = dir.path().join("closed");
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(format!(
-        "exec 0<&-; : > '{}'; sleep 10",
+        "exec 0<&-; : > '{}'; exec sleep 10",
         closed_input.display()
     ));
     let mut process = ClaudeProcess::spawn(command).unwrap();
