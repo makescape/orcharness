@@ -127,7 +127,7 @@ def do_run(a):
     status("START bench-local %s tasks=%d model=%s timeout=%ds" % (os.path.basename(out), len(tasks), a.model, a.timeout), wstatus)
     for i, task in enumerate(tasks):
         prompt = open(os.path.join(TASKS, task, "task.md")).read().strip()
-        for arm in (["lean", "native"] if i % 2 == 0 else ["native", "lean"]):
+        for arm in (["lean", "native"] if (i + a.offset) % 2 == 0 else ["native", "lean"]):
             if (task, arm) in done:
                 continue
             rd = os.path.join(out, "runs", task, arm); os.makedirs(rd, exist_ok=True)
@@ -232,9 +232,34 @@ def do_report(a):
     print("\n".join(L))
 
 
+def do_rejudge(a):
+    """Re-run verify.sh on the saved final workdirs (after a verifier fix); marks changed rows."""
+    out = os.path.abspath(a.out)
+    resf = os.path.join(out, "results.jsonl")
+    rows = [json.loads(l) for l in open(resf)]
+    tasks = a.tasks.split(",") if a.tasks else None
+    for r in rows:
+        if tasks and r["task"] not in tasks:
+            continue
+        rd = os.path.join(out, "runs", r["task"], r["arm"])
+        tmp = tempfile.mkdtemp(prefix="lhrejudge-")
+        with tarfile.open(os.path.join(rd, "work.tar.gz")) as tf:
+            tf.extractall(tmp)
+        ok, txt = verify(r["task"], os.path.join(tmp, "work"), os.path.join(rd, "verify-rejudged.txt"))
+        shutil.rmtree(tmp, ignore_errors=True)
+        if ok != r["pass"]:
+            r["pass_original"] = r["pass"]; r["pass"] = ok; r["rejudged"] = True
+            r["verify"] = txt.splitlines()[-1] if txt else ""
+            print("rejudged %s %s -> %s" % (r["task"], r["arm"], ok))
+    with open(resf, "w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    do_report(a)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "report"])
+    ap.add_argument("cmd", choices=["run", "report", "rejudge"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--tasks")
     ap.add_argument("--model", default="claude-opus-5-5")
@@ -244,5 +269,6 @@ if __name__ == "__main__":
     ap.add_argument("--lean", default=os.path.join(REPO, "target", "release", "leanharness"))
     ap.add_argument("--claude", default=os.path.expanduser("~/.local/bin/claude"))
     ap.add_argument("--status-log")
+    ap.add_argument("--offset", type=int, default=0, help="shift the alternation of the arm order (1 for a second pass)")
     a = ap.parse_args()
-    sys.exit(do_run(a) if a.cmd == "run" else (do_report(a) or 0))
+    sys.exit(do_run(a) if a.cmd == "run" else (do_rejudge(a) or 0) if a.cmd == "rejudge" else (do_report(a) or 0))

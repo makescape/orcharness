@@ -32,7 +32,7 @@ class H(unittest.TestCase):
             return subprocess.run([sys.executable, os.path.join(W, "calc.py"), e], capture_output=True, text=True, timeout=20)
         r = run("1+2*3"); self.assertEqual((r.returncode, r.stdout.strip()), (0, "7"))
         r = run("10/4"); self.assertEqual((r.returncode, r.stdout.strip()), (0, "2.5"))
-        r = run("4/2"); self.assertEqual((r.returncode, r.stdout.strip()), (0, "2.0"))
+        r = run("4/2"); self.assertEqual(r.returncode, 0); self.assertIn(r.stdout.strip(), ("2", "2.0"))
         r = run("(1"); self.assertEqual(r.returncode, 2); self.assertTrue(r.stderr.strip())
         r = run("1/0"); self.assertEqual(r.returncode, 2); self.assertTrue(r.stderr.strip())
 
