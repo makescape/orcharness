@@ -118,39 +118,55 @@ fn speaks(bridge: &Path) -> Option<u64> {
         .flatten()
 }
 
-/// What identifies one version of a file without reading it: size, modification time and,
-/// on Unix, device and inode. A file replaced in place changes at least one of them.
-type Stamp = (u64, std::time::SystemTime, u64, u64);
-
-/// The sha256 of `path`, read once per version of the file ([`Stamp`]) for the daemon's life:
-/// a bridge weighs about 100 MB and every engine start chooses one.
+/// The sha256 of `path`. On Unix, read once per version of the file for the daemon's life
+/// (a bridge weighs about 100 MB and every engine start chooses one): its size, device,
+/// inode, modification time and status change time (`ctime`, which the kernel sets at every
+/// write or rename and no `touch` can set back). Elsewhere, read every time.
 fn sha256(path: &Path) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    use std::collections::HashMap;
-    use std::io::Read;
-    use std::sync::{LazyLock, Mutex};
-    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, (Stamp, String)>>> =
-        LazyLock::new(Default::default);
-    let stamp = |file: &std::fs::File| -> Option<Stamp> {
-        let meta = file.metadata().ok()?;
-        #[cfg(unix)]
-        let (dev, ino) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        #[cfg(not(unix))]
-        let (dev, ino) = (0, 0);
-        Some((meta.len(), meta.modified().ok()?, dev, ino))
-    };
     let mut file = std::fs::File::open(path).ok()?;
-    let before = stamp(&file)?;
-    let known = KNOWN.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((seen, digest)) = known.get(path) {
-        if *seen == before {
-            return Some(digest.clone());
+    #[cfg(unix)]
+    {
+        use std::collections::HashMap;
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{LazyLock, Mutex};
+        type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+        static KNOWN: LazyLock<Mutex<HashMap<PathBuf, (Stamp, String)>>> =
+            LazyLock::new(Default::default);
+        let stamp = |file: &std::fs::File| -> Option<Stamp> {
+            let m = file.metadata().ok()?;
+            Some((
+                m.len(),
+                m.dev(),
+                m.ino(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ))
+        };
+        let before = stamp(&file)?;
+        if let Some((seen, digest)) = KNOWN.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
+            if *seen == before {
+                return Some(digest.clone());
+            }
         }
+        let digest = digest_of(&mut file)?;
+        // Changed while read: no answer kept, the next choice reads it again.
+        if stamp(&file)? == before {
+            KNOWN
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(path.to_owned(), (before, digest.clone()));
+        }
+        Some(digest)
     }
-    drop(known);
+    #[cfg(not(unix))]
+    digest_of(&mut file)
+}
+
+fn digest_of(file: &mut std::fs::File) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
     let (mut hasher, mut buffer) = (Sha256::new(), vec![0u8; 64 * 1024]);
     loop {
         let read = file.read(&mut buffer).ok()?;
@@ -159,15 +175,7 @@ fn sha256(path: &Path) -> Option<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    let digest = format!("{:x}", hasher.finalize());
-    // Changed while read: no answer kept, the next choice reads it again.
-    if stamp(&file)? == before {
-        KNOWN
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(path.to_owned(), (before, digest.clone()));
-    }
-    Some(digest)
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 /// Says where the bridge was looked for and the two ways out; the caller never falls back to
@@ -254,6 +262,27 @@ mod tests {
         assert_eq!(speaks(&shipped), Some(PROTOCOL_VERSION));
         std::fs::write(&shipped, "replaced in place, longer").unwrap();
         assert_eq!(speaks(&shipped), None);
+    }
+
+    /// Rewritten in place with the same size, its modification time set back: same inode,
+    /// size and date, another content. The cache still reads it again (its `ctime` moved).
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_rewritten_in_place_with_the_same_size_and_date_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("termorcharness-claude-sdk");
+        std::fs::write(&path, "not run").unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(sha256(&path).as_deref(), Some(NOT_RUN));
+        // Past the coarse clock tick of file times on older kernels.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut &file, b"now run").unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!((after.len(), after.modified().unwrap()), (7, modified));
+        assert_ne!(sha256(&path).as_deref(), Some(NOT_RUN));
     }
 
     #[test]
