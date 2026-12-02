@@ -89,8 +89,27 @@ token readable and fresh, or renewed by the CLI); otherwise it says why and sign
 the CLI's runs take `codex-home`, else `~/.codex/auth.json` (`with_cli_login`), whose login is read, and renewed by the
 CLI, only once `codex-home` says it has none; `termorcharness login` says "Déjà connecté à ChatGPT via le CLI Codex"
 once the login is usable as a start would find it (`cli_login_usable`), and its sign-in and sign-out only ever touch
-`codex-home` (`tests/cli_login.rs`). Errors never carry the borrowed token: Claude Code's stderr is masked by value
-and cut short (`ClaudeProcess::stderr_tail`, `engine_exit::masked_tail`), and a failed renewal keeps only its status.
+`codex-home` (`tests/cli_login.rs`). Errors never carry the borrowed token: secret values are masked in Claude Code's stderr before it is cut short
+(`stream::Masker`, values cut between two reads included), errors keep a short redacted tail
+(`engine_exit::masked_tail`), and a renewal is decided on its exit status alone, its output never read.
+
+**Outside the sandbox** (Linux, macOS and Windows alike, unless said; never a model call). The user's official CLIs acting
+on their own login, by design, as Codex's renewal always was:
+- `claude auth status --json` in the CLI's own configuration (`auth::cli_status`): reads whether the CLI's Claude Code is
+  signed in, for the listing, `status`, `login` and the sign-in check of the CLI account; renews nothing (measured).
+- `claude auth status --text` in the CLI's own configuration (`auth::renew_cli_login`): only within 5 minutes of the
+  CLI's access token expiry, when a sandboxed engine is about to start on it (Linux and Windows); it renews without a
+  model call (measured with 2.1.334). The lightest command found that renews.
+- `codex app-server` in the CLI's own `~/.codex` with `account/read {refreshToken: true}` (`CodexConfig::renew_cli_login`):
+  only within 5 minutes of the Codex CLI's access token expiry, and only once `codex-home` said it has no login.
+  `codex login status` renews nothing (measured with 0.171.0 on 02/12/2026, `last_refresh` moved past Codex's 8-day
+  window), the only lighter command measured.
+- `claude auth login` itself, into termorcharness's isolated account folder, on Linux and Windows (`linux.md`), and
+  Codex's sign-in on Windows (an AppContainer receives no localhost callback).
+- `<program> --version`, to choose and show the installed programs.
+Everything else stays in the sandbox: the status reads of termorcharness's own accounts, Codex's app-server for its
+own home (its sign-in by device code on Linux), and every engine.
+
 The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
 `--strict-mcp-config` to leave out settings, plugins, hooks, global `CLAUDE.md` and MCP servers from `~/.claude`,
