@@ -70,6 +70,18 @@ fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
         .arg(data)
         .env("TERMORCHARNESS_CODEX", agent)
         .stdin(Stdio::null());
+    // Killed with the test process, even when it is killed itself (no `Drop` then).
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec, prctl alone.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
     if blocked {
         use std::os::unix::process::CommandExt;
         // SAFETY: between fork and exec, only async-signal-safe calls on a local set.
@@ -972,4 +984,20 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
     let at = |kind: &str| kinds.iter().position(|k| k == kind);
     assert!(at("task.mode_changed") < at("turn.started"), "{kinds:?}");
     assert!(at("task.mode_changed").is_some(), "{kinds:?}");
+}
+
+/// A daemon whose socket is gone (its data folder removed: a test that panicked drops
+/// its temporary folder) exits by itself instead of staying an orphan.
+#[test]
+fn a_daemon_whose_socket_is_gone_exits() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let mut daemon = spawn(&data, Path::new("/bin/false"));
+    std::fs::remove_file(local::socket(&data)).unwrap();
+    until("le daemon ne s’est pas arrêté sans son socket", || {
+        daemon.0.try_wait().unwrap().is_some()
+    });
 }

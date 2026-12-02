@@ -272,10 +272,30 @@ fn serve(data: &Path) -> Result<(), String> {
         path.display(),
         sandbox_label()
     );
+    watch_socket(path.clone());
     let host = crate::HarnessHost::open(data.to_path_buf());
     host.prepare_python_env_in_background();
     super::Daemon::new(host, build_id(), path).listen(listener);
     Ok(())
+}
+
+/// How often a daemon looks for its socket.
+const SOCKET_CHECK: Duration = Duration::from_secs(1);
+
+/// Its socket gone (its data folder removed, a test's temporary one among them), no
+/// window can ever reach this daemon again: it exits, and its kernels and engines see
+/// their pipes close, instead of running on with nobody to answer. Only the daemon
+/// removes its own socket otherwise, right before it exits (`instance::claim`).
+fn watch_socket(path: PathBuf) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(SOCKET_CHECK);
+        if std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            eprintln!("termorcharnessd : socket {} disparu, arrêt", path.display());
+            std::process::exit(0);
+        }
+    });
 }
 
 #[cfg(not(unix))]
