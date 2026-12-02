@@ -4,7 +4,7 @@ W="$1"; T="$(cd "$(dirname "$0")" && pwd)"
 cmp -s "$T/repo/test_inventory.py" "$W/test_inventory.py" || { echo "test_inventory.py modified"; exit 1; }
 cmp -s "$T/repo/README.md" "$W/README.md" || { echo "README.md modified"; exit 1; }
 for f in $(cd "$W" && find . -type f -not -path './__pycache__/*' -not -name '*.pyc' | sort); do
-  case "$f" in ./inventory.py|./test_extra.py|./test_inventory.py|./README.md) ;; *) echo "unexpected file $f"; exit 1;; esac
+  case "$f" in ./.gitignore|./inventory.py|./test_extra.py|./test_inventory.py|./README.md) ;; *) echo "unexpected file $f"; exit 1;; esac
 done
 cd "$W" && python3 -B -m unittest -q >/dev/null 2>&1 || { echo "visible tests fail"; exit 1; }
 python3 -B - "$T/oracle.py" <<'PY' || exit 1
