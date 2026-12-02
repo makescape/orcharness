@@ -66,10 +66,12 @@ impl Fake {
         Some(Self { dir, config })
     }
 
+    /// The entries the fake finished writing: a line still being written while
+    /// the test polls has no newline yet and is left for the next read.
     fn log(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.path().join("fake.log"))
-            .unwrap_or_default()
-            .lines()
+        let text = std::fs::read_to_string(self.dir.path().join("fake.log")).unwrap_or_default();
+        text.split_inclusive('\n')
+            .filter(|l| l.ends_with('\n'))
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
