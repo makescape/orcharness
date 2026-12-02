@@ -153,7 +153,7 @@ pub fn native_servers(native: &NativeMcp) -> Result<Vec<super::codex::Named>, St
     match native.engine {
         RulesFor::Codex => {
             let text = String::from_utf8(data).map_err(|_| shown(&"pas en UTF-8"))?;
-            Ok(super::codex::entries(&text))
+            super::codex::entries(&text).map_err(|e| shown(&e))
         }
         _ => match serde_json::from_slice::<Value>(&data) {
             Ok(Value::Object(map)) => Ok(match map.get("mcpServers") {
