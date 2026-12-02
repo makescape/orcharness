@@ -1054,6 +1054,95 @@ fn a_factory_reset_answers_although_it_moves_the_socket() {
     });
 }
 
+/// A daemon on data whose purge outlasts many looks at its socket, looked for every ms.
+fn resetting_daemon(dir: &Path) -> (PathBuf, Daemon) {
+    let data = offline_data(dir);
+    let filler = data.join("scratch");
+    std::fs::create_dir_all(&filler).unwrap();
+    for n in 0..4000 {
+        std::fs::write(filler.join(n.to_string()), "x").unwrap();
+    }
+    let daemon = spawn_from(
+        &data,
+        Path::new("/bin/false"),
+        false,
+        &[("TERMORCHARNESSD_SOCKET_CHECK_MS", "1")],
+    );
+    (data, daemon)
+}
+
+/// Two resets on one connection: the one refused beside the other never lets the
+/// watcher back during the other's purge, and both answers arrive.
+#[test]
+fn two_resets_at_once_both_answer() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (data, _daemon) = resetting_daemon(dir.path());
+    let (window, _updates) = window(&data);
+    let params = json!({ "dataDir": data });
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| window.call("harness_factory_reset", params.clone()));
+        let second = scope.spawn(|| window.call("harness_factory_reset", params.clone()));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let answers = [&first, &second];
+    assert_eq!(
+        answers.iter().filter(|answer| answer.is_ok()).count(),
+        1,
+        "{first:?} {second:?}"
+    );
+    assert!(
+        answers.iter().all(|answer| answer
+            .as_ref()
+            .err()
+            .is_none_or(|e| e != "connexion perdue")),
+        "{first:?} {second:?}"
+    );
+}
+
+/// A reset that fails after its quarantine (its purge finds the quarantine still filled,
+/// written into as it empties it) sends its error before the watcher may end the daemon
+/// whose socket went with the data.
+#[test]
+fn a_reset_failing_after_its_quarantine_answers_its_error() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (data, mut daemon) = resetting_daemon(dir.path());
+    let (window, _updates) = window(&data);
+    let answered = AtomicBool::new(false);
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut n = 0;
+            while !answered.load(Ordering::SeqCst) {
+                let quarantine = std::fs::read_dir(dir.path()).ok().and_then(|entries| {
+                    entries
+                        .flatten()
+                        .find(|e| e.file_name().to_string_lossy().starts_with("data.reset-"))
+                });
+                if let Some(quarantine) = quarantine {
+                    let _ = std::fs::write(quarantine.path().join(format!("late-{n}")), "x");
+                    n += 1;
+                }
+            }
+        });
+        let outcome = window.call("harness_factory_reset", json!({ "dataDir": data }));
+        answered.store(true, Ordering::SeqCst);
+        outcome
+    });
+    let error = outcome.unwrap_err();
+    // Refused at its purge, the data already in quarantine: its own error, not a lost line.
+    assert!(error.contains("non gérées"), "{error}");
+    assert!(!data.exists());
+    until("le daemon doit s’arrêter, son socket parti", || {
+        daemon.0.try_wait().unwrap().is_some()
+    });
+}
+
 /// A daemon a window started (`local::start`) ends with the process its environment
 /// names, its socket and data folder still there: a killed test leaves none behind.
 #[test]

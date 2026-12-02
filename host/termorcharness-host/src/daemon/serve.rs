@@ -21,7 +21,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use termorcharness_rpc::methods::{
@@ -114,10 +114,12 @@ pub struct Daemon {
     /// Removed at shutdown, so the next start does not find a dead socket. `None`
     /// for the daemon of the standard streams.
     socket: Option<PathBuf>,
-    /// From the start of a factory reset until its answer is sent: the reset moves the
-    /// data folder, socket included, and [`Daemon::watch_socket`] must not take that
-    /// for a removed folder.
-    resetting: AtomicBool,
+    /// The factory reset calls under way, each from its start until its answer is
+    /// written: a reset moves the data folder, socket included, and
+    /// [`Daemon::watch_socket`] must not take that for a removed folder. Each call
+    /// releases its own hold only, so a call refused beside another one under way
+    /// never lets the watcher back during the other's purge.
+    resetting: AtomicUsize,
 }
 
 /// Binds `path` for this user only: 0600, in a directory that is already private.
@@ -149,7 +151,7 @@ impl Daemon {
             gate: Gate::default(),
             version,
             socket: Some(socket),
-            resetting: AtomicBool::new(false),
+            resetting: AtomicUsize::new(0),
         })
     }
 
@@ -160,7 +162,7 @@ impl Daemon {
             gate: Gate::default(),
             version,
             socket: None,
-            resetting: AtomicBool::new(false),
+            resetting: AtomicUsize::new(0),
         })
     }
 
@@ -203,7 +205,7 @@ impl Daemon {
             let gone = std::fs::symlink_metadata(&path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
             // Read after the look: the reset raises it before it moves the socket.
-            if gone && !daemon.resetting.load(Ordering::SeqCst) {
+            if gone && daemon.resetting.load(Ordering::SeqCst) == 0 {
                 eprintln!("termorcharnessd : socket {} disparu, arrêt", path.display());
                 std::process::exit(0);
             }
@@ -284,7 +286,7 @@ impl Daemon {
 
     /// The successful reset reply must reach the desktop before this daemon exits.
     fn factory_reset(&self, out: &Outbox, request: Request, client: &crate::reset::gate::Client) {
-        self.resetting.store(true, Ordering::SeqCst);
+        self.resetting.fetch_add(1, Ordering::SeqCst);
         let outcome = self.reset(request.params, client).and_then(|(report, _reservation)| {
             if !out.send(&Response::of(request.id, Ok(report))) || !out.flush(FLUSH_TIMEOUT) {
                 return Err("réinitialisation effectuée mais réponse non envoyée : redémarre termorcharness pour reprendre".into());
@@ -292,9 +294,11 @@ impl Daemon {
             self.remove_socket();
             std::process::exit(0);
         });
-        // Refused or failed: a socket gone from here on ends the daemon again.
-        self.resetting.store(false, Ordering::SeqCst);
+        // Refused or failed: its answer written first, then this call's hold released; a
+        // socket gone from there on ends the daemon again once no other reset holds it.
         out.send(&Response::of(request.id, outcome));
+        out.flush(FLUSH_TIMEOUT);
+        self.resetting.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn reset(
