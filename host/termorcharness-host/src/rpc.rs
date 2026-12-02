@@ -2268,4 +2268,33 @@ Body.
             Value::Null
         );
     }
+
+    /// `harness_status.dataDir` is absolute, the daemon's own folder, even when it was
+    /// given relative (`TERMORCHARNESS_DATA=state/data`): another shell that follows it
+    /// reaches the same data, never a folder of its own current directory.
+    #[cfg(unix)]
+    #[test]
+    fn harness_status_publishes_the_absolute_data_dir() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // The same folder, spelled from this process's current directory.
+        let up: std::path::PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let relative = up.join(dir.path().strip_prefix("/").unwrap()).join("data");
+        assert!(relative.is_relative());
+        let host = HarnessHost::open(relative);
+        let status = dispatch(&host, "harness_status", Value::Null).unwrap();
+        let published = std::path::PathBuf::from(status["dataDir"].as_str().unwrap());
+        assert!(published.is_absolute(), "{published:?}");
+        assert_eq!(
+            termorcharness_platform::canonicalize(&published).unwrap(),
+            termorcharness_platform::canonicalize(dir.path().join("data")).unwrap()
+        );
+    }
 }

@@ -145,6 +145,9 @@ impl HarnessHost {
     }
 
     fn ready(data_dir: PathBuf) -> Result<Ready, String> {
+        // Absolute as given, its spelling kept: a relative `TERMORCHARNESS_DATA` means the
+        // daemon's folder, and that is what `harness_status.dataDir` tells another shell.
+        let data_dir = std::path::absolute(&data_dir).map_err(|e| e.to_string())?;
         let opened_data_dir = data_dir.clone();
         // Serialize opening against reset before recreating an original path.
         if let Some(parent) = data_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
