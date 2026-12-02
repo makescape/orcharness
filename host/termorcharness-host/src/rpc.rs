@@ -2208,8 +2208,9 @@ Body.
             .any(|event| event.kind == "worker.stopped"));
     }
 
-    /// A ChatGPT sign-in by device code: the window reads its URL and code while it
-    /// waits, and `harness_login_url` keeps answering the bare URL.
+    /// A ChatGPT sign-in by device code on the local daemon: the window reads its URL
+    /// and code while it waits, and `harness_login_url` keeps answering the bare URL.
+    #[cfg(not(feature = "server"))]
     #[test]
     fn a_device_code_sign_in_reaches_the_window_and_the_url_keeps_its_shape() {
         use std::time::{Duration, Instant};
@@ -2231,7 +2232,9 @@ Body.
         std::thread::scope(|scope| {
             let login = scope.spawn(|| dispatch(&host, "harness_login", chatgpt.clone()));
             let deadline = Instant::now() + Duration::from_secs(5);
-            while read("harness_login_device_code").is_null() {
+            // The runner sets the code, then the link: both, before either is read.
+            while read("harness_login_device_code").is_null() || read("harness_login_url").is_null()
+            {
                 assert!(
                     Instant::now() < deadline,
                     "device code never reached the window"
@@ -2248,5 +2251,21 @@ Body.
         });
         assert_eq!(read("harness_login_device_code"), Value::Null);
         assert_eq!(read("harness_login_url"), Value::Null);
+    }
+
+    /// The SSH server never signs ChatGPT in (its localhost is not the window's): refused
+    /// before any sign-in starts, so no device code is ever there to read.
+    #[cfg(feature = "server")]
+    #[test]
+    fn the_ssh_server_refuses_a_chatgpt_sign_in_and_has_no_device_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let chatgpt = json!({ "provider": "chatgpt" });
+        let error = dispatch(&host, "harness_login", chatgpt.clone()).unwrap_err();
+        assert!(error.contains("seul Claude"), "{error}");
+        assert_eq!(
+            dispatch(&host, "harness_login_device_code", chatgpt).unwrap(),
+            Value::Null
+        );
     }
 }
