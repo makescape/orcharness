@@ -3,7 +3,7 @@
 ## Deleting a session
 
 "Delete…" (right-click a session or project) is permanent, after confirmation. `Harness::delete_task`
-(`harness/delete.rs`) removes the worktree, `scratch/`, the transcript, the checkpoint ref and the journal events: this is the
+(`harness/delete.rs`) removes the worktree, `scratch/`, the kernel's saved variables (`kernel-state/`), the transcript, the checkpoint ref and the journal events: this is the
 only exception to append-only. A folder's private history (`repos/folder-<hash>`) is shared by its tasks and goes with the
 last one; only its marker in `worked-folders/` remains, without content, keeping that folder out of worktrees. Deleted paths
 are calculated from the data folder; from the journal, only the last segment of `gitDir` is used: the user's folder is never

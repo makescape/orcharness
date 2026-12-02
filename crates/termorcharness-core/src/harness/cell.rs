@@ -23,9 +23,14 @@ impl Harness {
         let turn = task.turn;
         let mut state_lost = false;
         let mut restarted = None;
+        let mut restored = None;
         if let Some(start) = task.kernel.ensure_started()? {
             state_lost = start.state_lost;
             restarted = start.notice.clone();
+            restored = start
+                .state
+                .as_ref()
+                .map(termorcharness_kernel::Restored::note);
             self.record(
                 &task.id,
                 Some(turn),
@@ -130,6 +135,10 @@ impl Harness {
         // Stopped for a cap between two cells: the model learns why its state is gone.
         if let Some(notice) = restarted {
             output["kernelRestarted"] = json!(notice);
+        }
+        // What came back of the variables saved before the harness restarted.
+        if let Some(note) = restored {
+            output["variablesRestored"] = json!(note);
         }
         for source in held.sources("cell") {
             cell_images.met(&source);

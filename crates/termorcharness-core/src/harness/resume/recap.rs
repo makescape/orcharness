@@ -168,7 +168,8 @@ impl Part {
 const REOPENED: &str = "This task was reopened after the harness restarted. Your earlier \
     conversation is gone; below is what the journal kept of it. The worktree still holds every \
     change of the earlier turns. The Python kernel is new: variables, imports and files kept in \
-    memory by earlier cells are gone.";
+    memory by earlier cells are gone, except the variables the first cell's result says were \
+    restored.";
 
 const RESTARTED: &str =
     "Your engine process stopped and termorcharness started a new one: your earlier \

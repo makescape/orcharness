@@ -859,3 +859,31 @@ fn the_search_index_of_an_open_task_follows_its_base() {
     );
     harness.close_task(task).unwrap();
 }
+
+/// The kernel's saved variables describe files the rebase moved: they are removed, and
+/// the task reopened after it gets none back.
+#[test]
+fn a_rebase_removes_the_saved_kernel_variables() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = project(dir.path());
+    let harness = open(dir.path(), true);
+    let mut task = started(&harness, &repo, "vars-1");
+    turn(&harness, &mut task, "x = 41");
+    harness.close_task(task).unwrap();
+    let snapshot = dir.path().join("data/kernel-state/vars-1/snapshot");
+    assert!(snapshot.is_file());
+    commit(&repo, &[("b.txt", Some(b"moved\n"))]);
+
+    harness.rebase_task("vars-1", false).unwrap();
+    assert!(!snapshot.exists());
+    let mut task = harness.reopen_task("vars-1").unwrap().task;
+    let (output, _) = harness
+        .run_code(&mut task, "t-1", "'x' in globals()", None, None)
+        .unwrap();
+    assert_eq!(output["value"], "False");
+    assert!(output.get("variablesRestored").is_none());
+    harness.close_task(task).unwrap();
+}

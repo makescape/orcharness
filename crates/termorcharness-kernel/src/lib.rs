@@ -7,11 +7,13 @@ mod limits;
 mod python;
 pub mod python_env;
 mod spawn;
+mod state;
 mod supervisor;
 
 pub use limits::{default_memory, Breach, Cap, KernelLimits, LimitsReport};
 pub use python::{find_python, locate_python, python_prefix, Located};
 pub use spawn::is_engine_variable;
+pub use state::{Refusal, Restored, Saved, STATE_LIMIT};
 pub use supervisor::{Interrupter, KernelStart, KernelSupervisor};
 
 use crate::supervisor::MAX_RESTARTS;
@@ -25,7 +27,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use termorcharness_protocol::{FrameError, FromKernel, Stream};
-pub use termorcharness_protocol::{KeptOutput, KeptStatus};
+pub use termorcharness_protocol::{KeptOutput, KeptStatus, SkipReason, StateSkip};
 use termorcharness_sandbox::{SandboxError, SandboxProfile};
 
 /// Roots the kernel may never read; shared with the engine profiles.
@@ -423,6 +425,205 @@ _seed_font_cache()
             ])
             .output()
             .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The kernel's own half of a snapshot: values pickled one by one, skipped with a
+    /// closed reason, loaded back; a file whose bytes do not hash to what the harness
+    /// said is refused before anything in it is unpickled, and deleted.
+    #[cfg(unix)]
+    #[test]
+    fn the_kernel_loads_a_snapshot_only_when_its_hash_matches() {
+        let python = super::find_python().expect("Python 3 required for kernel regressions");
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(python)
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import hashlib, os, pickle, sys, threading, types
+
+sys.path.insert(0, sys.argv[1])
+from termorcharness_kernel import STATE_MAGIC, _restore, _snapshot
+
+root = sys.argv[2]
+path = os.path.join(root, 'exchange')
+
+def cell_function():
+    pass
+
+class Counted:
+    """Pickled only when asked: a value whose size is known is not."""
+    pickled = 0
+    nbytes = 5000
+    def __reduce__(self):
+        Counted.pickled += 1
+        return (int, ())
+
+ns = {'__name__': '__main__', 'termorcharness': object(), '_': 1, 'x': 41, 'lock': threading.Lock(),
+      'cell_function': cell_function, 'big': b'0' * 2000, 'array': Counted(), 'os': os,
+      'y': 'kept', 'grows': [[bytes([i]) * 300 for i in range(4)]]}
+cell_function.__module__ = '__main__'
+saved = _snapshot({'path': path, 'limit': 1000}, ns)
+assert saved['saved'] == ['os', 'x', 'y'], saved
+assert saved['skipped'] == [{'name': 'lock', 'reason': 'unpicklable'},
+                            {'name': 'cell_function', 'reason': 'defined_in_cell'},
+                            {'name': 'big', 'reason': 'too_large'},
+                            {'name': 'array', 'reason': 'too_large'},
+                            {'name': 'grows', 'reason': 'too_large'}], saved
+# Over the cap by its size alone: never pickled. Over it while pickling (`grows` nests its
+# bytes one level deeper than the size hint looks): the record is cut off, and the file
+# never grew past the cap.
+assert Counted.pickled == 0
+data = open(path, 'rb').read()
+assert data.startswith(STATE_MAGIC) and len(data) <= 1000 and b'grows' not in data
+assert saved['sha256'] == hashlib.sha256(data).hexdigest() and saved['bytes'] == len(data)
+
+fresh = {}
+assert _restore({'path': path, 'sha256': saved['sha256'], 'limit': len(data)}, fresh) == \
+    {'restored': ['os', 'x', 'y'], 'failed': []}
+assert fresh == {'os': os, 'x': 41, 'y': 'kept'} and not os.path.exists(path)
+
+# A value that writes a file when unpickled, behind a hash that is not its own.
+marker = os.path.join(root, 'ran')
+class Planted:
+    def __reduce__(self):
+        return (open, (marker, 'w'))
+blob = pickle.dumps(Planted())
+planted = STATE_MAGIC + b'v' + (1).to_bytes(2, 'little') + b'x' + len(blob).to_bytes(8, 'little') + blob
+open(path, 'wb').write(planted)
+assert _restore({'path': path, 'sha256': saved['sha256'], 'limit': 1 << 20}, fresh) == {'refused': True}
+assert not os.path.exists(marker) and not os.path.exists(path)
+# A damaged frame refuses the whole file before any record loads.
+open(path, 'wb').write(planted + b'v' + (9).to_bytes(2, 'little'))
+digest = hashlib.sha256(open(path, 'rb').read()).hexdigest()
+try:
+    _restore({'path': path, 'sha256': digest, 'limit': 1 << 20}, fresh)
+except ValueError:
+    pass
+else:
+    raise AssertionError('a damaged snapshot was loaded')
+assert not os.path.exists(marker)
+
+def roundtrip(ns, limit=1 << 20):
+    saved = _snapshot({'path': path, 'limit': limit, 'budget_ms': 60000}, ns)
+    fresh = {}
+    if saved.get('saved'):
+        size = os.path.getsize(path)
+        assert _restore({'path': path, 'sha256': saved['sha256'], 'limit': size}, fresh)['failed'] == []
+    return saved, fresh
+
+# Protocol 5 hands a large buffer over as a PickleBuffer, which has no len().
+saved, fresh = roundtrip({'buffer': pickle.PickleBuffer(bytearray(b'b' * 100 * 1024))})
+assert saved['saved'] == ['buffer'] and saved['skipped'] == [], saved
+assert bytes(fresh['buffer']) == b'b' * 100 * 1024
+
+# A copying library's object of no cheap size, alone or in a dict, is never reduced.
+class Module:
+    reduced = 0
+    def __reduce__(self):
+        Module.reduced += 1
+        return (dict, ())
+Module.__module__ = 'torch.nn.modules.module'
+# A subclass defined outside torch (transformers' BertModel) keeps torch's reducer.
+class Bert(Module):
+    pass
+Bert.__module__ = 'transformers.models.bert.modeling_bert'
+class Sized(Counted):
+    nbytes = 600
+saved, _ = roundtrip({'model': Module(), 'state_dict': {'w': Module()}, 'bert': Bert(),
+                      'parts': {0: Sized(), 1: Sized()}}, limit=1000)
+assert saved['skipped'] == [{'name': 'model', 'reason': 'size_unknown'},
+                            {'name': 'state_dict', 'reason': 'size_unknown'},
+                            {'name': 'bert', 'reason': 'size_unknown'},
+                            {'name': 'parts', 'reason': 'too_large'}], saved
+assert Module.reduced == 0 and Counted.pickled == 0
+
+# A tensor view is as large as its storage, which torch saves whole; torch already loaded.
+torch = types.ModuleType('torch')
+class Storage:
+    def nbytes(self):
+        return 4000
+class Tensor:
+    reduced = 0
+    nbytes = 8
+    def untyped_storage(self):
+        return Storage()
+    def __reduce__(self):
+        Tensor.reduced += 1
+        return (int, ())
+Tensor.__module__ = torch.__name__
+torch.Tensor = Tensor
+sys.modules['torch'] = torch
+saved, _ = roundtrip({'row': Tensor()}, limit=1000)
+del sys.modules['torch']
+assert saved['skipped'] == [{'name': 'row', 'reason': 'too_large'}], saved
+assert Tensor.reduced == 0
+
+# Past the harness's time, the same namespace is not tried again; a name bound anew is.
+ns = {'x': 1}
+first = _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': -1}, ns)
+assert 'failed' not in first, first
+assert _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns) == {'failed': True, 'slow': True}
+ns['x'] = 2
+assert 'failed' not in _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns)
+# A snapshot that fails on its file is not a slow one: the next is tried.
+try:
+    _snapshot({'path': os.path.join(root, 'missing', 'x'), 'limit': 1 << 20, 'budget_ms': 60000}, ns)
+except OSError:
+    pass
+else:
+    raise AssertionError('a snapshot wrote into a missing folder')
+assert 'failed' not in _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns)
+# The disk refuses a value's bytes (ENOSPC): the snapshot fails, the value is not called
+# unpicklable in a snapshot that would replace the previous one.
+import errno, termorcharness_kernel
+real_fdopen = termorcharness_kernel.os.fdopen
+class FullDisk:
+    def __init__(self, file):
+        self.file = file
+    def __getattr__(self, name):
+        return getattr(self.file, name)
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return self.file.__exit__(*exc)
+    def write(self, chunk):
+        if b'F' * 100 in bytes(memoryview(chunk)):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        return self.file.write(chunk)
+termorcharness_kernel.os.fdopen = lambda *args: FullDisk(real_fdopen(*args))
+try:
+    _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, {'x': 1, 'full': b'F' * 5000})
+except OSError as error:
+    assert error.errno == errno.ENOSPC, error
+else:
+    raise AssertionError('a snapshot that lost a value to a full disk succeeded')
+finally:
+    termorcharness_kernel.os.fdopen = real_fdopen
+
+try:
+    import numpy, pandas
+except ImportError:
+    print('pandas absent: DataFrame case not run')
+else:
+    frame = pandas.DataFrame({'a': numpy.arange(100_000), 'b': numpy.ones(100_000)})
+    saved, fresh = roundtrip({'frame': frame}, limit=64 << 20)
+    assert saved['saved'] == ['frame'], saved
+    assert fresh['frame'].equals(frame)
+    print('pandas', pandas.__version__, 'DataFrame restored')
+"#,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/kernel"),
+                &dir.path().to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
         assert!(
             output.status.success(),
             "{}",

@@ -1,11 +1,13 @@
 //! Starts the kernel on first use and restarts it within a bounded budget.
 
+use crate::state::{KernelState, Restored, Saved};
 use crate::{
     Breach, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
     LimitsReport,
 };
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +24,8 @@ pub struct KernelSupervisor {
     lost: Option<(Option<Breach>, Option<String>)>,
     /// Shared with the UI; points to the live kernel's channel.
     interrupt: Arc<Mutex<Option<InterruptHandle>>>,
+    /// The task kernel's snapshot ([`Self::keep_state`]); none for other kernels.
+    state: Option<KernelState>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +48,10 @@ pub struct KernelStart {
     /// cell's result said so. Not journaled: `stoppedFor` is.
     #[serde(skip)]
     pub notice: Option<String>,
+    /// What came back of the variables a snapshot kept, at the first start of a task
+    /// kernel that had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<Restored>,
 }
 
 impl KernelSupervisor {
@@ -54,7 +62,45 @@ impl KernelSupervisor {
             crashes: VecDeque::new(),
             lost: None,
             interrupt: Arc::new(Mutex::new(None)),
+            state: None,
         }
+    }
+
+    /// Makes this the kernel of a task whose variables outlive the harness: kept in
+    /// `dir` at [`Self::save_state`], loaded by its first kernel. Not on Windows,
+    /// where no file opens without following a link (`O_NOFOLLOW`): the exchange files
+    /// in the kernel's folder could not be read safely.
+    pub fn keep_state(&mut self, dir: PathBuf) {
+        if cfg!(windows) {
+            return;
+        }
+        self.state = Some(KernelState::new(dir));
+    }
+
+    /// Snapshot of the live kernel's variables, when a cell ran since the last one.
+    /// `holds_secret` says whether the snapshot's bytes hold a secret value the
+    /// harness knows: such a snapshot is not kept. `None`: nothing to save, or not a
+    /// task kernel.
+    pub fn save_state(&mut self, turn: u32, holds_secret: &dyn Fn(&[u8]) -> bool) -> Option<Saved> {
+        let state = self.state.as_mut()?;
+        match self.kernel.as_mut() {
+            Some(kernel) if kernel.is_alive() => state
+                .dirty
+                .then(|| state.save(kernel, &self.config, turn, holds_secret)),
+            // Died since its last cell, with its variables.
+            Some(_) => {
+                state.discard();
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Forgets the saved variables, when the harness drops the kernel's state on
+    /// purpose (change of mode, restored checkpoint, rebase) or the task holds
+    /// secrets. True when a snapshot was removed.
+    pub fn discard_state(&mut self) -> bool {
+        self.state.as_mut().is_some_and(KernelState::discard)
     }
 
     /// Interrupts whichever cell is running, from any thread.
@@ -69,6 +115,8 @@ impl KernelSupervisor {
         }
         let now = Instant::now();
         if let Some(previous) = self.kernel.take() {
+            // Its variables are gone: so is their snapshot.
+            self.discard_state();
             let stopped_for = previous.stopped_for();
             self.lost = Some((stopped_for, previous.unreported()));
             if stopped_for.is_none() {
@@ -85,7 +133,15 @@ impl KernelSupervisor {
         if self.crashes.len() >= MAX_RESTARTS {
             return Err(KernelError::CrashLoop);
         }
-        let kernel = Kernel::spawn(&self.config)?;
+        let mut kernel = Kernel::spawn(&self.config)?;
+        let mut restored = None;
+        if let Some(state) = self.state.as_mut().filter(|state| state.restore) {
+            state.restore = false;
+            restored = state.restore_into(&mut kernel, &self.config);
+            if !kernel.is_alive() {
+                kernel = Kernel::spawn(&self.config)?;
+            }
+        }
         let state_lost = self.lost.is_some();
         let (stopped_for, notice) = self.lost.take().unwrap_or_default();
         let start = KernelStart {
@@ -96,6 +152,7 @@ impl KernelSupervisor {
             limits: kernel.limits().clone(),
             stopped_for,
             notice,
+            state: restored,
         };
         if let Ok(mut slot) = self.interrupt.lock() {
             *slot = Some(kernel.interrupt_handle());
@@ -118,6 +175,9 @@ impl KernelSupervisor {
             .ok_or_else(|| {
                 KernelError::Handshake("kernel non démarré : appeler ensure_started".into())
             })?;
+        if let Some(state) = &mut self.state {
+            state.dirty = true;
+        }
         kernel.exec(code, &self.config, handler)
     }
 

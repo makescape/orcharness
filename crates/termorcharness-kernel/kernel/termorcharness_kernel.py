@@ -13,12 +13,15 @@ import _thread
 import ast
 import base64
 import codecs
+import hashlib
+import importlib
 import importlib.machinery
 import io
 import json
 import json as _json_module
 import math
 import os
+import pickle
 import queue
 import signal
 import struct
@@ -27,6 +30,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 import unicodedata
 
 PROTOCOL = 1
@@ -1508,6 +1512,270 @@ def _run(message, namespace):
     return result
 
 
+# The namespace kept across a restart of the harness (`src/state.rs`). The kernel pickles
+# and loads; the harness keeps the file out of every sandbox, checks its hash and composes
+# every sentence. Names the kernel itself provides are never saved.
+STATE_KEEP_OUT = frozenset(("termorcharness", "HostError"))
+# Names listed in an answer; what a frame carries stays far under MAX_FRAME.
+STATE_NAMES = 500
+_NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+# The snapshot file: this line, then records `kind (m: module, v: value), name length
+# (u16), name, blob length (u64), blob`, little-endian. No pickle frames the records.
+STATE_MAGIC = b"termorcharness-kernel-state 2\n"
+STATE_CHUNK = 1024 * 1024
+
+
+class _TooLarge(Exception):
+    pass
+
+
+class _CappedFile:
+    """The snapshot file, refused past `limit` bytes at every write: a value is
+    pickled straight to disk, never held whole in memory."""
+
+    def __init__(self, file, limit):
+        self.file = file
+        self.limit = limit
+        self.used = 0
+        # The disk refused a write (a full disk): the snapshot fails, not the value.
+        self.failed = False
+
+    def write(self, chunk):
+        # Protocol 5 hands an array's buffer over as a `PickleBuffer`, which has no len().
+        size = memoryview(chunk).nbytes
+        if self.used + size > self.limit:
+            raise _TooLarge
+        try:
+            self.file.write(chunk)
+        except OSError:
+            self.failed = True
+            raise
+        self.used += size
+        return size
+
+    def left(self):
+        return self.limit - self.used
+
+
+def _state_name(name):
+    return (isinstance(name, str) and name.isidentifier() and not name.startswith("_")
+            and name not in STATE_KEEP_OUT)
+
+
+def _defined_in_cell(value):
+    # pickle saves a function or a class by reference: one a cell defined is not
+    # found again in the kernel's module. The kernel's own classes are.
+    return (isinstance(value, (types.FunctionType, type))
+            and getattr(value, "__module__", None) == "__main__"
+            and globals().get(getattr(value, "__qualname__", "")) is not value)
+
+
+# Libraries whose reducers copy an object whole in memory before pickle writes a byte:
+# one of their objects whose size is not cheap to know is not pickled at all.
+COPYING_REDUCERS = ("torch", "tensorflow", "jax", "jaxlib")
+# A container's items looked at for a size, one level deep, up to this many.
+SIZED_ITEMS = 10000
+# The namespace of the last snapshot that went past the harness's time: not tried again
+# until a name is bound to another object.
+_slow_snapshot = None
+
+
+def _own_size(value):
+    """What a value plainly takes when it is cheap to know (bytes, strings, arrays,
+    DataFrames); None for an object of a copying library whose size is not; else 0."""
+    try:
+        if isinstance(value, (bytes, bytearray, str)):
+            return len(value)
+        # torch saves a tensor's whole storage: a view of one row carries the full matrix.
+        # torch is looked up, never imported.
+        torch = sys.modules.get("torch")
+        if torch is not None and isinstance(value, torch.Tensor):
+            try:
+                return int(value.untyped_storage().nbytes())
+            except Exception:
+                return None
+        nbytes = getattr(value, "nbytes", None)
+        if isinstance(nbytes, int):
+            return nbytes
+        module = type(value).__module__ or ""
+        if module.startswith("pandas") and hasattr(value, "memory_usage"):
+            usage = value.memory_usage(index=True, deep=False)
+            return int(usage.sum() if hasattr(usage, "sum") else usage)
+        # A subclass defined elsewhere (transformers' BertModel is a torch.nn.Module) keeps
+        # its base's reducer.
+        if any((getattr(cls, "__module__", None) or "").split(".")[0] in COPYING_REDUCERS
+               for cls in type(value).__mro__):
+            return None
+    except Exception:
+        pass
+    return 0
+
+
+def _size_hint(value):
+    """`_own_size`, or for a dict, list or tuple the sum of its items' (a `state_dict`
+    of tensors): None when one of them cannot be bounded."""
+    size = _own_size(value)
+    if size != 0 or not isinstance(value, (dict, list, tuple)) or len(value) > SIZED_ITEMS:
+        return size
+    total = 0
+    for item in (value.values() if isinstance(value, dict) else value):
+        part = _own_size(item)
+        if part is None:
+            return None
+        total += part
+    return total
+
+
+def _snapshot(message, namespace):
+    global _slow_snapshot
+    names = [(name, value) for name, value in list(namespace.items()) if _state_name(name)]
+    key = tuple((name, id(value)) for name, value in names)
+    if key == _slow_snapshot:
+        return {"failed": True, "slow": True}
+    started = time.monotonic()
+    _slow_snapshot = key
+    try:
+        path = message["path"]
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NO_FOLLOW, 0o600)
+        saved, skipped = [], []
+        with os.fdopen(fd, "w+b") as file:
+            out = _CappedFile(file, int(message["limit"]))
+            out.write(STATE_MAGIC)
+            for name, value in names:
+                module = isinstance(value, types.ModuleType)
+                if not module and _defined_in_cell(value):
+                    skipped.append({"name": name, "reason": "defined_in_cell"})
+                    continue
+                size = None if module else _size_hint(value)
+                if not module and size is None:
+                    skipped.append({"name": name, "reason": "size_unknown"})
+                    continue
+                if not module and size > out.left():
+                    skipped.append({"name": name, "reason": "too_large"})
+                    continue
+                encoded = name.encode("utf-8")
+                start = out.used
+                try:
+                    out.write((b"m" if module else b"v") + len(encoded).to_bytes(2, "little")
+                              + encoded + bytes(8))
+                    if module:
+                        out.write(value.__name__.encode("utf-8"))
+                    else:
+                        pickle.dump(value, out, protocol=pickle.HIGHEST_PROTOCOL)
+                except Exception as error:
+                    # A full disk fails the whole snapshot: the harness keeps the previous
+                    # one rather than a file that lost this value under a false reason.
+                    if out.failed:
+                        raise
+                    # Back to where the record began: the file holds whole records only.
+                    file.seek(start)
+                    file.truncate()
+                    out.used = start
+                    reason = "too_large" if isinstance(error, _TooLarge) else "unpicklable"
+                    skipped.append({"name": name, "reason": reason})
+                    continue
+                end = out.used
+                blob = start + 3 + len(encoded) + 8
+                file.seek(blob - 8)
+                file.write((end - blob).to_bytes(8, "little"))
+                file.seek(end)
+                saved.append(name)
+            file.flush()
+            file.seek(0)
+            digest = hashlib.sha256()
+            while chunk := file.read(STATE_CHUNK):
+                digest.update(chunk)
+    except Exception:
+        # A failure (no file, a full disk) says nothing of the time: tried again next
+        # time. Only an interrupt keeps the key.
+        _slow_snapshot = None
+        raise
+    # Within the harness's time: tried again at the next one whatever happens. An
+    # interrupt or a slow snapshot leaves the key set.
+    budget = message.get("budget_ms")
+    if budget is None or time.monotonic() - started <= int(budget) / 1000:
+        _slow_snapshot = None
+    return {"saved": sorted(saved)[:STATE_NAMES], "skipped": skipped[:STATE_NAMES],
+            "bytes": out.used, "sha256": digest.hexdigest()}
+
+
+def _records(data):
+    """The records of a snapshot, all checked before anything loads: a damaged
+    frame refuses the whole file."""
+    if not data.startswith(STATE_MAGIC):
+        raise ValueError("not a snapshot")
+    view, at, records = memoryview(data), len(STATE_MAGIC), []
+    while at < len(view):
+        if at + 3 > len(view) or view[at] not in b"mv":
+            raise ValueError("damaged record")
+        kind, size = view[at], int.from_bytes(view[at + 1:at + 3], "little")
+        at += 3
+        if at + size + 8 > len(view):
+            raise ValueError("damaged record")
+        name = bytes(view[at:at + size]).decode("utf-8")
+        at += size
+        size = int.from_bytes(view[at:at + 8], "little")
+        at += 8
+        if at + size > len(view):
+            raise ValueError("damaged record")
+        records.append((kind == ord("m"), name, view[at:at + size]))
+        at += size
+    return records
+
+
+def _restore(message, namespace):
+    limit = int(message["limit"])
+    path = message["path"]
+    # Read once, then hashed and loaded from memory: what is checked is what is loaded.
+    fd = os.open(path, os.O_RDONLY | _NO_FOLLOW)
+    with os.fdopen(fd, "rb") as file:
+        data = file.read(limit + 1)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    if len(data) > limit or hashlib.sha256(data).hexdigest() != message["sha256"]:
+        return {"refused": True}
+    restored, failed = [], []
+    for module, name, blob in _records(data):
+        if not _state_name(name):
+            continue
+        try:
+            if module:
+                namespace[name] = importlib.import_module(str(blob, "utf-8"))
+            else:
+                namespace[name] = pickle.loads(blob)
+            restored.append(name)
+        except Exception:
+            failed.append({"name": name, "reason": "load_failed"})
+    return {"restored": sorted(restored)[:STATE_NAMES], "failed": failed[:STATE_NAMES]}
+
+
+def _state_operation(message, namespace):
+    """A snapshot or a restore, between cells; interruptible as a cell is, silent."""
+    snapshot = message["type"] == "snapshot"
+    reply = {"type": "saved" if snapshot else "restored", "id": message["id"]}
+    try:
+        with _state_lock:
+            # `truncated`: what a `__reduce__` prints goes nowhere.
+            _state.update(exec_id=message["id"], interrupt=None, output_bytes=0, truncated=True)
+        try:
+            reply.update((_snapshot if snapshot else _restore)(message, namespace))
+        finally:
+            with _state_lock:
+                _state["interrupt"] = "closed"
+    except BaseException:  # an interrupt included: nothing the harness would keep
+        reply.update({"failed": True} if snapshot else {"refused": True})
+    finally:
+        with _state_lock:
+            _state.update(exec_id=None, interrupt=None, truncated=False)
+    send(reply)
+
+
 # An interrupt is a real SIGINT: `_thread.interrupt_main` only sets a flag, which a cell blocked
 # in `time.sleep` or `subprocess` reads when that call returns, however long it takes. One
 # signal is not enough either: CPython checks for signals before a blocking call releases the
@@ -1631,7 +1899,7 @@ def main():
                 if message is None:
                     break
                 kind = message.get("type")
-                if kind == "exec":
+                if kind in ("exec", "snapshot", "restore"):
                     execs.put(message)
                 elif kind == "interrupt":
                     _request_interrupt(message.get("id"))
@@ -1663,7 +1931,10 @@ def main():
             message = execs.get()
         except KeyboardInterrupt:
             continue
-        _send_result(_run(message, namespace))
+        if message.get("type") == "exec":
+            _send_result(_run(message, namespace))
+        else:
+            _state_operation(message, namespace)
 
 
 if __name__ == "__main__":

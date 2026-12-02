@@ -45,6 +45,7 @@ fn populated(data: &Path) -> HarnessHost {
         "transcripts",
         "worktrees",
         "codex-home",
+        "kernel-state/task-1",
     ] {
         std::fs::create_dir_all(data.join(folder)).unwrap();
         std::fs::write(data.join(folder).join("state"), "disposable").unwrap();
