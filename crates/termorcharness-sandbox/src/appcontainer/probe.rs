@@ -162,7 +162,6 @@ fn run(program: &Path, folder: &Path, by: Instant, cancelled: &dyn Fn() -> bool)
         git_protected: Vec::new(),
         windows_guard: false,
         linux_absent_guard: None,
-        named: Vec::new(),
         readable: Vec::new(),
         denied: Vec::new(),
         services: Services::None,

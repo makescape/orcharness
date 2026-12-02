@@ -39,7 +39,6 @@ pub fn stdio_server_sandbox(
         git_protected: Vec::new(),
         windows_guard: false,
         linux_absent_guard: None,
-        named: Vec::new(),
         readable: install_dirs(program, data_dir),
         // termorcharness's data, the accounts' logins among them, wherever it lies.
         denied: sandbox::default_denied_roots()

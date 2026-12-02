@@ -192,6 +192,9 @@ termorcharness runs (`accepted_versions`). These verbs depend on versions: reche
 `CODEX_VERSION` is the Codex version validated by the contract test: the one termorcharness downloads (changing it requires
 updating the `PACKAGES` sha256 values and the compatibility manifest), and the only one the CLI and bench run. The app
 also accepts the machine's Codex at another version that the manifest says is `supported` ("Engine programs" below).
+Under the engine profile a native Codex reads its whole package when it is one (`codex-package.json` beside its `bin`,
+`node_modules` included), else only the one file its path resolves to: a lone binary (`~/.local/bin/codex`) gets no
+companion file such as `codex-code-mode-host`, and a package install is the supported way to have them.
 Claude Code's version is not required (decision of 06/11/2026): termorcharness neither bundles nor installs Claude Code, and
 uses the machine's version. `CLAUDE_VERSION` (2.1.319 on 07/11/2026) is the version validated by the contract test,
 which also tries every control protocol verb termorcharness sends, without an account; `can_use_tool` is checked only by an

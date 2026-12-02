@@ -172,46 +172,17 @@ pub(crate) fn withhold_inherited_identity(command: &mut Command) {
 /// (`runtime/codex/<version>`) and the standalone installer's releases alike.
 const PACKAGE_MANIFEST: &str = "codex-package.json";
 
-/// The files a Codex installed alone in a shared folder may run beside it, by name.
-const COMPANIONS: &[&str] = &["codex-code-mode-host"];
-
-/// What of a native Codex its profile reads: its whole package when it is one (its
-/// root holds [`PACKAGE_MANIFEST`]), else the binary and its named [`COMPANIONS`] beside
-/// it (`~/.local/bin/codex`, `C:\Tools\codex.exe`), each a regular file of that folder
-/// once its links are resolved, and a companion's link by its own name too, since Codex
-/// opens it by that name: never the folder above, which may hold anything (the data, a
-/// home, a drive), nor what a link there leads to elsewhere.
-fn native_install(binary: &Path) -> (PathBuf, Vec<Companion>) {
-    let bin = binary.parent();
-    if let Some(root) = package_root(binary) {
-        return (root.to_path_buf(), Vec::new());
+/// What of a native Codex its profile reads, two cases only: its whole package when it
+/// is one (its root holds [`PACKAGE_MANIFEST`]), else the one regular file its path
+/// resolves to (`~/.local/bin/codex`, `C:\Tools\codex.exe`). A lone binary gets nothing
+/// beside it, a companion file included, and never the folder above, which may hold
+/// anything (the data, a home, a drive): a package install is the way to have its
+/// companions.
+fn native_install(binary: &Path) -> PathBuf {
+    match package_root(binary) {
+        Some(root) => root.to_path_buf(),
+        None => termorcharness_platform::canonicalize(binary).unwrap_or_else(|_| binary.into()),
     }
-    let companions = bin
-        .and_then(|bin| Some((bin, termorcharness_platform::canonicalize(bin).ok()?)))
-        .map(|(bin, resolved_bin)| {
-            COMPANIONS
-                .iter()
-                .filter_map(|name| {
-                    let named = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-                    let target = termorcharness_platform::canonicalize(&named).ok()?;
-                    let linked = std::fs::symlink_metadata(&named).ok()?.is_symlink();
-                    (target.starts_with(&resolved_bin) && target.is_file()).then(|| Companion {
-                        file: target,
-                        link: linked.then_some(named),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    (binary.to_path_buf(), companions)
-}
-
-/// A companion of a native Codex: the regular file its profile reads, checked to lie
-/// in the binary's folder, and the link it was found by, whose name Codex opens.
-#[derive(Debug, PartialEq, Eq)]
-struct Companion {
-    file: PathBuf,
-    link: Option<PathBuf>,
 }
 
 /// The root of the Codex package whose `bin/codex` is `binary`: it holds [`PACKAGE_MANIFEST`].
@@ -229,14 +200,14 @@ fn package_root(binary: &Path) -> Option<&Path> {
 /// shim (`$PNPM_HOME/bin/codex`), whose folder is no release. A Codex package chosen
 /// inside a `node_modules` (its `vendor/<target>`) is read whole all the same: Windows
 /// adds nothing beside a program.
-fn engine_install(binary: &Path) -> (PathBuf, Vec<Companion>) {
+fn engine_install(binary: &Path) -> PathBuf {
     let packaged = termorcharness_sandbox::is_script(binary)
         || (package_root(binary).is_none()
             && binary
                 .ancestors()
                 .any(|a| a.file_name().is_some_and(|n| n == "node_modules")));
     if packaged {
-        (binary.to_path_buf(), Vec::new())
+        binary.to_path_buf()
     } else {
         native_install(binary)
     }
@@ -385,15 +356,10 @@ impl CodexConfig {
                     std::io::Error::other(format!("codex introuvable : {program:?}"))
                 })?;
                 // `releases/<version>/bin/codex`: the release holds codex-code-mode-host too.
-                let (install, companions) = engine_install(&binary);
+                let install = engine_install(&binary);
                 let tmp = self.codex_home.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
                 let mut profile = sandbox.profile(&install, std::slice::from_ref(&self.codex_home));
-                // The checked file alone is granted; a link's name only shows it.
-                for Companion { file, link } in companions {
-                    profile.named.extend(link.map(|link| (link, file.clone())));
-                    profile.readable.push(file);
-                }
                 profile.denied.extend(excluded.map(Path::to_path_buf));
                 let mut command = termorcharness_sandbox::command(&binary, &args, &profile)
                     .map_err(std::io::Error::other)?;
@@ -791,57 +757,11 @@ mod tests {
     }
 
     /// A native Codex straight in `~/.local/bin`, the data in `~/.local/share`: its
-    /// profile reads the binary and its named companions, never `~/.local` around the
-    /// data (so it launches), nor another `codex-*` file there, nor a companion's link
-    /// that leads out of the folder.
+    /// profile reads that one file, never `~/.local` around the data (so it launches),
+    /// nor a file beside it, a companion's name included, nor where a link there leads.
     #[cfg(unix)]
     #[test]
-    fn a_native_codex_beside_the_data_launches_with_its_named_companions_only() {
-        if termorcharness_sandbox::testing::backend_or_skip().is_none()
-            || termorcharness_sandbox::unwrapped()
-        {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let home = termorcharness_platform::canonicalize(dir.path()).unwrap();
-        let bin = home.join(".local/bin");
-        let data = home.join(".local/share/termorcharness");
-        for folder in [&bin, &data] {
-            std::fs::create_dir_all(folder).unwrap();
-        }
-        std::fs::copy("/bin/true", bin.join("codex")).unwrap();
-        std::fs::write(bin.join("codex-code-mode-host"), "").unwrap();
-        std::fs::write(bin.join("codex-other-tool"), "").unwrap();
-        let mut config = CodexConfig::isolated(&data);
-        config.program = vec![bin.join("codex").into_os_string()];
-        config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
-            denied: vec![data.clone()],
-            ..Default::default()
-        });
-        // The profile and its check, without the model catalog a real Codex prints.
-        config.base_command(&["app-server"]).unwrap();
-        let (install, companions) = native_install(&bin.join("codex"));
-        assert_eq!(install, bin.join("codex"));
-        assert_eq!(
-            companions,
-            [Companion {
-                file: bin.join("codex-code-mode-host"),
-                link: None
-            }]
-        );
-        // A companion's link out of the folder: never what it leads to.
-        let private = home.join("private");
-        std::fs::write(&private, "secret").unwrap();
-        std::fs::remove_file(bin.join("codex-code-mode-host")).unwrap();
-        std::os::unix::fs::symlink(&private, bin.join("codex-code-mode-host")).unwrap();
-        assert!(native_install(&bin.join("codex")).1.is_empty());
-    }
-
-    /// A companion that is a link to a file of its own folder (`~/.local/bin`, hidden with
-    /// the home): the program launched under the engine profile opens it by its name.
-    #[cfg(unix)]
-    #[test]
-    fn a_linked_companion_is_opened_by_its_name_under_the_engine_profile() {
+    fn a_lone_native_codex_reads_its_own_file_only() {
         if termorcharness_sandbox::testing::backend_or_skip().is_none()
             || termorcharness_sandbox::unwrapped()
         {
@@ -862,41 +782,29 @@ mod tests {
         std::fs::copy("/usr/bin/grep", bin.join("codex")).unwrap();
         std::fs::write(bin.join("real-host"), "host-ok").unwrap();
         std::os::unix::fs::symlink("real-host", bin.join("codex-code-mode-host")).unwrap();
+        assert_eq!(native_install(&bin.join("codex")), bin.join("codex"));
         let mut config = CodexConfig::isolated(&data);
         config.program = vec![bin.join("codex").into_os_string()];
-        // The temporary home stands for the user's: denied, so hidden around what is shown.
+        // The temporary home stands for the user's: denied around what is granted.
         config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
-            denied: vec![home.clone()],
+            denied: vec![home.clone(), data.clone()],
             ..Default::default()
         });
-        let companion = bin.join("codex-code-mode-host");
-        let read = |config: &CodexConfig| {
-            let mut command = config
-                .base_command(&["-e", "", companion.to_str().unwrap()])
-                .unwrap();
-            let args: Vec<_> = command.get_args().map(ToOwned::to_owned).collect();
-            let output = command.stdin(std::process::Stdio::null()).output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "host-ok");
-            args
+        let read = |file: &Path| {
+            config
+                .base_command(&["-e", "", file.to_str().unwrap()])
+                .unwrap()
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
         };
-        let args = read(&config);
-        // The checked file is the only grant; the link's name only shows it.
-        let pairs: Vec<_> = args.windows(2).collect();
-        assert!(pairs
-            .iter()
-            .any(|w| w[0] == "--read" && w[1] == bin.join("real-host").as_os_str()));
-        assert!(!pairs
-            .iter()
-            .any(|w| w[0] == "--read" && w[1] == companion.as_os_str()));
-        assert!(args
-            .windows(3)
-            .any(|w| w[0] == "--name" && w[1] == companion.as_os_str()));
-        // Through two links of the folder, the name still leads to the file.
-        std::fs::remove_file(&companion).unwrap();
-        std::os::unix::fs::symlink("middle", &companion).unwrap();
-        std::os::unix::fs::symlink("real-host", bin.join("middle")).unwrap();
-        read(&config);
+        // It launches and reads its own file; the companion, by any name, is not granted.
+        assert!(read(&bin.join("codex")).status.success());
+        for beside in ["codex-code-mode-host", "real-host"] {
+            let output = read(&bin.join(beside));
+            assert!(!output.status.success(), "{beside} : {output:?}");
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("host-ok"));
+        }
     }
 
     /// A Codex package chosen inside a global `node_modules` (`vendor/<target>/bin/codex`,
@@ -911,10 +819,10 @@ mod tests {
         std::fs::write(package.join(PACKAGE_MANIFEST), "{}").unwrap();
         let binary = package.join("bin/codex");
         std::fs::write(&binary, "").unwrap();
-        assert_eq!(engine_install(&binary), (package.clone(), Vec::new()));
+        assert_eq!(engine_install(&binary), package);
         // Without its manifest, the program as a package manager installed it.
         std::fs::remove_file(package.join(PACKAGE_MANIFEST)).unwrap();
-        assert_eq!(engine_install(&binary), (binary, Vec::new()));
+        assert_eq!(engine_install(&binary), binary);
     }
 
     /// A Codex package (termorcharness's copy in `runtime/codex/<version>`, its manifest

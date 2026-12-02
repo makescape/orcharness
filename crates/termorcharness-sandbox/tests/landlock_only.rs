@@ -80,7 +80,6 @@ fn profile(tree: &Tree) -> SandboxProfile {
         git_protected: Vec::new(),
         windows_guard: false,
         linux_absent_guard: None,
-        named: Vec::new(),
         readable: vec![tree.task.clone()],
         denied: default_denied_roots(),
         services: Services::None,

@@ -80,14 +80,10 @@ pub(crate) fn loopback_up() -> Result<(), String> {
 }
 
 /// Covers each denied root with an empty read-only tmpfs, then binds back the
-/// paths of `shown` beneath it, at the same place, and each file of `named` at its
-/// name. A denied root inside a shown path stays as it is: hiding it would hide the
-/// path too, and Landlock still refuses its content.
-pub(crate) fn hide(
-    denied: &[PathBuf],
-    shown: &[PathBuf],
-    named: &[(PathBuf, PathBuf)],
-) -> Result<(), String> {
+/// paths of `shown` beneath it, at the same place. A denied root inside a shown
+/// path stays as it is: hiding it would hide the path too, and Landlock still
+/// refuses its content.
+pub(crate) fn hide(denied: &[PathBuf], shown: &[PathBuf]) -> Result<(), String> {
     let cwd = std::env::current_dir().ok();
     let mut roots: Vec<&PathBuf> = denied.iter().filter(|root| root.is_dir()).collect();
     roots.sort_by_key(|root| root.as_os_str().len());
@@ -111,14 +107,7 @@ pub(crate) fn hide(
         // A path given twice (readable and writable) is bound once.
         beneath.sort();
         beneath.dedup();
-        // A name inside a shown folder is there already, as the link it is.
-        let names: Vec<&(PathBuf, PathBuf)> = named
-            .iter()
-            .filter(|(name, _)| name.starts_with(root))
-            .filter(|(name, _)| !shown.iter().any(|path| name.starts_with(path)))
-            .collect();
-        cover(root, &beneath, &names)
-            .map_err(|e| format!("dossier masqué {} : {e}", root.display()))?;
+        cover(root, &beneath).map_err(|e| format!("dossier masqué {} : {e}", root.display()))?;
         covered.push(root);
     }
     // The launcher's folder may have been covered: go back to it through the
@@ -129,17 +118,11 @@ pub(crate) fn hide(
     Ok(())
 }
 
-fn cover(root: &Path, beneath: &[&PathBuf], names: &[&(PathBuf, PathBuf)]) -> std::io::Result<()> {
-    // Opened before the tmpfs hides them; bound from the descriptor after. A name is
-    // given the descriptor of its file, the one Landlock grants, never a link's.
+fn cover(root: &Path, beneath: &[&PathBuf]) -> std::io::Result<()> {
+    // Opened before the tmpfs hides them; bound from the descriptor after.
     let held: Vec<(&PathBuf, OwnedFd, bool)> = beneath
         .iter()
         .map(|path| Ok((*path, path_fd(path)?, path.is_dir())))
-        .chain(
-            names
-                .iter()
-                .map(|(name, file)| Ok((name, path_fd(file)?, false))),
-        )
         .collect::<std::io::Result<_>>()?;
     let target = c_path(root)?;
     let flags = libc::MS_NOSUID | libc::MS_NODEV;

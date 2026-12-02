@@ -23,10 +23,6 @@ const LANDLOCK_ONLY: &str = "--landlock-only";
 pub(crate) struct Plan {
     pub writable: Vec<PathBuf>,
     pub readable: Vec<PathBuf>,
-    /// Files of `readable` shown under another name too, `(name, file)`: a companion a
-    /// program opens by the name of its link. Only made visible beneath a hidden root
-    /// (`ns::hide`), never granted: Landlock grants the file alone.
-    pub named: Vec<(PathBuf, PathBuf)>,
     /// Bound read-only over themselves in the child's mount namespace.
     pub protected: Vec<PathBuf>,
     /// Worktrees whose `.git` the launcher holds as it finds it (`ns::protect_git`).
@@ -77,7 +73,6 @@ impl Plan {
         Plan {
             writable: Vec::new(),
             readable: Vec::new(),
-            named: Vec::new(),
             protected: Vec::new(),
             git: Vec::new(),
             absent: Vec::new(),
@@ -110,11 +105,6 @@ impl Plan {
                 args.push(flag.into());
                 args.push(path.clone().into_os_string());
             }
-        }
-        for (name, file) in &self.named {
-            args.push("--name".into());
-            args.push(name.clone().into_os_string());
-            args.push(file.clone().into_os_string());
         }
         if let Some(record) = &self.record {
             args.push("--absent-record".into());
@@ -170,10 +160,6 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
         match flag.to_str() {
             Some("--write") => plan.writable.push(value.into()),
             Some("--read") => plan.readable.push(value.into()),
-            Some("--name") => {
-                let file = args.next().ok_or("fichier manquant après --name")?;
-                plan.named.push((value.into(), file.into()));
-            }
             Some("--protect") => plan.protected.push(value.into()),
             Some("--protect-git") => plan.git.push(value.into()),
             Some("--protect-absent") => plan.absent.push(value.into()),
@@ -210,7 +196,6 @@ mod tests {
         let plan = Plan {
             writable: vec!["/w/a b".into(), "/w/c".into()],
             readable: vec!["/r".into()],
-            named: vec![("/h/bin/host".into(), "/h/bin/real-host".into())],
             protected: vec!["/w/a b/.env".into()],
             git: vec!["/w/a b".into()],
             absent: Vec::new(),
@@ -257,7 +242,6 @@ mod tests {
         let plan = Plan {
             writable: vec!["/scratch".into()],
             readable: vec!["/task".into()],
-            named: Vec::new(),
             protected: vec!["/scratch/.env".into()],
             git: Vec::new(),
             absent: Vec::new(),

@@ -50,9 +50,9 @@ Per platform, for the kernel:
   prefix or a skills folder around the data directory, or a task folder that is the home itself, fails closed with a
   French message instead of handing the child what it holds. A native Codex is granted its whole package when it is one
   (its root holds `codex-package.json`: termorcharness's copy in `runtime/codex/<version>`, the standalone
-  installer's releases), else its binary and its named companions (`codex-code-mode-host`), each a regular file of
-  its folder once links are resolved (a companion's link only gives its name to the checked file, which the Linux
-  launcher shows there beneath a hidden root: never a grant of its own), never the folder above nor where a link there leads elsewhere. Linux keeps the system
+  installer's releases, a `vendor/<target>` inside `node_modules`), else the one regular file its path resolves to,
+  never the folder above nor a file beside it: a lone binary gets no companion file (`codex-code-mode-host`), and a
+  package install is the supported way to have them. Linux keeps the system
   denied roots not made yet (`/run/user`, `/run/media`), so that `/run` is never granted whole; a relative denied
   root is judged from the current folder. On Windows the user's profile, as the system gives it for the
   process token (`GetUserProfileDirectoryW`) and as `USERPROFILE` says, and every user's (`%SystemDrive%\Users`) are
