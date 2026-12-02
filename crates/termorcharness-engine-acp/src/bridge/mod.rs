@@ -316,14 +316,14 @@ mod unix {
 }
 
 #[cfg(test)]
-mod result_tests {
+pub(crate) mod result_tests {
     use super::tool_result;
     use serde_json::json;
     use termorcharness_core::engine::ToolResult;
     use termorcharness_core::image::ToolImage;
 
     /// A complete 2x1 PNG, enough for `ToolImage::check`.
-    fn png() -> Vec<u8> {
+    pub(crate) fn png() -> Vec<u8> {
         let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut chunk = |kind: &[u8], body: &[u8]| {
             data.extend_from_slice(&(body.len() as u32).to_be_bytes());

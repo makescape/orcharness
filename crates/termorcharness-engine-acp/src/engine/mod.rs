@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use termorcharness_core::engine::{
     Engine, EngineError, EngineExit, EngineStep, ModelChoice, ToolResult,
 };
+use termorcharness_core::image::ToolImage;
 use termorcharness_core::permissions::PermissionMode;
 
 pub(crate) mod turn;
@@ -116,6 +117,9 @@ pub struct AcpEngine {
     /// The running turn's stop ([`Engine::watch_stop`]), watched once the agent showed
     /// its provider took the prompt.
     stop_probe: termorcharness_core::engine::StopProbe,
+    /// The images the user joined to the next prompt ([`Engine::attach_images`]), kept
+    /// only when the agent takes images in a prompt (`promptCapabilities.image`).
+    images: Vec<ToolImage>,
 }
 
 impl AcpEngine {
@@ -174,6 +178,7 @@ impl AcpEngine {
             failed: None,
             refusal: None,
             stop_probe: Default::default(),
+            images: Vec::new(),
         })
     }
 
@@ -529,7 +534,26 @@ impl Engine for AcpEngine {
         Ok(())
     }
 
+    /// Kept for the next prompt when the agent says it takes images
+    /// (`agentCapabilities.promptCapabilities.image`, ACP's baseline being text only);
+    /// otherwise refused before anything is sent, as by default.
+    fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+        if !images.is_empty()
+            && self.init["agentCapabilities"]["promptCapabilities"]["image"] != true
+        {
+            return Err(EngineError(format!(
+                "{} ne prend pas d’image jointe à un message (son initialize n’annonce pas \
+                 promptCapabilities.image)",
+                self.config.agent.name
+            )));
+        }
+        self.images = images;
+        Ok(())
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        // Taken before anything can fail: a prompt that never left keeps none for the next.
+        let images = std::mem::take(&mut self.images);
         self.prompt_accepted = false;
         self.model_refused = false;
         if let Some(reason) = &self.stopped {
@@ -553,6 +577,10 @@ impl Engine for AcpEngine {
             prompt.push(json!({ "type": "text", "text": RESUMED }));
         }
         prompt.push(json!({ "type": "text", "text": consigne }));
+        // ACP `image` content blocks after the text, as Codex gets them.
+        prompt.extend(images.iter().map(
+            |image| json!({ "type": "image", "mimeType": image.mime_type, "data": image.base64() }),
+        ));
         let session = self.session.as_ref().expect("opened above").id.clone();
         let id = self
             .process()?
@@ -562,6 +590,10 @@ impl Engine for AcpEngine {
             )
             .map_err(err)?;
         self.prompt = Some(id);
+        if !images.is_empty() {
+            self.steps
+                .push_back(termorcharness_core::engine::user_images(&images));
+        }
         self.text.clear();
         self.thought.clear();
         self.message_id = None;
