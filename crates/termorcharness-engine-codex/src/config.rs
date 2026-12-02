@@ -178,8 +178,9 @@ const COMPANIONS: &[&str] = &["codex-code-mode-host"];
 /// What of a native Codex its profile reads: its whole package when it is one (its
 /// root holds [`PACKAGE_MANIFEST`]), else the binary and its named [`COMPANIONS`] beside
 /// it (`~/.local/bin/codex`, `C:\Tools\codex.exe`), each a regular file of that folder
-/// once its links are resolved: never the folder above, which may hold anything (the
-/// data, a home, a drive), nor what a link there leads to elsewhere.
+/// once its links are resolved, and a companion's link by its own name too, since Codex
+/// opens it by that name: never the folder above, which may hold anything (the data, a
+/// home, a drive), nor what a link there leads to elsewhere.
 fn native_install(binary: &Path) -> (PathBuf, Vec<PathBuf>) {
     let bin = binary.parent();
     let package = bin
@@ -196,9 +197,13 @@ fn native_install(binary: &Path) -> (PathBuf, Vec<PathBuf>) {
                 .iter()
                 .filter_map(|name| {
                     let named = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-                    let target = termorcharness_platform::canonicalize(named).ok()?;
-                    (target.starts_with(&resolved_bin) && target.is_file()).then_some(target)
+                    let target = termorcharness_platform::canonicalize(&named).ok()?;
+                    let linked = std::fs::symlink_metadata(&named).ok()?.is_symlink();
+                    (target.starts_with(&resolved_bin) && target.is_file())
+                        .then(|| [Some(target), linked.then_some(named)])
                 })
+                .flatten()
+                .flatten()
                 .collect()
         })
         .unwrap_or_default();
@@ -800,6 +805,49 @@ mod tests {
         std::fs::remove_file(bin.join("codex-code-mode-host")).unwrap();
         std::os::unix::fs::symlink(&private, bin.join("codex-code-mode-host")).unwrap();
         assert!(native_install(&bin.join("codex")).1.is_empty());
+    }
+
+    /// A companion that is a link to a file of its own folder (`~/.local/bin`, hidden with
+    /// the home): the program launched under the engine profile opens it by its name.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_companion_is_opened_by_its_name_under_the_engine_profile() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_sandbox::unwrapped()
+        {
+            return;
+        }
+        // A native program that prints the file it is given, standing in for Codex.
+        if !Path::new("/usr/bin/grep").is_file() {
+            termorcharness_sandbox::testing::skip("pas de /usr/bin/grep pour lire sous le profil");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let bin = home.join(".local/bin");
+        let data = home.join(".local/share/termorcharness");
+        for folder in [&bin, &data] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::copy("/usr/bin/grep", bin.join("codex")).unwrap();
+        std::fs::write(bin.join("real-host"), "host-ok").unwrap();
+        std::os::unix::fs::symlink("real-host", bin.join("codex-code-mode-host")).unwrap();
+        let mut config = CodexConfig::isolated(&data);
+        config.program = vec![bin.join("codex").into_os_string()];
+        // The temporary home stands for the user's: denied, so hidden around what is shown.
+        config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
+            denied: vec![home.clone()],
+            ..Default::default()
+        });
+        let companion = bin.join("codex-code-mode-host");
+        let output = config
+            .base_command(&["-e", "", companion.to_str().unwrap()])
+            .unwrap()
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "host-ok");
     }
 
     /// A Codex package (termorcharness's copy in `runtime/codex/<version>`, its manifest

@@ -119,17 +119,28 @@ pub(crate) fn hide(denied: &[PathBuf], shown: &[PathBuf]) -> Result<(), String> 
 }
 
 fn cover(root: &Path, beneath: &[&PathBuf]) -> std::io::Result<()> {
-    // Opened before the tmpfs hides them; bound from the descriptor after.
-    let held: Vec<(&PathBuf, OwnedFd, bool)> = beneath
+    // Opened before the tmpfs hides them; bound from the descriptor after. A link is
+    // read instead and made again: it leads where it led, to what is shown there.
+    let held: Vec<(&PathBuf, OwnedFd, bool, Option<PathBuf>)> = beneath
         .iter()
-        .map(|path| Ok((*path, path_fd(path)?, path.is_dir())))
+        .map(|path| {
+            let link = std::fs::symlink_metadata(path)?
+                .is_symlink()
+                .then(|| std::fs::read_link(path))
+                .transpose()?;
+            Ok((*path, path_fd(path)?, path.is_dir(), link))
+        })
         .collect::<std::io::Result<_>>()?;
     let target = c_path(root)?;
     let flags = libc::MS_NOSUID | libc::MS_NODEV;
     mount(Some(c"tmpfs"), &target, Some(c"tmpfs"), flags)?;
-    for (path, fd, is_dir) in &held {
+    for (path, fd, is_dir, link) in &held {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        if let Some(link) = link {
+            std::os::unix::fs::symlink(link, path)?;
+            continue;
         }
         if *is_dir {
             std::fs::create_dir(path)?;

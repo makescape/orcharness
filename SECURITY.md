@@ -51,7 +51,8 @@ Per platform, for the kernel:
   French message instead of handing the child what it holds. A native Codex is granted its whole package when it is one
   (its root holds `codex-package.json`: termorcharness's copy in `runtime/codex/<version>`, the standalone
   installer's releases), else its binary and its named companions (`codex-code-mode-host`), each a regular file of
-  its folder once links are resolved, never the folder above nor where a link there leads. Linux keeps the system
+  its folder once links are resolved (a companion's link keeps its own name too, made again by the Linux launcher
+  beneath a hidden root), never the folder above nor where a link there leads elsewhere. Linux keeps the system
   denied roots not made yet (`/run/user`, `/run/media`), so that `/run` is never granted whole; a relative denied
   root is judged from the current folder. On Windows the user's profile (`USERPROFILE`) and every user's
   (`%SystemDrive%\Users`) are denied roots, failing closed when `USERPROFILE` is unset or wrong: an AppContainer
