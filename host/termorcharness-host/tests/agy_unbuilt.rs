@@ -1,19 +1,21 @@
 //! A build without the feature `agy` knows no Antigravity: every call that names an
 //! engine refuses `agy`, no listing shows it (an agy instance an agy build saved
-//! included), and a fake `agy` on `PATH` (and in `TERMORCHARNESS_AGY`) that writes a marker
-//! is never run. On every platform. A binary of its own, as it sets `PATH` for its whole
-//! process.
+//! included), and a fake `agy` that writes a marker is never run: found on the login
+//! `PATH` first, then named by `TERMORCHARNESS_AGY`. On every platform. A binary of its own,
+//! as it sets `PATH` for its whole process.
 #![cfg(not(feature = "agy"))]
 #[cfg(unix)]
 #[path = "../../../tests/support/executable.rs"]
 mod executable_fixture;
 use serde_json::{json, Value};
+use std::path::Path;
 use termorcharness_host::rpc::dispatch;
 use termorcharness_host::HarnessHost;
 
 #[test]
 fn agy_is_unknown_everywhere_and_never_runs() {
-    let dir = tempfile::tempdir().unwrap();
+    // Outside the temporary directory, which the login `PATH` leaves out.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let marker = dir.path().join("agy-ran");
@@ -47,7 +49,7 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     let mut paths = vec![bin.clone()];
     paths.extend(std::env::split_paths(&path));
     std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
-    std::env::set_var("TERMORCHARNESS_AGY", &agy);
+    std::env::remove_var("TERMORCHARNESS_AGY");
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     // Saved by a build with agy (renamed, so kept in the book), beside an instance of an
@@ -64,7 +66,32 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     )
     .unwrap();
     let host = HarnessHost::open(data.clone());
-    let call = |method: &str, params: Value| dispatch(&host, method, params);
+
+    // Discovery on the login `PATH`, as a machine that installed agy: the fake is what it
+    // finds. Shadowed by an agy installed earlier on it, the marker could not witness that
+    // path, so that half is skipped with why.
+    let login = termorcharness_platform::shell_path::login_path();
+    let found = termorcharness_platform::shell_path::find_all("agy", &login);
+    match found.first() {
+        Some(first) if first == &agy => every_path(&host, &repo, &data),
+        _ => termorcharness_sandbox::testing::skip(format_args!(
+            "un autre agy précède le faux sur le PATH de connexion ({found:?})"
+        )),
+    }
+    // Named by its variable, which wins over the `PATH`.
+    std::env::set_var("TERMORCHARNESS_AGY", &agy);
+    every_path(&host, &repo, &data);
+
+    assert!(
+        !marker.exists(),
+        "agy lancé : {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+}
+
+/// Every call that names agy, and every listing.
+fn every_path(host: &HarnessHost, repo: &Path, data: &Path) {
+    let call = |method: &str, params: Value| dispatch(host, method, params);
 
     let unknown = |method: &str, params: Value| {
         let refused = call(method, params).unwrap_err();
@@ -107,11 +134,11 @@ fn agy_is_unknown_everywhere_and_never_runs() {
 
     // The listings: the registry, its places, its provider instances and the activity.
     let engines = call("harness_engines", json!({})).unwrap();
-    assert!(!engines.to_string().contains("agy"), "{engines}");
+    assert!(!names_agy(&engines), "{engines}");
     let places = call("harness_engine_places", json!({})).unwrap();
-    assert!(!places.to_string().contains("agy"), "{places}");
+    assert!(!names_agy(&places), "{places}");
     let instances = call("harness_provider_instances", json!({})).unwrap();
-    assert!(!instances.to_string().contains("agy"), "{instances}");
+    assert!(!names_agy(&instances), "{instances}");
     assert!(instances.to_string().contains("grok-perso"), "{instances}");
     let book = std::fs::read_to_string(data.join("providers.json")).unwrap();
     assert!(
@@ -123,11 +150,13 @@ fn agy_is_unknown_everywhere_and_never_runs() {
         json!({ "sinceMs": 0, "utcOffsetMinutes": 0 }),
     )
     .unwrap();
-    assert!(!activity.to_string().contains("agy"), "{activity}");
+    assert!(!names_agy(&activity), "{activity}");
+}
 
-    assert!(
-        !marker.exists(),
-        "agy lancé : {}",
-        std::fs::read_to_string(&marker).unwrap_or_default()
-    );
+/// Whether a listing names agy: as an id, a name or an event kind, not inside a path.
+fn names_agy(listing: &Value) -> bool {
+    let text = listing.to_string();
+    ["\"agy\"", "Antigravity", "engine.agy."]
+        .iter()
+        .any(|name| text.contains(name))
 }
