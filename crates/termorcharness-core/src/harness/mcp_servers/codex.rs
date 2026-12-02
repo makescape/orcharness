@@ -1,455 +1,195 @@
-//! The `[mcp_servers.<name>]` tables of Codex's own `config.toml`, turned into the
-//! common `mcpServers` format ([`super::format`]). Only the part of TOML these tables
-//! are written in is read, without a TOML library: tables and dotted keys, basic and
-//! literal strings, arrays of strings (on several lines too), inline tables of
-//! strings, booleans and numbers. A server written any other way is left out with its
-//! reason, never guessed; the rest of the file is not read.
+//! The `mcp_servers` of Codex's own `config.toml`, turned into the common
+//! `mcpServers` format ([`super::format`]). The file is read by the `toml` crate, so
+//! every TOML form Codex reads is read here too: `[mcp_servers.<name>]` tables, dotted
+//! keys at any level, inline tables, multi-line strings. A file that is not TOML is
+//! refused whole, as Codex refuses it; a server written otherwise than Codex's schema
+//! is left out with its reason, never guessed.
 //!
-//! Codex's keys: `command`, `args`, `env`, `env_vars` (variables passed through), `url`,
-//! `http_headers`, `env_http_headers` (a header from a variable), `bearer_token_env_var`
-//! and `enabled`. Others (timeouts, `cwd`, tool lists) are ignored: every call still
-//! goes through the policy. A reason names the line and the field, never any text of
-//! the file: a value may be a secret.
+//! Codex's keys: `command`, `args`, `env`, `env_vars` (variables passed through, each
+//! a name or a `{ name, source = "local" }` table), `url`, `http_headers`,
+//! `env_http_headers` (a header from a variable), `bearer_token_env_var` and
+//! `enabled`. Others (timeouts, `cwd`, tool lists) are ignored: every call still goes
+//! through the policy. A reason names the line, the column or the field, never any
+//! text of the file: a value may be a secret.
 //!
-//! [`entries`] is the whole of this source, so that another reader (a TOML library,
-//! `codex mcp list --json`) can take its place.
+//! [`entries`] is the whole of this source, so that another reader
+//! (`codex mcp list --json`) can take its place.
 use super::format::Entry;
 use serde_json::{json, Map, Value};
-
-/// A value as these tables write it.
-#[derive(Debug, Clone, PartialEq)]
-enum Toml {
-    Text(String),
-    Bool(bool),
-    Number,
-    Array(Vec<String>),
-    Table(Vec<(String, String)>),
-}
+use toml::de::{DeTable, DeValue};
+use toml::Spanned;
 
 /// A server by its name, checked or why not.
 pub(super) type Named = (String, Result<Entry, String>);
 
-/// A key of a server, its value and its line.
-type Key = (Vec<String>, Toml, usize);
-/// A server as read so far: its keys, or why it is left out.
-type Found = (String, Result<Vec<Key>, String>);
-
 /// Each server of Codex's `config.toml` `text` in its order, checked as any declared
-/// server is ([`Entry::parse`]), or why not, in French.
-pub(super) fn entries(text: &str) -> Vec<Named> {
-    servers(text)
-        .into_iter()
+/// server is ([`Entry::parse`]), or why not, in French. A `text` that is not TOML, or
+/// whose `mcp_servers` is not a table, has no server: the reason gives its position.
+pub(super) fn entries(text: &str) -> Result<Vec<Named>, String> {
+    // Never the parser's message: it may quote a key or a value of the file.
+    let root = DeTable::parse(text).map_err(|error| match error.span() {
+        Some(span) => {
+            let (line, column) = position(text, span.start);
+            format!("TOML illisible ligne {line}, colonne {column}")
+        }
+        None => "TOML illisible".to_owned(),
+    })?;
+    let Some((_, servers)) = root
+        .get_ref()
+        .iter()
+        .find(|(k, _)| *k.get_ref() == "mcp_servers")
+    else {
+        return Ok(Vec::new());
+    };
+    let DeValue::Table(table) = servers.get_ref() else {
+        return Err(format!(
+            "{} : mcp_servers n'est pas une table",
+            line(text, servers)
+        ));
+    };
+    Ok(table
+        .iter()
         .map(|(name, server)| {
-            let entry = server.and_then(|server| Entry::parse(&name, &server));
+            let name = name.get_ref().to_string();
+            let entry = common(text, server).and_then(|server| Entry::parse(&name, &server));
             (name, entry)
         })
-        .collect()
+        .collect())
 }
 
-/// Each server of `text` in its order: its `mcpServers` value, or why not.
-fn servers(text: &str) -> Vec<(String, Result<Value, String>)> {
-    let mut servers: Vec<Found> = Vec::new();
-    let mut table: Vec<String> = Vec::new();
-    let mut lines = text.lines().enumerate();
-    while let Some((index, line)) = lines.next() {
-        let number = index + 1;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            table = match header(trimmed) {
-                Ok(path) => path,
-                Err(reason) => {
-                    // An array of tables, or a header not read: of a server, it is left out.
-                    let path = trimmed.trim_start_matches('[');
-                    if let Some(name) = path
-                        .strip_prefix("mcp_servers.")
-                        .and_then(|rest| keys(rest.trim_end_matches(']')).ok())
-                        .and_then(|keys| keys.first().cloned())
-                    {
-                        fail(&mut servers, &name, format!("ligne {number} : {reason}"));
-                    }
-                    vec![String::new()]
-                }
-            };
-            if table.len() >= 2 && table[0] == "mcp_servers" {
-                entry(&mut servers, &table[1]);
-            }
-            continue;
-        }
-        let in_servers = table.first().is_some_and(|t| t == "mcp_servers");
-        let statement = complete(line, &mut lines);
-        if !in_servers {
-            continue;
-        }
-        let parsed = statement.and_then(|statement| assignment(&statement));
-        let (mut key, value) = match parsed {
-            Ok(parsed) => parsed,
-            Err(reason) => {
-                if let Some(name) = table.get(1) {
-                    fail(&mut servers, name, format!("ligne {number} : {reason}"));
-                }
-                continue;
-            }
-        };
-        let mut path: Vec<String> = table[1..].to_vec();
-        path.append(&mut key);
-        // `[mcp_servers]` then `name.command = …`.
-        let Some(name) = path.first().cloned() else {
-            continue;
-        };
-        entry(&mut servers, &name);
-        if let Some((_, Ok(keys))) = servers.iter_mut().find(|(n, _)| *n == name) {
-            keys.push((path[1..].to_vec(), value, number));
-        }
-    }
-    servers
-        .into_iter()
-        .map(|(name, keys)| {
-            let server = keys.and_then(|keys| common(&keys));
-            (name, server)
-        })
-        .collect()
+/// Line and column, from 1, of the byte `offset` of `text`.
+fn position(text: &str, offset: usize) -> (usize, usize) {
+    let before = &text[..offset.min(text.len())];
+    let start = before.rfind('\n').map_or(0, |n| n + 1);
+    (
+        before.matches('\n').count() + 1,
+        before[start..].chars().count() + 1,
+    )
 }
 
-fn entry(servers: &mut Vec<Found>, name: &str) {
-    if !servers.iter().any(|(n, _)| n == name) {
-        servers.push((name.to_owned(), Ok(Vec::new())));
-    }
+/// `ligne N` of a value of `text`.
+fn line(text: &str, value: &Spanned<DeValue>) -> String {
+    format!("ligne {}", position(text, value.span().start).0)
 }
 
-fn fail(servers: &mut Vec<Found>, name: &str, reason: String) {
-    entry(servers, name);
-    if let Some((_, keys)) = servers.iter_mut().find(|(n, _)| n == name) {
-        if keys.is_ok() {
-            *keys = Err(reason);
+/// A server's table in the common format.
+fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
+    let at = |value: &Spanned<DeValue>| line(text, value);
+    let fields = match server.get_ref() {
+        DeValue::Table(fields) => fields,
+        DeValue::Array(_) => return Err(format!("{} : tableau de tables non lu", at(server))),
+        _ => return Err(format!("{} : une table est attendue", at(server))),
+    };
+    // The field only: a key under `env` or a header may say more than its name.
+    let string = |value: &Spanned<DeValue>, key: &str| match value.get_ref().as_str() {
+        Some(text) => Ok(text.to_owned()),
+        None => Err(format!("{} : {key} attend une chaîne", at(value))),
+    };
+    let strings = |value: &Spanned<DeValue>, key: &str| -> Result<Vec<(String, String)>, String> {
+        match value.get_ref() {
+            DeValue::Table(pairs) => pairs
+                .iter()
+                .map(|(name, value)| Ok((name.get_ref().to_string(), string(value, key)?)))
+                .collect(),
+            _ => Err(format!("{} : {key} attend une table de chaînes", at(value))),
         }
-    }
-}
-
-/// The server's keys in the common format.
-fn common(keys: &[Key]) -> Result<Value, String> {
-    let mut server = Map::new();
+    };
+    let mut out = Map::new();
     let mut env = Map::new();
     let mut headers = Map::new();
-    for (path, value, line) in keys {
-        // The field only: a key under `env` or a header may say more than its name.
-        let key = path.first().map_or("", String::as_str);
-        let text = |value: &Toml, key: &str| match value {
-            Toml::Text(text) => Ok(text.clone()),
-            _ => Err(format!("ligne {line} : {key} attend une chaîne")),
-        };
-        match (
-            path.iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .as_slice(),
-            value,
-        ) {
-            (["command"], _) => {
-                server.insert("command".into(), json!(text(value, key)?));
+    for (key, value) in fields {
+        let key = key.get_ref().as_ref();
+        match key {
+            "command" | "url" => {
+                out.insert(key.into(), json!(string(value, key)?));
             }
-            (["url"], _) => {
-                server.insert("url".into(), json!(text(value, key)?));
+            "args" => {
+                let DeValue::Array(args) = value.get_ref() else {
+                    return Err(format!("{} : args attend un tableau de chaînes", at(value)));
+                };
+                let args = args
+                    .iter()
+                    .map(|arg| string(arg, key))
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.insert("args".into(), json!(args));
             }
-            (["args"], Toml::Array(args)) => {
-                server.insert("args".into(), json!(args));
-            }
-            (["enabled"], Toml::Bool(enabled)) => {
-                if !enabled {
-                    server.insert("disabled".into(), json!(true));
+            "enabled" => match value.get_ref().as_bool() {
+                Some(true) => {}
+                Some(false) => {
+                    out.insert("disabled".into(), json!(true));
+                }
+                None => return Err(format!("{} : enabled attend un booléen", at(value))),
+            },
+            "env" => {
+                for (variable, text) in strings(value, key)? {
+                    env.insert(variable, json!(text));
                 }
             }
-            (["env"], Toml::Table(pairs)) => {
-                env.extend(pairs.iter().map(|(k, v)| (k.clone(), json!(v))));
-            }
-            (["env", variable], _) => {
-                env.insert((*variable).to_owned(), json!(text(value, key)?));
-            }
-            (["env_vars"], Toml::Array(names)) => {
-                for variable in names {
+            "env_vars" => {
+                let DeValue::Array(names) = value.get_ref() else {
+                    return Err(format!("{} : env_vars attend un tableau", at(value)));
+                };
+                for item in names.iter() {
+                    let variable = env_var(text, item)?;
                     env.insert(variable.clone(), json!(format!("${{{variable}}}")));
                 }
             }
-            (["http_headers"], Toml::Table(pairs)) => {
-                headers.extend(pairs.iter().map(|(k, v)| (k.clone(), json!(v))));
-            }
-            (["http_headers", header], _) => {
-                headers.insert((*header).to_owned(), json!(text(value, key)?));
-            }
-            (["env_http_headers"], Toml::Table(pairs)) => {
-                for (header, variable) in pairs {
-                    headers.insert(header.clone(), json!(format!("${{{variable}}}")));
+            "http_headers" => {
+                for (header, text) in strings(value, key)? {
+                    headers.insert(header, json!(text));
                 }
             }
-            (["env_http_headers", header], _) => {
-                let variable = text(value, key)?;
-                headers.insert((*header).to_owned(), json!(format!("${{{variable}}}")));
+            "env_http_headers" => {
+                for (header, variable) in strings(value, key)? {
+                    headers.insert(header, json!(format!("${{{variable}}}")));
+                }
             }
-            (["bearer_token_env_var"], _) => {
-                let variable = text(value, key)?;
+            "bearer_token_env_var" => {
+                let variable = string(value, key)?;
                 headers.insert(
                     "Authorization".into(),
                     json!(format!("Bearer ${{{variable}}}")),
                 );
             }
-            (
-                ["command" | "url" | "args" | "enabled" | "env" | "env_vars" | "http_headers"
-                | "env_http_headers", ..],
-                _,
-            ) => return Err(format!("ligne {line} : {key} écrit d'une façon non lue")),
             _ => {}
         }
     }
     if !env.is_empty() {
-        server.insert("env".into(), Value::Object(env));
+        out.insert("env".into(), Value::Object(env));
     }
     if !headers.is_empty() {
-        server.insert("headers".into(), Value::Object(headers));
+        out.insert("headers".into(), Value::Object(headers));
     }
-    Ok(Value::Object(server))
+    Ok(Value::Object(out))
 }
 
-/// The keys of a table header `[a."b c".d]`.
-fn header(line: &str) -> Result<Vec<String>, String> {
-    if line.starts_with("[[") {
-        return Err("tableau de tables non lu".into());
-    }
-    let (inside, rest) = split_closing(&line[1..], ']')?;
-    if !is_end(rest) {
-        return Err("en-tête illisible".into());
-    }
-    keys(inside)
-}
-
-/// `inside` up to its closing `close` outside any string, and what follows.
-fn split_closing(inside: &str, close: char) -> Result<(&str, &str), String> {
-    let mut quote = None;
-    for (index, c) in inside.char_indices() {
-        match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(q), _) if c == q => quote = None,
-            (None, _) if c == close => return Ok((&inside[..index], &inside[index + 1..])),
-            _ => {}
-        }
-    }
-    Err(format!("{close} manquant"))
-}
-
-/// Nothing but blanks or a comment.
-fn is_end(rest: &str) -> bool {
-    let rest = rest.trim();
-    rest.is_empty() || rest.starts_with('#')
-}
-
-/// The dotted keys of `text`: `a.b`, `"a b".c`, `'a'`.
-fn keys(text: &str) -> Result<Vec<String>, String> {
-    let mut keys = Vec::new();
-    let mut rest = text.trim();
-    loop {
-        let (key, after) = match rest.chars().next() {
-            Some('"') => string(rest)?,
-            Some('\'') => literal(rest)?,
-            _ => {
-                let end = rest
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-                    .unwrap_or(rest.len());
-                if end == 0 {
-                    return Err("clé illisible".into());
+/// An item of `env_vars`: a variable's name, or `{ name, source = "local" }`. A
+/// `remote` source (Codex's executors) is not one this harness can pass through.
+fn env_var(text: &str, item: &Spanned<DeValue>) -> Result<String, String> {
+    let at = line(text, item);
+    match item.get_ref() {
+        DeValue::String(name) => Ok(name.to_string()),
+        DeValue::Table(fields) => {
+            let field = |wanted: &str| {
+                fields
+                    .iter()
+                    .find(|(k, _)| *k.get_ref() == wanted)
+                    .map(|(_, v)| v.get_ref())
+            };
+            match (field("name"), field("source")) {
+                (Some(DeValue::String(name)), None) => Ok(name.to_string()),
+                (Some(DeValue::String(name)), Some(DeValue::String(source)))
+                    if source.as_ref() == "local" =>
+                {
+                    Ok(name.to_string())
                 }
-                (rest[..end].to_owned(), &rest[end..])
-            }
-        };
-        keys.push(key);
-        let after = after.trim_start();
-        match after.strip_prefix('.') {
-            Some(next) => rest = next.trim_start(),
-            None if after.is_empty() => return Ok(keys),
-            None => return Err("clé illisible".into()),
-        }
-    }
-}
-
-/// A statement whole: an array may go on over the next lines.
-fn complete<'a>(
-    line: &str,
-    lines: &mut impl Iterator<Item = (usize, &'a str)>,
-) -> Result<String, String> {
-    if line.contains("\"\"\"") || line.contains("'''") {
-        // A multi-line string: skipped whole, its lines never read as tables.
-        let mark = if line.contains("\"\"\"") {
-            "\"\"\""
-        } else {
-            "'''"
-        };
-        if line.matches(mark).count() < 2 {
-            for (_, next) in lines.by_ref() {
-                if next.contains(mark) {
-                    break;
+                (Some(DeValue::String(_)), Some(_)) => {
+                    Err(format!("{at} : env_vars, seule la source local est lue"))
                 }
+                _ => Err(format!("{at} : env_vars attend un nom en chaîne")),
             }
         }
-        return Err("chaîne sur plusieurs lignes non lue".into());
-    }
-    let mut statement = line.to_owned();
-    while open_brackets(&statement) > 0 {
-        match lines.next() {
-            Some((_, next)) => {
-                statement.push('\n');
-                statement.push_str(next);
-            }
-            None => return Err("tableau non fermé".into()),
-        }
-    }
-    Ok(statement)
-}
-
-/// `[` not closed yet in `text`, outside strings and comments.
-fn open_brackets(text: &str) -> i32 {
-    let (mut depth, mut quote, mut comment, mut escaped) = (0, None, false, false);
-    for c in text.chars() {
-        match (quote, c) {
-            _ if comment => {
-                if c == '\n' {
-                    comment = false;
-                }
-            }
-            _ if escaped => escaped = false,
-            (None, '#') => comment = true,
-            (None, '"' | '\'') => quote = Some(c),
-            (Some('"'), '\\') => escaped = true,
-            (Some(q), _) if c == q => quote = None,
-            (None, '[') => depth += 1,
-            (None, ']') => depth -= 1,
-            _ => {}
-        }
-    }
-    depth
-}
-
-/// `key = value`.
-fn assignment(statement: &str) -> Result<(Vec<String>, Toml), String> {
-    let (key, value) = split_closing(statement, '=').map_err(|_| "ligne illisible".to_owned())?;
-    let (value, rest) = value_of(value.trim_start())?;
-    if !rest.lines().all(is_end) {
-        return Err("ligne illisible".into());
-    }
-    Ok((keys(key)?, value))
-}
-
-/// The value at the start of `text`, and what follows it.
-fn value_of(text: &str) -> Result<(Toml, &str), String> {
-    match text.chars().next() {
-        Some('"') => string(text).map(|(s, rest)| (Toml::Text(s), rest)),
-        Some('\'') => literal(text).map(|(s, rest)| (Toml::Text(s), rest)),
-        Some('[') => {
-            let mut items = Vec::new();
-            let mut rest = skip_blank(&text[1..]);
-            loop {
-                if let Some(after) = rest.strip_prefix(']') {
-                    return Ok((Toml::Array(items), after));
-                }
-                let (item, after) = match rest.chars().next() {
-                    Some('"') => string(rest)?,
-                    Some('\'') => literal(rest)?,
-                    _ => return Err("tableau autre que de chaînes non lu".into()),
-                };
-                items.push(item);
-                rest = skip_blank(after);
-                if let Some(after) = rest.strip_prefix(',') {
-                    rest = skip_blank(after);
-                }
-            }
-        }
-        Some('{') => {
-            let mut pairs = Vec::new();
-            let mut rest = text[1..].trim_start();
-            loop {
-                if let Some(after) = rest.strip_prefix('}') {
-                    return Ok((Toml::Table(pairs), after));
-                }
-                let (key, after) = split_closing(rest, '=')?;
-                let (value, after) = value_of(after.trim_start())?;
-                let Toml::Text(value) = value else {
-                    return Err("table en ligne autre que de chaînes non lue".into());
-                };
-                let key = keys(key)?;
-                if key.len() != 1 {
-                    return Err("clé pointée dans une table en ligne non lue".into());
-                }
-                pairs.push((key[0].clone(), value));
-                rest = after.trim_start();
-                if let Some(after) = rest.strip_prefix(',') {
-                    rest = after.trim_start();
-                }
-            }
-        }
-        Some('t') if text.starts_with("true") => Ok((Toml::Bool(true), &text[4..])),
-        Some('f') if text.starts_with("false") => Ok((Toml::Bool(false), &text[5..])),
-        Some(c) if c.is_ascii_digit() || c == '-' || c == '+' => {
-            let end = text
-                .find(|c: char| c.is_whitespace() || c == '#' || c == ',')
-                .unwrap_or(text.len());
-            Ok((Toml::Number, &text[end..]))
-        }
-        // Never the value in the reason: it may be a secret.
-        _ => Err("valeur non lue".into()),
-    }
-}
-
-/// Blanks, line ends and comments, as an array may hold between its items.
-fn skip_blank(mut text: &str) -> &str {
-    loop {
-        text = text.trim_start();
-        match text.strip_prefix('#') {
-            Some(comment) => text = comment.split_once('\n').map_or("", |(_, rest)| rest),
-            None => return text,
-        }
-    }
-}
-
-/// A basic string `"…"` at the start of `text`, its escapes read.
-fn string(text: &str) -> Result<(String, &str), String> {
-    let mut out = String::new();
-    let mut chars = text[1..].char_indices();
-    while let Some((index, c)) = chars.next() {
-        match c {
-            '"' => return Ok((out, &text[index + 2..])),
-            '\\' => {
-                let escaped = match chars.next().map(|(_, c)| c) {
-                    Some('"') => '"',
-                    Some('\\') => '\\',
-                    Some('n') => '\n',
-                    Some('t') => '\t',
-                    Some('r') => '\r',
-                    Some(u @ ('u' | 'U')) => {
-                        let len = if u == 'u' { 4 } else { 8 };
-                        let digits: String = chars.by_ref().take(len).map(|(_, c)| c).collect();
-                        u32::from_str_radix(&digits, 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .ok_or("échappement \\u invalide")?
-                    }
-                    _ => return Err("échappement non lu".into()),
-                };
-                out.push(escaped);
-            }
-            '\n' => break,
-            c => out.push(c),
-        }
-    }
-    Err("chaîne non fermée".into())
-}
-
-/// A literal string `'…'` at the start of `text`.
-fn literal(text: &str) -> Result<(String, &str), String> {
-    let inside = &text[1..];
-    match inside.find(['\'', '\n']) {
-        Some(end) if inside[end..].starts_with('\'') => {
-            Ok((inside[..end].to_owned(), &inside[end + 1..]))
-        }
-        _ => Err("chaîne non fermée".into()),
+        _ => Err(format!("{at} : env_vars attend une chaîne ou une table")),
     }
 }
 
@@ -457,27 +197,56 @@ fn literal(text: &str) -> Result<(String, &str), String> {
 mod tests {
     use super::*;
 
+    fn found(text: &str) -> Vec<Named> {
+        entries(text).expect("TOML")
+    }
+
     fn server(text: &str, name: &str) -> Result<Value, String> {
-        servers(text)
-            .into_iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, s)| s)
+        let root = DeTable::parse(text).expect("TOML");
+        let (_, servers) = root
+            .get_ref()
+            .iter()
+            .find(|(k, _)| *k.get_ref() == "mcp_servers")
+            .expect("mcp_servers");
+        let DeValue::Table(table) = servers.get_ref() else {
+            panic!("mcp_servers");
+        };
+        table
+            .iter()
+            .find(|(n, _)| *n.get_ref() == name)
+            .map(|(_, s)| common(text, s))
             .unwrap_or_else(|| Err("absent".into()))
     }
 
     #[test]
     fn a_reason_never_quotes_any_text_of_a_value() {
-        let text = "[mcp_servers.leak]\ncommand = \"x\"\nenv = { A \"secret-value-xyz\", B = \"y\" }\n\n[mcp_servers.typed]\ncommand = [\"secret-value-xyz\"]\n";
-        let found = entries(text);
-        assert_eq!(found.len(), 2);
-        for (name, entry) in &found {
+        // Not TOML: the whole file is refused, its position only.
+        let broken =
+            "[mcp_servers.leak]\ncommand = \"x\"\nenv = { A \"secret-value-xyz\", B = \"y\" }\n";
+        let reason = entries(broken).unwrap_err();
+        assert!(
+            reason.starts_with("TOML illisible ligne 3, colonne "),
+            "{reason}"
+        );
+        assert!(!reason.contains("secret-value-xyz"), "{reason}");
+        let typed = "[mcp_servers.typed]\ncommand = [\"secret-value-xyz\"]\n[mcp_servers.env]\ncommand = \"x\"\nenv = { A = [\"secret-value-xyz\"] }\n";
+        let skipped = found(typed);
+        assert_eq!(skipped.len(), 2);
+        for (name, entry) in &skipped {
             let reason = entry.as_ref().unwrap_err();
             assert!(reason.starts_with("ligne "), "{name}: {reason}");
             assert!(!reason.contains("secret-value-xyz"), "{name}: {reason}");
         }
-        assert!(found[0].1.as_ref().unwrap_err().starts_with("ligne 3 "));
+        assert_eq!(
+            skipped[0].1.as_ref().unwrap_err(),
+            "ligne 2 : command attend une chaîne"
+        );
+        assert_eq!(
+            skipped[1].1.as_ref().unwrap_err(),
+            "ligne 5 : env attend une chaîne"
+        );
         // A server that reads goes through the common check too.
-        let checked = entries("[mcp_servers.ok]\nurl = \"https://x\"\n[mcp_servers.bad]\nurl = \"https://x\"\ncommand = \"y\"\n");
+        let checked = found("[mcp_servers.ok]\nurl = \"https://x\"\n[mcp_servers.bad]\nurl = \"https://x\"\ncommand = \"y\"\n");
         assert!(checked[0].1.is_ok());
     }
 
@@ -512,8 +281,8 @@ command = 42
 [[mcp_servers.list]]
 command = "x"
 "#;
-        let found: Vec<String> = servers(text).into_iter().map(|(n, _)| n).collect();
-        assert_eq!(found, ["docs", "remote one", "bad", "list"]);
+        let names: Vec<String> = found(text).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["docs", "remote one", "bad", "list"]);
         assert_eq!(
             server(text, "docs").unwrap(),
             json!({
@@ -533,5 +302,61 @@ command = "x"
             .unwrap_err()
             .contains("tableau de tables"));
         assert!(server(text, "fake").is_err(), "inside a string: no table");
+    }
+
+    #[test]
+    fn every_toml_form_of_codex_reads() {
+        // Dotted keys at the root.
+        let dotted = "mcp_servers.a.command = \"run\"\nmcp_servers.a.args = [\"x\"]\n";
+        assert_eq!(
+            server(dotted, "a").unwrap(),
+            json!({ "command": "run", "args": ["x"] })
+        );
+        // One inline table at the root.
+        let inline =
+            "mcp_servers = { b = { url = \"https://b.example\", http_headers = { X = \"1\" } } }\n";
+        assert_eq!(
+            server(inline, "b").unwrap(),
+            json!({ "url": "https://b.example", "headers": { "X": "1" } })
+        );
+        // Multi-line strings, basic and literal.
+        let multiline =
+            "[mcp_servers.c]\ncommand = \"\"\"\nrun\"\"\"\nargs = ['''\nline one\nline two''']\n";
+        assert_eq!(
+            server(multiline, "c").unwrap(),
+            json!({ "command": "run", "args": ["line one\nline two"] })
+        );
+        // `"""` in a comment swallows nothing that follows.
+        let comment =
+            "[mcp_servers.d]\ncommand = \"d\" # see \"\"\"\n[mcp_servers.e]\ncommand = \"e\"\n";
+        let names: Vec<String> = found(comment).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["d", "e"]);
+        // `env_vars` as an array of tables, Codex's `{ name, source }`.
+        let tables = "[mcp_servers.f]\ncommand = \"f\"\n[[mcp_servers.f.env_vars]]\nname = \"TOKEN\"\nsource = \"local\"\n[[mcp_servers.f.env_vars]]\nname = \"OTHER\"\n";
+        assert_eq!(
+            server(tables, "f").unwrap(),
+            json!({ "command": "f", "env": { "TOKEN": "${TOKEN}", "OTHER": "${OTHER}" } })
+        );
+        let remote = "[mcp_servers.g]\ncommand = \"g\"\nenv_vars = [{ name = \"T\", source = \"remote\" }]\n";
+        assert_eq!(
+            server(remote, "g").unwrap_err(),
+            "ligne 3 : env_vars, seule la source local est lue"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_is_refused_whole() {
+        // An array missing a comma.
+        let text = "[mcp_servers.a]\ncommand = \"a\"\nargs = [\"x\" \"y\"]\n";
+        let reason = entries(text).unwrap_err();
+        assert!(
+            reason.starts_with("TOML illisible ligne 3, colonne "),
+            "{reason}"
+        );
+        assert_eq!(
+            entries("mcp_servers = 1\n").unwrap_err(),
+            "ligne 1 : mcp_servers n'est pas une table"
+        );
+        assert!(entries("model = \"x\"\n").unwrap().is_empty());
     }
 }
