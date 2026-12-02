@@ -4,8 +4,8 @@
 //!
 //! The fallback is reached for real, as in a container whose seccomp profile refuses
 //! user namespaces: each test process installs on all its threads, once and before
-//! the backend is probed, a filter that refuses `unshare` and `clone` with a
-//! namespace flag. Every launcher it starts inherits it, so the namespace probe
+//! the backend is probed, a filter that refuses `unshare` (the launcher's only way
+//! into namespaces). Every launcher it starts inherits it, so the namespace probe
 //! fails and the backend falls back, whatever the machine allows (an AppArmor
 //! profile granting namespaces to the binaries under `target/` included: a launcher
 //! copied out of `target/` would still inherit the test binary's profile). Skipped
@@ -22,25 +22,11 @@ use termorcharness_sandbox::{command, default_denied_roots, SandboxProfile, Serv
 fn namespaces_refused() {
     static REFUSED: std::sync::Once = std::sync::Once::new();
     REFUSED.call_once(|| {
-        use seccompiler::{
-            SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-            SeccompRule,
-        };
-        let flag = libc::CLONE_NEWUSER as u64;
-        let clone = SeccompCondition::new(
-            0,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::MaskedEq(flag),
-            flag,
-        )
-        .and_then(|condition| SeccompRule::new(vec![condition]))
-        .unwrap();
-        let rules = [
-            (libc::SYS_unshare, Vec::new()),
-            (libc::SYS_clone, vec![clone]),
-        ]
-        .into_iter()
-        .collect();
+        use seccompiler::{SeccompAction, SeccompFilter};
+        // `unshare` alone, the launcher's only way into namespaces: `clone` stays as the
+        // machine has it, so that the kernel cell's `clone(CLONE_NEWUSER)` below is
+        // refused by the product's filter, not by this one.
+        let rules = [(libc::SYS_unshare, Vec::new())].into_iter().collect();
         let filter = SeccompFilter::new(
             rules,
             SeccompAction::Allow,
