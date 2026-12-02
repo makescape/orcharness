@@ -277,3 +277,41 @@ fn a_task_without_a_source_of_agents_refuses_delegate() {
     assert_eq!(summary.denied, 1);
     harness.close_task(task).unwrap();
 }
+
+/// A task in full access with `engine.sandbox` off may work in a folder holding the
+/// data, its kernel unconfined; a sub-agent's kernel is confined read-only and would be
+/// granted that folder: its launch is refused, never run around the accounts' logins.
+#[test]
+fn a_sub_agent_is_never_confined_around_the_data_directory() {
+    if python().is_none() || termorcharness::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let harness = crate::support::harness_with_flags(
+        dir.path(),
+        &["engine.sandbox=off"],
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness
+        .create_task_in_folder_with(dir.path(), "around-agents", PermissionMode::Full, None)
+        .unwrap();
+    task.set_agents(Arc::new(Agents));
+    let agents = json!({ "agents": [{ "engine": "codex", "title": "Revue", "prompt": "Relis" }] });
+    let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
+        id: "d1".into(),
+        name: "delegate".into(),
+        input: agents,
+    }]);
+    harness.run_turn(&mut task, "Audite", &mut engine).unwrap();
+    let events = harness.journal().task_events("around-agents").unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| e.kind == "agent.cell" && e.payload.to_string().contains("read-only")));
+    let result = events.iter().find(|e| e.kind == "tool.result").unwrap();
+    let output = result.payload["output"].as_str().unwrap();
+    assert!(
+        output.contains("(FAILED)") && output.contains("lancement refusé"),
+        "{output}"
+    );
+    harness.close_task(task).unwrap();
+}

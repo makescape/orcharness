@@ -527,13 +527,54 @@ pub fn find_program(program: &OsStr) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// `path` with its links resolved as far as it exists, the rest appended as is: a
+/// folder not created yet is judged where it will be.
+pub fn resolve_existing(path: &Path) -> PathBuf {
+    for folder in path.ancestors() {
+        if let Ok(resolved) = termorcharness_platform::canonicalize(folder) {
+            return resolved.join(path.strip_prefix(folder).unwrap_or(path));
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Every root `profile` grants, links resolved, against every root it denies: one that
+/// is a denied root or holds one is refused, since no rule takes back part of a granted
+/// folder everywhere (Landlock adds grants up, an AppContainer has no deny). Checked for
+/// every confined launch ([`command`], [`container_read_only_command`]): a kernel, a
+/// sub-agent, a reviewer, an engine, its web search, an MCP server, whatever built it.
+pub fn check_profile(profile: &SandboxProfile) -> Result<(), SandboxError> {
+    let denied: Vec<PathBuf> = profile
+        .denied
+        .iter()
+        .filter_map(|root| termorcharness_platform::canonicalize(root).ok())
+        .collect();
+    let granted = profile
+        .writable
+        .iter()
+        .chain(&profile.writable_siblings)
+        .chain(&profile.readable);
+    for root in granted {
+        let resolved = resolve_existing(root);
+        if let Some(held) = denied.iter().find(|denied| denied.starts_with(&resolved)) {
+            return Err(SandboxError::InvalidPath(format!(
+                "{} contient {}, que le sandbox doit refuser (données des comptes de termorcharness, dossiers personnels…) : lancement refusé, choisis un dossier qui ne le contient pas",
+                resolved.display(),
+                held.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a task folder that holds `data_dir`, termorcharness's data and the accounts'
 /// logins in it (`codex-home/auth.json`…): granted whole, it would hand them to the
 /// sandboxed child, since no rule takes back part of a granted folder everywhere.
+/// Before anything of a task is written; [`check_profile`] holds it again at launch.
 pub fn refuse_enclosing(folder: &Path, data_dir: &Path) -> Result<(), SandboxError> {
-    let canonical = termorcharness_platform::canonicalize;
-    match (canonical(folder), canonical(data_dir)) {
-        (Ok(folder), Ok(data)) if data.starts_with(&folder) => {
+    let folder = resolve_existing(folder);
+    match termorcharness_platform::canonicalize(data_dir) {
+        Ok(data) if data.starts_with(&folder) => {
             Err(SandboxError::InvalidPath(format!(
                 "{} contient les données de termorcharness ({}), dont les connexions des comptes : choisis un dossier qui ne les contient pas",
                 folder.display(),
@@ -706,5 +747,36 @@ mod enclosing {
         for folder in [&inside, &beside] {
             assert!(refuse_enclosing(folder, &data).is_ok(), "{folder:?}");
         }
+    }
+
+    /// Every confined launch checks what its profile grants, links resolved: a root
+    /// that holds a denied one (a Python prefix around the data, a skills folder whose
+    /// link leads around it) is refused, one beneath it is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_granting_a_root_around_a_denied_one_is_refused() {
+        if crate::testing::backend_or_skip().is_none() || unwrapped() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("usr-local");
+        let data = prefix.join("var/termorcharness");
+        let account = data.join("codex-home");
+        std::fs::create_dir_all(&account).unwrap();
+        let skills = dir.path().join("skills");
+        std::os::unix::fs::symlink(&prefix, &skills).unwrap();
+        let launch = |readable: &Path| {
+            let profile = SandboxProfile {
+                readable: vec![readable.to_path_buf()],
+                denied: vec![data.clone()],
+                ..EngineSandbox::default().profile(Path::new("/usr"), &[])
+            };
+            crate::command(Path::new("/bin/true"), &[] as &[&str], &profile).map(drop)
+        };
+        for around in [&prefix, &skills, &data] {
+            let error = launch(around).unwrap_err().to_string();
+            assert!(error.contains("lancement refusé"), "{around:?}: {error}");
+        }
+        assert!(launch(&account).is_ok());
     }
 }

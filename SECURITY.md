@@ -38,8 +38,15 @@ Per platform, for the kernel:
   account folder, the worktrees). A task folder or a `.git` git runs in that holds it, or is it, is refused
   (`refuse_enclosing`, `check_grants`), since no rule takes back part of a granted folder everywhere; beneath it a
   confined kernel is granted only the task's own places (its worktree or session folder, the histories in `repos`),
-  never an account's folder. Checked before anything of a new task is created and whenever a kernel becomes confined
-  (`set_mode` from `Full`). A fallback web search (an OpenCode session searching through Claude or Codex) denies it too. Windows denies it already: an AppContainer reads nothing that
+  never an account's folder. Checked before anything of a task is written (creation, fork, reopening, a container's
+  `--in-place` snapshot) whenever any part of it runs confined (its kernel in the mode the orchestration ceiling
+  leaves, or its engine under `engine.sandbox`), a worktree to come judged where its links lead, and whenever a kernel
+  becomes confined (`set_mode` from `Full`). Every web search denies it too, whatever its engine had
+  (`WebSearchSandbox` takes the data directory).
+- **Every confined launch** (`check_profile` in `sandbox::command`): each granted root, links resolved, that is a
+  denied root or holds one is refused, whatever built the profile (kernel, sub-agent, reviewer, engine, web search,
+  MCP server). A Python prefix or a skills folder around the data directory, or a task folder that is the home
+  itself, fails closed with a French message instead of handing the child what it holds. Windows denies it already: an AppContainer reads nothing that
   is not granted to it.
 
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,

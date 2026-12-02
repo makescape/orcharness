@@ -204,6 +204,9 @@ pub fn command<A: AsRef<OsStr>>(
     args: &[A],
     profile: &SandboxProfile,
 ) -> Result<Command, SandboxError> {
+    if !unwrapped() {
+        crate::check_profile(profile)?;
+    }
     match backend() {
         Some("seatbelt") => {}
         #[cfg(windows)]
@@ -261,6 +264,7 @@ pub fn container_read_only_command<A: AsRef<OsStr>>(
     profile: &SandboxProfile,
 ) -> Result<Command, SandboxError> {
     container_read_only().map_err(SandboxError::Unsupported)?;
+    crate::check_profile(profile)?;
     #[cfg(all(feature = "container", target_os = "linux"))]
     return linux::landlock_only_command(program, args, profile);
     #[cfg(not(all(feature = "container", target_os = "linux")))]
