@@ -11,7 +11,8 @@
 //! a stalled filesystem (FUSE, network) can still make `open` or `read` wait,
 //! so the whole reading runs on a thread of its own and is given
 //! [`READ_TIMEOUT`]: past it the refusal goes out with what failed and the
-//! mention that nothing could be read. What that does not cover: the thread
+//! mention that nothing could be read. Where no thread can be started (the
+//! launcher once in its PID namespace), it is read in place. What that does not cover: the thread
 //! left behind stays until its read returns (in the host, one at most, the
 //! status being cached), and a thread held in I/O the kernel cannot interrupt
 //! delays the exit of the launcher, whose normal path reads and writes
@@ -71,15 +72,14 @@ const CONTAINER_MARKERS: [&str; 2] = ["/.dockerenv", "/run/.containerenv"];
 
 impl Machine {
     /// [`Self::read_now`] within [`READ_TIMEOUT`], on a thread left behind if it
-    /// never returns: the caller gets its refusal either way.
+    /// never returns: the caller gets its refusal either way. Where no thread can
+    /// be started (the launcher after `unshare(CLONE_NEWPID)`), read in place,
+    /// unbounded as the launcher's own writes to `/proc/self` are.
     pub(crate) fn read() -> Self {
         Self::read_within(READ_TIMEOUT, Self::read_now)
     }
 
-    fn read_within(
-        timeout: std::time::Duration,
-        read: impl FnOnce() -> Self + Send + 'static,
-    ) -> Self {
+    fn read_within(timeout: std::time::Duration, read: fn() -> Self) -> Self {
         let unread = Self {
             timed_out: true,
             ..Self::default()
@@ -92,7 +92,7 @@ impl Machine {
             });
         match spawned {
             Ok(_) => wait.recv_timeout(timeout).unwrap_or(unread),
-            Err(_) => unread,
+            Err(_) => read(),
         }
     }
 
@@ -557,6 +557,30 @@ mod tests {
         assert!(!read.timed_out);
         assert_eq!(read.release(), Some("6.8.0"));
         assert!(!Machine::read().timed_out);
+    }
+
+    /// The launcher reads the machine after `unshare(CLONE_NEWPID)`, where no thread
+    /// can be started: the reading is done in place then, never reported as "nothing
+    /// read" (which hid `kernel.apparmor_restrict_unprivileged_userns = 1` from the
+    /// refusal of a machine that has it). In a forked child, standing for the launcher.
+    #[test]
+    fn a_launcher_that_cannot_start_a_thread_still_reads_the_machine() {
+        let child = super::super::run::fork_for_test();
+        if child == 0 {
+            // SAFETY: plain syscalls in the child.
+            let entered = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWPID) } == 0;
+            let code = match (entered, Machine::read().timed_out) {
+                (false, _) => 2,
+                (true, false) => 0,
+                (true, true) => 1,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        let raw = super::super::run::wait_child(child).unwrap();
+        match super::super::run::code(raw) {
+            2 => crate::testing::skip("espace de noms utilisateur refusé ici"),
+            code => assert_eq!(code, 0, "lecture abandonnée sans fil de lecture"),
+        }
     }
 
     /// A FIFO, a directory or a device where a kernel file is expected is left

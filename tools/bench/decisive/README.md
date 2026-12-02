@@ -435,8 +435,9 @@ lecture seule : <why>`), before its engine or kernel starts. The main task kerne
   seccomp profile refuses (`unshare(CLONE_NEWUSER)`: `EPERM`, measured), whereas Landlock needs no privilege once
   `no_new_privs` is set and that profile lets its syscalls through (measured: ABI 10 in a default-profile
   container, OrbStack, Linux 7.2).
-- How: `termorcharness-sandbox`'s launcher gains a mode without namespaces (`--landlock-only`, parsed only with the
-  feature `container`; `crates/termorcharness-sandbox/src/linux/landlock_only.rs`), reached through
+- How: `termorcharness-sandbox`'s launcher gains a mode without namespaces (`--landlock-only`,
+  `crates/termorcharness-sandbox/src/linux/landlock_only.rs`; since 02/12/2026 also the product's fallback where user
+  namespaces are refused, `docs/agents/linux.md`), reached through
   `termorcharness_sandbox::container_read_only_command` from `termorcharness-kernel` when the kernel's config says
   `confined_in_container` (set by `runtime/auxiliary.rs` only) and the backend is `container`. Same plan and same
   Landlock rules as the product (`linux/rules.rs`, every right of ABI 6 required), the same read-only profile as

@@ -40,7 +40,9 @@ pub struct StatusView {
     pub reason: Option<String>,
     pub sandbox: Option<&'static str>,
     /// Why this machine runs without sandbox (`host`, termorcharness-server only): what Landlock
-    /// lacks there, or `TERMORCHARNESS_SANDBOX=host`. Absent from an older termorcharness-server.
+    /// lacks there, or `TERMORCHARNESS_SANDBOX=host`. Under `landlock` without user namespaces,
+    /// why the confinement is partial and what it loses (`partial_reason`). Absent from an
+    /// older termorcharness-server.
     pub sandbox_reason: Option<&'static str>,
     pub python: Option<String>,
     pub data_dir: Option<String>,

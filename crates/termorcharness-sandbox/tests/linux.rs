@@ -10,6 +10,13 @@ use termorcharness_sandbox::{command, default_denied_roots, SandboxProfile, Serv
 #[track_caller]
 fn landlock_or_skip() -> bool {
     match termorcharness_sandbox::testing::backend_or_skip() {
+        // Without namespaces: `linux_fallback.rs` tests that mode.
+        Some(LANDLOCK) if termorcharness_sandbox::partial_reason().is_some() => {
+            termorcharness_sandbox::testing::skip(
+                "teste le confinement avec espaces de noms, repli sans eux ici",
+            );
+            false
+        }
         Some(LANDLOCK) => true,
         Some(other) => {
             termorcharness_sandbox::testing::skip(format_args!(

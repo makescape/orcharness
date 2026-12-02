@@ -54,13 +54,14 @@ mod server {
             return Ok(());
         };
         let listener = bind(&path).map_err(|e| e.to_string())?;
-        // The log says which sandbox this daemon chose, and why it has none.
-        match termorcharness_sandbox::host_reason() {
-            Some(reason) => eprintln!(
-                "termorcharness-server {} : {} (sandbox : {}, {reason})",
+        // The log says which sandbox this daemon chose, and why it has none or a partial one.
+        let host = termorcharness_sandbox::host_reason().map(|r| (termorcharness_sandbox::HOST, r));
+        let partial = termorcharness_sandbox::partial_reason();
+        match host.or(partial.map(|r| (termorcharness_sandbox::LANDLOCK, r))) {
+            Some((backend, reason)) => eprintln!(
+                "termorcharness-server {} : {} (sandbox : {backend}, {reason})",
                 version(),
                 path.display(),
-                termorcharness_sandbox::HOST
             ),
             None => eprintln!(
                 "termorcharness-server {} : {} (sandbox : {})",

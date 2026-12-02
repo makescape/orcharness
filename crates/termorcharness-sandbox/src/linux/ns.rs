@@ -253,7 +253,11 @@ pub(crate) fn probe_bind() -> Result<(), String> {
 
 /// `name` opened as a path only, never through a link at its last component,
 /// relative to `dir` when given.
-fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+pub(super) fn open_at(
+    dir: Option<&OwnedFd>,
+    name: &Path,
+    flags: libc::c_int,
+) -> std::io::Result<OwnedFd> {
     use std::os::fd::FromRawFd;
     let name = c_path(name)?;
     let dir = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
@@ -269,12 +273,17 @@ fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: libc::c_int) -> std::io::R
 
 /// The `S_IFMT` bits of what `fd` names.
 fn kind(fd: &OwnedFd) -> std::io::Result<libc::mode_t> {
+    Ok(stat(fd)?.st_mode & libc::S_IFMT)
+}
+
+/// `fstat` of what `fd` names (an `O_PATH` descriptor included).
+pub(super) fn stat(fd: &OwnedFd) -> std::io::Result<libc::stat> {
     // SAFETY: fstat fills the zeroed struct it is given.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(stat.st_mode & libc::S_IFMT)
+    Ok(stat)
 }
 
 /// Binds what `fd` names over itself, read-only or not, by descriptor at both

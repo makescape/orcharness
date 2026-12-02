@@ -100,7 +100,8 @@ impl HarnessHost {
                     available: true,
                     reason: None,
                     sandbox: status.sandbox,
-                    sandbox_reason: termorcharness_sandbox::host_reason(),
+                    sandbox_reason: termorcharness_sandbox::host_reason()
+                        .or_else(termorcharness_sandbox::partial_reason),
                     python: status.python,
                     data_dir: Some(status.data_dir),
                     engine_sandbox: termorcharness_core::engine::engine_sandboxed(&ready.flags),

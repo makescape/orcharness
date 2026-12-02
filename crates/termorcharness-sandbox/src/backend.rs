@@ -32,7 +32,8 @@ pub const HOST_BUILD: bool = cfg!(feature = "host");
 /// Native backend of Windows.
 pub const APPCONTAINER: &str = "appcontainer";
 /// Native backend of Linux: Landlock, seccomp and namespaces, when the kernel
-/// has them (see `linux`).
+/// has them; Landlock and seccomp alone where the namespaces are refused, a
+/// partial confinement [`partial_reason`] says (see `linux`).
 pub const LANDLOCK: &str = "landlock";
 /// `TERMORCHARNESS_SANDBOX=none`: no backend on any platform, macOS included. Only
 /// ever makes termorcharness refuse; the tests use it to prove nothing starts then.
@@ -145,6 +146,18 @@ fn server_fallback(
 /// to enable for Landlock) or the explicit choice. `None` under any other backend.
 pub fn host_reason() -> Option<&'static str> {
     (backend() == Some(HOST)).then(|| HOST_REASON.get().copied().unwrap_or(HOST_ASKED))
+}
+
+/// Why this process confines only partially: [`LANDLOCK`] without namespaces, with
+/// the namespaces' refusal (the sysctl or step that failed) and what is lost. For
+/// the status every client reads. `None` under any other backend, and with
+/// namespaces.
+pub fn partial_reason() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    if backend() == Some(LANDLOCK) {
+        return linux::partial_reason();
+    }
+    None
 }
 
 /// Children run without any wrapper: the boundary is outside termorcharness.

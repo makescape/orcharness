@@ -7,7 +7,7 @@ Termorcharness is a Rust harness that drives coding engines (Claude Code, the Co
 ## Platforms
 
 - **macOS on Apple Silicon**: the only packaged target (`scripts-package.ts`), sandboxed with Seatbelt.
-- **Linux**: the backend builds and its sandbox (Landlock and user namespaces) has its own tests (`crates/termorcharness-sandbox/tests/linux.rs`), but there is no package. The kernel must have Landlock ABI 4 (Linux 6.7) and allow unprivileged user namespaces; see [Linux](docs/agents/linux.md) for the requirements and for what to do when the sandbox cannot start.
+- **Linux**: the backend builds and its sandbox (Landlock and user namespaces) has its own tests (`crates/termorcharness-sandbox/tests/linux.rs`, `tests/linux_fallback.rs`), but there is no package. The kernel must have Landlock ABI 4 (Linux 6.7). Where unprivileged user namespaces are refused (Ubuntu 23.10 and later by default), it starts with no root step under a partial confinement, Landlock and seccomp alone, which needs Landlock ABI 6 (Linux 6.12) and reports what it loses; see [Linux](docs/agents/linux.md) for the requirements, the partial confinement and what to do when the sandbox cannot start.
 - **Windows**: there is a backend (AppContainer), but it has not been verified on a Windows machine ([Windows](docs/agents/windows.md)).
 
 ## Requirements

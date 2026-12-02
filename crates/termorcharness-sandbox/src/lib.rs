@@ -1,8 +1,10 @@
 //! Child-process sandbox. macOS: Seatbelt through `sandbox-exec`. Windows: an
 //! AppContainer through a launcher (see [`appcontainer`]). Linux: Landlock,
 //! seccomp and user, mount and PID namespaces through a launcher too (see
-//! `linux`), when the kernel has them. Anywhere else, or on a kernel without
-//! them, it fails closed: there is no unsandboxed mode. The one exception is a
+//! `linux`), when the kernel has them; where the namespaces are refused,
+//! Landlock and seccomp alone, a partial confinement ([`partial_reason`]).
+//! Anywhere else, or on a kernel without Landlock, it fails closed: there is no
+//! unsandboxed mode. The one exception is a
 //! container made for the run, declared with `TERMORCHARNESS_SANDBOX=container` (see
 //! [`CONTAINER`]), which exists only in the bench build (feature `container`,
 //! harness feature `tbench`): the default build ignores it. The other one is an
@@ -26,9 +28,9 @@ mod windows_guard;
 #[cfg(feature = "host")]
 pub use backend::settle_server_backend;
 pub use backend::{
-    backend, command, container_read_only, container_read_only_command, host_reason, require,
-    unsupported_reason, unwrapped, APPCONTAINER, CONTAINER, CONTAINER_BUILD, HOST, HOST_BUILD,
-    LANDLOCK, NONE, SANDBOX_ENV,
+    backend, command, container_read_only, container_read_only_command, host_reason,
+    partial_reason, require, unsupported_reason, unwrapped, APPCONTAINER, CONTAINER,
+    CONTAINER_BUILD, HOST, HOST_BUILD, LANDLOCK, NONE, SANDBOX_ENV,
 };
 pub use seatbelt::{engine_home_paths, seatbelt_policy};
 pub use windows_guard::{windows_preconditions, windows_trial_launch};
