@@ -48,10 +48,14 @@ Per platform, for the kernel:
   MCP server), a denied root not made yet included (judged where it will be; Landlock's plan keeps it too), and an
   access error on the way fails closed. Paths compare in one form (Windows' `\\?\` prefix taken off). A Python
   prefix or a skills folder around the data directory, or a task folder that is the home itself, fails closed with a
-  French message instead of handing the child what it holds. A native Codex is granted its binary and its `codex-*`
-  companions, or its release folder (`releases/<version>/bin/codex`), never the folder above. On Windows the user's
-  profile is a denied root: an AppContainer reads nothing that is not granted to it, but a grant is inherited by all
-  it holds.
+  French message instead of handing the child what it holds. A native Codex is granted its whole package when it is one
+  (its root holds `codex-package.json`: termorcharness's copy in `runtime/codex/<version>`, the standalone
+  installer's releases), else its binary and its named companions (`codex-code-mode-host`), each a regular file of
+  its folder once links are resolved, never the folder above nor where a link there leads. Linux keeps the system
+  denied roots not made yet (`/run/user`, `/run/media`), so that `/run` is never granted whole; a relative denied
+  root is judged from the current folder. On Windows the user's profile (`USERPROFILE`) and every user's
+  (`%SystemDrive%\Users`) are denied roots, failing closed when `USERPROFILE` is unset or wrong: an AppContainer
+  reads nothing that is not granted to it, but a grant is inherited by all it holds.
 
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
   `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own

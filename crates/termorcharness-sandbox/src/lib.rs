@@ -531,6 +531,10 @@ pub fn find_program(program: &OsStr) -> Option<PathBuf> {
 /// rest appended as is (a folder not made yet is judged where it will be), in its
 /// [`plain`] form. An access error on the way is not an absence: it fails closed.
 pub fn resolve_existing(path: &Path) -> Result<PathBuf, SandboxError> {
+    // Relative, it is judged from the current folder, as the granted roots it is
+    // compared with are: never left relative when its first folder is missing.
+    let path = &std::path::absolute(path)
+        .map_err(|e| SandboxError::Grant(path.to_path_buf(), e.to_string()))?;
     for folder in path.ancestors() {
         match termorcharness_platform::canonicalize(folder) {
             Ok(resolved) => {
@@ -624,11 +628,17 @@ pub fn refuse_enclosing(folder: &Path, data_dir: &Path) -> Result<(), SandboxErr
 pub fn default_denied_roots() -> Vec<PathBuf> {
     // An AppContainer reads nothing that is not granted to it, but a grant is inherited
     // by all it holds: the user's profile is listed so that no grant holds it whole.
+    // Fails closed when the profile is not where `USERPROFILE` says, or it is unset:
+    // the folder of every user's profile is denied too.
     if cfg!(windows) {
+        let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+        let mut users = PathBuf::from(drive);
+        users.push("\\Users");
         return std::env::var_os("USERPROFILE")
+            .filter(|p| !p.is_empty())
             .map(PathBuf::from)
-            .filter(|p| p.is_dir())
             .into_iter()
+            .chain([users])
             .collect();
     }
     let system: &[&str] = if cfg!(target_os = "linux") {
@@ -648,7 +658,17 @@ pub fn default_denied_roots() -> Vec<PathBuf> {
     };
     let mut roots: Vec<PathBuf> = system.iter().map(PathBuf::from).collect();
     roots.extend(std::env::var_os("HOME").map(PathBuf::from));
-    roots.retain(|p| p.is_dir());
+    kept_roots(roots)
+}
+
+/// Linux keeps a denied root not made yet (`/run/user` before the first login,
+/// `/run/media`): its launcher judges it where it will be, so `/run` is never granted
+/// whole to a child that outlives its making. Seatbelt resolves each root it denies:
+/// only those that exist there.
+fn kept_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        roots.retain(|p| p.is_dir());
+    }
     roots.dedup();
     roots
 }
@@ -824,6 +844,19 @@ mod enclosing {
         }
     }
 
+    /// A denied root not made yet stays listed on Linux, so that nothing above it is
+    /// granted whole; a relative one is judged from the current folder, never left
+    /// relative when its first folder is missing.
+    #[test]
+    fn future_and_relative_denied_roots_are_kept_and_absolute() {
+        let absent = PathBuf::from("/run/termorcharness-absent-root");
+        #[cfg(target_os = "linux")]
+        assert!(kept_roots(vec![absent.clone()]).contains(&absent));
+        let relative = resolve_existing(Path::new("termorcharness-absent-first/x")).unwrap();
+        assert!(relative.is_absolute(), "{relative:?}");
+        assert!(relative.ends_with("termorcharness-absent-first/x"));
+    }
+
     /// One form for both sides on Windows: the verbatim prefix kept on long paths only
     /// is taken off, a share's included; any other path is left as it is.
     #[test]
@@ -845,6 +878,10 @@ mod enclosing {
     fn the_user_profile_is_denied_on_windows() {
         let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
         assert!(default_denied_roots().contains(&profile));
+        // Every user's profile too, whatever `USERPROFILE` says.
+        assert!(default_denied_roots()
+            .iter()
+            .any(|root| root.ends_with("Users")));
     }
 
     /// Every confined launch checks what its profile grants, links resolved: a root
