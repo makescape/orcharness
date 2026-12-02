@@ -1,12 +1,14 @@
 //! The agent loop: call the model, run bash tool calls, send results back,
 //! until the model stops calling tools or the turn limit is reached.
 
-use crate::{api::Client, bash, context};
+use crate::sandbox::{Backend, Sandbox};
+use crate::{api::Client, bash, context, proxy};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct Config {
@@ -22,6 +24,8 @@ pub struct Config {
     pub max_output_bytes: usize,
     pub default_timeout: u64,
     pub max_timeout: u64,
+    pub sandbox: Backend,
+    pub policy: Arc<proxy::Policy>,
 }
 
 #[derive(Default)]
@@ -33,6 +37,7 @@ struct Totals {
     cache_write_tokens: u64,
     tool_calls: u32,
     tool_errors: u32,
+    proxy_denied: u32,
 }
 
 /// Replaces every known secret value with a marker before text reaches the
@@ -40,16 +45,19 @@ struct Totals {
 struct Redactor(Vec<String>);
 
 impl Redactor {
-    /// Mask the raw secret and its JSON-escaped form, which an API error body
-    /// echoing the key would contain.
-    fn new(secret: &str) -> Self {
-        let escaped = serde_json::to_string(secret).unwrap_or_default();
-        let escaped = escaped.trim_matches('"').to_string();
-        let mut secrets = vec![secret.to_string()];
-        if escaped != secret {
-            secrets.push(escaped);
+    /// Mask each raw secret and its JSON-escaped form, which an API error
+    /// body echoing the key would contain.
+    fn new(secrets: &[&str]) -> Self {
+        let mut out = Vec::new();
+        for secret in secrets.iter().filter(|s| !s.is_empty()) {
+            let escaped = serde_json::to_string(secret).unwrap_or_default();
+            let escaped = escaped.trim_matches('"').to_string();
+            if escaped != *secret {
+                out.push(escaped);
+            }
+            out.push(secret.to_string());
         }
-        Redactor(secrets)
+        Redactor(out)
     }
 
     fn apply(&self, text: &str) -> String {
@@ -67,6 +75,14 @@ impl Redactor {
             Value::Object(map) => map.values_mut().for_each(|v| self.apply_json(v)),
             _ => {}
         }
+    }
+}
+
+struct RunDir(PathBuf);
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -141,9 +157,9 @@ fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Valu
 
 fn run_tool(
     cfg: &Config,
+    sandbox: &mut Sandbox,
     input: &Value,
     redactor: &Redactor,
-    groups: &mut bash::Groups,
 ) -> (String, bool, Value) {
     let Some(command) = input["command"].as_str() else {
         let msg = "error: missing string field `command`".to_string();
@@ -153,7 +169,7 @@ fn run_tool(
         .as_u64()
         .unwrap_or(cfg.default_timeout)
         .clamp(1, cfg.max_timeout);
-    match bash::run(command, &cfg.workdir, Duration::from_secs(secs), groups) {
+    match sandbox.exec(command, Duration::from_secs(secs)) {
         Ok(out) => {
             let text = bash::truncate(
                 &redactor.apply(&out.text),
@@ -175,7 +191,7 @@ fn run_tool(
             )
         }
         Err(e) => (
-            format!("error: could not start bash: {e}"),
+            format!("error: could not run bash in the sandbox: {e}"),
             true,
             json!({"command": command, "error": e.to_string()}),
         ),
@@ -186,7 +202,48 @@ fn run_tool(
 /// the totals; the summary is also the last journal line.
 pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Value), String> {
     let started = Instant::now();
-    let redactor = Redactor::new(api_key);
+    let mut secrets: Vec<&str> = cfg
+        .policy
+        .secrets
+        .iter()
+        .map(|s| s.value.as_str())
+        .collect();
+    secrets.push(api_key);
+    let redactor = Redactor::new(&secrets);
+
+    // Private directory for the proxy socket, removed on every exit path.
+    let run_dir = RunDir(std::env::temp_dir().join(format!(
+        "leanharness-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    )));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&run_dir.0)
+        .map_err(|e| format!("cannot create {}: {e}", run_dir.0.display()))?;
+    let socket = run_dir.0.join("proxy.sock");
+    let (events_tx, events) = std::sync::mpsc::channel();
+    let events_tx: proxy::Events = Arc::new(std::sync::Mutex::new(Some(events_tx)));
+    let credential = proxy::start(&socket, Arc::clone(&cfg.policy), Arc::clone(&events_tx))
+        .map_err(|e| format!("proxy: {e}"))?;
+    let names = cfg.policy.secrets.iter().map(|s| s.name.clone()).collect();
+    let (w, s) = (&cfg.workdir, &cfg.skills_dir);
+    let mut sandbox = Sandbox::new(cfg.sandbox, w, s, &socket, &credential, names)
+        .map_err(|e| format!("sandbox: {e}"))?;
+    // Fail before the first API call rather than burn every turn on errors.
+    match sandbox.exec("true", Duration::from_secs(30)) {
+        Ok(out) if out.exit_code == Some(0) => {}
+        Ok(out) => return Err(format!("sandbox check failed: {}", out.text)),
+        Err(e) => {
+            return Err(format!(
+                "sandbox unusable ({e}): install bubblewrap with user namespaces allowed, \
+                 or pass --sandbox none (no isolation)"
+            ));
+        }
+    }
+
     // 0600 from creation: the journal holds commands and outputs.
     let file = OpenOptions::new()
         .write(true)
@@ -194,15 +251,25 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         .mode(0o600)
         .open(&cfg.journal)
         .map_err(|e| format!("cannot create journal {}: {e}", cfg.journal.display()))?;
-    // Background processes of the task die when this is dropped, on every exit path.
-    let mut groups = bash::Groups::default();
     let mut journal = Journal {
         out: BufWriter::new(file),
-        redactor: Redactor::new(api_key),
+        redactor: Redactor::new(&secrets),
     };
     let io_err = |e: std::io::Error| format!("journal write failed: {e}");
+    let drain = |journal: &mut Journal, totals: &mut Totals, turn: u32| -> std::io::Result<()> {
+        for mut ev in events.try_iter() {
+            totals.proxy_denied += (ev["decision"] == "denied") as u32;
+            ev["turn"] = json!(turn);
+            journal.write(ev)?;
+        }
+        Ok(())
+    };
 
-    let system = context::system_prompt(&cfg.workdir, &cfg.skills_dir);
+    let mut note = cfg.policy.prompt_note();
+    if note.is_empty() && cfg.sandbox == Backend::Bwrap {
+        note = "The sandbox has no network access.\n".into();
+    }
+    let system = context::system_prompt(&cfg.workdir, &cfg.skills_dir, &note);
     let tool = tool_definition(cfg);
     let mut messages =
         vec![json!({"role": "user", "content": [{"type": "text", "text": cfg.task}]})];
@@ -263,7 +330,7 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
                 let msg = "error: not run, the reply was cut by max_tokens; send a shorter command";
                 (msg.to_string(), true, json!({"error": "cut by max_tokens"}))
             } else if block["name"] == "bash" {
-                run_tool(cfg, &block["input"], &redactor, &mut groups)
+                run_tool(cfg, &mut sandbox, &block["input"], &redactor)
             } else {
                 let msg = format!("error: unknown tool {}; only `bash` exists", block["name"]);
                 (msg, true, json!({"error": "unknown tool"}))
@@ -273,6 +340,7 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
             record["role"] = json!("tool");
             record["is_error"] = json!(is_error);
             journal.write(record).map_err(io_err)?;
+            drain(&mut journal, &mut totals, turn).map_err(io_err)?;
             results.push(json!({
                 "type": "tool_result",
                 "tool_use_id": block["id"],
@@ -287,6 +355,12 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
         messages.push(json!({"role": "user", "content": results}));
     }
 
+    // Background processes of the task die with the sandbox, on every exit path.
+    drop(sandbox);
+    // From here the proxy forwards nothing: every request it let out is drained below.
+    events_tx.lock().unwrap().take();
+    let turn = totals.turns;
+    drain(&mut journal, &mut totals, turn).map_err(io_err)?;
     let summary = json!({
             "role": "summary",
             "stop": stop,
@@ -297,6 +371,7 @@ pub fn run(cfg: &Config, client: &Client, api_key: &str) -> Result<(String, Valu
             "cache_write_tokens": totals.cache_write_tokens,
             "tool_calls": totals.tool_calls,
             "tool_errors": totals.tool_errors,
+            "proxy_denied": totals.proxy_denied,
             "duration_s": started.elapsed().as_secs_f64(),
     });
     journal.write(summary.clone()).map_err(io_err)?;
@@ -321,7 +396,22 @@ mod tests {
             max_output_bytes: 100,
             default_timeout: 5,
             max_timeout: 10,
+            sandbox: Backend::None,
+            policy: Arc::default(),
         }
+    }
+
+    fn none_sandbox() -> Sandbox {
+        let tmp = std::env::temp_dir();
+        Sandbox::new(
+            Backend::None,
+            &tmp,
+            &tmp,
+            &tmp.join("none.sock"),
+            "c",
+            vec![],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -358,34 +448,35 @@ mod tests {
     #[test]
     fn journal_redacts_secret_needing_json_escape() {
         let secret = "sk-\"q\\b";
-        let r = Redactor::new(secret);
+        let r = Redactor::new(&[secret, "", "tok-2"]);
         // The second string is an API error body echoing the key, already escaped.
         let echoed = format!("HTTP 400: {}", json!({"key": secret}));
-        let mut v = json!({"error": format!("bad key {secret}"), "list": [echoed]});
+        let mut v = json!({"error": format!("bad key {secret}"), "list": [echoed, "tok-2"]});
         r.apply_json(&mut v);
         let line = v.to_string();
-        assert!(!line.contains("sk-") && line.matches("[REDACTED]").count() == 2);
+        assert!(!line.contains("sk-") && !line.contains("tok-2"));
+        assert_eq!(line.matches("[REDACTED]").count(), 3);
     }
 
     #[test]
     fn nonzero_exit_is_an_error() {
         let r = Redactor(vec![]);
-        let g = &mut bash::Groups::default();
-        let (out, is_error, _) = run_tool(&cfg(false), &json!({"command": "exit 4"}), &r, g);
+        let mut sb = none_sandbox();
+        let (out, is_error, _) = run_tool(&cfg(false), &mut sb, &json!({"command": "exit 4"}), &r);
         assert!(is_error && out.ends_with("[exit code: 4]"));
     }
 
     #[test]
     fn tool_rejects_missing_command_and_clamps_timeout() {
         let r = Redactor(vec![]);
-        let g = &mut bash::Groups::default();
-        let (out, is_error, _) = run_tool(&cfg(false), &json!({}), &r, g);
+        let mut sb = none_sandbox();
+        let (out, is_error, _) = run_tool(&cfg(false), &mut sb, &json!({}), &r);
         assert!(is_error && out.contains("command"));
         let (out, is_error, rec) = run_tool(
             &cfg(false),
+            &mut sb,
             &json!({"command": "echo hi", "timeout": 0}),
             &r,
-            g,
         );
         assert!(!is_error && out.contains("hi") && out.ends_with("[exit code: 0]"));
         assert_eq!(rec["exit_code"], 0);

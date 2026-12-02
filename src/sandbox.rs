@@ -1,0 +1,388 @@
+//! Where bash runs. `Bwrap`: one bubblewrap session per run (new user, mount,
+//! pid, net, ipc and uts namespaces), system directories read-only, empty
+//! tmpfs for `/`, `/tmp` and `$HOME`, the workdir the only host path writable.
+//! Inside, this binary runs as `sandbox-init`: it reads one JSON command per
+//! line on stdin, runs it with `bash::run` and answers one JSON line, so
+//! background processes outlive a call as without sandbox. The sandbox has
+//! no network; init relays its 127.0.0.1 port to the proxy's Unix socket,
+//! bound in at `/run/lh/proxy.sock`. `None`: bash runs on the host, with the
+//! same relay and tokens (for a harness already inside a task container), but
+//! no isolation: bash can read the environment of any process of this user.
+//! Host Unix sockets are covered with `/dev/null`, so bash cannot reach a host
+//! service by its path: every socket under the mounts (workdir included) when
+//! the sandbox is created, then those bound later in the host network
+//! namespace under the workdir or skills dir (`/proc/self/net/unix`, absolute
+//! paths only). Before each command, such a socket not yet covered restarts
+//! the session, which covers it; its background processes are lost. A socket
+//! the sandbox binds lives in its own namespace and stays usable. A host
+//! socket bound later in another namespace (a container), or under a system
+//! directory, is not covered.
+
+use crate::{bash, proxy};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Backend {
+    Bwrap,
+    None,
+}
+
+const INNER_DIR: &str = "/run/lh";
+/// Host-side wait for an answer beyond the command timeout (start-up, drain);
+/// past it the session is killed and the next call starts a new one.
+const EXCHANGE_GRACE: Duration = Duration::from_secs(30);
+
+/// Host directories visible read-only in the sandbox. Everything else (home
+/// directories, /srv, /var, /mnt, host sockets) is absent.
+const SYSTEM_DIRS: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
+];
+
+pub struct Sandbox {
+    backend: Backend,
+    workdir: PathBuf,
+    skills_dir: PathBuf,
+    socket: PathBuf,
+    credential: String,
+    names: Vec<String>,
+    /// `None` backend: environment added to bash (proxy and tokens).
+    env: Vec<(String, String)>,
+    /// Host sockets under the read-only mounts, hidden in the sandbox.
+    sockets: Vec<PathBuf>,
+    session: Option<Session>,
+    /// `None` backend: background processes of the run, killed on drop.
+    groups: bash::Groups,
+}
+
+struct Session {
+    child: Arc<Mutex<Child>>,
+    /// Host sockets covered in this session.
+    masked: Vec<PathBuf>,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+/// Bind 127.0.0.1 on a free port and relay each connection to the proxy.
+fn start_relay(socket: PathBuf) -> std::io::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                if let Ok(unix) = UnixStream::connect(&socket) {
+                    proxy::splice(unix, tcp);
+                }
+            });
+        }
+    });
+    Ok(port)
+}
+
+/// Environment given to bash on top of the allowlist: the proxy, with the
+/// per-run credential the proxy requires, and one placeholder token per secret.
+fn extra_env(port: u16, credential: &str, names: &[String]) -> Vec<(String, String)> {
+    let url = format!("http://{}:{credential}@127.0.0.1:{port}", proxy::USER);
+    let mut env: Vec<(String, String)> = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"]
+        .iter()
+        .map(|k| (k.to_string(), url.clone()))
+        .collect();
+    env.extend(names.iter().map(|n| (n.clone(), proxy::token(n))));
+    env
+}
+
+/// Unix sockets under `dir`, symlinks not followed.
+fn find_sockets(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => find_sockets(&entry.path(), out),
+            Ok(t) if t.is_socket() => out.push(entry.path()),
+            _ => {}
+        }
+    }
+}
+
+/// Absolute paths of the Unix sockets bound in this process's network
+/// namespace. Sockets bound in the sandbox, in its own namespace, are absent.
+fn host_bound_sockets() -> Vec<PathBuf> {
+    let table = std::fs::read_to_string("/proc/self/net/unix").unwrap_or_default();
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(7))
+        .filter(|p| p.starts_with('/'))
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn still_socket(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_socket())
+}
+
+fn output_json(out: &bash::Output) -> Value {
+    json!({
+        "text": out.text,
+        "dropped": out.dropped,
+        "exit_code": out.exit_code,
+        "timed_out": out.timed_out,
+        "duration_ms": out.duration.as_millis() as u64,
+    })
+}
+
+/// `leanharness sandbox-init <proxy socket> <workdir> <credential> [secret names...]`.
+pub fn init(args: &[String]) -> Result<(), String> {
+    let [socket, workdir, credential, names @ ..] = args else {
+        return Err("usage: sandbox-init <socket> <workdir> <credential> [names...]".into());
+    };
+    let port = start_relay(PathBuf::from(socket)).map_err(|e| format!("relay: {e}"))?;
+    let env = extra_env(port, credential, names);
+    // The session is killed with its pid namespace at the end of the run;
+    // this also kills the groups when init exits on its own.
+    let mut groups = bash::Groups::default();
+    let mut stdout = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines() {
+        let req: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?)
+            .map_err(|e| format!("bad request: {e}"))?;
+        let command = req["command"].as_str().unwrap_or_default();
+        let timeout = Duration::from_millis(req["timeout_ms"].as_u64().unwrap_or(0));
+        let reply = match bash::run(command, Path::new(workdir), timeout, &env, &mut groups) {
+            Ok(out) => output_json(&out),
+            Err(e) => json!({"error": e.to_string()}),
+        };
+        writeln!(stdout, "{reply}")
+            .and_then(|_| stdout.flush())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+impl Sandbox {
+    pub fn new(
+        backend: Backend,
+        workdir: &Path,
+        skills_dir: &Path,
+        socket: &Path,
+        credential: &str,
+        names: Vec<String>,
+    ) -> std::io::Result<Self> {
+        let env = match backend {
+            Backend::None => extra_env(start_relay(socket.to_path_buf())?, credential, &names),
+            Backend::Bwrap => Vec::new(),
+        };
+        let mut sockets = Vec::new();
+        if backend == Backend::Bwrap {
+            // Symlinked dirs (/bin -> usr/bin) are scanned through their target.
+            for dir in SYSTEM_DIRS
+                .iter()
+                .map(Path::new)
+                .filter(|d| !d.is_symlink())
+            {
+                find_sockets(dir, &mut sockets);
+            }
+            if !skills_dir.starts_with(workdir) {
+                find_sockets(skills_dir, &mut sockets);
+            }
+            // No session ran yet: a socket in the workdir is the host's, or a
+            // leftover of an earlier run (then covered too, so not rebindable).
+            find_sockets(workdir, &mut sockets);
+        }
+        Ok(Sandbox {
+            backend,
+            workdir: workdir.to_path_buf(),
+            skills_dir: skills_dir.to_path_buf(),
+            socket: socket.to_path_buf(),
+            credential: credential.to_string(),
+            names,
+            env,
+            sockets,
+            session: None,
+            groups: bash::Groups::default(),
+        })
+    }
+
+    /// Host-namespace sockets under the workdir or the skills dir.
+    fn host_bound_inside(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        host_bound_sockets()
+            .into_iter()
+            .filter(|p| p.starts_with(&self.workdir) || p.starts_with(&self.skills_dir))
+    }
+
+    fn spawn(&self) -> std::io::Result<Session> {
+        let exe = std::env::current_exe()?;
+        let inner_exe = format!("{INNER_DIR}/leanharness");
+        let inner_socket = format!("{INNER_DIR}/proxy.sock");
+        let mut cmd = Command::new("bwrap");
+        let (w, s) = (&self.workdir, &self.skills_dir);
+        cmd.args(["--die-with-parent", "--unshare-all", "--new-session"]);
+        // The root is an empty tmpfs: only system directories come from the host.
+        for dir in SYSTEM_DIRS {
+            match std::fs::read_link(dir) {
+                Ok(target) => cmd.arg("--symlink").arg(target).arg(dir),
+                Err(_) => cmd.args(["--ro-bind-try", dir, dir]),
+            };
+        }
+        cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+        // An empty $HOME, mounted after the workdir when the workdir contains it.
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute() && h != Path::new("/") && h != w);
+        match home {
+            Some(h) if h.starts_with(w) => {
+                cmd.arg("--bind").args([w, w]).arg("--tmpfs").arg(h);
+            }
+            Some(h) => {
+                cmd.arg("--tmpfs").arg(h).arg("--bind").args([w, w]);
+            }
+            None => {
+                cmd.arg("--bind").args([w, w]);
+            }
+        }
+        if !s.starts_with(w) {
+            cmd.arg("--ro-bind-try").args([s, s]);
+        }
+        // Plus host sockets bound there since; a socket a previous session
+        // bound stays usable (it is not in the host namespace).
+        let mut masked = self.sockets.clone();
+        masked.extend(
+            self.host_bound_inside()
+                .filter(|p| !self.sockets.contains(p)),
+        );
+        // A socket gone or replaced since the scan would make bwrap fail: skip it.
+        masked.retain(|p| still_socket(p));
+        for socket in &masked {
+            cmd.args(["--ro-bind", "/dev/null"]).arg(socket);
+        }
+        cmd.arg("--ro-bind").arg(&exe).arg(&inner_exe);
+        cmd.arg("--bind").arg(&self.socket).arg(&inner_socket);
+        cmd.arg("--chdir").arg(w).arg(&inner_exe);
+        cmd.arg("sandbox-init")
+            .arg(&inner_socket)
+            .arg(w)
+            .arg(&self.credential)
+            .args(&self.names);
+        cmd.env_clear()
+            .envs(
+                bash::ENV_ALLOWLIST
+                    .iter()
+                    .filter_map(|k| Some((k, std::env::var_os(k)?))),
+            )
+            // The host TMPDIR may not exist in the sandbox.
+            .env("TMPDIR", "/tmp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        Ok(Session {
+            child: Arc::new(Mutex::new(child)),
+            masked,
+            stdin,
+            stdout,
+        })
+    }
+
+    pub fn exec(&mut self, command: &str, timeout: Duration) -> std::io::Result<bash::Output> {
+        if self.backend == Backend::None {
+            return bash::run(command, &self.workdir, timeout, &self.env, &mut self.groups);
+        }
+        // A command may have killed init, or a host service bound a socket
+        // the session does not cover: start a fresh session.
+        let exposed = |s: &Session| {
+            self.host_bound_inside()
+                .any(|p| !s.masked.contains(&p) && still_socket(&p))
+        };
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| !matches!(s.child.lock().unwrap().try_wait(), Ok(None)) || exposed(s))
+        {
+            self.session = Some(self.spawn()?);
+        }
+        let s = self.session.as_mut().expect("session");
+        // Kill a session that does not answer in time: its pipes close and
+        // the write or read below returns.
+        let limit = timeout + EXCHANGE_GRACE;
+        let (done, wait) = mpsc::channel::<()>();
+        let child = Arc::clone(&s.child);
+        let watchdog = std::thread::spawn(move || {
+            let expired = wait.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
+            if expired {
+                let _ = child.lock().unwrap().kill();
+            }
+            expired
+        });
+        let req = json!({"command": command, "timeout_ms": timeout.as_millis() as u64});
+        let mut line = String::new();
+        let sent = writeln!(s.stdin, "{req}").and_then(|_| s.stdin.flush());
+        let read = sent.and_then(|_| s.stdout.read_line(&mut line));
+        drop(done);
+        if watchdog.join().unwrap_or(true) {
+            self.session = None;
+            let msg = format!(
+                "the sandbox did not answer within {} s: session restarted",
+                limit.as_secs()
+            );
+            return Err(std::io::Error::other(msg));
+        }
+        if !matches!(read, Ok(n) if n > 0) {
+            self.session = None;
+            return Err(std::io::Error::other("the sandbox exited"));
+        }
+        let v: Value = serde_json::from_str(&line).map_err(std::io::Error::other)?;
+        if let Some(e) = v["error"].as_str() {
+            return Err(std::io::Error::other(e.to_string()));
+        }
+        Ok(bash::Output {
+            text: v["text"].as_str().unwrap_or_default().to_string(),
+            dropped: v["dropped"].as_u64().unwrap_or(0) as usize,
+            exit_code: v["exit_code"].as_i64().map(|c| c as i32),
+            timed_out: v["timed_out"].as_bool().unwrap_or(false),
+            duration: Duration::from_millis(v["duration_ms"].as_u64().unwrap_or(0)),
+        })
+    }
+}
+
+/// Every session dropped (end of run, timeout, crash) is killed and reaped.
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_gone_or_replaced_is_not_masked() {
+        let dir = std::env::temp_dir().join(format!("lh-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("svc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut found = Vec::new();
+        find_sockets(&dir, &mut found);
+        assert_eq!(found, std::slice::from_ref(&path));
+        assert!(still_socket(&path));
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!still_socket(&path));
+        std::fs::create_dir(&path).unwrap();
+        assert!(!still_socket(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

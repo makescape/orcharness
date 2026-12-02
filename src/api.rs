@@ -17,16 +17,9 @@ impl Client {
         let local = is_loopback_http(base_url)?;
         // No redirects: ureq would resend `x-api-key` to whatever host the
         // Location header names. A 3xx is returned and reported as an error.
-        let mut config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(600)));
-        if local {
-            // A local mock must stay local: no HTTP(S)_PROXY from the environment.
-            config = config.proxy(None);
-        }
+        // A loopback base URL never goes through an environment proxy.
         Ok(Client {
-            agent: config.build().into(),
+            agent: crate::proxy::agent(local),
             url: format!("{}/v1/messages", base_url.trim_end_matches('/')),
             api_key,
         })
@@ -82,27 +75,30 @@ impl Client {
 }
 
 /// The key and the task travel in clear over `http://`: allow it only towards
-/// the loopback (local mocks). Returns whether the URL is a loopback HTTP one.
+/// the loopback (local mocks). Returns whether the URL points at the loopback,
+/// which then bypasses any environment proxy.
 fn is_loopback_http(base_url: &str) -> Result<bool, String> {
-    if base_url.starts_with("https://") {
-        return Ok(false);
-    }
-    let Some(rest) = base_url.strip_prefix("http://") else {
-        return Err(format!(
-            "base URL must start with https:// (got {base_url})"
-        ));
+    let (https, rest) = match (
+        base_url.strip_prefix("https://"),
+        base_url.strip_prefix("http://"),
+    ) {
+        (Some(rest), _) => (true, rest),
+        (None, Some(rest)) => (false, rest),
+        (None, None) => {
+            return Err(format!(
+                "base URL must start with https:// (got {base_url})"
+            ));
+        }
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host = match authority.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
         None => authority.split(':').next().unwrap_or_default(),
     };
-    let loopback = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if loopback && !authority.contains('@') {
-        Ok(true)
+    let loopback =
+        crate::proxy::is_loopback(&host.to_ascii_lowercase()) && !authority.contains('@');
+    if https || loopback {
+        Ok(loopback)
     } else {
         Err(format!(
             "base URL {base_url}: http:// is only allowed towards the loopback, use https://"
@@ -118,6 +114,7 @@ mod tests {
     fn http_only_towards_loopback() {
         assert_eq!(is_loopback_http("https://api.anthropic.com"), Ok(false));
         for url in [
+            "https://LOCALHOST:8443",
             "http://127.0.0.1:8080",
             "http://localhost/x",
             "http://[::1]:9",

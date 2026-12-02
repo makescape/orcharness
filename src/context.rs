@@ -18,7 +18,8 @@ pub struct Skill {
 
 /// Build the system prompt. Its bytes depend only on the files read, never on
 /// the task, so it stays identical across turns and tasks (prompt cache).
-pub fn system_prompt(workdir: &Path, skills_dir: &Path) -> String {
+/// `network` describes what the sandbox can reach (empty: no section).
+pub fn system_prompt(workdir: &Path, skills_dir: &Path, network: &str) -> String {
     let mut out = format!(
         "{SYSTEM_PROMPT}\n\nWorking directory: {}\n",
         workdir.display()
@@ -34,6 +35,10 @@ pub fn system_prompt(workdir: &Path, skills_dir: &Path) -> String {
         for s in skills {
             out.push_str(&format!("- {}: {} ({})\n", s.name, s.description, s.path));
         }
+    }
+    if !network.is_empty() {
+        out.push_str("\n# Network\n\n");
+        out.push_str(network);
     }
     out
 }
@@ -98,14 +103,14 @@ mod tests {
         std::fs::write(skills.join("alpha/SKILL.md"), "no front matter").unwrap();
         std::fs::write(dir.join("AGENTS.md"), "Be terse.\n").unwrap();
 
-        let prompt = system_prompt(&dir, &skills);
+        let prompt = system_prompt(&dir, &skills, "");
         assert!(prompt.contains("# AGENTS.md\n\nBe terse."));
         assert!(prompt.contains("- zeta: Last one. ("));
         assert!(prompt.find("- alpha:").unwrap() < prompt.find("- zeta:").unwrap());
         assert!(!prompt.contains("SECRET BODY"));
         assert_eq!(
             prompt,
-            system_prompt(&dir, &skills),
+            system_prompt(&dir, &skills, ""),
             "prefix must be stable"
         );
         std::fs::remove_dir_all(&dir).unwrap();

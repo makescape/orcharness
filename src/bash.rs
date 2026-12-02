@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Environment variables copied into the sandbox. Everything else (API keys,
 /// tokens, cloud credentials) is dropped: the child starts from an empty env.
-const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"];
+pub const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"];
 
 /// After the shell exits, how long to wait for background processes that
 /// still hold the output pipe before returning what was read so far.
@@ -43,10 +43,12 @@ impl Drop for Groups {
     }
 }
 
+/// `env` is added to the allowlisted variables (proxy, placeholder tokens).
 pub fn run(
     command: &str,
     workdir: &Path,
     timeout: Duration,
+    env: &[(String, String)],
     groups: &mut Groups,
 ) -> std::io::Result<Output> {
     let start = Instant::now();
@@ -64,6 +66,7 @@ pub fn run(
             cmd.env(key, value);
         }
     }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     let mut child = cmd.spawn()?;
     groups.0.push(child.id());
     let buf = Arc::new(Mutex::new(Capture::default()));
@@ -205,7 +208,7 @@ mod tests {
     }
 
     fn run1(command: &str, timeout: Duration) -> Output {
-        run(command, &tmp(), timeout, &mut Groups::default()).unwrap()
+        run(command, &tmp(), timeout, &[], &mut Groups::default()).unwrap()
     }
 
     #[test]
@@ -220,7 +223,7 @@ mod tests {
     fn background_process_survives_the_call_but_not_the_task() {
         let mut groups = Groups::default();
         let cmd = "sleep 300 >/dev/null 2>&1 & echo $!";
-        let out = run(cmd, &tmp(), Duration::from_secs(5), &mut groups).unwrap();
+        let out = run(cmd, &tmp(), Duration::from_secs(5), &[], &mut groups).unwrap();
         let proc_dir = format!("/proc/{}", out.text.trim());
         let alive = || {
             std::fs::read_to_string(format!("{proc_dir}/stat"))
