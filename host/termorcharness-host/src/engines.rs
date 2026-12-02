@@ -212,8 +212,6 @@ impl Driver {
 /// What [`AccountBook::list`] gets from the host.
 pub struct Listing<'a> {
     pub data_dir: &'a Path,
-    /// `engine.sandbox` is on: the engine says which of its accounts cannot run so.
-    pub engine_sandbox: bool,
     /// A sign-in of this account runs now: its card stays, with the link and the code field.
     pub signing_in: &'a dyn Fn(&AccountId) -> bool,
 }
@@ -225,10 +223,6 @@ pub(crate) struct InstanceSpec {
     pub home: &'static str,
     /// The machine's own CLI login is an instance of its own (`<driver>-cli`).
     pub borrowed_login: bool,
-    /// Why that borrowed login cannot run with this `engine.sandbox` setting on this
-    /// machine, if it cannot: its instance is then listed unavailable with this reason,
-    /// and holds no account for the rule against duplicates (`providers::identity`).
-    pub borrowed_refusal: fn(engine_sandbox: bool) -> Option<&'static str>,
     /// The sign-in methods it accepts, the first one for a new instance.
     pub auth: &'static [crate::providers::AuthMethod],
     /// The environment variables an instance may set; none until a driver declares one.
@@ -348,7 +342,6 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 home: "codex-home",
                 borrowed_login: true,
                 // Only its access token goes to the sandboxed engine: it runs everywhere.
-                borrowed_refusal: |_| None,
                 auth: &[
                     crate::providers::AuthMethod::Subscription,
                     crate::providers::AuthMethod::ApiKey,
@@ -409,10 +402,6 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             instances: InstanceSpec {
                 home: "claude-home",
                 borrowed_login: true,
-                borrowed_refusal: |engine_sandbox| {
-                    (!claude_accounts::cli_runs_with(engine_sandbox))
-                        .then_some(claude_accounts::CLI_UNSANDBOXABLE)
-                },
                 auth: &[
                     crate::providers::AuthMethod::Subscription,
                     crate::providers::AuthMethod::ApiKey,
@@ -941,6 +930,7 @@ fn claude_identity_config(
         Some(home) => ClaudeConfig {
             config_dir: home.clone(),
             work_dir: home.clone(),
+            cli_fallback: None,
             ..ClaudeConfig::isolated(data_dir)
         },
         None => {
@@ -1259,11 +1249,7 @@ fn claude_account_list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
     if termorcharness_sandbox::require().is_err() {
         return Ok(list);
     }
-    if let Some(mut cli) = claude_accounts::cli_account(at.data_dir) {
-        // Said here, before a turn fails on it (Windows, engine sandbox on).
-        if !claude_accounts::cli_runs_with(at.engine_sandbox) {
-            cli.error = Some(claude_accounts::CLI_UNSANDBOXABLE.to_owned());
-        }
+    if let Some(cli) = claude_accounts::cli_account(at.data_dir) {
         list.insert(0, cli);
     }
     let default = AccountId::default();

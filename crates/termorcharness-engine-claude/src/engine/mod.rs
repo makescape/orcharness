@@ -209,17 +209,32 @@ fn err(error: impl std::fmt::Display) -> EngineError {
     EngineError(error.to_string())
 }
 
-/// Who is signed in, as `claude auth status` says; refused when nobody is.
-fn signed_in(config: &ClaudeConfig) -> Result<auth::Status, EngineError> {
-    let account = auth::status(config).map_err(err)?;
-    if !account.logged_in {
-        return Err(EngineError(if config.account.is_cli() {
-            CLI_NOT_LOGGED_IN.into()
-        } else {
-            NOT_LOGGED_IN.into()
-        }));
+/// Who is signed in, as `claude auth status` says; refused when nobody is. The CLI's
+/// login is read in its own configuration, on the host. The default account without a
+/// login of its own runs on the CLI's when that one is signed in: `config` becomes it.
+fn signed_in(config: &mut ClaudeConfig) -> Result<auth::Status, EngineError> {
+    let account = if config.account.is_cli() {
+        auth::cli_status(config)
+    } else {
+        auth::status(config)
     }
-    Ok(account)
+    .map_err(err)?;
+    if account.logged_in {
+        return Ok(account);
+    }
+    if let Some(cli) = config.on_cli_login() {
+        if let Ok(status) = auth::cli_status(&cli) {
+            if status.logged_in {
+                *config = cli;
+                return Ok(status);
+            }
+        }
+    }
+    Err(EngineError(if config.account.is_cli() {
+        CLI_NOT_LOGGED_IN.into()
+    } else {
+        NOT_LOGGED_IN.into()
+    }))
 }
 
 /// The account Claude Code says it runs on when it answers `initialize`, when it names one
@@ -298,9 +313,9 @@ impl ClaudeEngine {
     /// Refuses to go on without a Claude sign-in. Call `set_cwd` with the
     /// task worktree before the first turn.
     /// Without termorcharness's sandbox nothing is spawned, not even `claude auth status`.
-    pub fn connect(config: ClaudeConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
+    pub fn connect(mut config: ClaudeConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
         termorcharness_sandbox::require().map_err(err)?;
-        let account = signed_in(&config)?;
+        let account = signed_in(&mut config)?;
         Ok(Self::new(config, turn_timeout, account))
     }
 
@@ -315,7 +330,7 @@ impl ClaudeEngine {
     /// `connect`, then to `warm` and the first turn, which say why. No message is sent, so
     /// no model is asked.
     pub fn connect_started(
-        config: ClaudeConfig,
+        mut config: ClaudeConfig,
         turn_timeout: Duration,
         cwd: PathBuf,
     ) -> Result<Self, EngineError> {
@@ -331,13 +346,17 @@ impl ClaudeEngine {
             return Ok(engine);
         };
         // Refused: `process` is dropped, which stops it.
+        let was_cli = config.account.is_cli();
         let account = match account_signed_in(&initialized) {
             Some(account) => account,
-            None => signed_in(&config)?,
+            None => signed_in(&mut config)?,
         };
+        // Moved to the CLI's login: the process started on the default account's folder
+        // is dropped, the first turn starts one on the CLI's.
+        let process = (was_cli || !config.account.is_cli()).then_some(process);
         let mut engine = Self::new(config, turn_timeout, account);
         engine.cwd = Some(cwd);
-        engine.process = Some(process);
+        engine.process = process;
         Ok(engine)
     }
 
@@ -814,7 +833,7 @@ impl Engine for ClaudeEngine {
     fn runtime_cache_paths(&self) -> Vec<PathBuf> {
         // Register the provider root plus the task's exact session id even
         // before Claude flushes its first transcript. Do not guess its cwd key.
-        vec![self.config.config_dir.join("projects")]
+        vec![self.config.claude_dir().join("projects")]
     }
     fn runtime_session(&self) -> Option<String> {
         self.session_id.clone()

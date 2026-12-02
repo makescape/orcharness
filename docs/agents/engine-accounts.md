@@ -56,13 +56,34 @@ Under Seatbelt with `engine.sandbox`, the profile opens `~/.claude` and `~/.clau
 `~/.claude.json.<suffix>` allowed to be created (`writable_siblings` in `termorcharness-sandbox`, a Seatbelt regex), nothing
 else from HOME, because Claude Code saves it by taking a lock `~/.claude.json.lock` and renaming a
 `~/.claude.json.tmp.<pid>.<hex>` (measured on 07/11/2026 with 2.1.319: without them, its lock is refused and the save
-is lost, without the turn failing). On Windows and Linux with `engine.sandbox`, enabled by default since 08/11/2026
-(DEV-ESC-85, `permission-modes.md`), it is refused (`CLI_UNSANDBOXABLE`), never launched outside the sandbox; it runs
-on an SSH machine (`host`), where no engine profile applies. Where it is refused, its instance `claude-cli` is listed
-unavailable with that reason (`InstanceSpec::borrowed_refusal`) and holds no account for the rule against duplicates:
-the same account signs in as an account of termorcharness's own, which is then its only usable listing (30/11/2026; before,
-that sign-in was signed out again as a duplicate of a login that could not run, and such a user had no way to run
-Claude). The `claude@natif` bench engine (`bench --account cli`)
+is lost, without the turn failing). On Linux and Windows with `engine.sandbox`, enabled by default since 08/11/2026
+(DEV-ESC-85, `permission-modes.md`), neither Landlock nor an AppContainer grants that family of names, so the CLI
+account runs as Codex's does (`with_cli_login`, 02/12/2026; `CLI_UNSANDBOXABLE`, which refused it there, is removed):
+Claude Code runs in termorcharness's `claude-cli` (`CLAUDE_CONFIG_DIR`, HOME and transcripts there) and receives only the
+CLI's current access token, read from `~/.claude/.credentials.json` (`claudeAiOauth.accessToken`) at each start, in
+`CLAUDE_CODE_OAUTH_TOKEN` (`accounts::CLI_TOKEN_ONLY`, `CLI_TOKEN_ENV`). Never the refresh token (the parser skips it),
+never a copy of the file: a temporary config dir with a link to it was rejected, since Claude Code rewrites its
+credentials by rename and would fork the single-use refresh token away from the user's CLI. Within 5 minutes of its
+expiry (`RENEW_MARGIN`, Claude Code's own window: it renews no sooner), the token is renewed first by the official CLI,
+outside the sandbox, in the user's own configuration: `claude auth status --text` renews it without a model call
+(measured with 2.1.334 on 02/12/2026; `--json` renews nothing), then the file is read again. Still expiring, the start
+is refused with `CLI_RENEW_FAILED` ("ouvre Claude Code une fois pour renouveler la connexion"); termorcharness never
+renews it itself. The CLI's login is always read on the host (`auth::cli_status`, `--json`, no renewal). Known limit:
+the token is read when Claude Code starts, and Claude Code 2.1.334 asks its host for a new one only for its desktop and
+IDE entrypoints (`CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH`), so a session that outlives its token fails its next turn as
+signed out. Measured on Linux with a fake Claude Code (`tests/cli_token.rs`); not measured on Windows. On macOS
+nothing changes (keychain, Seatbelt grant above). The SSH machine (`host`) runs it as on macOS, without a profile.
+
+The **default account falls back on the CLI login** while it has none of its own, as Codex's does (`cli_fallback`,
+`ClaudeConfig::on_cli_login`, 02/12/2026, as t3code and Synara detect an existing login): when `claude auth status`
+says `claude-home` is signed out and the CLI's Claude Code is signed in, the engine starts on the CLI account instead.
+An account the user chose never falls back. The listing already leaves a signed-out default account out beside the CLI
+account (`shown`), which is then the first one. `termorcharness login --engine claude` without `--account` says
+"Déjà connecté via Claude Code" instead of starting a sign-in (`--account default` signs `claude-home` in anyway);
+`termorcharness status` says "via Claude Code (login du CLI)". The same for Codex: the CLI's runs take `codex-home`, else
+`~/.codex/auth.json` (`with_cli_login`), `termorcharness login` says "Déjà connecté à ChatGPT via le CLI Codex", and its
+sign-in and sign-out only ever touch `codex-home` (`tests/cli_login.rs`).
+The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
 `--strict-mcp-config` to leave out settings, plugins, hooks, global `CLAUDE.md` and MCP servers from `~/.claude`,
 as with the empty folder for the `default` account (measured on 07/11/2026: otherwise 172 MCP tools and 10 k context

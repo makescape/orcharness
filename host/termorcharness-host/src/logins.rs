@@ -342,7 +342,6 @@ impl HarnessHost {
             |account: &AccountId| self.login_in_progress(engine.provider(), account).is_ok();
         let accounts = book.list(&Listing {
             data_dir: &ready.data_dir,
-            engine_sandbox: termorcharness_core::engine::engine_sandboxed(&ready.flags),
             signing_in: &signing_in,
         })?;
         Ok(crate::providers::flag_accounts(

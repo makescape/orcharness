@@ -1,6 +1,7 @@
 //! Sign-in delegated to `claude auth` in the isolated `CLAUDE_CONFIG_DIR`:
 //! Claude Code runs the OAuth flow and keeps the tokens (macOS keychain):
-//! termorcharness never reads them. Quotas come from `engine::probe`.
+//! termorcharness never reads them (the CLI's access token aside: [`crate::accounts`]).
+//! Quotas come from `engine::probe`.
 use super::ClaudeConfig;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -119,6 +120,25 @@ pub fn status(config: &ClaudeConfig) -> Result<Status, AuthError> {
         detail: format!("réponse illisible ({e})"),
     })?;
     Ok(parse_status(&value))
+}
+
+/// The CLI's login as the CLI's own Claude Code says, in its own configuration, outside
+/// the sandbox: `--json` reads it and renews nothing.
+pub fn cli_status(config: &ClaudeConfig) -> Result<Status, AuthError> {
+    status(&config.on_the_host())
+}
+
+/// Asks the CLI's own Claude Code, on the host and in its own configuration, to renew
+/// its login: `claude auth status --text` renews a token within 5 minutes of its expiry
+/// without a model call (measured with 2.1.334; `--json` renews nothing). A single-use
+/// refresh token must have a single user: termorcharness never renews it itself.
+pub(crate) fn renew_cli_login(config: &ClaudeConfig) -> Result<(), AuthError> {
+    let mut command = config
+        .on_the_host()
+        .base_command()
+        .map_err(AuthError::Spawn)?;
+    command.args(["auth", "status", "--text"]);
+    run(&mut command, "status", config.request_timeout).map(|_| ())
 }
 
 /// Interactive: Claude Code opens the browser and may ask for a code in the

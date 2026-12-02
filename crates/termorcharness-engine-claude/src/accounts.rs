@@ -6,16 +6,21 @@
 //! The account `default` is `claude-home`, as before; the others live in
 //! `claude-accounts/<id>/`, with an `account.json` holding their name and creation
 //! time, never a secret. The account `cli` is the login of the machine's own Claude
-//! Code (`~/.claude`, the keychain item without a suffix), as T3 Code uses it: Claude
-//! Code then runs without `CLAUDE_CONFIG_DIR`, termorcharness never reads its token and does
-//! not sign it out. The CLI and `termorcharness-host` both go through here.
+//! Code (`~/.claude`, the keychain item without a suffix), as T3 Code uses it: on macOS
+//! Claude Code runs on it without `CLAUDE_CONFIG_DIR`; on Linux and Windows under the
+//! engine sandbox it runs in termorcharness's `claude-cli` with the CLI's current access
+//! token only ([`CLI_TOKEN_ONLY`]), as Codex's `with_cli_login`. termorcharness never
+//! reads its refresh token, never renews it itself, and does not sign it out. The default
+//! account falls back on that login while it has none of its own ([`ClaudeConfig::on_cli_login`]).
+//! The CLI and `termorcharness-host` both go through here.
 use crate::auth::{self, AuthError};
 use crate::ClaudeConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use termorcharness_core::engine_env::SecretValue;
 
 /// The account every task had before there were several: `claude-home`.
 pub const DEFAULT_ACCOUNT: &str = termorcharness_core::engine::DEFAULT_ACCOUNT;
@@ -129,7 +134,7 @@ fn cli_home() -> PathBuf {
 }
 
 /// What Claude Code writes outside `~/.claude` without `CLAUDE_CONFIG_DIR`, that a
-/// sandboxed engine on the CLI's login must be allowed to: `~/.claude.json`, saved
+/// sandboxed engine on the CLI's login must be allowed to on macOS: `~/.claude.json`, saved
 /// under the lock `~/.claude.json.lock` through a new `~/.claude.json.tmp.<pid>.<hex>`
 /// (2.1.319). The profile opens it with its siblings, created later
 /// (`SandboxProfile::writable_siblings`), and nothing else of the home.
@@ -137,15 +142,79 @@ pub fn cli_config_file() -> PathBuf {
     cli_home().join(".claude.json")
 }
 
-/// Nothing under the Windows profile is within an AppContainer's reach, and
-/// Landlock grants a folder, not the family of names `~/.claude.json` is saved
-/// under (AGENTS.md): the CLI's login cannot run in the engine's sandbox there.
-/// Never unsandboxed instead.
-pub const CLI_UNSANDBOXABLE: &str = "Le compte du CLI n'est pas utilisable avec le sandbox du moteur sous Windows et Linux : connecte un compte dans termorcharness";
+/// Where the CLI's Claude Code keeps its login on Linux and Windows (`claudeAiOauth`).
+pub fn cli_credentials_file() -> PathBuf {
+    cli_home().join(".claude").join(".credentials.json")
+}
 
-/// Whether the CLI's login can run with this engine sandbox setting on this platform.
-pub fn cli_runs_with(engine_sandbox: bool) -> bool {
-    !((cfg!(windows) || cfg!(target_os = "linux")) && engine_sandbox)
+/// Nothing under the Windows profile is within an AppContainer's reach, and Landlock
+/// grants a folder, not the family of names `~/.claude.json` is saved under (AGENTS.md).
+/// There a sandboxed Claude Code on the CLI's login runs in termorcharness's own folder
+/// (`claude-cli`) and gets the CLI's current access token alone, in
+/// `CLAUDE_CODE_OAUTH_TOKEN`: never the refresh token, never the credentials file. macOS
+/// keeps the keychain and the Seatbelt grant of [`cli_config_file`]'s siblings.
+pub const CLI_TOKEN_ONLY: bool = cfg!(windows) || cfg!(target_os = "linux");
+
+/// Claude Code renews its login only within 5 minutes of its expiry (2.1.334): a larger
+/// margin would ask the CLI for a renewal it does not make.
+pub const RENEW_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// The CLI's login could not be renewed: only the user's own Claude Code renews it.
+pub const CLI_RENEW_FAILED: &str = "la connexion de Claude Code a expiré et ne s'est pas renouvelée : ouvre Claude Code une fois pour renouveler la connexion";
+
+/// The CLI's credentials file holds no login.
+pub const CLI_SIGNED_OUT: &str = "le Claude Code de la machine n’est pas connecté : `claude auth login` dans un terminal, ou choisis un autre compte";
+
+/// Only what the engine gets of the CLI's login: the refresh token is skipped by the
+/// parser, never copied into memory of termorcharness's.
+#[derive(Deserialize)]
+struct CliCredentials {
+    #[serde(rename = "claudeAiOauth")]
+    oauth: Option<CliOauth>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliOauth {
+    access_token: Option<String>,
+    /// Milliseconds since the epoch; absent counts as valid, as Claude Code does.
+    expires_at: Option<i64>,
+}
+
+fn read_access_token(file: &Path) -> Result<Option<(SecretValue, Option<i64>)>, String> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} illisible ({e})", file.display())),
+    };
+    let credentials: CliCredentials =
+        serde_json::from_str(&text).map_err(|e| format!("{} illisible ({e})", file.display()))?;
+    Ok(credentials.oauth.and_then(|oauth| {
+        let token = oauth.access_token.filter(|t| !t.is_empty())?;
+        Some((SecretValue::new(token), oauth.expires_at))
+    }))
+}
+
+/// The CLI's current access token, read from `file`. Within [`RENEW_MARGIN`] of its
+/// expiry, `renew` asks the official CLI, outside the sandbox, to renew it first; still
+/// expiring after that, it is refused with what to do. Never the refresh token.
+pub fn cli_access_token(
+    file: &Path,
+    renew: impl FnOnce() -> Result<(), String>,
+) -> Result<SecretValue, String> {
+    let fresh = |expires_at: Option<i64>| {
+        expires_at.is_none_or(|at| at > now_ms() + RENEW_MARGIN.as_millis() as i64)
+    };
+    let (token, expires_at) = read_access_token(file)?.ok_or(CLI_SIGNED_OUT)?;
+    if fresh(expires_at) {
+        return Ok(token);
+    }
+    drop(token);
+    renew().map_err(|e| format!("{CLI_RENEW_FAILED} ({e})"))?;
+    match read_access_token(file)?.ok_or(CLI_SIGNED_OUT)? {
+        (token, expires_at) if fresh(expires_at) => Ok(token),
+        _ => Err(CLI_RENEW_FAILED.to_owned()),
+    }
 }
 
 /// The default account always exists: Claude Code creates its folder on first use.
@@ -255,11 +324,11 @@ pub fn list(data_dir: &Path) -> Result<Vec<Account>, AccountError> {
 }
 
 /// The CLI's login, when the machine's Claude Code is signed in without
-/// `CLAUDE_CONFIG_DIR`: `claude auth status` says so, nothing of it is read here.
+/// `CLAUDE_CONFIG_DIR`: `claude auth status` says so, in the CLI's own configuration.
 /// Listed first by the callers. `None` when signed out, absent or unreadable.
 pub fn cli_account(data_dir: &Path) -> Option<Account> {
     let config = ClaudeConfig::for_account(data_dir, &AccountId::cli());
-    auth::status(&config)
+    auth::cli_status(&config)
         .ok()
         .filter(|status| status.logged_in)
         .map(|_| Account {
@@ -272,8 +341,9 @@ pub fn cli_account(data_dir: &Path) -> Option<Account> {
 }
 
 /// The list a window shows: the default account leaves it while it is signed out and
-/// another account can run, since it is only the place a first sign-in goes. Alone, or
-/// beside a CLI login out of the sandbox's reach, it stays: connecting it is the way in.
+/// another account can run, since it is only the place a first sign-in goes (and runs on
+/// the CLI's login meanwhile). Alone, or beside an account that cannot run, it stays:
+/// connecting it is the way in.
 /// `default_signed_in` is `None` when unknown (status unreadable, sign-in in progress):
 /// the account then stays, its card says why.
 pub fn shown(mut accounts: Vec<Account>, default_signed_in: Option<bool>) -> Vec<Account> {
@@ -419,9 +489,11 @@ pub fn remove(config: &ClaudeConfig, data_dir: &Path) -> Result<(), AccountError
 }
 
 impl ClaudeConfig {
-    /// Same as [`ClaudeConfig::isolated`], on one account's folder.
+    /// Same as [`ClaudeConfig::isolated`], on one account's folder. Only the default
+    /// account falls back on the CLI's login; a chosen account that is signed out fails.
     pub fn for_account(data_dir: &Path, account: &AccountId) -> Self {
         let config_dir = account_dir(data_dir, account);
+        let isolated = Self::isolated(data_dir);
         Self {
             // A sandboxed engine on the CLI's login works in termorcharness's data, never in `~/.claude`.
             work_dir: if account.is_cli() {
@@ -431,7 +503,57 @@ impl ClaudeConfig {
             },
             config_dir,
             account: account.clone(),
-            ..Self::isolated(data_dir)
+            cli_fallback: isolated
+                .cli_fallback
+                .clone()
+                .filter(|_| account.is_default()),
+            ..isolated
+        }
+    }
+
+    /// This configuration on the CLI's login, for the default account while it has
+    /// none of its own, as Codex's default account does: `None` for any other account,
+    /// or one billed to the API or to a gateway.
+    pub fn on_cli_login(&self) -> Option<Self> {
+        let data_dir = self.cli_fallback.as_deref()?;
+        if !self.account.is_default() || !self.secret_env.is_empty() || self.gateway.is_some() {
+            return None;
+        }
+        let cli = Self::for_account(data_dir, &AccountId::cli());
+        Some(Self {
+            config_dir: cli.config_dir,
+            work_dir: cli.work_dir,
+            account: cli.account,
+            cli_fallback: None,
+            ..self.clone()
+        })
+    }
+
+    /// The CLI's login is renewed and read on the host, in the CLI's own configuration:
+    /// the Claude Code binary itself (not the SDK bridge in front of it), unsandboxed.
+    pub(crate) fn on_the_host(&self) -> Self {
+        Self {
+            program: crate::sdk::claude_program(&self.program),
+            sandbox: None,
+            ..self.clone()
+        }
+    }
+
+    /// On Linux and Windows under the engine sandbox, the CLI's login runs in
+    /// termorcharness's `claude-cli` with its access token alone ([`CLI_TOKEN_ONLY`]).
+    pub fn cli_token_only(&self) -> bool {
+        CLI_TOKEN_ONLY
+            && self.account.is_cli()
+            && self.sandbox.is_some()
+            && self.mode == crate::Mode::Termorcharness
+    }
+
+    /// Where Claude Code keeps this session's own files (`CLAUDE_CONFIG_DIR`, transcripts).
+    pub fn claude_dir(&self) -> &Path {
+        if self.cli_token_only() {
+            &self.work_dir
+        } else {
+            &self.config_dir
         }
     }
 }
@@ -622,10 +744,10 @@ mod tests {
         assert_eq!(ids(shown(both(), None)), ["cli", "default"]);
         // Alone, it is the way to sign in.
         assert_eq!(ids(shown(vec![default.clone()], Some(false))), ["default"]);
-        // A CLI login the sandbox cannot run is no replacement.
-        let unsandboxable = account(CLI_ACCOUNT, true, Some(CLI_UNSANDBOXABLE));
+        // A CLI login that cannot run is no replacement.
+        let unusable = account(CLI_ACCOUNT, true, Some("illisible"));
         assert_eq!(
-            ids(shown(vec![unsandboxable, default.clone()], Some(false))),
+            ids(shown(vec![unusable, default.clone()], Some(false))),
             ["cli", "default"]
         );
         // An account of termorcharness runs even with an unreadable name.

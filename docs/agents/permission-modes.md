@@ -188,12 +188,11 @@ nested: the flag still applies only to termorcharness mode.
   as the app does.
 - **What the sandbox refuses, reported before the turn**:
   - Claude CLI account (`cli`) on Linux and Windows: `writable_siblings` does not exist there (`~/.claude.json` writes
-    to neighboring names that will be created). Decision: a clear refusal, never launch outside the sandbox or silently
-    make an exception. The account list shows `CLI_UNSANDBOXABLE` ("connecte un compte dans escape" (connect an account in termorcharness)), the turn refuses it
-    at startup, its instance is listed unavailable with the same reason (and is then no duplicate holder: the same
-    account signs in as one of termorcharness's own, `provider-instances.md`), and "Réglages → Sandbox" says so. On macOS, the profile opens `~/.claude`, `~/.claude.json` and its
-    neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login (`tests/cli_login.rs`, ignored
-    by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
+    to neighboring names that will be created). Since 02/12/2026 it runs in the sandbox anyway, never outside it: in
+    termorcharness's `claude-cli` with the CLI's current access token alone, renewed by the official CLI on the host
+    (`engine-accounts.md`; the former refusal `CLI_UNSANDBOXABLE` is removed). On macOS, the profile opens `~/.claude`,
+    `~/.claude.json` and its neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login
+    (`tests/cli_login.rs`, ignored by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
   - OpenCode (a kernel engine over ACP) where `loopback_status` fails: Windows (an AppContainer reaches the
     loopback only through an exemption that needs an administrator and opens every local service), or a Linux kernel
     whose launcher cannot give a network namespace with an ephemeral port (`--probe-loopback`). Its local server requires

@@ -6,6 +6,17 @@ use std::process::Command;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
+/// The bridge's argument naming the Claude Code binary it drives.
+const CLI_FLAG: &str = "--termorcharness-sdk-cli";
+
+/// The Claude Code binary of a program, also when the bridge stands in front of it.
+pub(crate) fn claude_program(program: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    match program {
+        [_, flag, cli] if flag == CLI_FLAG => vec![cli.clone()],
+        _ => program.to_vec(),
+    }
+}
+
 /// Embedded at compilation: an installed application never reads a project manifest.
 pub fn version() -> std::io::Result<String> {
     version_from(include_str!("../../../claude-sdk/package.json"))
@@ -82,7 +93,7 @@ pub(super) fn command(config: &ClaudeConfig, bridge: &Path) -> std::io::Result<C
     }
     config.program = vec![
         bridge.as_os_str().to_owned(),
-        "--termorcharness-sdk-cli".into(),
+        CLI_FLAG.into(),
         cli.into_os_string(),
     ];
     let mut command = config.base_command()?;

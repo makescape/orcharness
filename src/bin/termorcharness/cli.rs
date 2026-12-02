@@ -513,6 +513,7 @@ impl Options {
         }
         config.model = self.claude_model.clone();
         config.effort = self.claude_effort.clone();
+            config.cli_fallback = None;
         config.refusal_fallback = self.claude_refusal_fallback;
         config.prompt_cache_ttl = self.claude_cache_ttl();
         config.sandbox = self.engine_sandbox(None)?;
