@@ -1628,56 +1628,62 @@ def _snapshot(message, namespace):
         return {"failed": True, "slow": True}
     started = time.monotonic()
     _slow_snapshot = key
-    path = message["path"]
     try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NO_FOLLOW, 0o600)
-    saved, skipped = [], []
-    with os.fdopen(fd, "w+b") as file:
-        out = _CappedFile(file, int(message["limit"]))
-        out.write(STATE_MAGIC)
-        for name, value in names:
-            module = isinstance(value, types.ModuleType)
-            if not module and _defined_in_cell(value):
-                skipped.append({"name": name, "reason": "defined_in_cell"})
-                continue
-            size = None if module else _size_hint(value)
-            if not module and size is None:
-                skipped.append({"name": name, "reason": "size_unknown"})
-                continue
-            if not module and size > out.left():
-                skipped.append({"name": name, "reason": "too_large"})
-                continue
-            encoded = name.encode("utf-8")
-            start = out.used
-            try:
-                out.write((b"m" if module else b"v") + len(encoded).to_bytes(2, "little")
-                          + encoded + bytes(8))
-                if module:
-                    out.write(value.__name__.encode("utf-8"))
-                else:
-                    pickle.dump(value, out, protocol=pickle.HIGHEST_PROTOCOL)
-            except Exception as error:
-                # Back to where the record began: the file holds whole records only.
-                file.seek(start)
-                file.truncate()
-                out.used = start
-                reason = "too_large" if isinstance(error, _TooLarge) else "unpicklable"
-                skipped.append({"name": name, "reason": reason})
-                continue
-            end = out.used
-            blob = start + 3 + len(encoded) + 8
-            file.seek(blob - 8)
-            file.write((end - blob).to_bytes(8, "little"))
-            file.seek(end)
-            saved.append(name)
-        file.flush()
-        file.seek(0)
-        digest = hashlib.sha256()
-        while chunk := file.read(STATE_CHUNK):
-            digest.update(chunk)
+        path = message["path"]
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NO_FOLLOW, 0o600)
+        saved, skipped = [], []
+        with os.fdopen(fd, "w+b") as file:
+            out = _CappedFile(file, int(message["limit"]))
+            out.write(STATE_MAGIC)
+            for name, value in names:
+                module = isinstance(value, types.ModuleType)
+                if not module and _defined_in_cell(value):
+                    skipped.append({"name": name, "reason": "defined_in_cell"})
+                    continue
+                size = None if module else _size_hint(value)
+                if not module and size is None:
+                    skipped.append({"name": name, "reason": "size_unknown"})
+                    continue
+                if not module and size > out.left():
+                    skipped.append({"name": name, "reason": "too_large"})
+                    continue
+                encoded = name.encode("utf-8")
+                start = out.used
+                try:
+                    out.write((b"m" if module else b"v") + len(encoded).to_bytes(2, "little")
+                              + encoded + bytes(8))
+                    if module:
+                        out.write(value.__name__.encode("utf-8"))
+                    else:
+                        pickle.dump(value, out, protocol=pickle.HIGHEST_PROTOCOL)
+                except Exception as error:
+                    # Back to where the record began: the file holds whole records only.
+                    file.seek(start)
+                    file.truncate()
+                    out.used = start
+                    reason = "too_large" if isinstance(error, _TooLarge) else "unpicklable"
+                    skipped.append({"name": name, "reason": reason})
+                    continue
+                end = out.used
+                blob = start + 3 + len(encoded) + 8
+                file.seek(blob - 8)
+                file.write((end - blob).to_bytes(8, "little"))
+                file.seek(end)
+                saved.append(name)
+            file.flush()
+            file.seek(0)
+            digest = hashlib.sha256()
+            while chunk := file.read(STATE_CHUNK):
+                digest.update(chunk)
+    except Exception:
+        # A failure (no file, a full disk) says nothing of the time: tried again next
+        # time. Only an interrupt keeps the key.
+        _slow_snapshot = None
+        raise
     # Within the harness's time: tried again at the next one whatever happens. An
     # interrupt or a slow snapshot leaves the key set.
     budget = message.get("budget_ms")

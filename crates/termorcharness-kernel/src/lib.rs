@@ -571,6 +571,14 @@ assert 'failed' not in first, first
 assert _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns) == {'failed': True, 'slow': True}
 ns['x'] = 2
 assert 'failed' not in _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns)
+# A snapshot that fails on its file is not a slow one: the next is tried.
+try:
+    _snapshot({'path': os.path.join(root, 'missing', 'x'), 'limit': 1 << 20, 'budget_ms': 60000}, ns)
+except OSError:
+    pass
+else:
+    raise AssertionError('a snapshot wrote into a missing folder')
+assert 'failed' not in _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns)
 
 try:
     import numpy, pandas
