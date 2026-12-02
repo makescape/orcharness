@@ -11,6 +11,8 @@ termorcharness arm runs a client through the real OAuth relay to a local mock of
 """
 
 import asyncio
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -548,6 +550,13 @@ class SimulatedTask(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN}):
             with self.assertRaisesRegex(RuntimeError, "LEANHARNESS_TOKEN_FILE"):
                 agent.LeanharnessAgent(logs_dir=trial / "agent", bin_dir=str(root / "bin"))
+        # Nor through `--ae` (`extra_env`), which Harbor applies to the container's commands; an API
+        # key neither. The error names the variable, never its value.
+        for name in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
+            with self.assertRaisesRegex(RuntimeError, rf"{name} \(--ae\)") as refused:
+                agent.LeanharnessAgent(logs_dir=trial / "agent", bin_dir=str(root / "bin"),
+                                       extra_env={name: REAL_TOKEN})
+            self.assertNotIn(REAL_TOKEN, str(refused.exception))
         # A link the task left in its logs directory (mounted in the container) is never opened.
         victim = root / "victim"
         victim.write_text("kept")
@@ -672,7 +681,7 @@ class Upstream(BaseHTTPRequestHandler):
             Upstream.seen.append("duplicate Authorization")
         reply = json.dumps({"echo": auth}).encode()
         self.send_response(200)
-        if self.path == "/gzip":
+        if self.path.endswith("?gzip"):
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(reply)))
         self.end_headers()
@@ -742,6 +751,11 @@ class OauthRelay(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN}):
             with self.assertRaisesRegex(RuntimeError, "only oauth_relay.py may hold it"):
                 oauth.TermorchOauthAgent(relay=8788)
+        # Nor in `--ae`, applied by Harbor to the container's commands; an API key neither.
+        for name in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
+            with self.assertRaisesRegex(RuntimeError, rf"{name} \(--ae\)") as refused:
+                oauth.TermorchOauthAgent(relay=8788, extra_env={name: REAL_TOKEN})
+            self.assertNotIn(REAL_TOKEN, str(refused.exception))
 
     def raw(self, relay, data: bytes) -> bytes:
         with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
@@ -818,9 +832,27 @@ class OauthRelay(unittest.TestCase):
         self.assertNotIn(REAL_TOKEN.encode(), answer)
         self.assertEqual((Upstream.seen, Upstream.encodings), ([f"Bearer {REAL_TOKEN}"], [["identity"]]))
         # An upstream that compresses anyway: its body is never passed on unmasked.
-        answer = self.api_request(relay, certs, head.replace(b"/v1/messages", b"/gzip"))
+        answer = self.api_request(relay, certs, head.replace(b"/v1/messages", b"/v1/messages?gzip"))
         self.assertTrue(answer.startswith(b"HTTP/1.1 502"), answer)
         self.assertNotIn(REAL_TOKEN.encode(), answer)
+
+    def test_the_real_token_goes_to_the_inference_routes_only_and_each_relay_is_logged(self):
+        relay, certs = self.start()
+        auth = b"Authorization: Bearer " + FAKE_TOKEN.encode() + b"\r\n"
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            for request in (b"GET /v1/models", b"DELETE /v1/messages", b"PUT /v1/messages",
+                            b"POST /api/oauth/profile", b"POST /v1/messages/../../api/x",
+                            b"POST https://api.anthropic.com/v1/messages"):
+                answer = self.api_request(relay, certs, request + b" HTTP/1.1\r\nHost: api.anthropic.com\r\n" + auth)
+                self.assertTrue(answer.startswith(b"HTTP/1.1 403"), (request, answer))
+            self.assertEqual(Upstream.seen, [])
+            answer = self.api_request(relay, certs, b"POST /v1/messages?beta=true HTTP/1.1\r\n"
+                                                    b"Host: api.anthropic.com\r\n" + auth)
+        self.assertTrue(answer.startswith(b"HTTP/1.1 200"), answer)
+        self.assertEqual(Upstream.seen, [f"Bearer {REAL_TOKEN}"])
+        # compare.sh's probe reads this line; no query, header or token is logged.
+        self.assertEqual(printed.getvalue(), "relayed POST /v1/messages 200\n")
 
     def test_the_certificates_last_the_days_asked_for(self):
         certs = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -849,7 +881,10 @@ def stub_bin(tmp: Path) -> Path:
     harbor = (f'#!/bin/sh\n[ -n "$CLAUDE_CODE_OAUTH_TOKEN$oauth_token" ] && t=token || t=none\n'
               f'[ -n "$LEANHARNESS_FAKE_TOKEN" ] && f=fake || f=none\n'
               f'[ -s "$LEANHARNESS_TOKEN_FILE" ] && k=file || k=none\necho "$t $f $k $*" >> {tmp}/calls\n'
-              f'[ -z "$LEANHARNESS_TOKEN_FILE" ] || echo "$LEANHARNESS_TOKEN_FILE" >> {tmp}/token_files\n')
+              f'[ -z "$LEANHARNESS_TOKEN_FILE" ] || echo "$LEANHARNESS_TOKEN_FILE" >> {tmp}/token_files\n'
+              # The relay probe: a model reply relayed only when the test says the client got through.
+              f'case "$*" in *-sonde-*) [ ! -e {tmp}/probe_ok ] || '
+              f'echo "relayed POST /v1/messages 200" >> "$WORK/essai/relay.log" ;; esac\n')
     commit = next(line.split("=", 1)[1] for line in (HERE / "contract.env").read_text().splitlines()
                   if line.startswith("TERMORCH_COMMIT="))
     scripts = {"harbor": harbor, "leanharness": "#!/bin/sh\nexit 0\n", "termorcharness": "#!/bin/sh\nexit 0\n",
@@ -945,11 +980,21 @@ class JobContract(unittest.TestCase):
             (trial / "agent").mkdir(parents=True)
             (trial / "agent" / "leanharness.jsonl").write_text('{"role": "summary", "stop": "end_turn"}\n')
             write_result(trial, task, "leanharness_agent:LeanharnessAgent", 1.0)
+        # A probe without a model reply through the relay: the termorcharness arm is not launched.
+        refused = compare("essai", "cad-model formal-crypto")
+        self.assertIn("relais OAuth non validé", refused.stderr)
+        calls = (tmp / "calls").read_text().splitlines()
+        self.assertFalse([c for c in calls if "--job-name essai-termorcharness " in c + " "], calls)
+        [probe] = [c for c in calls if "-sonde-" in c]
+        self.assertTrue(probe.startswith("none fake none "), probe)
+        self.assertIn("-i terminal-bench/cad-model -m anthropic/claude-opus-5-5 -k 1 -n 1 ", probe)
+        self.assertIn(f"-o {tmp}/work/sondes ", probe)
+        (tmp / "probe_ok").write_text("")
         launched = compare("essai", "cad-model formal-crypto")
         self.assertIn("termorcharness : 2 tâche(s) sans essai", launched.stderr)
         calls = (tmp / "calls").read_text().splitlines()
         lean_call = next(c for c in calls if "leanharness_agent" in c)
-        term_call = next(c for c in calls if "termorch_oauth_agent" in c)
+        term_call = next(c for c in calls if "--job-name essai-termorcharness " in c + " ")
         # Neither Harbor has the token in its environment (Docker Compose reads it): leanharness's gets
         # the file its adapter reads, termorcharness's the fake token only.
         self.assertTrue(lean_call.startswith("none none file "), lean_call)

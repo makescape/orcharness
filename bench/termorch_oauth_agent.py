@@ -13,13 +13,15 @@ exec gets `HTTPS_PROXY` (bench/oauth_relay.py on the host, through the container
 gateway, with the relay's proxy credential) and `NODE_EXTRA_CA_CERTS` (the session CA,
 uploaded at install). The relay swaps the fake token for the real one towards
 api.anthropic.com only. termorcharness does not remove these two variables
-(engine_env.rs). The real token must not be in this process's environment: this agent
-refuses to be built if it is, before Harbor starts the trial's environment.
+(engine_env.rs). Neither the real token nor an API key may be in this process's environment
+or in the agent's `--ae`: this agent refuses to be built if one is, before Harbor starts the
+trial's environment.
 """
 
 import os
 from pathlib import Path, PurePosixPath
 
+from leanharness_agent import secrets_given
 from termorcharness_agent import TermorcharnessAgent
 
 OAUTH_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
@@ -42,8 +44,8 @@ def gateway(route: str) -> str | None:
 class TermorchOauthAgent(TermorcharnessAgent):
     def __init__(self, *args, relay: int | str | None = None, **kwargs):
         # Here, not in `install`: Harbor builds the agent before it starts the trial's environment.
-        if os.environ.get(OAUTH_ENV):
-            raise RuntimeError(f"termorch oauth agent: {OAUTH_ENV} is set here; only oauth_relay.py may hold it")
+        if found := secrets_given(kwargs.get("extra_env")):
+            raise RuntimeError(f"termorch oauth agent: {', '.join(found)} is set; only oauth_relay.py may hold it")
         super().__init__(*args, **kwargs)
         # Harbor decodes `--ak` values as JSON: `relay=8788` arrives as an int.
         relay = "" if relay is None else str(relay)

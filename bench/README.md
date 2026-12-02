@@ -167,20 +167,28 @@ l'adaptateur) lui donne un jeton factice `sk-ant-oat01-<aléa>` (il passe la vé
 `HTTPS_PROXY` vers `oauth_relay.py` (par la passerelle par défaut du conteneur, avec un identifiant de proxy tiré pour
 ce lancement) et `NODE_EXTRA_CA_CERTS` vers la CA de session, envoyée dans le conteneur ; termorcharness ne retire
 pas ces deux variables. Harbor est lancé pour ce bras sans le vrai jeton, et l'adaptateur refuse de démarrer s'il
-le voit. `oauth_relay.py` tourne sur l'hôte avec le vrai jeton : au démarrage, `openssl` crée une CA et un certificat
+le voit. Les deux adaptateurs refusent aussi `CLAUDE_CODE_OAUTH_TOKEN` et `ANTHROPIC_API_KEY` passés par `--ae`
+(Harbor les applique aux commandes du conteneur), sans en afficher la valeur. `oauth_relay.py` tourne sur l'hôte avec le vrai jeton : au démarrage, `openssl` crée une CA et un certificat
 pour `api.anthropic.com` dans un dossier privé, supprimé à l'arrêt (seul le certificat public de la CA est écrit
 dans `.work/bench/<job>/relay/ca.pem`). Leur validité couvre tout le bras (`LEANHARNESS_CERT_DAYS`, calculé par
 `compare.sh` : vagues de `N` essais comptées chacune au double de `LIMIT_MIN`, plus un jour) : des certificats
 expirés couperaient les essais suivants sans rapport avec la tâche. Un `CONNECT` vers `api.anthropic.com:443` est terminé en TLS par le relais :
-chaque requête doit porter le jeton factice, remplacé par le vrai (un seul en-tête `Authorization` part, quelle que
+seules les routes d'inférence (`POST /v1/messages` et `POST /v1/messages/count_tokens`) sont relayées, toute autre
+méthode ou route est refusée (403) avant la substitution ; chaque requête doit porter le jeton factice, remplacé par le vrai (un seul en-tête `Authorization` part, quelle que
 soit la casse reçue), sans suivre de redirection ; le relais demande un corps non compressé et refuse (502) une
 réponse compressée, et le vrai jeton est masqué dans les réponses, même coupé entre deux lectures. Tout autre hôte
 est tunnelé sans être lu, vers une adresse publique seulement : le nom est résolu par le relais et une adresse de
 boucle locale, privée, de lien local ou réservée est refusée (403), puis la connexion part vers l'adresse
 vérifiée. Le conteneur n'atteint donc par le relais aucun service local ou privé de l'hôte. Sans l'identifiant de proxy, rien n'est
 relayé ; la négociation TLS doit finir sous 30 s, une requête arriver en entier sous 60 s (32 Mo au plus), 64
-connexions au plus. Aucun en-tête ni corps
-n'est journalisé.
+connexions au plus. Chaque requête relayée laisse une ligne `relayed <méthode> <route> <statut>` dans
+`relay.log` ; aucune requête (paramètres), aucun en-tête ni corps n'est journalisé.
+
+Sonde : avant le corpus termorcharness, `compare.sh` joue un essai de la première tâche (job
+`<job>-termorcharness-sonde-<date>` dans `$WORK/sondes`, hors du job et du rapport) et
+exige dans `relay.log` une ligne `relayed POST /v1/messages 2xx` : la preuve que le Claude Code épinglé a obtenu une
+réponse du modèle par le proxy, la CA et le jeton factice. Sans elle, le bras n'est pas lancé : une panne
+d'authentification ne peut pas être comptée comme un échec du modèle.
 
 ## Limites connues
 
@@ -188,6 +196,10 @@ n'est journalisé.
   relais, le temps du lancement ; le vrai jeton n'y entre jamais. Même limite que le relais de clé du PRD 04.
 - Non vérifié ici (étape 0 ci-dessus) : que Claude Code de la version du contrat accepte, dans le conteneur, le proxy
   avec identifiant (`http://<utilisateur>:<mot de passe>@...`), la CA de `NODE_EXTRA_CA_CERTS` et le jeton factice.
+  La sonde de `compare.sh` l'exige avant chaque lancement du bras ; elle n'a pas encore tourné sur un vrai Harbor.
+  Si Claude Code a besoin d'une autre route d'`api.anthropic.com` que celles du relais, la sonde le montre.
+- `--ae` : le refus suppose que Harbor passe `--ae` au constructeur de l'agent (`extra_env`), comme l'indique la
+  revue pour Harbor 0.25 ; non vérifié sur le code de Harbor.
 - Non vérifié ici : un vrai `harbor run` (Harbor n'est pas lisible depuis la machine de développement), en
   particulier le nom du projet Compose (l'identifiant de session de Harbor, en minuscules, `.` remplacé par `-`)
   et le service `main`. Une erreur de l'un ou de l'autre fait échouer l'installation de l'agent (aucun conteneur

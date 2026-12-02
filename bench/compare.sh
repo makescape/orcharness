@@ -75,7 +75,7 @@ shared=(harbor run -y -q -d "$DATASET" "${filters[@]}" -m "anthropic/$MODEL" -k 
 termorch_args() {
   termorch=(-a termorch_oauth_agent:TermorchOauthAgent --ak engine=claude --ak claude_auth=oauth
     --ak "claude_version=$claude_version" --ak "max_tool_calls=$MAX_TOOL_CALLS" --ak "turn_timeout=$((LIMIT_MIN * 60))"
-    --ak "bin_dir=${TERMORCH_BIN:-}" --ak "relay=$1" --job-name "$job-termorcharness")
+    --ak "bin_dir=${TERMORCH_BIN:-}" --ak "relay=$1" --job-name "${2:-$job-termorcharness}")
 }
 lean=(-a leanharness_agent:LeanharnessAgent --ak "bin_dir=${LEAN_BIN:-}" --ak "max_tool_calls=$MAX_TOOL_CALLS"
   --ak "cache=$CACHE" --job-name "$job-leanharness")
@@ -86,7 +86,7 @@ if [ "$dry" = 1 ]; then
   echo "corpus    : $DATASET, ${#tasks[@]} tâches, $N à la fois"
   echo "auth      : $AUTH pour les deux bras, Claude Code $claude_version (hôte : ${host_claude:-absent}) ; jeton $([ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && echo défini || echo absent)"
   echo "leanharness : backend $LEAN_BACKEND sur l'hôte, bash dans le conteneur de la tâche (--sandbox docker:<conteneur>)"
-  echo "termorch  : commit $TERMORCH_COMMIT, Claude Code dans le conteneur avec un jeton factice, relais OAuth de l'hôte port $RELAY_PORT"
+  echo "termorch  : commit $TERMORCH_COMMIT, Claude Code dans le conteneur avec un jeton factice, relais OAuth de l'hôte port $RELAY_PORT, validé par une sonde sur ${tasks[0]} avant le corpus"
   printf 'PYTHONPATH=%q ' "$here:${TERMORCH_TBENCH:-<tbench/ de termorcharness>}"; printf '%q ' "${shared[@]}" "${termorch[@]}"; echo
   printf 'PYTHONPATH=%q ' "$here"; printf '%q ' "${shared[@]}" "${lean[@]}"; echo
   echo "rapport   : $WORK/$job/rapport.md"
@@ -184,11 +184,24 @@ for arm in leanharness termorcharness; do
     rm -rf "$token_dir"
     token_dir=
   else
-    say "$job : $arm sur ${#tasks[@]} tâches"
     start_relay
-    termorch_args "$relay_port"
+    # Sonde : un essai de la première tâche, hors du job et du rapport. Le Claude Code épinglé doit obtenir
+    # une réponse du modèle par le proxy, sa CA et le jeton factice ; sinon l'adaptateur finirait chaque
+    # essai sans erreur et une panne d'authentification compterait comme un échec du modèle.
+    say "$job : $arm, sonde du relais OAuth sur ${tasks[0]}"
+    termorch_args "$relay_port" "$job-termorcharness-sonde-$(date '+%Y%m%d-%H%M%S')"
     (
       # Harbor et l'adaptateur ne voient jamais le vrai jeton pour ce bras.
+      export LEANHARNESS_FAKE_TOKEN=$fake_token LEANHARNESS_PROXY_AUTH=$proxy_auth LEANHARNESS_RELAY_CA=$out/relay/ca.pem
+      PYTHONPATH=$here:$TERMORCH_TBENCH harbor run -y -q -d "$DATASET" -i "terminal-bench/${tasks[0]}" \
+        -m "anthropic/$MODEL" -k 1 -n 1 --agent-timeout-multiplier "$multiplier" \
+        --agent-setup-timeout-multiplier "${SETUP:-5}" -o "$WORK/sondes" "${termorch[@]}" > "$out/sonde.log" 2>&1
+    ) || say "sonde : harbor a fini en erreur (voir $out/sonde.log)"
+    grep -qE '^relayed POST /v1/messages 2[0-9][0-9]$' "$out/relay.log" \
+      || die "relais OAuth non validé : aucune réponse du modèle relayée pendant la sonde (voir $out/sonde.log et $out/relay.log) ; le bras $arm n'est pas lancé"
+    say "$job : $arm sur ${#tasks[@]} tâches"
+    termorch_args "$relay_port"
+    (
       export LEANHARNESS_FAKE_TOKEN=$fake_token LEANHARNESS_PROXY_AUTH=$proxy_auth LEANHARNESS_RELAY_CA=$out/relay/ca.pem
       PYTHONPATH=$here:$TERMORCH_TBENCH "${shared[@]}" "${termorch[@]}" > "$out/$arm.log" 2>&1
     ) || say "$arm : harbor a fini en erreur (voir $out/$arm.log)"

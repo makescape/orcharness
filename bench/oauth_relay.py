@@ -8,7 +8,8 @@ The task container runs Claude Code with the fake token, `HTTPS_PROXY` pointing 
 the proxy credential) and `NODE_EXTRA_CA_CERTS` naming this session's CA. At start, a CA and a
 certificate for api.anthropic.com are made with `openssl` in a private directory, removed at
 exit, valid LEANHARNESS_CERT_DAYS days (2 by default; compare.sh sizes it to the whole arm); only the CA certificate (public) is written to `<ca dir>/ca.pem`. A `CONNECT` to
-api.anthropic.com:443 is answered here: TLS ends here, each request must carry
+api.anthropic.com:443 is answered here: TLS ends here, each request must be one of ROUTES (the
+inference calls; any other method or path is refused) and carry
 `Authorization: Bearer <fake token>`, which becomes the real token, and goes to `upstream`
 (https://api.anthropic.com by default) without following redirects, asking for an uncompressed
 body (a compressed one is refused); the real token is masked in every response. A `CONNECT` to
@@ -17,7 +18,8 @@ loopback, private, link-local or reserved address is refused, so the relay never
 host's local or private services to the container. Plain HTTP requests are refused. Without the proxy credential, nothing is relayed. A request (head and body) must
 arrive within 60 s, the TLS handshake end within 30 s, its body is capped at 32 MB, at most 64
 connections at once. Prints
-`listening <port>` once ready; logs no header and no body. Standard library and openssl only.
+`listening <port>` once ready, then `relayed <method> <path> <status>` per relayed request; logs
+no query, no header and no body. Standard library and openssl only.
 """
 
 import base64
@@ -49,6 +51,9 @@ MAX_BODY = 32 * 1024 * 1024
 READ_TIMEOUT = 60
 HANDSHAKE_TIMEOUT = 30
 MAX_CONNS = 64
+# The only (method, path) the real token is presented to: Claude Code's inference calls. Any other
+# route of api.anthropic.com is refused before the substitution.
+ROUTES = {("POST", "/v1/messages"), ("POST", "/v1/messages/count_tokens")}
 # Not forwarded either way: they describe one hop, not the request.
 HOP = {"connection", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer",
        "transfer-encoding", "upgrade", "host", "content-length"}
@@ -149,6 +154,9 @@ def handler(real: str, fake: str, proxy_auth: str, context: ssl.SSLContext, upst
         """Requests inside the TLS session for api.anthropic.com."""
 
         def forward(self):
+            route = urllib.parse.urlsplit(self.path).path
+            if not self.path.startswith("/") or (self.command, route) not in ROUTES:
+                return self.refuse(403, '{"error": "relay: route not relayed"}')
             given = (self.headers.get("Authorization") or "").encode()
             if not hmac.compare_digest(given, f"Bearer {fake}".encode()):
                 return self.refuse(401, '{"error": "relay: unknown token"}')
@@ -174,6 +182,8 @@ def handler(real: str, fake: str, proxy_auth: str, context: ssl.SSLContext, upst
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException) as e:
                 return self.refuse(502, f'{{"error": "relay: upstream unreachable: {type(e).__name__}"}}')
+            # compare.sh's probe reads it: the pinned client got through the proxy, CA and fake token.
+            print(f"relayed {self.command} {route} {resp.status}", flush=True)
             if (resp.getheader("Content-Encoding") or "identity").lower() != "identity":
                 conn.close()
                 return self.refuse(502, '{"error": "relay: compressed upstream body refused"}')

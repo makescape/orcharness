@@ -11,8 +11,8 @@ binary, Claude Code or a relay. The token (`claude setup-token`) is read from th
 by LEANHARNESS_TOKEN_FILE and handed to leanharness alone, which passes it to `claude` alone;
 without it, `claude` uses the host's login. The token itself must not be in Harbor's
 environment, which Harbor hands to `docker compose` (a task's compose file could interpolate
-it into the container): this agent refuses to be built if it is, before Harbor starts the
-trial's environment. The task's instruction goes in a
+it into the container), nor in the agent's `--ae` (applied to the container's commands), nor an
+API key: this agent refuses to be built if one is, before Harbor starts the trial's environment. The task's instruction goes in a
 file (never on a command line, where a model's `pkill -f` would match it); the journal is
 written straight to the trial's logs directory, which Harbor keeps as the trial's `agent/`
 directory. That directory is mounted in the container: leanharness.txt is created there
@@ -47,6 +47,9 @@ import bench_results as results
 
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 TOKEN_FILE_ENV = "LEANHARNESS_TOKEN_FILE"
+# Credentials no Harbor agent of the bench may hold: Harbor hands its environment to Docker Compose
+# and applies an agent's `--ae` (`extra_env`) to the container's commands.
+SECRET_ENV = (TOKEN_ENV, "ANTHROPIC_API_KEY")
 # Harbor's main service in a task's compose file.
 SERVICE = "main"
 # Kills, in the container, every process that carries LEANHARNESS_EXEC=1 in its environment:
@@ -127,6 +130,12 @@ async def host(*args: str) -> tuple[int, str]:
     return proc.returncode, out.decode(errors="replace").strip()
 
 
+def secrets_given(extra_env: dict | None) -> list[str]:
+    """Where a credential of SECRET_ENV is set: Harbor's environment or `--ae`. Names, never values."""
+    sources = (("Harbor's environment", os.environ), ("--ae", extra_env or {}))
+    return [f"{name} ({where})" for name in SECRET_ENV for where, env in sources if env.get(name)]
+
+
 def open_exclusive(path: Path) -> int:
     """A new file, never an existing one nor a link: the directory is the container's too."""
     return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -139,9 +148,9 @@ class LeanharnessAgent(BaseAgent):
     def __init__(self, *args, bin_dir: str | None = None, max_tool_calls: int | str = 300,
                  cache: str = "on", **kwargs):
         # Here, not in `run`: Harbor builds the agent before it starts the trial's environment.
-        if os.environ.get(TOKEN_ENV):
-            raise RuntimeError(f"leanharness agent: {TOKEN_ENV} is in Harbor's environment, which Docker "
-                               f"Compose reads; pass it in a file named by {TOKEN_FILE_ENV}")
+        if found := secrets_given(kwargs.get("extra_env")):
+            raise RuntimeError(f"leanharness agent: {', '.join(found)} would reach the container; pass "
+                               f"the token in a file named by {TOKEN_FILE_ENV}")
         super().__init__(*args, **kwargs)
         if cache not in ("on", "off"):
             raise ValueError(f"leanharness agent: cache takes on or off, not {cache!r}")
