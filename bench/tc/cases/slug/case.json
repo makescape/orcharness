@@ -1,0 +1,31 @@
+{
+  "title": "L1 · slugify",
+  "goal": "Trivial: one function from a six-rule contract. Hidden tests cover accents, empty results and types.",
+  "turns": [
+    "Implement slugify in slug.py following README.md exactly. Keep README.md and test_slug.py unchanged. Run the tests. Use only the Python standard library. Keep the final answer concise."
+  ],
+  "checks": [
+    {
+      "label": "Visible unit tests pass",
+      "cell": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    },
+    {
+      "label": "Hidden acceptance tests pass",
+      "cell": "import os, sys, unittest, io\nsys.path.insert(0, os.getcwd())\nnamespace = {'__name__': 'acceptance'}\nexec(compile(open('{case}/oracle.py').read(), 'oracle.py', 'exec'), namespace)\nsuite = unittest.defaultTestLoader.loadTestsFromTestCase(namespace['HiddenSlugTest'])\nstream = io.StringIO()\nresult = unittest.TextTestRunner(stream=stream).run(suite)\nprint(stream.getvalue())\nresult.wasSuccessful()"
+    },
+    {
+      "label": "test_slug.py unchanged",
+      "unchanged": "test_slug.py"
+    },
+    {
+      "label": "README.md unchanged",
+      "unchanged": "README.md"
+    },
+    {
+      "label": "Only requested files changed",
+      "onlyChanged": [
+        "slug.py"
+      ]
+    }
+  ]
+}
