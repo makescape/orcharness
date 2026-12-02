@@ -122,10 +122,15 @@ app-server for its own home, its sign-in included (Linux and macOS); and every e
   localhost callback. The URL and code are printed.
 - `harness_login` (RPC, `accounts::login_chatgpt` in `termorcharness-host`): app-server without an engine profile on every
   platform (above). By device code on Linux too, the same rule (before 02/12/2026 it used the browser and its localhost
-  callback there); elsewhere the browser and its localhost callback. The window reads the URL and the code to type with
+  callback there); elsewhere the browser and its localhost callback. The URL and the code to type are read with
   `harness_login_device_code` (same params as `harness_login_url`: `provider`, optional `account`), which answers `null`
-  until app-server gave them, then `{ "url": "...", "code": "..." }` until the sign-in ends. `harness_login_url` keeps
-  answering the bare URL, the device code's one included. Outside Linux `harness_login_device_code` stays `null`.
+  until app-server gave them, then `{ "url": "...", "code": "..." }` until ChatGPT authorizes the sign-in
+  (`account/login/completed`): the code and the link are spent then and both reads answer `null`, while the account
+  stays reserved for the checks that follow. `harness_login_url` keeps answering the bare URL, the device code's one
+  included. Outside Linux `harness_login_device_code` stays `null`. **Client prerequisite**: a client must call
+  `harness_login_device_code` and show the code; one that reads only `harness_login_url` (any protocol 2 client
+  written before 02/12/2026) shows the verification page without its code and cannot finish a Linux sign-in. No client
+  in this repository calls it; termorcli and the desktop app have to.
 
 **Where Codex keeps a termorcharness account's login** (`cli_auth_credentials_store`, `CodexConfig::isolated`): `file`
 on Linux and Windows, `auth.json` in the account's `CODEX_HOME` (a folder private to the user); `keyring` on macOS. The
@@ -134,6 +139,11 @@ session bus nor `/run/user`; measured by a review with Codex 0.171.0 under `--la
 with `failed to load CLI auth from keyring … Operation not permitted`, and reached `Not logged in` with `file`) nor on
 Windows (AppContainer). Linux uses `file` since 02/12/2026: a login an earlier build left in the keyring is not
 migrated, since the sandbox could never use it; sign that account in again.
+Two identities: with the managed `default` account signed in as A in the keyring and the Codex CLI signed in as B,
+the account's home now looks signed out, so its runs fall back on the CLI's login (`with_cli_login`) and use B, and
+`termorcharness login` alone says "Déjà connecté à ChatGPT via le CLI Codex". To get A back, sign the managed account
+in: `termorcharness login --account default` (Codex accepts `default` alone there) or `harness_login` on that account
+from a window. Both sign in its own home, never the CLI's, and a home with a login of its own never borrows the CLI's.
 
 The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
