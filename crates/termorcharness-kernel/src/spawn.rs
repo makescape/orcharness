@@ -269,6 +269,7 @@ impl Kernel {
             },
             windows_guard: config.windows_guard,
             linux_absent_guard: config.linux_absent_guard.clone(),
+            named: Vec::new(),
             readable: [config.runtime_dir.clone()]
                 .into_iter()
                 .chain(worktree)

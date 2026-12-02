@@ -179,6 +179,7 @@ pub(crate) fn probe() -> Result<(), String> {
     let plan = Plan {
         writable: Vec::new(),
         readable: Vec::new(),
+        named: Vec::new(),
         protected: Vec::new(),
         git: Vec::new(),
         absent: Vec::new(),
@@ -776,6 +777,7 @@ mod tests {
             git_protected: Vec::new(),
             windows_guard: false,
             linux_absent_guard: None,
+            named: Vec::new(),
             readable: Vec::new(),
             denied: Vec::new(),
             services: Services::EngineLoopback,

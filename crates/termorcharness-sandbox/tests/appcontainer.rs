@@ -18,6 +18,7 @@ fn profile(writable: &[&Path], readable: &[&Path], services: Services) -> Sandbo
         git_protected: Vec::new(),
         windows_guard: false,
         linux_absent_guard: None,
+        named: Vec::new(),
         readable: readable.iter().map(|p| p.to_path_buf()).collect(),
         denied: Vec::new(),
         services,

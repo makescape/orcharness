@@ -170,7 +170,7 @@ fn run(plan: &Plan) -> Result<i32, String> {
     // (a link cannot be bound), the link coming back with its own folder.
     shown
         .push(termorcharness_platform::canonicalize(&plan.program).unwrap_or(plan.program.clone()));
-    ns::hide(&plan.denied, &shown)?;
+    ns::hide(&plan.denied, &shown, &plan.named)?;
     for path in &plan.protected {
         ns::protect(path)?;
     }

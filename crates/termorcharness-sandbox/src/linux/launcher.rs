@@ -203,17 +203,23 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     };
     let all = |paths: &[PathBuf]| paths.iter().map(resolve).collect::<Result<Vec<_>, _>>();
     let writable = all(&profile.writable)?;
-    let mut readable = all(&profile.readable)?;
-    // A readable link to a file keeps its own name too, in its folder resolved: a
-    // program opens a companion by that name, which must come back beneath a denied
-    // root (`ns::hide` makes the link again there).
-    for path in &profile.readable {
-        let linked = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
-        if let (true, Some(name), Some(folder)) =
-            (linked && path.is_file(), path.file_name(), path.parent())
-        {
-            readable.push(resolve(&folder.to_path_buf())?.join(name));
+    let readable = all(&profile.readable)?;
+    // A name shows a granted file again beneath a denied root (`ns::hide`), its folder
+    // resolved: never a grant, and never a file the profile does not grant.
+    let mut named = Vec::new();
+    for (name, file) in &profile.named {
+        let file = resolve(file)?;
+        let (Some(base), Some(folder)) = (name.file_name(), name.parent()) else {
+            return Err(SandboxError::InvalidPath(name.display().to_string()));
+        };
+        if !readable.contains(&file) || !file.is_file() {
+            return Err(SandboxError::InvalidPath(format!(
+                "{} : nom d’un fichier non accordé ({})",
+                name.display(),
+                file.display()
+            )));
         }
+        named.push((resolve(&folder.to_path_buf())?.join(base), file));
     }
     // A denied root not made yet stays, judged where it will be: nothing above it is
     // granted whole (`system_roots`), so it stays denied once made. An access error
@@ -287,6 +293,7 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     Ok(Plan {
         writable,
         readable,
+        named,
         protected,
         git,
         absent,
@@ -314,6 +321,7 @@ mod tests {
             git_protected: vec![],
             windows_guard: false,
             linux_absent_guard: None,
+            named: Vec::new(),
             readable: vec![],
             denied: vec![],
             services: Services::EngineLoopback,
@@ -382,6 +390,7 @@ mod tests {
             git_protected: vec![],
             windows_guard: false,
             linux_absent_guard: None,
+            named: Vec::new(),
             readable: vec![],
             denied: vec![],
             services: Services::None,
@@ -452,6 +461,7 @@ mod tests {
             git_protected: vec![link.clone()],
             windows_guard: false,
             linux_absent_guard: None,
+            named: Vec::new(),
             readable: vec![],
             denied: vec![dir.path().join("absent")],
             services: Services::None,
@@ -504,5 +514,30 @@ mod tests {
             resolve(Path::new("/bin/true"), &["x"], &missing),
             Err(SandboxError::Missing(_))
         ));
+    }
+
+    /// A name only shows a file the profile grants: it is never a grant of its own, and
+    /// a name for a file not granted refuses the launch.
+    #[test]
+    fn a_name_shows_a_granted_file_and_grants_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("real-host"), "").unwrap();
+        std::fs::write(root.join("secret"), "").unwrap();
+        std::os::unix::fs::symlink("real-host", root.join("host")).unwrap();
+        let profile = SandboxProfile {
+            readable: vec![root.join("real-host")],
+            named: vec![(root.join("host"), root.join("real-host"))],
+            ..crate::EngineSandbox::default().profile(Path::new("/usr"), &[])
+        };
+        let plan = resolve(Path::new("/bin/true"), &["x"], &profile).unwrap();
+        assert!(plan.readable.contains(&root.join("real-host")));
+        assert!(!plan.readable.contains(&root.join("host")));
+        assert_eq!(plan.named, [(root.join("host"), root.join("real-host"))]);
+        let stray = SandboxProfile {
+            named: vec![(root.join("host"), root.join("secret"))],
+            ..profile
+        };
+        assert!(resolve(Path::new("/bin/true"), &["x"], &stray).is_err());
     }
 }

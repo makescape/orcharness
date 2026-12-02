@@ -96,6 +96,12 @@ pub struct SandboxProfile {
     pub linux_absent_guard: Option<PathBuf>,
     /// Readable only, even if located under a denied root (the kernel script).
     pub readable: Vec<PathBuf>,
+    /// Files of `readable` shown under another name too, `(name, file)`: a companion a
+    /// program opens by the name of its link, `file` being where that link was checked
+    /// to lead. Never a grant of its own: the launcher grants `file` alone and, on
+    /// Linux, only shows it at `name` beneath a hidden root. Ignored elsewhere, where
+    /// the link on disk leads to the granted file.
+    pub named: Vec<(PathBuf, PathBuf)>,
     /// Never readable (the user's home: keys, tokens, shell history).
     pub denied: Vec<PathBuf>,
     pub services: Services,
@@ -168,6 +174,7 @@ impl EngineSandbox {
             git_protected: Vec::new(),
             windows_guard: false,
             linux_absent_guard: None,
+            named: Vec::new(),
             readable,
             denied: default_denied_roots()
                 .into_iter()

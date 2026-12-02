@@ -95,6 +95,7 @@ fn profile(writable: &[&Path], services: Services) -> SandboxProfile {
         git_protected: Vec::new(),
         windows_guard: false,
         linux_absent_guard: None,
+        named: Vec::new(),
         readable: Vec::new(),
         denied: default_denied_roots(),
         services,

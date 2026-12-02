@@ -80,10 +80,14 @@ pub(crate) fn loopback_up() -> Result<(), String> {
 }
 
 /// Covers each denied root with an empty read-only tmpfs, then binds back the
-/// paths of `shown` beneath it, at the same place. A denied root inside a shown
-/// path stays as it is: hiding it would hide the path too, and Landlock still
-/// refuses its content.
-pub(crate) fn hide(denied: &[PathBuf], shown: &[PathBuf]) -> Result<(), String> {
+/// paths of `shown` beneath it, at the same place, and each file of `named` at its
+/// name. A denied root inside a shown path stays as it is: hiding it would hide the
+/// path too, and Landlock still refuses its content.
+pub(crate) fn hide(
+    denied: &[PathBuf],
+    shown: &[PathBuf],
+    named: &[(PathBuf, PathBuf)],
+) -> Result<(), String> {
     let cwd = std::env::current_dir().ok();
     let mut roots: Vec<&PathBuf> = denied.iter().filter(|root| root.is_dir()).collect();
     roots.sort_by_key(|root| root.as_os_str().len());
@@ -107,7 +111,14 @@ pub(crate) fn hide(denied: &[PathBuf], shown: &[PathBuf]) -> Result<(), String> 
         // A path given twice (readable and writable) is bound once.
         beneath.sort();
         beneath.dedup();
-        cover(root, &beneath).map_err(|e| format!("dossier masqué {} : {e}", root.display()))?;
+        // A name inside a shown folder is there already, as the link it is.
+        let names: Vec<&(PathBuf, PathBuf)> = named
+            .iter()
+            .filter(|(name, _)| name.starts_with(root))
+            .filter(|(name, _)| !shown.iter().any(|path| name.starts_with(path)))
+            .collect();
+        cover(root, &beneath, &names)
+            .map_err(|e| format!("dossier masqué {} : {e}", root.display()))?;
         covered.push(root);
     }
     // The launcher's folder may have been covered: go back to it through the
@@ -118,29 +129,24 @@ pub(crate) fn hide(denied: &[PathBuf], shown: &[PathBuf]) -> Result<(), String> 
     Ok(())
 }
 
-fn cover(root: &Path, beneath: &[&PathBuf]) -> std::io::Result<()> {
-    // Opened before the tmpfs hides them; bound from the descriptor after. A link is
-    // read instead and made again: it leads where it led, to what is shown there.
-    let held: Vec<(&PathBuf, OwnedFd, bool, Option<PathBuf>)> = beneath
+fn cover(root: &Path, beneath: &[&PathBuf], names: &[&(PathBuf, PathBuf)]) -> std::io::Result<()> {
+    // Opened before the tmpfs hides them; bound from the descriptor after. A name is
+    // given the descriptor of its file, the one Landlock grants, never a link's.
+    let held: Vec<(&PathBuf, OwnedFd, bool)> = beneath
         .iter()
-        .map(|path| {
-            let link = std::fs::symlink_metadata(path)?
-                .is_symlink()
-                .then(|| std::fs::read_link(path))
-                .transpose()?;
-            Ok((*path, path_fd(path)?, path.is_dir(), link))
-        })
+        .map(|path| Ok((*path, path_fd(path)?, path.is_dir())))
+        .chain(
+            names
+                .iter()
+                .map(|(name, file)| Ok((name, path_fd(file)?, false))),
+        )
         .collect::<std::io::Result<_>>()?;
     let target = c_path(root)?;
     let flags = libc::MS_NOSUID | libc::MS_NODEV;
     mount(Some(c"tmpfs"), &target, Some(c"tmpfs"), flags)?;
-    for (path, fd, is_dir, link) in &held {
+    for (path, fd, is_dir) in &held {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
-        }
-        if let Some(link) = link {
-            std::os::unix::fs::symlink(link, path)?;
-            continue;
         }
         if *is_dir {
             std::fs::create_dir(path)?;
