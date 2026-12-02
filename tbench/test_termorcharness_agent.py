@@ -8,6 +8,7 @@ agent calls is there.
 """
 
 import asyncio
+import hashlib
 import json
 import re
 import sqlite3
@@ -655,7 +656,7 @@ class ReviewArm(unittest.TestCase):
                 (Path(tmp) / name).write_text(f"bridge {libc}")
                 (Path(tmp) / f"{name}.bridge.json").write_text(json.dumps(
                     {"format": 1, "executable": "termorcharness-claude-sdk", "protocolVersion": protocol,
-                     "sdkVersion": libc}))
+                     "sdkVersion": libc, "sha256": hashlib.sha256(f"bridge {libc}".encode()).hexdigest()}))
             for libc in ("gnu", "musl"):
                 termorcharness = agent.TermorcharnessAgent(logs_dir=None, engine="claude", bin_dir=tmp,
                                            flags="search.grep,claude.sdk=on")
@@ -690,9 +691,12 @@ class ReviewArm(unittest.TestCase):
             with self.assertRaises(RuntimeError) as refused:
                 asyncio.run(termorcharness._install_bridge(unreadable))
             self.assertIn(str(agent.SDK_METADATA), str(refused.exception))
-            # A bridge built without its bridge.json, or for another protocol, never reaches the image.
-            (Path(tmp) / "termorcharness-claude-sdk-x86_64-unknown-linux-gnu.bridge.json").write_text(json.dumps(
-                {"executable": "termorcharness-claude-sdk", "protocolVersion": protocol - 1}))
+            # An older binary beside the bridge.json of a newer build (another sha256), a bridge
+            # built without its bridge.json, or for another protocol, never reaches the image.
+            gnu = Path(tmp) / "termorcharness-claude-sdk-x86_64-unknown-linux-gnu"
+            (Path(tmp) / f"{gnu.name}.bridge.json").write_text(json.dumps(
+                {"executable": "termorcharness-claude-sdk", "protocolVersion": protocol - 1,
+                 "sha256": hashlib.sha256(b"bridge gnu").hexdigest()}))
             (Path(tmp) / "termorcharness-claude-sdk-x86_64-unknown-linux-musl.bridge.json").unlink()
             for libc, reason in (("gnu", "protocol"), ("musl", "missing")):
                 termorcharness = agent.TermorcharnessAgent(logs_dir=None, engine="claude", bin_dir=tmp, flags="claude.sdk=on")
@@ -702,6 +706,17 @@ class ReviewArm(unittest.TestCase):
                     asyncio.run(termorcharness._install_bridge(environment))
                 self.assertIn(reason, str(refused.exception))
                 self.assertEqual(environment.uploads, {})
+            (Path(tmp) / f"{gnu.name}.bridge.json").write_text(json.dumps(
+                {"executable": "termorcharness-claude-sdk", "protocolVersion": protocol,
+                 "sha256": hashlib.sha256(b"bridge gnu").hexdigest()}))
+            gnu.write_text("an older protocol 1 build")
+            termorcharness = agent.TermorcharnessAgent(logs_dir=None, engine="claude", bin_dir=tmp, flags="claude.sdk=on")
+            as_agent_and_root(termorcharness)
+            environment = FakeEnvironment(stdout="gnu\n", agent_stdout=started)
+            with self.assertRaises(RuntimeError) as refused:
+                asyncio.run(termorcharness._install_bridge(environment))
+            self.assertIn("another binary", str(refused.exception))
+            self.assertEqual(environment.uploads, {})
 
     def test_the_journal_proves_the_reviewer_ran_and_its_requests_are_paid(self):
         def codex_usage(last_input, total_input):

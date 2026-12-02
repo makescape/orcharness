@@ -30,8 +30,9 @@ for (const target of targets) {
     const sha256 = createHash('sha256').update(await readFile(join(staging, executable))).digest('hex')
     const manifest = { format: 1, harnessVersion: version, sdkVersion: SDK_VERSION, protocolVersion: VERSION, target: target.triple, executable, sha256 }
     await writeFile(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
-    // Read by the host to choose a bridge without running one, and shipped beside it.
-    const metadata = { format: 1, executable, protocolVersion: VERSION, sdkVersion: SDK_VERSION }
+    // Read by the host to choose a bridge without running one, and shipped beside it; the
+    // sha256 binds it to this binary.
+    const metadata = { format: 1, executable, protocolVersion: VERSION, sdkVersion: SDK_VERSION, sha256 }
     await writeFile(join(staging, METADATA), JSON.stringify(metadata, null, 2) + '\n')
     await mkdir(out, { recursive: true })
     // Publish the manifest last: an interrupted replacement fails checksum validation.

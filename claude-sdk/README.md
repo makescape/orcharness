@@ -20,8 +20,10 @@ bun run build
 
 The harness owns construction: `bun run build` produces the native executable and `dist/manifest.json`;
 `bun run build:server` produces Linux musl payloads in `dist/<target>/`. Each manifest declares its format, harness
-version, SDK version, bridge protocol, target triple, executable name and SHA-256. Deliver the executable with its
-manifest; never mix files from different builds.
+version, SDK version, bridge protocol, target triple, executable name and SHA-256. Beside it, `bridge.json` gives the
+executable name, protocol, SDK version and the same SHA-256: the harness chooses a bridge from it and passes over one
+whose binary has another hash. Deliver the executable with its manifest and `bridge.json`; never mix files from
+different builds.
 
 A client application only validates and stages these artifacts: it neither installs SDK dependencies nor compiles
 bridge sources. The default artifact root is `claude-sdk/dist`; set `TERMORCHARNESS_CLAUDE_SDK_ARTIFACTS` to consume an

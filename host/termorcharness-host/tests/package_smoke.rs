@@ -575,6 +575,13 @@ fn a_bridge_that_hangs_fails_within_the_cycle_and_leaves_no_process() {
                     child_pid.display()
                 ),
             );
+            // Its metadata names it, or the daemon would pass it over before it hangs.
+            let metadata = root.join("bin/bridge.json");
+            let mut described: Value =
+                serde_json::from_str(&std::fs::read_to_string(&metadata).unwrap()).unwrap();
+            described["sha256"] =
+                format!("{:x}", Sha256::digest(std::fs::read(&bridge).unwrap())).into();
+            std::fs::write(&metadata, described.to_string()).unwrap();
         })
     }));
     let elapsed = started.elapsed();

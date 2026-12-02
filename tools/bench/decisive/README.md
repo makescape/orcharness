@@ -487,8 +487,8 @@ Claude Agent SDK bridge (`termorcharness-claude-sdk`, found through `TERMORCHARN
 the harness binary, `crates/termorcharness-engine-claude/src/sdk.rs`). With `--ak flags=…,claude.sdk=on`, `termorcharness_agent.py`
 installs it next to termorcharness in the task container, built for the image's libc
 (`termorcharness-claude-sdk-x86_64-unknown-linux-<gnu|musl>` in `bin_dir`, chosen by the loader the image has) with the
-`bridge.json` its build wrote (kept beside it as `<bridge name>.bridge.json`, refused unless it says the harness's
-`PROTOCOL_VERSION`; without it the harness passes the bridge over), and records
+`bridge.json` its build wrote (kept beside it as `<bridge name>.bridge.json`, refused unless it gives that binary's
+sha256 and says the harness's `PROTOCOL_VERSION`; without it the harness passes the bridge over), and records
 `claudeTransport` (`sdk-gnu`, `sdk-musl` or `cli`). A Claude review arm without `claude.sdk=on` is still refused at
 construction. The G2 confinement itself does not depend on the engine.
 

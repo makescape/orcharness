@@ -54,9 +54,10 @@ pub fn program(data: &Path) -> std::io::Result<PathBuf> {
     choose(&candidates)
 }
 
-/// The first bridge found whose metadata ([`METADATA`] beside it) names it and says it
-/// speaks [`PROTOCOL_VERSION`]: one left by an older version in the data folder, which has
-/// none or another protocol, is passed over for the one shipped with the application.
+/// The first bridge found whose metadata ([`METADATA`] beside it) names it, gives its sha256
+/// and says it speaks [`PROTOCOL_VERSION`]: one left by an older version in the data folder,
+/// which has none, another protocol, or metadata of another build beside it, is passed over
+/// for the one shipped with the application.
 /// Nothing is run to find out. On Unix a file this process may not execute is no bridge: a
 /// copy left in `0644`, or one owned by root in `0744` under a user's daemon, would otherwise
 /// mask the shipped one and fail at launch.
@@ -102,14 +103,71 @@ fn runnable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// The protocol the metadata beside `bridge` gives it, when it names that very file.
+/// The protocol the metadata beside `bridge` gives it, when it names that very file and its
+/// sha256: an older binary beside the metadata of a newer build speaks none.
 fn speaks(bridge: &Path) -> Option<u64> {
     let text = std::fs::read_to_string(bridge.parent()?.join(METADATA)).ok()?;
     let metadata: serde_json::Value = serde_json::from_str(&text).ok()?;
     let named = bridge.file_name()?.to_str()?;
-    (metadata["executable"].as_str() == Some(named))
+    if metadata["executable"].as_str() != Some(named) {
+        return None;
+    }
+    let digest = metadata["sha256"].as_str()?;
+    (sha256(bridge)? == digest)
         .then(|| metadata["protocolVersion"].as_u64())
         .flatten()
+}
+
+/// What identifies one version of a file without reading it: size, modification time and,
+/// on Unix, device and inode. A file replaced in place changes at least one of them.
+type Stamp = (u64, std::time::SystemTime, u64, u64);
+
+/// The sha256 of `path`, read once per version of the file ([`Stamp`]) for the daemon's life:
+/// a bridge weighs about 100 MB and every engine start chooses one.
+fn sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::sync::{LazyLock, Mutex};
+    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, (Stamp, String)>>> =
+        LazyLock::new(Default::default);
+    let stamp = |file: &std::fs::File| -> Option<Stamp> {
+        let meta = file.metadata().ok()?;
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        Some((meta.len(), meta.modified().ok()?, dev, ino))
+    };
+    let mut file = std::fs::File::open(path).ok()?;
+    let before = stamp(&file)?;
+    let known = KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((seen, digest)) = known.get(path) {
+        if *seen == before {
+            return Some(digest.clone());
+        }
+    }
+    drop(known);
+    let (mut hasher, mut buffer) = (Sha256::new(), vec![0u8; 64 * 1024]);
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    // Changed while read: no answer kept, the next choice reads it again.
+    if stamp(&file)? == before {
+        KNOWN
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path.to_owned(), (before, digest.clone()));
+    }
+    Some(digest)
 }
 
 /// Says where the bridge was looked for and the two ways out; the caller never falls back to
@@ -153,6 +211,50 @@ pub(super) fn command(config: &ClaudeConfig, bridge: &Path) -> std::io::Result<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// sha256 of `not run`, the content of every bridge these tests write.
+    const NOT_RUN: &str = "b4a984371bc54d7a29fe053304249c9d0283ad7510d4e802d133aadf107950dc";
+
+    #[test]
+    fn the_digest_of_the_test_bridges_is_the_one_they_name() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(format!("{:x}", Sha256::digest(b"not run")), NOT_RUN);
+    }
+
+    /// An older binary left beside the metadata of a newer build (the protocol it names is
+    /// this one, its sha256 is another file's) is passed over, and so is metadata without a
+    /// sha256; the one shipped, whose metadata gives its own, is chosen. A file replaced in
+    /// place is read again.
+    #[test]
+    fn metadata_of_another_build_does_not_make_an_older_binary_speak() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = |folder: &str, content: &str, digest: Option<&str>| {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("termorcharness-claude-sdk");
+            std::fs::write(&path, content).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut metadata = serde_json::json!({ "executable": "termorcharness-claude-sdk", "protocolVersion": PROTOCOL_VERSION });
+            if let Some(digest) = digest {
+                metadata["sha256"] = digest.into();
+            }
+            std::fs::write(folder.join(METADATA), metadata.to_string()).unwrap();
+            path
+        };
+        let older = bridge("older", "protocol 1 build", Some(NOT_RUN));
+        let unbound = bridge("unbound", "not run", None);
+        let shipped = bridge("shipped", "not run", Some(NOT_RUN));
+        let all = [older.clone(), unbound.clone(), shipped.clone()];
+        assert_eq!(choose(&all).unwrap(), shipped);
+        assert!(choose(&[older, unbound]).is_err());
+        assert_eq!(speaks(&shipped), Some(PROTOCOL_VERSION));
+        std::fs::write(&shipped, "replaced in place, longer").unwrap();
+        assert_eq!(speaks(&shipped), None);
+    }
 
     #[test]
     fn a_dependency_upgrade_supplies_the_version_without_a_second_pin() {
@@ -205,12 +307,14 @@ mod tests {
             }
             path
         };
-        let named = |protocol: u64| serde_json::json!({ "executable": "termorcharness-claude-sdk", "protocolVersion": protocol });
+        let named = |protocol: u64| serde_json::json!({ "executable": "termorcharness-claude-sdk", "protocolVersion": protocol, "sha256": NOT_RUN });
         let none = bridge("none", None);
         let older = bridge("older", Some(named(1)));
         let other = bridge(
             "other",
-            Some(serde_json::json!({ "executable": "x", "protocolVersion": PROTOCOL_VERSION })),
+            Some(
+                serde_json::json!({ "executable": "x", "protocolVersion": PROTOCOL_VERSION, "sha256": NOT_RUN }),
+            ),
         );
         let shipped = bridge("shipped", Some(named(PROTOCOL_VERSION)));
         let all = [none.clone(), older.clone(), other.clone(), shipped.clone()];
@@ -232,7 +336,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let metadata = serde_json::json!({ "executable": "termorcharness-claude-sdk", "protocolVersion": PROTOCOL_VERSION });
+        let metadata = serde_json::json!({ "executable": "termorcharness-claude-sdk", "protocolVersion": PROTOCOL_VERSION, "sha256": NOT_RUN });
         let bridge = |folder: &str, mode: u32| {
             let folder = dir.path().join(folder);
             std::fs::create_dir_all(&folder).unwrap();

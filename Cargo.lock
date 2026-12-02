@@ -2188,6 +2188,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "termorcharness-core",
  "termorcharness-kernel",

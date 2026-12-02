@@ -206,12 +206,14 @@ the engine goes on in a new session with the recap. Keeping a session no longer 
 only `runtime.context`, which compacts itself, does (`--termorcharness-sdk-harness-compaction`). A resumed session gets
 that setting before Claude Code starts on it (`enable_runtime` before `restore_session`). The bridge speaks protocol 2
 since. Its build writes `bridge.json` beside it (`claude-sdk/scripts/build.ts`: `executable`, `protocolVersion`,
-`sdkVersion`), the package ships it as `bin/bridge.json` and refuses a bridge whose protocol differs from
-`PROTOCOL_VERSION` in `sdk.rs`, or whose `manifest.json` (which pins the binary by hash) says another protocol than its
-`bridge.json` (`scripts-package.ts`, `claude-sdk/scripts/bridge-metadata.ts`). The host reads that file, never running
-a bridge to choose it, and takes the first bridge found that is executable (on Unix) and whose metadata names it and
-says protocol 2 (`sdk::choose`): an older bridge left in `runtime/claude-sdk`, without metadata, of another protocol or
-without its execute bit, is passed over for the one shipped with the application. Whatever installs a bridge in `runtime/claude-sdk` must copy its
+`sdkVersion`, and `sha256`, the binary's, which binds the metadata to that very build). The package reads it once,
+refuses a bridge whose protocol differs from `PROTOCOL_VERSION` in `sdk.rs`, or whose `manifest.json` (which pins the
+binary by hash) says another protocol or hash, checks the copied binary against that hash, and ships the metadata it
+checked as `bin/bridge.json` (`scripts-package.ts`, `claude-sdk/scripts/bridge-metadata.ts`). The host reads that file,
+never running a bridge to choose it, and takes the first bridge found that it may execute (on Unix, `faccessat` for
+its own ids) and whose metadata names it, gives its sha256 (read once per size, date and inode of the file) and says
+protocol 2 (`sdk::choose`): an older bridge left in `runtime/claude-sdk`, without metadata, of another protocol, beside
+another build's metadata, or that the daemon may not execute, is passed over for the one shipped with the application. Whatever installs a bridge in `runtime/claude-sdk` must copy its
 `bridge.json` with it.
 
 What ends every native session of the task before it (`native_session`, `ENDS_SESSIONS`): a checkpoint restored, a
