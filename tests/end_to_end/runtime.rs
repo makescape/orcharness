@@ -940,8 +940,21 @@ fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
     review_always(&h, &t);
     let mut engine = Runtime::new(r#"{"status":"ready","summary":"no change"}"#, &[]);
     let auxiliaries = Arc::clone(&engine.auxiliaries);
-    let _ = h.run_turn(&mut t, "Review", &mut engine);
+    let error = h
+        .run_turn(&mut t, "Review", &mut engine)
+        .expect_err("le relecteur autour des données doit être refusé")
+        .to_string();
     let events = h.journal().task_events(&t.id).unwrap();
+    // Reached the reviewer: its verification started, then the folder was refused.
+    assert!(
+        events.iter().any(|e| e.kind == "verification.started"),
+        "{error}"
+    );
+    let folder = termorcharness_platform::canonicalize(dir.path()).unwrap();
+    assert!(
+        error.contains("données de termorcharness") && error.contains(folder.to_str().unwrap()),
+        "{error}"
+    );
     assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
     assert_eq!(auxiliaries.load(std::sync::atomic::Ordering::SeqCst), 0);
     h.close_task(t).unwrap();
