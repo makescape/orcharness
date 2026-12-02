@@ -287,6 +287,8 @@ impl Harness {
         with_conflicts: bool,
     ) -> Result<Rebased, HarnessError> {
         self.rebase_allowed()?;
+        // Before `worktree_task`, which journals its own refusal.
+        self.refuse_standby(task_id)?;
         let events = self.journal.task_events(task_id)?;
         super::apply::ensure_apply_resolved(&events)?;
         super::assembly_recovery::ensure_resolved(&events)?;

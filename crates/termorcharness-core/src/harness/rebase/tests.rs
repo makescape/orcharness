@@ -184,11 +184,18 @@ fn a_task_of_an_engine_on_standby_is_neither_restored_nor_rebased() {
     let repo = project(dir.path());
     let harness = open(dir.path(), true);
     let task = started(&harness, &repo, "standby-1");
-    harness
-        .journal()
-        .append("standby-1", Some(1), "engine.agy.usage", json!({}))
-        .unwrap();
     harness.close_task(task).unwrap();
+    // Worked in place: its rebase would journal `task.rebase_refused` were it checked first.
+    let folder = dir.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let task = harness.create_task_in_folder(&folder, "standby-2").unwrap();
+    harness.close_task(task).unwrap();
+    for id in ["standby-1", "standby-2"] {
+        harness
+            .journal()
+            .append(id, Some(1), "engine.agy.usage", json!({}))
+            .unwrap();
+    }
     drop(harness);
     let data = dir.path().join("data");
     let mut config = HarnessConfig::new(data.clone());
@@ -201,10 +208,12 @@ fn a_task_of_an_engine_on_standby_is_neither_restored_nor_rebased() {
     )
     .unwrap();
     let before = harness.journal().task_events("standby-1").unwrap().len();
+    let in_place = harness.journal().task_events("standby-2").unwrap().len();
     let refusals = [
         harness.restore_task("standby-1", "base").unwrap_err(),
         harness.rebase_task("standby-1", false).unwrap_err(),
         harness.reopen_task("standby-1").err().unwrap(),
+        harness.rebase_task("standby-2", false).unwrap_err(),
     ];
     for refused in refusals {
         let refused = refused.to_string();
@@ -218,6 +227,11 @@ fn a_task_of_an_engine_on_standby_is_neither_restored_nor_rebased() {
         harness.journal().task_events("standby-1").unwrap().len(),
         before,
         "rien de journalisé"
+    );
+    assert_eq!(
+        harness.journal().task_events("standby-2").unwrap().len(),
+        in_place,
+        "rien de journalisé pour la tâche sur place"
     );
 }
 
