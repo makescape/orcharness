@@ -410,7 +410,21 @@ fn cap(text: &str, name: &str) -> Result<Cap<u64>, String> {
 }
 
 impl Options {
+    /// Absolute: a relative path handed to a child (CODEX_HOME, a catalog) would be read
+    /// from the child's own folder. Given absolute, it keeps its spelling; given relative,
+    /// it is resolved as far as it exists, since a `..` it keeps may cross a folder the
+    /// sandbox hides.
     pub fn data_dir(&self) -> PathBuf {
+        let given = self.given_data_dir();
+        match given.is_relative() {
+            true => termorcharness::sandbox::resolve_existing(&given).unwrap_or(given),
+            false => given,
+        }
+    }
+
+    /// `--data` as spelled: the local API's address is derived from it, as the app's
+    /// host derives it from the same folder.
+    fn given_data_dir(&self) -> PathBuf {
         self.data
             .clone()
             .unwrap_or_else(termorcharness_platform::default_data_dir)
@@ -433,7 +447,7 @@ impl Options {
     pub fn socket(&self) -> PathBuf {
         self.socket
             .clone()
-            .unwrap_or_else(|| termorcharness_api::socket_path(&self.data_dir()))
+            .unwrap_or_else(|| termorcharness_api::socket_path(&self.given_data_dir()))
     }
 
     pub fn codex(&self) -> Result<CodexConfig, String> {
@@ -892,6 +906,21 @@ mod tests {
             assert!(error.contains("--data vide"), "{error}");
         }
         assert!(parse(&["--data", "/srv/termorcharness", "login"]).is_ok());
+    }
+
+    /// `--data state/data`: what reaches a child is absolute, the local API's address is
+    /// the one the app's host derives from the same spelling.
+    #[test]
+    fn a_relative_data_folder_is_absolute_for_children_and_spelled_for_the_api() {
+        let parse = |args: &[&str]| parse_from(args.iter().map(|a| a.to_string()));
+        let options = parse(&["--data", "state/data", "login"]).unwrap();
+        let data = options.data_dir();
+        assert!(data.is_absolute(), "{data:?}");
+        assert!(data.ends_with("state/data"), "{data:?}");
+        assert_eq!(
+            options.socket(),
+            termorcharness_api::socket_path(Path::new("state/data"))
+        );
     }
 
     #[test]

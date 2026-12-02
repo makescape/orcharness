@@ -2289,10 +2289,8 @@ Body.
         let relative = up.join(dir.path().strip_prefix("/").unwrap()).join("data");
         assert!(relative.is_relative());
         let host = HarnessHost::open(relative.clone());
-        // The host keeps the spelling it was given: the local API's address is derived
-        // from it, as the CLI derives it from the same `--data`.
-        assert_eq!(host.ready_ref().unwrap().data_dir, relative);
-        // And the CLI's `--data <same relative path>` reaches that API.
+        // The local API's address keeps the spelling given: the CLI's `--data <same
+        // relative path>` reaches that API.
         let health = termorcharness_api::get_blocking(
             &termorcharness_api::socket_path(&relative),
             "/v1/health",
@@ -2306,5 +2304,59 @@ Body.
             termorcharness_platform::canonicalize(&published).unwrap(),
             termorcharness_platform::canonicalize(dir.path().join("data")).unwrap()
         );
+    }
+
+    /// A data folder given relative: Codex, confined and started in its own home, gets
+    /// that home and its model catalog as absolute paths, which it finds from there.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_codex_from_a_relative_data_dir_finds_its_home() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_sandbox::unwrapped()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let up: std::path::PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        // Deeper than this process's folder: read from Codex's home, its `..` do not all
+        // stop at the root and lead elsewhere.
+        let deep = (0..up.components().count()).fold(dir.path().to_path_buf(), |path, n| {
+            path.join(format!("d{n}"))
+        });
+        let relative = up.join(deep.strip_prefix("/").unwrap()).join("data");
+        let host = HarnessHost::open(relative);
+        let ready = host.ready_ref().unwrap();
+        // Standing in for Codex: each path it is handed, looked for from its own folder.
+        let fake = dir.path().join("bin/codex");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             test -d \"$CODEX_HOME\" || { echo \"CODEX_HOME $CODEX_HOME\" >&2; exit 3; }\n\
+             test \"$1\" = debug && { echo '{\"models\":[{\"slug\":\"m\"}]}'; exit 0; }\n\
+             for a in \"$@\"; do case \"$a\" in model_catalog_json=*)\n\
+             f=${a#model_catalog_json=}; f=${f#\\\"}; f=${f%\\\"}\n\
+             test -f \"$f\" || { echo \"catalog $f\" >&2; exit 4; };; esac; done\n\
+             echo ok\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let mut config = crate::engines::codex_config(&ready.data_dir, None).unwrap();
+        config.program = vec![fake.into_os_string()];
+        config.sandbox = Some(termorcharness_sandbox::EngineSandbox::default());
+        let output = config
+            .command()
+            .unwrap()
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 }
