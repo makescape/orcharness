@@ -214,13 +214,26 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
         return;
     }
     assert_eq!(status["sandbox"], "landlock", "{status}");
-    assert_eq!(status["sandboxReason"], Value::Null, "{status}");
+    // Without user namespaces, Landlock alone: said partial, with its cause. A home
+    // file is then unreadable rather than hidden.
+    let partial = status["sandboxReason"].as_str().map(str::to_owned);
+    match &partial {
+        Some(reason) => {
+            assert!(reason.contains("confinement partiel"), "{status}");
+            assert!(server.log().contains(reason.as_str()), "{}", server.log());
+        }
+        None => assert!(
+            server.log().contains("(sandbox : landlock)"),
+            "{}",
+            server.log()
+        ),
+    }
+    let canary = if partial.is_some() {
+        "CANARI PermissionError"
+    } else {
+        "CANARI FileNotFoundError"
+    };
     assert_eq!(status["engineSandbox"], true, "{status}");
-    assert!(
-        server.log().contains("(sandbox : landlock)"),
-        "{}",
-        server.log()
-    );
     window.call("server_shutdown", Value::Null).unwrap();
     drop((window, server));
 
@@ -240,7 +253,7 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
     let work = folder(dir.path(), "auto");
     start(&window, "desk-esc86-auto", &work, "auto").unwrap();
     let auto = reply(&window, "desk-esc86-auto");
-    assert!(auto.contains("CANARI FileNotFoundError"), "{auto}");
+    assert!(auto.contains(canary), "{auto}");
     assert!(auto.contains("ECRIT OK"), "{auto}");
     assert!(work.join("ecrit.txt").exists());
 
@@ -248,10 +261,7 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
     let plan = folder(dir.path(), "plan");
     start(&window, "desk-esc86-plan", &plan, "plan").unwrap();
     let read_only = reply(&window, "desk-esc86-plan");
-    assert!(
-        read_only.contains("CANARI FileNotFoundError"),
-        "{read_only}"
-    );
+    assert!(read_only.contains(canary), "{read_only}");
     assert!(
         read_only.contains("ECRITURE PermissionError"),
         "{read_only}"

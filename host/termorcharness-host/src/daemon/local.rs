@@ -202,6 +202,15 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     }
 }
 
+/// The sandbox as the log line says it: the backend, and why it is partial.
+fn sandbox_label() -> String {
+    let backend = termorcharness_sandbox::backend().unwrap_or("aucun");
+    match termorcharness_sandbox::partial_reason() {
+        Some(reason) => format!("{backend}, {reason}"),
+        None => backend.to_owned(),
+    }
+}
+
 /// The daemon of whoever started it, on its standard streams, until stdin ends.
 fn serve_stdio(data: &Path) -> Result<(), String> {
     // First, before any thread or child: none may read a call or write among the answers.
@@ -214,7 +223,7 @@ fn serve_stdio(data: &Path) -> Result<(), String> {
     eprintln!(
         "termorcharnessd {} : stdio (sandbox : {})",
         build_id(),
-        termorcharness_sandbox::backend().unwrap_or("aucun")
+        sandbox_label()
     );
     let host = crate::HarnessHost::open(data.to_path_buf());
     host.prepare_python_env_in_background();
@@ -240,7 +249,7 @@ fn serve(data: &Path) -> Result<(), String> {
         "termorcharnessd {} : {} (sandbox : {})",
         build_id(),
         path.display(),
-        termorcharness_sandbox::backend().unwrap_or("aucun")
+        sandbox_label()
     );
     let host = crate::HarnessHost::open(data.to_path_buf());
     host.prepare_python_env_in_background();
