@@ -153,7 +153,11 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
         .iter()
         .map(|a| a.as_str().unwrap())
         .collect();
-    let system = argv[argv.iter().position(|a| *a == "--system-prompt").unwrap() + 1];
+    let system_file = argv[argv
+        .iter()
+        .position(|a| *a == "--system-prompt-file")
+        .unwrap()
+        + 1];
     let expected = [
         "-p",
         "--output-format",
@@ -177,13 +181,18 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
         "default",
         "--permission-prompt-tool",
         "stdio",
-        "--system-prompt",
-        system,
+        "--system-prompt-file",
+        system_file,
+        "--max-turns",
+        "50",
         "--model",
         "claude-opus-5-5",
     ];
     assert_eq!(argv, expected);
-    // The context: AGENTS.md and the skills index, no skill body, no task.
+    // The context: AGENTS.md and the skills index, no skill body, no task; its
+    // file is gone with the run's private directory.
+    assert!(!Path::new(system_file).exists());
+    let system = t.find("system")[0].as_str().unwrap().to_string();
     assert!(system.contains("Always write tests.") && system.contains("- deploy: How to deploy."));
     assert!(!system.contains("SKILL BODY MARKER") && !system.contains("Create out.txt"));
     assert_eq!(t.find("prompt"), [json!("Create out.txt")]);
@@ -224,11 +233,11 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
         [
             "start",
             "denied",
+            "assistant",
             "tool",
             "tool",
             "assistant",
             "tool",
-            "assistant",
             "assistant",
             "result",
             "reconcile",
@@ -238,13 +247,12 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert_eq!(journal[0]["claude_code_version"], "9.9.9");
     assert_eq!(journal[0]["api_key_source"], "none");
     assert_eq!(journal[0]["tools"], json!(["mcp__lean__bash"]));
-    // A request's line comes once its message is over, after its tool calls,
-    // which carry its turn.
+    // A request's line comes before its first tool call runs, which carries its turn.
     assert_eq!(
-        (&journal[2]["turn"], &journal[5]["turn"]),
+        (&journal[3]["turn"], &journal[6]["turn"]),
         (&json!(1), &json!(2))
     );
-    let first = &journal[4];
+    let first = &journal[2];
     assert_eq!(
         (
             first["message_id"].as_str(),
@@ -254,7 +262,7 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     );
     assert_eq!(first["cache_write_tokens"], 50);
     assert_eq!(first["cache_write_5m_tokens"], 50);
-    assert_eq!(journal[6]["cache_read_tokens"], 200);
+    assert_eq!(journal[5]["cache_read_tokens"], 200);
     assert_eq!(journal[7]["text"], "Done.");
     assert_eq!(
         journal[9]["gaps"]["output_tokens"],
@@ -280,14 +288,47 @@ fn a_frame_after_the_tool_call_still_counts_in_its_request() {
     let out = t.run(&[], &[]);
     assert!(out.status.success(), "{}", stderr(&out));
     let journal = t.journal();
-    let first = journal.iter().find(|l| l["message_id"] == "msg1").unwrap();
+    // Journaled before its command ran, then again with the late frame.
+    let lines: Vec<&Value> = journal
+        .iter()
+        .filter(|l| l["message_id"] == "msg1")
+        .collect();
+    let out_tokens: Vec<_> = lines.iter().map(|l| l["output_tokens"].as_u64()).collect();
+    assert_eq!(out_tokens, [Some(20), Some(70)]);
+    assert!(lines.iter().all(|l| l["turn"] == 1));
+    assert_eq!(lines[1]["text"], "Checked.");
+    // Counted once: msg1's 70 plus msg2's 5. No gap left for the result to fill.
+    let summary = journal.last().unwrap();
     assert_eq!(
-        (first["turn"].as_u64(), first["output_tokens"].as_u64()),
-        (Some(1), Some(70))
+        (&summary["output_tokens"], &summary["turns"]),
+        (&json!(75), &json!(2))
     );
-    assert_eq!(first["text"], "Checked.");
-    // No gap left for the result to fill: the request line has the final count.
     assert!(journal.iter().all(|l| l["role"] != "reconcile"));
+}
+
+#[test]
+fn a_request_is_journaled_before_its_command_runs() {
+    // The journal read while the command runs: what a kill at that moment would leave.
+    let t = Trial::new(
+        "early",
+        json!({"steps": [{"command": "sleep 2", "snapshot": 0.5}, {"text": "Done."}]}),
+    );
+    let out = t.run(&[], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let snapshot = t.find("snapshot")[0].as_str().unwrap().to_string();
+    let seen: Vec<Value> = snapshot
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(seen.iter().all(|l| l["role"] != "tool"), "{snapshot}");
+    let request = seen.iter().find(|l| l["role"] == "assistant").unwrap();
+    assert_eq!(
+        (
+            request["message_id"].as_str(),
+            request["output_tokens"].as_u64()
+        ),
+        (Some("msg1"), Some(20))
+    );
 }
 
 #[test]
@@ -297,6 +338,11 @@ fn a_silent_claude_ends_the_run_as_claude_error() {
         (
             "hang-turn",
             json!({"steps": [{"command": "true"}, {"hang": true}]}),
+        ),
+        // Pings say Claude Code is alive, not that the turn progresses.
+        (
+            "ping-turn",
+            json!({"steps": [{"command": "true"}, {"hang": true, "ping": 0.2}]}),
         ),
     ] {
         let t = Trial::new(name, script);
@@ -378,11 +424,49 @@ fn the_tool_call_past_the_limit_is_not_run_and_the_turn_is_interrupted() {
 }
 
 #[test]
+fn max_turns_is_passed_to_claude_which_stops_before_the_next_request() {
+    let steps: Vec<Value> = (1..=3)
+        .map(|i| json!({"command": format!("echo t{i} >> turns.txt")}))
+        .collect();
+    let t = Trial::new("turns-cli", json!({"steps": steps}));
+    let out = t.run(&["--max-turns", "1"], &[]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let argv = t.find("argv")[0].clone();
+    let at = argv
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|a| a == "--max-turns")
+        .unwrap();
+    assert_eq!(argv[at + 1], "1");
+    assert!(t.find("interrupt").is_empty());
+    let journal = t.journal();
+    let requests = journal.iter().filter(|l| l["role"] == "assistant").count();
+    let summary = journal.last().unwrap();
+    assert_eq!(
+        (
+            requests,
+            summary["stop"].as_str(),
+            summary["turns"].as_u64()
+        ),
+        (1, Some("max_turns"), Some(1))
+    );
+
+    // Zero: the model is never called.
+    let t = Trial::new("turns-zero", json!({"steps": [{"command": "touch ran"}]}));
+    let out = t.run(&["--max-turns", "0"], &[]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(t.log().is_empty(), "claude was started");
+    assert_eq!(t.journal().last().unwrap()["stop"], "max_turns");
+}
+
+#[test]
 fn a_request_past_max_turns_interrupts_the_turn() {
     let steps: Vec<Value> = (1..=3)
         .map(|i| json!({"command": format!("echo t{i} >> turns.txt")}))
         .collect();
-    let t = Trial::new("turns", json!({"steps": steps}));
+    // A Claude Code that would not honour --max-turns: leanharness stops it.
+    let t = Trial::new("turns", json!({"steps": steps, "ignore_max_turns": true}));
     let out = t.run(&["--max-turns", "1"], &[]);
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
     assert_eq!(t.find("interrupt").len(), 1);
@@ -523,8 +607,88 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
         calls.contains("AGENTS.md") && calls.contains("SKILL.md"),
         "{calls}"
     );
-    let argv = t.find("argv")[0].to_string();
-    assert!(argv.contains("Always write tests.") && argv.contains("- deploy: How to deploy."));
+    let system = t.find("system")[0].to_string();
+    assert!(system.contains("Always write tests.") && system.contains("- deploy: How to deploy."));
     // claude starts outside the container path.
     assert_ne!(t.find("cwd")[0], json!(t.work.to_str().unwrap()));
+}
+
+#[test]
+fn a_success_without_system_init_is_a_tool_check() {
+    let t = Trial::new(
+        "no-init",
+        json!({"no_init": true, "steps": [{"text": "Done."}]}),
+    );
+    let out = t.run(&[], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let journal = t.journal();
+    assert!(
+        journal
+            .iter()
+            .any(|l| l["role"] == "error" && l["error"].as_str().unwrap().contains("system/init"))
+    );
+    assert_eq!(journal.last().unwrap()["stop"], "tool_check");
+}
+
+#[test]
+fn a_failure_of_the_model_stays_apart_from_one_of_the_service() {
+    for (name, fail, stop) in [
+        (
+            "fail-output",
+            json!({"text": "API Error: Claude's response exceeded the 32000 output token maximum."}),
+            "model_error",
+        ),
+        (
+            "fail-login",
+            json!({"text": "Invalid API key", "error": "authentication_failed"}),
+            "claude_error",
+        ),
+        (
+            "fail-overloaded",
+            json!({"text": "API Error: Repeated 529 Overloaded errors", "status": 529}),
+            "claude_error",
+        ),
+    ] {
+        let t = Trial::new(
+            name,
+            json!({"steps": [{"command": "true"}, {"fail": fail}]}),
+        );
+        let out = t.run(&[], &[]);
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", stderr(&out));
+        let journal = t.journal();
+        assert_eq!(journal.last().unwrap()["stop"], stop, "{name}");
+        // The synthetic message is no request.
+        assert_eq!(journal.last().unwrap()["turns"], 1, "{name}");
+    }
+}
+
+#[test]
+fn a_mount_holding_a_claude_login_linked_outside_home_is_refused() {
+    let t = Trial::new("login-link", json!({"steps": []}));
+    // ~/.claude is a link to <root>/outside/login: mounting <root>/outside would expose it.
+    let outside = t.root.join("outside");
+    std::fs::create_dir_all(outside.join("login")).unwrap();
+    let login = t.root.join("home/.claude");
+    std::fs::rename(&login, outside.join("login/moved")).unwrap();
+    std::os::unix::fs::symlink(outside.join("login"), &login).unwrap();
+    for extra in [
+        ["--skills-dir", outside.to_str().unwrap()],
+        ["--workdir", outside.to_str().unwrap()],
+    ] {
+        let out = t.run(&extra, &[]);
+        assert_eq!(out.status.code(), Some(2), "{extra:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("~/.claude"), "{}", stderr(&out));
+    }
+    assert!(t.log().is_empty(), "claude was started");
+}
+
+#[test]
+fn a_system_prompt_larger_than_one_argument_reaches_claude() {
+    let t = Trial::new("big-context", json!({"steps": [{"text": "Done."}]}));
+    // Linux refuses one argument of 128 KiB or more (E2BIG).
+    let rules = "Always write tests.\n".repeat(10_000);
+    std::fs::write(t.work.join("AGENTS.md"), &rules).unwrap();
+    let out = t.run(&[], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(t.find("system")[0].as_str().unwrap().contains(&rules));
 }

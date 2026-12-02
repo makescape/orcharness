@@ -98,17 +98,20 @@ de leanharness : `end_turn`, `max_tool_calls`, `api_error`... ; `null` pour term
 
 | Champ | leanharness (`agent/leanharness.jsonl`) | termorcharness (`agent/journal.sqlite3`) |
 | --- | --- | --- |
-| `turns` | ligne `summary`, sinon lignes `assistant` (requêtes au modèle) | événements `engine.claude.request` |
-| jetons | ligne `summary` (réconciliée avec le `result` de Claude Code), sinon somme des lignes `assistant` (essai coupé) | somme de `budget.usage` (`cacheWrite` + `cacheWriteLong` pour l'écriture) |
-| `cost_usd` | jetons aux prix de termorcharness (Opus 5.5 : entrée 4, cache lu 0,20, cache écrit 5 (5 min) ou 8 (1 h), sortie 20 $ par million ; écritures d'une heure : `cache_write_1h_tokens` des requêtes, ou du `result` s'il en compte plus) | dernier `budget.usage` si tarifé |
+| `turns` | ligne `summary`, sinon lignes `assistant` (requêtes au modèle, la dernière ligne de chaque `message_id`) | événements `engine.claude.request` |
+| jetons | ligne `summary` (réconciliée avec le `result` de Claude Code), sinon somme des lignes `assistant`, une par `message_id` (essai coupé) | somme de `budget.usage` (`cacheWrite` + `cacheWriteLong` pour l'écriture) |
+| `cost_usd` | par modèle observé (`model` de chaque requête, relevé au `modelUsage` du `result` s'il en compte plus), aux prix de termorcharness (lignes Claude de sa table au commit épinglé ; Opus 5.5 : entrée 4, cache lu 0,20, cache écrit 5 (5 min) ou 8 (1 h), sortie 20 $ par million) ; écriture de cache sans durée connue au tarif d'une heure, comme `split()` de termorcharness ; modèle sans tarif (Haiku) : coût inconnu | dernier `budget.usage` si tarifé |
 | `tool_errors` | lignes `tool` avec `is_error` (code non nul ou timeout) | cellules `kernel.result` dont le statut n'est pas `ok` (exception Python) : pas la même mesure, le rapport le dit |
 | `duration_s` | `agent_execution` de Harbor | idem |
 
 Erreurs d'infrastructure (`infra_error`) : `AgentSetupTimeoutError`, `EnvironmentStartTimeoutError`,
 `NonZeroAgentExitCodeError` (la liste de `codeharness-tbench/bilan.py`), toute autre exception sans note du
-vérificateur (panne Docker, job annulé), `ClaudeError` : un essai leanharness où Claude Code a fini en erreur
-(déconnecté, API injoignable, quota ; la ligne `result` ou `error` du journal dit laquelle), `ToolCheck` : un essai
-leanharness arrêté parce que `system/init` montrait un autre outil que `bash` (une autre version de Claude Code),
+vérificateur (panne Docker, job annulé), `ClaudeError` : un essai leanharness où Claude Code a fini sur une panne
+du login, du compte, du réseau ou du service (déconnecté, API injoignable ou surchargée, quota ; la ligne `result`
+ou `error` du journal dit laquelle ; un échec du modèle, `model_error`, une limite de sortie dépassée par exemple,
+reste un essai jugé), `ToolCheck` : un essai
+leanharness arrêté parce que `system/init` montrait un autre outil que `bash`, ou n'est jamais venu (une autre
+version de Claude Code),
 `ApiError` : la même panne avec le backend `api` (erreur de connexion, clé refusée 401/403, modèle inconnu 404, 429
 ou 5xx après les reprises ; un 400, conversation trop longue par exemple, reste un échec du harness), et
 `NoJournal` : un essai leanharness sans journal, donc jamais démarré (erreur d'usage 2, binaire non lançable ; la
@@ -144,8 +147,11 @@ est écrit directement dans le dossier de logs de l'essai ; ce dossier est mont�
 `leanharness.txt` et le journal y sont créés de façon exclusive (`O_EXCL`, sans suivre de lien) : une entrée
 laissée là par la tâche fait échouer l'essai au lieu d'écraser un fichier de l'hôte. Quand Harbor annule l'essai
 (limite de temps), l'adaptateur tue leanharness et son `claude` (un groupe de processus), puis, dans le conteneur,
-le groupe de processus de chaque commande encore en cours (marquée `LEANHARNESS_EXEC=1`), et attend la fin de cet
-arrêt avant de laisser l'annulation continuer (le résultat est noté dans `agent/leanharness.txt`).
+tout processus qui porte `LEANHARNESS_EXEC=1` dans son environnement (les commandes et ce qu'elles ont laissé en
+arrière-plan, qui hérite de la variable, même dans une autre session), et attend la fin de cet arrêt avant de
+laisser l'annulation continuer (le résultat est noté dans `agent/leanharness.txt`). Avant la mesure, `setup()`
+installe dans le conteneur, en root et s'ils manquent, les outils que l'adaptateur termorcharness épinglé demande à
+Harbor (`git`, certificats CA, `ripgrep`) : une recherche `rg` marche pareil des deux côtés.
 
 termorcharness : l'adaptateur épinglé (`fad3b739`) fait tourner Claude Code dans le conteneur et lui passe
 `CLAUDE_CODE_OAUTH_TOKEN` par l'environnement de l'exec. `termorch_oauth_agent.py` (sous-classe, sans modifier
@@ -162,7 +168,8 @@ réponse compressée, et le vrai jeton est masqué dans les réponses, même cou
 est tunnelé sans être lu, vers une adresse publique seulement : le nom est résolu par le relais et une adresse de
 boucle locale, privée, de lien local ou réservée est refusée (403), puis la connexion part vers l'adresse
 vérifiée. Le conteneur n'atteint donc par le relais aucun service local ou privé de l'hôte. Sans l'identifiant de proxy, rien n'est
-relayé ; une requête doit arriver en entier sous 60 s (32 Mo au plus), 64 connexions au plus. Aucun en-tête ni corps
+relayé ; la négociation TLS doit finir sous 30 s, une requête arriver en entier sous 60 s (32 Mo au plus), 64
+connexions au plus. Aucun en-tête ni corps
 n'est journalisé.
 
 ## Limites connues
@@ -183,13 +190,16 @@ n'est journalisé.
 - Relais OAuth : un tunnel vers une adresse publique reste ouvert à tout port, comme le réseau du conteneur
   lui-même ; la vérification ne porte que sur ce que le relais ajouterait (l'accès aux services de l'hôte et des
   réseaux privés). Le relais ne lit pas le contenu de ces tunnels.
-- Arrêt à l'annulation : `timeout` de GNU mène son propre groupe de processus ; un `timeout` sans ce comportement
-  (busybox) n'est tué que lui-même. Un processus que le modèle a détaché de ce groupe (`setsid`) survit, comme à
-  l'expiration du `timeout` de la commande.
+- Arrêt à l'annulation : un processus qui a vidé son environnement (`env -i`) ne porte plus `LEANHARNESS_EXEC=1`
+  et survit. Le marqueur ne distingue pas deux essais d'un même conteneur : le conteneur est celui de l'essai,
+  prouvé à l'installation.
+- Fin normale : les services que le modèle laisse tourner restent actifs pour le vérificateur (une tâche peut
+  demander un serveur que le vérificateur interroge), comme ceux de termorcharness, qui ne les arrête pas non plus.
+  Les tuer d'un seul côté ferait échouer ces tâches pour leanharness seul.
 
 - Effort : ni leanharness ni termorcharness (lancé sans `--claude-effort`) ne règlent l'effort : chacun garde la
   valeur par défaut de Claude Code.
-- Prompt système : leanharness remplace celui de Claude Code (`--system-prompt`, thèse du dépôt), termorcharness
+- Prompt système : leanharness remplace celui de Claude Code (`--system-prompt-file`, thèse du dépôt), termorcharness
   le garde et y ajoute ses consignes : c'est une des différences mesurées.
 - Limite d'appels d'outil : le même nombre et la même règle (l'appel au-delà n'est pas exécuté, l'essai s'arrête),
   mais l'unité diffère : une commande bash pour leanharness, une cellule `run_code` pour termorcharness. Le
@@ -203,7 +213,8 @@ n'est journalisé.
   reste donc un échec jugé, alors que côté leanharness elle exclut la tâche : un biais en faveur de leanharness,
   visible dans la liste des tâches exclues du rapport.
 - Cache : `CACHE=on` seulement ; le cache de Claude Code sous termorcharness ne se règle pas depuis ce banc.
-- Outils de l'image : termorcharness installe Node.js et Claude Code dans le conteneur ; leanharness n'y exige que
-  `bash`, `timeout` et `realpath` (l'essai échoue à l'installation sinon).
+- Outils de l'image : les deux bras reçoivent `git`, les certificats CA et `ripgrep` ; termorcharness installe en
+  plus Node.js et Claude Code dans le conteneur ; leanharness exige `bash`, `timeout` et `realpath` (l'essai échoue
+  à l'installation sinon, comme si `ripgrep` ne s'installe pas, faute de gestionnaire de paquets connu).
 - Une commande arrêtée par son timeout dans le conteneur (`timeout -s KILL`) tue le `bash` de la commande ; ses
-  processus en arrière-plan restent jusqu'à la fin du conteneur.
+  processus en arrière-plan restent jusqu'à la fin de l'essai (fin normale) ou de l'annulation.

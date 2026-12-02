@@ -21,9 +21,13 @@ The container is the `main` service of the trial's Compose project (Harbor's ses
 listed by its labels, then proved: a random file written through Harbor's exec must be read
 back through `docker exec` in that container. Commands run as the user and in the directory
 of Harbor's exec (the task's `agent.user`). When Harbor cancels the trial (time limit),
-leanharness and its `claude` are killed, then the commands still running in the container
-(those carrying LEANHARNESS_EXEC=1, see src/sandbox.rs) are killed with their process group,
-before the cancellation goes on.
+leanharness and its `claude` are killed, then every process of its commands in the container
+(those carrying LEANHARNESS_EXEC=1, see src/sandbox.rs), background ones included, before the
+cancellation goes on. At a normal end, the services the model left running stay up for the
+verifier, as termorcharness leaves its own (a task may ask for a server the verifier queries).
+
+Image tools: the same as the pinned TermorcharnessAgent.install() gets (git, CA certificates,
+ripgrep), installed as root when missing, so a search with `rg` works on both arms alike.
 """
 
 import asyncio
@@ -44,16 +48,22 @@ TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 TOKEN_FILE_ENV = "LEANHARNESS_TOKEN_FILE"
 # Harbor's main service in a task's compose file.
 SERVICE = "main"
-# Kills, in the container, the process group of each `timeout` that leanharness's `docker exec`
-# started (GNU timeout leads its own group) and that still runs. Bash builtins only.
+# Kills, in the container, every process that carries LEANHARNESS_EXEC=1 in its environment:
+# the commands leanharness's `docker exec` started, and whatever they left in the background
+# (a service started by a command already over, in another group or session), which inherit
+# the variable. The container is the trial's own (proved in `setup`), so the marker names the
+# trial's processes. Passes until none is left: a process may fork while the loop runs. A
+# process that cleared its environment is not found. Bash builtins only.
 STOP_COMMANDS = r"""n=0
-for p in /proc/[0-9]*; do
-  read -r comm 2>/dev/null < "$p/comm" && [ "$comm" = timeout ] || continue
-  hit=
-  while IFS= read -r -d '' e; do [ "$e" = LEANHARNESS_EXEC=1 ] && hit=1; done 2>/dev/null < "$p/environ"
-  [ -n "$hit" ] || continue
-  kill -KILL -- "-${p#/proc/}" 2>/dev/null || kill -KILL "${p#/proc/}" 2>/dev/null
-  n=$((n + 1))
+for pass in 1 2 3 4 5; do
+  found=
+  for p in /proc/[0-9]*; do
+    [ "${p#/proc/}" != $$ ] || continue
+    hit=
+    while IFS= read -r -d '' e; do [ "$e" = LEANHARNESS_EXEC=1 ] && hit=1; done 2>/dev/null < "$p/environ"
+    [ -n "$hit" ] && kill -KILL "${p#/proc/}" 2>/dev/null && n=$((n + 1)) found=1
+  done
+  [ -n "$found" ] || break
 done
 echo "stopped $n"
 """
@@ -62,6 +72,24 @@ HOST_ENV = ("PATH", "HOME", "LANG", "TERM", "TMPDIR", "DOCKER_HOST", "DOCKER_CON
             "LEANHARNESS_CLAUDE")
 # The container must run leanharness's commands (bash, timeout) and its context reads (realpath).
 NEEDED = "command -v bash && command -v timeout && command -v realpath"
+# What the pinned TermorcharnessAgent.install() asks Harbor for (git, ca_certificates, ripgrep),
+# installed only when missing, with the image's package manager; run as root.
+TOOLS = r"""missing=
+command -v git >/dev/null || missing="$missing git"
+command -v rg >/dev/null || missing="$missing ripgrep"
+for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+  [ -e "$f" ] && break
+done
+[ -e "$f" ] || missing="$missing ca-certificates"
+[ -n "$missing" ] || exit 0
+if command -v apt-get >/dev/null; then
+  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing
+elif command -v apk >/dev/null; then apk add --no-cache $missing
+elif command -v dnf >/dev/null; then dnf install -y -q $missing
+elif command -v yum >/dev/null; then yum install -y -q $missing
+else echo "no package manager to install:$missing"; exit 1
+fi
+"""
 
 
 def launch_args(*, binary: Path, task_file: Path, journal: Path, model: str, max_tool_calls: int,
@@ -122,6 +150,10 @@ class LeanharnessAgent(BaseAgent):
         tools = await environment.exec(command=NEEDED)
         if tools.return_code != 0:
             raise RuntimeError("leanharness agent: the task image lacks bash, timeout or realpath")
+        installed = await environment.exec(command=TOOLS, user="root")
+        if installed.return_code != 0:
+            raise RuntimeError(f"leanharness agent: installing git, ca-certificates and ripgrep failed: "
+                               f"{(installed.stdout or '')[-500:]}{(installed.stderr or '')[-500:]}")
         session = getattr(environment, "session_id", None)
         if not session:
             raise RuntimeError("leanharness agent: Harbor gave no session id to find the trial's container")
@@ -154,6 +186,7 @@ class LeanharnessAgent(BaseAgent):
         except ProcessLookupError:
             pass
         await proc.wait()
+        # As root: /proc/<pid>/environ of another user's process is unreadable otherwise.
         code, said = await host("docker", "exec", "-u", "0", self.container, "bash", "-c", STOP_COMMANDS)
         os.write(out, f"\nleanharness agent: cancelled; in the container: {said} (exit {code})\n".encode())
 
@@ -198,13 +231,11 @@ class LeanharnessAgent(BaseAgent):
         journal = Path(self.logs_dir) / results.LEAN_JOURNAL
         metadata = {"harnessExit": getattr(self, "_exit", None)}
         if journal.is_file():
-            totals = results.lean_totals(results.read_jsonl(journal))
+            records = results.read_jsonl(journal)
+            totals = results.lean_totals(records)
             context.n_input_tokens = totals["input_tokens"] + totals["cache_read_tokens"] + totals["cache_write_tokens"]
             context.n_cache_tokens = totals["cache_read_tokens"]
             context.n_output_tokens = totals["output_tokens"]
-            context.cost_usd = results.cost_usd(
-                self.model_name, totals["input_tokens"], totals["cache_read_tokens"],
-                totals["cache_write_tokens"], totals["output_tokens"], totals["cache_write_1h_tokens"],
-            )
+            context.cost_usd = results.lean_cost(records, self.model_name)
             metadata.update(turns=totals["turns"], toolErrors=totals["tool_errors"], stop=totals["stop"])
         context.metadata = metadata

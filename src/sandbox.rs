@@ -413,19 +413,26 @@ impl Sandbox {
     }
 }
 
+/// Bash that prints `path` if it is a file under `root`, links resolved. The
+/// root gets one trailing slash: under `/`, the pattern is `/*`, not `//*`.
+fn confined_cat(path: &Path, root: &Path) -> String {
+    format!(
+        "p=$(realpath -e -- {}) && r=$(realpath -e -- {}) && r=${{r%/}}/ && [ -f \"$p\" ] && \
+         case \"$p\" in \"$r\"*) cat -- \"$p\" ;; *) exit 3 ;; esac",
+        quote(&path.to_string_lossy()),
+        quote(&root.to_string_lossy())
+    )
+}
+
 /// Context files: on the host, except with `docker`, where bash runs.
 impl Files for Sandbox {
     fn read_confined(&mut self, path: &Path, root: &Path) -> Option<String> {
         if !matches!(self.backend, Backend::Docker(_)) {
             return context::Host.read_confined(path, root);
         }
-        let script = format!(
-            "p=$(realpath -e -- {}) && r=$(realpath -e -- {}) && [ -f \"$p\" ] && \
-             case \"$p\" in \"$r\"/*) cat -- \"$p\" ;; *) exit 3 ;; esac",
-            quote(&path.to_string_lossy()),
-            quote(&root.to_string_lossy())
-        );
-        let out = self.exec(&script, Duration::from_secs(30)).ok()?;
+        let out = self
+            .exec(&confined_cat(path, root), Duration::from_secs(30))
+            .ok()?;
         (out.exit_code == Some(0) && out.dropped == 0).then_some(out.text)
     }
 
@@ -456,6 +463,26 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_file_is_read_under_the_root_directory_too() {
+        let dir = std::env::temp_dir().join(format!("lh-cat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("AGENTS.md");
+        std::fs::write(&file, "rules").unwrap();
+        let cat = |root: &Path| {
+            let out = Command::new("bash")
+                .args(["-c", &confined_cat(&file, root)])
+                .output()
+                .unwrap();
+            (out.status.code(), String::from_utf8(out.stdout).unwrap())
+        };
+        assert_eq!(cat(Path::new("/")), (Some(0), "rules".into()));
+        assert_eq!(cat(&dir), (Some(0), "rules".into()));
+        assert_eq!(cat(&dir.join("sub")).0, Some(1));
+        assert_eq!(cat(Path::new("/nonexistent-root")).0, Some(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn socket_gone_or_replaced_is_not_masked() {

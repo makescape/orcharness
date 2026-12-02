@@ -153,16 +153,32 @@ class PureParts(unittest.TestCase):
         family, sockaddr = oauth_relay.public_address("1.1.1.1", 443)
         self.assertEqual((family, sockaddr), (socket.AF_INET, ("1.1.1.1", 443)))
 
-    def test_cost_prices_one_hour_cache_writes_apart(self):
-        # 1 M written, 400 k of them for one hour: 0.6 * 5 + 0.4 * 8.
-        self.assertAlmostEqual(bench_results.cost_usd("claude-opus-5-5", 0, 0, 1_000_000, 0, 400_000), 6.2)
-        lines = [{"role": "assistant", "cache_write_tokens": 100, "cache_write_1h_tokens": 60},
-                 {"role": "assistant", "cache_write_tokens": 50}]
-        self.assertEqual(bench_results.lean_totals(lines)["cache_write_1h_tokens"], 60)
-        # The result counted more one-hour writes than the frames seen; the summary, more writes.
-        lines += [{"role": "result", "usage": {"cache_creation": {"ephemeral_1h_input_tokens": 120}}},
-                  {"role": "summary", "cache_write_tokens": 200}]
-        self.assertEqual(bench_results.lean_totals(lines)["cache_write_1h_tokens"], 120)
+    def test_cache_writes_not_split_are_priced_at_one_hour_as_termorcharness_does(self):
+        cost = lambda lines: bench_results.lean_cost(lines, "anthropic/claude-opus-5-5")  # noqa: E731
+        # 1 M written, 600 k of them said 5 min: 0.6 * 5 + 0.4 * 8.
+        split = {"role": "assistant", "model": "claude-opus-5-5", "cache_write_tokens": 1_000_000,
+                 "cache_write_5m_tokens": 600_000, "cache_write_1h_tokens": 400_000}
+        self.assertAlmostEqual(cost([split]), 6.2)
+        # Not split at all (the api backend): 1 M at the one-hour rate, 8 $, as termorcharness counts it.
+        self.assertAlmostEqual(cost([{"role": "assistant", "cache_write_tokens": 1_000_000}]), 8.0)
+        # Writes the result counted beyond the requests seen are not split either: 1 h.
+        result = {"role": "result", "model_usage": {"claude-opus-5-5": {"cacheCreationInputTokens": 1_500_000}}}
+        self.assertAlmostEqual(cost([split, result]), 6.2 + 4.0)
+
+    def test_each_request_is_priced_at_the_model_that_served_it(self):
+        cost = lambda lines: bench_results.lean_cost(lines, "anthropic/claude-opus-5-5")  # noqa: E731
+        lines = [{"role": "assistant", "message_id": "a", "model": "claude-opus-5-5", "output_tokens": 1_000_000},
+                 # Claude Code fell back to Opus 5 for the next request.
+                 {"role": "assistant", "message_id": "b", "model": "claude-opus-5", "output_tokens": 1_000_000}]
+        self.assertAlmostEqual(cost(lines), 20.0 + 25.0)
+        # A request journaled again (after its tool call) counts once, at its last line.
+        again = {"role": "assistant", "message_id": "b", "model": "claude-opus-5", "output_tokens": 2_000_000}
+        self.assertAlmostEqual(cost(lines + [again]), 20.0 + 50.0)
+        # A model without a price, in a request or only in the result: the cost is unknown, never guessed.
+        self.assertIsNone(cost([{"role": "assistant", "model": "claude-haiku-5-5", "input_tokens": 1}]))
+        haiku = {"role": "result", "model_usage": {"claude-haiku-5-5": {"inputTokens": 10}}}
+        self.assertIsNone(cost(lines + [haiku]))
+        self.assertEqual(cost([]), 0.0)
 
     def test_a_task_played_twice_is_refused(self):
         twice = [line("leanharness", "t0", False, 1), line("leanharness", "t0", True, 1)]
@@ -276,6 +292,10 @@ class PureParts(unittest.TestCase):
                 "long": ({"role": "error", "error": "HTTP 400: prompt is too long"}, "api_error"),
                 "login": ({"role": "result", "subtype": "success", "is_error": True}, "claude_error"),
                 "tools": ({"role": "error", "error": "system/init lists [\"Bash\"]"}, "tool_check"),
+                # The model's own failure (an output limit): a judged trial, on both arms.
+                "output": ({"role": "result", "subtype": "success", "is_error": True,
+                            "text": "API Error: Claude's response exceeded the 32000 output token maximum."},
+                           "model_error"),
             }
             for task, (record, stop) in journals.items():
                 trial = job / f"{task}__abc1234"
@@ -286,24 +306,45 @@ class PureParts(unittest.TestCase):
             rows = {r["task_id"]: r for r in bench_results.collect("leanharness", job)}
         self.assertEqual({t: r["infra_error"] for t, r in rows.items()},
                          {"key": "ApiError", "net": "ApiError", "long": None, "login": "ClaudeError",
-                          "tools": "ToolCheck"})
+                          "tools": "ToolCheck", "output": None})
+
+    def test_missing_image_tools_are_installed_like_termorcharness_does(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            log = bin_dir / "apt.log"
+            # git is there, rg is not, apt-get logs what it is asked to install.
+            for name, text in (("git", "#!/bin/sh\n"), ("apt-get", f'#!/bin/sh\necho "$*" >> {log}\n')):
+                (bin_dir / name).write_text(text)
+                (bin_dir / name).chmod(0o755)
+            done = subprocess.run(["/bin/bash", "-c", agent.TOOLS], env={"PATH": str(bin_dir)},
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            installed = log.read_text().splitlines()[-1]
+        self.assertTrue(installed.startswith("install -y -qq"), installed)
+        self.assertIn("ripgrep", installed.split())
+        self.assertNotIn("git", installed.split())
 
     def test_cost_uses_termorcharness_prices_and_never_guesses(self):
-        # 1 M of each kind: 4 + 0.20 + 5 + 20.
-        self.assertAlmostEqual(bench_results.cost_usd("anthropic/claude-opus-5-5", *[1_000_000] * 4), 29.2)
-        self.assertIsNone(bench_results.cost_usd("claude-unknown", 1, 1, 1, 1))
+        # 1 M of each kind, the writes said 5 min: 4 + 0.20 + 5 + 20.
+        line = {"role": "assistant", "input_tokens": 10**6, "cache_read_tokens": 10**6, "cache_write_tokens": 10**6,
+                "cache_write_5m_tokens": 10**6, "output_tokens": 10**6}
+        self.assertAlmostEqual(bench_results.lean_cost([line], "anthropic/claude-opus-5-5"), 29.2)
+        self.assertIsNone(bench_results.lean_cost([line], "claude-unknown"))
 
     def test_lean_totals_count_turns_without_a_summary_and_trust_it_when_present(self):
         lines = [
-            {"turn": 1, "role": "assistant", "input_tokens": 10, "output_tokens": 2,
+            # A request journaled before its tool call, then again with its final usage.
+            {"turn": 1, "role": "assistant", "message_id": "m1", "input_tokens": 10, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_write_tokens": 50},
+            {"turn": 1, "role": "assistant", "message_id": "m1", "input_tokens": 10, "output_tokens": 2,
              "cache_read_tokens": 0, "cache_write_tokens": 50},
             {"turn": 1, "role": "tool", "is_error": True},
             {"turn": 2, "role": "assistant", "input_tokens": 5, "output_tokens": 1,
              "cache_read_tokens": 50, "cache_write_tokens": 0},
         ]
         totals = bench_results.lean_totals(lines)
-        self.assertEqual((totals["turns"], totals["input_tokens"], totals["cache_read_tokens"],
-                          totals["tool_errors"], totals["stop"]), (2, 15, 50, 1, None))
+        self.assertEqual((totals["turns"], totals["input_tokens"], totals["output_tokens"], totals["cache_read_tokens"],
+                          totals["tool_errors"], totals["stop"]), (2, 15, 3, 50, 1, None))
         # Claude Code's `result` counted more output than the frames seen: the summary has it.
         lines.append({"role": "summary", "stop": "end_turn", "turns": 2, "input_tokens": 15, "output_tokens": 9,
                       "cache_read_tokens": 50, "cache_write_tokens": 50})
@@ -499,7 +540,10 @@ class SimulatedTask(unittest.TestCase):
         self.assertEqual(victim.read_text(), "kept")
 
     def test_a_cancelled_trial_stops_its_command_in_the_container(self):
-        lean, environment, root, _, trial, workdir = self.prepare([{"command": "echo $$ > pid; exec sleep 60"}], 5)
+        # A service started by a command that is over, in its own session, then a command still running.
+        steps = [{"command": "setsid sleep 60 > /dev/null 2>&1 < /dev/null & echo $! > service"},
+                 {"command": "echo $$ > pid; exec sleep 60"}]
+        lean, environment, root, _, trial, workdir = self.prepare(steps, 5)
 
         async def cancel_while_running():
             run = asyncio.create_task(lean.run("t", environment, types.SimpleNamespace()))
@@ -512,17 +556,19 @@ class SimulatedTask(unittest.TestCase):
                 await run
 
         asyncio.run(cancel_while_running())
-        pid = int((workdir / "pid").read_text())
-        for _ in range(50):
-            try:
-                if Path(f"/proc/{pid}/stat").read_text().split(")")[1].split()[0] == "Z":
+        for name in ("pid", "service"):
+            pid = int((workdir / name).read_text())
+            for _ in range(50):
+                try:
+                    if Path(f"/proc/{pid}/stat").read_text().split(")")[1].split()[0] == "Z":
+                        break
+                except FileNotFoundError:
                     break
-            except FileNotFoundError:
-                break
-            time.sleep(0.1)
-        else:
-            self.fail(f"the command {pid} still runs after the cancellation")
-        self.assertIn("in the container: stopped 1 (exit 0)", (trial / "agent" / "leanharness.txt").read_text())
+                time.sleep(0.1)
+            else:
+                self.fail(f"{name} {pid} still runs after the cancellation")
+        self.assertRegex((trial / "agent" / "leanharness.txt").read_text(),
+                         r"in the container: stopped [2-9]\d* \(exit 0\)")
         calls = (root / "bin" / "docker.log").read_text()
         self.assertIn(f"exec -i -e LEANHARNESS_EXEC=1 -u {os.getuid()}:{os.getgid()} -w {workdir} ", calls)
 
@@ -534,7 +580,7 @@ class SimulatedTask(unittest.TestCase):
         asyncio.run(lean.run("Create hello.txt containing hello.", environment, context))
         lean.populate_context_post_run(context)
         # The container never gets the token: no exec carries an environment.
-        self.assertEqual(environment.envs, [{}, {}])
+        self.assertEqual(environment.envs, [{}, {}, {}])
         return root, job, trial, workdir, context
 
     def claude_log(self, root):
@@ -710,6 +756,18 @@ class OauthRelay(unittest.TestCase):
                 self.assertTrue(tls.recv(4096).startswith(b"HTTP/1.1 401"))
         self.assertEqual(Upstream.seen, [])
 
+    def test_a_client_silent_during_the_tls_handshake_frees_its_connection(self):
+        relay, _ = self.start()
+        self.enterContext(mock.patch.object(oauth_relay, "HANDSHAKE_TIMEOUT", 1))
+        auth = "Basic " + __import__("base64").b64encode(PROXY_AUTH.encode()).decode()
+        with socket.create_connection(("127.0.0.1", relay.server_port), timeout=20) as conn:
+            conn.sendall(f"CONNECT api.anthropic.com:443 HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n".encode())
+            self.assertTrue(conn.recv(4096).startswith(b"HTTP/1.1 200"))
+            started = time.monotonic()
+            # No ClientHello: the relay closes the connection at its handshake deadline.
+            self.assertEqual(conn.recv(4096), b"")
+            self.assertLess(time.monotonic() - started, 10)
+
     def api_request(self, relay, certs, head: bytes) -> bytes:
         """One request inside the TLS session for api.anthropic.com; the whole answer."""
         auth = "Basic " + __import__("base64").b64encode(PROXY_AUTH.encode()).decode()
@@ -811,7 +869,10 @@ class JobContract(unittest.TestCase):
             (tmp / "tbench/tasks/terminal-bench" / task / "task.toml").write_text("")
 
         def compare(job, only):
+            # An exported CLAUDE_VERSION, as the previous bench asked for: the contract's value wins
+            # and survives the clean-up of the CLAUDE* variables.
             env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp), "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
+                   "CLAUDE_VERSION": "0.0.1",
                    "LEAN_BIN": str(bin_dir), "TERMORCH_BIN": str(bin_dir), "TERMORCH_TBENCH": str(tmp / "tbench"),
                    "LEANHARNESS_CLAUDE": str(bin_dir / "claude"), "RELAY_PORT": "0",
                    "TBENCH": str(tmp / "tbench"), "WORK": str(tmp / "work"), "ONLY": only}
@@ -850,6 +911,7 @@ class JobContract(unittest.TestCase):
         self.assertFalse(list((tmp / "work/essai").glob(".token.*")), "token file left behind")
         self.assertIn("TERMORCH_SHA256=", contract)
         self.assertRegex(term_call, r"--ak relay=[1-9][0-9]* ")
+        self.assertIn("--ak claude_version=2.1.319 ", term_call)
         relay = tmp / "work/essai/relay"
         self.assertEqual(os.listdir(relay), ["ca.pem"])
         self.assertTrue((relay / "ca.pem").read_text().startswith("-----BEGIN CERTIFICATE-----"))

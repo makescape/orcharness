@@ -174,7 +174,7 @@ impl Harness<'_> {
     #[cfg(feature = "api")]
     pub fn request(&mut self, usage: &Value, extra: Value) -> Result<(), String> {
         let turn = self.next_turn();
-        self.log_request(turn, usage, extra)
+        self.log_request(turn, usage, &Value::Null, extra)
     }
 
     /// Open the next turn: tool and proxy lines from here carry its number.
@@ -184,14 +184,23 @@ impl Harness<'_> {
         self.totals.turns
     }
 
-    /// Journal the request of `turn` (from `next_turn`), possibly after its tool calls.
-    pub fn log_request(&mut self, turn: u32, usage: &Value, extra: Value) -> Result<(), String> {
+    /// Journal the request of `turn` (from `next_turn`). `replaces`: the usage of
+    /// this request's previous line (`Null` for its first), whose tokens the
+    /// totals already hold: a request journaled again counts once.
+    pub fn log_request(
+        &mut self,
+        turn: u32,
+        usage: &Value,
+        replaces: &Value,
+        extra: Value,
+    ) -> Result<(), String> {
         let tokens = |k: &str| usage[k].as_u64().unwrap_or(0);
+        let delta = |k: &str| tokens(k).saturating_sub(replaces[k].as_u64().unwrap_or(0));
         let t = &mut self.totals;
-        t.input_tokens += tokens("input_tokens");
-        t.output_tokens += tokens("output_tokens");
-        t.cache_read_tokens += tokens("cache_read_input_tokens");
-        t.cache_write_tokens += tokens("cache_creation_input_tokens");
+        t.input_tokens += delta("input_tokens");
+        t.output_tokens += delta("output_tokens");
+        t.cache_read_tokens += delta("cache_read_input_tokens");
+        t.cache_write_tokens += delta("cache_creation_input_tokens");
         let mut record = json!({
             "turn": turn,
             "role": "assistant",

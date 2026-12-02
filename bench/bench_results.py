@@ -28,9 +28,17 @@ HARNESSES = ("leanharness", "termorcharness")
 FIELDS = ("harness", "task_id", "success", "turns", "input_tokens", "output_tokens",
           "cache_read_tokens", "cache_write_tokens", "cost_usd", "duration_s", "tool_errors")
 # $ per million tokens: (input, cache read, cache write 5 min, output, cache write 1 h). Same
-# figures as termorcharness (crates/termorcharness-core/src/harness/budget/prices.rs, read
-# 2026-11-26), so both harnesses are priced alike. An unknown model is never guessed: cost null.
-PRICES = {"claude-opus-5-5": (4.0, 0.20, 5.0, 20.0, 8.0)}
+# figures as termorcharness (crates/termorcharness-core/src/harness/budget/prices.rs at
+# TERMORCH_COMMIT, its Claude rows), so both harnesses are priced alike: the models Claude Code
+# may fall back to are there. An unknown model (Haiku, left out there too) is never guessed: cost null.
+PRICES = {
+    "claude-opus-5-5": (4.0, 0.20, 5.0, 20.0, 8.0),
+    "claude-opus-5": (5.0, 0.50, 6.25, 25.0, 10.0),
+    "claude-opus-4-8": (5.0, 0.50, 6.25, 25.0, 10.0),
+    "claude-sonnet-5-5": (2.0, 0.10, 2.5, 10.0, 4.0),
+    "claude-fable-5-2": (8.0, 0.20, 10.0, 40.0, 16.0),
+    "claude-fable-5-1": (10.0, 0.25, 12.5, 50.0, 20.0),
+}
 LEAN_JOURNAL = "leanharness.jsonl"
 # Harbor's exceptions that say the infrastructure, not the harness, ended a trial (the list of
 # codeharness-tbench/bilan.py), plus any exception without a verifier reward. A time limit
@@ -43,34 +51,63 @@ TERMORCH_JOURNAL = "journal.sqlite3"
 CLAUDE_STOPS = {"claude_error": "ClaudeError", "tool_check": "ToolCheck"}
 
 
-def cost_usd(model: str | None, input_tokens, cache_read, cache_write, output, cache_write_1h=0) -> float | None:
-    """`cache_write` counts every cache write; `cache_write_1h`, the one-hour ones among them."""
-    rates = PRICES.get((model or "").rsplit("/", 1)[-1])
-    if rates is None or None in (input_tokens, cache_read, cache_write, output, cache_write_1h):
-        return None
-    tokens = (input_tokens, cache_read, cache_write - cache_write_1h, output, cache_write_1h)
-    return sum(n * rate for n, rate in zip(tokens, rates)) / 1e6
+def requests(lines: list[dict]) -> list[dict]:
+    """The request lines of a leanharness journal, the last one of each `message_id`: the claude
+    backend journals a request before its tool call runs, then again if later frames add to it."""
+    last = {}
+    for i, r in enumerate(lines):
+        if r.get("role") == "assistant":
+            last[r.get("message_id") or i] = r
+    return list(last.values())
+
+
+# Token kinds of a request line, and their name in Claude Code's `modelUsage`.
+MODEL_USAGE = {"input_tokens": "inputTokens", "cache_read_tokens": "cacheReadInputTokens",
+               "cache_write_tokens": "cacheCreationInputTokens", "output_tokens": "outputTokens"}
+
+
+def lean_cost(lines: list[dict], default_model: str | None) -> float | None:
+    """Cost of a leanharness journal at each model's price: the model of each request
+    (`default_model` for a line without one, the api backend's), raised per kind to Claude
+    Code's `modelUsage` when it counted more (frames not seen, another model's requests).
+    Cache writes not split into 5 min and 1 h are priced at 1 h, as termorcharness does
+    (`split` in engine/usage.rs). A model without a price leaves the cost unknown."""
+    per = {}
+    for r in requests(lines):
+        seen = per.setdefault((r.get("model") or default_model or "").rsplit("/", 1)[-1], Counter())
+        for key in (*MODEL_USAGE, "cache_write_5m_tokens", "cache_write_1h_tokens"):
+            seen[key] += r.get(key) or 0
+    result = next((r for r in lines if r.get("role") == "result"), {})
+    for model, usage in (result.get("model_usage") or {}).items():
+        seen = per.setdefault(model, Counter())
+        for key, name in MODEL_USAGE.items():
+            seen[key] = max(seen[key], (usage or {}).get(name) or 0)
+    usd = 0.0
+    for model, n in per.items():
+        if not any(n[key] for key in MODEL_USAGE):
+            continue
+        rates = PRICES.get(model)
+        if rates is None:
+            return None
+        short = min(n["cache_write_5m_tokens"], n["cache_write_tokens"])
+        tokens = (n["input_tokens"], n["cache_read_tokens"], short, n["output_tokens"], n["cache_write_tokens"] - short)
+        usd += sum(t * rate for t, rate in zip(tokens, rates)) / 1e6
+    return usd
 
 
 def lean_totals(lines: list[dict]) -> dict:
     """Totals of a leanharness journal: its `summary` line (the claude backend reconciles it
-    with Claude Code's `result`), else its per-turn lines: a trial cut by the time limit has
-    no `summary` line, its turns still count."""
-    turns = [r for r in lines if r.get("role") == "assistant"]
+    with Claude Code's `result`), else its request lines: a trial cut by the time limit has
+    no `summary` line, its requests still count."""
+    turns = requests(lines)
     summary = next((r for r in lines if r.get("role") == "summary"), {})
     total = lambda key: summary[key] if key in summary else sum(r.get(key) or 0 for r in turns)  # noqa: E731
-    # One-hour writes: per request, or Claude Code's `result` when it counted more; never more
-    # than all the writes.
-    result = next((r for r in lines if r.get("role") == "result"), {})
-    long_writes = max(sum(r.get("cache_write_1h_tokens") or 0 for r in turns),
-                      ((result.get("usage") or {}).get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0)
     return {
         "turns": summary.get("turns", len(turns)),
         "input_tokens": total("input_tokens"),
         "output_tokens": total("output_tokens"),
         "cache_read_tokens": total("cache_read_tokens"),
         "cache_write_tokens": total("cache_write_tokens"),
-        "cache_write_1h_tokens": min(long_writes, total("cache_write_tokens")),
         "tool_errors": sum(1 for r in lines if r.get("role") == "tool" and r.get("is_error")),
         "stop": summary.get("stop"),
         "api_error": next((r.get("error") for r in lines if r.get("role") == "error"), None),
@@ -157,13 +194,12 @@ def collect(harness: str, job: Path) -> list[dict]:
         }
         if harness == "leanharness" and (agent_dir / LEAN_JOURNAL).is_file():
             journal = agent_dir / LEAN_JOURNAL
-            totals = lean_totals(read_jsonl(journal))
+            records = read_jsonl(journal)
+            totals = lean_totals(records)
             if api_failure(totals.pop("api_error")):
                 line["infra_error"] = line["infra_error"] or "ApiError"
             line["infra_error"] = line["infra_error"] or CLAUDE_STOPS.get(totals["stop"])
-            totals["cost_usd"] = cost_usd(model, totals["input_tokens"], totals["cache_read_tokens"],
-                                          totals["cache_write_tokens"], totals["output_tokens"],
-                                          totals.pop("cache_write_1h_tokens"))
+            totals["cost_usd"] = lean_cost(records, model)
             line.update(totals, journal=str(journal))
         elif harness == "leanharness":
             # leanharness never started (usage error 2, no container found, binary not runnable):

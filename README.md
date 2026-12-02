@@ -35,21 +35,30 @@ Un trait `Backend` (`src/agent.rs`) sépare ce qui dépend du fournisseur de ce 
 - `claude` (défaut, `src/claude.rs`) : leanharness lance `claude` (`$LEANHARNESS_CLAUDE`, sinon celui du `PATH`) sur
   l'hôte, en stream-json dans les deux sens, sans aucun outil natif (`--tools ""`), sans réglages, plugins, hooks,
   skills ni commandes de Claude Code (`--setting-sources= --safe-mode --disable-slash-commands --strict-mcp-config`),
-  avec le prompt système de leanharness (`--system-prompt`). Jamais `--bare`, qui interdit l'OAuth. Le modèle voit un
+  avec le prompt système de leanharness (`--system-prompt-file`, un fichier du dossier privé de l'exécution : un
+  `AGENTS.md` de plus de 128 Kio ne tiendrait pas dans un argument). Jamais `--bare`, qui interdit l'OAuth. Le modèle voit un
   seul outil, `bash` (`mcp__lean__bash`), servi par leanharness comme serveur MCP de type `sdk` sur le même stdio :
   chaque `tools/call` passe par le même `bash` que l'autre backend. Fermé par défaut : si `system/init` liste un autre
-  outil, la session s'arrête avant tout appel (code 1, arrêt `tool_check`) ; toute autre permission est refusée
+  outil, la session s'arrête avant tout appel (code 1, arrêt `tool_check`), et un succès sans `system/init` est aussi
+  `tool_check` ; toute autre permission est refusée
   (ligne `denied`), toute autre requête de contrôle aussi (ligne `refused`). `--max-tool-calls` compte les
-  `tools/call` (l'appel en trop n'est pas exécuté) et `--max-turns` les requêtes au modèle (identifiants de message
-  distincts) ; au-delà, leanharness interrompt le tour (code 3). `--max-tokens` devient
+  `tools/call` (l'appel en trop n'est pas exécuté) et `--max-turns` les requêtes au modèle : il est passé à `claude`,
+  qui s'arrête avant la requête de trop (code 3), et leanharness interrompt aussi le tour s'il voit plus de requêtes
+  (identifiants de message distincts) que la limite ; `--max-turns 0` ne lance pas `claude`. `--max-tokens` devient
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`. Authentification : le login de l'hôte, ou
   le jeton de `claude setup-token` dans `CLAUDE_CODE_OAUTH_TOKEN`, passé à `claude` seulement (jamais en argv ni au
   journal, masqué partout). L'environnement de `claude` est vidé puis limité à `PATH HOME LANG TERM TMPDIR` et
   `DISABLE_AUTOUPDATER=1` : aucune variable `CLAUDE*` ou `ANTHROPIC*` héritée. `--sandbox none` est refusé avec ce
-  backend (bash lirait `~/.claude`). Si `claude` ne démarre pas, ou ne dit plus rien pendant 120 s avant
-  `system/init` puis 30 min entre deux messages, la session s'arrête sur `claude_error` (ligne `error` avec la
-  phase, puis `summary`). La ligne d'une requête est écrite quand son message est fini (message suivant ou
-  `result`), après ses lignes `tool`, qui portent déjà son numéro de tour.
+  backend (bash lirait `~/.claude`). Si `claude` ne démarre pas, ou ne progresse plus pendant 120 s avant
+  `system/init` puis 30 min entre deux messages (un `keep_alive` n'est pas un progrès), la session s'arrête sur
+  `claude_error` (ligne `error` avec la phase, puis `summary`). Un `result` en erreur est `claude_error` seulement
+  sur un signe d'une panne du login, du compte, du réseau ou du service (`error` d'un message assistant parmi
+  `authentication_failed`, `billing_error`, `rate_limit`, `overloaded`, `server_error` ; `api_error_status` 401,
+  403, 429 ou 5xx ; texte `API Error: 5..`, `Connection error`, `/login`) ; sinon c'est un échec du modèle
+  (`model_error`, une limite de sortie dépassée par exemple), code 1. La ligne d'une requête est écrite avant que sa
+  première commande ne tourne (un essai tué pendant la commande garde la requête facturée), puis réécrite, avec le
+  même `message_id`, si des trames suivantes la complètent : la dernière ligne d'un `message_id` fait foi, et les
+  totaux la comptent une fois.
 - `api` (secours, feature cargo `api` : `cargo build --features api`) : `POST /v1/messages` avec
   `ANTHROPIC_API_KEY` (`x-api-key`). Le client ne suit aucune redirection et n'accepte une base `http://` que vers la
   boucle locale.
@@ -119,7 +128,8 @@ de Claude Code.
   vers un hôte non déclaré pour lui. La clé API reste côté hôte : la boucle appelle l'API, jamais le sandbox. Les
   valeurs sont aussi masquées (`[REDACTED]`) dans les sorties et le journal, en défense en profondeur.
 - Journal JSONL : une ligne `assistant` par requête au modèle (tokens entrée, sortie, cache lu et écrit, durée, raison
-  d'arrêt ; avec `claude`, l'usage de `message.usage` dédoublonné par `message.id`, maximum champ par champ, plus
+  d'arrêt ; avec `claude`, l'usage de `message.usage` dédoublonné par `message.id`, maximum champ par champ, une
+  ligne de plus par `message_id` quand il grandit après la première, la dernière faisant foi, plus
   `cache_write_5m_tokens` / `cache_write_1h_tokens` quand Claude Code les donne). Avec `claude`, une ligne `start`
   (backend, version de Claude Code, modèle, type d'identité `apiKeySource`, outils de `system/init`) et une ligne
   `result` (usage, `modelUsage`, `num_turns`, `total_cost_usd`) ; un écart avec les requêtes vues donne une ligne
@@ -133,7 +143,7 @@ de Claude Code.
   entre-temps) ; après la fin de l'exécution, le proxy n'accepte plus aucune requête (503), seuls les tunnels déjà
   ouverts vers un hôte `--allow-host` continuent jusqu'à l'arrêt du processus. Une ligne `summary` finale (avec `proxy_denied`),
   aussi imprimée sur stdout.
-- Codes de sortie : 0 fin normale, 3 limite de tours ou d'appels d'outil atteinte, 2 usage invalide, 1 autre arrêt (erreur API ou de Claude Code, `max_tokens`, erreur d'E/S).
+- Codes de sortie : 0 fin normale, 3 limite de tours ou d'appels d'outil atteinte, 2 usage invalide, 1 autre arrêt (erreur API ou de Claude Code, échec du modèle `model_error`, `tool_check`, `max_tokens`, erreur d'E/S).
 
 Vérifications :
 
@@ -145,8 +155,25 @@ cargo clippy --all-targets --features api -- -D warnings && cargo test --feature
 Les tests n'appellent jamais de vrai modèle : le backend `claude` est testé contre `tests/fake_claude.py`, un faux
 `claude -p` qui rejoue du stream-json (`tests/claude.rs`), le backend `api` contre un serveur HTTP local qui imite
 l'API (`tests/e2e.rs`, avec `--features api`). Les tests exigent `bwrap` et les user namespaces, comme le mode par
-défaut. Budget du cœur (AGENTS.md) : mesuré sur la build par défaut, sans `src/api.rs`, `src/claude.rs`,
-`src/sandbox.rs` ni `src/proxy.rs`.
+défaut. Budget du cœur (AGENTS.md, par responsabilité : boucle, outil bash, skills, journal) : lignes non vides
+et hors commentaires, sans les modules `#[cfg(test)]`, de `src/main.rs`, `src/agent.rs`, `src/bash.rs`,
+`src/context.rs`, plus la boucle et le journal du backend par défaut dans `src/claude.rs` (de `fn log(` jusqu'aux
+tests ; le reste du fichier est le protocole de Claude Code). Hors budget : `src/api.rs`, `src/sandbox.rs`,
+`src/proxy.rs` et le protocole. 1 349 lignes au PRD 05 (1 025 + 324) :
+
+```sh
+python3 -I -c '
+import sys
+total = 0
+for f in sys.argv[1:]:
+    on = not f.endswith("claude.rs")
+    for l in open(f):
+        on = on or l.startswith("fn log(")
+        if l.startswith("#[cfg(test)]"):
+            break
+        total += on and bool(l.strip()) and not l.strip().startswith("//")
+print(total)' src/main.rs src/agent.rs src/bash.rs src/context.rs src/claude.rs
+```
 
 Banc de comparaison avec termorcharness sur Terminal-Bench (PRD 04, PRD 05) : [`bench/README.md`](bench/README.md).
 

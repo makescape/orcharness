@@ -6,14 +6,18 @@
 //! relays each MCP message as a `control_request` (`mcp_message`), and each
 //! `tools/call` runs through `Harness::bash` (sandbox, proxy, journal).
 //! Closed by default: the session stops unless `system/init` lists exactly
-//! `mcp__lean__bash`; any other permission or control request is refused.
-//! A `claude` that cannot start, or stays silent too long, ends the run as
-//! `claude_error`, journaled: the bench tells it from a failure of the model.
+//! `mcp__lean__bash`, and a success without that check is `tool_check`; any
+//! other permission or control request is refused.
+//! A `claude` that cannot start, stays silent too long, or ends on a failure
+//! of its login, the API or the network ends the run as `claude_error`,
+//! journaled: the bench tells it from a failure of the model (`model_error`,
+//! an output limit for instance), which stays a judged trial.
 
 use crate::agent::{Backend, Harness};
 use crate::sandbox;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -27,9 +31,9 @@ const TOOL: &str = "mcp__lean__bash";
 const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR"];
 /// After an interrupt, how long Claude Code gets to end its turn.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
-/// Silence of Claude Code that ends the session: until `system/init`, then
-/// between two messages (a long reply streams no frame until it is done).
-/// `LEANHARNESS_CLAUDE_STALL_S` sets both (tests).
+/// Time without progress that ends the session: until `system/init`, then
+/// between two messages (a long reply streams no frame until it is done); a
+/// `keep_alive` is no progress. `LEANHARNESS_CLAUDE_STALL_S` sets both (tests).
 const INIT_STALL: Duration = Duration::from_secs(120);
 const TURN_STALL: Duration = Duration::from_secs(1800);
 const STDERR_TAIL: usize = 4096;
@@ -39,7 +43,9 @@ pub struct Claude {
     pub token: String,
 }
 
-pub fn args(model: &str, system: &str) -> Vec<String> {
+/// The system prompt goes in a file: AGENTS.md and the skills index may
+/// exceed what one argument can hold (128 KiB on Linux).
+pub fn args(model: &str, system_file: &Path, max_turns: u32) -> Vec<String> {
     let mcp = json!({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}});
     let mut args: Vec<String> = [
         "-p",
@@ -68,8 +74,11 @@ pub fn args(model: &str, system: &str) -> Vec<String> {
         "default",
         "--permission-prompt-tool",
         "stdio",
-        "--system-prompt",
-        system,
+        "--system-prompt-file",
+        system_file.to_string_lossy().as_ref(),
+        // Claude Code stops before the request past it: no extra request billed.
+        "--max-turns",
+        max_turns.to_string().as_str(),
         "--model",
         model,
     ] {
@@ -106,6 +115,8 @@ struct Request {
     stop_reason: Value,
     model: Value,
     duration_ms: u64,
+    /// Usage and details of its last journal line (`Null`: none yet).
+    logged: (Value, Value),
 }
 
 struct Session {
@@ -236,10 +247,11 @@ fn mcp_answer(h: &Harness, message: &Value) -> Value {
 }
 
 impl Claude {
-    fn command(&self, h: &Harness, system: &str) -> Command {
+    fn command(&self, h: &Harness, system_file: &Path) -> Command {
         let program = std::env::var_os("LEANHARNESS_CLAUDE").unwrap_or("claude".into());
         let mut cmd = Command::new(program);
-        cmd.args(args(&h.cfg.model, system)).env_clear();
+        let args = args(&h.cfg.model, system_file, h.cfg.max_turns);
+        cmd.args(args).env_clear();
         for key in ENV_ALLOWLIST {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
@@ -266,11 +278,11 @@ impl Claude {
     }
 }
 
-/// Journal a request and add its tokens to the totals.
-fn flush(h: &mut Harness, current: &mut Option<Request>) -> Result<(), String> {
-    let Some(r) = current.take() else {
-        return Ok(());
-    };
+/// Journal a request as known so far, unless its last line already says it:
+/// before each of its tool calls (a run killed during a command keeps the
+/// billed request) and when it is over. A later line of the same
+/// `message_id` replaces the earlier one, and the totals count it once.
+fn log(h: &mut Harness, r: &mut Request) -> Result<(), String> {
     let created = &r.usage["cache_creation"];
     let mut extra = json!({
         "message_id": r.id,
@@ -287,7 +299,55 @@ fn flush(h: &mut Harness, current: &mut Option<Request>) -> Result<(), String> {
             extra[field] = json!(n);
         }
     }
-    h.log_request(r.turn, &r.usage, extra)
+    if r.logged == (r.usage.clone(), extra.clone()) {
+        return Ok(());
+    }
+    let replaces = std::mem::replace(&mut r.logged, (r.usage.clone(), extra.clone())).0;
+    h.log_request(r.turn, &r.usage, &replaces, extra)
+}
+
+fn flush(h: &mut Harness, current: &mut Option<Request>) -> Result<(), String> {
+    match current.take() {
+        Some(mut r) => log(h, &mut r),
+        None => Ok(()),
+    }
+}
+
+/// `error` of an assistant message that says the login, the account or the
+/// service failed, not the model.
+const INFRA_ERRORS: &[&str] = &[
+    "authentication_failed",
+    "billing_error",
+    "rate_limit",
+    "overloaded",
+    "server_error",
+];
+
+/// Stop reason of a `result`. A failure is Claude Code's (`claude_error`, out
+/// of the comparison) only on a sign of the login, the account, the network
+/// or the service: an `error` of `INFRA_ERRORS` on an assistant message, an
+/// HTTP 401, 403, 429 or 5xx, or such words in the text. Any other failure is
+/// the model's (an output limit, a refusal), judged as such.
+fn result_stop(result: &Value, assistant_error: Option<&str>, checked: bool) -> &'static str {
+    if result["subtype"] == "success" && result["is_error"] != true {
+        return if checked { "end_turn" } else { "tool_check" };
+    }
+    if result["subtype"] == "error_max_turns" {
+        return "max_turns";
+    }
+    let status = result["api_error_status"].as_u64().unwrap_or(0);
+    let text = format!("{} {}", result["result"], result["errors"]);
+    let server = text
+        .split("API Error: ")
+        .skip(1)
+        .any(|rest| rest.starts_with('5'));
+    let infra = assistant_error.is_some_and(|e| INFRA_ERRORS.contains(&e))
+        || matches!(status, 401 | 403 | 429 | 500..=599)
+        || server
+        || ["Connection error", "/login", "Not logged in"]
+            .iter()
+            .any(|w| text.contains(w));
+    if infra { "claude_error" } else { "model_error" }
 }
 
 /// The `result` event: its totals win over the requests seen when they are
@@ -330,7 +390,15 @@ fn reconcile(h: &mut Harness, result: &Value) -> Result<(), String> {
 
 impl Backend for Claude {
     fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
-        let cmd = self.command(h, system);
+        // No request at all: Claude Code would still send the task once.
+        if h.cfg.max_turns == 0 {
+            return Ok("max_turns".into());
+        }
+        // In the run's private directory, mounted in no sandbox.
+        let system_file = h.run_dir.join("system-prompt.md");
+        std::fs::write(&system_file, system)
+            .map_err(|e| format!("cannot write {}: {e}", system_file.display()))?;
+        let cmd = self.command(h, &system_file);
         // Not the model's failure: the bench reads `claude_error` as infrastructure.
         let mut s = match Session::spawn(cmd) {
             Ok(s) => s,
@@ -349,6 +417,8 @@ impl Backend for Claude {
         let mut stop: Option<String> = None;
         let mut interrupted: Option<Instant> = None;
         let mut last_sent = Instant::now();
+        let mut progress = Instant::now();
+        let mut assistant_error: Option<String> = None;
         // Stop for `why`: Claude Code ends its turn and sends its result.
         let interrupt =
             |s: &mut Session, stop: &mut Option<String>, at: &mut Option<Instant>, why| {
@@ -360,9 +430,8 @@ impl Backend for Claude {
             };
         loop {
             let silence = stall.unwrap_or(if checked { TURN_STALL } else { INIT_STALL });
-            let wait = interrupted.map_or(silence, |t| {
-                (t + INTERRUPT_GRACE).saturating_duration_since(Instant::now())
-            });
+            let deadline = interrupted.map_or(progress + silence, |t| t + INTERRUPT_GRACE);
+            let wait = deadline.saturating_duration_since(Instant::now());
             let msg = match s.lines.recv_timeout(wait) {
                 Ok(msg) => msg,
                 Err(mpsc::RecvTimeoutError::Timeout) if interrupted.is_none() => {
@@ -382,7 +451,20 @@ impl Backend for Claude {
                     break;
                 }
             };
-            match msg["type"].as_str().unwrap_or_default() {
+            let kind = msg["type"].as_str().unwrap_or_default();
+            // A `keep_alive`, or any message not handled below, is no progress.
+            let handled = [
+                "control_response",
+                "control_request",
+                "system",
+                "assistant",
+                "user",
+                "result",
+            ];
+            if handled.contains(&kind) {
+                progress = Instant::now();
+            }
+            match kind {
                 "control_response" if msg["response"]["request_id"] == init_id.as_str() => {
                     if msg["response"]["subtype"] != "success" {
                         let error = &msg["response"]["error"];
@@ -413,6 +495,9 @@ impl Backend for Claude {
                     checked = true;
                 }
                 "assistant" => {
+                    if let Some(e) = msg["error"].as_str() {
+                        assistant_error = Some(e.to_string());
+                    }
                     let m = &msg["message"];
                     let id = m["id"].as_str().unwrap_or_default().to_string();
                     if m["model"] == "<synthetic>" || id.is_empty() {
@@ -429,6 +514,7 @@ impl Backend for Claude {
                             stop_reason: Value::Null,
                             model: m["model"].clone(),
                             duration_ms: last_sent.elapsed().as_millis() as u64,
+                            logged: (Value::Null, Value::Null),
                         });
                         if seen.len() > h.cfg.max_turns as usize {
                             interrupt(&mut s, &mut stop, &mut interrupted, "max_turns");
@@ -470,8 +556,11 @@ impl Backend for Claude {
                             } else {
                                 None
                             };
-                            // The request stays open: later frames of its message
-                            // still add to its line, written at the next message.
+                            // Journaled before the command runs; the request stays
+                            // open: later frames of its message journal it again.
+                            if let Some(r) = current.as_mut() {
+                                log(h, r)?;
+                            }
                             match h.bash(&input, refuse)? {
                                 Some((text, is_error)) => {
                                     s.mcp_reply(&id, tool_result(&rpc_id, &text, is_error))
@@ -521,10 +610,14 @@ impl Backend for Claude {
                 "result" => {
                     flush(h, &mut current)?;
                     reconcile(h, &msg)?;
-                    // An error result (signed out, API down...): its line says which.
+                    // An error result: its line says which.
                     if stop.is_none() {
-                        let ok = msg["subtype"] == "success" && msg["is_error"] != true;
-                        stop = Some(if ok { "end_turn" } else { "claude_error" }.into());
+                        let why = result_stop(&msg, assistant_error.as_deref(), checked);
+                        if why == "tool_check" {
+                            let error = "a success without system/init: tools never checked";
+                            h.write(json!({"role": "error", "error": error}))?;
+                        }
+                        stop = Some(why.into());
                     }
                     break;
                 }
@@ -559,13 +652,58 @@ mod tests {
     }
 
     #[test]
+    fn only_signs_of_the_login_account_or_service_make_a_claude_error() {
+        let failed = |extra: Value| {
+            let mut r = json!({"type": "result", "subtype": "success", "is_error": true});
+            r.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            r
+        };
+        let limit = failed(
+            json!({"result": "API Error: Claude's response exceeded the 32000 output token maximum."}),
+        );
+        assert_eq!(result_stop(&limit, None, true), "model_error");
+        assert_eq!(result_stop(&failed(json!({})), None, true), "model_error");
+        for (result, error) in [
+            (failed(json!({})), Some("authentication_failed")),
+            (failed(json!({"api_error_status": 529})), None),
+            (failed(json!({"api_error_status": 401})), None),
+            (
+                failed(json!({"result": "API Error: 500 {\"type\":\"error\"}"})),
+                None,
+            ),
+            (
+                failed(json!({"result": "API Error: Connection error."})),
+                None,
+            ),
+            (
+                failed(json!({"result": "Invalid API key · Please run /login"})),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                result_stop(&result, error, true),
+                "claude_error",
+                "{result}"
+            );
+        }
+        let max = json!({"subtype": "error_max_turns", "is_error": true});
+        assert_eq!(result_stop(&max, None, true), "max_turns");
+        let ok = json!({"subtype": "success", "is_error": false});
+        assert_eq!(result_stop(&ok, None, true), "end_turn");
+        assert_eq!(result_stop(&ok, None, false), "tool_check");
+    }
+
+    #[test]
     fn flags_never_include_bare_and_keep_one_tool() {
-        let a = args("m", "sys");
+        let a = args("m", Path::new("/run/sys.md"), 7);
         assert!(!a.contains(&"--bare".to_string()));
         let at = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
         assert_eq!(at("--tools"), "");
         assert_eq!(at("--allowedTools"), TOOL);
-        assert_eq!(at("--system-prompt"), "sys");
+        assert_eq!(at("--system-prompt-file"), "/run/sys.md");
+        assert_eq!(at("--max-turns"), "7");
         assert_eq!(
             serde_json::from_str::<Value>(&at("--mcp-config")).unwrap(),
             json!({"mcpServers": {"lean": {"type": "sdk", "name": "lean"}}})

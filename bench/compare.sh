@@ -19,6 +19,9 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(dirname "$here")
 # shellcheck source=contract.env
 . "$here/contract.env"
+# A copy that is never exported: an inherited, exported CLAUDE_VERSION takes the contract's value
+# but stays exported, and the clean-up of CLAUDE* variables below would unset it.
+claude_version=$CLAUDE_VERSION
 
 say() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*"; }
 die() { printf 'compare.sh : %s\n' "$1" >&2; exit "${2:-1}"; }
@@ -60,7 +63,7 @@ termorch_dirty=$(git -C "${TERMORCH_TBENCH:-/nonexistent}" status --porcelain --
 [ -z "$termorch_dirty" ] || missing+=("TERMORCH_TBENCH : sources modifiées depuis $TERMORCH_COMMIT")
 [ -x "${TERMORCH_BIN:-}/termorcharness" ] || missing+=("TERMORCH_BIN : dossier du binaire termorcharness")
 [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || missing+=("CLAUDE_CODE_OAUTH_TOKEN (claude setup-token)")
-[ "$host_claude" = "$CLAUDE_VERSION" ] || missing+=("Claude Code ${host_claude:-absent} sur l'hôte, $CLAUDE_VERSION attendu")
+[ "$host_claude" = "$claude_version" ] || missing+=("Claude Code ${host_claude:-absent} sur l'hôte, $claude_version attendu")
 
 # Mêmes paramètres pour les deux bras : un seul tableau, puis ce qui est propre à chaque adaptateur.
 multiplier=$(awk -v l="$LIMIT_MIN" -v t="$TASK_SECONDS" 'BEGIN { printf "%.4f", l * 60 / t }')
@@ -70,7 +73,7 @@ shared=(harbor run -y -q -d "$DATASET" "${filters[@]}" -m "anthropic/$MODEL" -k 
   --agent-timeout-multiplier "$multiplier" --agent-setup-timeout-multiplier "${SETUP:-5}" -o "$WORK/jobs")
 termorch_args() {
   termorch=(-a termorch_oauth_agent:TermorchOauthAgent --ak engine=claude --ak claude_auth=oauth
-    --ak "claude_version=$CLAUDE_VERSION" --ak "max_tool_calls=$MAX_TOOL_CALLS" --ak "turn_timeout=$((LIMIT_MIN * 60))"
+    --ak "claude_version=$claude_version" --ak "max_tool_calls=$MAX_TOOL_CALLS" --ak "turn_timeout=$((LIMIT_MIN * 60))"
     --ak "bin_dir=${TERMORCH_BIN:-}" --ak "relay=$1" --job-name "$job-termorcharness")
 }
 lean=(-a leanharness_agent:LeanharnessAgent --ak "bin_dir=${LEAN_BIN:-}" --ak "max_tool_calls=$MAX_TOOL_CALLS"
@@ -80,7 +83,7 @@ if [ "$dry" = 1 ]; then
   termorch_args "$RELAY_PORT"
   echo "contrat   : $MODEL, $MAX_TOOL_CALLS appels d'outil, $LIMIT_MIN min par tâche (multiplicateur $multiplier), cache $CACHE, k=$K"
   echo "corpus    : $DATASET, ${#tasks[@]} tâches, $N à la fois"
-  echo "auth      : $AUTH pour les deux bras, Claude Code $CLAUDE_VERSION (hôte : ${host_claude:-absent}) ; jeton $([ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && echo défini || echo absent)"
+  echo "auth      : $AUTH pour les deux bras, Claude Code $claude_version (hôte : ${host_claude:-absent}) ; jeton $([ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && echo défini || echo absent)"
   echo "leanharness : backend $LEAN_BACKEND sur l'hôte, bash dans le conteneur de la tâche (--sandbox docker:<conteneur>)"
   echo "termorch  : commit $TERMORCH_COMMIT, Claude Code dans le conteneur avec un jeton factice, relais OAuth de l'hôte port $RELAY_PORT"
   printf 'PYTHONPATH=%q ' "$here:${TERMORCH_TBENCH:-<tbench/ de termorcharness>}"; printf '%q ' "${shared[@]}" "${termorch[@]}"; echo
@@ -103,7 +106,7 @@ mkdir -p "$out" "$WORK/jobs"
 # des essais non comparables, elle est refusée.
 contract=$(printf '%s\n' "DATASET=$DATASET" "MODEL=$MODEL" "MAX_TOOL_CALLS=$MAX_TOOL_CALLS" "LIMIT_MIN=$LIMIT_MIN" \
   "TASK_SECONDS=$TASK_SECONDS" "CACHE=$CACHE" "K=$K" "SETUP=${SETUP:-5}" "TERMORCH_COMMIT=$TERMORCH_COMMIT" \
-  "AUTH=$AUTH" "LEAN_BACKEND=$LEAN_BACKEND" "CLAUDE_VERSION=$CLAUDE_VERSION" \
+  "AUTH=$AUTH" "LEAN_BACKEND=$LEAN_BACKEND" "CLAUDE_VERSION=$claude_version" \
   "LEAN_SHA256=$(sha256sum < "$LEAN_BIN/leanharness" | cut -d' ' -f1)" \
   "TERMORCH_SHA256=$(sha256sum < "$TERMORCH_BIN/termorcharness" | cut -d' ' -f1)" "TASKS=${tasks[*]}")
 if [ -f "$out/contract.txt" ]; then
@@ -184,7 +187,7 @@ for arm in leanharness termorcharness; do
     python3 -I "$here/bench_results.py" check "$WORK/jobs/$job-$arm" "$WORK/jobs/$job-leanharness" \
       agent.name=termorch_oauth_agent:TermorchOauthAgent "agent.model_name=anthropic/$MODEL" \
       agent.kwargs.engine=claude "agent.kwargs.claude_auth=$AUTH" "agent.kwargs.max_tool_calls=$MAX_TOOL_CALLS" \
-      "agent.kwargs.turn_timeout=$((LIMIT_MIN * 60))" "agent.kwargs.claude_version=$CLAUDE_VERSION" \
+      "agent.kwargs.turn_timeout=$((LIMIT_MIN * 60))" "agent.kwargs.claude_version=$claude_version" \
       "agent_timeout_multiplier=$multiplier" "agent_setup_timeout_multiplier=${SETUP:-5}" \
       || die "termorcharness : le job $WORK/jobs/$job-$arm ne suit pas le contrat (ci-dessus)"
   fi

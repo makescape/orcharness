@@ -11,13 +11,23 @@ script.json:
   steps         in order, each one request to the "model" unless said otherwise:
                 {"command": "..."}   2 frames of one message id (the second with the full usage),
                                      can_use_tool for mcp__lean__bash, then tools/call `bash`;
-                                     with "late": a third frame of that id after the call
+                                     with "late": a third frame of that id after the call;
+                                     with "snapshot": log the harness journal that many
+                                     seconds after the call is sent
                 {"permission": "X"}  can_use_tool for tool X (no request)
                 {"call": "X"}        tools/call of tool X on server `lean` (no request)
                 {"text": "..."}      a final answer
-                {"hang": true}       silent from here, process alive
+                {"hang": true}       silent from here, process alive; with "ping": a
+                                     `keep_alive` every that many seconds
+                {"fail": {...}}      a failed request: a synthetic assistant message (with
+                                     `error` if given), then an error result with `text` and
+                                     `status` (api_error_status)
   result_usage  usage of the `result` event (default: the sum of the requests)
   hang_init     never answer `initialize`
+  no_init       never send `system/init`
+  ignore_max_turns  make requests past --max-turns (default: stop before, error_max_turns)
+
+The system prompt of --system-prompt-file is logged as {"system": ...}.
 """
 
 import json
@@ -35,6 +45,10 @@ interrupted = threading.Event()
 totals = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
           "cache_creation_input_tokens": 0}
 requests = [0]
+ARGV = sys.argv[1:]
+# The model asked for: what Claude Code reports when it does not fall back.
+MODEL = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "claude-fake"
+MAX_TURNS = int(ARGV[ARGV.index("--max-turns") + 1]) if "--max-turns" in ARGV else None
 
 
 def log(entry):
@@ -69,7 +83,7 @@ def assistant(content, output):
     usage = {"input_tokens": 3, "cache_read_input_tokens": 100 * n, "cache_creation_input_tokens": 50,
              "cache_creation": {"ephemeral_5m_input_tokens": 50, "ephemeral_1h_input_tokens": 0}}
     for i, out in enumerate((1, output)):
-        frame = {"id": f"msg{n}", "model": "claude-fake", "role": "assistant",
+        frame = {"id": f"msg{n}", "model": MODEL, "role": "assistant",
                  "content": content if i else [{"type": "thinking", "thinking": "..."}],
                  "stop_reason": None if i == 0 else "tool_use", "usage": {**usage, "output_tokens": out}}
         send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
@@ -92,11 +106,12 @@ def call(name, arguments):
     log({"tool_answer": answer["response"]["mcp_response"]})
 
 
-def result(subtype="success"):
+def result(subtype="success", **extra):
     usage = SCRIPT.get("result_usage", totals)
     send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": "S1",
           "num_turns": requests[0], "total_cost_usd": 0.01, "usage": usage,
-          "modelUsage": {"claude-fake": {"inputTokens": usage["input_tokens"]}}, "permission_denials": []})
+          "modelUsage": {MODEL: {"inputTokens": usage["input_tokens"]}}, "permission_denials": [],
+          **extra})
 
 
 def turn(prompt):
@@ -110,23 +125,47 @@ def turn(prompt):
 
 def play(prompt):
     log({"prompt": prompt})
-    send({"type": "system", "subtype": "init", "session_id": "S1", "model": "claude-fake",
-          "tools": SCRIPT.get("tools", ["mcp__lean__bash"]), "apiKeySource": "none",
-          "mcp_servers": [{"name": "lean", "status": "connected"}], "claude_code_version": "9.9.9"})
+    if not SCRIPT.get("no_init"):
+        send({"type": "system", "subtype": "init", "session_id": "S1", "model": MODEL,
+              "tools": SCRIPT.get("tools", ["mcp__lean__bash"]), "apiKeySource": "none",
+              "mcp_servers": [{"name": "lean", "status": "connected"}], "claude_code_version": "9.9.9"})
     for step in SCRIPT["steps"]:
         if interrupted.is_set():
             break
+        # Claude Code checks --max-turns before sending the next request.
+        request = "command" in step or "text" in step
+        if request and MAX_TURNS is not None and requests[0] >= MAX_TURNS and not SCRIPT.get("ignore_max_turns"):
+            result("error_max_turns")
+            return
         if "command" in step:
             arguments = {"command": step["command"]}
             frame = assistant([{"type": "tool_use", "id": "tu", "name": "mcp__lean__bash", "input": arguments}], 20)
             answer = ask({"subtype": "can_use_tool", "tool_name": "mcp__lean__bash", "input": arguments,
                           "tool_use_id": "tu"})
             log({"permission_answer": answer["response"]})
+            if "snapshot" in step:
+                # The harness journal (next to this directory) while the command runs.
+                journal = os.path.join(HERE, "..", "journal.jsonl")
+                threading.Timer(step["snapshot"], lambda: log({"snapshot": open(journal).read()})).start()
             call("bash", arguments)
             if "late" in step:
                 late(frame, step["late"], 70)
         elif "hang" in step:
-            threading.Event().wait()
+            while True:
+                if "ping" in step:
+                    send({"type": "keep_alive"})
+                threading.Event().wait(step.get("ping", 3600))
+        elif "fail" in step:
+            fail = step["fail"]
+            event = {"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
+                     "message": {"id": "synthetic", "model": "<synthetic>", "role": "assistant",
+                                 "content": [{"type": "text", "text": fail.get("text", "")}]}}
+            if "error" in fail:
+                event["error"] = fail["error"]
+            send(event)
+            extra = {"api_error_status": fail["status"]} if "status" in fail else {}
+            result("success", is_error=True, result=fail.get("text", ""), **extra)
+            return
         elif "permission" in step:
             answer = ask({"subtype": "can_use_tool", "tool_name": step["permission"], "input": {},
                           "tool_use_id": "tx"})
@@ -157,7 +196,10 @@ def on_request(request_id, request):
 
 
 def main():
-    log({"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd()})
+    log({"argv": ARGV, "env": dict(os.environ), "cwd": os.getcwd()})
+    if "--system-prompt-file" in ARGV:
+        with open(ARGV[ARGV.index("--system-prompt-file") + 1]) as f:
+            log({"system": f.read()})
     for line in sys.stdin:
         message = json.loads(line)
         log({"received": message})

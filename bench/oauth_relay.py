@@ -14,7 +14,8 @@ body (a compressed one is refused); the real token is masked in every response. 
 any other host is tunnelled unread, to a public address only: its name is resolved here and a
 loopback, private, link-local or reserved address is refused, so the relay never opens the
 host's local or private services to the container. Plain HTTP requests are refused. Without the proxy credential, nothing is relayed. A request (head and body) must
-arrive within 60 s, its body is capped at 32 MB, at most 64 connections at once. Prints
+arrive within 60 s, the TLS handshake end within 30 s, its body is capped at 32 MB, at most 64
+connections at once. Prints
 `listening <port>` once ready; logs no header and no body. Standard library and openssl only.
 """
 
@@ -44,6 +45,7 @@ AUTH_ENV = "LEANHARNESS_PROXY_AUTH"
 FAKE_PREFIX = "sk-ant-oat01-"
 MAX_BODY = 32 * 1024 * 1024
 READ_TIMEOUT = 60
+HANDSHAKE_TIMEOUT = 30
 MAX_CONNS = 64
 # Not forwarded either way: they describe one hop, not the request.
 HOP = {"connection", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer",
@@ -204,7 +206,11 @@ def handler(real: str, fake: str, proxy_auth: str, context: ssl.SSLContext, upst
                 self.send_response(200, "Connection Established")
                 self.end_headers()
                 with contextlib.suppress(OSError, ssl.SSLError):
+                    # A client silent during the handshake frees its slot; then each request
+                    # has its own deadline (Timed) and the response stream none.
+                    self.connection.settimeout(HANDSHAKE_TIMEOUT)
                     tls = context.wrap_socket(self.connection, server_side=True)
+                    tls.settimeout(None)
                     Api(tls, self.client_address, self.server)
                     tls.close()
                 return

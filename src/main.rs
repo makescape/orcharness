@@ -353,8 +353,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         ));
     }
     // bwrap mounts the workdir and the skills dir after the empty $HOME: one that
-    // is $HOME, holds it, or lies in ~/.claude (the Claude login) would expose it.
-    // Canonical paths: a symlink is mounted as its target.
+    // is $HOME, holds it, lies in ~/.claude (the Claude login) or holds it (a
+    // ~/.claude linked outside $HOME) would expose it. Canonical paths: a
+    // symlink is mounted as its target.
     let home = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok());
     if let (sandbox::Backend::Bwrap, Some(home)) = (&cfg.sandbox, home) {
         let login = home.join(".claude");
@@ -364,7 +365,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             ("--skills-dir", &cfg.skills_dir),
         ] {
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            if home.starts_with(&dir) || dir.starts_with(&login) {
+            if home.starts_with(&dir) || dir.starts_with(&login) || login.starts_with(&dir) {
                 return Err(format!(
                     "{flag} {}: the sandbox would expose $HOME or ~/.claude (credentials, \
                      shell rc); pick a project directory",
