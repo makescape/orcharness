@@ -94,7 +94,7 @@ pub struct CodexConfig {
     /// Home of the Codex CLI, whose login serves when `codex_home` has none.
     pub cli_home: Option<PathBuf>,
     /// A ChatGPT access token handed over without its refresh token (the bench's
-    /// `--codex-access-token-env`): borrowed like the CLI's login, before it and in its
+    /// `--codex-login-file`): borrowed like the CLI's login, before it and in its
     /// place, and never renewed. Once expired, the session fails ([`auth::GIVEN_LOGIN_EXPIRED`]).
     pub given_login: Option<auth::CliLogin>,
     /// The versions termorcharness mode accepts from `initialize`: [`CODEX_VERSION`] alone in

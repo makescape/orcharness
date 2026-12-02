@@ -18,6 +18,8 @@ mod flags;
 mod journal;
 mod programs;
 mod python_env;
+#[cfg(all(target_os = "linux", any(test, feature = "tbench")))]
+mod redact;
 mod runs;
 mod search;
 mod secrets;
@@ -203,21 +205,20 @@ Options
                         l'effort et le compte de la commande, arrêté à la fin de la commande. codex@termorcharness ou
                         claude@termorcharness seulement ; refusé avec --in-place et sans la fonctionnalité orchestration ;
                         journalisé dans task.created (runOptions). Désactivé par défaut
-  --claude-api-key-env <VAR>
-                        claude@termorcharness avec la clé d'API Anthropic lue dans la variable VAR de ce processus,
-                        donnée à Claude Code comme ANTHROPIC_API_KEY, masquée, jamais écrite (seul son nom
-                        est journalisé). Jamais un jeton OAuth. Banc seulement : binaire compilé avec
-                        --features tbench
-  --claude-oauth-token-env <VAR>
+  --claude-api-key-file <fichier>
+                        Banc seulement (--features tbench, refusé ailleurs) : claude@termorcharness avec la clé
+                        d'API Anthropic lue dans ce fichier supprimé aussitôt, donnée à Claude Code comme
+                        ANTHROPIC_API_KEY, masquée partout, sortie de la commande comprise. Jamais un jeton OAuth
+  --claude-oauth-token-file <fichier>
                         Banc seulement (--features tbench, refusé ailleurs) : claude@termorcharness avec le jeton
-                        de claude setup-token de l'opérateur, lu dans VAR, retiré de l'environnement,
-                        donné à Claude Code comme CLAUDE_CODE_OAUTH_TOKEN, masqué (seul son nom est
-                        journalisé). Exclut --claude-api-key-env
-  --codex-access-token-env <VAR> --codex-account-id-env <VAR>
+                        de claude setup-token de l'opérateur, lu dans ce fichier supprimé aussitôt,
+                        donné à Claude Code comme CLAUDE_CODE_OAUTH_TOKEN, masqué partout, sortie de la
+                        commande comprise. Exclut --claude-api-key-file
+  --codex-login-file <fichier>
                         Banc seulement (--features tbench, refusé ailleurs) : codex@termorcharness avec un
-                        jeton d'accès ChatGPT et son compte, lus dans ces variables, retirées de
-                        l'environnement ; prêtés à Codex sans jeton de renouvellement, jamais écrits,
-                        jeton masqué (seul son nom est journalisé). Jeton expiré : refusé
+                        jeton d'accès ChatGPT et son compte, lus dans ce JSON (access_token, account_id)
+                        supprimé aussitôt ; prêtés à Codex sans jeton de renouvellement, jamais écrits,
+                        masqués partout, sortie de la commande comprise. Jeton expiré : refusé
   --cases <dossier>     Dossier des cas d'usage (défaut : crates/termorcharness-bench/fixtures)
   --engine <moteur>     Moteur de run et usecase (défaut codex@termorcharness)
   --engines <a,b…>      bench : moteurs comparés (défaut : les quatre)
@@ -238,6 +239,18 @@ fn main() -> ExitCode {
             eprintln!("{error}\n\n{USAGE}");
             return ExitCode::from(2);
         }
+    };
+    // Dropped at every return of `main`: what is still in its pipes is written out.
+    #[cfg(all(target_os = "linux", feature = "tbench"))]
+    let _redaction = match options.bench_secrets() {
+        secrets if secrets.is_empty() => None,
+        secrets => match redact::install(&secrets) {
+            Ok(redaction) => Some(redaction),
+            Err(error) => {
+                eprintln!("filtre des secrets du banc impossible ({error}) : arrêt");
+                return ExitCode::from(2);
+            }
+        },
     };
     let positional: Vec<&str> = options.positional.iter().map(String::as_str).collect();
     let result = match positional.as_slice() {

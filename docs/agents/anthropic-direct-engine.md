@@ -34,8 +34,8 @@ Two smaller gains come with it: no second permission layer (Claude Code's auto-m
   reuses it.
 - The `Engine` trait (`crates/termorcharness-core/src/engine.rs`): three required methods (`name`, `start_turn`, `next`), the rest
   optional. `EngineStep::{Say, Delta, UseTool, Usage, Event, Done}` is all a direct engine needs.
-- `--claude-api-key-env` (bench binary only) already reads an API key from a variable, masks it and journals only the
-  variable's name. It still drives Claude Code.
+- `--claude-api-key-file` (bench binary only) already reads an API key from a file it deletes at once, masks it and
+  journals only that a key file was given. It still drives Claude Code.
 
 ### Shape
 

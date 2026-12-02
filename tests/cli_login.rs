@@ -317,3 +317,52 @@ fn chatgpt_signs_in_by_device_code_from_a_sandboxed_app_server() {
         "app-server in the sandbox"
     );
 }
+
+/// Bench binary: an engine diagnostic or an error that carries the bench's ChatGPT token
+/// reaches the command's output (`termorcharness.txt` in a trial) masked, never in clear,
+/// and the token's file is gone.
+#[cfg(feature = "tbench")]
+#[test]
+fn the_bench_output_never_shows_the_given_chatgpt_token() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let Some(codex) = fake_codex(&machine) else {
+        return;
+    };
+    let token = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.FAKEFAKE";
+    let login = machine.dir.path().join("login.json");
+    std::fs::write(
+        &login,
+        format!(r#"{{"access_token":"{token}","account_id":"acct-fake"}}"#),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+        .arg("--data")
+        .arg(machine.dir.path().join("data"))
+        .args(["status", "--codex-login-file"])
+        .arg(&login)
+        .env("HOME", machine.home())
+        .env("NO_COLOR", "1")
+        .env("TERMORCHARNESS_CODEX", &codex)
+        .env(
+            "FAKE_LOG",
+            machine.dir.path().join("data/codex-home/fake.log"),
+        )
+        .env("FAKE_SIGNED_IN", "0")
+        .env("FAKE_ECHO_LOGIN", "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!login.exists());
+    let log = std::fs::read_to_string(machine.dir.path().join("data/codex-home/fake.log"))
+        .unwrap_or_default();
+    assert!(log.contains(token), "the fake got the token: {log} {text}");
+    assert!(!text.contains(token), "{text}");
+    assert!(text.contains(&"*".repeat(token.len())), "{text}");
+}

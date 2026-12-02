@@ -39,6 +39,10 @@ FAKE_STRICT=1      every turn has its own id (`U<n>`) and request ids (`s-1-U<n>
 FAKE_TOOLS=ok      tool list (raw `additional_tools` item) reaching run_code only (default)
 FAKE_TOOLS=collab  same list plus the `collaboration` sub-agent namespace
 FAKE_TOOLS=none    no tool list before the tool call
+FAKE_TURN=refresh  Codex asks the client for a new ChatGPT token (`account/chatgptAuthTokens/refresh`),
+                   logs the answer (`refresh_answer`), then the turn fails as unauthorized
+FAKE_ECHO_LOGIN=1  a borrowed login (`chatgptAuthTokens`) is refused with its token in the error,
+                   and the token is written on stderr as a diagnostic
 FAKE_VERSION=x     version announced in `initialize` (default 0.164.0)
 FAKE_MODELS=fail   `debug models` fails
 FAKE_CODE=...      code of the run_code call (default: an addition)
@@ -224,6 +228,15 @@ def run_turn(thread_id, turn_id, prompt):
         return
     if mode == "hang_once" and turn_id == "U1":
         return
+    if mode == "refresh":
+        answer = ask("refresh-1", "account/chatgptAuthTokens/refresh", {"reason": "unauthorized"})
+        log({"refresh_answer": answer})
+        error = {"message": "unauthorized", "codexErrorInfo": "unauthorized"}
+        send({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id,
+              "willRetry": False, "error": error}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "failed", "error": error, "items": []}}})
+        return
     if mode == "usage-limit":
         send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
             "limitId": "codex",
@@ -376,6 +389,11 @@ def main():
                                                "userCode": "FAKE-CODE"}})
             signed_in = True
             send({"method": "account/login/completed", "params": {"loginId": "L1", "success": True, "error": None}})
+        elif method == "account/login/start" and os.environ.get("FAKE_ECHO_LOGIN") == "1":
+            token = params.get("accessToken")
+            sys.stderr.write(f"diagnostic: login refused for {token}\n")
+            sys.stderr.flush()
+            send({"id": request_id, "error": {"code": -32600, "message": f"invalid token {token}"}})
         elif method == "account/login/start":
             send({"id": request_id, "result": {"type": "chatgpt", "loginId": "L1",
                                                "authUrl": "https://auth.openai.com/oauth/authorize?state=x"}})

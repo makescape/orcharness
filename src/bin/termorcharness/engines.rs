@@ -122,8 +122,8 @@ fn capabilities(
     Ok(capabilities)
 }
 
-/// The key of `--claude-api-key-env` (or, bench binary only, the token of
-/// `--claude-oauth-token-env` or `--codex-access-token-env`) is known to the task before
+/// The key of `--claude-api-key-file` (or the token of
+/// `--claude-oauth-token-file` or `--codex-login-file`) is known to the task before
 /// its engine starts: masked like a `.env` value in everything the model and the journal get.
 pub fn mask_api_key(
     options: &Options,
@@ -138,7 +138,7 @@ pub fn mask_api_key(
                 .map_err(|e| e.to_string())?;
         }
     }
-    let given = options.claude_api_key_env.is_some() || options.claude_oauth_token_env.is_some();
+    let given = options.claude_api_key_file.is_some() || options.claude_oauth_token_file.is_some();
     if !given || !kind.is_claude() {
         return Ok(());
     }

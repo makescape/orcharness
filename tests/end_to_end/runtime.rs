@@ -1098,8 +1098,8 @@ values = sum(1 for v in os.environ.values() if 'FAKE-' in v)
 print('credential_names=[%s] credential_values=%d' % (','.join(names), values))
 "#;
 
-/// The bench CLI removes the Claude credential from its own environment before any
-/// kernel starts (`take_api_key`, `take_oauth_token`); a reviewer started later, whose
+/// The bench CLI never takes a Claude credential from its environment (it reads secret
+/// files, `take_bench_secrets`); a reviewer started later, whose
 /// kernel is confined in the container, also drops every engine variable itself. So a
 /// credential still in the harness process never reaches a review cell. Run in a child
 /// whose environment holds fake values of both kinds.
